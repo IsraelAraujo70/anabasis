@@ -53,6 +53,16 @@ pub trait Database: Sync + std::fmt::Debug {
     /// a plain read (a lock only removes interleavings, so it does not).
     fn may_change(&self, sql: &str) -> bool;
 
+    /// Whether a raw statement is a pure single-statement transaction-scoped
+    /// lock whose omission outside any transaction matches database runtime
+    /// semantics exactly. `row_columns` is `Some(columns)` when checking a row
+    /// lock on a tracked entity (restricting projected column names to actual
+    /// columns of that entity) and `None` when checking an advisory key lock.
+    /// Defaults conservatively to `false`.
+    fn is_exact_lock_outside_tx(&self, _sql: &str, _row_columns: Option<&[&str]>) -> bool {
+        false
+    }
+
     /// Whether a statement that fails inside a transaction aborts it, so its
     /// commit rolls back.
     fn error_aborts_transaction(&self) -> bool;

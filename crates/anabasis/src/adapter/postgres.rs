@@ -50,6 +50,10 @@ impl Database for Postgres {
         may_change(sql)
     }
 
+    fn is_exact_lock_outside_tx(&self, sql: &str, row_columns: Option<&[&str]>) -> bool {
+        is_exact_lock_outside_tx(sql, row_columns)
+    }
+
     fn error_aborts_transaction(&self) -> bool {
         // Any error inside a transaction aborts it: later statements fail
         // and its `COMMIT` rolls back.
@@ -76,10 +80,12 @@ fn may_change(sql: &str) -> bool {
             _ => false,
         });
     // A function a `SELECT` calls may write (`SELECT close_order($1)`):
-    // only the ones known not to are harmless.
-    let calls = words
-        .iter()
-        .any(|(w, call)| *call && !HARMLESS.contains(&w.as_str()));
+    // only the ones known not to are harmless, and never when schema-qualified.
+    let calls = words.iter().enumerate().any(|(i, (w, call))| {
+        *call
+            && (!HARMLESS.contains(&w.as_str())
+                || i.checked_sub(1).is_some_and(|j| words[j].0 == "."))
+    });
     !(select && !writes && !calls)
 }
 
@@ -139,24 +145,69 @@ const HARMLESS: &[&str] = &[
     "PG_TRY_ADVISORY_LOCK",
 ];
 
-/// The words of an SQL text, upper-cased, outside string literals and
-/// quoted identifiers (`"deletedAt"` and `'TODO '` hold no keyword), each
-/// with whether a `(` follows it.
+/// The words of an SQL text, upper-cased, outside string literals, quoted
+/// identifiers, and comments (`--` and nested `/* ... */`), each with whether
+/// a `(` follows it. Preserves `.` tokens so schema-qualified calls are not
+/// mistaken for unqualified built-ins.
 fn sql_words(sql: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = sql.chars().collect();
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut word = String::new();
-    let mut quote: Option<char> = None;
-    for c in sql.chars() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-                // A quoted name is a word of its own: `"close_order"(` calls it.
-                out.push(("\"".into(), false));
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut word), false));
             }
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut word), false));
+            }
+            i += 2;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut word), false));
+            }
+            let q = c;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == q {
+                    if chars.get(i + 1) == Some(&q) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            // A quoted name is a word of its own: `"close_order"(` calls it.
+            out.push(("\"".into(), false));
             continue;
         }
         if c.is_alphanumeric() || c == '_' {
             word.extend(c.to_uppercase());
+            i += 1;
             continue;
         }
         if !word.is_empty() {
@@ -166,11 +217,12 @@ fn sql_words(sql: &str) -> Vec<(String, bool)> {
             if let Some(last) = out.last_mut().filter(|l| !l.0.is_empty()) {
                 last.1 = true;
             }
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
+        } else if c == '.' {
+            out.push((".".into(), false));
         } else if !c.is_whitespace() {
             out.push((String::new(), false));
         }
+        i += 1;
     }
     if !word.is_empty() {
         out.push((word, false));
@@ -271,10 +323,11 @@ fn advisory(tokens: &[Token]) -> Option<RawStatement> {
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
     let mut saw_xact = false;
     for t in tokens {
-        let Token::Word(w) = t else {
-            continue;
+        let name = match t {
+            Token::Word(w) | Token::Quoted(w) => w,
+            _ => continue,
         };
-        let lower = w.to_ascii_lowercase();
+        let lower = name.to_ascii_lowercase();
         if lower.starts_with("pg_") && lower.contains("advisory") {
             if lower != "pg_advisory_xact_lock" {
                 return Some(RawStatement::OtherLock(
@@ -367,9 +420,14 @@ fn row_lock(tokens: &[Token], for_at: usize) -> Option<RawStatement> {
     }
     let from = tokens.iter().position(|t| word(t, "from"))?;
     let where_at = tokens.iter().position(|t| word(t, "where"))?;
+    if where_at <= from || for_at <= where_at {
+        return None;
+    }
     let table = match &tokens[from + 1..where_at] {
-        [t] | [t, _] | [t, _, _] => ident(t)?,
-        [_, Token::Punct('.'), t, ..] => ident(t)?,
+        [t] | [t, _] => ident(t)?,
+        [t, a, _] if word(a, "as") => ident(t)?,
+        [_, Token::Punct('.'), t] | [_, Token::Punct('.'), t, _] => ident(t)?,
+        [_, Token::Punct('.'), t, a, _] if word(a, "as") => ident(t)?,
         _ => return None,
     };
     match &tokens[where_at + 1..for_at] {
@@ -428,15 +486,23 @@ fn tokenize(text: &str) -> Vec<Token> {
         if c.is_whitespace() {
             i += 1;
         } else if c == '-' && chars.get(i + 1) == Some(&'-') {
-            while i < chars.len() && chars[i] != '\n' {
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
                 i += 1;
             }
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
             i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i += 2;
         } else if c == '\'' || c == '"' {
             let mut s = String::new();
             i += 1;
@@ -486,6 +552,394 @@ fn tokenize(text: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+/// Strict positive allowlist for transaction-scoped lock statements whose
+/// omission outside any transaction matches Postgres runtime semantics
+/// exactly:
+/// - `SELECT pg_advisory_xact_lock(<pure key>) [ [AS] <alias> ]`
+/// - `SELECT <simple projections> FROM <single table> WHERE <col> = $n FOR [NO KEY] UPDATE`
+///
+/// Fails closed (`false`) on any lexical ambiguity (dollar-quoted strings,
+/// escape/Unicode string literals, unclosed quotes or block comments, interior
+/// semicolons) or any expression outside the allowlist (function calls,
+/// subqueries, `INTO`, joins, casts outside known scalar types, extra clauses).
+fn is_exact_lock_outside_tx(text: &str, row_columns: Option<&[&str]>) -> bool {
+    let Some(mut tokens) = strict_tokenize(text) else {
+        return false;
+    };
+    while tokens.last() == Some(&Token::Punct(';')) {
+        tokens.pop();
+    }
+    if tokens.is_empty() || tokens.contains(&Token::Punct(';')) {
+        return false;
+    }
+    match row_columns {
+        None => is_strict_advisory_xact_lock(&tokens),
+        Some(cols) => is_strict_row_lock(&tokens, cols),
+    }
+}
+
+/// Fail-closed Postgres lexer for `is_exact_lock_outside_tx`.
+fn strict_tokenize(text: &str) -> Option<Vec<Token>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+        } else if c == '\'' || c == '"' {
+            // Reject Postgres prefixed literals/identifiers (`E'...'`, `U&'...'`,
+            // `U&"..."`, `B'...'`, `X'...'`, `N'...'`) to avoid escape desync.
+            if i > 0
+                && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '&')
+            {
+                return None;
+            }
+            let mut s = String::new();
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                if c == '\'' && chars[i] == '\\' {
+                    // Reject backslashes in single-quoted literals so the check
+                    // stays sound even under `standard_conforming_strings = off`.
+                    return None;
+                }
+                if chars[i] == c {
+                    if chars.get(i + 1) == Some(&c) {
+                        s.push(c);
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                s.push(chars[i]);
+                i += 1;
+            }
+            if !closed || (c == '"' && s.is_empty()) {
+                return None;
+            }
+            tokens.push(if c == '\'' {
+                Token::Str(s)
+            } else {
+                Token::Quoted(s)
+            });
+        } else if c == '$' {
+            // Only positional parameters `$1..`; reject dollar-quoted strings
+            // (`$$...$$`, `$tag$...$tag$`) and malformed `$` tokens.
+            if !chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+                return None;
+            }
+            let start = i + 1;
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if chars
+                .get(i)
+                .is_some_and(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+            {
+                return None;
+            }
+            let n: usize = chars[start..i].iter().collect::<String>().parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+            tokens.push(Token::Param(n));
+        } else if c == '|' && chars.get(i + 1) == Some(&'|') {
+            tokens.push(Token::Concat);
+            i += 2;
+        } else if c == ':' && chars.get(i + 1) == Some(&':') {
+            tokens.push(Token::Cast);
+            i += 2;
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            // Reject identifiers containing `$` or immediately followed by a
+            // quote prefix (`E'...'`, `B'...'`, etc.).
+            if chars
+                .get(i)
+                .is_some_and(|ch| *ch == '$' || *ch == '\'' || *ch == '"')
+            {
+                return None;
+            }
+            tokens.push(Token::Word(chars[start..i].iter().collect()));
+        } else {
+            tokens.push(Token::Punct(c));
+            i += 1;
+        }
+    }
+    Some(tokens)
+}
+
+fn is_strict_advisory_xact_lock(tokens: &[Token]) -> bool {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    if !(tokens.len() >= 4
+        && word(&tokens[0], "select")
+        && word(&tokens[1], "pg_advisory_xact_lock")
+        && tokens[2] == Token::Punct('('))
+    {
+        return false;
+    }
+    let Some(close) = matching(tokens, 2) else {
+        return false;
+    };
+    let tail = &tokens[close + 1..];
+    let tail_ok = match tail {
+        [] => true,
+        [a, alias] if word(a, "as") => is_simple_alias(alias),
+        [alias] => is_simple_alias(alias),
+        _ => false,
+    };
+    if !tail_ok {
+        return false;
+    }
+    let inner = &tokens[3..close];
+    match inner {
+        [
+            Token::Word(f),
+            Token::Punct('('),
+            arg @ ..,
+            Token::Punct(')'),
+        ] if matching(inner, 1) == Some(inner.len() - 1) => {
+            f.eq_ignore_ascii_case("hashtext") && is_strict_concat(arg)
+        }
+        _ => is_strict_concat(inner),
+    }
+}
+
+fn is_strict_concat(tokens: &[Token]) -> bool {
+    const SAFE_CAST_TYPES: &[&str] = &[
+        "text", "varchar", "bpchar", "int", "int4", "int8", "bigint", "integer", "uuid",
+    ];
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    loop {
+        match tokens.get(i) {
+            Some(Token::Str(_) | Token::Param(_)) => {}
+            _ => return false,
+        }
+        i += 1;
+        if tokens.get(i) == Some(&Token::Cast) {
+            match tokens.get(i + 1) {
+                Some(Token::Word(ty))
+                    if SAFE_CAST_TYPES
+                        .iter()
+                        .any(|safe| ty.eq_ignore_ascii_case(safe)) =>
+                {
+                    i += 2;
+                }
+                _ => return false,
+            }
+        }
+        match tokens.get(i) {
+            None => return true,
+            Some(Token::Concat) => i += 1,
+            Some(_) => return false,
+        }
+    }
+}
+
+fn is_strict_row_lock(tokens: &[Token], row_columns: &[&str]) -> bool {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    if !tokens.first().is_some_and(|t| word(t, "select")) {
+        return false;
+    }
+    let Some(for_at) = tokens.iter().position(|t| word(t, "for")) else {
+        return false;
+    };
+    let lock = &tokens[for_at..];
+    let lock_ok = matches!(lock, [f, u] if word(f, "for") && word(u, "update"))
+        || matches!(lock, [f, n, k, u] if word(f, "for") && word(n, "no") && word(k, "key") && word(u, "update"));
+    if !lock_ok {
+        return false;
+    }
+    let Some(from) = tokens.iter().position(|t| word(t, "from")) else {
+        return false;
+    };
+    let Some(where_at) = tokens.iter().position(|t| word(t, "where")) else {
+        return false;
+    };
+    if !(1 < from && from < where_at && where_at < for_at) {
+        return false;
+    }
+    let qualifier = match &tokens[from + 1..where_at] {
+        [t] if is_ident_name(t) => t,
+        [t, alias] if is_ident_name(t) && is_simple_alias(alias) => alias,
+        [t, a, alias] if word(a, "as") && is_ident_name(t) && is_simple_alias(alias) => alias,
+        [s, Token::Punct('.'), t] if is_ident_name(s) && is_ident_name(t) => t,
+        [s, Token::Punct('.'), t, alias]
+            if is_ident_name(s) && is_ident_name(t) && is_simple_alias(alias) =>
+        {
+            alias
+        }
+        [s, Token::Punct('.'), t, a, alias]
+            if word(a, "as") && is_ident_name(s) && is_ident_name(t) && is_simple_alias(alias) =>
+        {
+            alias
+        }
+        _ => return false,
+    };
+    if !is_strict_projection_list(&tokens[1..from], qualifier, row_columns) {
+        return false;
+    }
+    match &tokens[where_at + 1..for_at] {
+        [col, Token::Punct('='), Token::Param(_)] | [Token::Param(_), Token::Punct('='), col] => {
+            is_known_column(col, row_columns)
+        }
+        [
+            alias,
+            Token::Punct('.'),
+            col,
+            Token::Punct('='),
+            Token::Param(_),
+        ]
+        | [
+            Token::Param(_),
+            Token::Punct('='),
+            alias,
+            Token::Punct('.'),
+            col,
+        ] => same_pg_ident(alias, qualifier) && is_known_column(col, row_columns),
+        _ => false,
+    }
+}
+
+fn is_strict_projection_list(tokens: &[Token], qualifier: &Token, row_columns: &[&str]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    for item in tokens.split(|t| *t == Token::Punct(',')) {
+        if item.is_empty() {
+            return false;
+        }
+        let expr = if item.len() >= 3 && word(&item[item.len() - 2], "as") {
+            if !is_simple_alias(&item[item.len() - 1]) {
+                return false;
+            }
+            &item[..item.len() - 2]
+        } else {
+            item
+        };
+        let ok = match expr {
+            [Token::Punct('*')] => true,
+            [t, Token::Punct('.'), Token::Punct('*')] => same_pg_ident(t, qualifier),
+            [t, Token::Punct('.'), col] => {
+                same_pg_ident(t, qualifier) && is_known_column(col, row_columns)
+            }
+            [Token::Str(_)] => true,
+            [Token::Word(w)] if w.chars().all(|c| c.is_ascii_digit()) => true,
+            [Token::Word(w)]
+                if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false") =>
+            {
+                true
+            }
+            [t] => is_known_column(t, row_columns),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn pg_ident_name(t: &Token) -> Option<String> {
+    match t {
+        Token::Quoted(q) => Some(q.clone()),
+        Token::Word(w) if !is_clause_keyword(w) => Some(w.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn same_pg_ident(a: &Token, b: &Token) -> bool {
+    match (pg_ident_name(a), pg_ident_name(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn is_known_column(t: &Token, row_columns: &[&str]) -> bool {
+    let Some(name) = pg_ident_name(t) else {
+        return false;
+    };
+    row_columns.iter().any(|col| *col == name)
+}
+
+fn is_ident_name(t: &Token) -> bool {
+    match t {
+        Token::Quoted(_) => true,
+        Token::Word(w) => !is_clause_keyword(w),
+        _ => false,
+    }
+}
+
+fn is_simple_alias(t: &Token) -> bool {
+    is_ident_name(t)
+}
+
+fn is_clause_keyword(w: &str) -> bool {
+    const CLAUSES: &[&str] = &[
+        "select",
+        "from",
+        "where",
+        "into",
+        "join",
+        "inner",
+        "left",
+        "right",
+        "full",
+        "cross",
+        "natural",
+        "using",
+        "on",
+        "union",
+        "intersect",
+        "except",
+        "group",
+        "having",
+        "order",
+        "limit",
+        "offset",
+        "fetch",
+        "for",
+        "distinct",
+        "with",
+        "values",
+        "as",
+        "lateral",
+        "returning",
+    ];
+    CLAUSES.iter().any(|k| w.eq_ignore_ascii_case(k))
 }
 
 #[cfg(test)]
@@ -590,6 +1044,120 @@ mod tests {
             ),
             RawStatement::OtherLock(_)
         ));
+        assert!(matches!(
+            classify(
+                r#"SELECT (SELECT 1 WHERE true) FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                &tables()
+            ),
+            RawStatement::OtherLock(_)
+        ));
+    }
+
+    #[test]
+    fn exact_lock_outside_tx_allowlist_rejects_comment_quote_schema_and_into_bypasses() {
+        let cols: &[&str] = &["id", "status", "customer"];
+        // Sound plain locks outside a transaction:
+        assert!(is_exact_lock_outside_tx(
+            r#"SELECT id FROM "Order" WHERE id = $1 FOR UPDATE"#,
+            Some(cols),
+        ));
+        assert!(is_exact_lock_outside_tx(
+            r#"SELECT id FROM "Order" WHERE id = $1 FOR NO KEY UPDATE"#,
+            Some(cols),
+        ));
+        assert!(is_exact_lock_outside_tx(
+            r#"SELECT /* lock */ 1, o.id FROM public."Order" o WHERE o.id = $1 FOR UPDATE;"#,
+            Some(cols),
+        ));
+        assert!(is_exact_lock_outside_tx(
+            "SELECT pg_advisory_xact_lock(hashtext('account:' || $1::text))",
+            None,
+        ));
+        assert!(is_exact_lock_outside_tx(
+            "SELECT pg_advisory_xact_lock($1)",
+            None,
+        ));
+
+        // Round 1 adversarial soundness bypasses + Postgres lexical/field-fn edge cases (MUST ALL be false):
+        for (unsafe_sql, kind) in [
+            // 1a: unmatched quote inside comment hiding volatile function
+            (
+                r#"SELECT /* ' */ evil_fn(id) /* ' */ FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            (
+                "SELECT pg_advisory_xact_lock(/* ' */ evil_fn($1) /* ' */)",
+                None,
+            ),
+            // 1b: comment between function name and `(`
+            (
+                r#"SELECT evil_fn/* */(id) FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            ("SELECT pg_advisory_xact_lock(evil_fn/* */($1))", None),
+            // 1c: quoted session-level advisory lock with comment before `(`
+            (
+                r#"SELECT "pg_advisory_lock"/* */(1) FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            // 2: dollar-quoted and E'...' escape string desyncs
+            (
+                r#"SELECT $$'$$, pg_advisory_lock(1), $$'$$ FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            (
+                r#"SELECT E'\'a', pg_advisory_lock(1), E'a\'' FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            // 3: nested block comment desync
+            (
+                r#"SELECT /* /* */ id FROM "Order" WHERE id = $1 FOR UPDATE -- */ "pg_advisory_lock"/* */(1) FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            // 4: schema-qualified function sharing a built-in name
+            (
+                r#"SELECT my_schema.lower(id) FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            // 5: SELECT ... INTO DDL/DML write
+            (
+                r#"SELECT id INTO order_snapshot FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            // 6: Postgres composite-type field-style function call `o.evil_fn` (no parens!)
+            (
+                r#"SELECT o.evil_fn FROM "Order" o WHERE o.id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            // 7: bare CR ending `--` comment in Postgres scan.l
+            (
+                "SELECT id FROM \"Order\" WHERE id = $1 FOR UPDATE -- \r ; SELECT pg_advisory_lock(1)",
+                Some(cols),
+            ),
+            // 8: backslash inside single-quoted string (legacy standard_conforming_strings = off)
+            (
+                r#"SELECT pg_advisory_xact_lock(hashtext('a\' || $1))"#,
+                None,
+            ),
+            // Additional fail-closed checks: unclosed comment, schema-qualified join, U& literal
+            (
+                r#"SELECT /* unclosed id FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            (
+                r#"SELECT id FROM public."Order" JOIN "Ticket" ON true WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+            (
+                r#"SELECT U&'a' FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                Some(cols),
+            ),
+        ] {
+            assert!(
+                !is_exact_lock_outside_tx(unsafe_sql, kind),
+                "must reject unsafe SQL as non-exact: {unsafe_sql}"
+            );
+        }
     }
 
     #[test]

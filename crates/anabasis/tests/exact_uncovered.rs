@@ -124,6 +124,71 @@ export class OrdersController {
     await this.prisma.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${id}))`;
   }
 
+  @Post('exact-row-with-comment-and-alias')
+  async exactRowWithCommentAndAlias(id: string) {
+    await this.prisma.$queryRaw`SELECT /* lock */ 1, o.id FROM public."Order" o WHERE o.id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-comment-quote-desync-row')
+  async nonExactCommentQuoteDesyncRow(id: string) {
+    await this.prisma.$queryRaw`SELECT /* ' */ evil_fn(id) /* ' */ FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-comment-quote-desync-advisory')
+  async nonExactCommentQuoteDesyncAdvisory(id: string) {
+    await this.prisma.$executeRaw`SELECT pg_advisory_xact_lock(/* ' */ evil_fn(${id}) /* ' */)`;
+  }
+
+  @Post('non-exact-comment-before-paren-row')
+  async nonExactCommentBeforeParenRow(id: string) {
+    await this.prisma.$queryRaw`SELECT evil_fn/* */(id) FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-comment-before-paren-advisory')
+  async nonExactCommentBeforeParenAdvisory(id: string) {
+    await this.prisma.$executeRaw`SELECT pg_advisory_xact_lock(evil_fn/* */(${id}))`;
+  }
+
+  @Post('non-exact-quoted-session-advisory')
+  async nonExactQuotedSessionAdvisory(id: string) {
+    await this.prisma.$queryRaw`SELECT "pg_advisory_lock"/* */(1) FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-dollar-quoted-desync')
+  async nonExactDollarQuotedDesync(id: string) {
+    await this.prisma.$queryRaw`SELECT $$'$$, pg_advisory_lock(1), $$'$$ FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-escape-string-desync')
+  async nonExactEscapeStringDesync(id: string) {
+    await this.prisma.$queryRawUnsafe("SELECT E'\\'a', pg_advisory_lock(1), E'a\\'' FROM \"Order\" WHERE id = $1 FOR UPDATE", id);
+  }
+
+  @Post('non-exact-nested-block-comment')
+  async nonExactNestedBlockComment(id: string) {
+    await this.prisma.$queryRaw`SELECT /* /* */ id FROM "Order" WHERE id = ${id} FOR UPDATE -- */ "pg_advisory_lock"/* */(1) FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-schema-qualified-harmless-fn')
+  async nonExactSchemaQualifiedHarmlessFn(id: string) {
+    await this.prisma.$queryRaw`SELECT my_schema.lower(id) FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-select-into')
+  async nonExactSelectInto(id: string) {
+    await this.prisma.$queryRaw`SELECT id INTO order_snapshot FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-composite-field-fn')
+  async nonExactCompositeFieldFn(id: string) {
+    await this.prisma.$queryRaw`SELECT o.evil_fn FROM "Order" o WHERE o.id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-cr-line-comment')
+  async nonExactCrLineComment(id: string) {
+    await this.prisma.$queryRawUnsafe("SELECT id FROM \"Order\" WHERE id = $1 FOR UPDATE -- \r ; SELECT pg_advisory_lock(1)", id);
+  }
+
   @Post('non-exact-session-advisory')
   async nonExactSessionAdvisory(id: string) {
     await this.prisma.$executeRaw`SELECT pg_advisory_lock(hashtext(${id}))`;
@@ -246,9 +311,46 @@ export class OrdersController {
         entry_at("SELECT pg_advisory_xact_lock(hashtext(${id}))`;").exact,
         "plain pg_advisory_xact_lock outside tx must be exact"
     );
+    assert!(
+        entry_at("SELECT /* lock */ 1, o.id FROM public.\"Order\" o").exact,
+        "plain FOR UPDATE with benign comment and real column on alias must be exact"
+    );
 
     // Non-exact cases (must ALL have exact == false):
     for (label, needle) in [
+        (
+            "comment quote desync in row lock",
+            "SELECT /* ' */ evil_fn(id)",
+        ),
+        (
+            "comment quote desync in advisory lock",
+            "pg_advisory_xact_lock(/* ' */ evil_fn",
+        ),
+        (
+            "comment before paren in row lock",
+            "SELECT evil_fn/* */(id)",
+        ),
+        (
+            "comment before paren in advisory lock",
+            "pg_advisory_xact_lock(evil_fn/* */",
+        ),
+        (
+            "quoted session advisory lock with comment",
+            "SELECT \"pg_advisory_lock\"/* */(1)",
+        ),
+        ("dollar-quoted string desync", "SELECT $$'$$"),
+        ("E-escape string desync", r#"SELECT E'\\'a'"#),
+        ("nested block comment desync", "SELECT /* /* */ id"),
+        (
+            "schema-qualified function sharing built-in name",
+            "my_schema.lower(id)",
+        ),
+        ("SELECT INTO write", "SELECT id INTO order_snapshot"),
+        (
+            "Postgres composite-type field-style function call",
+            "SELECT o.evil_fn FROM \"Order\" o",
+        ),
+        ("bare CR ending line comment", "FOR UPDATE -- \\r"),
         (
             "session advisory lock",
             "SELECT pg_advisory_lock(hashtext(${id}))`;",
@@ -291,10 +393,10 @@ export class OrdersController {
         assert!(!u.exact, "{label} must NOT be marked exact; got {u:?}");
     }
 
-    // Exact count check: only the 3 sound cases are exact.
+    // Exact count check: only the 4 sound cases are exact.
     let exact_count = ir.uncovered.iter().filter(|u| u.exact).count();
     assert_eq!(
-        exact_count, 3,
+        exact_count, 4,
         "unexpected exact entries: {:#?}",
         ir.uncovered
     );

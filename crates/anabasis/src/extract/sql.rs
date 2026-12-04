@@ -61,7 +61,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return;
                 }
                 if self.txs.is_empty() {
-                    if key.is_some() && !self.p.database.may_change(text) {
+                    if key.is_some() && self.p.database.is_exact_lock_outside_tx(text, None) {
                         self.uncover_exact(
                             span,
                             "a lock taken outside any transaction is released when its statement ends: left out",
@@ -109,7 +109,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return;
                 }
                 if self.txs.is_empty() {
-                    if !self.p.database.may_change(text) {
+                    let cols: Vec<&str> = model.fields.iter().map(|f| f.column.as_str()).collect();
+                    if self.p.database.is_exact_lock_outside_tx(text, Some(&cols)) {
                         self.uncover_exact(
                             span,
                             "a lock taken outside any transaction is released when its statement ends: left out",
