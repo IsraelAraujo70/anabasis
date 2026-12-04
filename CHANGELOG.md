@@ -7,6 +7,40 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Exact not-covered omissions for transaction-scoped locks outside transactions (#164)
+
+**Changed**
+
+- Added structural `exact: bool` (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`)
+  to `ir::Uncovered` (`crates/anabasis/src/ir.rs`), marking only pure
+  single-statement transaction-scoped locks (`SELECT pg_advisory_xact_lock(...)`
+  and `SELECT ... FROM [public.]<table> WHERE <unique_col> = $n FOR [NO KEY] UPDATE`)
+  taken on the plain client outside any transaction as `exact: true` via a
+  strict positive Postgres allowlist (`Database::is_exact_lock_outside_tx`,
+  `ExactRowLock`, fail-closed `strict_tokenize`, and cooked tagged-template
+  quasis in `extract/interp/expr.rs`); every other `Uncovered` site stays
+  `exact: false`.
+- Updated `anabasis mutate` (`crates/anabasis/src/mutate/run.rs`),
+  `baseline.rs`, and `check/sarif.rs` to ignore `exact: true` omissions when
+  deciding `not_modeled` and `opaque` (while keeping every non-exact or havoc
+  `Uncovered` entry `not_modeled` before `killed`, including mixed
+  exact-plus-non-exact mutants). Across all 57 corpus fixed twins, all 24
+  exact-lock `unwrap-transaction` mutants move from `not_modeled` to `killed`
+  (`232 -> 256` killed, `34 -> 10` not modeled; score `81.4% -> 82.8%`,
+  covered `84.7% -> 85.9%`).
+- Added unit, integration, and adversarial soundness regression tests in
+  `crates/anabasis/tests/exact_uncovered.rs`, `adapter/postgres.rs`, and
+  `mutate/run.rs`.
+
+**Formats**
+
+- Bumped `ir` JSON format from `17` to `18` and `check` report JSON format
+  from `11` to `12` (`docs/formats.md`, `docs/ir.md`, pinned in
+  `crates/anabasis/tests/fixtures/formats/{ir-v18,check-v12}.keys`):
+  `uncovered[]` entries may now include `"exact": true` (omitted when
+  `false`). `mutate` (v2), `conform` (v1), `watch` (v4), SARIF, and baseline
+  (v1) are unchanged.
+
 ### Hand-written `.tla` refinement scoring in `anabasis mutate` (#165)
 
 **Added**
