@@ -4,7 +4,8 @@ anabasis checks concurrency in TypeScript backends with TLA+ and a model
 checker of its own, written in Rust and kept in this repository
 (`crates/everystate`). It goes in four lines, in this order of priority.
 Each line is a milestone on GitHub and ends with an automated check or a
-measured result. Line 2 started first and is under way; line 1 is next.
+measured result. Lines 1–3 and hand-written `.tla` refinement checking
+([#25][#25]) ship in `1.0.0`; line 4 (Spec creator) is the post-1.0 line.
 
 | Line | What it gives | Milestone |
 |---|---|---|
@@ -20,15 +21,33 @@ Prisma + Postgres. The decision and why are in the
 
 ## Where it stands
 
-`anabasis check` reads a NestJS + Prisma + Postgres backend, builds a TLA+
-model per entity and checks the five built-in promises and the project's
-own promises on it. The latest release is 0.7.2; on `main` the checker is
-built in and no separate everystate install is needed ([#134][#134]).
-Hand-written specs do not run on it yet: that is line 1. TLC stays the
-reference: the
-test suite runs every corpus model on both and requires the same verdicts
-and state counts. How the model works is in [`model.md`](model.md), the IR
-in [`ir.md`](ir.md), the output formats in [`formats.md`](formats.md).
+Release `1.0.0` ships the built-in Rust model checker (`crates/everystate`,
+no separate everystate or JVM install, [#134][#134]) across the first three
+product lines plus refinement checking against hand-written `.tla` specs:
+
+- **TLA+ runtime (`anabasis tla`)**: runs hand-written `.tla` + `.cfg` specs
+  with TLC flags, output, and exit statuses (133/149 `tlaplus/Examples`
+  agree with TLC, 16 refused by name, 0 differ; 0 known differences;
+  [`tla-parity.md`](tla-parity.md)).
+- **Bug hunter (`anabasis check`, `watch`, `conform`)**: reads a NestJS +
+  Prisma + Postgres backend (or generic exported entry points via
+  `[entry_points] mode = "generic"` and the
+  [data-access table](data-access-table.md)), builds a TLA+ model per
+  entity, and checks the five built-in promises, user promises in
+  `anabasis.promises.ts`, and hand-written `.tla` refinements declared under
+  `[[refinements]]` ([#25][#25], [`refinement.md`](refinement.md)).
+- **Stryker for TLA+ (`anabasis mutate`)**: plants concurrency bugs across
+  10 table-driven operators in memory and scores built-in promises, user
+  promises, and hand-written `.tla` refinements ([#147][#147], [#164][#164],
+  [#165][#165], [`stryker.md`](stryker.md)).
+- **Spec creator (post-1.0, long term)**: remaining extractor precision,
+  scale, and future backend/liveness work stays under line 4 and the
+  [Later][m5] milestone.
+
+TLC stays the reference: the test suite runs every corpus model on both and
+requires the same verdicts and state counts. How the model works is in
+[`model.md`](model.md), the IR in [`ir.md`](ir.md), and the output formats
+in [`formats.md`](formats.md).
 
 ## 1. TLA+ runtime (v0.9)
 

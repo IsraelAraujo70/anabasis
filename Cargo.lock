@@ -48,7 +48,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "anabasis"
-version = "0.7.2"
+version = "1.0.0"
 dependencies = [
  "anabasis-corpus",
  "anabasis-everystate",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "anabasis-corpus"
-version = "0.7.2"
+version = "1.0.0"
 dependencies = [
  "serde",
  "toml",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "anabasis-everystate"
-version = "0.7.2"
+version = "1.0.0"
 
 [[package]]
 name = "anstream"
