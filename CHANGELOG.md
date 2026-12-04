@@ -7,6 +7,33 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Plain catch leading catch place (#117)
+
+**Fixed**
+
+- Aligned the plain catch form of `route` in `crates/anabasis/src/extract/ops.rs`
+  with #115's `once` form by emitting a leading catch place in `Router::body`
+  before any leading `If`, `ForEach`, or `Block` in a `try` body (skipping
+  redundant wrapping only on a leading `Throw`, an existing `is_place`, or a
+  plain-rollback `Tx`), closing the soundness bug where a catch write inside a
+  row-locked transaction falsely passed `transition-is-guarded` when throwing
+  code preceded a leading status `if`.
+- Ensured every non-plain-rollback `Tx` (one containing a `Havoc`, such as a
+  halting `CountHavoc`) gets a preceding catch place inside `Router::block`,
+  tightened `is_place` / `is_plain_rollback` to match `(site.at, site.via)`,
+  accounted for leading and havoc-`Tx` places in `exceeds_inline_places`, and
+  raised `MAX_INLINE_CATCH_PLACES` from `4` to `5` so corpus case
+  `99-order-consumer-catch` stays inline with its added leading catch place
+  (updating `corpus/cases/99-order-consumer-catch/{buggy,fixed}/expected-ir.json`
+  with unchanged verdicts and exact `everystate == TLC` parity).
+- Added unit tests in `crates/anabasis/src/extract/ops.rs` and end-to-end
+  `everystate == TLC` regression tests in `crates/anabasis/tests/plain_catch.rs`.
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Framework-mode class taint and detached summary isolation (#205)
 
 **Fixed**

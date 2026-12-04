@@ -544,6 +544,19 @@ the follow-ups of shipped work.
   `65-order-filter-status-write` passing on `everystate`, TLC 1.7.4, and real
   Postgres + M5 conformance). Remaining scope: ordinary-method `this` scoping
   stays tracked in [#130][#130].
+- *Leading catch place in the plain catch form (done in the PR that closes
+  [#117][#117]).* Aligns the inline plain catch form of `route` in
+  `extract/ops.rs` with #115's `once` form by moving leading catch-place
+  insertion into `Router::body` (covering leading `If`, `ForEach`, and `Block`
+  while avoiding redundant wrapping on leading `Throw` or plain-rollback `Tx`),
+  ensuring a pre-transaction catch place before every havoc-bearing `Tx`
+  rollback (including `CountHavoc`), updating `exceeds_inline_places` and
+  raising `MAX_INLINE_CATCH_PLACES` (`4 -> 5`) so corpus case
+  `99-order-consumer-catch` stays inline with its added leading catch place,
+  and verifying all corpus verdicts with exact `everystate == TLC` parity,
+  `tests/plain_catch.rs`, compiling mutation proof (`rc=101`), and a
+  clean-context adversarial soundness review (Gemini 4 Neon, `Verdict: SOUND`).
+  No IR (`18`) or check report (`12`) version bump.
 
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:
@@ -750,6 +763,7 @@ request.
 [#114]: https://github.com/IsraelAraujo70/anabasis/pull/114
 [#115]: https://github.com/IsraelAraujo70/anabasis/issues/115
 [#116]: https://github.com/IsraelAraujo70/anabasis/issues/116
+[#117]: https://github.com/IsraelAraujo70/anabasis/issues/117
 [#118]: https://github.com/IsraelAraujo70/anabasis/pull/118
 [#119]: https://github.com/IsraelAraujo70/anabasis/pull/119
 [#120]: https://github.com/IsraelAraujo70/anabasis/issues/120
