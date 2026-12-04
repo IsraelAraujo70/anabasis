@@ -7,6 +7,37 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Framework-mode class taint and detached summary isolation (#205)
+
+**Fixed**
+
+- Scoped `Value::Class` constructor taint to detached write-summary passes
+  (`include_classes_in_ctx`) while keeping static-DB classes
+  (`class_static_reaches_db_inner`), inline `ClassExpression`s (including
+  factory-returned ones), `new <callee>(...)` scans, and process-local
+  class-bearing containers (`process_db.class_containers`) sound outside
+  detached summaries, so NestJS framework-mode (`mode = "framework"`) module
+  metadata, dynamic `@Module` `forRoot()` factories, decorators, and DI
+  provider helpers no longer poison global `shared_db.any_prop` /
+  `shared_db.props` or emit spurious havoc/uncovered on unrelated controllers
+  and pure DTOs.
+- Isolated `shared_db` and rolled back temporary Pass 1 taint/summary/module
+  caches (`fn_taint`, `class_taint`, `class_taint_with_classes`,
+  `class_static_taint`, `summary_module_values`, `summaries`) during detached
+  `void` write-summary runs (`summary.rs`), promoting only genuine non-class DB
+  writes to shared state, caller arguments, escaped mutables, and dynamic
+  `this.<field>` writes via a second probe pass (`summary_shared_probe`).
+- Added regression suite `crates/anabasis/tests/framework_class_taint.rs`
+  covering NestJS DI metadata/dynamic modules, unrelated controller/DTO
+  cleanliness, detached summary shared-DB propagation, wrapped/factory
+  `ClassExpression`s, static/instance DB class dispatch, and compiling mutation
+  proofs.
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Stateful havoc-only process equivalence reduction (#61)
 
 **Changed**

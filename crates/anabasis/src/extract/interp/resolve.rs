@@ -223,8 +223,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if summarizing && self.summary_arg_globals.contains(&key) {
             return Value::SummaryArg;
         }
+        let class_ctx = self.include_classes_in_ctx();
         let is_import = self.p.files[file].imports.contains_key(&symbol);
-        if summarizing {
+        if self.summary_shared_probe {
+            // Recompute without class taint so non-class DB module initializers
+            // are seen without reading or poisoning either cache (#205).
+        } else if class_ctx {
             if !is_import && let Some(v) = self.summary_module_values.get(&key) {
                 return v.clone();
             }
@@ -236,16 +240,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let value = self.compute_module_value(file, symbol);
         self.module_pending.remove(&key);
-        if summarizing {
-            if !is_import {
-                self.summary_module_values.insert(key, value.clone());
+        if !self.summary_shared_probe {
+            if class_ctx {
+                if !is_import {
+                    self.summary_module_values.insert(key, value.clone());
+                }
+            } else {
+                self.module_values.insert(key, value.clone());
             }
-        } else {
-            self.module_values.insert(key, value.clone());
         }
         value
     }
-    fn module_exports_reach_db_or_class(
+    fn module_exports_reach_db_in_ctx(
         &mut self,
         file: FileId,
         visited: &mut std::collections::HashSet<FileId>,
@@ -256,7 +262,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let export_names: Vec<String> = self.p.files[file].exports.keys().cloned().collect();
         for name in export_names {
             let v = self.export_value(file, &name, 0);
-            if self.value_reaches_db_or_class(&v) {
+            if self.value_reaches_db_in_ctx(&v) {
                 return true;
             }
         }
@@ -264,7 +270,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for spec in stars {
             match self.p.resolve(file, &spec) {
                 Some(target) => {
-                    if self.module_exports_reach_db_or_class(target, visited) {
+                    if self.module_exports_reach_db_in_ctx(target, visited) {
                         return true;
                     }
                 }
@@ -283,7 +289,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(name) => self.export_value(target, name, 0),
                     None => {
                         if !self.summarizing.is_empty()
-                            && self.module_exports_reach_db_or_class(
+                            && self.module_exports_reach_db_in_ctx(
                                 target,
                                 &mut std::collections::HashSet::new(),
                             )
@@ -361,7 +367,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             breakables: Vec::new(),
                             home: None,
                         });
-                        let reaches = self.expr_reaches_db_or_class(init, false);
+                        let reaches = self.expr_reaches_db_in_ctx(init, false);
                         self.frames.pop();
                         if reaches {
                             Value::Reaching(Rc::new(Vec::new()))

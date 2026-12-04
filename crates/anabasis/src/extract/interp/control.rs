@@ -156,7 +156,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     has_status,
                     nums,
                 })),
-                None if self.value_reaches_db_or_class(&source) => {
+                None if self.value_reaches_db_in_ctx(&source) => {
                     Value::Reaching(Rc::new(vec![source]))
                 }
                 None if self.has_summary_arg(&source) => Value::SummaryArg,
@@ -221,14 +221,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             );
             return;
         }
-        let summarizing = !self.summarizing.is_empty();
-        let stmt_db = |ex: &mut Self, s: &'a Statement<'a>| {
-            if summarizing {
-                ex.stmt_reaches_db_or_class(s, false)
-            } else {
-                ex.stmt_reaches_db(s, false)
-            }
-        };
+        let stmt_db = |ex: &mut Self, s: &'a Statement<'a>| ex.stmt_reaches_db_in_ctx(s, false);
         let handler_db = t
             .handler
             .as_ref()

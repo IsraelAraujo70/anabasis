@@ -12,13 +12,13 @@ use super::Extractor;
 use crate::check::report::CallCounts;
 use crate::project::FileId;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Callees {
     /// By file and span: `a().b()` and `a()` start at the same place.
     sites: BTreeMap<(FileId, u32, u32), Site>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Site {
     targets: BTreeSet<usize>,
     havoc: bool,

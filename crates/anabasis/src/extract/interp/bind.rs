@@ -63,7 +63,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                             }
                                             m
                                         }
-                                        other if self.value_reaches_db_or_class(other) => {
+                                        other if self.value_reaches_db_in_ctx(other) => {
                                             Value::Reaching(Rc::new(vec![other.clone()]))
                                         }
                                         other => {
@@ -97,7 +97,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         (Value::Object(o), Some(taken)) => {
                             Value::Object(Rc::new(o.without(&taken)))
                         }
-                        (_, _) if self.value_reaches_db_or_class(&value) => {
+                        (_, _) if self.value_reaches_db_in_ctx(&value) => {
                             Value::Reaching(Rc::new(vec![value.clone()]))
                         }
                         (Value::Mutable(id), _) => Value::Mutable(*id),
@@ -122,7 +122,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         reaching @ Value::Reaching(_) => reaching.clone(),
                         Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
                         Value::OneOf(alts) => self.unsure(alts),
-                        other if self.value_reaches_db_or_class(other) => {
+                        other if self.value_reaches_db_in_ctx(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
                         other if self.has_summary_arg(other) => Value::SummaryArg,
@@ -139,7 +139,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         Value::SummaryArg => Value::SummaryArg,
                         Value::Mutable(id) => self.mutable_member(*id, None),
-                        other if self.value_reaches_db_or_class(other) => {
+                        other if self.value_reaches_db_in_ctx(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
                         other if self.has_summary_arg(other) => Value::SummaryArg,
@@ -215,7 +215,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             None => {
                                 let mut alts = alts;
                                 alts.push(taken);
-                                if alts.iter().any(|a| self.value_reaches_db_or_class(a)) {
+                                if alts.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
                                     Value::Reaching(Rc::new(alts))
                                 } else if alts.iter().any(|a| self.has_summary_arg(a)) {
                                     Value::SummaryArg
@@ -225,7 +225,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                         }
                     }
-                    other if self.value_reaches_db_or_class(&taken) => self.merge(taken, other),
+                    other if self.value_reaches_db_in_ctx(&taken) => self.merge(taken, other),
                     other => {
                         let has_arg = self.has_summary_arg(&taken) || self.has_summary_arg(&other);
                         if let Some(m) = self.merge_mutables(&taken, &other) {
@@ -253,7 +253,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// Masks `value` as unknown, keeping it as `Reaching` if it may reach the database.
     pub(super) fn reaching_or_unknown(&mut self, value: Value<'a>) -> Value<'a> {
-        if self.value_reaches_db_or_class(&value) {
+        if self.value_reaches_db_in_ctx(&value) {
             Value::Reaching(Rc::new(vec![value]))
         } else {
             Value::Unknown
@@ -270,8 +270,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Value<'a> {
         if self.is_mutated(file, symbol) {
             self.make_dirty(&value);
-            if self.value_reaches_db_or_class(&value) || self.assigned_values_reach_db(file, symbol)
-            {
+            if self.value_reaches_db_in_ctx(&value) || self.assigned_values_reach_db(file, symbol) {
                 return Value::Reaching(Rc::new(vec![value]));
             }
             if self.has_summary_arg(&value) {
@@ -298,12 +297,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         if unstable {
             self.make_dirty(&value);
-            if self.value_reaches_db_or_class(&value) {
+            if self.value_reaches_db_in_ctx(&value) {
                 return Value::Reaching(Rc::new(vec![value]));
             }
             let id = self.fresh_mutable(file, symbol);
             if self.value_has_sql(&value) {
                 self.process_db.sql_containers.insert(id);
+            }
+            if self.value_reaches_db_or_class(&value) {
+                self.taint_class_mutable(id);
             }
             if self.has_summary_arg(&value) {
                 self.taint_summary_arg_mutable(id);
@@ -330,7 +332,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         id
     }
-    fn link_mutable_pair(&mut self, a: u32, b: u32) {
+    pub(super) fn link_mutable_pair(&mut self, a: u32, b: u32) {
         if a == b {
             return;
         }
@@ -344,6 +346,36 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .entry(b)
             .or_default()
             .push(a);
+        if self.process_db.class_containers.contains(&a) {
+            self.taint_class_mutable(b);
+        } else if self.process_db.class_containers.contains(&b) {
+            self.taint_class_mutable(a);
+        }
+        if !self.summarizing.is_empty() {
+            if self.summary_arg_containers.contains(&a) {
+                self.taint_summary_arg_mutable(b);
+            } else if self.summary_arg_containers.contains(&b) {
+                self.taint_summary_arg_mutable(a);
+            }
+            if self.summary_escaped_mutables.contains(&a) {
+                self.taint_summary_escaped_mutable(b);
+            } else if self.summary_escaped_mutables.contains(&b) {
+                self.taint_summary_escaped_mutable(a);
+            }
+        }
+    }
+    /// Marks `id` and every linked process-local mutable container as holding
+    /// a DB-reaching class constructor without touching `shared_db` (#205).
+    pub(crate) fn taint_class_mutable(&mut self, id: u32) {
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if !self.process_db.class_containers.insert(cur) {
+                continue;
+            }
+            if let Some(peers) = self.process_db.container_links.get(&cur) {
+                stack.extend(peers.iter().copied());
+            }
+        }
     }
     fn link_nested_mutables(&mut self, parent: u32, value: &Value<'a>) {
         let children = collect_mutable_ids_dedup(std::slice::from_ref(value));
@@ -375,21 +407,35 @@ impl<'p, 'a> Extractor<'p, 'a> {
             many => {
                 let merged = self.fresh_id();
                 let mut any_sql = false;
+                let mut any_class = false;
                 let mut any_summary_arg = false;
+                let mut any_summary_escaped = false;
                 for &child in many {
                     if self.process_db.sql_containers.contains(&child) {
                         any_sql = true;
                     }
+                    if self.process_db.class_containers.contains(&child) {
+                        any_class = true;
+                    }
                     if self.summary_arg_containers.contains(&child) {
                         any_summary_arg = true;
+                    }
+                    if self.summary_escaped_mutables.contains(&child) {
+                        any_summary_escaped = true;
                     }
                     self.link_mutable_pair(merged, child);
                 }
                 if any_sql {
                     self.process_db.sql_containers.insert(merged);
                 }
+                if any_class {
+                    self.taint_class_mutable(merged);
+                }
                 if any_summary_arg {
                     self.taint_summary_arg_mutable(merged);
+                }
+                if any_summary_escaped {
+                    self.taint_summary_escaped_mutable(merged);
                 }
                 Some(Value::Mutable(merged))
             }
@@ -501,14 +547,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let mut named_keys: Vec<String> = Vec::new();
                 let mut dynamic_source = false;
                 for src in &args[1..] {
-                    if !self.value_reaches_db_or_class(src) {
+                    if !self.value_reaches_db_in_ctx(src) {
                         continue;
                     }
                     match src {
                         Value::Object(o) if !o.opaque => {
                             let props = o.props.clone();
                             for (k, v) in props {
-                                if self.value_reaches_db_or_class(&v) {
+                                if self.value_reaches_db_in_ctx(&v) {
                                     named_keys.push(k);
                                 }
                             }
@@ -590,6 +636,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     && !matches!(recv, Value::Instance(_) | Value::Class(_))
                 {
                     self.taint_expr_target(obj_expr, recv, db_arg, span);
+                    if !self.summarizing.is_empty() {
+                        self.taint_target_object(recv, None);
+                    }
                 }
                 // Unknown function or aliased writer (`assign(this, { hidden: d })`,
                 // `stash(globalMap, d)`): taint passed instances, classes, and
@@ -639,7 +688,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.shared_db.fields.insert((class.key(), field));
         }
     }
-    fn taint_target_object(&mut self, target: &Value<'a>, keys: Option<&[String]>) {
+    pub(super) fn taint_target_object(&mut self, target: &Value<'a>, keys: Option<&[String]>) {
         match target {
             Value::Instance(inst) => match keys {
                 Some(ks) => {
@@ -669,14 +718,41 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.taint_target_object(alt, keys);
                 }
             }
-            Value::Mutable(_) => match keys {
+            Value::Mutable(id) => {
+                let promote_shared = !self.summarizing.is_empty()
+                    && (self.summary_arg_containers.contains(id)
+                        || self.summary_escaped_mutables.contains(id));
+                match keys {
+                    Some(ks) => {
+                        for k in ks {
+                            self.process_db.written_props.insert(k.clone());
+                            if promote_shared {
+                                self.shared_db.props.insert(k.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        self.process_db.written_any_prop = true;
+                        if promote_shared {
+                            self.shared_db.any_prop = true;
+                        }
+                    }
+                }
+            }
+            Value::Reaching(_) => match keys {
                 Some(ks) => {
                     for k in ks {
                         self.process_db.written_props.insert(k.clone());
+                        if !self.summarizing.is_empty() {
+                            self.shared_db.props.insert(k.clone());
+                        }
                     }
                 }
                 None => {
                     self.process_db.written_any_prop = true;
+                    if !self.summarizing.is_empty() {
+                        self.shared_db.any_prop = true;
+                    }
                 }
             },
             Value::Unknown | Value::SummaryArg | Value::Name(_) | Value::Row(_) => match keys {
@@ -825,7 +901,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 }
                                 m
                             }
-                            other if self.value_reaches_db_or_class(other) => {
+                            other if self.value_reaches_db_in_ctx(other) => {
                                 Value::Reaching(Rc::new(vec![other.clone()]))
                             }
                             other => {
@@ -857,11 +933,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => Value::Unknown,
         }
     }
-    /// Whether `rhs` being assigned may reach the DB, including a NestJS class
-    /// value (directly or in a container) whose methods/fields reach the DB
-    /// (`box.C = class { ... }`, #73 R2 #7a, #131).
+    /// Whether `rhs` being assigned may reach the DB in the current context
+    /// (`ClassExpression`s and static-DB classes are covered by
+    /// `value_reaches_db_inner`, #205).
     fn rhs_reaches_db(&mut self, rhs: &Value<'a>) -> bool {
-        self.value_reaches_db_or_class(rhs)
+        self.value_reaches_db_in_ctx(rhs)
     }
     /// Walks an assignment target so DB-reaching values (and untainted
     /// `Value::Mutable` aliases) written to locals, object properties, array
@@ -977,7 +1053,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                                     }
                                                     m
                                                 }
-                                                other if self.value_reaches_db_or_class(other) => {
+                                                other if self.value_reaches_db_in_ctx(other) => {
                                                     Value::Reaching(Rc::new(vec![other.clone()]))
                                                 }
                                                 other => {
@@ -1016,7 +1092,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         reaching @ Value::Reaching(_) => reaching.clone(),
                         Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
                         Value::OneOf(alts) => self.unsure(alts),
-                        other if self.value_reaches_db_or_class(other) => {
+                        other if self.value_reaches_db_in_ctx(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
                         other if self.has_summary_arg(other) => Value::SummaryArg,
@@ -1033,7 +1109,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         Value::SummaryArg => Value::SummaryArg,
                         Value::Mutable(id) => self.mutable_member(*id, None),
-                        other if self.value_reaches_db_or_class(other) => {
+                        other if self.value_reaches_db_in_ctx(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
                         other if self.has_summary_arg(other) => Value::SummaryArg,
@@ -1205,9 +1281,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 _ => {}
             }
         }
+        if self.value_reaches_db_or_class(rhs) {
+            for id in collect_mutable_ids_dedup(std::slice::from_ref(obj)) {
+                self.taint_class_mutable(id);
+            }
+        }
         let ids = collect_mutable_ids_dedup(std::slice::from_ref(rhs));
         if ids.is_empty() {
             return;
+        }
+        if !self.summarizing.is_empty() && self.has_summary_arg(obj) {
+            for &id in &ids {
+                self.taint_summary_arg_mutable(id);
+            }
         }
         match obj {
             Value::Mutable(lhs_id) => {
@@ -1347,12 +1433,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match obj {
             Value::Mutable(id) => {
                 self.taint_mutable(*id, rhs);
+                let promote_shared = !self.summarizing.is_empty()
+                    && (self.summary_arg_containers.contains(id)
+                        || self.summary_escaped_mutables.contains(id));
                 match prop {
                     Some(key) => {
                         self.process_db.written_props.insert(key.to_owned());
+                        if promote_shared {
+                            self.shared_db.props.insert(key.to_owned());
+                        }
                     }
                     None => {
                         self.process_db.written_any_prop = true;
+                        if promote_shared {
+                            self.shared_db.any_prop = true;
+                        }
                     }
                 }
             }
@@ -1408,12 +1503,41 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let file = self.file();
                     if let Some(sym) = self.symbol_of(file, root_id) {
                         let scoping = self.p.files[file].semantic.scoping();
-                        if scoping.symbol_scope_id(sym) == scoping.root_scope_id()
-                            && self.p.files[file].imports.get(&sym).is_some_and(|imp| {
-                                matches!(imp.name, crate::project::ImportName::Namespace)
-                            })
-                            && !self.record_namespace_member_write(file, sym, object_expr)
+                        if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
+                            let is_untracked_ns =
+                                self.p.files[file].imports.get(&sym).is_some_and(|imp| {
+                                    matches!(imp.name, crate::project::ImportName::Namespace)
+                                }) && !self.record_namespace_member_write(file, sym, object_expr);
+                            let is_summary_unknown = !self.summarizing.is_empty()
+                                && matches!(
+                                    obj,
+                                    Value::Unknown | Value::Reaching(_) | Value::SummaryArg
+                                );
+                            if is_untracked_ns || is_summary_unknown {
+                                match prop {
+                                    Some(key) => {
+                                        self.shared_db.props.insert(key.to_owned());
+                                    }
+                                    None => {
+                                        self.shared_db.any_prop = true;
+                                    }
+                                }
+                            }
+                        } else if !self.summarizing.is_empty()
+                            && matches!(
+                                obj,
+                                Value::SummaryArg
+                                    | Value::Unknown
+                                    | Value::Name(_)
+                                    | Value::Row(_)
+                                    | Value::Reaching(_)
+                            )
                         {
+                            // Inside a detached summary, writing a DB handle onto a
+                            // property of a caller argument (`SummaryArg`), a binding
+                            // already overwritten with `Value::Reaching(_)`, or an
+                            // untracked local object may be observed by the caller or
+                            // other runs (#73 R2 #5, #205).
                             match prop {
                                 Some(key) => {
                                     self.shared_db.props.insert(key.to_owned());
@@ -1426,8 +1550,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 } else if let Some((class, field)) = self.root_this_field(object_expr) {
                     self.shared_db.fields.insert((class.key(), field));
-                    if let Some(key) = prop {
-                        self.shared_db.props.insert(key.to_owned());
+                    match prop {
+                        Some(key) => {
+                            self.shared_db.props.insert(key.to_owned());
+                        }
+                        None if !self.summarizing.is_empty() => {
+                            self.shared_db.any_prop = true;
+                        }
+                        None => {}
                     }
                 } else {
                     match prop {
@@ -1849,7 +1979,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .collect();
         rights
             .into_iter()
-            .any(|e| self.expr_reaches_db_or_class(e, false))
+            .any(|e| self.expr_reaches_db_in_ctx(e, false))
     }
     pub(super) fn bind_function_decl(&mut self, f: &'a Function<'a>) {
         let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
@@ -2145,7 +2275,7 @@ pub(super) fn has_default(pattern: &BindingPattern<'_>) -> bool {
     }
 }
 
-fn collect_mutable_ids_dedup(values: &[Value<'_>]) -> Vec<u32> {
+pub(super) fn collect_mutable_ids_dedup(values: &[Value<'_>]) -> Vec<u32> {
     let mut ids = Vec::new();
     let mut visited = HashSet::new();
     for v in values {
