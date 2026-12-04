@@ -664,7 +664,7 @@ function and method that reaches the database ([generic](#generic-entry-points))
 | `kind` | Meaning | Fields |
 |---|---|---|
 | `http` | a request | `route`: `"POST /orders/:id/ship"` |
-| `message` | a message or job delivered from outside | `channel` (a topic, a pattern, a queue); `transport` (`kafka`, `bullmq`), left out when the framework does not say |
+| `message` | a message or job delivered from outside | `channel` (a topic, a pattern, a queue, or a configured decorator's argument/method name); `transport` (`kafka`, `bullmq`, or the configured decorator name), left out when the framework does not say |
 | `cron` | a schedule | `schedule`: the expression, or the name of a constant for it |
 | `exported` | generic mode: an exported function, or a method of an exported class, that reaches the database; what calls it is unknown | none |
 
@@ -1048,6 +1048,7 @@ resolution code reads from that table and names no framework itself.
 | the same on another transport | `message` with no `transport`, `channel`: the pattern |
 | `@Processor(queue)` (`@nestjs/bullmq`, `@nestjs/bull`) and its `process` method | `message`, `transport`: `bullmq`, `channel`: the queue |
 | `@Cron(expression)` | `cron`, `schedule`: the expression, or the `CronExpression` member |
+| any named-imported method decorator listed in `[entry_points] decorators` (`anabasis.toml`, #59) | `message`, `transport`: the decorator name, `channel`: its string/`{ name }` argument, first argument text, or method name |
 
 Services injected by class are inlined like any helper. Dependency
 injection follows the `@Module` graph: a class the container builds in a
@@ -1083,8 +1084,12 @@ barrel's `export *` included), a module class with a static method or a
 parent class (it can build dynamic modules). A token imported from a package (`APP_GUARD`) is a token like any
 other, and dynamic modules of packages (`ConfigModule.forRoot()`) are
 assumed not to bind the project's own tokens. Methods with other
-decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks
-(`onModuleInit`, `onApplicationBootstrap`, `onModuleDestroy`,
+decorators (`@OnEvent`, `@Interval`, `@Process`, ...) are not entry points
+unless their imported name is listed under `[entry_points] decorators` in
+`anabasis.toml` (plain identifier names without `@`, no duplicates; built-in
+NestJS decorators take precedence on collisions, and unimported, default-,
+namespace-member, or field decorators stay fail-closed in `uncovered`).
+Lifecycle hooks (`onModuleInit`, `onApplicationBootstrap`, `onModuleDestroy`,
 `beforeApplicationShutdown`, `onApplicationShutdown`) are not entry points:
 the database work they reach is `uncovered`.
 

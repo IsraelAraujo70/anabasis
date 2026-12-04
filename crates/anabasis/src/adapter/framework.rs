@@ -7,6 +7,7 @@
 //! itself.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use oxc_ast::ast::{Argument, ArrayExpressionElement, Expression, ObjectPropertyKind};
 use oxc_span::GetSpan;
@@ -15,7 +16,7 @@ use super::{
     Decorator, Injection, Module, ModuleDecl, ModuleGraph, Provide, ProvideDecl, ProviderDecl,
     Providers, Token,
 };
-use crate::config::EntryPointMode;
+use crate::config::{EntryPointMode, EntryPointsConfig};
 use crate::ir::Trigger;
 
 /// Plain data describing a decorator-based framework's entry points and
@@ -122,8 +123,9 @@ impl DiTable {
 /// | `@Cron(expression)` | `cron`, `schedule`: the expression, or the `CronExpression` member |
 ///
 /// Lifecycle hooks and methods with other decorators (`@OnEvent`,
-/// `@Interval`, ...) are not entry points: the extractor lists the database
-/// work they reach as `uncovered`.
+/// `@Interval`, ...) are not entry points unless their decorator name is listed
+/// under `[entry_points] decorators` in `anabasis.toml`; otherwise the
+/// extractor lists the database work they reach as `uncovered`.
 ///
 /// Dependency injection: `@Module({ providers, imports, exports,
 /// controllers })` (and `@Global()`) is the graph, `@Inject(TOKEN)` names a
@@ -197,7 +199,7 @@ static NESTJS: FrameworkTable = FrameworkTable {
     },
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Framework {
     table: &'static FrameworkTable,
     /// Some file contains `table.messages.transport_marker`.
@@ -205,17 +207,24 @@ pub struct Framework {
     /// `[entry_points] mode = "generic"`: exported functions and methods of
     /// exported classes that reach the database are entry points too.
     generic: bool,
+    /// Extra named-imported method decorator names configured under
+    /// `[entry_points] decorators` (#59).
+    extra_decorators: Arc<[String]>,
 }
 
 impl Framework {
-    /// The framework layer for a project whose sources are `texts`, with
-    /// generic entry points enabled when `mode` is [`EntryPointMode::Generic`].
-    pub fn new<'t>(mut texts: impl Iterator<Item = &'t str>, mode: EntryPointMode) -> Framework {
+    /// The framework layer for a project whose sources are `texts`, with the
+    /// `[entry_points]` configuration (`mode` and extra `decorators`).
+    pub fn new<'t>(
+        mut texts: impl Iterator<Item = &'t str>,
+        entry_points: &EntryPointsConfig,
+    ) -> Framework {
         let table = &NESTJS;
         Framework {
             table,
             detected_transport: texts.any(|t| t.contains(table.messages.transport_marker)),
-            generic: mode == EntryPointMode::Generic,
+            generic: entry_points.mode == EntryPointMode::Generic,
+            extra_decorators: Arc::from(entry_points.decorators.as_slice()),
         }
     }
 }
@@ -240,6 +249,19 @@ impl Framework {
         name: &str,
         method: &[Decorator],
     ) -> Option<Trigger> {
+        self.trigger_with_source(class, name, method)
+            .map(|(t, _)| t)
+    }
+
+    /// Like [`Framework::trigger`], and also reports whether the trigger came
+    /// from a configured `[entry_points] decorators` entry (`true`) rather than
+    /// a built-in framework decorator (`false`).
+    pub(crate) fn trigger_with_source(
+        &self,
+        class: &[Decorator],
+        name: &str,
+        method: &[Decorator],
+    ) -> Option<(Trigger, bool)> {
         let t = self.table;
         let controller = find(class, &[t.http.package], t.http.controller)
             .map(|d| route_prefix(d.args, t.http.path_key, t.name_key));
@@ -250,9 +272,12 @@ impl Framework {
             {
                 let path = first_string(dec.args, t.name_key).unwrap_or_default();
                 let route = join_route(controller.as_deref().unwrap_or_default(), &path);
-                return Some(Trigger::Http {
-                    route: format!("{verb} {route}"),
-                });
+                return Some((
+                    Trigger::Http {
+                        route: format!("{verb} {route}"),
+                    },
+                    false,
+                ));
             }
             if dec.package == t.messages.package
                 && t.messages.decorators.contains(&dec.name.as_str())
@@ -263,12 +288,15 @@ impl Framework {
                         .map(|a| span_text(dec.source, a.span()).to_owned())
                         .unwrap_or_default()
                 });
-                return Some(Trigger::Message {
-                    transport: self
-                        .detected_transport
-                        .then(|| t.messages.transport.to_owned()),
-                    channel: pattern,
-                });
+                return Some((
+                    Trigger::Message {
+                        transport: self
+                            .detected_transport
+                            .then(|| t.messages.transport.to_owned()),
+                        channel: pattern,
+                    },
+                    false,
+                ));
             }
             if dec.package == t.cron.package && dec.name == t.cron.decorator {
                 let schedule = match dec.args.first() {
@@ -281,7 +309,7 @@ impl Framework {
                     Some(other) => span_text(dec.source, other.span()).to_owned(),
                     None => String::new(),
                 };
-                return Some(Trigger::Cron { schedule });
+                return Some((Trigger::Cron { schedule }, false));
             }
         }
         // A queue named by something other than a literal (a constant) is
@@ -294,13 +322,35 @@ impl Framework {
                     .unwrap_or_default()
             })
         });
-        match processor {
-            Some(queue) if name == t.queue.method => Some(Trigger::Message {
-                transport: Some(t.queue.transport.to_owned()),
-                channel: queue,
-            }),
-            _ => None,
+        if let Some(queue) = processor
+            && name == t.queue.method
+        {
+            return Some((
+                Trigger::Message {
+                    transport: Some(t.queue.transport.to_owned()),
+                    channel: queue,
+                },
+                false,
+            ));
         }
+        // Configured extra entry-point decorators (`[entry_points] decorators`).
+        // Checked after built-in NestJS decorators so built-in HTTP/Kafka/Cron/
+        // BullMQ triggers keep their exact semantics even on a name collision.
+        if !self.extra_decorators.is_empty() {
+            for dec in method {
+                if self.extra_decorators.iter().any(|d| d == &dec.name) {
+                    let channel = custom_channel(dec.args, dec.source, t.name_key, name, &dec.name);
+                    return Some((
+                        Trigger::Message {
+                            transport: Some(dec.name.clone()),
+                            channel,
+                        },
+                        true,
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// The trigger of an exported function, or of a method of an exported
@@ -321,6 +371,8 @@ impl Framework {
     pub fn entry_points(&self) -> &'static str {
         if self.generic {
             "every exported function or method of an exported class that reaches the database, and what the framework adapter recognizes"
+        } else if !self.extra_decorators.is_empty() {
+            "controller route, Kafka or BullMQ handler, cron, or configured entry decorator"
         } else {
             self.table.entry_points
         }
@@ -762,6 +814,34 @@ fn first_string(args: &[Argument<'_>], name_key: &str) -> Option<String> {
     }
 }
 
+fn custom_channel(
+    args: &[Argument<'_>],
+    source: &str,
+    name_key: &str,
+    method_name: &str,
+    dec_name: &str,
+) -> String {
+    let fallback = || {
+        if method_name.is_empty() {
+            dec_name.to_owned()
+        } else {
+            method_name.to_owned()
+        }
+    };
+    if let Some(s) = first_string(args, name_key) {
+        return if s.trim().is_empty() { fallback() } else { s };
+    }
+    args.first()
+        .map(|a| {
+            span_text(source, a.span())
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(fallback)
+}
+
 fn join_route(prefix: &str, path: &str) -> String {
     let parts: Vec<&str> = [prefix, path]
         .iter()
@@ -833,6 +913,7 @@ mod tests {
             table: &NESTJS,
             detected_transport: false,
             generic: false,
+            extra_decorators: Arc::from([]),
         }
     }
 

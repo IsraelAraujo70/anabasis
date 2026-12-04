@@ -29,8 +29,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use oxc_ast::ast::{
-    Argument, Class, ClassElement, Declaration, Decorator, ExportDefaultDeclarationKind,
-    Expression, MethodDefinition, MethodDefinitionKind, Statement, TSAccessibility, TSType,
+    Argument, BindingPattern, Class, ClassElement, Declaration, Decorator,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, MethodDefinition,
+    MethodDefinitionKind, Statement, TSAccessibility, TSSignature, TSType, TSTypeName,
+    TSTypeOperatorOperator,
 };
 use oxc_semantic::SymbolId;
 use oxc_span::Span;
@@ -447,7 +449,7 @@ pub fn extract(
 ) -> Result<(Ir, CallCounts), miette::Report> {
     let framework = Framework::new(
         project.files.iter().map(|f| f.text),
-        project.config.entry_points.mode,
+        &project.config.entry_points,
     );
     // An `Int` field a promise does not name, but that the filter of a write
     // changing what it names tests, decides that write: it is tracked too,
@@ -459,7 +461,13 @@ pub fn extract(
     let mut shared = SharedDbState::default();
     loop {
         let (ir, wanted, next_shared, counts) = extract_once(
-            project, promises, &extra, &shared, framework, &writes, &classes,
+            project,
+            promises,
+            &extra,
+            &shared,
+            framework.clone(),
+            &writes,
+            &classes,
         )?;
         let mut grew = false;
         for (entity, fields) in wanted {
@@ -598,6 +606,61 @@ fn keep_generic(
     uncovered_after: usize,
 ) -> Option<ir::Process> {
     (reaches || !process.body.is_empty() || uncovered_after > uncovered_before).then_some(process)
+}
+
+fn pattern_has_default(pattern: &BindingPattern<'_>) -> bool {
+    match pattern {
+        BindingPattern::AssignmentPattern(_) => true,
+        BindingPattern::ObjectPattern(p) => {
+            p.properties
+                .iter()
+                .any(|prop| pattern_has_default(&prop.value))
+                || p.rest
+                    .as_ref()
+                    .is_some_and(|r| pattern_has_default(&r.argument))
+        }
+        BindingPattern::ArrayPattern(p) => {
+            p.elements.iter().flatten().any(pattern_has_default)
+                || p.rest
+                    .as_ref()
+                    .is_some_and(|r| pattern_has_default(&r.argument))
+        }
+        BindingPattern::BindingIdentifier(_) => false,
+    }
+}
+
+/// Collects binding identifiers that sit outside any default initializer
+/// (`AssignmentPattern`) and outside any rest element (`...rest`), so only
+/// plain/external-DTO bindings may strip `Value::Reaching([])` to `Value::Name`.
+fn collect_strip_eligible_bindings(pattern: &BindingPattern<'_>, out: &mut HashSet<SymbolId>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            if let Some(sym) = id.symbol_id.get() {
+                out.insert(sym);
+            }
+        }
+        BindingPattern::ObjectPattern(p) => {
+            for prop in &p.properties {
+                collect_strip_eligible_bindings(&prop.value, out);
+            }
+        }
+        BindingPattern::ArrayPattern(p) => {
+            for el in p.elements.iter().flatten() {
+                collect_strip_eligible_bindings(el, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(_) => {}
+    }
+}
+
+fn root_type_ident<'a>(
+    name: &'a TSTypeName<'a>,
+) -> Option<&'a oxc_ast::ast::IdentifierReference<'a>> {
+    match name {
+        TSTypeName::IdentifierReference(id) => Some(id),
+        TSTypeName::QualifiedName(q) => root_type_ident(&q.left),
+        TSTypeName::ThisExpression(_) => None,
+    }
 }
 
 /// What `this` is in a method of an instance of `class` the entry point
@@ -1131,22 +1194,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     continue;
                 }
                 let method_decorators = self.decorators(declaring.file, &method.decorators);
+                let private = method.key.is_private_identifier()
+                    || method.accessibility == Some(TSAccessibility::Private);
                 let framework = if method.r#static {
                     None
                 } else {
                     self.framework
-                        .trigger(&class_decorators, &name, &method_decorators)
+                        .trigger_with_source(&class_decorators, &name, &method_decorators)
                 };
-                if let Some(trigger) = framework {
-                    let process =
-                        self.run_process(class, &class_name, declaring, method, &name, trigger);
+                if let Some((trigger, is_custom_decorator)) = framework {
+                    let generic_callable = is_custom_decorator && exported.is_some() && !private;
+                    let process = self.run_process(
+                        class,
+                        &class_name,
+                        declaring,
+                        method,
+                        &name,
+                        trigger,
+                        is_custom_decorator,
+                        generic_callable,
+                    );
                     processes.push(process);
                     processed.insert((declaring.key(), name.clone()));
                     continue;
                 }
                 // A private method runs only inside the others.
-                let private = method.key.is_private_identifier()
-                    || method.accessibility == Some(TSAccessibility::Private);
                 let Some(trigger) = exported.clone().filter(|_| !private) else {
                     continue;
                 };
@@ -1164,8 +1236,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let typed = self.typed_params(declaring.file, &method.value.params);
                 let reaches = self.generic_reaches_db(&f, &typed);
                 let before = self.uncovered.len();
-                let process =
-                    self.run_process(class, &class_name, declaring, method, &name, trigger);
+                let process = self.run_process(
+                    class,
+                    &class_name,
+                    declaring,
+                    method,
+                    &name,
+                    trigger,
+                    false,
+                    true,
+                );
                 if let Some(process) = keep_generic(reaches, process, before, self.uncovered.len())
                 {
                     processes.push(process);
@@ -1224,6 +1304,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Some((import.specifier.clone(), imported.clone(), args))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_process(
         &mut self,
         class: ClassRef<'a>,
@@ -1232,10 +1313,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         method: &'a MethodDefinition<'a>,
         name: &str,
         trigger: Trigger,
+        custom_decorator: bool,
+        generic_callable: bool,
     ) -> ir::Process {
         let this = this_of(class, method);
-        let typed = if trigger == Trigger::Exported {
+        let generic_params = trigger == Trigger::Exported || generic_callable;
+        let typed = if generic_params {
             self.typed_params(home.file, &method.value.params)
+        } else if custom_decorator {
+            self.custom_decorator_typed_params(home.file, &method.value.params)
         } else {
             HashMap::new()
         };
@@ -1255,13 +1341,254 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let delivery = |ex: &mut Self, params: &[String]| ex.delivery_of(home, method, params);
         let callback = |ex: &mut Self| ex.callback_of(home, method);
-        self.run_entry(
+        self.run_entry_with(
             &entry,
             format!("{class_name}.{name}"),
             trigger,
             &delivery,
             &callback,
+            generic_params,
+            custom_decorator,
         )
+    }
+
+    /// Resolves parameters of a configured custom-decorator method in framework
+    /// mode using a fail-closed positive allowlist: keeps full `typed_params`
+    /// resolution (project classes, DB clients, callables, defaults, rest
+    /// bindings, and unknown/dynamic/complex types as `Value::Reaching`),
+    /// explicitly collapses non-destructured parameters whose type fails the
+    /// allowlist to `Value::Reaching([])`, and only strips `Value::Reaching([])`
+    /// back to `Value::Name` for non-rest, non-default bindings whose type is
+    /// provably plain data or an external-package DTO (e.g. `Stripe.Event`),
+    /// preserving webhook row-id correlation without false passes.
+    fn custom_decorator_typed_params(
+        &mut self,
+        file: FileId,
+        params: &'a FormalParameters<'a>,
+    ) -> HashMap<SymbolId, Value<'a>> {
+        let mut typed = self.typed_params(file, params);
+        let mut strip_eligible = HashSet::new();
+        for param in &params.items {
+            let allow_dto = param.type_annotation.as_deref().is_some_and(|t| {
+                self.is_plain_or_external_dto_type(file, &t.type_annotation, &mut HashSet::new())
+            });
+            if allow_dto && param.initializer.is_none() {
+                collect_strip_eligible_bindings(&param.pattern, &mut strip_eligible);
+            } else if !allow_dto && !matches!(param.pattern, BindingPattern::ObjectPattern(_)) {
+                // Fail closed even when `typed_params` returned `ParamShape::Plain`
+                // for a non-destructured unimplemented interface holding services.
+                for id in param.pattern.get_binding_identifiers() {
+                    if let Some(sym) = id.symbol_id.get() {
+                        typed
+                            .entry(sym)
+                            .or_insert_with(|| Value::Reaching(Rc::new(Vec::new())));
+                    }
+                }
+            }
+        }
+        typed.retain(|sym, v| {
+            !matches!(v, Value::Reaching(alts) if alts.is_empty()) || !strip_eligible.contains(sym)
+        });
+        typed
+    }
+
+    /// Strict positive allowlist: returns `true` only when `ty` is provably
+    /// plain data or an external non-DB package DTO (e.g. `Stripe.Event`).
+    /// Any unrecognized, dynamic, untyped, or code-carrying type returns
+    /// `false` so callers fail closed to `Value::Reaching([])`.
+    fn is_plain_or_external_dto_type(
+        &self,
+        file: FileId,
+        ty: &TSType<'a>,
+        seen: &mut HashSet<(FileId, SymbolId)>,
+    ) -> bool {
+        match ty {
+            TSType::TSStringKeyword(_)
+            | TSType::TSNumberKeyword(_)
+            | TSType::TSBooleanKeyword(_)
+            | TSType::TSBigIntKeyword(_)
+            | TSType::TSNullKeyword(_)
+            | TSType::TSUndefinedKeyword(_)
+            | TSType::TSVoidKeyword(_)
+            | TSType::TSLiteralType(_)
+            | TSType::TSTemplateLiteralType(_) => true,
+            TSType::TSParenthesizedType(p) => {
+                self.is_plain_or_external_dto_type(file, &p.type_annotation, seen)
+            }
+            TSType::TSTypeOperatorType(o) if o.operator == TSTypeOperatorOperator::Readonly => {
+                self.is_plain_or_external_dto_type(file, &o.type_annotation, seen)
+            }
+            TSType::TSArrayType(a) => {
+                self.is_plain_or_external_dto_type(file, &a.element_type, seen)
+            }
+            TSType::TSUnionType(u) => u
+                .types
+                .iter()
+                .all(|t| self.is_plain_or_external_dto_type(file, t, seen)),
+            TSType::TSIntersectionType(i) => i
+                .types
+                .iter()
+                .all(|t| self.is_plain_or_external_dto_type(file, t, seen)),
+            TSType::TSTupleType(t) => t.element_types.iter().all(|el| match el {
+                oxc_ast::ast::TSTupleElement::TSOptionalType(_)
+                | oxc_ast::ast::TSTupleElement::TSRestType(_)
+                | oxc_ast::ast::TSTupleElement::TSNamedTupleMember(_) => false,
+                other => other
+                    .as_ts_type()
+                    .is_some_and(|inner| self.is_plain_or_external_dto_type(file, inner, seen)),
+            }),
+            TSType::TSTypeLiteral(l) => {
+                !l.members.is_empty() && self.signatures_are_plain_or_dto(file, &l.members, seen)
+            }
+            TSType::TSTypeReference(r) => {
+                if let Some(args) = &r.type_arguments
+                    && !args
+                        .params
+                        .iter()
+                        .all(|t| self.is_plain_or_external_dto_type(file, t, seen))
+                {
+                    return false;
+                }
+                let Some(root_id) = root_type_ident(&r.type_name) else {
+                    return false;
+                };
+                if root_id.name == "Function"
+                    || self
+                        .p
+                        .config
+                        .transactions
+                        .ambient
+                        .iter()
+                        .any(|a| a == root_id.name.as_str())
+                {
+                    return false;
+                }
+                let root_sym = self.symbol_of(file, root_id);
+                if matches!(r.type_name, TSTypeName::IdentifierReference(_)) && root_sym.is_none() {
+                    return match root_id.name.as_str() {
+                        "Date" => r.type_arguments.is_none(),
+                        "Array" | "ReadonlyArray" | "Readonly" | "Partial" | "Required"
+                        | "Record" => r.type_arguments.is_some(),
+                        _ => false,
+                    };
+                }
+                if let Some(sym) = root_sym
+                    && let Some(imp) = self.p.files[file].imports.get(&sym)
+                {
+                    if let ImportName::Named(imported) = &imp.name {
+                        if self.p.data.is_client_class(imported)
+                            || self.p.data.table.namespace.import.as_deref() == Some(imported)
+                            || self
+                                .p
+                                .config
+                                .transactions
+                                .ambient
+                                .iter()
+                                .any(|a| a == imported)
+                        {
+                            return false;
+                        }
+                        if self.p.schema.enum_def(imported).is_some()
+                            || self.p.data.table.namespace.enums.as_deref() == Some(imported)
+                        {
+                            return true;
+                        }
+                    }
+                    let is_external_pkg = !imp.specifier.starts_with('.')
+                        && !imp.specifier.starts_with('/')
+                        && self.p.resolve(file, &imp.specifier).is_none()
+                        && imp.specifier != "@prisma/client"
+                        && !imp.specifier.starts_with("@prisma/");
+                    if is_external_pkg {
+                        return true;
+                    }
+                }
+                // Project-local declaration: only plain identifier references
+                // (never project namespace `QualifiedName` like `svc.Service`).
+                let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    return false;
+                };
+                let Some((df, ds)) = self.declaration_through_barrels(file, id) else {
+                    return false;
+                };
+                let sem = &self.p.files[df].semantic;
+                if sem.scoping().symbol_redeclarations(ds).len() > 1 {
+                    return false;
+                }
+                if !seen.insert((df, ds)) {
+                    return true;
+                }
+                match sem.symbol_declaration(ds).kind() {
+                    oxc_ast::AstKind::TSEnumDeclaration(_) => true,
+                    oxc_ast::AstKind::TSTypeAliasDeclaration(a) => {
+                        self.is_plain_or_external_dto_type(df, &a.type_annotation, seen)
+                    }
+                    oxc_ast::AstKind::TSInterfaceDeclaration(i) => {
+                        self.interface_is_plain_or_dto(df, i, seen)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn interface_is_plain_or_dto(
+        &self,
+        file: FileId,
+        iface: &oxc_ast::ast::TSInterfaceDeclaration<'a>,
+        seen: &mut HashSet<(FileId, SymbolId)>,
+    ) -> bool {
+        if iface.body.body.is_empty() && iface.extends.is_empty() {
+            return false;
+        }
+        let bases_ok = iface.extends.iter().all(|h| {
+            if let Some(args) = &h.type_arguments
+                && !args
+                    .params
+                    .iter()
+                    .all(|t| self.is_plain_or_external_dto_type(file, t, seen))
+            {
+                return false;
+            }
+            let TSTypeName::IdentifierReference(base_id) = &h.type_name else {
+                return false;
+            };
+            let Some((bf, bs)) = self.declaration_through_barrels(file, base_id) else {
+                return false;
+            };
+            let sem = &self.p.files[bf].semantic;
+            if sem.scoping().symbol_redeclarations(bs).len() > 1 {
+                return false;
+            }
+            if !seen.insert((bf, bs)) {
+                return true;
+            }
+            match sem.symbol_declaration(bs).kind() {
+                oxc_ast::AstKind::TSInterfaceDeclaration(bi) => {
+                    self.interface_is_plain_or_dto(bf, bi, seen)
+                }
+                oxc_ast::AstKind::TSTypeAliasDeclaration(ba) => {
+                    self.is_plain_or_external_dto_type(bf, &ba.type_annotation, seen)
+                }
+                _ => false,
+            }
+        });
+        bases_ok && self.signatures_are_plain_or_dto(file, &iface.body.body, seen)
+    }
+
+    fn signatures_are_plain_or_dto(
+        &self,
+        file: FileId,
+        members: &[TSSignature<'a>],
+        seen: &mut HashSet<(FileId, SymbolId)>,
+    ) -> bool {
+        members.iter().all(|m| match m {
+            TSSignature::TSPropertySignature(p) => p.type_annotation.as_deref().is_some_and(|t| {
+                self.is_plain_or_external_dto_type(file, &t.type_annotation, seen)
+            }),
+            _ => false,
+        })
     }
 
     fn run_entry(
@@ -1271,6 +1598,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
         trigger: Trigger,
         delivery_of: &dyn Fn(&mut Self, &[String]) -> Option<ir::Delivery>,
         callback_of: &dyn Fn(&mut Self) -> Option<CallbackNames>,
+    ) -> ir::Process {
+        let generic_params = trigger == Trigger::Exported;
+        self.run_entry_with(
+            entry,
+            id,
+            trigger,
+            delivery_of,
+            callback_of,
+            generic_params,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_entry_with(
+        &mut self,
+        entry: &Entry<'a>,
+        id: String,
+        trigger: Trigger,
+        delivery_of: &dyn Fn(&mut Self, &[String]) -> Option<ir::Delivery>,
+        callback_of: &dyn Fn(&mut Self) -> Option<CallbackNames>,
+        generic_params: bool,
+        custom_decorator: bool,
     ) -> ir::Process {
         self.binds.clear();
         self.dirty.clear();
@@ -1342,7 +1692,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .type_annotation
                 .as_deref()
                 .is_some_and(|t| self.is_function_type(entry.file, &t.type_annotation, 0))
-                || (trigger == Trigger::Exported
+                || (custom_decorator
+                    && (pattern_has_default(&rest.rest.argument)
+                        || rest.type_annotation.as_deref().is_none_or(|t| {
+                            !self.is_plain_or_external_dto_type(
+                                entry.file,
+                                &t.type_annotation,
+                                &mut HashSet::new(),
+                            )
+                        })))
+                || (generic_params
                     && rest
                         .type_annotation
                         .as_deref()
@@ -1369,7 +1728,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(cb) = &callback {
             self.callback_outcome = Some(cb.outcome.clone());
         }
-        if trigger == Trigger::Exported {
+        if generic_params || custom_decorator {
             self.eval_entry_param_defaults(entry.params);
         }
         if let Some(body) = entry.body {
