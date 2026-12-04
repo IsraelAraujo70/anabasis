@@ -7,6 +7,59 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+## 1.0.0 - 2026-12-04
+
+First major release: prebuilt binaries on GitHub Releases,
+`cargo install anabasis --locked` (`anabasis-everystate` and `anabasis` on
+crates.io), and `npm install -D anabasis` (with the five
+`@israelaraujo70/anabasis-*` platform packages on npm). Everything below
+this heading down to `0.7.2` is in `1.0.0`.
+
+**Highlights**
+
+- **Built-in TLA+ runtime (`anabasis tla`)**: the model checker
+  (`anabasis-everystate`, vendored from everystate 0.4.6 in
+  `crates/everystate`) is compiled into the `anabasis` binary with no
+  separate install or JVM needed. Runs hand-written `.tla` + `.cfg` specs
+  with TLC flags, output, and exit statuses (133/149 `tlaplus/Examples`
+  agree with TLC, 16 refused by name, 0 differ; every corpus model agrees;
+  0 known differences), embedding 5 TLAPS modules and 15 CommunityModules
+  modules (48 compared native operators), `ALIAS`, `POSTCONDITION`,
+  `TLCGet("level")`, `TLCGet("config")`, safe TLC registers, SANY scope
+  checking, and TLC string-ordering parity.
+- **Bug hunter (`anabasis check`, `watch`, `conform`, SARIF, baselines)**:
+  extracts NestJS + Prisma + Postgres backends (plus framework-agnostic
+  exported entry points via `[entry_points] mode = "generic"` and
+  table-driven data access) into TLA+ models and checks the five built-in
+  status promises alongside user promises (`promise`, `step`, `ever`,
+  `lease`, `provider`/`assume`, `Decimal`, related rows, unique keys,
+  lookup tables, outbox/calls, CEGAR refinement, declared `[scope]`,
+  budgets, and steady-memory `watch`), with DI/callback/function-value call
+  resolution, sound CFG/havoc/DAG/IR reductions, and real-Postgres trace
+  conformance (`anabasis conform`).
+- **Hand-written `.tla` refinement checking (`[[refinements]]`)**: maps
+  extracted entity models to hand-written TLA+ specifications of intent via
+  `INSTANCE ... WITH`, checking `Init => Abs!Init`, `[][Abs!Next]_absVars`,
+  and named invariants/properties with `everystate` == TLC parity and
+  concrete TypeScript counterexample traces across text, JSON, and SARIF
+  ([`docs/refinement.md`](docs/refinement.md)).
+- **Stryker for TLA+ (`anabasis mutate`)**: plants concurrency bugs across
+  10 table-driven mutation operators (`drop-status-guard`,
+  `relax-conditional-update`, `drop-row-lock`, `unwrap-transaction`,
+  `drop-status-check`, `drop-count-check`, `widen-status-list`,
+  `change-lock-key`, `drop-idempotency-marker`, `move-write-after-commit`)
+  in memory without modifying project files, scoring built-in promises,
+  user promises, and hand-written `.tla` refinements with `--min-score`,
+  opt-in per-mutant `tsc --noEmit` (`--typecheck`), cheap `--entity`
+  filtering, over-budget slice skipping, and exact uncovered lock-outside-tx
+  omissions ([`docs/stryker.md`](docs/stryker.md)).
+
+**Formats**
+
+- Output format versions in `1.0.0` ([`docs/formats.md`](docs/formats.md)):
+  `ir` **18**, `check` **12**, `mutate` **2**, `conform` **1**, `watch`
+  **4**, `baseline` **1**, and SARIF 2.1.0.
+
 ### Exact not-covered omissions for transaction-scoped locks outside transactions (#164)
 
 **Changed**

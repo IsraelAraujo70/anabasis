@@ -13,18 +13,23 @@ model checker on it. The answer is either "the promise holds" or "it breaks
 like this", with the sequence of steps pointing at TypeScript files and lines.
 TLA+ is an intermediate format; nobody has to read it.
 
-The model checker is written in Rust and lives in this repository. The
-project goes in four lines, in this order ([roadmap](docs/roadmap.md)):
+The model checker is written in Rust and lives in this repository
+([`crates/everystate`](crates/everystate)). Release 1.0 ships the first
+three lines of the [roadmap](docs/roadmap.md) plus refinement checking
+against hand-written `.tla` specs:
 
-1. **TLA+ runtime** (v0.9): run hand-written specs (`.tla` + `.cfg`) on that
-   checker instead of TLC on the JVM.
-2. **Bug hunter** (v0.8, what `anabasis check` does today): built-in
-   concurrency promises checked on real code in pull requests, with no spec
-   to write.
-3. **Stryker for TLA+** (v0.10), after a cleanup: mutate real code and check
-   that the specs notice.
-4. **Spec creator** (long term): extract models precise enough to replace
-   hand-written specs.
+1. **TLA+ runtime** (`anabasis tla`): run hand-written specs (`.tla` + `.cfg`)
+   on the built-in checker instead of TLC on the JVM, with TLC parity
+   ([`docs/tla-parity.md`](docs/tla-parity.md)).
+2. **Bug hunter** (`anabasis check`): built-in concurrency promises, user
+   promises (`anabasis.promises.ts`), and refinement against hand-written
+   `.tla` specs (`[[refinements]]`, [`docs/refinement.md`](docs/refinement.md))
+   checked on real code in pull requests.
+3. **Stryker for TLA+** (`anabasis mutate`): mutate real TypeScript code
+   and check that built-in promises, user promises, and hand-written `.tla`
+   refinements notice ([`docs/stryker.md`](docs/stryker.md)).
+4. **Spec creator** (post-1.0, long term): extract models precise enough to
+   replace hand-written specs.
 
 It is framework- and ORM-agnostic in direction, with no per-framework
 adapters planned; today it reads NestJS + Prisma + Postgres.
@@ -55,9 +60,9 @@ stops matching what is shown here.
 
 <!-- quickstart:begin -->
 
-**1. Install** anabasis, with the model checker built in. Until the first
-release is tagged and the [Install](#install) commands work, anabasis
-builds from source:
+**1. Install** anabasis, with the model checker built in. Prebuilt binaries
+and packages are under [Install](#install); to build from source and run on
+the repository's sample:
 
 <!-- quickstart: skip CI runs on its own checkout of the repository -->
 ```sh
@@ -184,33 +189,38 @@ A false alarm or a pattern anabasis should understand is worth an
 
 ## Status
 
-`anabasis check` reads a NestJS + Prisma + Postgres backend and checks five
+`anabasis check` reads a NestJS + Prisma + Postgres backend (or generic
+exported entry points via `[entry_points] mode = "generic"`) and checks five
 built-in promises on every status enum
-([definitions](corpus/README.md#the-promises)), plus the promises you write
-about counters, balances and statuses in `anabasis.promises.ts`. Each answer
-comes from a TLA+ model of only the code that can affect the promise
-([how, and why it keeps the contract](docs/model.md)), run on everystate;
-TLC agrees with it on every corpus model. The latest release is 0.7.2
-([GitHub Releases](https://github.com/IsraelAraujo70/anabasis/releases));
-on `main` the checker is built in ([`crates/everystate`](crates/everystate))
-and needs no separate install. `watch` and `check --changed` check again only what changed,
-`conform` checks recorded test runs against the model, and `--format sarif`
-puts violations in GitHub code scanning.
+([definitions](corpus/README.md#the-promises)), user promises about
+counters, balances and statuses in `anabasis.promises.ts`, and hand-written
+`.tla` refinements declared under `[[refinements]]`
+([`docs/refinement.md`](docs/refinement.md)). Each answer comes from a TLA+
+model of only the code that can affect the promise
+([how, and why it keeps the contract](docs/model.md)), run on the built-in
+checker ([`crates/everystate`](crates/everystate), no separate install);
+TLC agrees with it on every corpus model. `watch` and `check --changed`
+check again only what changed, `conform` checks recorded test runs against
+the model, `--format sarif` puts violations in GitHub code scanning, and
+`anabasis mutate` scores promises and hand-written `.tla` refinements
+against concurrency mutations ([`docs/stryker.md`](docs/stryker.md)).
 
-On four public backends ([the field report](docs/field-report.md)) the
-checks did not finish within their budget at first; the work since then
-(v1.x and v0.8 in the [roadmap](docs/roadmap.md#shipped)) is about real
-code: patterns the extractor did not follow, and models too large to check.
-
-Hand-written TLA+ specs run on the same checker with `anabasis tla`, a
-drop-in for TLC in CI ([how](#replacing-tlc-in-ci)). Next: finding bugs on
-real code with no framework adapter (v0.8). What is in
-flight and what shipped is in [`docs/roadmap.md`](docs/roadmap.md); the
-scope, stack, risks and decisions in [`docs/plan.md`](docs/plan.md).
+Release `1.0.0`
+([GitHub Releases](https://github.com/IsraelAraujo70/anabasis/releases))
+ships the built-in checker, `anabasis tla` (a drop-in for TLC in CI,
+[how](#replacing-tlc-in-ci)), `anabasis check` with `[[refinements]]`, and
+`anabasis mutate`. On four public backends
+([the field report](docs/field-report.md)) the checks did not finish within
+their budget at first; the work since then
+([roadmap](docs/roadmap.md#shipped)) addressed real-code extraction patterns
+and state-space scale. Post-1.0 work focuses on Spec creator precision and
+scale ([`docs/roadmap.md`](docs/roadmap.md)); the scope, stack, risks and
+decisions are in [`docs/plan.md`](docs/plan.md).
 
 ## Install
 
-Releases from 0.7.2 on are on npm and crates.io.
+Releases from 0.7.2 on are on npm and crates.io; from 1.0.0 on, the model
+checker is built into the binary with no separate install.
 
 ```sh
 npm install -D anabasis                 # the binary for your platform
@@ -230,7 +240,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # --changed needs the base commit
-      - uses: IsraelAraujo70/anabasis@v0.7.2
+      - uses: IsraelAraujo70/anabasis@v1.0.0
         with:
           project: path/to/project
 ```
@@ -253,7 +263,7 @@ anabasis conform path/to/project trace.jsonl        # every run a test recorded 
 anabasis extract path/to/project                    # the IR, as JSON
 anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
 anabasis tla Spec.tla -config Spec.cfg             # a hand-written TLA+ spec, as TLC runs it
-anabasis mutate path/to/project                     # plant small concurrency bugs; report the ones no promise notices (prototype)
+anabasis mutate path/to/project                     # plant small concurrency bugs; report the ones no promise or refinement notices
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
@@ -488,17 +498,18 @@ jobs:
   tla:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # `tla` is on main and in the next release; until then, from source
-      - run: cargo install --locked --git https://github.com/IsraelAraujo70/anabasis anabasis
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - run: npm install -g anabasis@1.0.0
       - run: anabasis tla specs/Spec.tla -config specs/Spec.cfg -workers auto
 ```
 
 ## Layout
 
 ```text
-crates/anabasis   the CLI, the extractor (`extract`), the model checking (`check`), trace conformance (`conform`) and mutation testing (`mutate`)
+crates/anabasis   the CLI, extractor (`extract`), checker (`check`), TLA+ runner (`tla`), conformance (`conform`) and mutation testing (`mutate`)
+crates/everystate vendored TLA+ model checker (`anabasis-everystate`) compiled into `anabasis`
 crates/corpus     loads the corpus and checks that its expectations point at real code
 npm/              the npm package: a launcher, one package per platform binary
 action.yml        the GitHub Action
@@ -511,7 +522,9 @@ docs/ir.md        the intermediate representation
 docs/formats.md   the output formats, their versions, and the SARIF mapping
 CHANGELOG.md      what changed, milestone by milestone
 docs/model.md     the TLA+ model built from it, and why it keeps the contract
-docs/stryker.md   mutation testing of the promises: the design and the `mutate` prototype
+docs/refinement.md  checking extracted models against hand-written `.tla` specs (`[[refinements]]`)
+docs/tla-parity.md  `anabasis tla` parity evidence and refusal contract against TLC
+docs/stryker.md   mutation testing of promises and refinements (`anabasis mutate`)
 ```
 
 ## Development
