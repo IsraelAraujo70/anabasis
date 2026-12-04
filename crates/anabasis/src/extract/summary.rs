@@ -168,7 +168,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn summary_of(&mut self, func: &Rc<Func<'a>>, key: SummaryKey, span: Span) -> Summary {
-        if let Some(s) = self.summaries.get(&key) {
+        if !self.summary_shared_probe
+            && let Some(s) = self.summaries.get(&key)
+        {
             return s.clone();
         }
         if let Some(i) = self.summarizing.iter().position(|k| *k == key) {
@@ -193,7 +195,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.summarizing.pop();
         // One that read a method still open further out lacks its writes.
         if lowest >= depth {
-            self.summaries.insert(key, summary.clone());
+            if !self.summary_shared_probe {
+                self.summaries.insert(key, summary.clone());
+            }
             self.summary_read = outer_read;
         } else {
             self.summary_read = outer_read.min(lowest);
@@ -226,6 +230,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 home: None,
             }],
         );
+        let saved_shared_db = (!self.summary_shared_probe).then(|| self.shared_db.clone());
+        let saved_summaries = (!self.summary_shared_probe && self.summarizing.len() == 1)
+            .then(|| self.summaries.clone());
         let saved = (
             self.ambient.take(),
             self.ambient_ctx.take(),
@@ -240,6 +247,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.summarize_at.take(),
             std::mem::take(&mut self.process_db),
             std::mem::take(&mut self.summary_arg_containers),
+            std::mem::take(&mut self.summary_escaped_mutables),
             std::mem::take(&mut self.summary_arg_globals),
             std::mem::take(&mut self.summary_arg_fields),
             self.pre_eval_args.take(),
@@ -267,6 +275,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             summarize_at,
             saved_process_db,
             saved_summary_arg_containers,
+            saved_summary_escaped_mutables,
             saved_summary_arg_globals,
             saved_summary_arg_fields,
             saved_pre_eval_args,
@@ -284,23 +293,95 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.tries = tries;
         self.summarize_at = summarize_at;
         self.summary_arg_containers = saved_summary_arg_containers;
+        self.summary_escaped_mutables = saved_summary_escaped_mutables;
         self.summary_arg_globals = saved_summary_arg_globals;
         self.summary_arg_fields = saved_summary_arg_fields;
         self.pre_eval_args = saved_pre_eval_args;
         self.ran_async = saved_ran_async;
         let detached_db = std::mem::replace(&mut self.process_db, saved_process_db);
-        if detached_db.written_any_prop
-            || !detached_db.written_props.is_empty()
-            || !detached_db.containers.is_empty()
-        {
-            self.summary_lost = true;
-            if detached_db.written_any_prop {
-                self.shared_db.any_prop = true;
-            }
-            self.shared_db.props.extend(detached_db.written_props);
-        }
         self.frames = frames;
+        if let Some(saved_shared) = saved_shared_db {
+            let shared_changed = self.shared_db != saved_shared;
+            let detached_wrote = detached_db.written_any_prop
+                || !detached_db.written_props.is_empty()
+                || !detached_db.containers.is_empty();
+            if detached_wrote || shared_changed {
+                self.summary_lost = true;
+            }
+            if self.summarizing.len() == 1 {
+                self.shared_db = saved_shared;
+                if detached_wrote || shared_changed {
+                    // Pass 1 ran under temporary detached `process_db` and/or
+                    // class-tainted `shared_db` mutations; discard taint,
+                    // module-value, and nested-summary caches populated under
+                    // that state before running Pass 2 or returning to other
+                    // entry points (#205).
+                    if let Some(prev_summaries) = saved_summaries {
+                        self.summaries = prev_summaries;
+                    }
+                    self.fn_taint.clear();
+                    self.class_taint.clear();
+                    self.class_taint_with_classes.clear();
+                    self.class_static_taint.clear();
+                    self.summary_module_values.clear();
+                }
+                if shared_changed {
+                    // Only genuine (non-class) DB writes to shared state or
+                    // caller-argument properties propagate into global
+                    // `shared_db`; class-only and process-local mutable writes
+                    // stay confined to this summary's havoc (#205).
+                    self.probe_detached_real_shared(func, span);
+                }
+            }
+        }
         ops
+    }
+
+    /// Re-runs `func` detached without class-constructor taint so only genuine
+    /// DB writes to shared state or caller-argument properties promote into
+    /// global `self.shared_db` (#205).
+    fn probe_detached_real_shared(&mut self, func: &Rc<Func<'a>>, span: Span) {
+        let saved_ents = self.ents.clone();
+        let saved_uncovered = self.uncovered.clone();
+        let saved_visited = self.visited.clone();
+        let saved_callees = self.callees.clone();
+        let saved_marked = self.marked.clone();
+        let saved_dirty = self.dirty.clone();
+        let saved_wanted = self.wanted.clone();
+        let saved_untracked_len = self.untracked_writes.len();
+        let saved_binds_len = self.binds.len();
+        let saved_lost_queues = self.lost_queues.clone();
+        let saved_moved_keys = self.moved_keys.clone();
+        let saved_parent_locks = self.parent_locks.clone();
+        let saved_summary_lost = self.summary_lost;
+        let saved_summary_read = self.summary_read;
+        let saved_clock = self.clock;
+        let saved_after_commit = std::mem::take(&mut self.after_commit);
+
+        self.summary_shared_probe = true;
+        let _ = self.run_detached(func, span);
+        self.summary_shared_probe = false;
+        self.fn_taint.clear();
+        self.class_taint.clear();
+        self.class_taint_with_classes.clear();
+        self.class_static_taint.clear();
+
+        self.ents = saved_ents;
+        self.uncovered = saved_uncovered;
+        self.visited = saved_visited;
+        self.callees = saved_callees;
+        self.marked = saved_marked;
+        self.dirty = saved_dirty;
+        self.wanted = saved_wanted;
+        self.untracked_writes.truncate(saved_untracked_len);
+        self.binds.truncate(saved_binds_len);
+        self.lost_queues = saved_lost_queues;
+        self.moved_keys = saved_moved_keys;
+        self.parent_locks = saved_parent_locks;
+        self.summary_lost = saved_summary_lost;
+        self.summary_read = saved_summary_read;
+        self.clock = saved_clock;
+        self.after_commit = saved_after_commit;
     }
 
     /// Whether `v` is or contains a [`Value::SummaryArg`] or a mutable
@@ -576,7 +657,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             home: None,
                         });
                     }
-                    let reaches = self.expr_reaches_db_or_class(init, false);
+                    let reaches = self.expr_reaches_db_in_ctx(init, false);
                     if df != prev_file {
                         self.frames.pop();
                     }
@@ -604,6 +685,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// Marks `id` and every linked mutable container alias as escaped via an
+    /// external call or constructor inside the current detached summary run so
+    /// later genuine DB writes promote into `shared_db` (#205).
+    pub(crate) fn taint_summary_escaped_mutable(&mut self, id: u32) {
+        if self.summarizing.is_empty() {
+            return;
+        }
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if !self.summary_escaped_mutables.insert(cur) {
+                continue;
+            }
+            if let Some(peers) = self.process_db.container_links.get(&cur) {
+                stack.extend(peers.iter().copied());
+            }
+        }
+    }
+
     /// While a summary is computed: an unfollowed tagged template whose tag is
     /// a project function, derived from an argument, or reaches the database,
     /// or whose interpolated expressions reach the database, makes the summary
@@ -617,11 +716,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         if matches!(tag, Value::Func(_))
             || self.has_summary_arg(tag)
-            || self.value_reaches_db_or_class(tag)
+            || self.value_reaches_db_in_ctx(tag)
             || self.value_has_risky_func(tag)
             || params
                 .iter()
-                .any(|p| self.value_reaches_db_or_class(p) || self.value_has_risky_func(p))
+                .any(|p| self.value_reaches_db_in_ctx(p) || self.value_has_risky_func(p))
         {
             self.summary_lost = true;
         }

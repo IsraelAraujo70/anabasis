@@ -98,6 +98,7 @@ pub(crate) enum PinnedRc<'a> {
 
 /// An entity: a model whose `status` field is typed by an enum, or one a
 /// user promise names.
+#[derive(Clone)]
 pub(crate) struct EntityInfo {
     pub name: String,
     /// Index in `schema.models`.
@@ -235,6 +236,7 @@ pub(crate) struct Extractor<'p, 'a> {
     taint_pinned: Vec<PinnedRc<'a>>,
     class_taint: HashMap<(usize, usize), TaintEntry>,
     class_taint_with_classes: HashMap<(usize, usize), TaintEntry>,
+    class_static_taint: HashMap<usize, TaintEntry>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
     /// The framework layer: entry points and dependency injection.
@@ -355,9 +357,16 @@ pub(crate) struct Extractor<'p, 'a> {
     pub(crate) process_db: ProcessDbState<'a>,
     /// The summary being computed called code it lost track of.
     pub summary_lost: bool,
+    /// True during the non-class shared-write probe pass inside `run_detached`
+    /// so only genuine (non-class) DB writes propagate to `shared_db` (#205).
+    pub(crate) summary_shared_probe: bool,
     /// `Value::Mutable(id)` containers written with a `Value::SummaryArg`
     /// inside the current detached summary run (#131).
     pub(crate) summary_arg_containers: HashSet<u32>,
+    /// `Value::Mutable(id)` containers passed to an external call or `new`
+    /// inside the current detached summary run whose later genuine DB writes
+    /// must promote to `shared_db` (#205).
+    pub(crate) summary_escaped_mutables: HashSet<u32>,
     /// Module-level bindings written with a `Value::SummaryArg` inside the
     /// current detached summary run (#131).
     pub(crate) summary_arg_globals: HashSet<(FileId, SymbolId)>,
@@ -386,6 +395,9 @@ pub(crate) struct SharedDbState {
 #[derive(Default)]
 pub(crate) struct ProcessDbState<'a> {
     pub containers: HashSet<u32>,
+    /// Process-local `Value::Mutable(id)` containers that hold a DB-reaching
+    /// `Value::Class` without poisoning global `shared_db` (#205).
+    pub class_containers: HashSet<u32>,
     /// Mutable container ids that may also carry a dynamic SQL fragment (#100 R2 #1/#2).
     pub sql_containers: HashSet<u32>,
     pub container_links: HashMap<u32, Vec<u32>>,
@@ -952,6 +964,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             taint_pinned: Vec::new(),
             class_taint: HashMap::new(),
             class_taint_with_classes: HashMap::new(),
+            class_static_taint: HashMap::new(),
             marked: HashSet::new(),
             framework,
             writes,
@@ -1000,7 +1013,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             mutable_globals: HashMap::new(),
             process_db: ProcessDbState::default(),
             summary_lost: false,
+            summary_shared_probe: false,
             summary_arg_containers: HashSet::new(),
+            summary_escaped_mutables: HashSet::new(),
             summary_arg_globals: HashSet::new(),
             summary_arg_fields: HashSet::new(),
             pre_eval_args: None,

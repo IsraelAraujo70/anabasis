@@ -127,7 +127,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Statement::ThrowStatement(s) => {
                 let thrown = self.eval(&s.argument);
                 if !self.summarizing.is_empty()
-                    && (self.has_summary_arg(&thrown) || self.value_reaches_db_or_class(&thrown))
+                    && (self.has_summary_arg(&thrown) || self.value_reaches_db_in_ctx(&thrown))
                 {
                     self.summary_lost = true;
                 }
@@ -266,7 +266,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.make_dirty(v);
         }
         let (reaches, refs_arg) = if !self.summarizing.is_empty() {
-            let db = self.stmt_reaches_db_or_class(stmt, true);
+            let db = self.stmt_reaches_db_in_ctx(stmt, true);
             let (lost, refs_arg) = self.stmt_summary_risk(stmt);
             if lost {
                 self.summary_lost = true;

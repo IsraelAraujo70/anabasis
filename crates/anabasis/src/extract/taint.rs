@@ -47,6 +47,38 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.with_taint_memo(|ex| ex.value_reaches_db_inner(v))
     }
 
+    /// Whether `Value::Class` counts as DB-reaching in the current context:
+    /// true during a detached write-summary run (#131), false outside detached
+    /// summaries (keeping NestJS framework-mode class references out of DB
+    /// taint) and during the non-class shared-write probe pass (#205).
+    pub(crate) fn include_classes_in_ctx(&self) -> bool {
+        !self.summarizing.is_empty() && !self.summary_shared_probe
+    }
+
+    pub(crate) fn value_reaches_db_in_ctx(&mut self, v: &Value<'a>) -> bool {
+        if self.include_classes_in_ctx() {
+            self.value_reaches_db_or_class(v)
+        } else {
+            self.value_reaches_db(v)
+        }
+    }
+
+    pub(crate) fn expr_reaches_db_in_ctx(&mut self, e: &'a Expression<'a>, mark: bool) -> bool {
+        if self.include_classes_in_ctx() {
+            self.expr_reaches_db_or_class(e, mark)
+        } else {
+            self.expr_reaches_db(e, mark)
+        }
+    }
+
+    pub(crate) fn stmt_reaches_db_in_ctx(&mut self, stmt: &'a Statement<'a>, mark: bool) -> bool {
+        if self.include_classes_in_ctx() {
+            self.stmt_reaches_db_or_class(stmt, mark)
+        } else {
+            self.stmt_reaches_db(stmt, mark)
+        }
+    }
+
     /// Like [`Self::value_reaches_db`], but also treats any `Value::Class(c)`
     /// (directly, inside a container, or referenced by a closure) whose
     /// static/instance methods or field initializers reach the database as
@@ -167,7 +199,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .any(|av| self.value_has_db_class_inner(av, seen, depth + 1))
             }
             Value::Mutable(id) => {
-                if self.process_db.containers.contains(id) {
+                if self.process_db.containers.contains(id)
+                    || self.process_db.class_containers.contains(id)
+                {
                     return true;
                 }
                 let Some(vals) = self.process_db.container_sites.get(id).cloned() else {
@@ -449,11 +483,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // Generic mode: its static members, and the instances code may
             // build of it. (The framework adapter's metadata names classes
             // as values too: there they are the container's to build.)
+            // Inline `ClassExpression`s and classes whose static members or
+            // static blocks reach the DB still count in framework mode (#205):
+            // NestJS DI metadata only names `ClassDeclaration`s whose DB
+            // access lives behind DI-constructed instances.
             Value::Class(c) => {
                 let c = *c;
                 self.class_field_db_written(c, None, true)
-                    || (self.framework.exported_trigger().is_some()
+                    || ((self.framework.exported_trigger().is_some()
+                        || c.class.r#type == oxc_ast::ast::ClassType::ClassExpression)
                         && self.class_reaches_db(c, c, false))
+                    || self.class_static_reaches_db_inner(c)
             }
             // Code that gets the queue may queue anything on it, which runs
             // after the commit: the queue is lost (`ambient_wrapper_call`).
@@ -665,7 +705,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Unknown | Value::SummaryArg | Value::Undefined | Value::Null => (0, true),
             _ => (0, false),
         };
-        let cacheable = f.lexical_via.is_none() && f.env.is_none() && this_cacheable;
+        let cacheable = f.lexical_via.is_none()
+            && f.env.is_none()
+            && this_cacheable
+            && f.home
+                .is_none_or(|c| c.class.r#type != oxc_ast::ast::ClassType::ClassExpression);
         if cacheable {
             let key = (f.key(), this);
             match self.fn_taint.get(&key) {
@@ -683,7 +727,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let found = self.scan_func(f, false);
             let lowest = self.taint_min_cycle;
             self.taint_active_depth -= 1;
-            self.fn_taint.insert(key, TaintEntry::Done(found));
+            if lowest >= d {
+                self.fn_taint.insert(key, TaintEntry::Done(found));
+            } else {
+                self.fn_taint.remove(&key);
+            }
             self.taint_min_cycle = if lowest >= d {
                 outer_min
             } else {
@@ -1001,15 +1049,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let found = counted || self.scan_class_mode(class, into, container, include_classes);
         let lowest = self.taint_min_cycle;
         self.taint_active_depth -= 1;
+        let cacheable = class.class.r#type != oxc_ast::ast::ClassType::ClassExpression;
         if include_classes {
-            if lowest >= d {
+            if lowest >= d && cacheable {
                 self.class_taint_with_classes
                     .insert(key, TaintEntry::Done(found));
             } else {
                 self.class_taint_with_classes.remove(&key);
             }
-        } else {
+        } else if lowest >= d && cacheable {
             self.class_taint.insert(key, TaintEntry::Done(found));
+        } else {
+            self.class_taint.remove(&key);
         }
         self.taint_min_cycle = if lowest >= d {
             outer_min
@@ -1017,6 +1068,206 @@ impl<'p, 'a> Extractor<'p, 'a> {
             outer_min.min(lowest)
         };
         found
+    }
+
+    /// Whether any static method, static field/accessor initializer, static
+    /// block, or inherited static member of `class` reaches the database
+    /// without relying on NestJS DI instance construction (#205).
+    fn class_static_reaches_db_inner(&mut self, class: ClassRef<'a>) -> bool {
+        let key = class.key();
+        match self.class_static_taint.get(&key).copied() {
+            Some(TaintEntry::Done(done)) => return done,
+            Some(TaintEntry::Active(d)) => {
+                self.taint_min_cycle = self.taint_min_cycle.min(d);
+                return false;
+            }
+            None => {}
+        }
+        let d = self.taint_active_depth;
+        self.taint_active_depth += 1;
+        self.class_static_taint.insert(key, TaintEntry::Active(d));
+        let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+        let found = self.scan_class_static(class);
+        let lowest = self.taint_min_cycle;
+        self.taint_active_depth -= 1;
+        let cacheable = class.class.r#type != oxc_ast::ast::ClassType::ClassExpression;
+        if lowest >= d && cacheable {
+            self.class_static_taint.insert(key, TaintEntry::Done(found));
+        } else {
+            self.class_static_taint.remove(&key);
+        }
+        self.taint_min_cycle = if lowest >= d {
+            outer_min
+        } else {
+            outer_min.min(lowest)
+        };
+        found
+    }
+
+    fn scan_class_static(&mut self, class: ClassRef<'a>) -> bool {
+        let class_decs = self.decorators(class.file, &class.class.decorators);
+        let is_module_class = self.framework.module(&class_decs).is_some();
+        for element in &class.class.body.body {
+            match element {
+                ClassElement::MethodDefinition(m) if m.r#static => {
+                    if self
+                        .counted_calls(std::ptr::from_ref(&*m.value) as usize)
+                        .is_some()
+                    {
+                        return true;
+                    }
+                    // NestJS dynamic module factories (`@Module({}) class M {
+                    // static forRoot() { return { module: M, providers: [...] }; } }`)
+                    // return module metadata rather than running DB work; scan the
+                    // returned object literal with `scan_module_meta_expr` (keeping
+                    // `skip_functions: true`) so `useFactory: (p) => new Service(p)`
+                    // does not falsely flag `M` as DB-reaching (#205).
+                    if is_module_class
+                        && let Some(body) = &m.value.body
+                        && let [Statement::ReturnStatement(ret)] = body.statements.as_slice()
+                        && let Some(ret_expr) = &ret.argument
+                        && matches!(
+                            super::interp::strip_parens(ret_expr),
+                            Expression::ObjectExpression(_)
+                        )
+                    {
+                        self.frames.push(Frame {
+                            file: class.file,
+                            locals: HashMap::new(),
+                            env: None,
+                            this: Value::Class(class),
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: Some(class),
+                        });
+                        let mut scan = Scan {
+                            ex: self,
+                            found: false,
+                            mark: false,
+                            skip_functions: true,
+                            include_classes: false,
+                        };
+                        scan_param_defaults(&mut scan, &m.value.params);
+                        scan.scan_module_meta_expr(ret_expr, false);
+                        let found = scan.found;
+                        self.frames.pop();
+                        if found {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let f = Rc::new(Func {
+                        home: Some(class),
+                        bound: Vec::new(),
+                        file: class.file,
+                        kind: FuncKind::Function(&m.value),
+                        this: Value::Class(class),
+                        lexical_via: None,
+                        name: None,
+                        env: None,
+                        this_bound: false,
+                    });
+                    if self.func_reaches_db_inner(&f) {
+                        return true;
+                    }
+                }
+                ClassElement::PropertyDefinition(p) if p.r#static => {
+                    if let Some(value) = &p.value {
+                        self.frames.push(Frame {
+                            file: class.file,
+                            locals: HashMap::new(),
+                            env: None,
+                            this: Value::Class(class),
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: Some(class),
+                        });
+                        let mut scan = Scan {
+                            ex: self,
+                            found: false,
+                            mark: false,
+                            skip_functions: false,
+                            include_classes: false,
+                        };
+                        scan.visit_expression(value);
+                        let found = scan.found;
+                        self.frames.pop();
+                        if found {
+                            return true;
+                        }
+                    }
+                }
+                ClassElement::AccessorProperty(a) if a.r#static => {
+                    if let Some(value) = &a.value {
+                        self.frames.push(Frame {
+                            file: class.file,
+                            locals: HashMap::new(),
+                            env: None,
+                            this: Value::Class(class),
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: Some(class),
+                        });
+                        let mut scan = Scan {
+                            ex: self,
+                            found: false,
+                            mark: false,
+                            skip_functions: false,
+                            include_classes: false,
+                        };
+                        scan.visit_expression(value);
+                        let found = scan.found;
+                        self.frames.pop();
+                        if found {
+                            return true;
+                        }
+                    }
+                }
+                ClassElement::StaticBlock(b) => {
+                    self.frames.push(Frame {
+                        file: class.file,
+                        locals: HashMap::new(),
+                        env: None,
+                        this: Value::Class(class),
+                        via: Rc::new(Vec::new()),
+                        exit: 0,
+                        returns: Vec::new(),
+                        func: 0,
+                        breakables: Vec::new(),
+                        home: Some(class),
+                    });
+                    let mut scan = Scan {
+                        ex: self,
+                        found: false,
+                        mark: false,
+                        skip_functions: false,
+                        include_classes: false,
+                    };
+                    for stmt in &b.body {
+                        scan.visit_statement(stmt);
+                    }
+                    let found = scan.found;
+                    self.frames.pop();
+                    if found {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match self.super_class(class) {
+            Some(parent) => self.class_static_reaches_db_inner(parent),
+            None => false,
+        }
     }
 
     fn scan_class_mode(
@@ -1704,8 +1955,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
             }
             return;
         }
-        if self.include_classes
-            && it.property.name.as_str() == "name"
+        if it.property.name.as_str() == "name"
             && !self.ex.writes.accessor("name")
             && !self.ex.prop_db_written("name")
             && let Expression::Identifier(id) = super::interp::strip_parens(&it.object)
@@ -1808,6 +2058,24 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
             self.skip_functions = false;
             walk::walk_new_expression(self, it);
             self.skip_functions = true;
+            return;
+        }
+        if !self.skip_functions {
+            // Constructing a class with `new` executes its constructor,
+            // instance field initializers, and methods — never DI metadata — so
+            // scan `it.callee` with `include_classes = true` while restoring it
+            // before walking `it.arguments` (`new Logger(OrderCanceller.name)`
+            // and `new CustomError(OrdersService)` stay clean, #205).
+            let prev = self.include_classes;
+            self.include_classes = true;
+            self.visit_expression(&it.callee);
+            self.include_classes = prev;
+            if self.done() {
+                return;
+            }
+            for arg in &it.arguments {
+                self.visit_argument(arg);
+            }
             return;
         }
         walk::walk_new_expression(self, it);

@@ -27,9 +27,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
         if self.pure > 0 {
             if !self.summarizing.is_empty() {
-                let callee_reaches = self.expr_reaches_db_or_class(&call.callee, false);
+                let callee_reaches = self.expr_reaches_db_in_ctx(&call.callee, false);
                 let args = self.eval_args(&call.arguments);
-                if callee_reaches || args.iter().any(|a| self.value_reaches_db_or_class(a)) {
+                if callee_reaches || args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
                     return Value::Reaching(Rc::new(Vec::new()));
                 }
             }
@@ -183,7 +183,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::Reaching(alts) => {
                 let alts = alts.clone();
-                self.reaching_call(call, &alts)
+                self.reaching_call_method(call, &alts, Some(prop))
             }
             Value::Mutable(id) if self.process_db.containers.contains(id) => {
                 let alts = self
@@ -192,7 +192,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .get(id)
                     .cloned()
                     .unwrap_or_default();
-                self.reaching_call(call, &alts)
+                self.reaching_call_method(call, &alts, Some(prop))
             }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
@@ -290,7 +290,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Unresolved(dep) => {
                 let dep = dep.clone();
                 self.eval_args(&call.arguments);
-                if self.value_reaches_db_or_class(&object) {
+                if self.value_reaches_db_in_ctx(&object) {
                     self.call_havoc(call.span);
                     self.mark_implementations(&dep);
                     self.havoc_all(
@@ -656,11 +656,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if let Some((_, ref tail)) = spread_tail {
                 self.make_dirty(tail);
             }
-            if self.value_reaches_db_or_class(&Value::Func(func.clone()))
-                || args.iter().any(|a| self.value_reaches_db_or_class(a))
+            if self.value_reaches_db_in_ctx(&Value::Func(func.clone()))
+                || args.iter().any(|a| self.value_reaches_db_in_ctx(a))
                 || spread_tail
                     .as_ref()
-                    .is_some_and(|(_, t)| self.value_reaches_db_or_class(t))
+                    .is_some_and(|(_, t)| self.value_reaches_db_in_ctx(t))
             {
                 self.havoc_all(
                     span,
@@ -766,13 +766,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.make_dirty(tail);
             }
             let rest_val = match &spread_tail {
-                Some((_, tail)) if self.value_reaches_db_or_class(tail) => tail.clone(),
+                Some((_, tail)) if self.value_reaches_db_in_ctx(tail) => tail.clone(),
                 Some((_, tail)) if self.has_summary_arg(tail) => Value::SummaryArg,
                 Some(_) => Value::Unknown,
                 None => {
                     let trailing: Vec<Value<'a>> =
                         args.iter().skip(params.items.len()).cloned().collect();
-                    if trailing.iter().any(|v| self.value_reaches_db_or_class(v)) {
+                    if trailing
+                        .iter()
+                        .any(|v| self.value_reaches_db_in_ctx(v) || !self.plain_data(v))
+                    {
                         Value::Array(Rc::new(trailing))
                     } else if trailing.iter().any(|v| self.has_summary_arg(v)) {
                         Value::SummaryArg
@@ -890,43 +893,101 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let pure_arg_method = self.note_lost_call(call, member, receiver, &args);
         let arg_has_summary_arg =
             !self.summarizing.is_empty() && args.iter().any(|a| self.has_summary_arg(a));
-        if arg_has_summary_arg && let Some((obj_expr, prop)) = member {
-            if matches!(
+        let is_value_preserving = self.is_value_preserving_builtin(call, member);
+        if let Some((obj_expr, prop)) = member {
+            let is_coll_mutator = matches!(
                 prop,
                 "push" | "unshift" | "splice" | "fill" | "copyWithin" | "set" | "add"
-            ) {
-                match receiver {
-                    Some(Value::Mutable(id)) => self.taint_summary_arg_mutable(*id),
-                    Some(Value::Instance(_) | Value::Class(_)) => {
-                        self.summary_lost = true;
-                    }
-                    _ => self.taint_summary_arg_expr_target(obj_expr),
-                }
-            } else if (self.is_global(obj_expr, "Object")
+            );
+            let is_obj_mutator = (self.is_global(obj_expr, "Object")
                 && matches!(
                     prop,
                     "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf"
                 ))
                 || (self.is_global(obj_expr, "Reflect")
-                    && matches!(prop, "set" | "defineProperty" | "setPrototypeOf"))
+                    && matches!(prop, "set" | "defineProperty" | "setPrototypeOf"));
+            // Track process-local class-bearing mutables (`map.set('k', CancelWorker)`,
+            // `Object.assign(box, { C: CancelWorker })`) without touching `shared_db` (#205).
+            if is_coll_mutator
+                && args.iter().any(|a| self.value_reaches_db_or_class(a))
+                && let Some(recv) = receiver
             {
-                match args.first() {
-                    Some(Value::Mutable(id)) => self.taint_summary_arg_mutable(*id),
-                    Some(Value::Instance(_) | Value::Class(_)) => {
-                        self.summary_lost = true;
+                for id in super::bind::collect_mutable_ids_dedup(std::slice::from_ref(recv)) {
+                    self.taint_class_mutable(id);
+                }
+            } else if is_obj_mutator
+                && args.len() > 1
+                && args[1..].iter().any(|a| self.value_reaches_db_or_class(a))
+                && let Some(target) = args.first()
+            {
+                for id in super::bind::collect_mutable_ids_dedup(std::slice::from_ref(target)) {
+                    self.taint_class_mutable(id);
+                }
+            }
+            if !self.summarizing.is_empty() && arg_has_summary_arg {
+                if is_coll_mutator {
+                    match receiver {
+                        Some(Value::Mutable(id)) => self.taint_summary_arg_mutable(*id),
+                        Some(Value::Instance(_) | Value::Class(_)) => {
+                            self.summary_lost = true;
+                        }
+                        _ => self.taint_summary_arg_expr_target(obj_expr),
                     }
-                    _ => {
-                        if let Some(target_expr) =
-                            call.arguments.first().and_then(Argument::as_expression)
-                        {
-                            self.taint_summary_arg_expr_target(target_expr);
+                } else if is_obj_mutator {
+                    match args.first() {
+                        Some(Value::Mutable(id)) => self.taint_summary_arg_mutable(*id),
+                        Some(Value::Instance(_) | Value::Class(_)) => {
+                            self.summary_lost = true;
+                        }
+                        _ => {
+                            if let Some(target_expr) =
+                                call.arguments.first().and_then(Argument::as_expression)
+                            {
+                                self.taint_summary_arg_expr_target(target_expr);
+                            }
                         }
                     }
                 }
             }
         }
-        let propagates_arg = arg_has_summary_arg && self.is_value_preserving_builtin(call, member);
-        let reaches = if !self.summarizing.is_empty() {
+        // Inside a detached summary, any non-read-only unknown call receiving
+        // `Value::Mutable` ids may link them to another container (e.g.
+        // `globalArr.push(local)`, `this.items.push(local)`), attach them to a
+        // caller argument (`lodash.merge(box, { sub: local })`, `box.push(local)`),
+        // or store them externally (`externalCache.put('k', local)`), so later
+        // genuine DB writes to `local` must promote to `shared_db` (#205).
+        if !self.summarizing.is_empty() && !pure_arg_method {
+            let mut mut_ids = super::bind::collect_mutable_ids_dedup(&args);
+            if let Some(recv) = receiver {
+                mut_ids.extend(super::bind::collect_mutable_ids_dedup(
+                    std::slice::from_ref(recv),
+                ));
+                mut_ids.sort_unstable();
+                mut_ids.dedup();
+            }
+            if mut_ids.len() >= 2 {
+                let first = mut_ids[0];
+                for &other in &mut_ids[1..] {
+                    self.link_mutable_pair(first, other);
+                }
+            }
+            let any_summary_arg =
+                arg_has_summary_arg || receiver.is_some_and(|r| self.has_summary_arg(r));
+            if any_summary_arg
+                && (!is_value_preserving || member.is_some_and(|(_, p)| p == "assign"))
+            {
+                for &id in &mut_ids {
+                    self.taint_summary_arg_mutable(id);
+                }
+            }
+            if !is_value_preserving || member.is_some_and(|(_, p)| p == "assign") {
+                for &id in &mut_ids {
+                    self.taint_summary_escaped_mutable(id);
+                }
+            }
+        }
+        let propagates_arg = arg_has_summary_arg && is_value_preserving;
+        let reaches = if self.include_classes_in_ctx() {
             args.iter().any(|a| self.value_reaches_db_or_class(a))
                 || receiver.is_some_and(|r| self.value_reaches_db_or_class(r))
                 || self.expr_reaches_db_or_class(callee_expr, false)
@@ -945,7 +1006,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // receiver or argument, surviving a later transaction rollback (#73).
             let db_arg = args
                 .iter()
-                .find(|a| self.value_reaches_db_or_class(a))
+                .find(|a| self.value_reaches_db_in_ctx(a))
                 .cloned()
                 .unwrap_or(Value::Reaching(Rc::new(Vec::new())));
             self.taint_unknown_call_targets(
@@ -978,10 +1039,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 dynamic: true,
             }));
         }
-        db_return.unwrap_or(if pure_arg_method || propagates_arg {
-            Value::SummaryArg
-        } else {
-            Value::Unknown
+        db_return.unwrap_or_else(|| {
+            if let Some(Value::Mutable(id)) = receiver
+                && self.process_db.class_containers.contains(id)
+                && member.is_some_and(|(_, p)| {
+                    matches!(
+                        p,
+                        "get" | "pop" | "shift" | "at" | "find" | "values" | "entries" | "slice"
+                    )
+                })
+            {
+                Value::Mutable(*id)
+            } else if pure_arg_method || propagates_arg {
+                Value::SummaryArg
+            } else {
+                Value::Unknown
+            }
         })
     }
     /// Value-preserving / coercion / container built-ins whose return value
@@ -1087,7 +1160,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         } else {
             self.block.extend(ops);
         }
-        if args.iter().any(|a| self.value_reaches_db_or_class(a)) {
+        if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
             self.havoc_all(
                 call.span,
                 format!(
@@ -1103,7 +1176,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// A call on a value chosen at run time that may reach the database.
     fn reaching_call(&mut self, call: &'a CallExpression<'a>, alts: &[Value<'a>]) -> Value<'a> {
-        self.eval_args(&call.arguments);
+        self.reaching_call_method(call, alts, None)
+    }
+    fn reaching_call_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        alts: &[Value<'a>],
+        prop: Option<&str>,
+    ) -> Value<'a> {
+        let args = self.eval_args(&call.arguments);
+        if !self.summarizing.is_empty() {
+            for id in super::bind::collect_mutable_ids_dedup(&args) {
+                self.taint_summary_escaped_mutable(id);
+            }
+            if prop.is_some_and(|p| {
+                matches!(
+                    p,
+                    "push" | "unshift" | "splice" | "fill" | "copyWithin" | "set" | "add"
+                )
+            }) && args.iter().any(|a| self.value_reaches_db_in_ctx(a))
+            {
+                self.taint_target_object(&Value::Reaching(Rc::new(Vec::new())), None);
+            }
+        }
         self.call_havoc(call.span);
         self.mark_sites(&call.callee);
         for alt in alts {
@@ -1132,15 +1227,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.make_dirty(tail);
             let mut alts = Vec::new();
             let fv = Value::Func(f.clone());
-            if self.value_reaches_db_or_class(&fv) {
+            if self.value_reaches_db_in_ctx(&fv) {
                 alts.push(fv);
             }
             for a in &args {
-                if self.value_reaches_db_or_class(a) {
+                if self.value_reaches_db_in_ctx(a) {
                     alts.push(a.clone());
                 }
             }
-            if self.value_reaches_db_or_class(tail) {
+            if self.value_reaches_db_in_ctx(tail) {
                 alts.push(tail.clone());
             }
             let has_arg = !self.summarizing.is_empty()
@@ -1207,7 +1302,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     Some(other) => {
                         self.make_dirty(other);
-                        if self.value_reaches_db_or_class(other) {
+                        if self.value_reaches_db_in_ctx(other) {
                             let reaching = Value::Reaching(Rc::new(vec![other.clone()]));
                             (vec![reaching.clone(); 8], Some((0, reaching)))
                         } else if self.has_summary_arg(other) {
@@ -1219,7 +1314,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     None => match spread_tail {
                         Some((_, tail)) => {
                             self.make_dirty(&tail);
-                            if self.value_reaches_db_or_class(&tail) {
+                            if self.value_reaches_db_in_ctx(&tail) {
                                 (vec![tail.clone(); 8], Some((0, tail)))
                             } else if self.has_summary_arg(&tail) {
                                 (vec![Value::SummaryArg; 8], Some((0, Value::SummaryArg)))

@@ -110,17 +110,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     // Some element, unknown which.
                     Value::Array(items)
-                        if self.value_reaches_db_or_class(&Value::Array(items.clone())) =>
+                        if self.value_reaches_db_in_ctx(&Value::Array(items.clone())) =>
                     {
                         Value::Reaching(items.clone())
+                    }
+                    Value::Object(o) if self.value_reaches_db_in_ctx(&Value::Object(o.clone())) => {
+                        Value::Reaching(Rc::new(vec![Value::Object(o.clone())]))
+                    }
+                    other if self.value_reaches_db_in_ctx(other) => {
+                        Value::Reaching(Rc::new(vec![other.clone()]))
+                    }
+                    // Preserve class-valued `OneOf` on dynamic reads of non-DB
+                    // arrays/objects so `new WORKER_TABLE[action]()` still sees
+                    // `CancelWorker` via `callee_class_reaches_db` without
+                    // turning DI provider tables into `Value::Reaching` (#205).
+                    Value::Array(items)
+                        if self.value_reaches_db_or_class(&Value::Array(items.clone())) =>
+                    {
+                        Value::OneOf(items.clone())
                     }
                     Value::Object(o)
                         if self.value_reaches_db_or_class(&Value::Object(o.clone())) =>
                     {
-                        Value::Reaching(Rc::new(vec![Value::Object(o.clone())]))
-                    }
-                    other if self.value_reaches_db_or_class(other) => {
-                        Value::Reaching(Rc::new(vec![other.clone()]))
+                        let vals: Vec<Value<'a>> = o.props.iter().map(|(_, v)| v.clone()).collect();
+                        Value::OneOf(Rc::new(vals))
                     }
                     other => {
                         let fallback = self.dynamic_prop_fallback(other);
@@ -268,7 +281,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Reaching(Rc::new(vec![v]))
                 } else if !self.summarizing.is_empty()
                     && self.summary_arg_fields.contains(key)
-                    && !self.value_reaches_db_or_class(&v)
+                    && !self.value_reaches_db_in_ctx(&v)
                 {
                     Value::SummaryArg
                 } else {
@@ -294,7 +307,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Reaching(Rc::new(vec![v]))
                 } else if !self.summarizing.is_empty()
                     && self.summary_arg_fields.contains(key)
-                    && !self.value_reaches_db_or_class(&v)
+                    && !self.value_reaches_db_in_ctx(&v)
                 {
                     Value::SummaryArg
                 } else {
@@ -625,7 +638,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.maybe_getter_havoc(alt, key, result, span);
                 }
             }
-            Value::Object(o) if o.opaque && self.value_reaches_db_or_class(object) => {
+            Value::Object(o) if o.opaque && self.value_reaches_db_in_ctx(object) => {
                 self.mark_value_sites(object);
                 self.havoc_all(
                     span,
@@ -686,7 +699,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.maybe_setter_havoc(alt, key, span);
                 }
             }
-            Value::Object(o) if o.opaque && self.value_reaches_db_or_class(object) => {
+            Value::Object(o) if o.opaque && self.value_reaches_db_in_ctx(object) => {
                 self.mark_value_sites(object);
                 self.havoc_all(
                     span,
@@ -747,7 +760,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 } else {
                     let f = class_method(c, &m.value, object.clone(), None);
-                    if self.value_reaches_db_or_class(&f) {
+                    if self.value_reaches_db_in_ctx(&f) {
                         if mark {
                             self.mark_value_sites(&f);
                         }
@@ -834,7 +847,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     init,
                                     Value::Instance(inst.clone()),
                                 );
-                                if self.value_reaches_db_or_class(&iv) {
+                                if self.value_reaches_db_in_ctx(&iv) {
                                     let iv = match iv {
                                         Value::Object(_) | Value::CondObj(_) | Value::Array(_) => {
                                             self.reaching_or_unknown(iv)
@@ -877,7 +890,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 );
                                 match v {
                                     Value::Object(_) | Value::CondObj(_) | Value::Array(_) => {
-                                        if self.value_reaches_db_or_class(&v) {
+                                        if self.value_reaches_db_in_ctx(&v) {
                                             Value::Reaching(Rc::new(vec![v]))
                                         } else if self.pure == 0 {
                                             let id = self.fresh_id();
@@ -1001,7 +1014,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// kept, so its statements are still followed).
     fn unless_assigned(&mut self, key: &str, v: Value<'a>, class: ClassRef<'a>) -> Value<'a> {
         if self.field_written(key, class)
-            && !self.value_reaches_db_or_class(&v)
+            && !self.value_reaches_db_in_ctx(&v)
             && !matches!(v, Value::Mutable(_))
         {
             Value::Unknown
@@ -1031,7 +1044,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // Anything may change a shared object or array.
                     let v = match v {
                         Value::Object(_) | Value::CondObj(_) | Value::Array(_) => {
-                            if self.value_reaches_db_or_class(&v) {
+                            if self.value_reaches_db_in_ctx(&v) {
                                 Value::Reaching(Rc::new(vec![v]))
                             } else if self.pure == 0 {
                                 let id = self.fresh_id();
@@ -1085,7 +1098,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         let getter = class_method(class, f, this, None);
-        if self.value_reaches_db_or_class(&getter) {
+        if self.value_reaches_db_in_ctx(&getter) {
             Value::Reaching(Rc::new(vec![getter]))
         } else {
             Value::Unknown
