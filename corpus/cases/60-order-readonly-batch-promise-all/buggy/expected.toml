@@ -1,0 +1,46 @@
+# What `anabasis check` must report for this project. `findAll` runs a read-only
+# batch `$transaction([findMany, count])` and `summary` runs a read-only
+# `Promise.all([findUnique, count])` inside `try`/`catch`, while `ship` loads
+# `[order, customer]` via read-only `Promise.all`, checks `order.status !== PAID`,
+# and updates by id alone without a lock or status filter in `where`.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`ship` reads a PAID order inside `Promise.all` and updates its status by id
+alone with no status filter in `where`. A concurrent `cancel` commits
+PAID -> CANCELLED in between, and `ship` overwrites CANCELLED -> SHIPPED."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 60
+snippet = "const shipped = await this.prisma.order.update({"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "`ship` writes SHIPPED by id alone with no status filter and no row lock."
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 60
+snippet = "const shipped = await this.prisma.order.update({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+`ship` checks `order.status !== OrderStatus.PAID` on the row returned from
+`Promise.all` and then updates by id alone, so the write lands after `cancel`
+moved the row to CANCELLED (or another `ship` moved it to SHIPPED or DELIVERED)."""
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 60
+snippet = "const shipped = await this.prisma.order.update({"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

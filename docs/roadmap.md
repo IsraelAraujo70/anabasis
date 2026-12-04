@@ -417,6 +417,25 @@ the follow-ups of shipped work.
   `100c`) pass on `everystate`, TLC (identical verdicts and state counts), and
   real Postgres vitest + M5 conformance, and two clean-context soundness
   reviews (11 findings fixed with regression tests) verified zero false passes.
+- *Provably read-only `Promise.all`/`Promise.allSettled`, batch `$transaction([...])`,
+  and `try`/`catch`/`finally` without havoc (done in the PR that closes
+  [#60][#60]).* Adds a shared read-only proof gate (`with_read_only_check`,
+  `is_read_only_ops`, `classify_visited`) in `extract/interp/call.rs` so
+  provably read-only `Promise.all([...])` (up to 3 single-statement active read
+  branches, emitting all `k!` permutations to preserve reverse-order interleavings
+  with external writers and preserving the returned tuple),
+  `Promise.allSettled([...])` (swallowing async rejections soundly and returning
+  `Value::Unknown`), batch `prisma.$transaction([...], opts?)` on the plain
+  client outside transactions (emitting sequential reads in array order and
+  returning the result tuple), and non-nested read-only `try`/`catch`/`finally`
+  stop emitting spurious concurrency/batch/finally havoc while keeping all
+  writes, locks, claims, raw SQL, detached `void` summaries, spreads, elisions,
+  `Promise.race`/`Promise.any`, non-read-only `Promise.allSettled`, `>= 4`
+  concurrent read branches, and throwing/nested DB-touching `finally` blocks
+  100% fail-closed (`havoc` + `uncovered`). Verified across two clean-context
+  soundness reviews (Gemini 4 Neon), 10 compiling mutation proofs (`rc=101`),
+  and clean-origin corpus case `60-order-readonly-batch-promise-all` on
+  `everystate`, TLC, and real Postgres + M5 conformance (IR stays v18).
 - *Closed-key-set preservation for conditional object spreads (done in the PR
   that closes [#200][#200]).* Keeps `Value::Object` closed (`opaque: false`)
   when `Value::CondObj` overflows `MAX_COND_LEAVES` (= 8) or hits
@@ -727,6 +746,7 @@ request.
 [#56]: https://github.com/IsraelAraujo70/anabasis/pull/56
 [#57]: https://github.com/IsraelAraujo70/anabasis/issues/57
 [#59]: https://github.com/IsraelAraujo70/anabasis/issues/59
+[#60]: https://github.com/IsraelAraujo70/anabasis/issues/60
 [#61]: https://github.com/IsraelAraujo70/anabasis/issues/61
 [#65]: https://github.com/IsraelAraujo70/anabasis/issues/65
 [#66]: https://github.com/IsraelAraujo70/anabasis/issues/66
