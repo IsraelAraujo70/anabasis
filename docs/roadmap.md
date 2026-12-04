@@ -477,6 +477,36 @@ the follow-ups of shipped work.
   regression scenarios, 12 compiling mutation proofs (`rc=101`), and
   clean-origin corpus case `131-order-hook-summary` on `everystate`, TLC 1.7.4,
   and real Postgres + M5 conformance. No IR or check report version bump.
+- *Stateful havoc-only process equivalence reduction (done in the PR that closes
+  [#61][#61]).* Extends `Collapse` in `check/model/compile.rs` (`HavocShape`,
+  formal proof in [`model.md`](model.md#havoc-only-processes)) so real slices
+  dominated by equivalent havoc-only processes stay constant in the number of
+  equivalent processes without losing any reachable behavior or violation place:
+  (1) Tier 1 (`Stateless`) strips no-op `Micro::IterStart` and clears
+  `in_loop = false` on canonical `idle -> idle` actions so outside-transaction
+  `for_each { havoc }` collapses with plain outside-tx havocs; (2) Tier 2a
+  (`CanonicalInTx`, single-row models without parent/lease) collapses lock-free
+  single-transaction havoc-only processes (even with heterogeneous havoc counts)
+  by `(atomic, can_commit, can_rollback)` into one minimal representative
+  collecting every `Havoc` and `Commit` place; (3) Tier 2b (`StatefulExact`,
+  single-row models without parent/lease) collapses in-transaction havoc-only
+  processes with `LockRow`/`LockKey` by exact BFS-canonicalized CFG under
+  either a common scalar mutex (`has_common_mutex`: exact 1-to-1 strong
+  bisimulation even for `instances = 1`) or single-row single-transaction
+  invariance (`is_single_row_single_tx`: `Havoc`, `Commit`, and throwing
+  `LockRow`). On clean-origin corpus case `61-order-havoc-symmetry` (real
+  Postgres + M5 conformance, exact `everystate == TLC` parity across all 124
+  corpus twins), 6 equivalent in-transaction cleanup handlers collapse to 1
+  representative (`9 -> 4` compiled processes, `756` states at `instances = 2`
+  matching 1 cleanup identically, and `972 -> 180` states on the 2-cleanup
+  `instances = 1` reduced-vs-unreduced check). Verified with reduced-vs-unreduced
+  `everystate == TLC` parity across `instances = 1, 2` and `symmetry = false, true`,
+  8 compiling mutation proofs (`rc=101`), and a clean-context adversarial
+  soundness review (Gemini 4 Neon, `Verdict: SOUND`). Remaining limits:
+  multi-row (`rows > 1`), parent-row, and lease models, row-parameterized
+  `LockKey`, non-throwing `LockRow` without a common mutex, and `havoc` before
+  `LockKey` remain conservatively uncollapsed. No IR (`18`) or check report
+  (`12`) version bump.
 - *Configurable entry-point decorators (done in the PR that closes
   [#59][#59]).* `[entry_points] decorators = [...]` in `anabasis.toml` names
   extra library method decorators (such as webhook handlers, event listeners,

@@ -198,82 +198,254 @@ feature to one that allows at least every behaviour it has
 ## Havoc-only processes
 
 A process the extractor cannot follow at all is only havocs: on a large
-project, hundreds of them (#101). Each would run as its own N instances, and
-every action names every process's variable, so the module grew with their
-number squared (930 MB with 427 of them). Instead the processes of a model
-that are havoc-only and of the same shape run as one of them.
+project, dozens or hundreds of them (#61, #101). Each would run as its own N
+instances, multiplying the state space exponentially and growing the module
+quadratically (930 MB with 427 of them). Instead the processes of a model
+that are havoc-only and of the same equivalence class run as one
+representative (`Collapse` in `crates/anabasis/src/check/model/compile.rs`).
+A lease's model collapses nothing (a havoc may take the lease for the run it
+is in, so the run's identity matters), and neither does `conform` (a trace
+names every process) or a refinement whose mapping reads locks or uncommitted
+state (`refine.rs`).
 
-**What a havoc-only process is** (`model::havoc_only`). In the model:
+### Equivalence classes (`HavocShape`)
 
-- every statement is a havoc (of the row, of a count, of the outbox),
-  outside a transaction, with no generated id or `set_later` field to wait
-  for;
-- every step only runs statements, and may end the run with a throw: no
-  test, transaction end, loop, input or provider word in it (an opaque test
-  that narrows nothing is not in a step: see "Paths");
-- every step it can take from any point, it can also take from idle,
-  ending idle (the same statement and the same outcomes).
+Two havoc-only processes collapse only when they fall into the same
+`HavocShape` tier (checked in order; any process outside all three tiers
+stays separate):
 
-Two such processes collapse whenever they have the same canonical set of
-distinct `(StmtKind, parent)` havoc kinds (`HavocKey`: `Row`, `Count`, or
-`Msg`, `canonicalize_havoc_only` in `compile.rs`, #93): extra duplicate havocs
-of the same kind within a process and differences in internal havoc-only CFG
-shape do not change the set of reachable shared transitions. The representative
-process is reduced to one stateless `idle -> idle` action per distinct key, and
-every original process's `Place` entries for that key are collected into
-`Stmt::places`. A lease's model collapses nothing (a havoc may take the lease
-for the run it is in, so the run's identity matters), and neither does
-`conform` (a trace names every process).
+1. **Stateless outside-transaction havoc-only (`HavocShape::Stateless`,
+   `canonicalize_havoc_only`, #93/#101/#61).**
+   - `proc.actions` is non-empty and `proc.fields` contains at most unused
+     `FieldKind::Known`.
+   - Every statement is a `Havoc`, `CountHavoc`, or `MsgHavoc` outside a
+     transaction (`!in_tx && !atomic && !needs_born && needs_set.is_none()`).
+   - Every action's micro-ops consist only of `Micro::Run`, `Micro::Throw`,
+     and no-op `Micro::IterStart { resets: [], choose: [], element: None }`
+     (such as an outside-transaction `for_each { havoc }`, which emits no
+     TLA+ code).
+   - Every action from any PC has a matching `idle -> idle` action with the
+     same statement and stripped micro-ops.
+   - *Equivalence key:* the sorted set of distinct `(StmtKind, parent)`
+     `HavocKey`s (`Row`, `Count { counter }`, `Msg`) executed by live actions.
+   - *Canonical representative:* one stateless `idle -> idle` action per
+     distinct `HavocKey` (with `in_loop = false`, allowing `subsume` when the
+     rest of the model qualifies), collecting every matching `Place` into
+     `Stmt::places`.
 
-**The one process and its places.** The first process of each shape
-stays. Each of its statements carries the places of the matching statement
-in every process of that shape (`Stmt::places`), and its events are raised
-under a compact token (`*<pid>.<stmt>`) in the TLA+ module so checker step
-cost and module size stay constant in the number of collapsed processes
-(#110). `Report` prints each token event the first time a step does it,
-and Rust (`run::expand_places`) expands each token back to every distinct
-place it stands for, keeping the first trace per `(kind, at, from, to)`
-event. So a violation of the separate processes is still reported at each
-of their places. Its trace is the collapsed process's, with the last step
-shown as the process whose place the event is at; the report has a note
-listing the processes that ran as another one.
+2. **Single-row lock-free single-transaction havoc-only
+   (`HavocShape::CanonicalInTx { atomic, can_commit, can_rollback }`,
+   `canonicalize_in_tx_havoc_only`, #61).**
+   Active only on single-row models with no parent row and no lease
+   (`rows == 1 && parent.is_none() && lease.is_none()`).
+   - `proc.actions` is non-empty and `proc.fields` contains at most unused
+     `FieldKind::Known`.
+   - Every statement has `in_tx && !parent && !needs_born && needs_set.is_none()`
+     and is either `StmtKind::Havoc` (all sharing one `atomic` flag, i.e. all
+     `read_committed` or all `serializable`) or `StmtKind::Commit { serializable }`
+     with `!stmt.atomic && serializable == atomic`.
+   - Every `Commit` action ends at `idle` (`to == None`) with `[Run(Hit), TxEnd(atomic, commit=true)]`
+     (or `[Pause, Run(Hit), TxEnd]` from `idle` when `atomic`), modulo no-op
+     `IterStart`.
+   - Every `Havoc` action's stripped micro-ops are one of:
+     - stay inside the transaction (`Run(Changed)` to a havoc-only PC),
+     - advance to a commit-only PC (`Run(Changed)`, plus `Pause` when `atomic`),
+     - roll back and throw to `idle` (`Run(Changed), TxEnd(atomic, commit=false), Throw`).
+   - Every live `Havoc` statement is reachable from `idle`, can stay in the
+     transaction, and shares the same `(can_commit, can_rollback)` pair (with
+     at least one of the two true, and `can_commit` matching the presence of
+     commit-only PCs).
+   - *Equivalence key:* `(atomic, can_commit, can_rollback)` — so lock-free
+     single-transaction havoc-only processes with 1, 2, or more `Havoc`
+     statements under the same isolation and commit/rollback capability share
+     one class.
+   - *Canonical representative:* a minimal 1-havoc (+ optional 1-commit)
+     process collecting every `Havoc` `Place` on the canonical `Havoc` and
+     every `Commit` `Place` on the canonical `Commit`.
 
-**Why it keeps every behaviour, and adds none.** Write M for the model with
-the processes P1..Pn of one shape, M' for the model where only P1 runs.
+3. **Single-row stateful exact-CFG havoc-only (`HavocShape::StatefulExact`,
+   `canonicalize_stateful_havoc_only`, #61).**
+   Active only on single-row models with no parent row and no lease
+   (`rows == 1 && parent.is_none() && lease.is_none()`).
+   - `proc.actions` is non-empty, `proc.fields` contains at most unused
+     `FieldKind::Known`, and at least one live action executes `StmtKind::Havoc`.
+   - Every statement has `in_tx && !parent` and is one of:
+     - `Havoc` (`!needs_born && needs_set.is_none()`),
+     - `Commit { serializable }` (`!atomic && !needs_born && needs_set.is_none()`),
+     - `LockRow { slot: None, throws }` (preserving `in_tx`, `atomic`,
+       `needs_born`, `needs_set`, and `throws`),
+     - `LockKey { key, slot: None }` (preserving `in_tx`, `atomic`,
+       `needs_born`, `needs_set`, and exact `key` index).
+   - Every action's micro-ops consist only of `Micro::Run` (with
+     `Hit`/`Miss`/`Locked`/`Changed`, never `Other`), `Micro::TxEnd`,
+     `Micro::Pause`, `Micro::Throw`, and no-op `Micro::IterStart`.
+   - The process satisfies at least one of two single-holder invariants:
+     - **Common scalar mutex (`has_common_mutex`):** a single scalar lock
+       (`rowLock` or one constant/single-row advisory lock `adv.k`) is
+       acquired (`Outcome::Locked`, with no subsequent `TxEnd`) on every
+       `idle -> non-idle` action, never released by `TxEnd` on any
+       `non-idle -> non-idle` action, and every `idle -> idle` action either
+       acquires that mutex or is a pure non-havoc stutter (`LockRow(Miss)` or
+       `Commit(Hit)`).
+     - **Single-row single-transaction invariance (`is_single_row_single_tx`):**
+       every statement is `Havoc`, `Commit`, or throwing
+       `LockRow { slot: None, throws: true }` (no advisory locks); every
+       `Commit` ends at `idle`; no `TxEnd` ends at a non-idle PC; and via
+       forward reachability (`unlocked_pcs`, PCs reachable from `idle`
+       without acquiring `rowLock`), every action from an unlocked PC is
+       either `Commit -> idle`, `LockRow(Locked)` acquiring `rowLock`,
+       `LockRow(Miss) -> idle`, or a `Havoc` statement that is also reachable
+       from `idle` and (when stepping to a non-commit PC) has a matching exit
+       to rollback or a commit-only PC (with `Pause` if `atomic`).
+   - *Equivalence key:* `StatefulSig { stmts, actions }`, obtained by
+     deterministic BFS numbering of reachable PCs and statements starting
+     from `idle` (`None`), preserving exact statement kinds, lock keys,
+     `atomic`, `needs_born`, `needs_set`, outcomes, and CFG edges.
+   - *Canonical representative:* the BFS-canonicalized process, collecting
+     every matching `Havoc` and `Commit` `Place` across the class into
+     `Stmt::places`.
 
-- *M' has every behaviour of M.* A step of a havoc-only process reads and
-  writes only shared variables and its own run's `pc` and `known`; outside
-  a transaction and with no lease it never reads which run it is (`me`: its
-  test `atomic \in {NONE, me}` is `atomic = NONE`, since such a run never
-  opens a `Serializable` transaction), and
-  `pc` only decides which steps it may take. Replace each step of a run of
-  any Pi at its j-th statement by the step of a run of P1 that goes from
-  idle to idle at its j-th statement: it exists (third rule above, and P1
-  has Pi's steps), it is enabled whenever Pi's was (an idle run of P1 is
-  always there: those steps leave P1's runs idle, and the guard is on shared
-  variables only), and it makes the same change to shared variables with
-  the same event, raised at Pi's place too. A throw outside a transaction
-  only sends the run back to idle, so a step that ends with one is still a
-  step from idle to idle with the same change to shared variables. The other
-  processes see the same states, so the rest of the behaviour follows
-  unchanged. How many runs of
-  havoc-only processes are in progress at once makes no difference: such a
-  run holds no lock, no lease and no uncommitted write.
-- *M has every behaviour of M'* (no new false alarm). A behaviour of M' is
-  one of M where P1 takes the same steps; an event the last step raises at
-  Pi's place is the event of the same step taken instead by a run of Pi
-  from idle to idle (Pi has not run, so all its runs are idle), which by the
-  same argument changes the same shared variables.
+**Conservative exclusions.** A process never collapses with another if it
+contains any precise `Read`/`ReadMany`/`Write`/`Create`/`Claim`/`Child`/
+`Message`/`Event` statement; has a different isolation level (`read_committed`
+vs `serializable`), different commit/rollback capability, different lock key
+or lock acquisition order, or different `needs_born`/`needs_set` guard; uses
+non-throwing `LockRow { throws: false }` without a common mutex (where a
+missed lock can continue to a non-idle PC without holding `rowLock`); uses a
+row-parameterized `LockKey` (whose specialization adds an unlocked
+`id != tracked` branch alongside the locked `id == tracked` branch, violating
+`has_common_mutex`); runs `Havoc` before acquiring a `LockKey` (violating
+`has_common_mutex` and `is_single_row_single_tx`); or lives in a multi-row
+(`rows > 1`), parent-row, or lease model (where distinct runs can hold
+independent locks on distinct rows or distinct leases).
 
-The processes are merged as the model is built (`compile_collapsed`), so
-a model never holds a process per havoc-only one; the slice (`check::slices`)
-asks the same model which processes it keeps, those it runs as another one
-included. The state counts change (fewer runs), and so does the line of the
-report that says where the states grew; the verdicts, places and
-transitions do not. `tests/model.rs` checks that the model does not grow with the number
-of havoc-only processes and that each is reported at its place, with a
-trace ending in it, on everystate and TLC (seen failing without the
-collapse: 54 states with 2 such processes, 4,374 with 6).
+### The one process and its places
+
+The first process of each `HavocShape` stays (preserving deterministic order).
+`Collapse` runs directly on unmerged `ProcCompiler::finish` output (one
+`Micro::Run` per action, every `in_tx -> idle` action ending in `TxEnd`) before
+`reduce_proc`.
+Each of its event-emitting statements (`Havoc`, `Commit`, `CountHavoc`,
+`MsgHavoc`) carries the places of the matching statement in every process of
+that shape (`Stmt::places`), and its events are raised under a compact token
+(`*<pid>.<stmt>`) in the TLA+ module so checker step cost and module size
+stay constant in the number of collapsed processes (#110). `Report` prints
+each token event the first time a step does it, and Rust
+(`run::expand_places`) expands each token back to every distinct place it
+stands for, keeping the first trace per `(kind, at, from, to)` event. So a
+violation of any separate process is still reported at each of their places.
+Its trace is the collapsed process's, with the last step shown as the process
+whose place the event is at; the report has a note listing the processes that
+ran as another one. On `[[refinements]]` (which stop at the first
+counterexample trace), a stateful collapsed havoc-only violation reports a
+single `RefinementFinding` attributed to the representative's `at`, matching
+unreduced refinement behavior.
+
+### Soundness proof (including `instances = 1, 2` and `symmetry = true, false`)
+
+Write $M$ for the unreduced model with equivalence-class processes
+$P_1, \dots, P_m$ ($m \ge 2$, each with $N \ge 1$ instances) alongside
+arbitrary other processes $Q$, and $M'$ for the reduced model where only
+canonical representative $P_1'$ (with $N$ instances) runs alongside $Q$.
+We show $M$ and $M'$ reach the exact same shared states and raise the exact
+same set of `(kind, at, from, to)` violation events for every $N \ge 1$
+(`instances = 1` and `instances = 2`) and both `symmetry = false` and
+`symmetry = true`.
+
+- **Tier 1 (`Stateless`).** A step of any $P_i$ reads and writes only shared
+  variables and its own `pc`/`known`; outside a transaction and with no lease
+  it never reads `me` (`atomic \in {NONE, me}` is `atomic = NONE`), and
+  no-op `IterStart` emits no TLA+ code. Every step of $P_i$ at statement $j$
+  is simulated in $M'$ by an idle run of $P_1'$ taking its canonical
+  `idle -> idle` action for `HavocKey(j)` (which leaves all $N$ runs of
+  $P_1'$ idle, so it is always available even for $N = 1$), producing the
+  identical shared-state update and raising the identical event at every
+  merged place of that key. Conversely, any step of $P_1'$ is simulated in
+  $M$ by an idle run of the target $P_i$ (whose `HavocKey(j)` statement has
+  an `idle -> idle` step by rule 4).
+
+- **Tier 2b with common scalar mutex (`has_common_mutex`).** Because every
+  `idle -> non-idle` transition in $P_1, \dots, P_m$ acquires the *same*
+  scalar mutex $\mu \in \{\text{rowLock}, \text{adv}[k]\}$ and no
+  `non-idle -> non-idle` transition releases it, every non-idle run across
+  the entire class $P_1, \dots, P_m$ holds $\mu = \text{me}$. Since $\mu$ is
+  scalar, **at most one run across all of $P_1, \dots, P_m$ can be non-idle
+  at any reachable state of $M$**, regardless of $m$ and $N$. Mapping that
+  unique active run (when present) to one run $r^*$ of $P_1'$ yields an exact
+  1-to-1 strong bisimulation between $M$ and $M'$ for every $N \ge 1$
+  (including $N = 1$, where $M$ had $m$ total runs of the class and $M'$ has
+  $1$, yet $M$ still never had two non-idle runs at once). Any `idle -> idle`
+  step either acquires $\mu$ (only possible when $\mu = \text{NONE}$, so
+  $r^*$ is idle) or is a pure stutter (`LockRow(Miss)` / `Commit(Hit)`) that
+  changes no shared state and raises no event (`Breaks(row, row)` is `FALSE`
+  for both `Always` and `Step` promises).
+
+- **Tier 2a (`CanonicalInTx`) and Tier 2b (`is_single_row_single_tx`).**
+  On a single-row model with no parent row, no lease, and no advisory locks,
+  the only per-run ownership variables any $P_i$ can hold are the scalars
+  `rowLock` and `atomic`. Every `Havoc` action in `tla.rs` is guarded by
+  `IF inner THEN Free(rowLock, me) ELSE rowLock = NONE` and
+  `atomic \in {NONE, me}`. Therefore:
+  1. **At most one run $h$ across $P_1, \dots, P_m$ holds `rowLock = h` or
+     `atomic = h` at any reachable state of $M$.** Two distinct runs
+     $h_1 \neq h_2$ cannot hold `rowLock = h_1` (after `Pause` clears
+     `atomic`) and `atomic = h_2` simultaneously because every `atomic := me`
+     step either guards `Free(rowLock, me)` / `rowLock = NONE` (`Havoc`,
+     `LockRow(Locked)`) or releases `atomic` via `TxEnd` in the same step
+     (`LockRow(Miss)` with `throws = true`), while every `rowLock := me` step
+     guards `atomic \in {NONE, me}`.
+  2. While $h$ holds `rowLock = h` (or `atomic = h`), no other run
+     $r \neq h$ in $P_1, \dots, P_m$ can execute `Havoc` (both `inner = TRUE`
+     and `inner = FALSE` are disabled when `rowLock = h`) or
+     `LockRow(Locked)`! The only actions any unlocked non-idle run $r$ can
+     take are pure no-ops (`LockRow(Miss) -> idle`, or `Commit -> idle` when
+     `rowLock != r`, which leaves `committed`/`cvals`/`status`/`vals`/locks
+     unchanged and raises `PromEv(row, row) = {}`).
+  3. Whenever any run $r$ of $P_i$ executes `Havoc(inner = FALSE)` (through
+     another connection, requiring `rowLock = NONE`), it mutates the
+     committed row immediately while leaving `rowLock = NONE`. If $r$ stays
+     unlocked (e.g. `atomic = NONE`, or after `Pause` clears `atomic`), $r$
+     holds no lock and no uncommitted write. In $M'$, we simulate any
+     lock-holding run $h$ using one run $r^*$ of $P_1'$ (available even for
+     $N = 1$!). Whenever a run $r$ performs `Havoc(inner = FALSE)` without
+     holding `rowLock`/`atomic`, $r^*$ (currently idle, since `rowLock` and
+     `atomic` are not held by the class) executes the same `Havoc(inner = FALSE)`
+     and immediately takes its guaranteed exit (`Rollback -> idle`, or
+     `Commit -> idle` from a commit-only PC, which is a pure no-op since
+     `rowLock = NONE`), returning $r^*$ to `idle` in the exact same shared
+     state with the exact same events! If $r$ later executes another `Havoc`
+     from its unlocked PC (only possible once `rowLock = NONE` again),
+     `from_idle` guarantees $P_1'$ can take that same `Havoc` directly from
+     `idle`. For `CanonicalInTx`, every `Havoc` in a process shares the same
+     `(atomic, can_commit, can_rollback)` capabilities, so the 1-havoc
+     (+ optional 1-commit) representative simulates arbitrary sequences of
+     1, 2, or more `Havoc`s inside the transaction.
+  4. Conversely, every trace of $M'$ is simulated directly by one run of the
+     target $P_i$ in $M$: for `StatefulExact`, $P_i$ has the identical
+     canonical CFG; for `CanonicalInTx`, any run of $P_i$ starts at its
+     matching `Havoc` from `idle`, loops at that `Havoc` (`can_stay`) for
+     any subsequent in-transaction havocs, and takes its matching `Commit`
+     (`can_commit`) or `Rollback` (`can_rollback`) to `idle`.
+
+- **Symmetry (`symmetry = true` and `symmetry = false`).** Symmetry permutes
+  instances *within* each process (`Sym` is the product of per-process
+  `Permutations(Runs_p)`), and every shared variable is permutation-invariant
+  modulo run-ID renaming (`RunNo` and `View` keep non-fingerprint trace
+  variables outside `Fingerprint`). Because the simulation above holds for
+  every concrete trace (without symmetry) and preserves the exact set of
+  reachable shared states and emitted events, quotienting by per-process
+  instance symmetry preserves the exact same reachable shared states and
+  events in both $M$ and $M'$.
+
+The processes are merged as the model is built (`compile_collapsed`), so a
+model never holds a process per collapsed havoc-only one; the slice
+(`check::slices`) asks the same model which processes it keeps, those it runs
+as another one included. The state counts change (fewer runs), and so does
+the line of the report that says where the states grew; the verdicts, places
+and transitions do not. `tests/model.rs` and `compile::havoc_equivalence_tests`
+verify both reduced-vs-unreduced equivalence and `everystate == TLC` parity
+across `instances = 1, 2` and `symmetry = false, true`, and confirm that
+non-equivalent shapes never collapse.
 
 ## Havoc subsumption
 

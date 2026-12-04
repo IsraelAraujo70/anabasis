@@ -823,14 +823,17 @@ mod tests {
                     (Some(p), Some(v)) => (Target::Promise(p), v, slice.rows),
                     _ => (Target::Status, DEFAULT_VALUES, 1),
                 };
-                let mut m = model::compile(
+                let mut m = model::compile_collapsed(
                     slice.ir(),
                     slice.entity(),
                     slice.instances,
                     values,
                     target,
                     rows,
-                );
+                    false,
+                    None,
+                )
+                .expect("corpus model compiles");
                 m.symmetry = slice.symmetry;
                 let once =
                     explore(&m, &dir, &checker, budget(), true).unwrap_or_else(|e| panic!("{e}"));

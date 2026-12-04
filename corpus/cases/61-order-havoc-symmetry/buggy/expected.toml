@@ -1,0 +1,93 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+[[uncovered]]
+file = "src/orders/order-cleanup.service.ts"
+line = 10
+snippet = "tx.order.deleteMany({ where: { id, note: 'expired' } })"
+why = "Deleting Order rows is not modeled (havoc inside a transaction)."
+
+[[uncovered]]
+file = "src/orders/order-cleanup.service.ts"
+line = 16
+snippet = "tx.order.deleteMany({ where: { id, note: 'cancelled' } })"
+why = "Deleting Order rows is not modeled (havoc inside a transaction)."
+
+[[uncovered]]
+file = "src/orders/order-cleanup.service.ts"
+line = 22
+snippet = "tx.order.deleteMany({ where: { id, note: 'archived' } })"
+why = "Deleting Order rows is not modeled (havoc inside a transaction)."
+
+[[uncovered]]
+file = "src/orders/order-cleanup.service.ts"
+line = 28
+snippet = "tx.order.deleteMany({ where: { id, note: 'duplicate' } })"
+why = "Deleting Order rows is not modeled (havoc inside a transaction)."
+
+[[uncovered]]
+file = "src/orders/order-cleanup.service.ts"
+line = 34
+snippet = "tx.order.deleteMany({ where: { id, note: 'stale' } })"
+why = "Deleting Order rows is not modeled (havoc inside a transaction)."
+
+[[uncovered]]
+file = "src/orders/order-cleanup.service.ts"
+line = 40
+snippet = "tx.order.deleteMany({ where: { id, note: 'test' } })"
+why = "Deleting Order rows is not modeled (havoc inside a transaction)."
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "Order has no status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "Order has no status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "Order has no status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "Order has no status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "Order has no status enum."
+
+[user.remaining-never-negative]
+verdict = "violated"
+why = """
+Two concurrent allocations of the last remaining unit both read remaining = 1 and pass the check before either decrements, leaving remaining = -1. Six equivalent in-transaction cleanup handlers also havoc Order via deleteMany and collapse to one representative without losing any violation place."""
+[[user.remaining-never-negative.at]]
+file = "src/orders/orders.service.ts"
+line = 31
+snippet = "this.prisma.order.update({ where: { id }, data: { remaining: { decrement: quantity } } });"
+[[user.remaining-never-negative.at]]
+file = "src/orders/order-cleanup.service.ts"
+line = 10
+snippet = "tx.order.deleteMany({ where: { id, note: 'expired' } })"
+[[user.remaining-never-negative.at]]
+file = "src/orders/order-cleanup.service.ts"
+line = 16
+snippet = "tx.order.deleteMany({ where: { id, note: 'cancelled' } })"
+[[user.remaining-never-negative.at]]
+file = "src/orders/order-cleanup.service.ts"
+line = 22
+snippet = "tx.order.deleteMany({ where: { id, note: 'archived' } })"
+[[user.remaining-never-negative.at]]
+file = "src/orders/order-cleanup.service.ts"
+line = 28
+snippet = "tx.order.deleteMany({ where: { id, note: 'duplicate' } })"
+[[user.remaining-never-negative.at]]
+file = "src/orders/order-cleanup.service.ts"
+line = 34
+snippet = "tx.order.deleteMany({ where: { id, note: 'stale' } })"
+[[user.remaining-never-negative.at]]
+file = "src/orders/order-cleanup.service.ts"
+line = 40
+snippet = "tx.order.deleteMany({ where: { id, note: 'test' } })"
