@@ -1,0 +1,290 @@
+{
+  "ir": 18,
+  "entities": [
+    {
+      "name": "Order",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [],
+      "fields": [
+        { "name": "remaining", "at": "prisma/schema.prisma:13:3" }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrderCleanupController.purgeExpired",
+      "trigger": { "kind": "http", "route": "POST /order-cleanup/:id/expired" },
+      "at": "src/orders/order-cleanup.controller.ts:9:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/orders/order-cleanup.service.ts:9:12",
+          "via": ["src/orders/order-cleanup.controller.ts:10:12"],
+          "body": [
+            {
+              "op": "havoc",
+              "entity": "Order",
+              "at": "src/orders/order-cleanup.service.ts:10:7",
+              "via": ["src/orders/order-cleanup.controller.ts:10:12"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderCleanupController.purgeCancelled",
+      "trigger": { "kind": "http", "route": "POST /order-cleanup/:id/cancelled" },
+      "at": "src/orders/order-cleanup.controller.ts:14:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/orders/order-cleanup.service.ts:15:12",
+          "via": ["src/orders/order-cleanup.controller.ts:15:12"],
+          "body": [
+            {
+              "op": "havoc",
+              "entity": "Order",
+              "at": "src/orders/order-cleanup.service.ts:16:7",
+              "via": ["src/orders/order-cleanup.controller.ts:15:12"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderCleanupController.purgeArchived",
+      "trigger": { "kind": "http", "route": "POST /order-cleanup/:id/archived" },
+      "at": "src/orders/order-cleanup.controller.ts:19:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/orders/order-cleanup.service.ts:21:12",
+          "via": ["src/orders/order-cleanup.controller.ts:20:12"],
+          "body": [
+            {
+              "op": "havoc",
+              "entity": "Order",
+              "at": "src/orders/order-cleanup.service.ts:22:7",
+              "via": ["src/orders/order-cleanup.controller.ts:20:12"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderCleanupController.purgeDuplicate",
+      "trigger": { "kind": "http", "route": "POST /order-cleanup/:id/duplicate" },
+      "at": "src/orders/order-cleanup.controller.ts:24:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/orders/order-cleanup.service.ts:27:12",
+          "via": ["src/orders/order-cleanup.controller.ts:25:12"],
+          "body": [
+            {
+              "op": "havoc",
+              "entity": "Order",
+              "at": "src/orders/order-cleanup.service.ts:28:7",
+              "via": ["src/orders/order-cleanup.controller.ts:25:12"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderCleanupController.purgeStale",
+      "trigger": { "kind": "http", "route": "POST /order-cleanup/:id/stale" },
+      "at": "src/orders/order-cleanup.controller.ts:29:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/orders/order-cleanup.service.ts:33:12",
+          "via": ["src/orders/order-cleanup.controller.ts:30:12"],
+          "body": [
+            {
+              "op": "havoc",
+              "entity": "Order",
+              "at": "src/orders/order-cleanup.service.ts:34:7",
+              "via": ["src/orders/order-cleanup.controller.ts:30:12"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderCleanupController.purgeTest",
+      "trigger": { "kind": "http", "route": "POST /order-cleanup/:id/test" },
+      "at": "src/orders/order-cleanup.controller.ts:34:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/orders/order-cleanup.service.ts:39:12",
+          "via": ["src/orders/order-cleanup.controller.ts:35:12"],
+          "body": [
+            {
+              "op": "havoc",
+              "entity": "Order",
+              "at": "src/orders/order-cleanup.service.ts:40:7",
+              "via": ["src/orders/order-cleanup.controller.ts:35:12"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.create",
+      "trigger": { "kind": "http", "route": "POST /orders" },
+      "at": "src/orders/orders.controller.ts:18:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": { "cmp": ["body.remaining", "<", 0] },
+          "at": "src/orders/orders.service.ts:9:5",
+          "via": ["src/orders/orders.controller.ts:19:12"],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:10:7",
+              "via": ["src/orders/orders.controller.ts:19:12"]
+            }
+          ]
+        },
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": { "default": true },
+          "set": { "remaining": "body.remaining" },
+          "at": "src/orders/orders.service.ts:12:12",
+          "via": ["src/orders/orders.controller.ts:19:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.restock",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/restock" },
+      "at": "src/orders/orders.controller.ts:23:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": { "cmp": ["body.quantity", "<=", 0] },
+          "at": "src/orders/orders.service.ts:16:5",
+          "via": ["src/orders/orders.controller.ts:24:12"],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:17:7",
+              "via": ["src/orders/orders.controller.ts:24:12"]
+            }
+          ]
+        },
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": "any",
+          "set": { "remaining": { "add": "body.quantity" } },
+          "on_no_match": "throw",
+          "at": "src/orders/orders.service.ts:19:12",
+          "via": ["src/orders/orders.controller.ts:24:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.allocate",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/allocate" },
+      "at": "src/orders/orders.controller.ts:28:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": { "cmp": ["body.quantity", "<=", 0] },
+          "at": "src/orders/orders.service.ts:24:5",
+          "via": ["src/orders/orders.controller.ts:29:12"],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:25:7",
+              "via": ["src/orders/orders.controller.ts:29:12"]
+            }
+          ]
+        },
+        {
+          "op": "read",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": "any",
+          "bind": "order",
+          "on_no_match": "throw",
+          "at": "src/orders/orders.service.ts:27:25",
+          "via": ["src/orders/orders.controller.ts:29:12"]
+        },
+        {
+          "op": "if",
+          "cond": { "cmp": ["order.remaining", "<", "body.quantity"] },
+          "at": "src/orders/orders.service.ts:28:5",
+          "via": ["src/orders/orders.controller.ts:29:12"],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:29:7",
+              "via": ["src/orders/orders.controller.ts:29:12"]
+            }
+          ]
+        },
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": "any",
+          "set": { "remaining": { "sub": "body.quantity" } },
+          "on_no_match": "throw",
+          "at": "src/orders/orders.service.ts:31:12",
+          "via": ["src/orders/orders.controller.ts:29:12"]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "remaining-never-negative",
+      "entity": "Order",
+      "at": "anabasis.promises.ts:4:1",
+      "holds": { "cmp": [{ "field": "remaining" }, ">=", 0] }
+    }
+  ],
+  "uncovered": [
+    {
+      "at": "src/orders/order-cleanup.service.ts:10:7",
+      "why": "deleting Order rows is not modeled: anything may happen to Order rows here"
+    },
+    {
+      "at": "src/orders/order-cleanup.service.ts:16:7",
+      "why": "deleting Order rows is not modeled: anything may happen to Order rows here"
+    },
+    {
+      "at": "src/orders/order-cleanup.service.ts:22:7",
+      "why": "deleting Order rows is not modeled: anything may happen to Order rows here"
+    },
+    {
+      "at": "src/orders/order-cleanup.service.ts:28:7",
+      "why": "deleting Order rows is not modeled: anything may happen to Order rows here"
+    },
+    {
+      "at": "src/orders/order-cleanup.service.ts:34:7",
+      "why": "deleting Order rows is not modeled: anything may happen to Order rows here"
+    },
+    {
+      "at": "src/orders/order-cleanup.service.ts:40:7",
+      "why": "deleting Order rows is not modeled: anything may happen to Order rows here"
+    }
+  ]
+}

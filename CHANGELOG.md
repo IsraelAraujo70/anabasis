@@ -7,6 +7,43 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Stateful havoc-only process equivalence reduction (#61)
+
+**Changed**
+
+- Extended havoc-only process collapsing (`Collapse` / `HavocShape` in
+  `crates/anabasis/src/check/model/compile.rs`, documented with a full soundness
+  proof in `docs/model.md`) across three sound tiers so real slices dominated by
+  equivalent havoc-only processes stay constant in process count and state space
+  with exact `everystate == TLC` parity:
+  - **Tier 1 (`Stateless`):** strips no-op `Micro::IterStart` and clears
+    `in_loop = false` on canonical `idle -> idle` actions so outside-transaction
+    `for_each { havoc }` collapses with plain outside-tx havocs.
+  - **Tier 2a (`CanonicalInTx`):** on single-row models without parent/lease,
+    collapses lock-free single-transaction havoc-only processes (even with
+    heterogeneous havoc counts) by `(atomic, can_commit, can_rollback)` into one
+    minimal representative preserving all `Havoc` and `Commit` `Place`s.
+  - **Tier 2b (`StatefulExact`):** on single-row models without parent/lease,
+    collapses in-transaction havoc-only processes with `LockRow`/`LockKey` by
+    BFS-canonicalized CFG under either a common scalar mutex (`has_common_mutex`,
+    exact 1-to-1 strong bisimulation even for `instances = 1`) or single-row
+    single-transaction invariance (`is_single_row_single_tx` with throwing
+    `LockRow`).
+- Kept multi-row (`rows > 1`), parent-row, lease, non-throwing `LockRow`,
+  row-parameterized `LockKey`, `havoc`-before-`LockKey`, distinct lock
+  keys/orders/isolation/`needs_born`, mixed precise+havoc, `conform`, and
+  lock/uncommitted-reading refinement models conservatively uncollapsed.
+- Added clean-origin corpus case `corpus/cases/61-order-havoc-symmetry`
+  (real-Postgres `scenario.test.ts` + M5 conformance, 6 equivalent in-tx
+  cleanups collapsing `9 -> 4` processes, `756` states matching 1 cleanup
+  identically on `everystate` and `TLC`), reduced-vs-unreduced parity tests in
+  `compile.rs`, and integration/soundness tests in `crates/anabasis/tests/model.rs`.
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Per-target in-memory write distrust (#65)
 
 **Changed**

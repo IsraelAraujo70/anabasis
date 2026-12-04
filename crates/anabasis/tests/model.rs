@@ -7677,3 +7677,650 @@ fn a_test_before_a_leave_guards_nothing_after_the_block() {
         vec![(17, String::new())]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #61: Havoc-only process equivalence reduction (stateful in-tx & locks)
+// ---------------------------------------------------------------------------
+
+fn check_with_opts(ir: &Ir, instances: u32, symmetry: bool) -> Report {
+    let run_one = |checker: Checker| {
+        check::check(
+            ir,
+            &Options {
+                checker,
+                instances,
+                values: check::DEFAULT_VALUES,
+                rows: check::DEFAULT_ROWS,
+                symmetry,
+                budget: check::Budget::HOUR,
+                scope: check::Scope::default(),
+                out: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let report = run_one(Checker::everystate());
+    match Checker::tlc() {
+        Ok(tlc) => {
+            let reference = run_one(tlc);
+            for promise in Promise::ALL {
+                assert_eq!(
+                    (reference.verdict(promise), offending(&reference, promise)),
+                    (report.verdict(promise), offending(&report, promise)),
+                    "instances={instances} symmetry={symmetry} {promise}: TLC and everystate disagree"
+                );
+            }
+            let states = |r: &Report| r.entities.iter().map(|e| e.states).collect::<Vec<_>>();
+            assert_eq!(
+                states(&reference),
+                states(&report),
+                "instances={instances} symmetry={symmetry}: state counts differ"
+            );
+        }
+        Err(e) if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => panic!("{e:?}"),
+        Err(_) => {}
+    }
+    report
+}
+
+fn lock_key(func: &str, line: u32) -> Value {
+    json!({
+        "op": "lock",
+        "kind": "key",
+        "key": {"fn": func, "parts": [func]},
+        "at": at(line),
+    })
+}
+
+fn row_lock_key(func: &str, line: u32) -> Value {
+    json!({
+        "op": "lock",
+        "kind": "key",
+        "key": {"fn": func, "parts": [{"row": "Doc", "field": "id", "value": "id"}]},
+        "at": at(line),
+    })
+}
+
+fn lock_row(throws: bool, line: u32) -> Value {
+    json!({
+        "op": "lock",
+        "kind": "row",
+        "entity": "Doc",
+        "row": {"id": "id"},
+        "throws": throws,
+        "at": at(line),
+    })
+}
+
+/// Equivalent in-transaction havoc-only processes (READ COMMITTED, SERIALIZABLE,
+/// optional throw, unconditional throw, advisory lock, throwing row lock, and
+/// outside-tx loop havoc) collapse to O(1) states and processes while reporting
+/// every original havoc place with a counterexample ending in its own process,
+/// across `instances = 1, 2` and `symmetry = true, false` on everystate and TLC.
+#[test]
+fn equivalent_stateful_havoc_only_processes_collapse_without_growing_states() {
+    type BodyFn = fn(u32) -> Vec<Value>;
+    let build = |n: u32, make_body: BodyFn| {
+        let mut procs = vec![process("Doc.create", 1, vec![create(2)])];
+        for i in 0..n {
+            let base = 100 + 20 * i;
+            procs.push(process(&format!("Sync.run{i}"), base, make_body(base)));
+        }
+        ir(&["id"], procs)
+    };
+
+    let shapes: [(&str, BodyFn); 7] = [
+        ("in-tx-rc", |b| {
+            vec![tx(
+                "read_committed",
+                b + 1,
+                vec![json!({"op": "havoc", "entity": "Doc", "at": at(b + 2)})],
+            )]
+        }),
+        ("in-tx-serializable", |b| {
+            vec![tx(
+                "serializable",
+                b + 1,
+                vec![json!({"op": "havoc", "entity": "Doc", "at": at(b + 2)})],
+            )]
+        }),
+        ("in-tx-opt-throw", |b| {
+            vec![tx(
+                "read_committed",
+                b + 1,
+                vec![
+                    json!({"op": "havoc", "entity": "Doc", "at": at(b + 2)}),
+                    json!({"op": "if", "cond": "opaque", "at": at(b + 3), "then": [{"op": "throw", "at": at(b + 4)}]}),
+                ],
+            )]
+        }),
+        ("in-tx-always-throw", |b| {
+            vec![tx(
+                "read_committed",
+                b + 1,
+                vec![
+                    json!({"op": "havoc", "entity": "Doc", "at": at(b + 2)}),
+                    json!({"op": "throw", "at": at(b + 3)}),
+                ],
+            )]
+        }),
+        ("in-tx-adv-lock", |b| {
+            vec![tx(
+                "read_committed",
+                b + 1,
+                vec![
+                    lock_key("doc_lock", b + 1),
+                    json!({"op": "havoc", "entity": "Doc", "at": at(b + 2)}),
+                ],
+            )]
+        }),
+        ("in-tx-row-lock-throws", |b| {
+            vec![tx(
+                "read_committed",
+                b + 1,
+                vec![
+                    lock_row(true, b + 1),
+                    json!({"op": "havoc", "entity": "Doc", "at": at(b + 2)}),
+                ],
+            )]
+        }),
+        ("outside-tx-loop-havoc", |b| {
+            vec![json!({
+                "op": "for_each",
+                "bind": "item",
+                "at": at(b + 1),
+                "body": [{"op": "havoc", "entity": "Doc", "at": at(b + 2)}],
+            })]
+        }),
+    ];
+
+    for &(label, make_body) in &shapes {
+        let ir2 = build(2, make_body);
+        let ir6 = build(6, make_body);
+        for instances in [1u32, 2] {
+            for symmetry in [false, true] {
+                let r2 = check_with_opts(&ir2, instances, symmetry);
+                let r6 = check_with_opts(&ir6, instances, symmetry);
+                assert_eq!(
+                    (r2.entities[0].states, r2.entities[0].processes),
+                    (r6.entities[0].states, r6.entities[0].processes),
+                    "{label} (instances={instances}, sym={symmetry}): states and processes must stay constant from K=2 to K=6"
+                );
+                let expected_lines: BTreeSet<u32> = (0..6).map(|i| 102 + 20 * i).collect();
+                let got_lines: BTreeSet<u32> = offending(&r6, Promise::TerminalIsFinal)
+                    .into_iter()
+                    .map(|(l, _)| l)
+                    .collect();
+                assert_eq!(
+                    got_lines, expected_lines,
+                    "{label}: every collapsed havoc place must be reported"
+                );
+                for p in &r6.entities[0].promises {
+                    if p.promise != Promise::TerminalIsFinal {
+                        continue;
+                    }
+                    for f in p.per_place() {
+                        if let PlaceFinding::Write {
+                            at, transitions, ..
+                        } = f
+                        {
+                            for t in transitions {
+                                let last = t.trace().last().expect("step").clone();
+                                let idx = (at.line - 102) / 20;
+                                assert_eq!(
+                                    (last.at.line, last.process.as_str()),
+                                    (at.line, format!("Sync.run{idx}").as_str()),
+                                    "{label}: last trace step must name the original process and line"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Soundness guard: an unlocked in-tx havoc or a havoc holding a DIFFERENT
+/// advisory lock key must NOT collapse into one holding `doc_lock`, or a real
+/// stale-write violation on a `doc_lock`-guarded writer would vanish (false pass).
+#[test]
+fn different_lock_key_or_unlocked_havoc_never_collapses_into_locked_havoc() {
+    let guarded_writer = process(
+        "Doc.close",
+        20,
+        vec![tx(
+            "read_committed",
+            21,
+            vec![
+                lock_key("doc_lock", 22),
+                read("doc", "id", 23),
+                guard_throw("doc", &["OPEN"], 24),
+                write(by_id("id"), json!("any"), "DONE", 26),
+            ],
+        )],
+    );
+    let locked_havoc = |name: &str, line: u32, key: &str| {
+        process(
+            name,
+            line,
+            vec![tx(
+                "read_committed",
+                line + 1,
+                vec![
+                    lock_key(key, line + 2),
+                    json!({"op": "havoc", "entity": "Doc", "at": at(line + 3)}),
+                ],
+            )],
+        )
+    };
+
+    // Baseline: only `doc_lock` havoc -> `Doc.close` (line 26) is serialized and NOT stale.
+    let safe_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            guarded_writer.clone(),
+            locked_havoc("Sync.sameA", 40, "doc_lock"),
+            locked_havoc("Sync.sameB", 50, "doc_lock"),
+        ],
+    );
+    let safe = check(&safe_ir);
+    assert!(
+        !offending(&safe, Promise::NoStaleTransition)
+            .iter()
+            .any(|(l, _)| *l == 26),
+        "when all havocs take doc_lock, line 26 must not be stale"
+    );
+    assert_eq!(safe.entities[0].processes, 3); // create + close + 1 collapsed Sync.sameA
+
+    // Different advisory key (`other_lock`): MUST NOT collapse into `doc_lock`, so line 26 IS stale!
+    let diff_key_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            guarded_writer.clone(),
+            locked_havoc("Sync.same", 40, "doc_lock"),
+            locked_havoc("Sync.other", 60, "other_lock"),
+        ],
+    );
+    let diff_key = check(&diff_key_ir);
+    assert!(
+        offending(&diff_key, Promise::NoStaleTransition)
+            .iter()
+            .any(|(l, _)| *l == 26),
+        "different lock key must not collapse into doc_lock: line 26 must be stale"
+    );
+    assert_eq!(diff_key.entities[0].processes, 4);
+
+    // Unlocked in-tx havoc: MUST NOT collapse into `doc_lock`, so line 26 IS stale!
+    let unlocked_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            guarded_writer,
+            locked_havoc("Sync.same", 40, "doc_lock"),
+            process(
+                "Sync.unlocked",
+                70,
+                vec![tx(
+                    "read_committed",
+                    71,
+                    vec![json!({"op": "havoc", "entity": "Doc", "at": at(72)})],
+                )],
+            ),
+        ],
+    );
+    let unlocked = check(&unlocked_ir);
+    assert!(
+        offending(&unlocked, Promise::NoStaleTransition)
+            .iter()
+            .any(|(l, _)| *l == 26),
+        "unlocked in-tx havoc must not collapse into doc_lock: line 26 must be stale"
+    );
+    assert_eq!(unlocked.entities[0].processes, 4);
+}
+
+/// Soundness guards for every structural discriminator: different transaction
+/// boundary, different isolation level, different rollback/commit capability,
+/// different lock order, non-throwing row lock, havoc-before-lock, mixed
+/// precise+havoc, and `needs_born` lock differences MUST remain separate.
+#[test]
+fn non_equivalent_havoc_only_shapes_stay_separate() {
+    // 1. Outside-tx vs in-tx RC vs in-tx Serializable vs in-tx opt-throw vs in-tx always-throw:
+    //    all 5 are distinct equivalence classes -> 1 create + 5 = 6 processes!
+    let distinct_tx_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "H.outside",
+                10,
+                vec![json!({"op": "havoc", "entity": "Doc", "at": at(11)})],
+            ),
+            process(
+                "H.rc",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![json!({"op": "havoc", "entity": "Doc", "at": at(22)})],
+                )],
+            ),
+            process(
+                "H.ser",
+                30,
+                vec![tx(
+                    "serializable",
+                    31,
+                    vec![json!({"op": "havoc", "entity": "Doc", "at": at(32)})],
+                )],
+            ),
+            process(
+                "H.optThrow",
+                40,
+                vec![tx(
+                    "read_committed",
+                    41,
+                    vec![
+                        json!({"op": "havoc", "entity": "Doc", "at": at(42)}),
+                        json!({"op": "if", "cond": "opaque", "at": at(43), "then": [{"op": "throw", "at": at(44)}]}),
+                    ],
+                )],
+            ),
+            process(
+                "H.alwaysThrow",
+                50,
+                vec![tx(
+                    "read_committed",
+                    51,
+                    vec![
+                        json!({"op": "havoc", "entity": "Doc", "at": at(52)}),
+                        json!({"op": "throw", "at": at(53)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let rep = check_with_opts(&distinct_tx_ir, 1, true);
+    assert_eq!(
+        rep.entities[0].processes, 6,
+        "all 5 distinct havoc-only tx/isolation/rollback shapes must stay separate"
+    );
+
+    // 2. Different lock acquisition order: (k1; k2; havoc) vs (k2; k1; havoc) stay separate.
+    let lock_order_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Order.ab",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        lock_key("k1", 12),
+                        lock_key("k2", 13),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(14)}),
+                    ],
+                )],
+            ),
+            process(
+                "Order.ba",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        lock_key("k2", 22),
+                        lock_key("k1", 23),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(24)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let rep = check_with_opts(&lock_order_ir, 1, true);
+    assert_eq!(
+        rep.entities[0].processes, 3,
+        "different lock orders must not collapse"
+    );
+
+    // 3. Conservative mutex guards: non-throwing LockRow (`throws: false`) and
+    //    havoc-before-lock (`havoc; LockKey`) are NOT collapsed.
+    let conservative_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "NoThrow.a",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        lock_row(false, 12),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(13)}),
+                    ],
+                )],
+            ),
+            process(
+                "NoThrow.b",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        lock_row(false, 22),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(23)}),
+                    ],
+                )],
+            ),
+            process(
+                "HavocFirst.a",
+                30,
+                vec![tx(
+                    "read_committed",
+                    31,
+                    vec![
+                        json!({"op": "havoc", "entity": "Doc", "at": at(32)}),
+                        lock_key("k1", 33),
+                    ],
+                )],
+            ),
+            process(
+                "HavocFirst.b",
+                40,
+                vec![tx(
+                    "read_committed",
+                    41,
+                    vec![
+                        json!({"op": "havoc", "entity": "Doc", "at": at(42)}),
+                        lock_key("k1", 43),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let rep = check_with_opts(&conservative_ir, 1, true);
+    assert_eq!(
+        rep.entities[0].processes, 5,
+        "non-throwing LockRow and havoc-before-lock must not collapse"
+    );
+
+    // 4. `LockRow(throws=true)` on generated `id` (`needs_born=true`) vs non-generated `code`
+    //    (`needs_born=false`): must NOT collapse!
+    let born_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "ByGen.a",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        lock_row(true, 12),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(13)}),
+                    ],
+                )],
+            ),
+            process(
+                "ByCode.b",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"code": "code"}, "throws": true, "at": at(22)}),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(23)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let rep = check_with_opts(&born_ir, 1, true);
+    assert_eq!(
+        rep.entities[0].processes, 3,
+        "needs_born=true LockRow must not collapse with needs_born=false LockRow"
+    );
+
+    // 5. Row-parameterized advisory lock key (`parts: [row]`) has an unlocked
+    //    specialization (`id != tracked`) that can still havoc the tracked row,
+    //    so it does not satisfy `has_common_mutex` and stays conservatively uncollapsed.
+    let row_key_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "RowKey.a",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        row_lock_key("doc_lock", 12),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(13)}),
+                    ],
+                )],
+            ),
+            process(
+                "RowKey.b",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        row_lock_key("doc_lock", 22),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(23)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let rep = check_with_opts(&row_key_ir, 1, true);
+    assert_eq!(
+        rep.entities[0].processes, 3,
+        "row-parameterized advisory key havoc must stay conservatively uncollapsed"
+    );
+
+    // 6. Mixed precise + havoc inside tx must NOT collapse with pure in-tx havoc.
+    let mixed_ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Mixed.a",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 12),
+                        json!({"op": "havoc", "entity": "Doc", "at": at(13)}),
+                    ],
+                )],
+            ),
+            process(
+                "Pure.b",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![json!({"op": "havoc", "entity": "Doc", "at": at(22)})],
+                )],
+            ),
+        ],
+    );
+    let rep = check_with_opts(&mixed_ir, 1, true);
+    assert_eq!(
+        rep.entities[0].processes, 3,
+        "mixed write+havoc must not collapse with pure in-tx havoc"
+    );
+}
+
+/// Soundness guard: on a two-row user promise (`rows = 2`), stateful in-tx
+/// havoc-only processes are NOT collapsed (so independent per-slot row locks
+/// are never dropped under `instances = 1`).
+#[test]
+fn multi_row_model_does_not_collapse_stateful_in_tx_havoc() {
+    let ir: Ir = serde_json::from_value(json!({
+        "ir": 18,
+        "entities": [{
+            "name": "Seat",
+            "status": {"field": "status", "enum": "SeatStatus", "at": "prisma/schema.prisma:1:3"},
+            "default": "FREE",
+            "terminal": [],
+            "generated": ["id"],
+            "states": [
+                {"name": "FREE", "at": "prisma/schema.prisma:2:3"},
+                {"name": "HELD", "at": "prisma/schema.prisma:3:3"},
+            ],
+            "fields": [],
+        }],
+        "processes": [
+            process("Seat.create", 1, vec![json!({"op": "create", "entity": "Seat", "status": {"default": true}, "at": at(2)})]),
+            process("Seat.syncA", 10, vec![tx("read_committed", 11, vec![json!({"op": "havoc", "entity": "Seat", "at": at(12)})])]),
+            process("Seat.syncB", 20, vec![tx("read_committed", 21, vec![json!({"op": "havoc", "entity": "Seat", "at": at(22)})])]),
+        ],
+        "transition_tables": [],
+        "promises": [{
+            "name": "at-most-one-held",
+            "entity": "Seat",
+            "rows": ["a", "b"],
+            "at": "anabasis.promises.ts:1:1",
+            "holds": {"or": [
+                {"cmp": [{"field": "status", "row": "a"}, "!=", "HELD"]},
+                {"cmp": [{"field": "status", "row": "b"}, "!=", "HELD"]},
+            ]},
+        }],
+        "uncovered": [],
+    }))
+    .expect("valid IR");
+    let report = check::check(
+        &ir,
+        &Options {
+            checker: Checker::everystate(),
+            instances: 1,
+            values: (-1, 1),
+            rows: 2,
+            symmetry: true,
+            budget: check::Budget::HOUR,
+            scope: check::Scope::default(),
+            out: None,
+        },
+    )
+    .expect("check succeeds");
+    // All 3 processes stay separate on the 2-row promise (no stateful collapse).
+    assert_eq!(report.promises[0].slice.processes, 3);
+    assert!(
+        !report.promises[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("as another of the same shape")),
+        "multi-row promise must not collapse stateful in-tx havocs: {:?}",
+        report.promises[0].notes
+    );
+}
