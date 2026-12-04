@@ -23,29 +23,44 @@
 //!   non-`this` value) can only affect instances in that class's hierarchy
 //!   (`this_any` / `this_fields`), not reads, inputs, `Date`s, or unrelated
 //!   classes.
+//! - Writes into or hand-outs of `this` inside an **ordinary instance method**
+//!   (`onModuleInit() { bus.subscribe(this.handle.bind(this)); }`,
+//!   `register(this)`, `Object.assign(this, init)`, `this[k] = v`) are also
+//!   scoped to that class's hierarchy (`this_any` / `this_fields`) when the
+//!   whole-project audit proves the method cannot execute with a foreign `this`:
+//!   the class and every possible subclass satisfy `class_always_returns_fresh_this`
+//!   (no external/mixin heritage, no custom class/method/parameter decorators,
+//!   no returning constructor), the method is never read as a value or
+//!   destructured (outside safe self-binding `this.m.bind(this)`), and the
+//!   project has no `eval`/`with`/`Function`, prototype manipulation, unguarded
+//!   `Proxy`, dynamic computed reads/calls on non-plain targets, `thisArg`
+//!   channels (`forEach(cb, thisArg)`), or foreign-`this` `.call`/`.apply`/
+//!   `.bind`/`Reflect.apply` (#130).
 //! - Writes with a **known static key** (`obj.prop = v`, `header[10] = 0`,
 //!   `Object.assign(target, { extra })`, `Reflect.set(target, 'extra', v)`,
 //!   `Object.defineProperty(target, 'extra', ...)`) record only that concrete
 //!   property name (never `dynamic`) when the target is non-fresh and the key
 //!   is not `__proto__`/`prototype`.
-//! - Any other target or dynamic write keeps the conservative project-wide rule
-//!   (`props` / `dynamic`), and in any ordinary method `this` is still treated
-//!   conservatively for dynamic writes (`m.call(row)`), as in #120.
+//! - Any other target, dynamic write, or ordinary-method `this` that fails the
+//!   audit keeps the conservative project-wide rule (`props` / `dynamic` /
+//!   `any_field`).
 
 use std::collections::{HashMap, HashSet};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     AccessorProperty, Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    BindingPattern, CallExpression, Class, ClassElement, Expression, ForInStatement,
-    ForOfStatement, ForStatementLeft, Function, IdentifierReference, MemberExpression,
-    MethodDefinition, MethodDefinitionKind, NewExpression, ObjectExpression, ObjectPropertyKind,
-    Program, PropertyDefinition, SimpleAssignmentTarget, StaticBlock, UnaryExpression,
-    UnaryOperator, UpdateExpression,
+    AssignmentTargetProperty, BinaryExpression, BinaryOperator, BindingPattern, CallExpression,
+    Class, ClassElement, ConditionalExpression, Expression, ForInStatement, ForOfStatement,
+    ForStatementLeft, Function, IdentifierReference, IfStatement, MemberExpression,
+    MethodDefinition, MethodDefinitionKind, NewExpression, ObjectAssignmentTarget,
+    ObjectExpression, ObjectPattern, ObjectPropertyKind, Program, PropertyDefinition, PropertyKey,
+    SimpleAssignmentTarget, Statement, StaticBlock, UnaryExpression, UnaryOperator,
+    UpdateExpression, VariableDeclarationKind, WithStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{NodeId, ScopeFlags, Semantic, SymbolId};
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 
 use super::value::ClassRef;
 use crate::project::{Export, FileId, ImportName, Project};
@@ -107,6 +122,17 @@ impl<'a> WriteSet<'a> {
         }
         let mut this_any_ptrs: HashSet<usize> = HashSet::new();
         let mut this_field_ptrs: HashSet<(usize, String)> = HashSet::new();
+        let mut relied_heritage_globals: HashSet<&'static str> = HashSet::new();
+        let (classes_with_unsafe_subclass, unsafe_dynamic_heritage) =
+            collect_unsafe_subclasses(p, &file_eval, &mut relied_heritage_globals);
+        let project_unsafe_eval = file_eval.iter().any(|&e| e);
+        let mut audit = OrdinaryThisAudit {
+            global_unsafe: project_unsafe_eval || unsafe_dynamic_heritage,
+            relied_global_props: relied_heritage_globals,
+            ..Default::default()
+        };
+        let mut method_doubts: Vec<MethodThisDoubt> = Vec::new();
+        let mut method_field_writes: Vec<MethodThisFieldWrite> = Vec::new();
         for (file, source) in p.files.iter().enumerate() {
             let mut finder = Finder {
                 p,
@@ -116,15 +142,92 @@ impl<'a> WriteSet<'a> {
                 file_eval: &file_eval,
                 pre_define_keys: &pre_define_keys,
                 pre_define_any,
+                class_by_ptr: &class_by_ptr,
+                classes_with_unsafe_subclass: &classes_with_unsafe_subclass,
                 class: None,
+                ordinary_class: None,
                 this_at: None,
                 this_in_class_method: false,
+                in_static_init: false,
                 constructor: 0,
                 class_method: 0,
+                ordinary_method_entry: None,
+                method_this: None,
                 classes: &mut this_any_ptrs,
                 class_fields: &mut this_field_ptrs,
+                audit: &mut audit,
+                method_doubts: &mut method_doubts,
+                method_field_writes: &mut method_field_writes,
+                direct_callee_spans: HashSet::new(),
+                safe_member_spans: HashSet::new(),
+                safe_ident_spans: HashSet::new(),
+                write_lhs_spans: HashSet::new(),
+                read_only_member_spans: HashSet::new(),
             };
             finder.visit_program(source.program);
+        }
+        let h1_invalidated = audit.h1_methods.iter().any(|(cls_ptr, m_name)| {
+            set.props.contains(m_name)
+                || set.fields.contains(m_name)
+                || set.accessors.contains(m_name)
+                || set.dynamic_accessor
+                || this_field_ptrs.iter().any(|(_, f)| f == m_name)
+                || method_field_writes.iter().any(|fw| &fw.prop == m_name)
+                || class_hierarchy_has_non_method_member(
+                    p,
+                    &file_eval,
+                    &class_by_ptr,
+                    *cls_ptr,
+                    m_name,
+                )
+        });
+        let h2_invalidated = audit.used_safe_proxy
+            && (audit.has_object_values_entries
+                || audit.has_object_spread
+                || audit.has_for_in
+                || audit.has_non_this_object_assign
+                || set.props.contains("constructor")
+                || set.fields.contains("constructor"));
+        let called_written_method = audit.called_methods.iter().any(|m| {
+            set.props.contains(m)
+                || set.fields.contains(m)
+                || this_field_ptrs.iter().any(|(_, f)| f == m)
+                || method_field_writes.iter().any(|fw| &fw.prop == m)
+        });
+        let global_unsafe = audit.global_unsafe
+            || h1_invalidated
+            || h2_invalidated
+            || called_written_method
+            || (audit.used_safe_bind && set.props.contains("bind"))
+            || (audit.used_safe_call_apply
+                && (set.props.contains("call") || set.props.contains("apply")))
+            || (audit.used_constructor_name
+                && (set.accessors.contains("name")
+                    || set.accessors.contains("constructor")
+                    || set.dynamic_accessor))
+            || audit
+                .relied_global_props
+                .iter()
+                .any(|k| set.props.contains(*k));
+        for d in method_doubts {
+            let safe = !global_unsafe && !audit.extracted_methods.contains(&d.method_name);
+            if safe {
+                this_any_ptrs.insert(d.class_ptr);
+            } else {
+                match d.doubt {
+                    Doubt::Write => set.dynamic = true,
+                    Doubt::Handed => set.any_field = true,
+                }
+            }
+        }
+        for fw in method_field_writes {
+            let safe = !global_unsafe && !audit.extracted_methods.contains(&fw.method_name);
+            if safe {
+                this_field_ptrs.insert((fw.class_ptr, fw.prop));
+            } else {
+                set.fields.insert(fw.prop.clone());
+                set.props.insert(fw.prop);
+            }
         }
         for (file, source) in p.files.iter().enumerate() {
             for node in source.semantic.nodes().iter() {
@@ -190,6 +293,61 @@ enum Doubt {
     Handed,
 }
 
+/// Pending dynamic write or hand-out of `this` inside an eligible ordinary method (#130).
+struct MethodThisDoubt {
+    class_ptr: usize,
+    method_name: String,
+    doubt: Doubt,
+}
+
+/// Pending static field write on `this` inside an eligible ordinary method (#130).
+struct MethodThisFieldWrite {
+    class_ptr: usize,
+    method_name: String,
+    prop: String,
+}
+
+/// Whole-project soundness audit for ordinary-method `this` scoping (#130).
+#[derive(Default)]
+struct OrdinaryThisAudit {
+    /// Set when any project-wide channel can invoke an ordinary method with a
+    /// foreign `this` (or extract arbitrary methods dynamically).
+    global_unsafe: bool,
+    /// Specific method names read as values or destructured anywhere in the
+    /// project (outside safe self-binding `this.m.bind(this)` and read-only
+    /// tests on non-class targets).
+    extracted_methods: HashSet<String>,
+    /// Whether any `.bind` call was approved as safe (H1/H2); invalidated if
+    /// any code writes a `bind` property on a non-fresh object.
+    used_safe_bind: bool,
+    /// Whether any `.call`/`.apply` call was approved as safe (H1/H3);
+    /// invalidated if any code writes `call`/`apply` on a non-fresh object.
+    used_safe_call_apply: bool,
+    /// Whether `this.constructor.name` was exempted; invalidated if any
+    /// accessor named `name` (or dynamic accessor) exists.
+    used_constructor_name: bool,
+    /// Writable global / built-in factory property names relied on by
+    /// `is_non_class_read_target` or `resolve_heritage_class`; invalidated if
+    /// `set.props` contains any of them (#130 R1 F7, F10).
+    relied_global_props: HashSet<&'static str>,
+    /// `(class_ptr, method_name)` pairs (including `#private` methods) approved
+    /// under H1; invalidated if written anywhere, an accessor, or shadowed by a
+    /// non-method/param-property/getter in the class hierarchy (#130 R1 F8, R2 F4).
+    h1_methods: Vec<(usize, String)>,
+    /// Whether an H2 `is_safe_self_bind_proxy` was approved; collapsed to
+    /// `global_unsafe` if own-key enumeration/spread/non-`this` `Object.assign`
+    /// or `constructor` writes exist in the project (#130 R2 F2).
+    used_safe_proxy: bool,
+    has_object_values_entries: bool,
+    has_object_spread: bool,
+    has_for_in: bool,
+    has_non_this_object_assign: bool,
+    /// Static method names called as direct callees (`obj.m(...)`); if any of
+    /// these names is also written anywhere, an arbitrary callback could be
+    /// installed and invoked with `this === obj` (#130 R2 F9).
+    called_methods: HashSet<String>,
+}
+
 /// Provenance of an object being written to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
@@ -215,22 +373,55 @@ struct Finder<'p, 's, 'w, 'a> {
     /// Whether any file has a dynamic `defineProperty`, `defineProperties`,
     /// `__defineGetter__`, `__defineSetter__`, or `setPrototypeOf`.
     pre_define_any: bool,
-    /// The class being walked, when it extends nothing.
+    /// Map from `Class` AST pointer to `ClassRef` across all project files.
+    class_by_ptr: &'s HashMap<usize, ClassRef<'a>>,
+    /// Project classes that have a direct or transitive unsafe subclass
+    /// (returning constructor, custom decorator, etc.).
+    classes_with_unsafe_subclass: &'s HashSet<usize>,
+    /// The class being walked, when it extends nothing (construction-time `this`).
     class: Option<usize>,
+    /// The class being walked, when eligible for ordinary-method `this` scoping.
+    ordinary_class: Option<usize>,
     /// The class `this` is the instance being built of (or the class
     /// itself, in a static block) where the walk is; `None` anywhere else.
     this_at: Option<usize>,
     /// Whether `this` is bound to a class method, constructor, field
     /// initializer, or static block (rather than a standalone function).
     this_in_class_method: bool,
+    /// Whether we are walking a `static` field/accessor initializer or `static {}`
+    /// block (where `this` is the constructor function, not an instance; #130 R2 F4).
+    in_static_init: bool,
     /// The function of the constructor being walked.
     constructor: usize,
     /// The function of any `MethodDefinition` currently being entered.
     class_method: usize,
+    /// `(class_ptr, method_name)` for an eligible ordinary method currently
+    /// being entered by `visit_method_definition`.
+    ordinary_method_entry: Option<(usize, String)>,
+    /// `(class_ptr, method_name)` when walking an eligible ordinary method
+    /// (or an arrow function lexically inside it).
+    method_this: Option<(usize, String)>,
     /// The classes `this_any` is made of, by address.
     classes: &'w mut HashSet<usize>,
     /// Per-class static field writes `(class_ptr, field)`.
     class_fields: &'w mut HashSet<(usize, String)>,
+    /// Project-wide audit state for ordinary-method `this` scoping.
+    audit: &'w mut OrdinaryThisAudit,
+    /// Pending ordinary-method dynamic writes / hand-outs of `this`.
+    method_doubts: &'w mut Vec<MethodThisDoubt>,
+    /// Pending ordinary-method static field writes on `this`.
+    method_field_writes: &'w mut Vec<MethodThisFieldWrite>,
+    /// Member expressions in the current file that are direct callees of a `CallExpression`.
+    direct_callee_spans: HashSet<Span>,
+    /// Member expressions in the current file approved under H1/H2/H3.
+    safe_member_spans: HashSet<Span>,
+    /// Unshadowed global identifier references (`Reflect`, `Proxy`, `Object`,
+    /// `JSON`, `Array`) appearing directly in an audited safe position (#130 R1 F3).
+    safe_ident_spans: HashSet<Span>,
+    /// Member expressions in the current file that are pure write LHS / delete / numeric compound targets.
+    write_lhs_spans: HashSet<Span>,
+    /// Member expressions in the current file used only in read-only tests (`!x`, `typeof x`, `if (x)`, `===`).
+    read_only_member_spans: HashSet<Span>,
 }
 
 impl Finder<'_, '_, '_, '_> {
@@ -253,9 +444,23 @@ impl Finder<'_, '_, '_, '_> {
     fn static_property_of(&mut self, target: &Expression<'_>, prop: String) {
         if matches!(target.get_inner_expression(), Expression::ThisExpression(_)) {
             if is_proto_write_key(&prop) {
-                self.this_in_doubt(Doubt::Write);
+                // Never scope `__proto__` / `prototype` writes on `this` in
+                // ordinary methods: prototype mutation can affect unrelated objects.
+                if let Some(class) = self.this_at {
+                    self.classes.insert(class);
+                } else {
+                    self.set.dynamic = true;
+                    self.set.any_field = true;
+                    self.audit.global_unsafe = true;
+                }
             } else if let Some(class) = self.this_at {
                 self.class_fields.insert((class, prop));
+            } else if let Some((class, ref method_name)) = self.method_this {
+                self.method_field_writes.push(MethodThisFieldWrite {
+                    class_ptr: class,
+                    method_name: method_name.clone(),
+                    prop,
+                });
             } else if self.this_in_class_method {
                 self.set.fields.insert(prop);
             } else {
@@ -293,12 +498,19 @@ impl Finder<'_, '_, '_, '_> {
     /// `this` may get any field written; outside a class, any property of
     /// anything when written so.
     fn this_in_doubt(&mut self, doubt: Doubt) {
-        match (self.this_at, doubt) {
-            (Some(class), _) => {
-                self.classes.insert(class);
+        if let Some(class) = self.this_at {
+            self.classes.insert(class);
+        } else if let Some((class, ref method_name)) = self.method_this {
+            self.method_doubts.push(MethodThisDoubt {
+                class_ptr: class,
+                method_name: method_name.clone(),
+                doubt,
+            });
+        } else {
+            match doubt {
+                Doubt::Write => self.set.dynamic = true,
+                Doubt::Handed => self.set.any_field = true,
             }
-            (None, Doubt::Write) => self.set.dynamic = true,
-            (None, Doubt::Handed) => self.set.any_field = true,
         }
     }
 
@@ -331,7 +543,14 @@ impl Finder<'_, '_, '_, '_> {
                     Expression::ThisExpression(_)
                 ) && self.this_at.is_none()
                 {
-                    self.this_in_doubt(Doubt::Write);
+                    if static_key_name(&c.expression).is_some() {
+                        // Static literal computed write on `this` in an ordinary method
+                        // (e.g. `(this as Record<string, unknown>)['status'] = 'PAID'`):
+                        // keep conservative (#65 R1 F11).
+                        self.set.dynamic = true;
+                    } else {
+                        self.this_in_doubt(Doubt::Write);
+                    }
                 } else if let Some(prop) = static_key_name(&c.expression) {
                     self.static_property_of(&c.object, prop);
                 } else {
@@ -346,6 +565,12 @@ impl Finder<'_, '_, '_, '_> {
                     let field = format!("#{}", p.field.name);
                     if let Some(class) = self.this_at {
                         self.class_fields.insert((class, field));
+                    } else if let Some((class, ref method_name)) = self.method_this {
+                        self.method_field_writes.push(MethodThisFieldWrite {
+                            class_ptr: class,
+                            method_name: method_name.clone(),
+                            prop: field,
+                        });
                     } else {
                         self.set.fields.insert(field);
                     }
@@ -1043,6 +1268,395 @@ impl Finder<'_, '_, '_, '_> {
             _ => true,
         }
     }
+
+    /// Whether `e` is provably a proto-safe plain literal/const table or
+    /// `process.env` that cannot be a class instance or prototype (#130 R2 F1/F3/F5/F6).
+    /// Only used for static non-dangerous member reads and immediate non-escaping
+    /// `.includes(...)` / `(m[k] ??= []).push(...)` lookups.
+    fn is_non_class_static_read_target(&mut self, e: &Expression<'_>) -> bool {
+        match e.get_inner_expression() {
+            Expression::ObjectExpression(o) => !obj_has_proto_key(o),
+            Expression::ArrayExpression(_) => true,
+            Expression::StaticMemberExpression(s) => {
+                if s.property.name == "env" && is_unshadowed_global(self.sem, &s.object, "process")
+                {
+                    self.audit.relied_global_props.insert("process");
+                    self.audit.relied_global_props.insert("env");
+                    return true;
+                }
+                false
+            }
+            Expression::Identifier(id) => {
+                if self.file_eval[self.file] {
+                    return false;
+                }
+                let Some(sym) = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                else {
+                    return false;
+                };
+                resolve_const_plain_object(
+                    self.p,
+                    self.file_eval,
+                    self.file,
+                    sym,
+                    &mut self.audit.relied_global_props,
+                    0,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is an unescaped, proto-safe local `const` initialized to
+    /// `Object.create(null)` (which has a `null` prototype — no `constructor`,
+    /// `__lookupGetter__`, or `forEach`).
+    fn is_proto_safe_null_proto_ident(&mut self, e: &Expression<'_>) -> bool {
+        if self.file_eval[self.file] {
+            return false;
+        }
+        let Expression::Identifier(id) = e.get_inner_expression() else {
+            return false;
+        };
+        let scoping = self.sem.scoping();
+        let Some(sym) = id
+            .reference_id
+            .get()
+            .and_then(|r| scoping.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+            return false;
+        }
+        let AstKind::VariableDeclarator(d) = self.sem.symbol_declaration(sym).kind() else {
+            return false;
+        };
+        let Some(Expression::CallExpression(c)) =
+            d.init.as_ref().map(Expression::get_inner_expression)
+        else {
+            return false;
+        };
+        if !is_object_create_null(self.sem, c) {
+            return false;
+        }
+        if !sym_is_proto_safe(
+            self.p,
+            self.file,
+            self.sem,
+            sym,
+            true,
+            &mut self.audit.relied_global_props,
+        ) {
+            return false;
+        }
+        self.audit.relied_global_props.insert("Object");
+        self.audit.relied_global_props.insert("create");
+        true
+    }
+
+    /// Whether a dynamic computed read `c` (`table[k]`) is immediately consumed
+    /// by a non-escaping `.includes(...)` or `(groups[k] ??= []).push(...)` call
+    /// on a provably proto-safe plain lookup table (#130 R2 F3).
+    fn is_safe_immediate_computed_read(
+        &mut self,
+        c: &oxc_ast::ast::ComputedMemberExpression<'_>,
+    ) -> bool {
+        if !self.is_non_class_static_read_target(&c.object) {
+            return false;
+        }
+        let nodes = self.sem.nodes();
+        let Some(c_node) = nodes.iter().find(
+            |n| matches!(n.kind(), AstKind::ComputedMemberExpression(cm) if cm.span == c.span),
+        ) else {
+            return false;
+        };
+        let (cur, par) = skip_transparent_up(self.sem, c_node.id());
+        let cur_span = nodes.kind(cur).span();
+        match nodes.kind(par) {
+            AstKind::StaticMemberExpression(m)
+                if m.object.span() == cur_span && m.property.name == "includes" =>
+            {
+                let (m_cur, m_par) = skip_transparent_up(self.sem, par);
+                if matches!(
+                    nodes.kind(m_par),
+                    AstKind::CallExpression(call) if call.callee.span() == nodes.kind(m_cur).span()
+                ) {
+                    self.audit.relied_global_props.insert("includes");
+                    return true;
+                }
+                false
+            }
+            AstKind::AssignmentExpression(a)
+                if a.operator == AssignmentOperator::LogicalNullish
+                    && a.left.span() == cur_span
+                    && matches!(
+                        a.right.get_inner_expression(),
+                        Expression::ArrayExpression(_)
+                    ) =>
+            {
+                let (a_cur, a_par) = skip_transparent_up(self.sem, par);
+                if let AstKind::StaticMemberExpression(m) = nodes.kind(a_par)
+                    && m.object.span() == nodes.kind(a_cur).span()
+                    && m.property.name == "push"
+                {
+                    let (m_cur, m_par) = skip_transparent_up(self.sem, a_par);
+                    if matches!(
+                        nodes.kind(m_par),
+                        AstKind::CallExpression(call) if call.callee.span() == nodes.kind(m_cur).span()
+                    ) {
+                        self.audit.relied_global_props.insert("push");
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn mark_read_only_expr(&mut self, e: &Expression<'_>) {
+        if let Some(m) = e.get_inner_expression().as_member_expression() {
+            self.read_only_member_spans.insert(m.span());
+        }
+    }
+
+    fn mark_simple_write_lhs(&mut self, t: &SimpleAssignmentTarget<'_>) {
+        let member = match t {
+            SimpleAssignmentTarget::TSAsExpression(e) => {
+                e.expression.get_inner_expression().as_member_expression()
+            }
+            SimpleAssignmentTarget::TSSatisfiesExpression(e) => {
+                e.expression.get_inner_expression().as_member_expression()
+            }
+            SimpleAssignmentTarget::TSNonNullExpression(e) => {
+                e.expression.get_inner_expression().as_member_expression()
+            }
+            SimpleAssignmentTarget::TSTypeAssertion(e) => {
+                e.expression.get_inner_expression().as_member_expression()
+            }
+            other => other.as_member_expression(),
+        };
+        if let Some(m) = member {
+            self.write_lhs_spans.insert(m.span());
+        }
+    }
+
+    fn mark_safe_global_ident(&mut self, e: &Expression<'_>) {
+        if let Expression::Identifier(id) = e.get_inner_expression() {
+            self.safe_ident_spans.insert(id.span);
+        }
+    }
+
+    /// Audit a `CallExpression` for channels that can invoke an ordinary class
+    /// method with a foreign `this` or extract methods reflectively (#130).
+    fn audit_call_for_ordinary_this(&mut self, it: &CallExpression<'_>) {
+        let callee = it.callee.get_inner_expression();
+        if is_unshadowed_global(self.sem, callee, "Function") || callee.is_specific_id("eval") {
+            self.audit.global_unsafe = true;
+            return;
+        }
+        if is_unshadowed_global(self.sem, callee, "Array") {
+            self.mark_safe_global_ident(callee);
+            return;
+        }
+        let Some(m) = callee.as_member_expression() else {
+            return;
+        };
+        let has_spread = it
+            .arguments
+            .iter()
+            .any(|a| matches!(a, Argument::SpreadElement(_)));
+        let prop = member_static_name(m);
+        let is_super_recv = matches!(m.object().get_inner_expression(), Expression::Super(_));
+        if is_super_recv {
+            // `super.<method>(...)` resolves via `[[HomeObject]].[[Prototype]]`
+            // regardless of `this` and forwards the caller's `this` (#130 R1 F1):
+            // only keep it as a direct callee when overriding the exact same
+            // eligible method name (`override onModuleInit() { super.onModuleInit(); }`).
+            if let Some(ref name) = prop
+                && let Some((_, ref enclosing_name)) = self.method_this
+                && enclosing_name == name
+            {
+                self.direct_callee_spans.insert(m.span());
+            }
+        } else if prop.is_some() || matches!(m, MemberExpression::PrivateFieldExpression(_)) {
+            self.direct_callee_spans.insert(m.span());
+        }
+        let Some(name) = prop else {
+            return;
+        };
+        // Approve direct identifier uses of audited globals (`Object.<m>(...)`,
+        // `Reflect.<m>(...)`, `JSON.<m>(...)`, `Array.<m>(...)`) so that only
+        // aliasing/destructuring (`const R = Reflect`, `const [{ get }] = [Reflect]`)
+        // trips `visit_identifier_reference` (#130 R1 F3).
+        if is_unshadowed_global(self.sem, m.object(), "Object")
+            || is_unshadowed_global(self.sem, m.object(), "Reflect")
+            || is_unshadowed_global(self.sem, m.object(), "JSON")
+            || is_unshadowed_global(self.sem, m.object(), "Array")
+            || is_unshadowed_typed_array_global(self.sem, m.object())
+        {
+            self.mark_safe_global_ident(m.object());
+        }
+        if !is_super_recv {
+            self.audit.called_methods.insert(name.clone());
+        }
+        match name.as_str() {
+            "constructor" | "eval" | "Function" | "Proxy" | "defineProperty"
+            | "defineProperties" | "__defineGetter__" | "__defineSetter__" => {
+                self.audit.global_unsafe = true;
+            }
+            "values" | "entries" => {
+                self.audit.has_object_values_entries = true;
+            }
+            "call" | "apply" | "bind" => {
+                // H2 `value.bind(client)` approved inside an `is_safe_self_bind_proxy`
+                // already has its span in `safe_member_spans` (#130 R1 F4).
+                if self.safe_member_spans.contains(&m.span()) {
+                    return;
+                }
+                // H1: `this.<declaredMethod>.bind(this, ...)` / `.call(this, ...)` /
+                // `.apply(this, ...)` inside a non-static safe class construction
+                // context or eligible ordinary method (#130 R2 F4).
+                let current_cls = if self.in_static_init {
+                    None
+                } else {
+                    self.this_at
+                        .or_else(|| self.method_this.as_ref().map(|(c, _)| *c))
+                };
+                if let Some(cls_ptr) = current_cls
+                    && !has_spread
+                    && it
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .is_some_and(|e| {
+                            matches!(e.get_inner_expression(), Expression::ThisExpression(_))
+                        })
+                    && let Some(inner_m) = m.object().get_inner_expression().as_member_expression()
+                    && matches!(
+                        inner_m.object().get_inner_expression(),
+                        Expression::ThisExpression(_)
+                    )
+                    && let Some(inner_name) = member_static_or_private_name(inner_m)
+                    && class_declares_method(
+                        self.p,
+                        self.file_eval,
+                        self.class_by_ptr,
+                        cls_ptr,
+                        &inner_name,
+                    )
+                {
+                    self.safe_member_spans.insert(m.span());
+                    self.safe_member_spans.insert(inner_m.span());
+                    self.audit.h1_methods.push((cls_ptr, inner_name));
+                    if name == "bind" {
+                        self.audit.used_safe_bind = true;
+                    } else {
+                        self.audit.used_safe_call_apply = true;
+                    }
+                    return;
+                }
+                // H3: `<Builtin>.prototype.<safeBuiltinMethod>.call/apply(...)`
+                // (e.g. `Object.prototype.hasOwnProperty.call(obj, key)`).
+                if matches!(name.as_str(), "call" | "apply")
+                    && let Some((proto_m_span, proto_span, builtin_span, builtin_name)) =
+                        is_safe_builtin_proto_call(self.sem, m.object())
+                {
+                    self.safe_member_spans.insert(m.span());
+                    self.safe_member_spans.insert(proto_m_span);
+                    self.safe_member_spans.insert(proto_span);
+                    self.safe_ident_spans.insert(builtin_span);
+                    self.audit.relied_global_props.insert(builtin_name);
+                    self.audit.used_safe_call_apply = true;
+                    return;
+                }
+                self.audit.global_unsafe = true;
+            }
+            "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast"
+            | "findLastIndex" | "flatMap" => {
+                if has_spread || it.arguments.len() >= 2 {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            "stringify" | "parse" => {
+                // `JSON.stringify(row, replacer)` invokes `replacer` with `this === row` (#130 R1 F9).
+                if has_spread || it.arguments.len() >= 2 {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            "from" | "fromAsync" => {
+                if has_spread || it.arguments.len() >= 3 {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            "construct" if is_reflect(m, "construct") => {
+                if has_spread || it.arguments.len() >= 3 {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            "get" if is_reflect(m, "get") => {
+                if self.safe_member_spans.contains(&m.span()) {
+                    // Approved H2 `Reflect.get(client, key)` inside `is_safe_self_bind_proxy`.
+                } else if !has_spread
+                    && let Some(k) = it
+                        .arguments
+                        .get(1)
+                        .and_then(Argument::as_expression)
+                        .and_then(static_key_name)
+                {
+                    if is_audit_dangerous_prop(&k) {
+                        self.audit.global_unsafe = true;
+                    }
+                    self.audit.extracted_methods.insert(k);
+                } else {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            "getOwnPropertyDescriptor" => {
+                if !has_spread
+                    && let Some(k) = it
+                        .arguments
+                        .get(1)
+                        .and_then(Argument::as_expression)
+                        .and_then(static_key_name)
+                {
+                    if is_audit_dangerous_prop(&k) {
+                        self.audit.global_unsafe = true;
+                    }
+                    self.audit.extracted_methods.insert(k);
+                } else {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            "create" if is_object_global(self.sem, m.object()) => {
+                if has_spread || !is_object_create_null(self.sem, it) {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            "getOwnPropertyDescriptors"
+            | "getPrototypeOf"
+            | "setPrototypeOf"
+            | "__lookupGetter__"
+            | "__lookupSetter__" => {
+                if name == "setPrototypeOf" {
+                    let is_null_proto = !has_spread
+                        && it.arguments.len() == 2
+                        && it.arguments[1].as_expression().is_some_and(|e| {
+                            matches!(e.get_inner_expression(), Expression::NullLiteral(_))
+                        });
+                    if !is_null_proto {
+                        self.audit.global_unsafe = true;
+                    }
+                } else {
+                    self.audit.global_unsafe = true;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 struct TargetMembers<'f, 'p, 's, 'w, 'a>(&'f mut Finder<'p, 's, 'w, 'a>);
@@ -1056,11 +1670,78 @@ impl<'a> Visit<'a> for TargetMembers<'_, '_, '_, '_, '_> {
 impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         self.target(&it.left);
+        if matches!(
+            it.operator,
+            AssignmentOperator::Assign
+                | AssignmentOperator::Addition
+                | AssignmentOperator::Subtraction
+                | AssignmentOperator::Multiplication
+                | AssignmentOperator::Division
+                | AssignmentOperator::Remainder
+                | AssignmentOperator::Exponential
+                | AssignmentOperator::ShiftLeft
+                | AssignmentOperator::ShiftRight
+                | AssignmentOperator::ShiftRightZeroFill
+                | AssignmentOperator::BitwiseOR
+                | AssignmentOperator::BitwiseXOR
+                | AssignmentOperator::BitwiseAnd
+        ) && let Some(simple) = it.left.as_simple_assignment_target()
+        {
+            self.mark_simple_write_lhs(simple);
+        }
         walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_object_pattern(&mut self, it: &ObjectPattern<'a>) {
+        for prop in &it.properties {
+            if let Some(name) = super::interp::key_name(&prop.key) {
+                if is_audit_dangerous_destructure_prop(&name) {
+                    self.audit.global_unsafe = true;
+                }
+                self.audit.extracted_methods.insert(name);
+            } else if !prop
+                .key
+                .as_expression()
+                .is_some_and(|e| is_numeric_index_key(self.p, self.file, self.sem, e))
+            {
+                self.audit.global_unsafe = true;
+            }
+        }
+        walk::walk_object_pattern(self, it);
+    }
+
+    fn visit_object_assignment_target(&mut self, it: &ObjectAssignmentTarget<'a>) {
+        for prop in &it.properties {
+            match prop {
+                AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                    let name = p.binding.name.as_str();
+                    if is_audit_dangerous_destructure_prop(name) {
+                        self.audit.global_unsafe = true;
+                    }
+                    self.audit.extracted_methods.insert(name.to_owned());
+                }
+                AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                    if let Some(name) = super::interp::key_name(&p.name) {
+                        if is_audit_dangerous_destructure_prop(&name) {
+                            self.audit.global_unsafe = true;
+                        }
+                        self.audit.extracted_methods.insert(name);
+                    } else if !p
+                        .name
+                        .as_expression()
+                        .is_some_and(|e| is_numeric_index_key(self.p, self.file, self.sem, e))
+                    {
+                        self.audit.global_unsafe = true;
+                    }
+                }
+            }
+        }
+        walk::walk_object_assignment_target(self, it);
     }
 
     fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
         self.simple_target(&it.argument);
+        self.mark_simple_write_lhs(&it.argument);
         walk::walk_update_expression(self, it);
     }
 
@@ -1068,9 +1749,88 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
         if it.operator == UnaryOperator::Delete
             && let Some(m) = unwrap_delete_member(&it.argument)
         {
+            self.write_lhs_spans.insert(m.span());
             self.member(m);
+        } else if matches!(
+            it.operator,
+            UnaryOperator::LogicalNot | UnaryOperator::Typeof | UnaryOperator::Void
+        ) {
+            self.mark_read_only_expr(&it.argument);
+            if it.operator == UnaryOperator::Typeof
+                && (is_unshadowed_global(self.sem, &it.argument, "Object")
+                    || is_unshadowed_global(self.sem, &it.argument, "Array")
+                    || is_unshadowed_global(self.sem, &it.argument, "JSON")
+                    || is_unshadowed_global(self.sem, &it.argument, "Reflect")
+                    || is_unshadowed_global(self.sem, &it.argument, "Proxy")
+                    || is_unshadowed_typed_array_global(self.sem, &it.argument))
+            {
+                self.mark_safe_global_ident(&it.argument);
+            }
         }
         walk::walk_unary_expression(self, it);
+    }
+
+    fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
+        if matches!(
+            it.operator,
+            BinaryOperator::Equality
+                | BinaryOperator::Inequality
+                | BinaryOperator::StrictEquality
+                | BinaryOperator::StrictInequality
+                | BinaryOperator::In
+        ) {
+            self.mark_read_only_expr(&it.left);
+            self.mark_read_only_expr(&it.right);
+        } else if it.operator == BinaryOperator::Instanceof
+            && (is_unshadowed_global(self.sem, &it.right, "Array")
+                || is_unshadowed_global(self.sem, &it.right, "Object")
+                || is_unshadowed_typed_array_global(self.sem, &it.right))
+        {
+            self.mark_safe_global_ident(&it.right);
+        }
+        walk::walk_binary_expression(self, it);
+    }
+
+    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+        self.mark_read_only_expr(&it.test);
+        walk::walk_if_statement(self, it);
+    }
+
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        self.mark_read_only_expr(&it.test);
+        walk::walk_conditional_expression(self, it);
+    }
+
+    fn visit_with_statement(&mut self, it: &WithStatement<'a>) {
+        self.audit.global_unsafe = true;
+        walk::walk_with_statement(self, it);
+    }
+
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        let is_unshadowed = it
+            .reference_id
+            .get()
+            .is_some_and(|r| self.sem.scoping().get_reference(r).symbol_id().is_none());
+        if !is_unshadowed {
+            return;
+        }
+        match it.name.as_str() {
+            "eval" | "Function" => {
+                self.audit.global_unsafe = true;
+            }
+            "Reflect" | "Proxy" | "Object" | "JSON" | "Array" | "Int8Array" | "Uint8Array"
+            | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
+            | "Float32Array" | "Float64Array" | "BigInt64Array" | "BigUint64Array"
+            | "Float16Array"
+                if !self.safe_ident_spans.contains(&it.span) =>
+            {
+                // Aliasing or destructuring audited globals (`const R = Reflect`,
+                // `const [{ get }] = [Reflect]`, `const O = Object`, `const P = Proxy`,
+                // `const U = Uint8Array`) bypasses call-site checks (#130 R1 F3, R2 F7).
+                self.audit.global_unsafe = true;
+            }
+            _ => {}
+        }
     }
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
@@ -1078,32 +1838,59 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
             && let Some(t) = it.left.as_assignment_target()
         {
             self.target(t);
+            if let Some(simple) = t.as_simple_assignment_target() {
+                self.mark_simple_write_lhs(simple);
+            }
         }
         walk::walk_for_of_statement(self, it);
     }
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.audit.has_for_in = true;
         if !matches!(it.left, ForStatementLeft::VariableDeclaration(_))
             && let Some(t) = it.left.as_assignment_target()
         {
             self.target(t);
+            if let Some(simple) = t.as_simple_assignment_target() {
+                self.mark_simple_write_lhs(simple);
+            }
         }
         walk::walk_for_in_statement(self, it);
     }
 
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        if it
+            .properties
+            .iter()
+            .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+        {
+            self.audit.has_object_spread = true;
+        }
+        walk::walk_object_expression(self, it);
+    }
+
     fn visit_class(&mut self, it: &Class<'a>) {
+        let ptr = std::ptr::from_ref(it) as usize;
+        if let Some(h) = &it.heritage
+            && (is_unshadowed_global(self.sem, &h.expression, "Array")
+                || is_unshadowed_global(self.sem, &h.expression, "Object")
+                || is_unshadowed_typed_array_global(self.sem, &h.expression))
+        {
+            self.mark_safe_global_ident(&h.expression);
+        }
         let plain = it.heritage.is_none()
             && !it.declare
             && it
                 .decorators
                 .iter()
                 .all(|d| is_nestjs_metadata_decorator(self.p, self.file, d));
-        let outer = std::mem::replace(
-            &mut self.class,
-            plain.then_some(std::ptr::from_ref(it) as usize),
-        );
+        let safe_ord = !self.classes_with_unsafe_subclass.contains(&ptr)
+            && class_safe_for_ordinary_methods(self.p, self.file_eval, self.file, it, 0);
+        let outer = std::mem::replace(&mut self.class, plain.then_some(ptr));
+        let outer_ord = std::mem::replace(&mut self.ordinary_class, safe_ord.then_some(ptr));
         walk::walk_class(self, it);
         self.class = outer;
+        self.ordinary_class = outer_ord;
     }
 
     // A computed key and a decorator run with the `this` around the class;
@@ -1112,9 +1899,11 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
 
     fn visit_decorator(&mut self, it: &oxc_ast::ast::Decorator<'a>) {
         let outer = self.this_at.take();
+        let outer_method_this = self.method_this.take();
         let outer_in_cls = std::mem::replace(&mut self.this_in_class_method, false);
         walk::walk_decorator(self, it);
         self.this_at = outer;
+        self.method_this = outer_method_this;
         self.this_in_class_method = outer_in_cls;
     }
 
@@ -1128,16 +1917,24 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
         self.visit_property_key(&it.key);
         if let Some(value) = &it.value {
             let outer = std::mem::replace(&mut self.this_at, self.class);
+            let outer_method_this = self.method_this.take();
             let outer_in_cls = std::mem::replace(&mut self.this_in_class_method, true);
+            let outer_static = std::mem::replace(&mut self.in_static_init, it.r#static);
             self.visit_expression(value);
             self.this_at = outer;
+            self.method_this = outer_method_this;
             self.this_in_class_method = outer_in_cls;
+            self.in_static_init = outer_static;
         }
     }
 
     fn visit_object_property(&mut self, it: &oxc_ast::ast::ObjectProperty<'a>) {
         if !is_plain_primitive_lit(&it.value) {
             self.method_name(&it.key);
+        }
+        if super::interp::key_name(&it.key).as_deref() == Some("__proto__") {
+            // `{ __proto__: new Patcher(), outer() { super.fill(); } }` (#130 R1 F1).
+            self.audit.global_unsafe = true;
         }
         walk::walk_object_property(self, it);
     }
@@ -1150,19 +1947,27 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
         self.visit_property_key(&it.key);
         if let Some(value) = &it.value {
             let outer = std::mem::replace(&mut self.this_at, self.class);
+            let outer_method_this = self.method_this.take();
             let outer_in_cls = std::mem::replace(&mut self.this_in_class_method, true);
+            let outer_static = std::mem::replace(&mut self.in_static_init, it.r#static);
             self.visit_expression(value);
             self.this_at = outer;
+            self.method_this = outer_method_this;
             self.this_in_class_method = outer_in_cls;
+            self.in_static_init = outer_static;
         }
     }
 
     fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
         let outer = std::mem::replace(&mut self.this_at, self.class);
+        let outer_method_this = self.method_this.take();
         let outer_in_cls = std::mem::replace(&mut self.this_in_class_method, true);
+        let outer_static = std::mem::replace(&mut self.in_static_init, true);
         walk::walk_static_block(self, it);
         self.this_at = outer;
+        self.method_this = outer_method_this;
         self.this_in_class_method = outer_in_cls;
+        self.in_static_init = outer_static;
     }
 
     fn visit_object_method_property(&mut self, it: &oxc_ast::ast::ObjectMethodProperty<'a>) {
@@ -1185,6 +1990,7 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
         }
         let outer_ctor = self.constructor;
         let outer_method = self.class_method;
+        let outer_ord_entry = self.ordinary_method_entry.take();
         let fn_ptr = std::ptr::from_ref(&*it.value) as usize;
         self.class_method = fn_ptr;
         if it.kind == MethodDefinitionKind::Constructor {
@@ -1200,33 +2006,62 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                     self.set.methods.insert(id.name.as_str().to_owned());
                 }
             }
+        } else if let Some(ord_cls) = self.ordinary_class
+            && !it.r#static
+            && it.kind == MethodDefinitionKind::Method
+            && it.value.body.is_some()
+            && it
+                .decorators
+                .iter()
+                .all(|d| is_nestjs_method_metadata_decorator(self.p, self.file, d))
+            && it.value.params.items.iter().all(|param| {
+                param
+                    .decorators
+                    .iter()
+                    .all(|d| is_nestjs_param_metadata_decorator(self.p, self.file, d))
+            })
+            && it.value.params.rest.as_ref().is_none_or(|rest| {
+                rest.decorators
+                    .iter()
+                    .all(|d| is_nestjs_param_metadata_decorator(self.p, self.file, d))
+            })
+            && let Some(m_name) = property_key_static_or_private_name(&it.key)
+            && !is_numeric_or_special_method_name(&m_name)
+        {
+            self.ordinary_method_entry = Some((ord_cls, m_name));
         }
         walk::walk_method_definition(self, it);
         self.constructor = outer_ctor;
         self.class_method = outer_method;
+        self.ordinary_method_entry = outer_ord_entry;
     }
 
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         let fn_ptr = std::ptr::from_ref(it) as usize;
-        let at = if fn_ptr == self.constructor {
-            self.class
+        let (at, m_this) = if fn_ptr == self.constructor {
+            (self.class, None)
+        } else if fn_ptr == self.class_method && self.ordinary_method_entry.is_some() {
+            (None, self.ordinary_method_entry.clone())
         } else {
-            None
+            (None, None)
         };
         let in_cls = fn_ptr == self.class_method;
         let outer = std::mem::replace(&mut self.this_at, at);
+        let outer_method_this = std::mem::replace(&mut self.method_this, m_this);
         let outer_in_cls = std::mem::replace(&mut self.this_in_class_method, in_cls);
         walk::walk_function(self, it, flags);
         self.this_at = outer;
+        self.method_this = outer_method_this;
         self.this_in_class_method = outer_in_cls;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         // `this` handed to any call (a library's `set`, an aliased
-        // `Object.assign`) may get any field written.
-        if hands_this(&it.arguments) {
+        // `Object.assign`, `this.handle.bind(this)`) may get any field written.
+        if hands_this_with_sem(self.sem, self.file_eval[self.file], &it.arguments) {
             self.this_in_doubt(Doubt::Handed);
         }
+        self.audit_call_for_ordinary_this(it);
         // A writer called directly writes into its first argument only (and
         // `Reflect.set` into its receiver, the fourth); taken as a value
         // (`const assign = Object.assign`), it may write into anything
@@ -1259,13 +2094,37 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                 .arguments
                 .iter()
                 .any(|a| matches!(a, Argument::SpreadElement(_)));
+            if name == Some("setPrototypeOf") {
+                let is_null_proto = !has_spread
+                    && it.arguments.len() == 2
+                    && it.arguments[1].as_expression().is_some_and(|e| {
+                        matches!(e.get_inner_expression(), Expression::NullLiteral(_))
+                    });
+                if !is_null_proto {
+                    // Always invalidate ordinary-method `this` scoping on
+                    // `setPrototypeOf(o, proto)` even for `FreshPlain` `o` (#130 R1 F2).
+                    self.audit.global_unsafe = true;
+                }
+                let fresh_plain = !has_spread
+                    && it
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .is_some_and(|t| self.classify_target(t, 0) == TargetKind::FreshPlain);
+                if !fresh_plain {
+                    self.set.dynamic = true;
+                }
+            }
             if has_spread {
                 self.set.dynamic = true;
             } else {
                 match name {
                     Some("assign") => {
                         match it.arguments.first().and_then(Argument::as_expression) {
-                            None => self.set.dynamic = true,
+                            None => {
+                                self.audit.has_non_this_object_assign = true;
+                                self.set.dynamic = true;
+                            }
                             Some(target)
                                 if matches!(
                                     target.get_inner_expression(),
@@ -1275,6 +2134,7 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                                 self.this_in_doubt(Doubt::Write);
                             }
                             Some(target) => {
+                                self.audit.has_non_this_object_assign = true;
                                 if let Some(keys) = static_assign_keys(self.sem, &it.arguments[1..])
                                 {
                                     for k in keys {
@@ -1304,7 +2164,14 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                                         Expression::ThisExpression(_)
                                     ) =>
                                 {
-                                    self.this_in_doubt(Doubt::Write);
+                                    // Keep `Object.defineProperty` / `Reflect.set` /
+                                    // `Reflect.deleteProperty` on `this` conservative
+                                    // outside construction-time `this` (#65 R1 F11).
+                                    if let Some(class) = self.this_at {
+                                        self.classes.insert(class);
+                                    } else {
+                                        self.set.dynamic = true;
+                                    }
                                 }
                                 (Some(target), Some(k)) => {
                                     self.static_property_of(target, k.clone());
@@ -1346,14 +2213,22 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
             if let Some(k) = static_key {
                 self.set.accessors.insert(k.clone());
                 if matches!(target.get_inner_expression(), Expression::ThisExpression(_)) {
-                    self.this_in_doubt(Doubt::Write);
+                    if let Some(class) = self.this_at {
+                        self.classes.insert(class);
+                    } else {
+                        self.set.dynamic = true;
+                    }
                 } else {
                     self.static_property_of(target, k);
                 }
             } else {
                 self.set.dynamic_accessor = true;
                 if matches!(target.get_inner_expression(), Expression::ThisExpression(_)) {
-                    self.this_in_doubt(Doubt::Write);
+                    if let Some(class) = self.this_at {
+                        self.classes.insert(class);
+                    } else {
+                        self.set.dynamic = true;
+                    }
                 } else {
                     self.any_property_of(target);
                 }
@@ -1368,8 +2243,37 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        if hands_this(&it.arguments) {
+        if hands_this_with_sem(self.sem, self.file_eval[self.file], &it.arguments) {
             self.this_in_doubt(Doubt::Handed);
+        }
+        let callee = it.callee.get_inner_expression();
+        if is_unshadowed_global(self.sem, callee, "Function") {
+            self.audit.global_unsafe = true;
+        }
+        if is_unshadowed_global(self.sem, callee, "Array")
+            || is_unshadowed_typed_array_global(self.sem, callee)
+        {
+            self.mark_safe_global_ident(callee);
+        }
+        if callee
+            .as_member_expression()
+            .and_then(member_static_name)
+            .as_deref()
+            .is_some_and(|n| matches!(n, "constructor" | "Function" | "Proxy"))
+        {
+            self.audit.global_unsafe = true;
+        }
+        if is_unshadowed_global(self.sem, callee, "Proxy") {
+            if let Some(h2) = is_safe_self_bind_proxy(self.sem, self.file_eval[self.file], it) {
+                self.mark_safe_global_ident(callee);
+                self.safe_ident_spans.insert(h2.reflect_ident_span);
+                self.safe_member_spans.insert(h2.reflect_get_member_span);
+                self.safe_member_spans.insert(h2.value_bind_member_span);
+                self.audit.used_safe_bind = true;
+                self.audit.used_safe_proxy = true;
+            } else {
+                self.audit.global_unsafe = true;
+            }
         }
         walk::walk_new_expression(self, it);
     }
@@ -1378,7 +2282,12 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
         &mut self,
         it: &oxc_ast::ast::TaggedTemplateExpression<'a>,
     ) {
-        if it.quasi.expressions.iter().any(expr_hands_this) {
+        if it
+            .quasi
+            .expressions
+            .iter()
+            .any(|e| expr_hands_this_with_sem(self.sem, self.file_eval[self.file], e, 0))
+        {
             self.this_in_doubt(Doubt::Handed);
         }
         walk::walk_tagged_template_expression(self, it);
@@ -1389,6 +2298,9 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
         // `Reflect.set`) taken as a value, also through `globalThis.Object`.
         if writer(it) {
             self.set.dynamic = true;
+            if it.static_property_name().and_then(|n| n.as_str()) == Some("setPrototypeOf") {
+                self.audit.global_unsafe = true;
+            }
         }
         if let Some(name) = it.static_property_name().and_then(|n| n.as_str()) {
             if matches!(name, "__defineGetter__" | "__defineSetter__") {
@@ -1413,6 +2325,82 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
             );
             if date_setter {
                 self.set.date_setters = true;
+            }
+        }
+        if !self.safe_member_spans.contains(&it.span()) {
+            // Allow `this.constructor.name` (e.g. `new Logger(this.constructor.name)`)
+            // while flagging every other `.constructor` read (#130 R1 F3).
+            if let MemberExpression::StaticMemberExpression(s) = it
+                && s.property.name == "name"
+                && let Expression::StaticMemberExpression(inner) = s.object.get_inner_expression()
+                && inner.property.name == "constructor"
+                && matches!(
+                    inner.object.get_inner_expression(),
+                    Expression::ThisExpression(_)
+                )
+            {
+                self.safe_member_spans.insert(inner.span);
+                self.audit.used_constructor_name = true;
+            }
+            let is_direct_callee = self.direct_callee_spans.contains(&it.span());
+            let is_write_lhs = self.write_lhs_spans.contains(&it.span());
+            let is_read_only = self.read_only_member_spans.contains(&it.span());
+            if let Some(name) = member_static_name(it) {
+                if matches!(name.as_str(), "prototype" | "__proto__" | "constructor") {
+                    self.audit.global_unsafe = true;
+                }
+                if !is_direct_callee {
+                    if is_audit_dangerous_member_prop(&name) {
+                        self.audit.global_unsafe = true;
+                    }
+                    if is_reflect_obj(it.object())
+                        && matches!(
+                            name.as_str(),
+                            "get"
+                                | "apply"
+                                | "construct"
+                                | "getOwnPropertyDescriptor"
+                                | "getPrototypeOf"
+                                | "setPrototypeOf"
+                        )
+                    {
+                        self.audit.global_unsafe = true;
+                    }
+                    if !is_write_lhs && !is_read_only {
+                        if is_thisarg_or_json_method(&name) {
+                            self.audit.global_unsafe = true;
+                        }
+                        if !self.is_non_class_static_read_target(it.object()) {
+                            self.audit.extracted_methods.insert(name);
+                        }
+                    }
+                }
+            } else if let MemberExpression::PrivateFieldExpression(p) = it {
+                if !is_direct_callee && !is_write_lhs && !is_read_only {
+                    self.audit
+                        .extracted_methods
+                        .insert(format!("#{}", p.field.name));
+                }
+            } else if let MemberExpression::ComputedMemberExpression(c) = it {
+                // Dynamic computed read or call (`obj[k]` or `obj[k](...)`):
+                // can extract any method or `Object`/`Array.prototype` properties
+                // (`['cons'+'tructor']`, `['for'+'Each']`) unless it is a write
+                // target, a guaranteed numeric key, an unescaped `Object.create(null)`,
+                // or a non-escaping immediate `.includes`/`.push` lookup (#130 R2 F3).
+                if !is_write_lhs
+                    && !is_guaranteed_numeric_key(
+                        self.p,
+                        self.file,
+                        self.sem,
+                        &c.expression,
+                        &mut self.audit.relied_global_props,
+                        0,
+                    )
+                    && !self.is_proto_safe_null_proto_ident(&c.object)
+                    && !self.is_safe_immediate_computed_read(c)
+                {
+                    self.audit.global_unsafe = true;
+                }
             }
         }
         walk::walk_member_expression(self, it);
@@ -1967,6 +2955,12 @@ fn is_numeric_key_identifier(
     let AstKind::VariableDeclarator(d) = decl.kind() else {
         return false;
     };
+    if matches!(
+        sem.nodes().kind(sem.nodes().parent_id(decl.id())),
+        AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Var
+    ) {
+        return false;
+    }
     if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
         return false;
     }
@@ -2032,6 +3026,12 @@ fn is_safe_key_identifier(
     let AstKind::VariableDeclarator(d) = decl.kind() else {
         return false;
     };
+    if matches!(
+        sem.nodes().kind(sem.nodes().parent_id(decl.id())),
+        AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Var
+    ) {
+        return false;
+    }
     if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
         return false;
     }
@@ -2285,51 +3285,625 @@ fn is_plain_primitive_lit(e: &Expression<'_>) -> bool {
     )
 }
 
-/// Whether `e` hands `this` (directly, through TS wrappers, or inside an
-/// object/array/conditional/logical/sequence/spread expression, stopping at
-/// member reads like `this.id`).
-fn expr_hands_this(e: &Expression<'_>) -> bool {
+/// Whether `e` hands `this` (directly, through TS wrappers, immutable local
+/// aliases like `const self = this`, or inside an object/array/conditional/
+/// logical/sequence/spread expression, stopping at member reads like `this.id`).
+fn expr_hands_this_with_sem(
+    sem: &Semantic<'_>,
+    has_eval: bool,
+    e: &Expression<'_>,
+    depth: u32,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
     match e.get_inner_expression() {
         Expression::ThisExpression(_) => true,
+        Expression::Identifier(id) if !has_eval => {
+            let scoping = sem.scoping();
+            let Some(sym) = id
+                .reference_id
+                .get()
+                .and_then(|r| scoping.get_reference(r).symbol_id())
+            else {
+                return false;
+            };
+            if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+                return false;
+            }
+            let decl = sem.symbol_declaration(sym);
+            let AstKind::VariableDeclarator(d) = decl.kind() else {
+                return false;
+            };
+            if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
+                return false;
+            }
+            d.init
+                .as_ref()
+                .is_some_and(|init| expr_hands_this_with_sem(sem, has_eval, init, depth + 1))
+        }
         Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
-            ObjectPropertyKind::ObjectProperty(prop) => expr_hands_this(&prop.value),
-            ObjectPropertyKind::SpreadProperty(s) => expr_hands_this(&s.argument),
+            ObjectPropertyKind::ObjectProperty(prop) => {
+                expr_hands_this_with_sem(sem, has_eval, &prop.value, depth + 1)
+            }
+            ObjectPropertyKind::SpreadProperty(s) => {
+                expr_hands_this_with_sem(sem, has_eval, &s.argument, depth + 1)
+            }
             ObjectPropertyKind::MethodProperty(_) => false,
         }),
         Expression::ArrayExpression(a) => a.elements.iter().any(|el| match el {
-            oxc_ast::ast::ArrayExpressionElement::SpreadElement(s) => expr_hands_this(&s.argument),
+            oxc_ast::ast::ArrayExpressionElement::SpreadElement(s) => {
+                expr_hands_this_with_sem(sem, has_eval, &s.argument, depth + 1)
+            }
             oxc_ast::ast::ArrayExpressionElement::Elision(_) => false,
-            other => other.as_expression().is_some_and(expr_hands_this),
+            other => other
+                .as_expression()
+                .is_some_and(|ex| expr_hands_this_with_sem(sem, has_eval, ex, depth + 1)),
         }),
         Expression::ConditionalExpression(c) => {
-            expr_hands_this(&c.consequent) || expr_hands_this(&c.alternate)
+            expr_hands_this_with_sem(sem, has_eval, &c.consequent, depth + 1)
+                || expr_hands_this_with_sem(sem, has_eval, &c.alternate, depth + 1)
         }
-        Expression::LogicalExpression(l) => expr_hands_this(&l.left) || expr_hands_this(&l.right),
-        Expression::SequenceExpression(s) => s.expressions.last().is_some_and(expr_hands_this),
-        Expression::AssignmentExpression(a) => expr_hands_this(&a.right),
-        Expression::AwaitExpression(a) => expr_hands_this(&a.argument),
+        Expression::LogicalExpression(l) => {
+            expr_hands_this_with_sem(sem, has_eval, &l.left, depth + 1)
+                || expr_hands_this_with_sem(sem, has_eval, &l.right, depth + 1)
+        }
+        Expression::SequenceExpression(s) => s
+            .expressions
+            .last()
+            .is_some_and(|ex| expr_hands_this_with_sem(sem, has_eval, ex, depth + 1)),
+        Expression::AssignmentExpression(a) => {
+            expr_hands_this_with_sem(sem, has_eval, &a.right, depth + 1)
+        }
+        Expression::AwaitExpression(a) => {
+            expr_hands_this_with_sem(sem, has_eval, &a.argument, depth + 1)
+        }
         _ => false,
     }
 }
 
 /// Whether `this` is handed through any argument.
-fn hands_this(args: &[Argument<'_>]) -> bool {
+fn hands_this_with_sem(sem: &Semantic<'_>, has_eval: bool, args: &[Argument<'_>]) -> bool {
     args.iter().any(|a| match a {
-        Argument::SpreadElement(s) => expr_hands_this(&s.argument),
-        other => other.as_expression().is_some_and(expr_hands_this),
+        Argument::SpreadElement(s) => expr_hands_this_with_sem(sem, has_eval, &s.argument, 0),
+        other => other
+            .as_expression()
+            .is_some_and(|e| expr_hands_this_with_sem(sem, has_eval, e, 0)),
     })
 }
 
 /// `Reflect.<name>`, also through `globalThis.Reflect`.
 fn is_reflect(m: &MemberExpression<'_>, name: &str) -> bool {
-    let object = m.object().get_inner_expression();
-    m.static_property_name().and_then(|n| n.as_str()) == Some(name)
-        && (object.is_specific_id("Reflect")
-            || object
-                .as_member_expression()
-                .and_then(|m| m.static_property_name())
-                .and_then(|n| n.as_str())
-                == Some("Reflect"))
+    member_static_name(m).as_deref() == Some(name) && is_reflect_obj(m.object())
+}
+
+fn is_reflect_obj(e: &Expression<'_>) -> bool {
+    let object = e.get_inner_expression();
+    object.is_specific_id("Reflect")
+        || object
+            .as_member_expression()
+            .and_then(member_static_name)
+            .as_deref()
+            == Some("Reflect")
+}
+
+fn is_object_global(sem: &Semantic<'_>, e: &Expression<'_>) -> bool {
+    let object = e.get_inner_expression();
+    is_unshadowed_global(sem, object, "Object")
+        || object
+            .as_member_expression()
+            .and_then(member_static_name)
+            .as_deref()
+            == Some("Object")
+}
+
+fn is_unshadowed_typed_array_global(sem: &Semantic<'_>, e: &Expression<'_>) -> bool {
+    const NAMES: &[&str] = &[
+        "Int8Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array",
+        "BigUint64Array",
+        "Float16Array",
+    ];
+    NAMES.iter().any(|g| is_unshadowed_global(sem, e, g))
+}
+
+/// Static property name from a `MemberExpression` (`a.b`, `a['b']`, ``a[`b`]``).
+fn member_static_name(m: &MemberExpression<'_>) -> Option<String> {
+    match m {
+        MemberExpression::StaticMemberExpression(s) => Some(s.property.name.as_str().to_owned()),
+        MemberExpression::ComputedMemberExpression(c) => static_key_name(&c.expression),
+        MemberExpression::PrivateFieldExpression(_) => None,
+    }
+}
+
+fn member_static_or_private_name(m: &MemberExpression<'_>) -> Option<String> {
+    match m {
+        MemberExpression::PrivateFieldExpression(p) => Some(format!("#{}", p.field.name)),
+        other => member_static_name(other),
+    }
+}
+
+fn property_key_static_or_private_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::PrivateIdentifier(p) => Some(format!("#{}", p.name)),
+        other => super::interp::key_name(other),
+    }
+}
+
+fn is_numeric_or_special_method_name(name: &str) -> bool {
+    matches!(name, "Infinity" | "-Infinity" | "NaN" | "undefined")
+        || (!name.is_empty() && name.parse::<f64>().is_ok_and(f64::is_finite))
+}
+
+fn is_typed_array_global_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Int8Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "Float16Array"
+    )
+}
+
+fn is_audit_dangerous_prop(name: &str) -> bool {
+    is_typed_array_global_name(name)
+        || matches!(
+            name,
+            "call"
+                | "apply"
+                | "bind"
+                | "prototype"
+                | "__proto__"
+                | "constructor"
+                | "eval"
+                | "Function"
+                | "Proxy"
+                | "Reflect"
+                | "Object"
+                | "JSON"
+                | "Array"
+                | "get"
+                | "construct"
+                | "defineProperty"
+                | "defineProperties"
+                | "getOwnPropertyDescriptor"
+                | "getOwnPropertyDescriptors"
+                | "getPrototypeOf"
+                | "setPrototypeOf"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__"
+                | "forEach"
+                | "map"
+                | "filter"
+                | "some"
+                | "every"
+                | "find"
+                | "findIndex"
+                | "findLast"
+                | "findLastIndex"
+                | "flatMap"
+                | "from"
+                | "fromAsync"
+                | "stringify"
+                | "parse"
+                | "create"
+        )
+}
+
+fn is_audit_dangerous_member_prop(name: &str) -> bool {
+    is_typed_array_global_name(name)
+        || matches!(
+            name,
+            "call"
+                | "apply"
+                | "bind"
+                | "eval"
+                | "Function"
+                | "Proxy"
+                | "Reflect"
+                | "Object"
+                | "JSON"
+                | "Array"
+                | "defineProperty"
+                | "defineProperties"
+                | "getOwnPropertyDescriptor"
+                | "getOwnPropertyDescriptors"
+                | "getPrototypeOf"
+                | "setPrototypeOf"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__"
+        )
+}
+
+fn is_audit_dangerous_destructure_prop(name: &str) -> bool {
+    is_typed_array_global_name(name)
+        || matches!(
+            name,
+            "call"
+                | "apply"
+                | "bind"
+                | "prototype"
+                | "__proto__"
+                | "constructor"
+                | "eval"
+                | "Function"
+                | "Proxy"
+                | "Reflect"
+                | "Object"
+                | "JSON"
+                | "Array"
+                | "defineProperty"
+                | "defineProperties"
+                | "getOwnPropertyDescriptor"
+                | "getOwnPropertyDescriptors"
+                | "getPrototypeOf"
+                | "setPrototypeOf"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__"
+                | "forEach"
+                | "map"
+                | "filter"
+                | "some"
+                | "every"
+                | "find"
+                | "findIndex"
+                | "findLast"
+                | "findLastIndex"
+                | "flatMap"
+                | "from"
+                | "fromAsync"
+                | "stringify"
+                | "parse"
+        )
+}
+
+fn is_thisarg_or_json_method(name: &str) -> bool {
+    matches!(
+        name,
+        "forEach"
+            | "map"
+            | "filter"
+            | "some"
+            | "every"
+            | "find"
+            | "findIndex"
+            | "findLast"
+            | "findLastIndex"
+            | "flatMap"
+            | "from"
+            | "fromAsync"
+            | "stringify"
+            | "parse"
+    )
+}
+
+/// Whether a local plain binding `sym` cannot have had its `[[Prototype]]`
+/// mutated to a class instance via `sym[k] = obj` (when `k === '__proto__'`),
+/// `Object.assign(sym, ...)`, or escaping to an external call (`attachProto(sym, ...)`).
+/// Only `Object.freeze(...)` is non-extensible; `Object.create(null)` is still
+/// extensible so its references are checked too (#130 R2 F5).
+fn sym_is_proto_safe(
+    p: &Project<'_>,
+    file: FileId,
+    sem: &Semantic<'_>,
+    sym: SymbolId,
+    is_null_proto: bool,
+    relied_global_props: &mut HashSet<&'static str>,
+) -> bool {
+    let scoping = sem.scoping();
+    if scoping.symbol_redeclarations(sym).len() > 1 {
+        return false;
+    }
+    let decl_node = sem.symbol_declaration(sym);
+    let AstKind::VariableDeclarator(d) = decl_node.kind() else {
+        return false;
+    };
+    if !scoping.symbol_is_mutated(sym)
+        && let Some(init) = &d.init
+        && is_frozen_plain_const(sem, init)
+    {
+        return true;
+    }
+    let (decl_callable, decl_is_generator) = enclosing_callable(sem, decl_node.id());
+    let allow_return = !decl_is_generator
+        && scoping
+            .get_resolved_references(sym)
+            .all(|r| enclosing_callable(sem, r.node_id()).0 == decl_callable);
+    let nodes = sem.nodes();
+    for r in scoping.get_resolved_references(sym) {
+        let (cur, par) = skip_transparent_up(sem, r.node_id());
+        let cur_span = nodes.kind(cur).span();
+        if r.is_write() {
+            return false;
+        }
+        if is_read_only_use(sem, cur, par, true) {
+            continue;
+        }
+        if allow_return && is_direct_return_use(sem, cur, par) {
+            continue;
+        }
+        match nodes.kind(par) {
+            AstKind::StaticMemberExpression(m) if m.object.span() == cur_span => {
+                if m.property.name == "__proto__" {
+                    return false;
+                }
+            }
+            AstKind::ComputedMemberExpression(m) if m.object.span() == cur_span => {
+                let (m_cur, m_par) = skip_transparent_up(sem, par);
+                if is_member_write_site(sem, m_cur, m_par) && !is_null_proto {
+                    let safe_key = is_safe_index_key(p, file, sem, &m.expression)
+                        || is_guaranteed_numeric_key(
+                            p,
+                            file,
+                            sem,
+                            &m.expression,
+                            relied_global_props,
+                            0,
+                        );
+                    let non_class_rhs = match nodes.kind(m_par) {
+                        AstKind::UpdateExpression(_) => true,
+                        AstKind::AssignmentExpression(a)
+                            if a.left.span() == nodes.kind(m_cur).span() =>
+                        {
+                            is_guaranteed_non_class_rhs(&a.right)
+                        }
+                        _ => false,
+                    };
+                    if !safe_key && !non_class_rhs {
+                        return false;
+                    }
+                }
+            }
+            AstKind::SpreadElement(_) => {}
+            AstKind::CallExpression(c)
+                if is_read_only_object_call(sem, c, cur_span, relied_global_props) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_frozen_plain_const(sem: &Semantic<'_>, e: &Expression<'_>) -> bool {
+    matches!(
+        e.get_inner_expression(),
+        Expression::CallExpression(c)
+            if matches!(
+                c.callee.get_inner_expression(),
+                Expression::StaticMemberExpression(m)
+                    if m.property.name == "freeze"
+                        && is_unshadowed_global(sem, &m.object, "Object")
+            ) && c.arguments.len() == 1
+    )
+}
+
+/// Whether `e` is guaranteed to evaluate to a JS number (finite number,
+/// `NaN`, or `+/-Infinity`) — can NEVER evaluate to `"constructor"`,
+/// `"__proto__"`, `"forEach"`, `"__lookupGetter__"`, or any eligible
+/// ordinary method name (#130 R1 F6, R2 F3).
+fn is_guaranteed_numeric_key(
+    p: &Project<'_>,
+    file: FileId,
+    sem: &Semantic<'_>,
+    e: &Expression<'_>,
+    relied_global_props: &mut HashSet<&'static str>,
+    depth: u32,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if is_numeric_index_key(p, file, sem, e) {
+        return true;
+    }
+    match e.get_inner_expression() {
+        Expression::UnaryExpression(u) => matches!(
+            u.operator,
+            UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot
+        ),
+        Expression::BinaryExpression(b) => matches!(
+            b.operator,
+            BinaryOperator::Subtraction
+                | BinaryOperator::Multiplication
+                | BinaryOperator::Division
+                | BinaryOperator::Remainder
+                | BinaryOperator::Exponential
+                | BinaryOperator::ShiftLeft
+                | BinaryOperator::ShiftRight
+                | BinaryOperator::ShiftRightZeroFill
+                | BinaryOperator::BitwiseOR
+                | BinaryOperator::BitwiseXOR
+                | BinaryOperator::BitwiseAnd
+        ),
+        Expression::CallExpression(c) => {
+            if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression()
+                && is_unshadowed_global(sem, &m.object, "Math")
+            {
+                const MATH_NUM_FNS: &[&str] = &[
+                    "floor", "ceil", "round", "trunc", "abs", "min", "max", "random",
+                ];
+                if let Some(&fn_name) = MATH_NUM_FNS
+                    .iter()
+                    .find(|&&f| f == m.property.name.as_str())
+                {
+                    relied_global_props.insert("Math");
+                    relied_global_props.insert(fn_name);
+                    return true;
+                }
+            }
+            false
+        }
+        Expression::Identifier(id) => {
+            let scoping = sem.scoping();
+            let Some(sym) = id
+                .reference_id
+                .get()
+                .and_then(|r| scoping.get_reference(r).symbol_id())
+            else {
+                return false;
+            };
+            if scoping.symbol_redeclarations(sym).len() > 1 {
+                return false;
+            }
+            let decl = sem.symbol_declaration(sym);
+            let AstKind::VariableDeclarator(d) = decl.kind() else {
+                return false;
+            };
+            if matches!(
+                sem.nodes().kind(sem.nodes().parent_id(decl.id())),
+                AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Var
+            ) {
+                return false;
+            }
+            let Some(init) = &d.init else {
+                return false;
+            };
+            if !is_guaranteed_numeric_key(p, file, sem, init, relied_global_props, depth + 1) {
+                return false;
+            }
+            if !scoping.symbol_is_mutated(sym) {
+                return true;
+            }
+            let nodes = sem.nodes();
+            scoping.get_resolved_references(sym).all(|r| {
+                if !r.is_write() {
+                    return true;
+                }
+                let node = r.node_id();
+                let span = nodes.kind(node).span();
+                let parent = nodes.parent_id(node);
+                match nodes.kind(parent) {
+                    AstKind::UpdateExpression(_) => true,
+                    AstKind::AssignmentExpression(a) if a.left.span() == span => match a.operator {
+                        AssignmentOperator::Subtraction
+                        | AssignmentOperator::Multiplication
+                        | AssignmentOperator::Division
+                        | AssignmentOperator::Remainder
+                        | AssignmentOperator::Exponential
+                        | AssignmentOperator::ShiftLeft
+                        | AssignmentOperator::ShiftRight
+                        | AssignmentOperator::ShiftRightZeroFill
+                        | AssignmentOperator::BitwiseOR
+                        | AssignmentOperator::BitwiseXOR
+                        | AssignmentOperator::BitwiseAnd => true,
+                        AssignmentOperator::Assign => is_guaranteed_numeric_key(
+                            p,
+                            file,
+                            sem,
+                            &a.right,
+                            relied_global_props,
+                            depth + 1,
+                        ),
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_guaranteed_non_class_rhs(e: &Expression<'_>) -> bool {
+    match e.get_inner_expression() {
+        Expression::ArrayExpression(_) => true,
+        Expression::ObjectExpression(o) => !obj_has_proto_key(o),
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::TemplateLiteral(_) => true,
+        Expression::UnaryExpression(u) => matches!(
+            u.operator,
+            UnaryOperator::UnaryPlus
+                | UnaryOperator::UnaryNegation
+                | UnaryOperator::BitwiseNot
+                | UnaryOperator::LogicalNot
+                | UnaryOperator::Typeof
+                | UnaryOperator::Void
+        ),
+        Expression::BinaryExpression(b) => matches!(
+            b.operator,
+            BinaryOperator::Addition
+                | BinaryOperator::Subtraction
+                | BinaryOperator::Multiplication
+                | BinaryOperator::Division
+                | BinaryOperator::Remainder
+                | BinaryOperator::Exponential
+                | BinaryOperator::ShiftLeft
+                | BinaryOperator::ShiftRight
+                | BinaryOperator::ShiftRightZeroFill
+                | BinaryOperator::BitwiseOR
+                | BinaryOperator::BitwiseXOR
+                | BinaryOperator::BitwiseAnd
+                | BinaryOperator::Equality
+                | BinaryOperator::Inequality
+                | BinaryOperator::StrictEquality
+                | BinaryOperator::StrictInequality
+                | BinaryOperator::LessThan
+                | BinaryOperator::LessEqualThan
+                | BinaryOperator::GreaterThan
+                | BinaryOperator::GreaterEqualThan
+        ),
+        _ => false,
+    }
+}
+
+fn is_read_only_object_call(
+    sem: &Semantic<'_>,
+    c: &CallExpression<'_>,
+    arg_span: Span,
+    relied_global_props: &mut HashSet<&'static str>,
+) -> bool {
+    if !c
+        .arguments
+        .iter()
+        .any(|a| a.as_expression().is_some_and(|e| e.span() == arg_span))
+    {
+        return false;
+    }
+    let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
+        return false;
+    };
+    if is_unshadowed_global(sem, &m.object, "Object") {
+        let prop = match m.property.name.as_str() {
+            "keys" => "keys",
+            "values" => "values",
+            "entries" => "entries",
+            "hasOwn" => "hasOwn",
+            _ => return false,
+        };
+        relied_global_props.insert("Object");
+        relied_global_props.insert(prop);
+        return true;
+    }
+    if is_unshadowed_global(sem, &m.object, "Array") && m.property.name == "isArray" {
+        relied_global_props.insert("Array");
+        relied_global_props.insert("isArray");
+        return true;
+    }
+    false
 }
 
 /// `Object.assign`, `Object.defineProperty`, `Reflect.set` and the like:
@@ -2357,4 +3931,1164 @@ fn writer(m: &MemberExpression<'_>) -> bool {
                 name,
                 "set" | "defineProperty" | "deleteProperty" | "setPrototypeOf"
             ))
+}
+
+enum HeritageTarget<'a> {
+    ProjectClass(FileId, &'a Class<'a>),
+    External,
+    Dynamic,
+}
+
+fn resolve_heritage_class<'a>(
+    p: &Project<'a>,
+    file_eval: &[bool],
+    file: FileId,
+    expr: &Expression<'a>,
+    relied_global_props: &mut HashSet<&'static str>,
+) -> HeritageTarget<'a> {
+    const BUILTIN_BASE_CLASSES: &[&str] = &[
+        "Error",
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "ReferenceError",
+        "URIError",
+        "EvalError",
+        "AggregateError",
+        "Array",
+        "Map",
+        "Set",
+        "WeakMap",
+        "WeakSet",
+        "Date",
+        "RegExp",
+        "Promise",
+        "EventTarget",
+    ];
+    let Expression::Identifier(id) = expr.get_inner_expression() else {
+        return HeritageTarget::Dynamic;
+    };
+    let source = &p.files[file];
+    let scoping = source.semantic.scoping();
+    let Some(sym) = id
+        .reference_id
+        .get()
+        .and_then(|r| scoping.get_reference(r).symbol_id())
+    else {
+        // Only treat known built-in JS base classes as external; any other
+        // unshadowed global (`globalThis.PatcherGlobal = Patcher`) may alias a
+        // project class (#130 R1 F10).
+        if let Some(&builtin) = BUILTIN_BASE_CLASSES
+            .iter()
+            .find(|&&g| g == id.name.as_str())
+        {
+            relied_global_props.insert(builtin);
+            return HeritageTarget::External;
+        }
+        return HeritageTarget::Dynamic;
+    };
+    if let Some(imp) = source.imports.get(&sym)
+        && p.resolve(file, &imp.specifier).is_none()
+    {
+        // External package class (`PrismaClient`, `WorkerHost`, etc.).
+        return HeritageTarget::External;
+    }
+    match resolve_project_class(p, file_eval, file, sym, 0) {
+        Some((f, c)) => HeritageTarget::ProjectClass(f, c),
+        None => HeritageTarget::Dynamic,
+    }
+}
+
+fn resolve_project_class<'a>(
+    p: &Project<'a>,
+    file_eval: &[bool],
+    file: FileId,
+    sym: SymbolId,
+    depth: u32,
+) -> Option<(FileId, &'a Class<'a>)> {
+    if depth > 12 || file_eval[file] {
+        return None;
+    }
+    let source = &p.files[file];
+    let scoping = source.semantic.scoping();
+    if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+        return None;
+    }
+    if let Some(imp) = source.imports.get(&sym) {
+        let target = p.resolve(file, &imp.specifier)?;
+        let export_name = match &imp.name {
+            ImportName::Named(n) => n.as_str(),
+            ImportName::Default => "default",
+            ImportName::Namespace => return None,
+        };
+        return resolve_exported_project_class(p, file_eval, target, export_name, depth + 1);
+    }
+    let class = match source.semantic.symbol_declaration(sym).kind() {
+        AstKind::Class(c) => c,
+        AstKind::VariableDeclarator(d) if matches!(d.id, BindingPattern::BindingIdentifier(_)) => {
+            match d.init.as_ref()?.get_inner_expression() {
+                Expression::ClassExpression(c) => c,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((file, class))
+}
+
+fn resolve_exported_project_class<'a>(
+    p: &Project<'a>,
+    file_eval: &[bool],
+    file: FileId,
+    name: &str,
+    depth: u32,
+) -> Option<(FileId, &'a Class<'a>)> {
+    if depth > 12 {
+        return None;
+    }
+    match p.files[file].exports.get(name)? {
+        Export::Local(sym) => resolve_project_class(p, file_eval, file, *sym, depth + 1),
+        Export::From { specifier, name } => {
+            let target = p.resolve(file, specifier)?;
+            let next_name = match name {
+                ImportName::Named(n) => n.as_str(),
+                ImportName::Default => "default",
+                ImportName::Namespace => return None,
+            };
+            resolve_exported_project_class(p, file_eval, target, next_name, depth + 1)
+        }
+    }
+}
+
+/// Whether `class` (and its project superclasses) satisfies
+/// `class_always_returns_fresh_this` AND has no custom decorators on any
+/// member (methods, constructors, getters/setters, parameters, properties, or
+/// accessors), since custom member decorators receive `C.prototype` or `C`
+/// (#130 R1 F5).
+fn class_safe_for_ordinary_methods(
+    p: &Project<'_>,
+    file_eval: &[bool],
+    file: FileId,
+    class: &Class<'_>,
+    depth: u32,
+) -> bool {
+    if depth > 12 || !class_always_returns_fresh_this(p, file_eval, file, class, depth) {
+        return false;
+    }
+    for el in &class.body.body {
+        match el {
+            ClassElement::MethodDefinition(m) => {
+                if !m
+                    .decorators
+                    .iter()
+                    .all(|d| is_nestjs_method_metadata_decorator(p, file, d))
+                {
+                    return false;
+                }
+                if !m.value.params.items.iter().all(|param| {
+                    param
+                        .decorators
+                        .iter()
+                        .all(|d| is_nestjs_param_metadata_decorator(p, file, d))
+                }) || !m.value.params.rest.as_ref().is_none_or(|rest| {
+                    rest.decorators
+                        .iter()
+                        .all(|d| is_nestjs_param_metadata_decorator(p, file, d))
+                }) {
+                    return false;
+                }
+            }
+            ClassElement::PropertyDefinition(prop) => {
+                if !prop.decorators.is_empty() {
+                    return false;
+                }
+            }
+            ClassElement::AccessorProperty(acc) => {
+                if !acc.decorators.is_empty() {
+                    return false;
+                }
+            }
+            ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => {}
+        }
+    }
+    if let Some(heritage) = &class.heritage {
+        let mut ignored = HashSet::new();
+        match resolve_heritage_class(p, file_eval, file, &heritage.expression, &mut ignored) {
+            HeritageTarget::ProjectClass(parent_file, parent_class) => {
+                return class_safe_for_ordinary_methods(
+                    p,
+                    file_eval,
+                    parent_file,
+                    parent_class,
+                    depth + 1,
+                );
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether `cls_ptr`, any of its project superclasses, or any project subclass
+/// of `cls_ptr` declares a non-method instance member (property, constructor
+/// parameter property, accessor, getter, or setter) that could shadow `name`
+/// and break H1 `this.<name>.bind(this)` (#130 R1 F8).
+fn class_hierarchy_has_non_method_member(
+    p: &Project<'_>,
+    file_eval: &[bool],
+    class_by_ptr: &HashMap<usize, ClassRef<'_>>,
+    cls_ptr: usize,
+    name: &str,
+) -> bool {
+    let class_has_conflict = |class: &Class<'_>| -> bool {
+        for el in &class.body.body {
+            match el {
+                ClassElement::PropertyDefinition(prop) if !prop.r#static => {
+                    let key_matches = match property_key_static_or_private_name(&prop.key) {
+                        Some(k) => k == name,
+                        None => true,
+                    };
+                    if key_matches {
+                        let is_arrow = prop.value.as_ref().is_some_and(|v| {
+                            matches!(
+                                v.get_inner_expression(),
+                                Expression::ArrowFunctionExpression(_)
+                            )
+                        });
+                        if !is_arrow {
+                            return true;
+                        }
+                    }
+                }
+                ClassElement::AccessorProperty(acc) if !acc.r#static => {
+                    let key_matches = match property_key_static_or_private_name(&acc.key) {
+                        Some(k) => k == name,
+                        None => true,
+                    };
+                    if key_matches {
+                        return true;
+                    }
+                }
+                ClassElement::MethodDefinition(m)
+                    if !m.r#static
+                        && matches!(
+                            m.kind,
+                            MethodDefinitionKind::Get | MethodDefinitionKind::Set
+                        ) =>
+                {
+                    let key_matches = match property_key_static_or_private_name(&m.key) {
+                        Some(k) => k == name,
+                        None => true,
+                    };
+                    if key_matches {
+                        return true;
+                    }
+                }
+                ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Constructor =>
+                {
+                    for param in &m.value.params.items {
+                        if param.accessibility.is_some() || param.readonly {
+                            match param.pattern.get_binding_identifier() {
+                                Some(id) if id.name.as_str() == name => return true,
+                                None => return true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+
+    let Some(&start) = class_by_ptr.get(&cls_ptr) else {
+        return true;
+    };
+    let mut ignored = HashSet::new();
+    // 1. Check `cls_ptr` and all its project superclasses.
+    let mut cur_file = start.file;
+    let mut cur_class = start.class;
+    for _ in 0..16 {
+        if class_has_conflict(cur_class) {
+            return true;
+        }
+        let Some(heritage) = &cur_class.heritage else {
+            break;
+        };
+        match resolve_heritage_class(p, file_eval, cur_file, &heritage.expression, &mut ignored) {
+            HeritageTarget::ProjectClass(nf, nc) => {
+                cur_file = nf;
+                cur_class = nc;
+            }
+            _ => break,
+        }
+    }
+    // 2. Check every project class that inherits (directly or transitively) from `cls_ptr`.
+    for &cref in class_by_ptr.values() {
+        let mut cf = cref.file;
+        let mut cc = cref.class;
+        let mut is_descendant = false;
+        for _ in 0..16 {
+            let Some(heritage) = &cc.heritage else {
+                break;
+            };
+            match resolve_heritage_class(p, file_eval, cf, &heritage.expression, &mut ignored) {
+                HeritageTarget::ProjectClass(nf, nc) => {
+                    if std::ptr::from_ref(nc) as usize == cls_ptr {
+                        is_descendant = true;
+                        break;
+                    }
+                    cf = nf;
+                    cc = nc;
+                }
+                _ => break,
+            }
+        }
+        if is_descendant && class_has_conflict(cref.class) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find every project class that has a direct or transitive unsafe subclass
+/// (e.g. a subclass whose constructor returns a non-`this` object or has a
+/// custom class/member decorator), and whether any class has unresolvable/
+/// dynamic heritage (`extends mixin(Base)` or unknown unshadowed global).
+fn collect_unsafe_subclasses(
+    p: &Project<'_>,
+    file_eval: &[bool],
+    relied_global_props: &mut HashSet<&'static str>,
+) -> (HashSet<usize>, bool) {
+    let mut unsafe_ancestors = HashSet::new();
+    let mut unsafe_dynamic = false;
+    for (file, source) in p.files.iter().enumerate() {
+        for node in source.semantic.nodes().iter() {
+            let AstKind::Class(class) = node.kind() else {
+                continue;
+            };
+            let Some(heritage) = &class.heritage else {
+                continue;
+            };
+            match resolve_heritage_class(
+                p,
+                file_eval,
+                file,
+                &heritage.expression,
+                relied_global_props,
+            ) {
+                HeritageTarget::External => {}
+                HeritageTarget::Dynamic => {
+                    unsafe_dynamic = true;
+                }
+                HeritageTarget::ProjectClass(mut cur_file, mut cur_class) => {
+                    if !class_safe_for_ordinary_methods(p, file_eval, file, class, 0) {
+                        for _ in 0..32 {
+                            unsafe_ancestors.insert(std::ptr::from_ref(cur_class) as usize);
+                            let Some(parent_h) = &cur_class.heritage else {
+                                break;
+                            };
+                            match resolve_heritage_class(
+                                p,
+                                file_eval,
+                                cur_file,
+                                &parent_h.expression,
+                                relied_global_props,
+                            ) {
+                                HeritageTarget::ProjectClass(nf, nc) => {
+                                    cur_file = nf;
+                                    cur_class = nc;
+                                }
+                                HeritageTarget::External => break,
+                                HeritageTarget::Dynamic => {
+                                    unsafe_dynamic = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (unsafe_ancestors, unsafe_dynamic)
+}
+
+/// Whether `sym` resolves (locally or across project imports) to an immutable
+/// `const` initialized to a proto-safe plain object literal (no `__proto__`),
+/// array literal, `Object.create(null)`, or `Object.freeze(...)` of one.
+fn resolve_const_plain_object(
+    p: &Project<'_>,
+    file_eval: &[bool],
+    file: FileId,
+    sym: SymbolId,
+    relied_global_props: &mut HashSet<&'static str>,
+    depth: u32,
+) -> bool {
+    if depth > 12 || file_eval[file] {
+        return false;
+    }
+    let source = &p.files[file];
+    let scoping = source.semantic.scoping();
+    if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+        return false;
+    }
+    if let Some(imp) = source.imports.get(&sym) {
+        let Some(target) = p.resolve(file, &imp.specifier) else {
+            return false;
+        };
+        let export_name = match &imp.name {
+            ImportName::Named(n) => n.as_str(),
+            ImportName::Default => "default",
+            ImportName::Namespace => return false,
+        };
+        return resolve_exported_const_plain_object(
+            p,
+            file_eval,
+            target,
+            export_name,
+            relied_global_props,
+            depth + 1,
+        );
+    }
+    let AstKind::VariableDeclarator(d) = source.semantic.symbol_declaration(sym).kind() else {
+        return false;
+    };
+    if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
+        return false;
+    }
+    let Some(init) = d.init.as_ref() else {
+        return false;
+    };
+    if !is_plain_const_expr(&source.semantic, init, relied_global_props) {
+        return false;
+    }
+    let is_null_proto = matches!(
+        init.get_inner_expression(),
+        Expression::CallExpression(c) if is_object_create_null(&source.semantic, c)
+    );
+    if !sym_is_proto_safe(
+        p,
+        file,
+        &source.semantic,
+        sym,
+        is_null_proto,
+        relied_global_props,
+    ) {
+        return false;
+    }
+    let is_exported = source
+        .exports
+        .values()
+        .any(|e| matches!(e, Export::Local(s) if *s == sym));
+    if is_exported && !is_frozen_plain_const(&source.semantic, init) {
+        return exported_const_is_proto_safe(p, file, sym, relied_global_props);
+    }
+    true
+}
+
+/// Verify that an unfrozen exported `const` plain table `(def_file, def_sym)`
+/// is never re-exported via `export *` / `export { ... } from`, never imported
+/// as a namespace (`import * as ns`), and never mutated or passed to an
+/// escaping call in any importing file (#130 R2 F5).
+fn exported_const_is_proto_safe(
+    p: &Project<'_>,
+    def_file: FileId,
+    def_sym: SymbolId,
+    relied_global_props: &mut HashSet<&'static str>,
+) -> bool {
+    let exported_names: Vec<&str> = p.files[def_file]
+        .exports
+        .iter()
+        .filter_map(|(name, exp)| match exp {
+            Export::Local(s) if *s == def_sym => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (other_file, other_src) in p.files.iter().enumerate() {
+        if other_src
+            .star_exports
+            .iter()
+            .any(|spec| p.resolve(other_file, spec) == Some(def_file))
+        {
+            return false;
+        }
+        if other_src.exports.values().any(|exp| {
+            matches!(
+                exp,
+                Export::From { specifier, .. } if p.resolve(other_file, specifier) == Some(def_file)
+            )
+        }) {
+            return false;
+        }
+        for (&imp_sym, imp) in &other_src.imports {
+            if p.resolve(other_file, &imp.specifier) != Some(def_file) {
+                continue;
+            }
+            let matches_export = match &imp.name {
+                ImportName::Namespace => return false,
+                ImportName::Named(n) => exported_names.contains(&n.as_str()),
+                ImportName::Default => exported_names.contains(&"default"),
+            };
+            if !matches_export {
+                continue;
+            }
+            let sem = &other_src.semantic;
+            let scoping = sem.scoping();
+            let nodes = sem.nodes();
+            for r in scoping.get_resolved_references(imp_sym) {
+                if r.is_write() {
+                    return false;
+                }
+                let (cur, par) = skip_transparent_up(sem, r.node_id());
+                let cur_span = nodes.kind(cur).span();
+                if is_read_only_use(sem, cur, par, true) {
+                    continue;
+                }
+                match nodes.kind(par) {
+                    AstKind::StaticMemberExpression(m) if m.object.span() == cur_span => {
+                        let (m_cur, m_par) = skip_transparent_up(sem, par);
+                        if m.property.name == "__proto__" || is_member_write_site(sem, m_cur, m_par)
+                        {
+                            return false;
+                        }
+                    }
+                    AstKind::ComputedMemberExpression(m) if m.object.span() == cur_span => {
+                        let (m_cur, m_par) = skip_transparent_up(sem, par);
+                        if is_member_write_site(sem, m_cur, m_par) {
+                            return false;
+                        }
+                    }
+                    AstKind::CallExpression(c)
+                        if is_read_only_object_call(sem, c, cur_span, relied_global_props) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+fn resolve_exported_const_plain_object(
+    p: &Project<'_>,
+    file_eval: &[bool],
+    file: FileId,
+    name: &str,
+    relied_global_props: &mut HashSet<&'static str>,
+    depth: u32,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    let Some(exp) = p.files[file].exports.get(name) else {
+        return false;
+    };
+    match exp {
+        Export::Local(sym) => {
+            resolve_const_plain_object(p, file_eval, file, *sym, relied_global_props, depth + 1)
+        }
+        Export::From { specifier, name } => {
+            let Some(target) = p.resolve(file, specifier) else {
+                return false;
+            };
+            let next_name = match name {
+                ImportName::Named(n) => n.as_str(),
+                ImportName::Default => "default",
+                ImportName::Namespace => return false,
+            };
+            resolve_exported_const_plain_object(
+                p,
+                file_eval,
+                target,
+                next_name,
+                relied_global_props,
+                depth + 1,
+            )
+        }
+    }
+}
+
+fn is_plain_const_expr(
+    sem: &Semantic<'_>,
+    e: &Expression<'_>,
+    relied_global_props: &mut HashSet<&'static str>,
+) -> bool {
+    match e.get_inner_expression() {
+        Expression::ObjectExpression(o) => !obj_has_proto_key(o),
+        Expression::ArrayExpression(_) => true,
+        Expression::CallExpression(c) => {
+            if is_object_create_null(sem, c) {
+                relied_global_props.insert("Object");
+                relied_global_props.insert("create");
+                return true;
+            }
+            if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression()
+                && m.property.name == "freeze"
+                && is_unshadowed_global(sem, &m.object, "Object")
+                && c.arguments.len() == 1
+                && let Some(arg) = c.arguments[0].as_expression()
+            {
+                relied_global_props.insert("Object");
+                relied_global_props.insert("freeze");
+                return is_plain_const_expr(sem, arg, relied_global_props);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether `class_ptr` (or one of its safe project superclasses) declares an
+/// ordinary instance method named `name` (excluding mutable arrow-function
+/// fields, which never need `.bind(this)`; #130 R2 F4).
+fn class_declares_method(
+    p: &Project<'_>,
+    file_eval: &[bool],
+    class_by_ptr: &HashMap<usize, ClassRef<'_>>,
+    class_ptr: usize,
+    name: &str,
+) -> bool {
+    let Some(&start) = class_by_ptr.get(&class_ptr) else {
+        return false;
+    };
+    let mut ignored = HashSet::new();
+    let mut cur_file = start.file;
+    let mut cur_class = start.class;
+    for _ in 0..16 {
+        for el in &cur_class.body.body {
+            if let ClassElement::MethodDefinition(m) = el
+                && !m.r#static
+                && m.kind == MethodDefinitionKind::Method
+                && property_key_static_or_private_name(&m.key).as_deref() == Some(name)
+            {
+                return true;
+            }
+        }
+        let Some(heritage) = &cur_class.heritage else {
+            break;
+        };
+        match resolve_heritage_class(p, file_eval, cur_file, &heritage.expression, &mut ignored) {
+            HeritageTarget::ProjectClass(nf, nc) => {
+                cur_file = nf;
+                cur_class = nc;
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Known metadata-only NestJS method decorators that attach reflection
+/// metadata without extracting or invoking the method on another receiver.
+fn is_nestjs_method_metadata_decorator(
+    p: &Project<'_>,
+    file: FileId,
+    dec: &oxc_ast::ast::Decorator<'_>,
+) -> bool {
+    let Some((specifier, name)) = imported_decorator_name(p, file, dec) else {
+        return false;
+    };
+    match specifier {
+        "@nestjs/common" => matches!(
+            name,
+            "Get"
+                | "Post"
+                | "Put"
+                | "Patch"
+                | "Delete"
+                | "Head"
+                | "Options"
+                | "All"
+                | "HttpCode"
+                | "Header"
+                | "Redirect"
+                | "Render"
+                | "Version"
+                | "SetMetadata"
+        ),
+        "@nestjs/schedule" => matches!(name, "Cron" | "Interval" | "Timeout"),
+        "@nestjs/microservices" => matches!(name, "MessagePattern" | "EventPattern"),
+        "@nestjs/event-emitter" => name == "OnEvent",
+        "@nestjs/bullmq" => name == "OnWorkerEvent",
+        "@nestjs/websockets" => name == "SubscribeMessage",
+        _ => false,
+    }
+}
+
+/// Known metadata-only NestJS parameter decorators.
+fn is_nestjs_param_metadata_decorator(
+    p: &Project<'_>,
+    file: FileId,
+    dec: &oxc_ast::ast::Decorator<'_>,
+) -> bool {
+    let Some((specifier, name)) = imported_decorator_name(p, file, dec) else {
+        return false;
+    };
+    match specifier {
+        "@nestjs/common" => matches!(
+            name,
+            "Body"
+                | "Param"
+                | "Query"
+                | "Headers"
+                | "Req"
+                | "Request"
+                | "Res"
+                | "Response"
+                | "Next"
+                | "Session"
+                | "Ip"
+                | "HostParam"
+                | "UploadedFile"
+                | "UploadedFiles"
+                | "Inject"
+                | "Optional"
+        ),
+        "@nestjs/microservices" => matches!(name, "Payload" | "Ctx"),
+        "@nestjs/websockets" => matches!(name, "MessageBody" | "ConnectedSocket"),
+        _ => false,
+    }
+}
+
+fn imported_decorator_name<'p>(
+    p: &'p Project<'_>,
+    file: FileId,
+    dec: &oxc_ast::ast::Decorator<'_>,
+) -> Option<(&'p str, &'p str)> {
+    let expr = dec.expression.get_inner_expression();
+    let callee = match expr {
+        Expression::CallExpression(c) => c.callee.get_inner_expression(),
+        other => other,
+    };
+    let Expression::Identifier(id) = callee else {
+        return None;
+    };
+    let source = &p.files[file];
+    let scoping = source.semantic.scoping();
+    let sym = id
+        .reference_id
+        .get()
+        .and_then(|r| scoping.get_reference(r).symbol_id())?;
+    if scoping.symbol_is_mutated(sym) {
+        return None;
+    }
+    let imp = source.imports.get(&sym)?;
+    match &imp.name {
+        ImportName::Named(name) => Some((imp.specifier.as_str(), name.as_str())),
+        _ => None,
+    }
+}
+
+/// H3: `<Builtin>.prototype.<safeMethod>` in `<Builtin>.prototype.<safeMethod>.call/apply(...)`.
+/// Returns `(proto_method_span, proto_access_span, builtin_ident_span, builtin_name)` on match.
+fn is_safe_builtin_proto_call(
+    sem: &Semantic<'_>,
+    expr: &Expression<'_>,
+) -> Option<(Span, Span, Span, &'static str)> {
+    let Expression::StaticMemberExpression(proto_m) = expr.get_inner_expression() else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(proto_access) = proto_m.object.get_inner_expression()
+    else {
+        return None;
+    };
+    if proto_access.property.name != "prototype" {
+        return None;
+    }
+    let Expression::Identifier(builtin_id) = proto_access.object.get_inner_expression() else {
+        return None;
+    };
+    let builtin_name = [
+        "Object", "Array", "String", "Number", "Date", "RegExp", "Map", "Set",
+    ]
+    .into_iter()
+    .find(|&g| is_unshadowed_global(sem, &proto_access.object, g))?;
+    let method_ok = matches!(
+        proto_m.property.name.as_str(),
+        "hasOwnProperty"
+            | "toString"
+            | "valueOf"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "slice"
+            | "test"
+            | "exec"
+    );
+    method_ok.then_some((
+        proto_m.span,
+        proto_access.span,
+        builtin_id.span,
+        builtin_name,
+    ))
+}
+
+struct H2ProxySpans {
+    reflect_ident_span: Span,
+    reflect_get_member_span: Span,
+    value_bind_member_span: Span,
+}
+
+/// Check whether `val_sym` is an immutable local initialized to
+/// `Reflect.get(client, prop)` (unshadowed `Reflect`, 2 non-spread args,
+/// immutable `client_sym`, and `prop` literally referencing the `get` trap's
+/// unmutated 2nd parameter `prop_param_sym`) whose every reference only binds
+/// functions to that exact same `client_sym` (`typeof value === 'function' ?
+/// value.bind(client) : value` or `value.bind(client)`).
+fn safe_self_reflect_binding_client(
+    sem: &Semantic<'_>,
+    has_eval: bool,
+    val_sym: SymbolId,
+    prop_param_sym: SymbolId,
+) -> Option<(SymbolId, H2ProxySpans)> {
+    if has_eval {
+        return None;
+    }
+    let scoping = sem.scoping();
+    if scoping.symbol_is_mutated(val_sym) || scoping.symbol_redeclarations(val_sym).len() > 1 {
+        return None;
+    }
+    let AstKind::VariableDeclarator(d) = sem.symbol_declaration(val_sym).kind() else {
+        return None;
+    };
+    if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
+        return None;
+    }
+    let Expression::CallExpression(init_call) = d.init.as_ref()?.get_inner_expression() else {
+        return None;
+    };
+    let m = init_call
+        .callee
+        .get_inner_expression()
+        .as_member_expression()?;
+    if !is_unshadowed_global(sem, m.object(), "Reflect")
+        || member_static_name(m).as_deref() != Some("get")
+    {
+        return None;
+    }
+    let Expression::Identifier(reflect_id) = m.object().get_inner_expression() else {
+        return None;
+    };
+    if init_call.arguments.len() != 2
+        || init_call
+            .arguments
+            .iter()
+            .any(|a| matches!(a, Argument::SpreadElement(_)))
+    {
+        return None;
+    }
+    let Expression::Identifier(client_id) = init_call.arguments[0]
+        .as_expression()?
+        .get_inner_expression()
+    else {
+        return None;
+    };
+    let client_sym = client_id
+        .reference_id
+        .get()
+        .and_then(|r| scoping.get_reference(r).symbol_id())?;
+    if scoping.symbol_is_mutated(client_sym) || scoping.symbol_redeclarations(client_sym).len() > 1
+    {
+        return None;
+    }
+    // Require `Reflect.get(client, prop)`'s 2nd arg to be the `get` trap's
+    // unmutated 2nd parameter (`prop`), never a crafted key like `'constructor'`
+    // or `'call'` (#130 R1 F4).
+    let Expression::Identifier(prop_id) = init_call.arguments[1]
+        .as_expression()?
+        .get_inner_expression()
+    else {
+        return None;
+    };
+    let prop_sym = prop_id
+        .reference_id
+        .get()
+        .and_then(|r| scoping.get_reference(r).symbol_id())?;
+    if prop_sym != prop_param_sym {
+        return None;
+    }
+
+    let nodes = sem.nodes();
+    let mut bind_span: Option<Span> = None;
+    for r in scoping.get_resolved_references(val_sym) {
+        if r.is_write() {
+            return None;
+        }
+        let (cur, par) = skip_transparent_up(sem, r.node_id());
+        let cur_span = nodes.kind(cur).span();
+        match nodes.kind(par) {
+            AstKind::StaticMemberExpression(bm)
+                if bm.object.span() == cur_span && bm.property.name == "bind" =>
+            {
+                let (m_cur, m_par) = skip_transparent_up(sem, par);
+                let AstKind::CallExpression(bc) = nodes.kind(m_par) else {
+                    return None;
+                };
+                if bc.callee.span() != nodes.kind(m_cur).span() || bc.arguments.len() != 1 {
+                    return None;
+                }
+                let Some(Expression::Identifier(arg_id)) = bc.arguments[0]
+                    .as_expression()
+                    .map(Expression::get_inner_expression)
+                else {
+                    return None;
+                };
+                let arg_sym = arg_id
+                    .reference_id
+                    .get()
+                    .and_then(|ar| scoping.get_reference(ar).symbol_id())?;
+                if arg_sym != client_sym || bind_span.is_some() {
+                    return None;
+                }
+                bind_span = Some(bm.span);
+            }
+            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => {
+                // Allowed only as part of `typeof value === 'function'` / `!== 'function'`.
+                let (u_cur, u_par) = skip_transparent_up(sem, par);
+                let AstKind::BinaryExpression(bin) = nodes.kind(u_par) else {
+                    return None;
+                };
+                if !is_typeof_function_check(bin, nodes.kind(u_cur).span()) {
+                    return None;
+                }
+            }
+            AstKind::ConditionalExpression(cond) => {
+                // Allowed only in the non-function branch of
+                // `typeof value === 'function' ? value.bind(client) : value`
+                // (or `!== 'function' ? value : value.bind(client)`).
+                let Expression::BinaryExpression(bin) = cond.test.get_inner_expression() else {
+                    return None;
+                };
+                let is_eq = matches!(
+                    bin.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::Equality
+                );
+                let is_neq = matches!(
+                    bin.operator,
+                    BinaryOperator::StrictInequality | BinaryOperator::Inequality
+                );
+                if !(is_eq || is_neq) || !is_typeof_sym_function_check(sem, bin, val_sym) {
+                    return None;
+                }
+                let non_fn_branch = if is_eq {
+                    &cond.alternate
+                } else {
+                    &cond.consequent
+                };
+                if non_fn_branch.span() != cur_span {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let value_bind_member_span = bind_span?;
+    Some((
+        client_sym,
+        H2ProxySpans {
+            reflect_ident_span: reflect_id.span,
+            reflect_get_member_span: m.span(),
+            value_bind_member_span,
+        },
+    ))
+}
+
+fn is_typeof_function_check(bin: &BinaryExpression<'_>, typeof_span: Span) -> bool {
+    if !matches!(
+        bin.operator,
+        BinaryOperator::StrictEquality
+            | BinaryOperator::Equality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::Inequality
+    ) {
+        return false;
+    }
+    let other = if bin.left.span() == typeof_span {
+        &bin.right
+    } else if bin.right.span() == typeof_span {
+        &bin.left
+    } else {
+        return false;
+    };
+    matches!(
+        other.get_inner_expression(),
+        Expression::StringLiteral(s) if s.value == "function"
+    )
+}
+
+fn is_typeof_sym_function_check(
+    sem: &Semantic<'_>,
+    bin: &BinaryExpression<'_>,
+    sym: SymbolId,
+) -> bool {
+    let check_pair = |u_expr: &Expression<'_>, s_expr: &Expression<'_>| -> bool {
+        let Expression::UnaryExpression(u) = u_expr.get_inner_expression() else {
+            return false;
+        };
+        if u.operator != UnaryOperator::Typeof {
+            return false;
+        }
+        let Expression::Identifier(id) = u.argument.get_inner_expression() else {
+            return false;
+        };
+        let same_sym = id
+            .reference_id
+            .get()
+            .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+            == Some(sym);
+        same_sym
+            && matches!(
+                s_expr.get_inner_expression(),
+                Expression::StringLiteral(s) if s.value == "function"
+            )
+    };
+    check_pair(&bin.left, &bin.right) || check_pair(&bin.right, &bin.left)
+}
+
+/// Whether `new Proxy(target, handler)` is the read-only self-binding `get`-trap
+/// proxy pattern (`ambientDb` in cases 25/98/121/125): handler is an inline
+/// object literal whose sole property is a `get(target, prop)` trap returning
+/// `typeof value === 'function' ? value.bind(client) : value` where `value`
+/// comes from `Reflect.get(client, prop)` using the trap's unmutated 2nd
+/// parameter `prop` (#130 R1 F4).
+fn is_safe_self_bind_proxy(
+    sem: &Semantic<'_>,
+    has_eval: bool,
+    new_expr: &NewExpression<'_>,
+) -> Option<H2ProxySpans> {
+    if has_eval || new_expr.arguments.len() != 2 {
+        return None;
+    }
+    if new_expr.arguments[0].as_expression().is_none_or(|t| {
+        matches!(
+            t.get_inner_expression(),
+            Expression::ObjectExpression(_)
+                | Expression::ArrayExpression(_)
+                | Expression::ArrowFunctionExpression(_)
+                | Expression::FunctionExpression(_)
+        )
+    }) {
+        return None;
+    }
+    let Expression::ObjectExpression(handler) = new_expr.arguments[1]
+        .as_expression()?
+        .get_inner_expression()
+    else {
+        return None;
+    };
+    if handler.properties.len() != 1 {
+        return None;
+    }
+    let (params, body) = match &handler.properties[0] {
+        ObjectPropertyKind::MethodProperty(m)
+            if m.kind == oxc_ast::ast::ObjectMethodKind::Method
+                && super::interp::key_name(&m.key).as_deref() == Some("get") =>
+        {
+            (&m.value.params, m.value.body.as_deref()?)
+        }
+        ObjectPropertyKind::ObjectProperty(p)
+            if super::interp::key_name(&p.key).as_deref() == Some("get") =>
+        {
+            match p.value.get_inner_expression() {
+                Expression::FunctionExpression(f) => (&f.params, f.body.as_deref()?),
+                Expression::ArrowFunctionExpression(a) => (
+                    &a.params,
+                    match &a.body {
+                        oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => &**body,
+                        _ => return None,
+                    },
+                ),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let prop_param = params.items.get(1)?;
+    let BindingPattern::BindingIdentifier(prop_bid) = &prop_param.pattern else {
+        return None;
+    };
+    let prop_param_sym = prop_bid.symbol_id.get()?;
+    let scoping = sem.scoping();
+    if scoping.symbol_is_mutated(prop_param_sym)
+        || scoping.symbol_redeclarations(prop_param_sym).len() > 1
+    {
+        return None;
+    }
+    if body.statements.is_empty() {
+        return None;
+    }
+    for stmt in &body.statements[..body.statements.len() - 1] {
+        if !matches!(stmt, Statement::VariableDeclaration(_)) {
+            return None;
+        }
+    }
+    let Statement::ReturnStatement(ret) = &body.statements[body.statements.len() - 1] else {
+        return None;
+    };
+    let ret_expr = ret.argument.as_ref()?;
+    let verify_bind_call = |bc: &CallExpression<'_>| -> Option<(SymbolId, H2ProxySpans)> {
+        let bm = bc.callee.get_inner_expression().as_member_expression()?;
+        if member_static_name(bm).as_deref() != Some("bind") || bc.arguments.len() != 1 {
+            return None;
+        }
+        let Expression::Identifier(val_id) = bm.object().get_inner_expression() else {
+            return None;
+        };
+        let Expression::Identifier(arg_id) =
+            bc.arguments[0].as_expression()?.get_inner_expression()
+        else {
+            return None;
+        };
+        let val_sym = val_id
+            .reference_id
+            .get()
+            .and_then(|r| scoping.get_reference(r).symbol_id())?;
+        let arg_sym = arg_id
+            .reference_id
+            .get()
+            .and_then(|r| scoping.get_reference(r).symbol_id())?;
+        let (client_sym, spans) =
+            safe_self_reflect_binding_client(sem, has_eval, val_sym, prop_param_sym)?;
+        (client_sym == arg_sym && spans.value_bind_member_span == bm.span())
+            .then_some((val_sym, spans))
+    };
+    match ret_expr.get_inner_expression() {
+        Expression::ConditionalExpression(cond) => {
+            let Expression::BinaryExpression(bin) = cond.test.get_inner_expression() else {
+                return None;
+            };
+            let is_eq = matches!(
+                bin.operator,
+                BinaryOperator::StrictEquality | BinaryOperator::Equality
+            );
+            let is_neq = matches!(
+                bin.operator,
+                BinaryOperator::StrictInequality | BinaryOperator::Inequality
+            );
+            if !(is_eq || is_neq) {
+                return None;
+            }
+            let (fn_branch, non_fn_branch) = if is_eq {
+                (&cond.consequent, &cond.alternate)
+            } else {
+                (&cond.alternate, &cond.consequent)
+            };
+            let Expression::Identifier(val_id) = non_fn_branch.get_inner_expression() else {
+                return None;
+            };
+            let non_fn_sym = val_id
+                .reference_id
+                .get()
+                .and_then(|r| scoping.get_reference(r).symbol_id())?;
+            let Expression::CallExpression(bc) = fn_branch.get_inner_expression() else {
+                return None;
+            };
+            let (val_sym, spans) = verify_bind_call(bc)?;
+            (val_sym == non_fn_sym && is_typeof_sym_function_check(sem, bin, val_sym))
+                .then_some(spans)
+        }
+        Expression::CallExpression(bc) => verify_bind_call(bc).map(|(_, spans)| spans),
+        _ => None,
+    }
 }

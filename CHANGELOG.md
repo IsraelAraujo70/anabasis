@@ -7,6 +7,41 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Ordinary-method `this` scoping (#130)
+
+**Changed**
+
+- Extended `WriteSet::of` in `crates/anabasis/src/extract/writes.rs` with a
+  whole-project soundness audit (`OrdinaryThisAudit`) so `this` written by
+  dynamic key (`Object.assign(this, init)`, `this[k] = v`), written by static
+  field (`this.x = v`), or handed to a call (`onModuleInit() {
+  this.bus.subscribe(this.handle.bind(this)); }`, `register(this)`,
+  `new Helper(this)`) in an ordinary instance method of an eligible class
+  scopes to that class's hierarchy (`this_any`/`this_fields`) instead of
+  poisoning `PrismaClient` subclass transaction wrappers and unrelated
+  `row.status` / `Date` reads project-wide.
+- Kept all soundness-critical channels fail-closed across two clean-context
+  adversarial reviews (Gemini 4 Neon): rebinders, `thisArg` and
+  `JSON.{stringify,parse}` channels, global aliasing (`Reflect`, `Proxy`,
+  `Object`, `JSON`, `Array`, TypedArrays), `super.<otherMethod>` forwarding,
+  prototype manipulation (`__proto__`/`prototype`/`constructor`/
+  `setPrototypeOf`/`Object.create`), custom class/member/rest-parameter
+  decorators, returning-constructor subclasses and unknown global heritage,
+  H1/H2/H3 invalidation (including `#private` fields, static blocks, and
+  own-key enumeration/spread on proxies), extensible `Object.create(null)` and
+  cross-file exported tables, direct getter/method installation on non-fresh
+  objects, and reflective `this` writes (`defineProperty`/`Reflect.set`/
+  static-literal `this['lit'] = v`).
+- Added focused precision and adversarial soundness suite
+  `crates/anabasis/tests/ordinary_method_this.rs`, positive ordinary-method
+  coverage in `crates/anabasis/tests/aliases.rs`, and compiling mutation proofs
+  (`rc=101`).
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Plain catch leading catch place (#117)
 
 **Fixed**
