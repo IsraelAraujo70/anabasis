@@ -38,7 +38,7 @@ interface TxContextLike {
  * while `DbService.runTransaction`, `TxContext.run`, and `afterCommit` run
  * verbatim.
  */
-function asDbService<C extends { $transaction: (...args: unknown[]) => unknown }>(
+function asDbService<C extends object>(
   client: C,
   service: { prototype: object },
   txContext: TxContextLike,
@@ -50,7 +50,8 @@ function asDbService<C extends { $transaction: (...args: unknown[]) => unknown }
         return method.bind(proxy);
       }
       if (key === 'openTransaction') {
-        return (callback: unknown, options?: unknown) => target.$transaction(callback, options);
+        const txFn = Reflect.get(target, '$transaction', target) as (...args: unknown[]) => unknown;
+        return (callback: unknown, options?: unknown) => txFn.call(target, callback, options);
       }
       if (key === 'onModuleDestroy') {
         return async () => {};
