@@ -1391,3 +1391,116 @@ fn detached_summary_unknown_call_and_escaped_mutable_scenarios_stay_sound_in_iso
         "// line: read",
     );
 }
+
+#[test]
+fn local_new_instance_merged_with_mutable_taints_class_fields_soundly() {
+    let dir = common::TempDir::new("issue-209-local-new-instance-sound");
+    let root = &dir.0;
+    fs::create_dir_all(root.join("prisma")).expect("prisma dir");
+    fs::create_dir_all(root.join("src")).expect("src dir");
+
+    fs::write(root.join("anabasis.toml"), CONFIG).expect("config");
+    fs::write(root.join("prisma/schema.prisma"), SCHEMA).expect("schema");
+    fs::write(root.join("src/prisma.service.ts"), PRISMA_SERVICE).expect("prisma");
+
+    let controller_src = r#"
+import { Controller, Get, Param, Post, Query, Res } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
+import { checkDependencies } from 'external-health';
+import { stash } from 'external-stash';
+import { OrderStatus } from './generated/prisma/enums.js';
+import { PrismaService } from './prisma.service.js';
+
+class WrappedBox {
+  hidden: unknown = null;
+}
+
+class OuterHolder {
+  constructor(public readonly box: WrappedBox) {}
+}
+
+let sharedBox: EscapedBox | undefined;
+
+class EscapedBox {
+  hidden: unknown = null;
+}
+
+@Controller('orders')
+export class OrdersController {
+  constructor(private readonly prisma: PrismaService) {}
+
+  @Post(':id/wrapped-local-new')
+  async wrappedLocalNew(@Param('id') id: string, @Query('flag') flag: boolean) {
+    const b = new WrappedBox();
+    const wrapper = { inner: b };
+    const arr = [b];
+    const readHidden = () => (b as any).hidden;
+    const outer = new OuterHolder(b);
+    const localObj: Record<string, unknown> = {};
+    localObj.k = id;
+    const merged = flag ? b : localObj;
+    stash(merged, this.prisma.order);
+    await (wrapper.inner as any).hidden.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }); // line: wrapped-obj
+    await (arr[0] as any).hidden.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }); // line: wrapped-arr
+    await readHidden().update({ where: { id }, data: { status: OrderStatus.CANCELLED } }); // line: wrapped-closure
+    await (outer.box as any).hidden.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }); // line: wrapped-outer
+  }
+
+  @Post(':id/global-escape-write')
+  async globalEscapeWrite(@Param('id') id: string, @Query('flag') flag: boolean) {
+    const b = new EscapedBox();
+    sharedBox = b;
+    const localObj: Record<string, unknown> = {};
+    localObj.k = id;
+    const merged = flag ? b : localObj;
+    stash(merged, this.prisma.order);
+  }
+
+  @Post(':id/global-escape-read')
+  async globalEscapeRead(@Param('id') id: string) {
+    await (sharedBox as any)?.hidden?.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }); // line: global-escape-read
+  }
+}
+
+@Controller('health')
+export class HealthController {
+  @Get('dependencies')
+  async getDependencies(@Res() reply: FastifyReply) {
+    const report = await checkDependencies();
+    reply.status(report.status === 'ok' ? 200 : 503).send(report.status);
+  }
+}
+"#;
+    fs::write(root.join("src/orders.controller.ts"), controller_src).expect("orders.controller");
+
+    let ir = anabasis::extract(root).expect("extract");
+
+    let expected_lines = [
+        ("OrdersController.wrappedLocalNew", "// line: wrapped-obj"),
+        ("OrdersController.wrappedLocalNew", "// line: wrapped-arr"),
+        (
+            "OrdersController.wrappedLocalNew",
+            "// line: wrapped-closure",
+        ),
+        ("OrdersController.wrappedLocalNew", "// line: wrapped-outer"),
+        (
+            "OrdersController.globalEscapeRead",
+            "// line: global-escape-read",
+        ),
+    ];
+
+    for (proc_name, marker) in expected_lines {
+        let want = line_of(controller_src, marker);
+        let lines = process_havoc_lines(&ir, proc_name);
+        assert!(
+            lines.contains(&want),
+            "{proc_name} must emit havoc at `{marker}` (line {want}), got lines: {lines:?}"
+        );
+    }
+
+    let health_ops = maybe_process_ops(&ir, "HealthController.getDependencies");
+    assert!(
+        health_ops.is_empty(),
+        "HealthController must remain completely clean, got: {health_ops:?}"
+    );
+}

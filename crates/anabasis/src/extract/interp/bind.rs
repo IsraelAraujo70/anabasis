@@ -1236,51 +1236,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if is_non_target_leaf_value(&leaf_val, mode.is_builtin()) {
                 return;
             }
-            // A freshly constructed local `new C(...)` instance (`fields.is_some()`,
-            // non-root local `VariableDeclarator`, outside detached summaries) cannot
-            // alias disjoint `new C(...)` instances in unrelated routes; taint the
-            // local binding and any live frame alias pointing to the same `Rc<Instance>`
-            // without poisoning `shared_db.any_field` for the whole class (#185, #209).
-            if !mode.is_builtin()
-                && self.summarizing.is_empty()
-                && let Expression::Identifier(root_id) = expr
-                && let Some(sym) = self.symbol_of(self.file(), root_id)
-                && let Value::Instance(inst) = &leaf_val
-                && inst.fields.is_some()
-                && {
-                    let file = self.file();
-                    let semantic = &self.p.files[file].semantic;
-                    semantic.scoping().symbol_scope_id(sym) != semantic.scoping().root_scope_id()
-                        && matches!(
-                            semantic.symbol_declaration(sym).kind(),
-                            oxc_ast::AstKind::VariableDeclarator(d)
-                                if d.init.as_ref().is_some_and(|i| {
-                                    matches!(strip_parens(i), Expression::NewExpression(_))
-                                })
-                        )
-                }
-            {
-                let inst_ptr = Rc::as_ptr(inst);
-                self.record_binding_db_write(root_id, db_arg, span);
-                let reaching = Value::Reaching(Rc::new(vec![db_arg.clone()]));
-                let mut aliases = Vec::new();
-                for frame in &mut self.frames {
-                    for (&fsym, val) in &mut frame.locals {
-                        if matches!(val, Value::Instance(other) if Rc::as_ptr(other) == inst_ptr) {
-                            *val = reaching.clone();
-                            aliases.push((frame.file, fsym));
-                        }
-                    }
-                }
-                for key in aliases {
-                    self.process_db
-                        .assigned_locals
-                        .entry(key)
-                        .or_default()
-                        .push(db_arg.clone());
-                }
-                return;
-            }
             if self.taint_leaf_instances_and_classes(&leaf_val, mode.keys()) {
                 return;
             }

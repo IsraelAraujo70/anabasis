@@ -222,7 +222,11 @@ import { PrismaService } from './prisma.service';
 
 declare function auditLog(x: unknown): void;
 
-class Pair {
+class CleanPair {
+  constructor(public left: unknown, public right: unknown) {}
+}
+
+class TaintedPair {
   constructor(public left: unknown, public right: unknown) {}
 }
 
@@ -234,11 +238,16 @@ export class OrdersController {
   async clean(id: string, flag: boolean) {
     const box: Record<string, unknown> = {};
     box.tag = id;
-    const p0 = new Pair(box, box);
+    const p0 = new CleanPair(box, box);
 "#,
     );
     for i in 1..=depth {
-        let _ = writeln!(src, "    const p{i} = new Pair(p{}, p{});", i - 1, i - 1);
+        let _ = writeln!(
+            src,
+            "    const p{i} = new CleanPair(p{}, p{});",
+            i - 1,
+            i - 1
+        );
     }
     let _ = writeln!(
         src,
@@ -251,10 +260,15 @@ export class OrdersController {
   async tainted(id: string, flag: boolean) {{
     const box: Record<string, unknown> = {{}};
     box.tag = id;
-    const q0 = new Pair(box, box);"#
+    const q0 = new TaintedPair(box, box);"#
     );
     for i in 1..=depth {
-        let _ = writeln!(src, "    const q{i} = new Pair(q{}, q{});", i - 1, i - 1);
+        let _ = writeln!(
+            src,
+            "    const q{i} = new TaintedPair(q{}, q{});",
+            i - 1,
+            i - 1
+        );
     }
     let _ = writeln!(
         src,
