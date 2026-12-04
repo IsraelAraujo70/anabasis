@@ -7,6 +7,35 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Unknown-call `Value::OneOf` taint isolation (#209)
+
+**Fixed**
+
+- Stopped the generic fallback loop of `taint_unknown_call_targets` in
+  `crates/anabasis/src/extract/interp/bind.rs` from routing `Value::OneOf`
+  containing `Unknown | SummaryArg | Name | Row` into `taint_target_object`
+  (which flipped global `self.shared_db.any_prop = true` and flooded unrelated
+  controllers and pure mappers with spurious defined-getter havoc across the
+  fixpoint pass). Each `Value::OneOf` alternative is now handled consistently
+  with top-level arguments (`taint_unknown_call_arg`): `Instance` / `Class`
+  taint only their class fields, `Mutable` / `Reaching` / `SummaryArg` promote
+  conservatively inside detached summaries without leaking outside summaries or
+  on receiver-only calls, and `Unknown | SummaryArg | Name | Row | Cond` taint
+  the argument expression target via `taint_expr_target`.
+- Hardened `taint_expr_target`, `taint_builtin_target_arg`, and
+  `record_binding_db_write` for compound target expressions (`cond ? a : b`,
+  `a ?? b`, `a || b`, `a && b`, sequence/assignment/await/optional-chain/spread
+  expressions, bare `this`, destructuring/parameter defaults, local/closure
+  aliases, inlined helper parameters, `@Optional()`/nested DI holders, and
+  namespace imports) while skipping DB-handle roots (`this.prisma`, module
+  `prisma`, `ns.modulePrisma`) and preserving sound `taint_target_object`
+  handling for explicit property-mutating built-ins (`Object.assign`,
+  `Object.defineProperty`, `Reflect.defineProperty`, `Reflect.set`,
+  `Object.defineProperties`, `Object.setPrototypeOf`,
+  `Reflect.setPrototypeOf`).
+- Added regression suite `crates/anabasis/tests/unknown_call_oneof_taint.rs`
+  with isolated detached-summary checks and compiling mutation proofs.
+
 ### Ordinary-method `this` scoping (#130)
 
 **Changed**
