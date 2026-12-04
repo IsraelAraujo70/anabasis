@@ -104,19 +104,34 @@ count = "count"
 writes = ["create", "createMany", "update", "updateMany", "upsert", "connectOrCreate", "delete", "deleteMany", "set"]
 # Keys that may change a column the related rows' foreign keys reference.
 rekeys = ["update", "updateMany", "upsert"]
+# Keys that, on the non-FK side of a relation, update existing related rows'
+# foreign-key column (alongside `write.connect` and `write.disconnect`), which
+# can trigger `ON UPDATE CASCADE` into children of the related model.
+rekeys_from_non_fk = ["set", "connectOrCreate"]
+# Keys that delete related rows, which can trigger `ON DELETE CASCADE` /
+# `ON DELETE SET NULL` into children of the related model.
+deletes = ["delete", "deleteMany"]
+# A nested payload entered through a relation omits that relation's own inverse
+# field on the related model (`OrderLineCreateWithoutOrderInput` has no `order`
+# field).
+excludes_back_relation = true
 # Where each write carries data for the related model (which may nest
 # further writes): the item itself, or these keys of it.
+# `createMany` and `updateMany` accept only scalar/foreign-key fields in Prisma
+# (no nested relation inputs), so they stay in `writes` (and `updateMany` in
+# `rekeys`) without descending into further relation writes.
 payloads = [
-  { key = "create" },
-  { key = "createMany", data = ["data"], list = true },
+  { key = "create", create_only = true },
   { key = "update", data = ["data"], or_whole = true },
-  { key = "updateMany", data = ["data"] },
-  { key = "upsert", data = ["create", "update"] },
-  { key = "connectOrCreate", data = ["create"] },
+  { key = "upsert", data = ["create"], create_only = true },
+  { key = "upsert", data = ["update"] },
+  { key = "connectOrCreate", data = ["create"], create_only = true },
 ]
 
 # The methods of a model delegate (`prisma.order.update(...)`). A method not
-# listed is `unmodeled`.
+# listed is `unmodeled`. Bulk write methods (`createMany`, `createManyAndReturn`,
+# `updateMany`, `updateManyAndReturn`) accept only scalar/foreign-key fields
+# and cannot carry nested relation inputs (`nested_writes = false`).
 [model]
 findUnique = { effect = "read", unique_where = true }
 findUniqueOrThrow = { effect = "read", throws = true, unique_where = true }
@@ -127,11 +142,11 @@ count = { effect = "count" }
 aggregate = { effect = "aggregate" }
 groupBy = { effect = "opaque_read" }
 create = { effect = "create" }
-createMany = { effect = "create_many" }
-createManyAndReturn = { effect = "unmodeled" }
+createMany = { effect = "create_many", nested_writes = false }
+createManyAndReturn = { effect = "unmodeled", nested_writes = false }
 update = { effect = "update", throws = true, unique_where = true }
-updateMany = { effect = "update" }
-updateManyAndReturn = { effect = "update" }
+updateMany = { effect = "update", nested_writes = false }
+updateManyAndReturn = { effect = "update", nested_writes = false }
 upsert = { effect = "upsert", unique_where = true }
 delete = { effect = "delete", unique_where = true }
 deleteMany = { effect = "delete" }

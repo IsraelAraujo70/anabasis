@@ -1892,3 +1892,102 @@ export class SweepModule {}
     let body = sweeper_run("package-string-token", app);
     assert!(only_havoc(&body), "{body:#}");
 }
+
+#[test]
+fn table_controls_back_relation_exclusion_and_bulk_nested_writes() {
+    let schema = r#"datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+}
+
+model Order {
+  id     String      @id
+  status OrderStatus @default(PENDING)
+  lines  OrderLine[]
+}
+
+model OrderLine {
+  id      String @id
+  orderId String
+  order   Order  @relation(fields: [orderId], references: [id])
+}
+"#;
+    let ctrl = r#"import { Body, Controller, Post } from '@nestjs/common';
+import { DataStore } from 'datastore';
+
+@Controller('orders')
+export class OrdersController {
+  constructor(private readonly db: DataStore) {}
+
+  @Post('nested')
+  nested(@Body() body: { lines: any }) {
+    return this.db.Order.insert({ values: { lines: { make: body.lines } } });
+  }
+
+  @Post('bulk')
+  bulk(@Body() body: { patch: any }) {
+    return this.db.OrderLine.changeAll({ filter: {}, values: body.patch });
+  }
+}
+"#;
+    let base_table = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-access/datastore.toml"),
+    )
+    .expect("datastore table");
+    let tight_table = base_table
+        .replace(
+            "payloads = [{ key = \"make\" }]",
+            "excludes_back_relation = true\npayloads = [{ key = \"make\", create_only = true }]",
+        )
+        .replace(
+            "changeAll = { effect = \"update\" }",
+            "changeAll = { effect = \"update\", nested_writes = false }",
+        );
+
+    let default_store: &'static TableAccess =
+        Box::leak(Box::new(TableAccess::parse(&base_table).expect("default")));
+    let tight_store: &'static TableAccess =
+        Box::leak(Box::new(TableAccess::parse(&tight_table).expect("tight")));
+
+    let dir = Dir::new(
+        "table-nested-flags",
+        &[
+            ("prisma/schema.prisma", schema),
+            ("src/orders.controller.ts", ctrl),
+        ],
+    );
+    let allocator = Allocator::default();
+    let mut project = Project::load(&allocator, dir.path()).expect("load");
+
+    // Defaults fail closed: both `nested` and `bulk` emit havoc on Order.
+    project.data = default_store;
+    let def_ir = bodies(&project);
+    let has_havoc = |ops: &Json| {
+        ops.as_array()
+            .is_some_and(|a| a.iter().any(|op| op["op"] == "havoc"))
+    };
+    assert!(
+        has_havoc(&def_ir["OrdersController.nested"]),
+        "default table without excludes_back_relation must fail closed: {def_ir:#}"
+    );
+    assert!(
+        has_havoc(&def_ir["OrdersController.bulk"]),
+        "default table without nested_writes = false must fail closed: {def_ir:#}"
+    );
+
+    // With table flags enabled, neither emits spurious havoc on Order.
+    project.data = tight_store;
+    let tight_ir = bodies(&project);
+    assert!(
+        !has_havoc(&tight_ir["OrdersController.nested"]),
+        "table with excludes_back_relation must omit OrderLine.order: {tight_ir:#}"
+    );
+    assert!(
+        !has_havoc(&tight_ir["OrdersController.bulk"]),
+        "table with nested_writes = false must skip nested writes on bulk update: {tight_ir:#}"
+    );
+}

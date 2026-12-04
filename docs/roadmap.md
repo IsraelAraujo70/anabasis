@@ -444,6 +444,23 @@ the follow-ups of shipped work.
   destructuring, detached `void` summaries, and `try/finally` taint) verified
   across two clean-context soundness reviews. All corpus IRs and verdicts remain
   unchanged on everystate and TLC.
+- *Back-relation exclusion in nested writes and scalar-only bulk writes (done in
+  the PR that closes [#127][#127]).* Table-driven precision in `adapter/`
+  (`prisma/schema.rs`, `prisma/table.toml`, `table/mod.rs`, `table/calls.rs`)
+  eliminates spurious related-entity havocs when Prisma nested writes descend
+  into payloads whose generated input type omits the entering relation's inverse
+  (`excludes_back_relation = true`, `create_only = true` for nested creates) or
+  when bulk writes (`createMany`, `createManyAndReturn`, `updateMany`,
+  `updateManyAndReturn`, and nested `createMany`/`updateMany`) accept scalar/FK
+  fields only (`nested_writes = false`). Preserves fail-closed soundness on
+  ambiguous/unparsed `@relation` pairs, multi-hop and self-relation re-entry
+  (3-state visit lattice), `ON UPDATE CASCADE` (1+ hops, relation-input FK
+  writes, `@updatedAt`, and non-FK-side `connect`/`disconnect`/`set`/
+  `connectOrCreate`), `ON DELETE` cascades on concrete nested and top-level
+  deletes, and `or_whole` updates on models with a scalar `data` field,
+  verified across two clean-context soundness reviews (Gemini 4 Neon) and
+  clean-origin corpus case `127-order-nested-lines` on `everystate`, TLC, and
+  real Postgres. No IR or check report version bump.
 
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:
@@ -657,6 +674,7 @@ request.
 [#123]: https://github.com/IsraelAraujo70/anabasis/issues/123
 [#124]: https://github.com/IsraelAraujo70/anabasis/issues/124
 [#125]: https://github.com/IsraelAraujo70/anabasis/issues/125
+[#127]: https://github.com/IsraelAraujo70/anabasis/issues/127
 [#128]: https://github.com/IsraelAraujo70/anabasis/pull/128
 [#129]: https://github.com/IsraelAraujo70/anabasis/pull/129
 [#132]: https://github.com/IsraelAraujo70/anabasis/pull/132

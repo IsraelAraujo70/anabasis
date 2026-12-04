@@ -117,12 +117,15 @@ Writes through a relation input (`items: { create: [...] }`).
 | Key | Meaning |
 |---|---|
 | `writes` | Keys of a relation input that write the related rows: each makes the related entity `havoc`. |
-| `rekeys` | Keys that may change a column the related rows' foreign keys reference. |
-| `payloads` | Where each write carries data for the related model, which may nest further writes: `{ key, data = [...], list, or_whole }`. For each item under `key` (an array is several), the payload is the item itself when `data` is empty, else the value at each `data` key; `list` when that value may be a list of payloads; `or_whole` when an item without the key is itself the payload. |
+| `rekeys` | Keys that may change a column the related rows' foreign keys reference (triggering `ON UPDATE CASCADE`). |
+| `rekeys_from_non_fk` | Optional list (defaults to empty). Keys that, on the non-FK side of a relation, update existing related rows' foreign-key column (alongside `write.connect` and `write.disconnect`), triggering `ON UPDATE CASCADE` into children of the related model. |
+| `deletes` | Optional list (defaults to empty). Keys that delete related rows, triggering `ON DELETE CASCADE` / `ON DELETE SET NULL` into tracked descendants holding a foreign key to the related model. |
+| `excludes_back_relation` | Optional boolean (defaults to `false`, fail-closed). When `true`, a nested write payload entered across a relation omits that relation's own unique inverse field on the related model (`OrderLineCreateWithoutOrderInput` has no `order` field); ambiguous or unparseable `@relation` pairs still fail closed and omit nothing. |
+| `payloads` | Where each write carries data for the related model, which may nest further writes: `{ key, data = [...], list, or_whole, create_only }`. Keys that accept only scalar/foreign-key fields (such as Prisma's nested `createMany` and `updateMany`) stay in `writes` (and `rekeys` when they can change referenced columns) and are left out of `payloads`. For each item under `key` (an array is several), the payload is the item itself when `data` is empty, else the value at each `data` key; `list` when that value may be a list of payloads; `or_whole` when a direct payload without the key (or an item that also carries a scalar field sharing the key's name) is inspected alongside the key's value; `create_only` (defaults to `false`, fail-closed) when the payload's nested relation inputs can only create or connect and cannot trigger `ON DELETE` / `ON UPDATE` cascades back along foreign keys. |
 
 ### `[model]`
 
-One entry per model method: `name = { effect = "...", throws, unique_where }`.
+One entry per model method: `name = { effect = "...", throws, unique_where, nested_writes }`.
 A method not listed is `unmodeled`.
 
 | Effect | IR |
@@ -141,7 +144,12 @@ A method not listed is `unmodeled`.
 `throws` is allowed only on `read` and `update`. `unique_where = true` says
 the method's filter must name one row by a unique field, so the library
 refuses a missing value there instead of dropping the filter (this decides
-which optional unique fields stay `set_later`).
+which optional unique fields stay `set_later`). `nested_writes` defaults to
+`true` (fail-closed) on every write method; `nested_writes = false` marks bulk
+write methods (`createMany`, `createManyAndReturn`, `updateMany`,
+`updateManyAndReturn`) whose payloads accept only scalar/foreign-key fields and
+cannot carry nested relation inputs (`ON UPDATE CASCADE` / `parent_rekeyed` and
+own-row foreign-key movement still apply).
 
 Every effect keeps the contract: what the extractor cannot read in a call's
 arguments becomes `havoc` or an `uncovered` entry, never nothing.
@@ -152,11 +160,12 @@ A table that would let the extractor miss a call's effect is refused when
 it loads, with the key at fault: a format other than `1`, an unknown key,
 an empty name, two operators with one name inside `[args]`, `[filter]` or
 `[write]` (the first would always win, so `not_in` named like `in` would
-invert a filter), a level named twice, a `rekeys` or `payloads` key missing
-from `nested.writes` (it would never make the related rows `havoc`),
-`list` or `or_whole` without `data`, `throws` on anything but `read` and
-`update`, and `unique_where` on anything but `read`, `update`, `upsert` and
-`delete`.
+invert a filter), a level named twice, a `rekeys`, `rekeys_from_non_fk`,
+`deletes`, or `payloads` key missing from `nested.writes` (it would never make
+the related rows `havoc`), duplicate payload slots (`(key, data_key)`), `list`
+or `or_whole` without `data`, `throws` on anything but `read` and `update`,
+`unique_where` on anything but `read`, `update`, `upsert` and `delete`, and
+`nested_writes = false` on any read method.
 
 ## Limits of format 1
 

@@ -209,6 +209,20 @@ pub struct Nested {
     /// Keys that may change a column the related rows' foreign keys
     /// reference.
     pub rekeys: Vec<String>,
+    /// Keys that, on the non-FK side of a relation, update existing related
+    /// rows' foreign-key column (alongside `write.connect` and
+    /// `write.disconnect`) and can trigger `ON UPDATE CASCADE`.
+    #[serde(default)]
+    pub rekeys_from_non_fk: Vec<String>,
+    /// Keys that delete related rows and can trigger `ON DELETE CASCADE` /
+    /// `ON DELETE SET NULL`.
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    /// Whether a nested write payload entered through a relation omits that
+    /// relation's own inverse field on the related model. Defaults to `false`
+    /// (fail-closed) when omitted.
+    #[serde(default)]
+    pub excludes_back_relation: bool,
     /// Where each write carries data for the related model.
     pub payloads: Vec<Payload>,
 }
@@ -227,6 +241,16 @@ pub struct Payload {
     /// An item without the `data` key is itself the payload.
     #[serde(default)]
     pub or_whole: bool,
+    /// Whether this payload's nested relation inputs can only create/connect
+    /// (never update or delete), so they cannot trigger database `ON DELETE`
+    /// or `ON UPDATE` cascades along foreign keys. Defaults to `false`
+    /// (fail-closed) when omitted.
+    #[serde(default)]
+    pub create_only: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// One method of a model accessor.
@@ -241,6 +265,12 @@ pub struct ModelMethod {
     /// a missing value there instead of dropping the filter.
     #[serde(default)]
     pub unique_where: bool,
+    /// Whether this write method's `data` / `create` / `update` payloads may
+    /// carry nested relation inputs. Defaults to `true` (fail-closed) when
+    /// omitted; set `nested_writes = false` only for bulk methods whose input
+    /// types accept scalar/foreign-key fields alone.
+    #[serde(default = "default_true")]
+    pub nested_writes: bool,
 }
 
 /// What a model method does to the rows of its model.
@@ -402,9 +432,17 @@ impl Table {
         named("namespace.fragment_tags", &mut ns.fragment_tags.iter())?;
         let nested = &self.nested;
         named("nested.writes", &mut nested.writes.iter())?;
+        named("nested.rekeys", &mut nested.rekeys.iter())?;
+        named(
+            "nested.rekeys_from_non_fk",
+            &mut nested.rekeys_from_non_fk.iter(),
+        )?;
+        named("nested.deletes", &mut nested.deletes.iter())?;
         for key in nested
             .rekeys
             .iter()
+            .chain(nested.rekeys_from_non_fk.iter())
+            .chain(nested.deletes.iter())
             .chain(nested.payloads.iter().map(|p| &p.key))
         {
             if !nested.writes.contains(key) {
@@ -413,6 +451,7 @@ impl Table {
                 ));
             }
         }
+        let mut payload_slots: Vec<(&str, Option<&str>)> = Vec::new();
         for p in &nested.payloads {
             if (p.list || p.or_whole) && p.data.is_empty() {
                 return Err(format!(
@@ -421,6 +460,31 @@ impl Table {
                 ));
             }
             named("nested.payloads.data", &mut p.data.iter())?;
+            if p.data.is_empty() {
+                if payload_slots
+                    .iter()
+                    .any(|(k, d)| *k == p.key && d.is_none())
+                {
+                    return Err(format!(
+                        "nested.payloads: duplicate whole payload `{}`",
+                        p.key
+                    ));
+                }
+                payload_slots.push((p.key.as_str(), None));
+            } else {
+                for d in &p.data {
+                    if payload_slots
+                        .iter()
+                        .any(|(k, existing)| *k == p.key && *existing == Some(d.as_str()))
+                    {
+                        return Err(format!(
+                            "nested.payloads: duplicate payload `{}.{}`",
+                            p.key, d
+                        ));
+                    }
+                    payload_slots.push((p.key.as_str(), Some(d.as_str())));
+                }
+            }
         }
         for (name, m) in &self.model {
             if m.throws && !matches!(m.effect, Effect::Read | Effect::Update) {
@@ -436,6 +500,11 @@ impl Table {
             {
                 return Err(format!(
                     "model method `{name}`: only a `read`, `update`, `upsert` or `delete` can take a unique filter"
+                ));
+            }
+            if !m.nested_writes && m.effect.reads() {
+                return Err(format!(
+                    "model method `{name}`: `nested_writes = false` applies only to write methods"
                 ));
             }
         }
@@ -458,6 +527,7 @@ impl Table {
             effect: Effect::Unmodeled,
             throws: false,
             unique_where: false,
+            nested_writes: true,
         })
     }
 
@@ -844,14 +914,39 @@ mod tests {
             "`update` carries a write",
         );
         refused(
-            "{ key = \"createMany\", data = [\"data\"], list = true }",
-            "{ key = \"createMany\", list = true }",
+            "{ key = \"update\", data = [\"data\"], or_whole = true }",
+            "{ key = \"update\", or_whole = true }",
             "need the `data` keys",
+        );
+        refused(
+            "{ key = \"connectOrCreate\", data = [\"create\"], create_only = true }",
+            "{ key = \"connectOrCreate\", list = true }",
+            "need the `data` keys",
+        );
+        refused(
+            "{ key = \"upsert\", data = [\"update\"] }",
+            "{ key = \"upsert\", data = [\"create\"] }",
+            "duplicate payload `upsert.create`",
         );
         refused(
             "findMany = { effect = \"read_many\" }",
             "findMany = { effect = \"read_many\", unique_where = true }",
             "unique filter",
+        );
+        refused(
+            "findFirst = { effect = \"read\" }",
+            "findFirst = { effect = \"read\", nested_writes = false }",
+            "only to write methods",
+        );
+        refused(
+            "rekeys_from_non_fk = [\"set\", \"connectOrCreate\"]",
+            "rekeys_from_non_fk = [\"set\", \"bogus\"]",
+            "`bogus` carries a write",
+        );
+        refused(
+            "deletes = [\"delete\", \"deleteMany\"]",
+            "deletes = [\"delete\", \"purge\"]",
+            "`purge` carries a write",
         );
         refused(
             "count = { effect = \"count\" }",

@@ -208,11 +208,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     _ => None,
                 };
                 if let Some(data) = data {
-                    self.parent_rekeyed(model, Some(&data));
+                    self.parent_rekeyed_at(model, Some(&data), Some(span), None);
+                }
+                if m.effect == Effect::Delete {
+                    self.cascade_delete(model, span, None);
                 }
             }
-            for key in [&keys.data, &keys.create, &keys.update] {
-                self.nested_writes(t, span, model, &get(key));
+            if m.nested_writes && !m.effect.reads() {
+                for key in [&keys.data, &keys.create, &keys.update] {
+                    self.nested_writes(t, span, model, &get(key));
+                }
             }
             return Value::Unknown;
         };
@@ -326,6 +331,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     model,
                     &get(&keys.data),
                     OnConflict::Throw,
+                    m.nested_writes,
                     span,
                     site,
                 );
@@ -347,6 +353,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 model,
                                 &data,
                                 on_conflict,
+                                m.nested_writes,
                                 span,
                                 site.clone(),
                             );
@@ -366,7 +373,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let matches = self.num_filter(t, entity, &w);
                 let related = self.related_filters(t, entity, &w);
                 let data = get(&keys.data);
-                self.nested_writes(t, span, model, &data);
+                self.parent_rekeyed_at(model, Some(&data), Some(span), None);
+                if m.nested_writes {
+                    self.nested_writes(t, span, model, &data);
+                }
                 self.note_moved_keys(entity, &data);
                 let to = self.data_status(t, entity, &data, span);
                 let mut set = self.data_nums(t, entity, &data, span);
@@ -437,8 +447,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let create = get(&keys.create);
                 let update = get(&keys.update);
                 self.created_with(entity, &create);
-                self.nested_writes(t, span, model, &create);
-                self.nested_writes(t, span, model, &update);
+                self.parent_rekeyed_at(model, Some(&update), Some(span), None);
+                if m.nested_writes {
+                    self.nested_writes(t, span, model, &create);
+                    self.nested_writes(t, span, model, &update);
+                }
                 self.note_moved_keys(entity, &update);
                 let status = match self.data_status(t, entity, &create, span) {
                     None => CreateStatus::Default,
@@ -506,6 +519,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     span,
                     format!("deleting {name} rows is not modeled: anything may happen to {name} rows here"),
                 );
+                self.cascade_delete(model, span, None);
                 Value::Unknown
             }
             Effect::Unmodeled => {
@@ -619,11 +633,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         model: usize,
         data: &Value<'a>,
         on_conflict: OnConflict,
+        nested_writes: bool,
         span: Span,
         site: crate::extract::ops::Site,
     ) {
         self.created_with(entity, data);
-        self.nested_writes(t, span, model, data);
+        if nested_writes {
+            self.nested_writes(t, span, model, data);
+        }
         let status = match self.data_status(t, entity, data, span) {
             None => CreateStatus::Default,
             Some(To::State(s)) => CreateStatus::State(s),
@@ -1496,26 +1513,197 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// A write of `model` whose `data` may change a column some entity's
     /// foreign key references (`None`: any column) moves that key too: the
-    /// database cascades the new value into the children.
+    /// database cascades the new value into the children (and transitively into
+    /// grandchildren).
     pub(crate) fn parent_rekeyed(&mut self, model: usize, data: Option<&Value<'a>>) {
-        let parent = self.p.schema.models[model].name.clone();
-        let mut moved = Vec::new();
-        for (entity, ent) in self.ents.iter().enumerate() {
-            for (fk, target, refd) in self.p.schema.models[ent.model].relations() {
-                if target != parent {
+        self.parent_rekeyed_at(model, data, None, None);
+    }
+
+    /// Transitive `ON UPDATE CASCADE` propagation from `model` with update
+    /// payload `data` (`None`: any column of `model` may change):
+    /// - marks every transitively cascaded foreign-key column on a tracked
+    ///   entity in `moved_keys` (downgrading parent-row locks across 1+ hops);
+    /// - when `span` is `Some`, emits `havoc` for any tracked entity whose
+    ///   tracked column (`status`, `nums`, `times`, `rels`, `tags`, `generated`,
+    ///   or `set_later`) receives a cascaded update.
+    fn parent_rekeyed_at(
+        &mut self,
+        model: usize,
+        data: Option<&Value<'a>>,
+        span: Option<Span>,
+        mut seen: Option<&mut BTreeSet<usize>>,
+    ) {
+        if matches!(data, Some(Value::Undefined)) {
+            return;
+        }
+        let schema = &self.p.schema;
+        let origin = &schema.models[model];
+        let origin_name = origin.name.clone();
+        let col_touched = |col: &str| {
+            // Prisma writes `@updatedAt` automatically on every update, even
+            // when `data` omits it.
+            if origin.field(col).is_some_and(|f| f.updated_at) {
+                return true;
+            }
+            match data {
+                Some(Value::Object(o)) if !o.opaque => {
+                    !matches!(o.get(col), Value::Undefined)
+                        || origin.fields.iter().any(|f| {
+                            let owns_col = f
+                                .relation
+                                .as_ref()
+                                .is_some_and(|(fks, _)| fks.iter().any(|fk| fk == col))
+                                || f.relation_fields.iter().any(|fk| fk == col)
+                                || f.relation_name
+                                    == crate::adapter::prisma::schema::RelationName::Unknown;
+                            owns_col && !matches!(o.get(&f.name), Value::Undefined)
+                        })
+                }
+                Some(Value::Undefined) => false,
+                _ => true,
+            }
+        };
+
+        let mut moved: Vec<(usize, Option<String>)> = Vec::new();
+        let mut havoc_targets: Vec<(usize, String)> = Vec::new();
+        let mut touched_cols: BTreeSet<(usize, String)> = BTreeSet::new();
+        let mut worklist: Vec<(usize, String)> = Vec::new();
+
+        // Hop 1: find every child FK column referenced by a column of `model`
+        // that `data` may modify.
+        for (child_idx, child_model) in schema.models.iter().enumerate() {
+            for rel_field in &child_model.fields {
+                if rel_field.ty != origin_name {
                     continue;
                 }
-                let touched = match data {
-                    Some(Value::Object(o)) if !o.opaque => !matches!(o.get(refd), Value::Undefined),
-                    Some(Value::Undefined) => false,
-                    _ => true,
-                };
-                if touched {
-                    moved.push((entity, Some(fk.name.clone())));
+                match &rel_field.relation {
+                    Some((fks, refs)) if fks.len() == refs.len() => {
+                        for (fk, r) in fks.iter().zip(refs.iter()) {
+                            if col_touched(r) && touched_cols.insert((child_idx, fk.clone())) {
+                                worklist.push((child_idx, fk.clone()));
+                            }
+                        }
+                    }
+                    Some((fks, _)) => {
+                        for fk in fks {
+                            if touched_cols.insert((child_idx, fk.clone())) {
+                                worklist.push((child_idx, fk.clone()));
+                            }
+                        }
+                    }
+                    None if !rel_field.relation_fields.is_empty() => {
+                        for fk in &rel_field.relation_fields {
+                            if touched_cols.insert((child_idx, fk.clone())) {
+                                worklist.push((child_idx, fk.clone()));
+                            }
+                        }
+                    }
+                    None if rel_field.relation_name
+                        == crate::adapter::prisma::schema::RelationName::Unknown =>
+                    {
+                        if let Some(entity) = self.model_entity[child_idx] {
+                            moved.push((entity, None));
+                            havoc_targets.push((entity, rel_field.name.clone()));
+                        }
+                        for f in &child_model.fields {
+                            if touched_cols.insert((child_idx, f.name.clone())) {
+                                worklist.push((child_idx, f.name.clone()));
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
         }
-        self.moved_keys.extend(moved);
+
+        // Hops 1..N: record effects on tracked entities and follow transitive
+        // `ON UPDATE CASCADE` chains (`GrandParent -> Parent -> Child`).
+        while let Some((child_idx, fk)) = worklist.pop() {
+            if let Some(entity) = self.model_entity[child_idx] {
+                moved.push((entity, Some(fk.clone())));
+                let ent = &self.ents[entity];
+                let is_tracked_col = ent.status_field.as_deref() == Some(fk.as_str())
+                    || ent.nums.iter().any(|n| n == &fk)
+                    || ent.times.iter().any(|t| t == &fk)
+                    || ent.rels.iter().any(|(r, _)| r == &fk)
+                    || ent.tags.iter().any(|t| t == &fk)
+                    || ent.generated.iter().any(|g| g == &fk)
+                    || ent.set_later.iter().any(|s| s == &fk);
+                if is_tracked_col {
+                    havoc_targets.push((entity, fk.clone()));
+                }
+            }
+
+            let child_name = &schema.models[child_idx].name;
+            for (gc_idx, gc_model) in schema.models.iter().enumerate() {
+                for rel_field in &gc_model.fields {
+                    if rel_field.ty != *child_name {
+                        continue;
+                    }
+                    match &rel_field.relation {
+                        Some((fks, refs)) if fks.len() == refs.len() => {
+                            for (gc_fk, r) in fks.iter().zip(refs.iter()) {
+                                if r == &fk && touched_cols.insert((gc_idx, gc_fk.clone())) {
+                                    worklist.push((gc_idx, gc_fk.clone()));
+                                }
+                            }
+                        }
+                        Some((fks, _)) => {
+                            for gc_fk in fks {
+                                if touched_cols.insert((gc_idx, gc_fk.clone())) {
+                                    worklist.push((gc_idx, gc_fk.clone()));
+                                }
+                            }
+                        }
+                        None if !rel_field.relation_fields.is_empty() => {
+                            for gc_fk in &rel_field.relation_fields {
+                                if touched_cols.insert((gc_idx, gc_fk.clone())) {
+                                    worklist.push((gc_idx, gc_fk.clone()));
+                                }
+                            }
+                        }
+                        None if rel_field.relation_name
+                            == crate::adapter::prisma::schema::RelationName::Unknown =>
+                        {
+                            if let Some(entity) = self.model_entity[gc_idx] {
+                                moved.push((entity, None));
+                                havoc_targets.push((entity, rel_field.name.clone()));
+                            }
+                            for f in &gc_model.fields {
+                                if touched_cols.insert((gc_idx, f.name.clone())) {
+                                    worklist.push((gc_idx, f.name.clone()));
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
+        for (entity, fk) in moved {
+            self.moved_keys.insert((entity, fk));
+        }
+
+        if let Some(span) = span {
+            let mut local_seen = BTreeSet::new();
+            for (entity, fk) in havoc_targets {
+                let fresh = match seen.as_deref_mut() {
+                    Some(s) => s.insert(entity),
+                    None => local_seen.insert(entity),
+                };
+                if fresh {
+                    let ent_name = self.entity_name(entity).to_owned();
+                    self.havoc(
+                        entity,
+                        span,
+                        format!(
+                            "an update on {origin_name} may cascade (`ON UPDATE CASCADE`) into {ent_name}.{fk}: anything may happen to {ent_name} rows here"
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     /// The foreign keys of an existing row a write's `data` may change: set
@@ -1649,28 +1837,44 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Writes into tracked models through relation fields of `model`.
     fn nested_writes(&mut self, t: &Table, span: Span, model: usize, data: &Value<'a>) {
         let mut seen = BTreeSet::new();
-        self.nested_writes_in(t, span, model, data, &mut seen, 0);
+        self.nested_writes_in(t, span, model, data, None, false, &mut seen, 0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn nested_writes_in(
         &mut self,
         t: &Table,
         span: Span,
         model: usize,
         data: &Value<'a>,
+        excluded_field: Option<usize>,
+        create_only: bool,
         seen: &mut BTreeSet<usize>,
         depth: u32,
     ) {
         if depth > 8 {
+            self.havoc_reachable(
+                t,
+                span,
+                model,
+                excluded_field,
+                create_only,
+                seen,
+                &format!("`{}` nested too deeply", t.args.data),
+            );
             return;
         }
         let schema = &self.p.schema;
-        // Each relation field, its model, and whether the foreign key is on
-        // this side (`connect` there changes this row, not the other).
+        // Each relation field (excluding the unambiguous inverse back-relation
+        // omitted by the enclosing nested input type), its model, and whether
+        // the foreign key is on this side (`connect` there changes this row,
+        // not the other).
         let relations: Vec<(String, usize, bool)> = schema.models[model]
             .fields
             .iter()
-            .filter_map(|f| {
+            .enumerate()
+            .filter(|(fi, _)| excluded_field != Some(*fi))
+            .filter_map(|(_, f)| {
                 schema
                     .models
                     .iter()
@@ -1693,10 +1897,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::Undefined | Value::Null => return,
             _ => {
-                // Opaque data may carry nested writes into any related model.
+                // Opaque data may carry nested writes into any related model
+                // reachable without backtracking across the omitted inverse
+                // relation (plus FK cascades when updates/deletes are allowed).
                 self.havoc_reachable(
+                    t,
                     span,
                     model,
+                    excluded_field,
+                    create_only,
                     seen,
                     &format!("`{}` the extractor cannot see into", t.args.data),
                 );
@@ -1708,11 +1917,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Undefined | Value::Null => continue,
                 Value::Object(nested) if !nested.opaque => nested,
                 _ => {
-                    // A relation input the extractor cannot see into.
+                    // A relation input the extractor cannot see into: fail
+                    // closed (it may delete/update `target` or cascade back).
                     self.havoc_target(span, target, &field, seen);
                     self.havoc_reachable(
+                        t,
                         span,
                         target,
+                        None,
+                        false,
                         seen,
                         &format!("a relation input `{field}` the extractor cannot see into"),
                     );
@@ -1727,12 +1940,36 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.havoc_target(span, target, &field, seen);
             }
             // A nested update of a parent may change a column children's
-            // foreign keys reference, which cascades into them.
-            if t.nested.rekeys.iter().any(|w| nested.has(w)) {
-                self.parent_rekeyed(target, None);
+            // foreign keys reference, which cascades into them (transitively).
+            // From the non-FK side, `connect`, `disconnect`, `set`, and
+            // `connectOrCreate` also update existing `target` rows' FK column.
+            let non_fk_rekeys =
+                !owns_key && (moves || t.nested.rekeys_from_non_fk.iter().any(|w| nested.has(w)));
+            if non_fk_rekeys || t.nested.rekeys.iter().any(|w| nested.has(w)) {
+                self.parent_rekeyed_at(target, None, Some(span), Some(seen));
             }
-            for payload in nested_payloads(t, &nested) {
-                self.nested_writes_in(t, span, target, &payload, seen, depth + 1);
+            // Deleting `target` rows can trigger `ON DELETE CASCADE` /
+            // `ON DELETE SET NULL` into tracked descendants holding an FK.
+            if t.nested.deletes.iter().any(|w| nested.has(w)) {
+                self.cascade_delete(target, span, Some(seen));
+            }
+            let back = t
+                .nested
+                .excludes_back_relation
+                .then(|| self.p.schema.inverse_relation(model, &field))
+                .flatten()
+                .map(|(_, inv_idx)| inv_idx);
+            for (payload, payload_create_only) in nested_payloads(t, &nested) {
+                self.nested_writes_in(
+                    t,
+                    span,
+                    target,
+                    &payload,
+                    back,
+                    create_only || payload_create_only,
+                    seen,
+                    depth + 1,
+                );
             }
         }
     }
@@ -1750,14 +1987,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn havoc_reachable(
         &mut self,
+        t: &Table,
         span: Span,
         model: usize,
+        excluded_field: Option<usize>,
+        create_only: bool,
         seen: &mut BTreeSet<usize>,
         what: &str,
     ) {
-        for target in self.reachable_entities(model) {
+        for target in self.reachable_entities(t, model, excluded_field, create_only) {
             if seen.insert(target) {
                 let name = self.entity_name(target).to_owned();
                 self.havoc(
@@ -1771,34 +2012,162 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    /// Tracked entities reachable from `model` through relation fields,
-    /// `model` itself included when a cycle leads back to it.
-    fn reachable_entities(&self, model: usize) -> Vec<usize> {
+    /// Tracked entities reachable from `model` through nested writes (starting
+    /// with `excluded_field` omitted on `model`, and never immediately
+    /// backtracking across a relation's unique inverse when
+    /// `t.nested.excludes_back_relation` is set), plus foreign-key cascade
+    /// targets (`ON DELETE` / `ON UPDATE`) whenever `!create_only`.
+    ///
+    /// Uses a 3-state visit lattice (`Unvisited -> Except(skip) -> All`) so
+    /// every relation edge is expanded at most once while still catching
+    /// multi-hop and self-relation cycles that re-enter a model through a
+    /// different relation and regain access to the previously excluded field.
+    fn reachable_entities(
+        &self,
+        t: &Table,
+        model: usize,
+        excluded_field: Option<usize>,
+        create_only: bool,
+    ) -> Vec<usize> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Visit {
+            Unvisited,
+            Except(usize),
+            All,
+        }
+
         let schema = &self.p.schema;
-        let mut seen = vec![false; schema.models.len()];
-        let mut stack = vec![model];
-        let mut out = Vec::new();
-        while let Some(m) = stack.pop() {
-            for field in &schema.models[m].fields {
-                if let Some(target) = schema.models.iter().position(|x| x.name == field.ty)
-                    && !seen[target]
-                {
-                    seen[target] = true;
-                    stack.push(target);
-                    if let Some(entity) = self.model_entity[target] {
-                        out.push(entity);
+        let n = schema.models.len();
+        let mut visited = vec![Visit::Unvisited; n];
+        let mut cascaded = vec![false; n];
+        let mut write_stack: Vec<(usize, Option<usize>)> = vec![(model, excluded_field)];
+        let mut cascade_stack: Vec<usize> = Vec::new();
+        let mut out = BTreeSet::new();
+
+        let mut record = |target: usize| {
+            if let Some(entity) = self.model_entity[target] {
+                out.insert(entity);
+            }
+        };
+
+        while let Some((m, skip)) = write_stack.pop() {
+            let expand_only: Option<usize> = match (visited[m], skip) {
+                (Visit::All, _) => continue,
+                (Visit::Except(prev), Some(s)) if prev == s => continue,
+                (Visit::Except(prev), _) => {
+                    visited[m] = Visit::All;
+                    Some(prev)
+                }
+                (Visit::Unvisited, Some(s)) => {
+                    visited[m] = Visit::Except(s);
+                    None
+                }
+                (Visit::Unvisited, None) => {
+                    visited[m] = Visit::All;
+                    None
+                }
+            };
+
+            for (fi, field) in schema.models[m].fields.iter().enumerate() {
+                if let Some(only) = expand_only {
+                    if fi != only {
+                        continue;
+                    }
+                } else if skip == Some(fi) {
+                    continue;
+                }
+                let Some(target) = schema.models.iter().position(|x| x.name == field.ty) else {
+                    continue;
+                };
+                record(target);
+                let next_skip = t
+                    .nested
+                    .excludes_back_relation
+                    .then(|| schema.inverse_relation(m, &field.name))
+                    .flatten()
+                    .map(|(_, inv_idx)| inv_idx);
+                write_stack.push((target, next_skip));
+                if !create_only && !cascaded[target] {
+                    cascaded[target] = true;
+                    cascade_stack.push(target);
+                }
+            }
+        }
+
+        while let Some(parent) = cascade_stack.pop() {
+            let parent_name = &schema.models[parent].name;
+            for (child, child_model) in schema.models.iter().enumerate() {
+                if holds_fk_to(child_model, parent_name) {
+                    record(child);
+                    if !cascaded[child] {
+                        cascaded[child] = true;
+                        cascade_stack.push(child);
                     }
                 }
             }
         }
-        out.sort_unstable();
-        out
+
+        out.into_iter().collect()
+    }
+
+    /// Transitive `ON DELETE CASCADE` / `ON DELETE SET NULL` propagation from
+    /// deleting rows of `model`: any tracked entity holding (directly or
+    /// transitively) a foreign key referencing `model` may have rows deleted or
+    /// its foreign-key columns nulled out.
+    fn cascade_delete(&mut self, model: usize, span: Span, mut seen: Option<&mut BTreeSet<usize>>) {
+        let schema = &self.p.schema;
+        let origin_name = schema.models[model].name.clone();
+        let mut cascaded = vec![false; schema.models.len()];
+        cascaded[model] = true;
+        let mut stack = vec![model];
+        let mut targets = Vec::new();
+        while let Some(parent) = stack.pop() {
+            let parent_name = &schema.models[parent].name;
+            for (child, child_model) in schema.models.iter().enumerate() {
+                if holds_fk_to(child_model, parent_name) && !cascaded[child] {
+                    cascaded[child] = true;
+                    if let Some(entity) = self.model_entity[child] {
+                        targets.push(entity);
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        let mut local_seen = BTreeSet::new();
+        for entity in targets {
+            let fresh = match seen.as_deref_mut() {
+                Some(s) => s.insert(entity),
+                None => local_seen.insert(entity),
+            };
+            if fresh {
+                let ent_name = self.entity_name(entity).to_owned();
+                self.havoc(
+                    entity,
+                    span,
+                    format!(
+                        "deleting {origin_name} rows may cascade (`ON DELETE`) into {ent_name}: anything may happen to {ent_name} rows here"
+                    ),
+                );
+            }
+        }
     }
 }
 
+/// Whether `model` holds (or may hold, on an unparsed `@relation`) a foreign
+/// key referencing `parent_name`.
+fn holds_fk_to(model: &crate::adapter::prisma::schema::ModelDef, parent_name: &str) -> bool {
+    model.fields.iter().any(|f| {
+        f.ty == parent_name
+            && (f.relation.is_some()
+                || !f.relation_fields.is_empty()
+                || f.relation_name == crate::adapter::prisma::schema::RelationName::Unknown)
+    })
+}
+
 /// The data the nested writes of a relation input carry to the related
-/// model, as the table's payloads say.
-fn nested_payloads<'a>(t: &Table, nested: &Obj<'a>) -> Vec<Value<'a>> {
+/// model, as the table's payloads say, paired with whether that payload is
+/// `create_only` (cannot nest `update`/`delete` cascades).
+fn nested_payloads<'a>(t: &Table, nested: &Obj<'a>) -> Vec<(Value<'a>, bool)> {
     let each = |v: Value<'a>| -> Vec<Value<'a>> {
         match v {
             Value::Array(items) => items.to_vec(),
@@ -1810,18 +2179,49 @@ fn nested_payloads<'a>(t: &Table, nested: &Obj<'a>) -> Vec<Value<'a>> {
     for payload in &t.nested.payloads {
         for item in each(nested.get(&payload.key)) {
             if payload.data.is_empty() {
-                out.push(item.clone());
+                out.push((item.clone(), payload.create_only));
             }
             for key in &payload.data {
-                let data = match &item {
-                    Value::Object(o) if payload.or_whole && !o.has(key) => item.clone(),
-                    Value::Object(o) => o.get(key),
-                    other => other.clone(),
-                };
-                if payload.list {
-                    out.extend(each(data));
-                } else {
-                    out.push(data);
+                match &item {
+                    Value::Object(o) if payload.or_whole && o.has(key) => {
+                        // A 1:1 `update` accepts either `{ where?, data }` or
+                        // the direct payload — which may itself have a scalar
+                        // field named `data`. Inspect both the inner value and
+                        // the outer object so sibling relation writes are never
+                        // dropped.
+                        let inner = o.get(key);
+                        if payload.list {
+                            for elem in each(inner) {
+                                out.push((elem, payload.create_only));
+                            }
+                        } else {
+                            out.push((inner, payload.create_only));
+                        }
+                        out.push((item.clone(), payload.create_only));
+                    }
+                    Value::Object(o)
+                        if payload.or_whole
+                            && !o.has(key)
+                            && (!o.opaque || o.absent.contains(key)) =>
+                    {
+                        out.push((item.clone(), payload.create_only));
+                    }
+                    Value::Object(o) if payload.or_whole && !o.has(key) => {
+                        out.push((Value::Unknown, payload.create_only));
+                    }
+                    Value::Object(o) => {
+                        let data = o.get(key);
+                        if payload.list {
+                            for elem in each(data) {
+                                out.push((elem, payload.create_only));
+                            }
+                        } else {
+                            out.push((data, payload.create_only));
+                        }
+                    }
+                    other => {
+                        out.push((other.clone(), payload.create_only));
+                    }
                 }
             }
         }
