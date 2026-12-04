@@ -7,6 +7,31 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Configurable entry-point decorators (`[entry_points] decorators`, #59)
+
+**Added**
+
+- Extended `[entry_points]` in `anabasis.toml` (`config.rs`) with
+  `decorators = [...]` (validated at load time: rejects empty strings, leading
+  `@`, whitespace, non-identifiers, and duplicates) so methods decorated with
+  configured library decorators (e.g. webhook handlers, event listeners,
+  intervals) are extracted as concurrent `Trigger::Message` processes
+  (`transport = Some(decorator_name)`, `channel` from the first string/`{ name }`
+  argument, argument text, or method name) in `adapter/framework.rs`.
+- Preserved built-in NestJS decorator precedence on collisions, NestJS DI
+  provider resolution, `[scope]` matching, and fail-closed `uncovered`
+  reporting for unconfigured, member-expression, default-imported, and
+  decorated-field forms.
+- Added clean-origin corpus case `corpus/cases/59-payment-webhook-decorator`
+  (real-Postgres `scenario.test.ts` + M5 conformance) and integration/unit
+  tests in `crates/anabasis/tests/entry_decorators.rs` and
+  `crates/anabasis/src/adapter/tests.rs`.
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Precise write summaries for non-argument unfollowed calls in `void` hooks (#131)
 
 **Changed**

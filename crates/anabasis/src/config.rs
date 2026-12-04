@@ -1,6 +1,6 @@
 //! `anabasis.toml`: what the schema and the code do not say on their own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
@@ -143,6 +143,60 @@ pub enum TypecheckMode {
 pub struct EntryPointsConfig {
     #[serde(default)]
     pub mode: EntryPointMode,
+    /// Extra named-imported method decorators (e.g. `"StripeWebhookHandler"`,
+    /// `"OnEvent"`, `"Interval"`) whose decorated methods are extracted as
+    /// concurrent `message` entry points in addition to the framework's
+    /// built-in ones (#59).
+    #[serde(default, deserialize_with = "deserialize_decorators")]
+    pub decorators: Vec<String>,
+}
+
+fn deserialize_decorators<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    for name in &raw {
+        validate_decorator_name(name).map_err(serde::de::Error::custom)?;
+        if !seen.insert(name.as_str()) {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate decorator \"{name}\" in [entry_points].decorators"
+            )));
+        }
+    }
+    Ok(raw)
+}
+
+fn validate_decorator_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("[entry_points].decorators must not contain an empty decorator name".into());
+    }
+    if let Some(stripped) = name.strip_prefix('@') {
+        return if stripped.is_empty() {
+            Err("[entry_points].decorators entry \"@\" is not a valid decorator identifier".into())
+        } else {
+            Err(format!(
+                "[entry_points].decorators entry \"{name}\" must not start with '@'; write \"{stripped}\" without '@'"
+            ))
+        };
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "[entry_points].decorators entry \"{name}\" must not contain whitespace"
+        ));
+    }
+    let mut chars = name.chars();
+    let valid_start = chars
+        .next()
+        .is_some_and(|c| c == '_' || c == '$' || c.is_alphabetic());
+    let valid_rest = chars.all(|c| c == '_' || c == '$' || c.is_alphanumeric());
+    if !valid_start || !valid_rest {
+        return Err(format!(
+            "[entry_points].decorators entry \"{name}\" must be a plain decorator identifier (no '@', parentheses, or member access)"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -216,4 +270,61 @@ pub struct TransactionConfig {
 
 pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
     toml::from_str(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_points_decorators_validates_entries() {
+        let empty = parse("[entry_points]\ndecorators = []\n").expect("empty list ok");
+        assert!(empty.entry_points.decorators.is_empty());
+
+        let valid = parse(
+            "[entry_points]\ndecorators = [\"StripeWebhookHandler\", \"OnEvent\", \"$Custom_1\"]\n",
+        )
+        .expect("valid names ok");
+        assert_eq!(
+            valid.entry_points.decorators,
+            vec!["StripeWebhookHandler", "OnEvent", "$Custom_1"]
+        );
+
+        for (bad, expected_substr) in [
+            ("", "empty decorator name"),
+            ("@", "not a valid decorator identifier"),
+            ("@OnEvent", "must not start with '@'"),
+            ("On Event", "must not contain whitespace"),
+            (" OnEvent", "must not contain whitespace"),
+            ("OnEvent\t", "must not contain whitespace"),
+            ("123Handler", "plain decorator identifier"),
+            ("Stripe.WebhookHandler", "plain decorator identifier"),
+            ("OnEvent()", "plain decorator identifier"),
+            ("my-decorator", "plain decorator identifier"),
+        ] {
+            let toml = format!("[entry_points]\ndecorators = [\"{bad}\"]\n");
+            let err = parse(&toml).expect_err(&format!("must reject {bad:?}"));
+            assert!(
+                err.message().contains(expected_substr),
+                "bad={bad:?}: expected `{expected_substr}` in `{}`",
+                err.message()
+            );
+        }
+
+        let dup = parse("[entry_points]\ndecorators = [\"OnEvent\", \"OnEvent\"]\n")
+            .expect_err("duplicate must fail");
+        assert!(
+            dup.message().contains("duplicate decorator \"OnEvent\""),
+            "{}",
+            dup.message()
+        );
+
+        let unknown = parse("[entry_points]\ndecorator = [\"OnEvent\"]\n")
+            .expect_err("unknown field must fail");
+        assert!(
+            unknown.message().contains("unknown field"),
+            "{}",
+            unknown.message()
+        );
+    }
 }

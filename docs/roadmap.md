@@ -477,6 +477,19 @@ the follow-ups of shipped work.
   regression scenarios, 12 compiling mutation proofs (`rc=101`), and
   clean-origin corpus case `131-order-hook-summary` on `everystate`, TLC 1.7.4,
   and real Postgres + M5 conformance. No IR or check report version bump.
+- *Configurable entry-point decorators (done in the PR that closes
+  [#59][#59]).* `[entry_points] decorators = [...]` in `anabasis.toml` names
+  extra library method decorators (such as webhook handlers, event listeners,
+  or interval decorators) so decorated methods are extracted as concurrent
+  `message` processes (`Trigger::Message { transport: Some(decorator), channel }`,
+  IR v18 unchanged) with full NestJS DI and `[scope]` support instead of being
+  omitted into `uncovered`. Validates identifier names and rejects duplicates at
+  config parse time, preserves built-in NestJS decorator precedence on
+  collisions, and keeps unconfigured, member-expression, default-imported, and
+  decorated-field forms fail-closed in `uncovered`. Clean-origin corpus case
+  `59-payment-webhook-decorator` passes on `everystate`, TLC, and real Postgres
+  + M5 trace conformance, alongside `tests/entry_decorators.rs` and
+  `adapter/tests.rs`.
 
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:
@@ -631,6 +644,7 @@ request.
 [#54]: https://github.com/IsraelAraujo70/anabasis/pull/54
 [#56]: https://github.com/IsraelAraujo70/anabasis/pull/56
 [#57]: https://github.com/IsraelAraujo70/anabasis/issues/57
+[#59]: https://github.com/IsraelAraujo70/anabasis/issues/59
 [#61]: https://github.com/IsraelAraujo70/anabasis/issues/61
 [#65]: https://github.com/IsraelAraujo70/anabasis/issues/65
 [#66]: https://github.com/IsraelAraujo70/anabasis/issues/66

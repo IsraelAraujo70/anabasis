@@ -1991,3 +1991,86 @@ export class OrdersController {
         "table with nested_writes = false must skip nested writes on bulk update: {tight_ir:#}"
     );
 }
+
+#[test]
+fn configured_entry_decorator_resolves_nestjs_di_and_fails_closed_when_unregistered() {
+    let lib = r#"export function WebhookHandler(_event?: string): MethodDecorator {
+  return () => {};
+}
+"#;
+    let app = r#"import { Inject, Injectable, Module } from '@nestjs/common';
+import { WebhookHandler } from './webhook-lib.js';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+@Injectable()
+export class OrderWebhookHandler {
+  constructor(@Inject('REPO') private readonly repo: Repo) {}
+
+  @WebhookHandler('order.cancelled')
+  async onCancelled(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({
+  providers: [
+    OrderWebhookHandler,
+    { provide: 'REPO', useClass: CancellingRepo },
+    { provide: 'OTHER', useClass: ArchivingRepo },
+  ],
+})
+export class AppModule {}
+"#;
+    let config = "[entry_points]\ndecorators = [\"WebhookHandler\"]\n";
+    let repos = repos_only();
+
+    let dir = Dir::new(
+        "custom-decorator-di",
+        &[
+            ("anabasis.toml", config),
+            ("src/repos.ts", &repos),
+            ("src/webhook-lib.ts", lib),
+            ("src/app.ts", app),
+        ],
+    );
+    let allocator = Allocator::default();
+    let project = Project::load(&allocator, dir.path()).expect("load");
+    let promises = crate::promises::read(&project).expect("promises");
+    let (ir, _) = extract(&project, &promises).expect("extract");
+    let proc = ir
+        .processes
+        .iter()
+        .find(|p| p.id == "OrderWebhookHandler.onCancelled")
+        .expect("configured decorator extracted");
+    assert_eq!(
+        proc.trigger,
+        crate::ir::Trigger::Message {
+            transport: Some("WebhookHandler".into()),
+            channel: "order.cancelled".into(),
+        }
+    );
+    assert!(
+        !ir.uncovered.iter().any(|u| u.at.file == "src/app.ts"),
+        "configured handler must not be uncovered: {:#?}",
+        ir.uncovered
+    );
+    let body = serde_json::to_value(&proc.body).expect("json");
+    assert_eq!(write_to(&body), Some("CANCELLED"), "{body:#}");
+
+    // When the handler class is not registered in any @Module, DI cannot resolve
+    // its abstract Repo token and must fail closed to havoc.
+    let unregistered = app.replace("    OrderWebhookHandler,\n", "");
+    let dir_unreg = Dir::new(
+        "custom-decorator-di-unregistered",
+        &[
+            ("anabasis.toml", config),
+            ("src/repos.ts", &repos),
+            ("src/webhook-lib.ts", lib),
+            ("src/app.ts", &unregistered),
+        ],
+    );
+    let allocator = Allocator::default();
+    let project = Project::load(&allocator, dir_unreg.path()).expect("load");
+    let body = bodies(&project)["OrderWebhookHandler.onCancelled"].clone();
+    assert!(only_havoc(&body), "{body:#}");
+}

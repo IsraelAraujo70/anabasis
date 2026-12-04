@@ -1,0 +1,45 @@
+# What `anabasis check` must report for this project, with `[entry_points]
+# decorators = ["WebhookHandler"]` configured in `anabasis.toml`. Without that
+# setting, `PaymentWebhookHandler.onSettled` would be omitted from the model
+# and listed as uncovered, hiding the settlement-vs-refund race.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+The `@WebhookHandler('payment.settled')` handler reads an AUTHORIZED payment,
+then updates its status by id alone. A concurrent refund commits
+AUTHORIZED -> REFUNDED in between, and the webhook overwrites REFUNDED -> SETTLED."""
+[[promises.terminal-is-final.at]]
+file = "src/payments/payment-webhook.handler.ts"
+line = 22
+snippet = "const updated = await this.prisma.payment.updateMany({"
+transitions = ["REFUNDED -> SETTLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The webhook settlement write filters by id alone and holds no lock."
+[[promises.transition-is-guarded.at]]
+file = "src/payments/payment-webhook.handler.ts"
+line = 22
+snippet = "const updated = await this.prisma.payment.updateMany({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+The handler checked that the payment was AUTHORIZED, then wrote SETTLED
+without constraining the status, so it lands after refund moved the row to
+REFUNDED (or after another settlement moved it to SETTLED)."""
+[[promises.no-stale-transition.at]]
+file = "src/payments/payment-webhook.handler.ts"
+line = 22
+snippet = "const updated = await this.prisma.payment.updateMany({"
+transitions = ["REFUNDED -> SETTLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
