@@ -1,13 +1,23 @@
 //! Function and method calls, `OneOf` alternatives, concurrency combinators,
 //! `super` calls and transaction runners.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+thread_local! {
+    /// Monotonic counter incremented whenever a `void <call>` is replaced by a
+    /// detached summary (`call_func_with_spread`). Read by `with_read_only_check`
+    /// so cached or lossy detached summaries inside read-only constructs always
+    /// fail closed to havoc (#60 R2 #1).
+    static DETACHED_SUMMARY_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, ArrowFunctionExpression, CallExpression, ClassElement, Expression,
-    MethodDefinitionKind, Statement,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, CallExpression,
+    ClassElement, Expression, MethodDefinitionKind, Statement, TaggedTemplateExpression,
 };
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 
 use super::super::ops::{self, ICond, IOp, IVal, Name};
@@ -19,7 +29,9 @@ use super::bind::{forget_random, path_value, value_contains};
 use super::compare::predicate_states;
 use super::member::class_method;
 use super::{chain_opaque, prop_name, strip_parens};
+use crate::adapter::CallShape;
 use crate::ir::Isolation;
+use crate::project::FileId;
 
 impl<'p, 'a> Extractor<'p, 'a> {
     // ----- calls ------------------------------------------------------------
@@ -634,6 +646,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             && let Some(summary) =
                 self.detached_summary(func, &args, spread_tail.as_ref().map(|(_, v)| v), span)
         {
+            DETACHED_SUMMARY_HITS.with(|c| c.set(c.get().wrapping_add(1)));
             let joined = self.summarized.get_or_insert_default();
             for (entity, fields) in summary {
                 super::summary::join(joined, entity, fields);
@@ -1110,18 +1123,184 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .any(|g| self.is_global(&call.callee, g))
         }
     }
+    /// Runs `f` while snapshotting side-effect sets/counters and `self.uncovered`,
+    /// restoring `self.uncovered` to its prior state and returning
+    /// `(value, ops, is_read_only, has_raw_or_unknown_db, new_uncovered)` (#60).
+    pub(crate) fn with_read_only_check<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> (R, Vec<IOp>),
+    ) -> (R, Vec<IOp>, bool, bool, BTreeSet<crate::ir::Uncovered>) {
+        let untracked_writes = self.untracked_writes.len();
+        let saved_moved = std::mem::take(&mut self.moved_keys);
+        let saved_lost = std::mem::take(&mut self.lost_queues);
+        let saved_visited = std::mem::take(&mut self.visited);
+        let detached_before = DETACHED_SUMMARY_HITS.with(Cell::get);
+        let after_commit: usize = self.after_commit.values().map(Vec::len).sum();
+        let saved_uncovered = std::mem::take(&mut self.uncovered);
+        let (value, ops) = f(self);
+        let new_uncovered = std::mem::replace(&mut self.uncovered, saved_uncovered);
+        let new_moved = std::mem::replace(&mut self.moved_keys, saved_moved);
+        let new_lost = std::mem::replace(&mut self.lost_queues, saved_lost);
+        let new_visited = std::mem::replace(&mut self.visited, saved_visited);
+        let detached_ran = DETACHED_SUMMARY_HITS.with(Cell::get) != detached_before;
+        let (all_model_reads, has_raw_or_unknown_db) = self.classify_visited(&new_visited);
+        let has_unmodeled_db = has_raw_or_unknown_db || detached_ran;
+        self.moved_keys.extend(new_moved.iter().cloned());
+        self.lost_queues.extend(new_lost.iter().copied());
+        self.visited.extend(new_visited);
+        let after_commit_now: usize = self.after_commit.values().map(Vec::len).sum();
+        let ok = new_uncovered.is_empty()
+            && self.untracked_writes.len() == untracked_writes
+            && new_moved.is_empty()
+            && new_lost.is_empty()
+            && after_commit_now == after_commit
+            && all_model_reads
+            && !has_unmodeled_db
+            && Self::is_read_only_ops(&ops);
+        (value, ops, ok, has_unmodeled_db, new_uncovered)
+    }
+    /// Classifies the DB call sites visited during a read-only check into
+    /// `(all_model_reads, has_raw_or_unknown_db)`:
+    /// - `all_model_reads` is `true` only when every visited site is a
+    ///   recognized read-only model method (never a write or raw SQL).
+    /// - `has_raw_or_unknown_db` is `true` when any visited site is a raw SQL
+    ///   tagged template, `CallShape::Raw` / `CallShape::Transaction`, or a
+    ///   non-model call site (e.g. computed `client[m](...)`) that may invoke
+    ///   volatile/mutating PostgreSQL functions without emitting tracked ops.
+    fn classify_visited(&self, visited: &HashSet<(FileId, u32)>) -> (bool, bool) {
+        if visited.is_empty() {
+            return (true, false);
+        }
+        let mut by_file: BTreeMap<FileId, HashSet<u32>> = BTreeMap::new();
+        for &(file, start) in visited {
+            by_file.entry(file).or_default().insert(start);
+        }
+        let mut all_model_reads = true;
+        let mut has_raw_or_unknown_db = false;
+        for (file, starts) in by_file {
+            struct Check<'p, 'a, 's> {
+                p: &'p crate::project::Project<'a>,
+                starts: &'s HashSet<u32>,
+                seen_read: HashSet<u32>,
+                seen_model_write: HashSet<u32>,
+                raw_or_tx: bool,
+            }
+            impl<'a> Visit<'a> for Check<'_, '_, '_> {
+                fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
+                    if self.starts.contains(&it.span.start) {
+                        self.raw_or_tx = true;
+                    }
+                    walk::walk_tagged_template_expression(self, it);
+                }
+                fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+                    if self.starts.contains(&it.span.start) {
+                        match self.p.data.model_call_effect(&self.p.schema, it) {
+                            Some(effect) if effect.reads() => {
+                                self.seen_read.insert(it.span.start);
+                            }
+                            Some(_) => {
+                                self.seen_model_write.insert(it.span.start);
+                            }
+                            None => {
+                                if matches!(
+                                    self.p.data.call_shape(&self.p.schema, it),
+                                    Some(CallShape::Raw | CallShape::Transaction)
+                                ) {
+                                    self.raw_or_tx = true;
+                                }
+                            }
+                        }
+                    }
+                    walk::walk_call_expression(self, it);
+                }
+            }
+            let mut check = Check {
+                p: self.p,
+                starts: &starts,
+                seen_read: HashSet::new(),
+                seen_model_write: HashSet::new(),
+                raw_or_tx: false,
+            };
+            check.visit_program(self.p.files[file].program);
+            if check.raw_or_tx {
+                has_raw_or_unknown_db = true;
+                all_model_reads = false;
+            }
+            for &s in &starts {
+                let is_read = check.seen_read.contains(&s);
+                let is_write = check.seen_model_write.contains(&s);
+                if !is_read || is_write {
+                    all_model_reads = false;
+                }
+                if !is_read && !is_write {
+                    has_raw_or_unknown_db = true;
+                }
+            }
+        }
+        (all_model_reads, has_raw_or_unknown_db)
+    }
+    /// Whether every operation in `ops` is a pure database read or pure local
+    /// control flow (no writes, creates, locks, claims, transactions, havocs,
+    /// provider asks, or counted calls, #60).
+    pub(crate) fn is_read_only_ops(ops: &[IOp]) -> bool {
+        ops.iter().all(|op| match op {
+            IOp::Read { .. }
+            | IOp::ReadMany { .. }
+            | IOp::Aggregate { .. }
+            | IOp::Throw { .. }
+            | IOp::Exit(_) => true,
+            IOp::If {
+                then, otherwise, ..
+            } => Self::is_read_only_ops(then) && Self::is_read_only_ops(otherwise),
+            IOp::ForEach { body, .. } | IOp::Block { body, .. } => Self::is_read_only_ops(body),
+            IOp::Create { .. }
+            | IOp::Write { .. }
+            | IOp::LockRow { .. }
+            | IOp::LockKey { .. }
+            | IOp::Tx { .. }
+            | IOp::Havoc { .. }
+            | IOp::Ask { .. }
+            | IOp::Claim { .. }
+            | IOp::Call { .. } => false,
+        })
+    }
     /// `Promise.all([...])` and friends: the statements its arguments start run
-    /// concurrently, in no fixed order.
+    /// concurrently, in no fixed order. When `Promise.all` / `Promise.allSettled`
+    /// takes a literal array without spreads whose elements are provably
+    /// read-only (no writes, locks, claims, transactions, havocs, or DB-reaching
+    /// escapes), preserve soundness without emitting concurrency havoc (#60).
     fn concurrent_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
-        let mut args = Vec::new();
-        let ops = self.capture(|x| {
-            // The elements of a literal array are awaited by the combinator;
-            // anything else follows the usual rule.
-            args = match call.arguments.first() {
-                Some(Argument::ArrayExpression(list)) if call.arguments.len() == 1 => {
-                    let mut items = Vec::new();
-                    for element in &list.elements {
-                        match element.as_expression() {
+        const MAX_CONCURRENT_READS: usize = 3;
+        if let Some(Argument::ArrayExpression(list)) = call.arguments.first()
+            && call.arguments.len() == 1
+        {
+            let (
+                (has_spread, items, elem_entries, spread_vals),
+                all_ops,
+                ops_read_only,
+                has_raw_or_unknown_db,
+                new_uncovered,
+            ) = self.with_read_only_check(|x| {
+                let mut has_spread = false;
+                let mut items: Vec<Value<'a>> = Vec::new();
+                let mut elem_entries: Vec<(Vec<IOp>, bool)> = Vec::new();
+                let mut all_ops: Vec<IOp> = Vec::new();
+                let mut spread_vals: Vec<Value<'a>> = Vec::new();
+                for element in &list.elements {
+                    match element {
+                        ArrayExpressionElement::SpreadElement(s) => {
+                            has_spread = true;
+                            let mut val = Value::Unknown;
+                            let ops = x.capture(|y| {
+                                val = y.eval(&s.argument);
+                            });
+                            all_ops.extend(ops);
+                            spread_vals.push(val);
+                        }
+                        ArrayExpressionElement::Elision(_) => {
+                            items.push(Value::Undefined);
+                        }
+                        other => match other.as_expression() {
                             Some(e) => {
                                 let prev_ran_async = x.ran_async;
                                 x.ran_async = false;
@@ -1135,21 +1314,122 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 // An async element with zero DB statements turns throws
                                 // into rejected promises rather than throwing before
                                 // concurrent siblings start (#100 R1 #7).
-                                if !(elem_ran_async && statements(&elem_ops) == 0) {
-                                    x.block.extend(elem_ops);
-                                }
+                                let kept = if elem_ran_async && statements(&elem_ops) == 0 {
+                                    Vec::new()
+                                } else {
+                                    elem_ops
+                                };
+                                all_ops.extend(kept.iter().cloned());
+                                elem_entries.push((kept, elem_ran_async));
                                 items.push(item);
                             }
                             None => items.push(Value::Unknown),
+                        },
+                    }
+                }
+                ((has_spread, items, elem_entries, spread_vals), all_ops)
+            });
+            let reaches_db = items.iter().any(|v| self.value_reaches_db_in_ctx(v))
+                || spread_vals.iter().any(|v| self.value_reaches_db_in_ctx(v));
+            let has_summary_arg = !self.summarizing.is_empty()
+                && (items.iter().any(|v| self.has_summary_arg(v))
+                    || spread_vals.iter().any(|v| self.has_summary_arg(v)));
+
+            if matches!(prop, "all" | "allSettled") && !has_spread && !reaches_db && ops_read_only {
+                let active: Vec<&Vec<IOp>> = elem_entries
+                    .iter()
+                    .filter(|(ops, _)| statements(ops) > 0)
+                    .map(|(ops, _)| ops)
+                    .collect();
+                if prop == "allSettled" {
+                    // `Promise.allSettled` never rejects on async promise
+                    // rejections and wraps elements in `{ status, value/reason }`.
+                    // With every element proven read-only and a conservative
+                    // `Value::Unknown` result, only synchronous non-DB control
+                    // flow before settling remains observable.
+                    for (ops, ran_async) in &elem_entries {
+                        if !ran_async && statements(ops) == 0 {
+                            self.block.extend(ops.iter().cloned());
                         }
                     }
-                    vec![Value::Array(Rc::new(items))]
+                    if !active.is_empty() {
+                        self.clock += 1;
+                    }
+                    return if has_summary_arg {
+                        Value::SummaryArg
+                    } else {
+                        Value::Unknown
+                    };
                 }
-                _ => x.eval_args(&call.arguments),
+                if active.len() <= 1 {
+                    self.block.extend(all_ops);
+                    if !active.is_empty() {
+                        self.clock += 1;
+                    }
+                    return Value::Array(Rc::new(items));
+                }
+                if active.len() <= MAX_CONCURRENT_READS
+                    && active.iter().all(|ops| statements(ops) == 1)
+                {
+                    for (ops, _) in &elem_entries {
+                        if statements(ops) == 0 {
+                            self.block.extend(ops.iter().cloned());
+                        }
+                    }
+                    let perms = permutations(&active);
+                    let site = self.site(call.span);
+                    self.block.extend(chain_opaque(&site, perms));
+                    self.clock += 1;
+                    return Value::Array(Rc::new(items));
+                }
+            }
+
+            // `race`, `any`, `allSettled` (when not provably read-only), and
+            // dynamic spreads settle/swallow rejections or run with unmodeled
+            // concurrency even at a single DB statement; raw/unmodeled DB calls
+            // may invoke mutating SQL functions without emitting tracked ops.
+            let limit = if matches!(prop, "race" | "any" | "allSettled") || has_spread {
+                1
+            } else {
+                2
             };
+            if has_raw_or_unknown_db || statements(&all_ops) >= limit {
+                self.havoc_all(
+                    call.span,
+                    format!(
+                        "database statements that run concurrently (`Promise.{prop}`): their order is not modeled, anything may happen to tracked rows here"
+                    ),
+                );
+            } else {
+                self.uncovered.extend(new_uncovered);
+                self.block.extend(all_ops);
+            }
+            if reaches_db {
+                self.havoc_all(
+                    call.span,
+                    format!(
+                        "passes database access to `Promise.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here"
+                    ),
+                );
+            }
+            return if has_summary_arg {
+                Value::SummaryArg
+            } else {
+                Value::Unknown
+            };
+        }
+
+        let mut args = Vec::new();
+        let ops = self.capture(|x| {
+            args = x.eval_args(&call.arguments);
         });
-        // `race` and `any` settle while statements still run.
-        let limit = if matches!(prop, "race" | "any") { 1 } else { 2 };
+        // `race`, `any`, and `allSettled` settle or swallow rejections while
+        // statements run.
+        let limit = if matches!(prop, "race" | "any" | "allSettled") {
+            1
+        } else {
+            2
+        };
         if statements(&ops) >= limit {
             self.havoc_all(
                 call.span,
@@ -1935,6 +2215,27 @@ pub(super) fn func_params<'a>(kind: FuncKind<'a>) -> &'a oxc_ast::ast::FormalPar
     match kind {
         FuncKind::Function(f) => &f.params,
         FuncKind::Arrow(a) => &a.params,
+    }
+}
+
+/// All `k!` sequential orderings of `branches` (`k <= 3`).
+fn permutations(branches: &[&Vec<IOp>]) -> Vec<Vec<IOp>> {
+    match branches {
+        [] => vec![Vec::new()],
+        [a] => vec![(*a).clone()],
+        [a, b] => vec![
+            a.iter().chain(b.iter()).cloned().collect(),
+            b.iter().chain(a.iter()).cloned().collect(),
+        ],
+        [a, b, c] => vec![
+            a.iter().chain(b.iter()).chain(c.iter()).cloned().collect(),
+            a.iter().chain(c.iter()).chain(b.iter()).cloned().collect(),
+            b.iter().chain(a.iter()).chain(c.iter()).cloned().collect(),
+            b.iter().chain(c.iter()).chain(a.iter()).cloned().collect(),
+            c.iter().chain(a.iter()).chain(b.iter()).cloned().collect(),
+            c.iter().chain(b.iter()).chain(a.iter()).cloned().collect(),
+        ],
+        _ => unreachable!("permutations called with at most 3 branches"),
     }
 }
 

@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use oxc_ast::ast::{Argument, CallExpression};
+use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement, CallExpression};
 use oxc_span::Span;
 
 use super::{ClientEffect, Effect, Table};
@@ -94,15 +94,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         method: &str,
     ) -> Value<'a> {
         let site = self.site(call.span);
-        if let Some(Argument::ArrayExpression(_)) = call.arguments.first() {
-            self.eval_args(&call.arguments);
-            self.havoc_all(
-                call.span,
-                format!(
-                    "a batch `{method}([...])` is not modeled: anything may happen to tracked rows here"
-                ),
-            );
-            return Value::Unknown;
+        if let Some(Argument::ArrayExpression(list)) = call.arguments.first() {
+            return self.batch_transaction(call, h, method, list);
         }
         let args = self.eval_args(&call.arguments);
         let db = self.p.database;
@@ -158,6 +151,113 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 );
                 Value::Unknown
             }
+        }
+    }
+
+    /// Batch `$transaction([...], options?)`: when called on the plain client
+    /// outside any transaction and every element performs only pure reads (no
+    /// writes, creates, deletes, locks, claims, nested transactions, havocs,
+    /// raw-SQL writes/locks, spreads, elisions, or DB-reaching escapes), emit
+    /// the reads in array order and return the result tuple (#60). Otherwise
+    /// fail closed with havoc.
+    fn batch_transaction(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        h: Handle,
+        method: &str,
+        list: &'a ArrayExpression<'a>,
+    ) -> Value<'a> {
+        let can_be_readonly = self.txs.is_empty()
+            && h == Handle::Client
+            && self.ambient_pending.is_none()
+            && call.arguments.len() <= 2
+            && !matches!(call.arguments.get(1), Some(Argument::SpreadElement(_)));
+        let (
+            (has_spread_or_elision, items, extra_vals, opts_has_ops),
+            all_ops,
+            ops_read_only,
+            _,
+            _,
+        ) = self.with_read_only_check(|x| {
+            let mut has_spread_or_elision = false;
+            let mut items: Vec<Value<'a>> = Vec::new();
+            let mut all_ops: Vec<IOp> = Vec::new();
+            let mut extra_vals: Vec<Value<'a>> = Vec::new();
+            for element in &list.elements {
+                match element {
+                    ArrayExpressionElement::SpreadElement(s) => {
+                        has_spread_or_elision = true;
+                        let mut v = Value::Unknown;
+                        let ops = x.capture(|y| v = y.eval(&s.argument));
+                        all_ops.extend(ops);
+                        extra_vals.push(v);
+                    }
+                    ArrayExpressionElement::Elision(_) => {
+                        has_spread_or_elision = true;
+                    }
+                    other => match other.as_expression() {
+                        Some(e) => {
+                            let mut item = Value::Unknown;
+                            let ops = x.capture(|y| {
+                                y.awaited = true;
+                                item = y.eval(e);
+                            });
+                            all_ops.extend(ops);
+                            items.push(item);
+                        }
+                        None => has_spread_or_elision = true,
+                    },
+                }
+            }
+            let mut opts_ops: Vec<IOp> = Vec::new();
+            for arg in call.arguments.iter().skip(1) {
+                let mut v = Value::Unknown;
+                let ops = x.capture(|y| match arg {
+                    Argument::SpreadElement(s) => v = y.eval(&s.argument),
+                    other => {
+                        if let Some(e) = other.as_expression() {
+                            v = y.eval(e);
+                        }
+                    }
+                });
+                opts_ops.extend(ops);
+                extra_vals.push(v);
+            }
+            let opts_has_ops = !opts_ops.is_empty();
+            all_ops.extend(opts_ops);
+            (
+                (has_spread_or_elision, items, extra_vals, opts_has_ops),
+                all_ops,
+            )
+        });
+        let reaches_db = items.iter().any(|v| self.value_reaches_db_in_ctx(v))
+            || extra_vals.iter().any(|v| self.value_reaches_db_in_ctx(v));
+        if can_be_readonly
+            && !has_spread_or_elision
+            && !opts_has_ops
+            && !reaches_db
+            && ops_read_only
+        {
+            let had_ops = !all_ops.is_empty();
+            self.block.extend(all_ops);
+            if had_ops {
+                self.clock += 1;
+            }
+            return Value::Array(Rc::new(items));
+        }
+        self.havoc_all(
+            call.span,
+            format!(
+                "a batch `{method}([...])` is not modeled: anything may happen to tracked rows here"
+            ),
+        );
+        if !self.summarizing.is_empty()
+            && (items.iter().any(|v| self.has_summary_arg(v))
+                || extra_vals.iter().any(|v| self.has_summary_arg(v)))
+        {
+            Value::SummaryArg
+        } else {
+            Value::Unknown
         }
     }
 

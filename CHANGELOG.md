@@ -7,6 +7,49 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Provably read-only `Promise.all`, batch `$transaction([...])`, and `try`/`catch`/`finally` (#60)
+
+**Changed**
+
+- Added a shared read-only verification gate (`with_read_only_check`,
+  `is_read_only_ops`, `classify_visited`) in
+  `crates/anabasis/src/extract/interp/call.rs` that checks for zero writes,
+  creates, deletes, locks, claims, nested transactions, havocs, provider asks,
+  counted calls, untracked writes, `moved_keys`, `lost_queues`, `after_commit`
+  hooks, `uncovered` entries, raw SQL/unknown visited DB call sites, and
+  detached `void` summaries.
+- Updated `concurrent_call` (`crates/anabasis/src/extract/interp/call.rs`) so
+  provably read-only `Promise.all([...])` (up to 3 single-statement active read
+  branches, emitting all `k!` permutations to preserve reverse-order
+  interleavings with external writers, bumping `self.clock`, and returning
+  `Value::Array`) and `Promise.allSettled([...])` (keeping only synchronous
+  non-DB control flow, bumping `self.clock`, and returning `Value::Unknown` or
+  `Value::SummaryArg`) no longer emit concurrency havoc, while non-read-only
+  `Promise.allSettled` fails closed at `limit = 1` and `Promise.race`,
+  `Promise.any`, spreads, `>= 4` branches, multi-statement concurrent read
+  branches, raw SQL, and detached `void` summaries stay fail-closed with havoc.
+- Updated batch `$transaction([...], opts?)`
+  (`crates/anabasis/src/adapter/table/calls.rs`) to emit sequential reads in
+  array order, bump `self.clock`, and return `Value::Array` when called on the
+  plain client outside any transaction/ambient wrapper with `<= 2` arguments, no
+  spreads/elisions, side-effect-free options, and provably read-only elements.
+- Updated `try`/`catch`/`finally` (`crates/anabasis/src/extract/interp/control.rs`)
+  to follow non-nested read-only DB-touching `finally` blocks without early
+  exits, `var`, or throws/exits in `finally` (evaluating `catch` before
+  `finally`) and to emit read-only throw/exit-free `try` blocks with an empty
+  `catch` directly without wrapping them in dead `Block` exits.
+- Added clean-origin corpus case `60-order-readonly-batch-promise-all` (`buggy`
+  and `fixed`, `expected.toml`, hand-written `expected-ir.json`, real Postgres
+  `scenario.test.ts` with M5 trace conformance) and focused precision/fail-closed
+  regression suite `crates/anabasis/tests/readonly_constructs.rs` verified with
+  10 compiling mutation proofs (`rc=101`) and two clean-context soundness
+  reviews (Gemini 4 Neon).
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Unknown-call `Value::OneOf` taint isolation (#209)
 
 **Fixed**

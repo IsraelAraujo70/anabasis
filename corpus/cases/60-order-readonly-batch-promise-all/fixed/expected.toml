@@ -1,0 +1,23 @@
+# Fixed twin: `findAll` runs a read-only batch `$transaction([findMany, count])`,
+# `summary` runs a read-only `Promise.all([findUnique, count])` inside
+# `try`/`catch`, and `ship` loads `[order, customer]` via read-only `Promise.all`
+# and guards the write with compare-and-set `where: { id, status: order.status }`.
+# Every promise holds with zero uncovered entries and zero false alarms.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

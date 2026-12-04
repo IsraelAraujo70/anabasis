@@ -292,10 +292,118 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             return;
         }
+        // Read-only `try`/`finally` (or `try`/`catch`/`finally`) whose `finally`
+        // touches the database without `return`/`break`/`continue` or `var`:
+        // when not nested in an outer `try`, both `try` and `finally` perform
+        // only pure reads (`finally` with no throw/exit), and `catch`, if
+        // present, is routed soundly via `route_to_catch`, avoid havoc (#60).
+        if self.tries == 0
+            && let Some(finalizer) = &t.finalizer
+            && finalizer_db
+            && !super::taint::leaves_early(&finalizer.body)
+            && !declares_var(&t.block.body)
+            && !declares_var(&finalizer.body)
+            && t.handler
+                .as_ref()
+                .is_none_or(|h| !declares_var(&h.body.body))
+            && self.exec_readonly_try_finally(t, finalizer, handler_db, rethrows)
+        {
+            return;
+        }
         self.unsupported_stmt(
             stmt,
             "try/catch around database work, around a transaction that asks a provider or makes a counted call (both stay after its rollback), or with a `var` (in the `try` or the catch) or a `finally` the extractor does not follow: anything may happen to tracked rows here",
         );
+    }
+    /// Handles `try { ... } [catch { ... }] finally { ... }` when `finally`
+    /// touches the database without early exits or `var`: succeeds only when
+    /// both `try` and `finally` are provably read-only (`finally` without
+    /// throws/exits, and no writes, locks, claims, transactions, havocs,
+    /// untracked writes, or uncovered effects). Returns `false` (leaving
+    /// `self.block`, `self.uncovered`, and frame returns clean) so the caller
+    /// fails closed via `unsupported_stmt` (#60).
+    fn exec_readonly_try_finally(
+        &mut self,
+        t: &'a TryStatement<'a>,
+        finalizer: &'a oxc_ast::ast::BlockStatement<'a>,
+        handler_db: bool,
+        rethrows: bool,
+    ) -> bool {
+        let returns_before = self.frame().returns.len();
+        if !handler_db && rethrows {
+            let (handler_now, body_ops, body_ro, _, _) = self.with_read_only_check(|x| {
+                let ops = x.capture(|y| y.exec_block(&t.block.body));
+                let handler_now = t.handler.as_ref().is_some_and(|h| {
+                    h.body
+                        .body
+                        .iter()
+                        .any(|s| x.stmt_reaches_db_in_ctx(s, false))
+                });
+                (handler_now, ops)
+            });
+            if !handler_now && body_ro {
+                let catch_saved_uncov = std::mem::take(&mut self.uncovered);
+                if let Some(handler) = &t.handler {
+                    let _ = self.capture_catch(handler);
+                }
+                let catch_uncov = std::mem::replace(&mut self.uncovered, catch_saved_uncov);
+                let ((), fin_ops, fin_ro, _, _) = self.with_read_only_check(|x| {
+                    let ops = x.capture(|y| y.exec_block(&finalizer.body));
+                    ((), ops)
+                });
+                if fin_ro && !has_throw_or_exit(&fin_ops) {
+                    self.uncovered.extend(catch_uncov);
+                    self.block.extend(body_ops);
+                    self.block.extend(fin_ops);
+                    return true;
+                }
+            }
+            self.frame_mut().returns.truncate(returns_before);
+            return false;
+        }
+        if let Some(handler) = &t.handler {
+            let nested = self.tries > 0;
+            let ((), body_ops, body_ro, _, _) = self.with_read_only_check(|x| {
+                x.tries += 1;
+                let ops = x.capture(|y| y.exec_block(&t.block.body));
+                x.tries -= 1;
+                ((), ops)
+            });
+            if !body_ro {
+                self.frame_mut().returns.truncate(returns_before);
+                return false;
+            }
+            let catch_saved_uncov = std::mem::take(&mut self.uncovered);
+            let caught_ops = self.capture_catch(handler);
+            let catch_uncov = std::mem::replace(&mut self.uncovered, catch_saved_uncov);
+            let ((), fin_ops, fin_ro, _, _) = self.with_read_only_check(|x| {
+                let ops = x.capture(|y| y.exec_block(&finalizer.body));
+                ((), ops)
+            });
+            if !fin_ro || has_throw_or_exit(&fin_ops) {
+                self.frame_mut().returns.truncate(returns_before);
+                return false;
+            }
+            if caught_ops.is_empty() && !has_throw_or_exit(&body_ops) {
+                self.uncovered.extend(catch_uncov);
+                self.block.extend(body_ops);
+                self.block.extend(fin_ops);
+                return true;
+            }
+            let site = self.site(handler.span);
+            let after = self.fresh_id();
+            let catch = self.fresh_id();
+            if let Some(mut routed) =
+                ops::route_to_catch(body_ops, &caught_ops, &site, after, catch, nested)
+            {
+                self.uncovered.extend(catch_uncov);
+                self.block.append(&mut routed);
+                self.block.extend(fin_ops);
+                return true;
+            }
+            self.frame_mut().returns.truncate(returns_before);
+        }
+        false
     }
     fn capture_catch(&mut self, handler: &'a CatchClause<'a>) -> Vec<IOp> {
         self.capture(|x| {
@@ -321,6 +429,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let body = self.capture(|x| x.exec_block(&t.block.body));
         self.tries -= 1;
         let caught = self.capture_catch(handler);
+        // When `try` is provably read-only without throws or early exits and
+        // `catch` emits no IR operations, no state change or control-flow
+        // transfer can be skipped or routed into `catch`; emit `body` directly
+        // so `route_to_catch` does not wrap pure reads in dead `Block` exits (#60).
+        if Self::is_read_only_ops(&body) && caught.is_empty() && !has_throw_or_exit(&body) {
+            self.block.extend(body);
+            if let Some(f) = &t.finalizer {
+                self.exec_block(&f.body);
+            }
+            return true;
+        }
         let site = self.site(handler.span);
         let after = self.fresh_id();
         let catch = self.fresh_id();
@@ -371,6 +490,24 @@ pub(super) fn returns_in(stmt: &Statement<'_>) -> bool {
     let mut find = Find(false);
     find.visit_statement(stmt);
     find.0
+}
+
+/// Whether `ops` can throw or leave early (`Throw`, `Exit`, or `Read` with
+/// `OnNoMatch::Throw`).
+fn has_throw_or_exit(ops: &[IOp]) -> bool {
+    ops.iter().any(|op| match op {
+        IOp::Throw { .. }
+        | IOp::Exit(_)
+        | IOp::Read {
+            on_no_match: crate::ir::OnNoMatch::Throw,
+            ..
+        } => true,
+        IOp::If {
+            then, otherwise, ..
+        } => has_throw_or_exit(then) || has_throw_or_exit(otherwise),
+        IOp::ForEach { body, .. } | IOp::Block { body, .. } => has_throw_or_exit(body),
+        _ => false,
+    })
 }
 
 /// Whether `stmts` declare a `var` (outside nested functions): it outlives
