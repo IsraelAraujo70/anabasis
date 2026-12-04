@@ -1,4 +1,4 @@
-//! Versioned format (`"mutate": 1`) schema/key-path pinning and score threshold
+//! Versioned format (`"mutate": 2`) schema/key-path pinning and score threshold
 //! (`--min-score` / `[mutate] min_score`) integration tests.
 
 mod common;
@@ -59,10 +59,10 @@ fn run_cli(args: &[&std::ffi::OsStr], expected_code: i32) -> String {
 }
 
 #[test]
-fn mutate_report_v1_carries_documented_version_and_pinned_shape() {
+fn mutate_report_v2_carries_documented_version_and_pinned_shape() {
     let version = documented_version("mutate");
     assert_eq!(u64::from(mutate::VERSION), version);
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
 
     let mut docs = Vec::new();
 
@@ -151,7 +151,7 @@ fn mutate_report_v1_carries_documented_version_and_pinned_shape() {
     docs.push(opens_with_mutate_version(&text));
 
     // 6. A `no-dead-state` kill so `killed_by[].state` and `killed_by[].dead`
-    //    are exercised and pinned in `mutate-v1.keys`: widening `status: { in: [...] }`
+    //    are exercised and pinned in `mutate-v2.keys`: widening `status: { in: [...] }`
     //    or dropping a guard makes a non-terminal status newly reachable as a
     //    `dead-end`, OR dropping a guard breaks a previously unreachable status.
     let dead_app = dir.0.join("dead-state");
@@ -221,6 +221,40 @@ fn mutate_report_v1_carries_documented_version_and_pinned_shape() {
         "expected a no-dead-state kill carrying `state` and `dead`: {doc_dead}"
     );
     docs.push(doc_dead);
+
+    // 7. A hand-written `.tla` refinement kill (`refine-ledger/fixed`) so
+    //    `killed_by[].kind` and `killed_by[].property` are exercised and pinned
+    //    in `mutate-v2.keys`.
+    let ledger = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/refine-ledger/fixed");
+    let text = run_cli(
+        &[
+            "mutate".as_ref(),
+            "--format".as_ref(),
+            "json".as_ref(),
+            "--operator".as_ref(),
+            "relax-conditional-update".as_ref(),
+            ledger.as_os_str(),
+        ],
+        0,
+    );
+    let doc_refine = opens_with_mutate_version(&text);
+    assert!(
+        doc_refine["mutants"].as_array().is_some_and(|ms| {
+            ms.iter().any(|m| {
+                m["killed_by"].as_array().is_some_and(|kb| {
+                    kb.iter().any(|e| {
+                        e["promise"]
+                            .as_str()
+                            .is_some_and(|p| p.starts_with("refinement/"))
+                            && e.get("kind").is_some()
+                            && e.get("property").is_some()
+                    })
+                })
+            })
+        }),
+        "expected a refinement kill carrying `kind` and `property`: {doc_refine}"
+    );
+    docs.push(doc_refine);
 
     let mut seen = BTreeSet::new();
     for d in &docs {

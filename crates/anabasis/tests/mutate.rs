@@ -7,39 +7,46 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::process::Command;
 
-use anabasis::baseline::{self, Entry};
+use anabasis::baseline;
 use anabasis::check::Checker;
-use anabasis::mutate::{self, Operator, Options, Outcome, Status};
+use anabasis::mutate::{self, Kill, Operator, Options, Outcome, Status};
 use anabasis_corpus::{Variant, cases_dir, load};
 use common::{BIN, TempDir, case_twin, copy_project, normalize_source};
 use serde_json::Value;
 
-/// Baseline entry without its `opaque` flag, matching how `anabasis mutate`
+/// Finding entry without its `opaque` flag, matching how `anabasis mutate`
 /// compares findings (`crates/anabasis/src/mutate/run.rs`).
-fn finding_name(entry: &Entry) -> Entry {
-    Entry {
+fn finding_name(entry: &Kill) -> Kill {
+    Kill {
         opaque: false,
         ..entry.clone()
     }
 }
 
-fn entry_set(entries: &[Entry]) -> BTreeSet<Entry> {
+fn entry_set(entries: &[Kill]) -> BTreeSet<Kill> {
     entries.iter().map(finding_name).collect()
 }
 
-fn buggy_entries(case: &str) -> Vec<Entry> {
+fn buggy_entries(case: &str) -> Vec<Kill> {
     let buggy = case_twin(case, "buggy");
     let report = anabasis::check_project(&buggy, Checker::everystate(), None)
         .unwrap_or_else(|e| panic!("{case}/buggy check_project: {e:?}"));
     baseline::entries(&report, &[])
+        .into_iter()
+        .map(Kill::from)
+        .collect()
 }
 
-/// Maps a baseline finding entry to the `Slice::key` that owns it: `Entity`
-/// for a built-in promise, `Entity: name` for `promise/name`.
-fn entry_slice_key(entry: &Entry) -> String {
-    match entry.promise.strip_prefix("promise/") {
-        Some(name) => format!("{}: {name}", entry.entity),
-        None => entry.entity.clone(),
+/// Maps a finding entry to the slice key that owns it: `Entity` for a built-in
+/// promise, `Entity: name` for `promise/name`, `Entity: refinement/name` for
+/// `refinement/name`.
+fn entry_slice_key(entry: &Kill) -> String {
+    if let Some(name) = entry.promise.strip_prefix("promise/") {
+        format!("{}: {name}", entry.entity)
+    } else if entry.promise.starts_with("refinement/") {
+        format!("{}: {}", entry.entity, entry.promise)
+    } else {
+        entry.entity.clone()
     }
 }
 
@@ -956,9 +963,9 @@ fn every_corpus_buggy_twin_has_zero_preexisting_false_kills_and_no_invalid_or_un
             }
         };
         let orig_counts = {
-            let mut m = std::collections::BTreeMap::<Entry, usize>::new();
+            let mut m = std::collections::BTreeMap::<Kill, usize>::new();
             for e in baseline::entries(&orig_report, &[]) {
-                *m.entry(finding_name(&e)).or_insert(0) += 1;
+                *m.entry(finding_name(&Kill::from(e))).or_insert(0) += 1;
             }
             m
         };
@@ -977,7 +984,7 @@ fn every_corpus_buggy_twin_has_zero_preexisting_false_kills_and_no_invalid_or_un
                 if o.killed_by.is_empty() {
                     failures.push(format!("{id} {}: killed with empty killed_by", o.id));
                 }
-                let mut killed_counts = std::collections::BTreeMap::<Entry, usize>::new();
+                let mut killed_counts = std::collections::BTreeMap::<Kill, usize>::new();
                 for entry in &o.killed_by {
                     *killed_counts.entry(finding_name(entry)).or_insert(0) += 1;
                 }
@@ -997,9 +1004,9 @@ fn every_corpus_buggy_twin_has_zero_preexisting_false_kills_and_no_invalid_or_un
                     fs::write(&path, o.mutant.apply(&src)).expect("write mutated source");
                     let m_report = anabasis::check_project(&app, Checker::everystate(), None)
                         .unwrap_or_else(|e| panic!("{id} {}: check_project failed: {e:?}", o.id));
-                    let mut m_counts = std::collections::BTreeMap::<Entry, usize>::new();
+                    let mut m_counts = std::collections::BTreeMap::<Kill, usize>::new();
                     for e in baseline::entries(&m_report, &[]) {
-                        *m_counts.entry(finding_name(&e)).or_insert(0) += 1;
+                        *m_counts.entry(finding_name(&Kill::from(e))).or_insert(0) += 1;
                     }
                     for (name, killed_n) in &killed_counts {
                         let orig_n = orig_counts.get(name).copied().unwrap_or(0);
@@ -1067,7 +1074,7 @@ fn cli_mutate_on_20_order_cas_webhook_text_json_exit_and_filters() {
         "expected `noticed by:` under Killed:\n{killed_section}"
     );
 
-    // JSON output: parses, `"mutate": 1`, same counts and exit status.
+    // JSON output: parses, `"mutate": 2`, same counts and exit status.
     let out = Command::new(BIN)
         .args(["mutate", "--format", "json"])
         .arg(&fixed)
@@ -1075,7 +1082,7 @@ fn cli_mutate_on_20_order_cas_webhook_text_json_exit_and_filters() {
         .expect("binary runs");
     assert_eq!(out.status.code(), expected_exit);
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert_eq!(json["mutate"], 1);
+    assert_eq!(json["mutate"], mutate::VERSION);
     assert_eq!(json["score"]["mutants"], api.score.mutants);
     assert_eq!(json["score"]["killed"], api.score.killed);
     assert_eq!(json["score"]["survived"], api.score.survived);

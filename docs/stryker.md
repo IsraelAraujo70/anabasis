@@ -5,11 +5,11 @@ notice a real concurrency bug in its code, the way
 [Stryker](https://stryker-mutator.io) tells a team whether its unit tests
 would. This is the design and behaviour of `anabasis mutate`
 ([#147][#147], [#165][#165]). Its JSON report is versioned
-(`"mutate": 1`, [`formats.md`](formats.md#mutate-report)).
+(`"mutate": 2`, [`formats.md`](formats.md#mutate-report)).
 
 ```sh
 anabasis mutate path/to/project                              # every mutant, the score, the survivors
-anabasis mutate path/to/project --format json                # the same, as JSON ("mutate": 1)
+anabasis mutate path/to/project --format json                # the same, as JSON ("mutate": 2)
 anabasis mutate path/to/project --min-score 80               # CI gate: pass at >= 80% overall score
 anabasis mutate path/to/project --typecheck                  # run project's tsc --noEmit per mutant (overlay)
 anabasis mutate path/to/project --operator drop-row-lock     # only this operator (repeat for more)
@@ -24,13 +24,15 @@ from a write, a lock not taken, a transaction not opened. anabasis makes
 each mutant, checks the project's promises on it, and says which mutants no
 promise noticed.
 
-**What a spec is here.** In the prototype the spec of a project is what
-`anabasis check` checks: the five [built-in promises](../corpus/README.md#the-promises)
-on every entity with a status, and the promises the team wrote in
-`anabasis.promises.ts`, each checked by the built-in model checker on the
-TLA+ model anabasis extracts from the code. A hand-written `.tla` spec
-(what `anabasis tla` runs) says nothing about the code until something
-links the two, and that link is not built: see [Next](#next).
+**What a spec is here.** The spec of a project is everything `anabasis check`
+checks: the five [built-in promises](../corpus/README.md#the-promises) on
+every entity with a status, the promises the team wrote in
+`anabasis.promises.ts`, and any hand-written `.tla` refinement specs declared
+under `[[refinements]]` in `anabasis.toml` ([`refinement.md`](refinement.md),
+[#25][#25]), each checked by the built-in model checker on the TLA+ model
+anabasis extracts from the code. A standalone `.tla` spec (what `anabasis tla`
+runs) is linked to the code by a `[[refinements]]` mapping so `anabasis mutate`
+can score it directly against code mutations.
 
 **What it does not answer.** Whether the code is right (that is `check`),
 or whether a promise is the right one. A score of 100% says every mutant
@@ -113,15 +115,15 @@ Rules common to the operators:
   declaration and its paired count check while `drop-count-check` removes
   only the count check.
 
-Still open on [#165][#165]: **lowering a transaction's isolation level** is
-not implemented yet. The extractor maps Postgres `ReadUncommitted` to
-`ReadCommitted` (no modeled change), models `RepeatableRead` as a
-non-fresh snapshot rather than stronger than `ReadCommitted`, and only
-models `Serializable` as atomic — and none of the corpus fixed twins uses
-`Serializable` (all `isolationLevel` options in the corpus are already
-`ReadCommitted`). Emitting a no-op operator would only add `not_covered`
-noise, so it waits until a corpus case uses `Serializable` or the extractor
-distinguishes `RepeatableRead` snapshot anomalies.
+Tracked separately on [#196][#196] (deferred from [#165][#165]): **lowering a
+transaction's isolation level** is not implemented yet. The extractor maps
+Postgres `ReadUncommitted` to `ReadCommitted` (no modeled change), models
+`RepeatableRead` as a non-fresh snapshot rather than stronger than
+`ReadCommitted`, and only models `Serializable` as atomic — and none of the
+corpus fixed twins uses `Serializable` (all `isolationLevel` options in the
+corpus are already `ReadCommitted`). Emitting a no-op operator would only add
+`not_covered` noise, so it waits until a corpus case uses `Serializable` or the
+extractor distinguishes `RepeatableRead` snapshot anomalies.
 
 ## From a mutant to the promises that cover it
 
@@ -133,15 +135,24 @@ that.
 
 Every check reads a *slice* of the IR: an entity's built-in promises read
 the entity and every process its model keeps; a user promise reads its own
-slice. A mutant **is covered by** the slices that differ between the
-original's IR and the mutant's (a slice whose model could not be built
-within its budget is taken to differ). Those are the models checked for
-the mutant, and the report names them (`covered_by`). The promises that
-**notice** it are the ones with a finding on the mutant that the original
-does not have (`killed_by`). A finding is named as the
-[baseline](formats.md#the-baseline-of-known-findings) names it (promise,
-entity, file, function, transition), without its line, so a project that
-already has findings can be mutated: only a new one counts.
+slice; a hand-written `.tla` refinement (`[[refinements]]`) reads its
+`RefinementSlice` (`<Entity>: refinement/<name>`). A mutant **is covered by**
+the slices that differ between the original's IR and the mutant's (a slice
+whose model could not be built within its budget is taken to differ). Those
+are the models checked for the mutant, and the report names them
+(`covered_by`). The promises and refinements that **notice** it are the ones
+with a finding on the mutant that the original does not have (`killed_by`).
+Built-in and user-promise findings are named as the
+[baseline](formats.md#the-baseline-of-known-findings) names them (promise,
+entity, file, function, transition), without line numbers; refinement kills
+carry `promise: "refinement/<name>"`, `entity`, `file`, `function`, `kind`
+(`init` / `step` / `invariant` / `property`), and `property`. Because
+refinement checking stops at the first counterexample, a refinement that is
+already violated on the original project cannot soundly diff against mutant
+counterexamples: `anabasis mutate` skips re-checking it on mutants, never
+allows it to kill a mutant, and gives any mutant that changes it (and is not
+killed elsewhere) `unknown` so neither BFS-depth reordering (false kill) nor
+counterexample masking (false survivor) can occur.
 
 A mutant that changes no slice is covered by nothing: either no promise
 reads what was mutated (a `where` on a field no promise names is not in
@@ -157,7 +168,7 @@ apart from a change that makes no difference.
 | `not_covered` | no model changed | undetected: a gap in the mapping, no promise reads this code |
 | `not_modeled` | the mutant has a not-covered entry of the extractor, or a call not followed, that the original does not have; or its only new findings sit at code the extractor does not follow | no verdict |
 | `invalid` | the mutated file does not parse, the project no longer extracts, or per-mutant `tsc --noEmit` reports a type error | no verdict |
-| `unknown` | a model the mutant changed went over its budget, on the mutant or already on the original; the checker or `tsc` failed to run; or, with `--entity`, the mutant changes the IR, none of the selected models changed, and an excluded entity's model may read the mutated code | no verdict |
+| `unknown` | a model or refinement the mutant changed went over its budget, on the mutant or already on the original; a refinement the mutant changed was already violated on the original; the checker or `tsc` failed to run; or, with `--entity`, the mutant changes the IR, none of the selected models changed, and an excluded entity's model or refinement may read the mutated code | no verdict |
 
 The order matters, and each rule is there against a wrong `killed`:
 
@@ -268,7 +279,7 @@ line 45 is backed up by the conditional `updateMany` on line 54
 
 ```json
 {
-  "mutate": 1,
+  "mutate": 2,
   "checker": "everystate",
   "score": {
     "mutants": 7, "killed": 4, "survived": 3, "not_covered": 0,
@@ -293,7 +304,7 @@ line 45 is backed up by the conditional `updateMany` on line 54
 }
 ```
 
-`"mutate": 1` is the versioned report format (`docs/formats.md`). `score` and
+`"mutate": 2` is the versioned report format (`docs/formats.md`). `score` and
 `covered_score` are `null` when there is nothing to divide by. When
 `--min-score <PERCENT>` (or `[mutate] min_score` in `anabasis.toml`) is set,
 the JSON carries `"threshold": { "min_score": <0..1>, "met": true | false | null }`
@@ -441,21 +452,15 @@ since.
 
 ## Next
 
-- **Hand-written specs.** Two ways to make a `.tla` spec say something of
-  a mutant: check that the model extracted from the mutant still refines
-  the spec under a declared mapping ([#25][#25]), or record the mutant's
-  test runs and check them against the spec, as `conform` does against the
-  extracted model. The first needs no test to reach the race, and is the
-  one this line goes for.
 - **Locks on the plain client.** A lock taken outside a transaction is
   left out of the model and listed as not covered; `mutate` then gives the
   mutant no verdict, though the model is exact there. Telling the entries
   that leave something out exactly from the ones that mean "anything may
   happen" would give 25 of the corpus's 33 `unwrap-transaction`
   not-modeled mutants a verdict ([#164][#164]).
-- **Remaining #165 item:** lowering a transaction's isolation level (once
-  the extractor models a stronger level used by a corpus twin)
-  ([#165][#165]).
+- **Lowering a transaction's isolation level.** Deferred from [#165][#165] to
+  [#196][#196] until a corpus twin exercises `Serializable` or the extractor
+  distinguishes `RepeatableRead` snapshot anomalies.
 - **Cost.** A mutant reads the whole project again; only the models it
   changed (and that stayed within budget on the original) are checked. A
   file-level cache of the parse is the first thing to add when a real
@@ -467,3 +472,4 @@ since.
 [#163]: https://github.com/IsraelAraujo70/anabasis/issues/163
 [#164]: https://github.com/IsraelAraujo70/anabasis/issues/164
 [#165]: https://github.com/IsraelAraujo70/anabasis/issues/165
+[#196]: https://github.com/IsraelAraujo70/anabasis/issues/196

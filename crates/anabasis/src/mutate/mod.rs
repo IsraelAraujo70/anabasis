@@ -13,6 +13,7 @@ mod run;
 mod sites;
 mod typecheck;
 
+use std::cmp::Ordering;
 use std::path::Path;
 
 use miette::{Report as Error, miette};
@@ -22,13 +23,14 @@ use serde::Serialize;
 use crate::adapter::prisma;
 use crate::adapter::table::TableAccess;
 use crate::baseline::Entry;
+use crate::check::RefinementViolationKind;
 use crate::ir::Loc;
 
 pub use crate::config::TypecheckMode;
 pub use report::render;
 
 /// The version of the JSON report (`docs/formats.md`).
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// What a mutant changes (`docs/stryker.md`, "Mutation operators").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -158,6 +160,94 @@ pub enum Status {
     Unknown,
 }
 
+/// One new finding that killed a mutant: a built-in promise, a user promise
+/// (`promise/<name>`), or a hand-written refinement spec (`refinement/<name>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Kill {
+    /// A built-in promise name, `promise/<name>`, or `refinement/<name>`.
+    pub promise: String,
+    pub entity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    /// `FROM -> TO` (for built-in transition promises).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transition: Option<String>,
+    /// Status name (for `no-dead-state`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// `unreachable` or `dead-end` (for `no-dead-state`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dead: Option<String>,
+    /// Refinement violation kind: `init`, `step`, `invariant`, or `property`
+    /// (for `refinement/<name>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RefinementViolationKind>,
+    /// Violated abstract property or obligation label (for `refinement/<name>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
+    /// Whether the finding sits at code the extractor does not follow
+    /// (internal to `mutate` so opaque findings become `not_modeled` and
+    /// never appear in `killed_by`).
+    #[serde(skip)]
+    pub opaque: bool,
+}
+
+fn kind_rank(kind: Option<RefinementViolationKind>) -> Option<u8> {
+    kind.map(|k| match k {
+        RefinementViolationKind::Init => 0,
+        RefinementViolationKind::Step => 1,
+        RefinementViolationKind::Invariant => 2,
+        RefinementViolationKind::Property => 3,
+    })
+}
+
+impl Ord for Kill {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.promise
+            .cmp(&other.promise)
+            .then_with(|| self.entity.cmp(&other.entity))
+            .then_with(|| self.file.cmp(&other.file))
+            .then_with(|| self.function.cmp(&other.function))
+            .then_with(|| self.transition.cmp(&other.transition))
+            .then_with(|| self.state.cmp(&other.state))
+            .then_with(|| self.dead.cmp(&other.dead))
+            .then_with(|| kind_rank(self.kind).cmp(&kind_rank(other.kind)))
+            .then_with(|| self.property.cmp(&other.property))
+            .then_with(|| self.opaque.cmp(&other.opaque))
+    }
+}
+
+impl PartialOrd for Kill {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl From<Entry> for Kill {
+    fn from(e: Entry) -> Self {
+        Kill {
+            promise: e.promise,
+            entity: e.entity,
+            file: e.file,
+            function: e.function,
+            transition: e.transition,
+            state: e.state,
+            dead: e.dead,
+            kind: None,
+            property: None,
+            opaque: e.opaque,
+        }
+    }
+}
+
+impl From<&Entry> for Kill {
+    fn from(e: &Entry) -> Self {
+        Kill::from(e.clone())
+    }
+}
+
 /// A mutant and its status.
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
@@ -165,11 +255,12 @@ pub struct Outcome {
     #[serde(flatten)]
     pub mutant: Mutant,
     pub status: Status,
-    /// The slices whose model the mutant changed (`check::Slice::key`).
+    /// The slices whose model the mutant changed (`check::Slice::key` or
+    /// `check::refine::RefinementSlice::key`).
     pub covered_by: Vec<String>,
-    /// The findings the original does not have, named as the baseline
-    /// names them.
-    pub killed_by: Vec<Entry>,
+    /// The findings the original does not have (built-in promises, user
+    /// promises, and hand-written refinement specs).
+    pub killed_by: Vec<Kill>,
     /// For a mutant with no verdict: why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
