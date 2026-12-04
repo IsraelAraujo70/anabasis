@@ -1,0 +1,30 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# `CreateOrderItemDto` and `UpdateOrderItemPatchDto` declare only scalar fields
+# (`sku`, `quantity`) under `ValidationPipe({ whitelist: true })` (with
+# `@ValidateNested` + `@Type` on every nested DTO property), and
+# `OrdersService.createQuick` builds an internal scalar `OrderItemDraft`
+# instance. None of the three paths can carry a relation key (`inventory`), so
+# the fixed twin passes with zero havocs.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.stock-never-negative]
+verdict = "holds"

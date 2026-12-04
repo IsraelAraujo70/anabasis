@@ -591,6 +591,25 @@ the follow-ups of shipped work.
   `tests/plain_catch.rs`, compiling mutation proof (`rc=101`), and a
   clean-context adversarial soundness review (Gemini 4 Neon, `Verdict: SOUND`).
   No IR (`18`) or check report (`12`) version bump.
+- *Validated DTO and scalar-object nested-write havoc narrowing (done in the PR
+  that closes [#57][#57]).* Adds `adapter/table/dto.rs` wired into
+  `nested_writes_in` (`adapter/table/calls.rs`) to prove a finite runtime key
+  upper bound disjoint from the target Prisma model's relation fields for
+  (1) NestJS HTTP `@Body()` concrete DTO classes (and nested `@ValidateNested` +
+  `@Type` DTOs) under inline `ValidationPipe({ whitelist: true })` (auditing
+  `tsconfig.json` `experimentalDecorators`/`emitDecoratorMetadata`, value
+  imports, side-effect-free `class-validator` allowlist, pipe ordering across
+  `@Body`/reversed `@UsePipes`/`NestFactory.create` bootstraps/`APP_PIPE`), and
+  (2) unescaped internal scalar domain models (`new SomeModel(...)`), closed
+  literals, `Object.assign({}, ...)`, and pure `.map`/`.filter`/`.slice`
+  projections. All missing/unsafe pipes, declared/inherited relations,
+  `@Transform`/`@Validate`/`@ValidateIf`, opaque heritage, mutations/escapes,
+  and meta-programming channels stay fail-closed to full `havoc` + `uncovered`
+  (verified across two clean-context Gemini 4 Neon soundness reviews with
+  conservative round-2 collapses, `tests/nested_write_dto.rs`, 8 compiling
+  mutation proofs at `rc=101`, and clean-origin corpus case
+  `57-order-dto-nested-write` on `everystate`, TLC 1.7.4, and real Postgres +
+  M5 conformance). No IR (`18`) or check report (`12`) version bump.
 
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:

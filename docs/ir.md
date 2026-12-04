@@ -929,7 +929,7 @@ cannot map, and another adapter lists its own.
 | recursion that reaches the database | `havoc` of every entity |
 | `delete`, `deleteMany`, `createMany` whose `data` is not written out row by row, other model methods | `havoc` |
 | a nested write into a tracked model through a relation | `havoc` |
-| a `data` the extractor cannot see into (a body, a spread of one) | `havoc` of every tracked model reachable through relations; when it surely lacks some relation field (the rest of `const { lines, ...rest } = order`, case `122-order-domain-save`), only of what the relation fields it may hold reach |
+| a `data` the extractor cannot see into (a body, a spread of one) | `havoc` of every tracked model reachable through relations; when it surely lacks some relation field (the rest of `const { lines, ...rest } = order`, case `122-order-domain-save`), only of what the relation fields it may hold reach; when key-set narrowing (#57, case `57-order-dto-nested-write`) proves a finite set of runtime keys containing no relation field of the target model (a concrete NestJS HTTP `@Body()` DTO class under unconditional `ValidationPipe({ whitelist: true })` with `@ValidateNested` + `@Type` for nested DTOs, an unescaped internal scalar domain model `new SomeModel(...)`, or a pure closed literal / `.map` projection), no spurious related-entity havoc is emitted |
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
 | an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"`. Handed to a function or a static or object-literal method of the project that neither changes the parameter that receives it nor hands it on (a mapper, a predicate such as `isPaid(order)`), it stays known. The function must have a body, be declared once and not reassigned, and not read `arguments` or call `eval` (default values of its parameters included). A method of a `const` object literal counts only when every reference to that object, in its file and in the files that import it, reads one of its members (an alias, an argument or a write may replace the method), no file loads its module with `import()`, and the object has no method that reads `this`, no getter or setter and no property with a computed name. A static method of a class never counts: there are too many ways to replace one. A method that calls back with the value (`forEach`, `map`, `reduce`, ...) hands it on, and a file that calls `eval` keeps nothing known |
 | a property written in memory anywhere in the project (`x.status = ...`, `delete x.id`), or any property written through a computed key, `Object.assign` or `Reflect.set` into an object that may be a read or an input (anything but `this` in a class and a local bound once to a new object, array or collection: `{}`, `[...items]`, `new Map()`), or a read or input handed to code that may change it | values of that property are not trusted: a status test becomes `"opaque"`, a row name through it `"?"`, an object that could gain it unknown. Handing out a field of an input (`log({ id: event.id })`) changes only what lies below it: `event.id` and `event.type` keep their names, `event.id.x` does not, and `event.id` still names a row but is no longer a number (it may be an object changed in place); a field of a read handed out (a `Decimal`, a `Date`) is itself unknown after. Calling a method the extractor does not follow on a read or an input hands it out as `this` (a built-in method that only reads is exempt while no code assigns a property of its name) |
@@ -1468,6 +1468,23 @@ Most of these are limits of the v1 adapters, not of the IR.
   unrelated class — plus in-process direct/alias/container/closure/spread/
   constructor/computed-call mutations tracked by the interpreter — still
   distrusts the read.
+- Opaque write payload key-set narrowing (#57, `adapter/table/dto.rs`): when a
+  top-level or nested Prisma write `data` payload is opaque to the value
+  interpreter, `nested_writes_in` skips related-entity havocs only when
+  `analyze_nested_payload` proves a sound finite upper bound on runtime keys
+  disjoint from the target model's relation fields — either (a) a NestJS HTTP
+  `@Body()` concrete class DTO (value-imported, `tsconfig.json` enabling
+  `experimentalDecorators` and `emitDecoratorMetadata`, strict side-effect-free
+  `class-validator` decorators, `@ValidateNested` + `@Type` for nested DTOs,
+  inline `ValidationPipe({ whitelist: true })` as the final pipe with no
+  unverified global/controller/method/param pipe or `APP_PIPE` after it) or
+  (b) an unescaped internal scalar domain model (`new SomeModel(...)`), closed
+  object literal, or pure `.map`/`.filter`/`.slice` projection. Every missing
+  or unsafe pipe, declared/inherited relation field, index signature, getter,
+  opaque heritage, `@Transform`/`@Validate`/`@ValidateIf`, mutation/escape,
+  or meta-programming channel (`eval`, `Function`, `Proxy`, `Reflect`,
+  `globalThis`, `.constructor`, prototype/property tampering) fails closed to
+  full `havoc` + `uncovered`.
 - A Prisma schema split over several files is refused with an error.
 - Raw SQL is read for locks and written tables only; a stored function that
   writes a tracked table behind a `SELECT` is not seen.

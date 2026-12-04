@@ -10,6 +10,7 @@ use std::rc::Rc;
 use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement, CallExpression};
 use oxc_span::Span;
 
+use super::dto::{ExprCtx, PayloadKeys};
 use super::{ClientEffect, Effect, Table};
 use crate::extract::interp::lower_first;
 use crate::extract::ops::{BindId, Filter, ICond, IOp, IRelated, IRow, IUpdate, IVal, Name};
@@ -316,7 +317,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             if m.nested_writes && !m.effect.reads() {
                 for key in [&keys.data, &keys.create, &keys.update] {
-                    self.nested_writes(t, span, model, &get(key));
+                    let expr = self.call_arg_prop_expr(call, key);
+                    self.nested_writes(t, span, model, &get(key), expr);
                 }
             }
             return Value::Unknown;
@@ -425,11 +427,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Effect::OpaqueRead => Value::Unknown,
             Effect::Create => {
+                let data_expr = self.call_arg_prop_expr(call, &keys.data);
                 self.create_row(
                     t,
                     entity,
                     model,
                     &get(&keys.data),
+                    data_expr,
                     OnConflict::Throw,
                     m.nested_writes,
                     span,
@@ -452,6 +456,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 entity,
                                 model,
                                 &data,
+                                None,
                                 on_conflict,
                                 m.nested_writes,
                                 span,
@@ -475,7 +480,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let data = get(&keys.data);
                 self.parent_rekeyed_at(model, Some(&data), Some(span), None);
                 if m.nested_writes {
-                    self.nested_writes(t, span, model, &data);
+                    let data_expr = self.call_arg_prop_expr(call, &keys.data);
+                    self.nested_writes(t, span, model, &data, data_expr);
                 }
                 self.note_moved_keys(entity, &data);
                 let to = self.data_status(t, entity, &data, span);
@@ -549,8 +555,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.created_with(entity, &create);
                 self.parent_rekeyed_at(model, Some(&update), Some(span), None);
                 if m.nested_writes {
-                    self.nested_writes(t, span, model, &create);
-                    self.nested_writes(t, span, model, &update);
+                    let create_expr = self.call_arg_prop_expr(call, &keys.create);
+                    let update_expr = self.call_arg_prop_expr(call, &keys.update);
+                    self.nested_writes(t, span, model, &create, create_expr);
+                    self.nested_writes(t, span, model, &update, update_expr);
                 }
                 self.note_moved_keys(entity, &update);
                 let status = match self.data_status(t, entity, &create, span) {
@@ -732,6 +740,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         entity: usize,
         model: usize,
         data: &Value<'a>,
+        data_expr: Option<ExprCtx<'a>>,
         on_conflict: OnConflict,
         nested_writes: bool,
         span: Span,
@@ -739,7 +748,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) {
         self.created_with(entity, data);
         if nested_writes {
-            self.nested_writes(t, span, model, data);
+            self.nested_writes(t, span, model, data, data_expr);
         }
         let status = match self.data_status(t, entity, data, span) {
             None => CreateStatus::Default,
@@ -1935,9 +1944,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// Writes into tracked models through relation fields of `model`.
-    fn nested_writes(&mut self, t: &Table, span: Span, model: usize, data: &Value<'a>) {
+    fn nested_writes(
+        &mut self,
+        t: &Table,
+        span: Span,
+        model: usize,
+        data: &Value<'a>,
+        data_expr: Option<ExprCtx<'a>>,
+    ) {
         let mut seen = BTreeSet::new();
-        self.nested_writes_in(t, span, model, data, None, false, &mut seen, 0);
+        self.nested_writes_in(
+            t,
+            span,
+            model,
+            data,
+            data_expr,
+            false,
+            &[],
+            false,
+            None,
+            false,
+            &mut seen,
+            0,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1947,6 +1976,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         span: Span,
         model: usize,
         data: &Value<'a>,
+        data_expr: Option<ExprCtx<'a>>,
+        allow_array: bool,
+        wrapper_data_keys: &[String],
+        wrapper_or_whole: bool,
         excluded_field: Option<usize>,
         create_only: bool,
         seen: &mut BTreeSet<usize>,
@@ -1985,17 +2018,77 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if relations.is_empty() {
             return;
         }
-        let obj = match data {
-            // An opaque object that surely lacks some relation field (the
-            // rest of a domain object without its relations, #122) writes
-            // only through the relation fields it may hold: each is read
-            // as a relation input the extractor cannot see into.
-            Value::Object(o)
-                if !o.opaque || relations.iter().any(|(f, ..)| o.absent.contains(f)) =>
-            {
-                o.clone()
+        if matches!(data, Value::Undefined | Value::Null) {
+            return;
+        }
+        // Fast path: non-opaque `Value::Object`.
+        if let Value::Object(obj) = data
+            && !obj.opaque
+        {
+            let obj = obj.clone();
+            for (field, target, owns_key) in relations {
+                let nested_val = obj.get(&field);
+                let nested_expr = data_expr
+                    .as_ref()
+                    .and_then(|e| self.expr_prop(e, &field, span));
+                self.handle_nested_relation_input(
+                    t,
+                    span,
+                    model,
+                    &field,
+                    target,
+                    owns_key,
+                    nested_val,
+                    nested_expr,
+                    create_only,
+                    seen,
+                    depth,
+                );
             }
-            Value::Undefined | Value::Null => return,
+            return;
+        }
+
+        // Opaque payload (e.g. validated DTO parameter/spread, `.map(...)`
+        // projection, or clean internal domain model instance, #57): prove a
+        // finite upper bound on runtime keys before falling back to havoc.
+        if let PayloadKeys::Bounded { explicit, .. } = self.analyze_nested_payload(
+            data,
+            data_expr.as_ref(),
+            &relations,
+            allow_array,
+            wrapper_data_keys,
+            wrapper_or_whole,
+            span,
+        ) {
+            for (field, target, owns_key) in relations {
+                let Some((_, opt_val, opt_expr)) =
+                    explicit.iter().rev().find(|(k, ..)| k == &field)
+                else {
+                    // Relation field is provably absent at runtime.
+                    continue;
+                };
+                let nested_val = opt_val.clone().unwrap_or(Value::Unknown);
+                self.handle_nested_relation_input(
+                    t,
+                    span,
+                    model,
+                    &field,
+                    target,
+                    owns_key,
+                    nested_val,
+                    opt_expr.clone(),
+                    create_only,
+                    seen,
+                    depth,
+                );
+            }
+            return;
+        }
+
+        // Fail-closed fallback: honor `#122` destructuring `absent` keys when
+        // present, otherwise havoc every reachable tracked entity.
+        let obj = match data {
+            Value::Object(o) if relations.iter().any(|(f, ..)| o.absent.contains(f)) => o.clone(),
             _ => {
                 // Opaque data may carry nested writes into any related model
                 // reachable without backtracking across the omitted inverse
@@ -2013,64 +2106,101 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         };
         for (field, target, owns_key) in relations {
-            let nested = match obj.get(&field) {
-                Value::Undefined | Value::Null => continue,
-                Value::Object(nested) if !nested.opaque => nested,
-                _ => {
-                    // A relation input the extractor cannot see into: fail
-                    // closed (it may delete/update `target` or cascade back).
-                    self.havoc_target(span, target, &field, seen);
-                    self.havoc_reachable(
-                        t,
-                        span,
-                        target,
-                        None,
-                        false,
-                        seen,
-                        &format!("a relation input `{field}` the extractor cannot see into"),
-                    );
-                    continue;
-                }
-            };
-            // From the side without the foreign key, `connect` and
-            // `disconnect` change the other rows' foreign keys.
-            let moves =
-                !owns_key && (nested.has(&t.write.connect) || nested.has(&t.write.disconnect));
-            if moves || t.nested.writes.iter().any(|w| nested.has(w)) {
-                self.havoc_target(span, target, &field, seen);
-            }
-            // A nested update of a parent may change a column children's
-            // foreign keys reference, which cascades into them (transitively).
-            // From the non-FK side, `connect`, `disconnect`, `set`, and
-            // `connectOrCreate` also update existing `target` rows' FK column.
-            let non_fk_rekeys =
-                !owns_key && (moves || t.nested.rekeys_from_non_fk.iter().any(|w| nested.has(w)));
-            if non_fk_rekeys || t.nested.rekeys.iter().any(|w| nested.has(w)) {
-                self.parent_rekeyed_at(target, None, Some(span), Some(seen));
-            }
-            // Deleting `target` rows can trigger `ON DELETE CASCADE` /
-            // `ON DELETE SET NULL` into tracked descendants holding an FK.
-            if t.nested.deletes.iter().any(|w| nested.has(w)) {
-                self.cascade_delete(target, span, Some(seen));
-            }
-            let back = t
-                .nested
-                .excludes_back_relation
-                .then(|| self.p.schema.inverse_relation(model, &field))
-                .flatten()
-                .map(|(_, inv_idx)| inv_idx);
-            for (payload, payload_create_only) in nested_payloads(t, &nested) {
-                self.nested_writes_in(
+            let nested_val = obj.get(&field);
+            let nested_expr = data_expr
+                .as_ref()
+                .and_then(|e| self.expr_prop(e, &field, span));
+            self.handle_nested_relation_input(
+                t,
+                span,
+                model,
+                &field,
+                target,
+                owns_key,
+                nested_val,
+                nested_expr,
+                create_only,
+                seen,
+                depth,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_nested_relation_input(
+        &mut self,
+        t: &Table,
+        span: Span,
+        model: usize,
+        field: &str,
+        target: usize,
+        owns_key: bool,
+        nested_val: Value<'a>,
+        nested_expr: Option<ExprCtx<'a>>,
+        create_only: bool,
+        seen: &mut BTreeSet<usize>,
+        depth: u32,
+    ) {
+        let nested = match nested_val {
+            Value::Undefined | Value::Null => return,
+            Value::Object(nested) if !nested.opaque => nested,
+            _ => {
+                // A relation input the extractor cannot see into: fail
+                // closed (it may delete/update `target` or cascade back).
+                self.havoc_target(span, target, field, seen);
+                self.havoc_reachable(
                     t,
                     span,
                     target,
-                    &payload,
-                    back,
-                    create_only || payload_create_only,
+                    None,
+                    false,
                     seen,
-                    depth + 1,
+                    &format!("a relation input `{field}` the extractor cannot see into"),
                 );
+                return;
             }
+        };
+        // From the side without the foreign key, `connect` and
+        // `disconnect` change the other rows' foreign keys.
+        let moves = !owns_key && (nested.has(&t.write.connect) || nested.has(&t.write.disconnect));
+        if moves || t.nested.writes.iter().any(|w| nested.has(w)) {
+            self.havoc_target(span, target, field, seen);
+        }
+        // A nested update of a parent may change a column children's
+        // foreign keys reference, which cascades into them (transitively).
+        // From the non-FK side, `connect`, `disconnect`, `set`, and
+        // `connectOrCreate` also update existing `target` rows' FK column.
+        let non_fk_rekeys =
+            !owns_key && (moves || t.nested.rekeys_from_non_fk.iter().any(|w| nested.has(w)));
+        if non_fk_rekeys || t.nested.rekeys.iter().any(|w| nested.has(w)) {
+            self.parent_rekeyed_at(target, None, Some(span), Some(seen));
+        }
+        // Deleting `target` rows can trigger `ON DELETE CASCADE` /
+        // `ON DELETE SET NULL` into tracked descendants holding an FK.
+        if t.nested.deletes.iter().any(|w| nested.has(w)) {
+            self.cascade_delete(target, span, Some(seen));
+        }
+        let back = t
+            .nested
+            .excludes_back_relation
+            .then(|| self.p.schema.inverse_relation(model, field))
+            .flatten()
+            .map(|(_, inv_idx)| inv_idx);
+        for item in self.nested_payloads_with_expr(t, &nested, nested_expr.as_ref(), span) {
+            self.nested_writes_in(
+                t,
+                span,
+                target,
+                &item.value,
+                item.expr,
+                item.allow_array,
+                item.wrapper_data_keys,
+                item.wrapper_or_whole,
+                back,
+                create_only || item.create_only,
+                seen,
+                depth + 1,
+            );
         }
     }
 
@@ -2264,69 +2394,202 @@ fn holds_fk_to(model: &crate::adapter::prisma::schema::ModelDef, parent_name: &s
     })
 }
 
-/// The data the nested writes of a relation input carry to the related
-/// model, as the table's payloads say, paired with whether that payload is
-/// `create_only` (cannot nest `update`/`delete` cascades).
-fn nested_payloads<'a>(t: &Table, nested: &Obj<'a>) -> Vec<(Value<'a>, bool)> {
-    let each = |v: Value<'a>| -> Vec<Value<'a>> {
-        match v {
-            Value::Array(items) => items.to_vec(),
-            Value::Undefined => Vec::new(),
-            other => vec![other],
-        }
-    };
-    let mut out = Vec::new();
-    for payload in &t.nested.payloads {
-        for item in each(nested.get(&payload.key)) {
-            if payload.data.is_empty() {
-                out.push((item.clone(), payload.create_only));
+struct NestedPayloadItem<'a, 't> {
+    value: Value<'a>,
+    expr: Option<ExprCtx<'a>>,
+    allow_array: bool,
+    wrapper_data_keys: &'t [String],
+    wrapper_or_whole: bool,
+    create_only: bool,
+}
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// The data the nested writes of a relation input carry to the related
+    /// model, as the table's payloads say, paired with its aligned AST context
+    /// and whether that payload is `create_only` (cannot nest `update`/`delete`
+    /// cascades).
+    fn nested_payloads_with_expr<'t>(
+        &self,
+        t: &'t Table,
+        nested: &Obj<'a>,
+        nested_expr: Option<&ExprCtx<'a>>,
+        prisma_call_span: Span,
+    ) -> Vec<NestedPayloadItem<'a, 't>> {
+        let each = |v: Value<'a>| -> Vec<Value<'a>> {
+            match v {
+                Value::Array(items) => items.to_vec(),
+                Value::Undefined => Vec::new(),
+                other => vec![other],
             }
-            for key in &payload.data {
-                match &item {
-                    Value::Object(o) if payload.or_whole && o.has(key) => {
-                        // A 1:1 `update` accepts either `{ where?, data }` or
-                        // the direct payload — which may itself have a scalar
-                        // field named `data`. Inspect both the inner value and
-                        // the outer object so sibling relation writes are never
-                        // dropped.
-                        let inner = o.get(key);
-                        if payload.list {
-                            for elem in each(inner) {
-                                out.push((elem, payload.create_only));
+        };
+        let expand_exprs = |ctx: Option<ExprCtx<'a>>, count: usize| -> Vec<Option<ExprCtx<'a>>> {
+            let Some(ctx) = ctx else {
+                return vec![None; count];
+            };
+            if count == 1 {
+                return vec![Some(ctx)];
+            }
+            if let oxc_ast::ast::Expression::ArrayExpression(arr) =
+                crate::extract::interp::strip_parens(ctx.expr)
+                && arr.elements.len() == count
+                && arr.elements.iter().all(|el| {
+                    !matches!(
+                        el,
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(_)
+                            | oxc_ast::ast::ArrayExpressionElement::Elision(_)
+                    ) && el.as_expression().is_some()
+                })
+            {
+                return arr
+                    .elements
+                    .iter()
+                    .map(|el| {
+                        el.as_expression().map(|e| ExprCtx {
+                            file: ctx.file,
+                            frame: ctx.frame,
+                            expr: e,
+                            cb_locals: ctx.cb_locals.clone(),
+                        })
+                    })
+                    .collect();
+            }
+            vec![None; count]
+        };
+
+        let mut out = Vec::new();
+        for payload in &t.nested.payloads {
+            let items = each(nested.get(&payload.key));
+            if items.is_empty() {
+                continue;
+            }
+            let raw_expr =
+                nested_expr.and_then(|e| self.expr_prop(e, &payload.key, prisma_call_span));
+            let item_exprs = expand_exprs(raw_expr, items.len());
+            for (item, item_expr) in items.into_iter().zip(item_exprs) {
+                if payload.data.is_empty() {
+                    out.push(NestedPayloadItem {
+                        value: item,
+                        expr: item_expr,
+                        allow_array: true,
+                        wrapper_data_keys: &[],
+                        wrapper_or_whole: false,
+                        create_only: payload.create_only,
+                    });
+                    continue;
+                }
+                for key in &payload.data {
+                    match &item {
+                        Value::Object(o) if payload.or_whole && o.has(key) => {
+                            // A 1:1 `update` accepts either `{ where?, data }` or
+                            // the direct payload — which may itself have a scalar
+                            // field named `data`. Inspect both the inner value and
+                            // the outer object so sibling relation writes are never
+                            // dropped.
+                            let inner = o.get(key);
+                            let inner_expr = item_expr
+                                .as_ref()
+                                .and_then(|e| self.expr_prop(e, key, prisma_call_span));
+                            if payload.list {
+                                let elems = each(inner);
+                                let elem_exprs = expand_exprs(inner_expr, elems.len());
+                                for (elem, e_expr) in elems.into_iter().zip(elem_exprs) {
+                                    out.push(NestedPayloadItem {
+                                        value: elem,
+                                        expr: e_expr,
+                                        allow_array: true,
+                                        wrapper_data_keys: &[],
+                                        wrapper_or_whole: false,
+                                        create_only: payload.create_only,
+                                    });
+                                }
+                            } else {
+                                out.push(NestedPayloadItem {
+                                    value: inner,
+                                    expr: inner_expr,
+                                    allow_array: false,
+                                    wrapper_data_keys: &[],
+                                    wrapper_or_whole: false,
+                                    create_only: payload.create_only,
+                                });
                             }
-                        } else {
-                            out.push((inner, payload.create_only));
+                            out.push(NestedPayloadItem {
+                                value: item.clone(),
+                                expr: item_expr.clone(),
+                                allow_array: false,
+                                wrapper_data_keys: &[],
+                                wrapper_or_whole: false,
+                                create_only: payload.create_only,
+                            });
                         }
-                        out.push((item.clone(), payload.create_only));
-                    }
-                    Value::Object(o)
-                        if payload.or_whole
-                            && !o.has(key)
-                            && (!o.opaque || o.absent.contains(key)) =>
-                    {
-                        out.push((item.clone(), payload.create_only));
-                    }
-                    Value::Object(o) if payload.or_whole && !o.has(key) => {
-                        out.push((Value::Unknown, payload.create_only));
-                    }
-                    Value::Object(o) => {
-                        let data = o.get(key);
-                        if payload.list {
-                            for elem in each(data) {
-                                out.push((elem, payload.create_only));
+                        Value::Object(o)
+                            if payload.or_whole
+                                && !o.has(key)
+                                && (!o.opaque || o.absent.contains(key)) =>
+                        {
+                            out.push(NestedPayloadItem {
+                                value: item.clone(),
+                                expr: item_expr.clone(),
+                                allow_array: false,
+                                wrapper_data_keys: &[],
+                                wrapper_or_whole: false,
+                                create_only: payload.create_only,
+                            });
+                        }
+                        Value::Object(o) if payload.or_whole && !o.has(key) => {
+                            out.push(NestedPayloadItem {
+                                value: Value::Unknown,
+                                expr: item_expr.clone(),
+                                allow_array: false,
+                                wrapper_data_keys: &payload.data,
+                                wrapper_or_whole: true,
+                                create_only: payload.create_only,
+                            });
+                        }
+                        Value::Object(o) => {
+                            let data = o.get(key);
+                            let inner_expr = item_expr
+                                .as_ref()
+                                .and_then(|e| self.expr_prop(e, key, prisma_call_span));
+                            if payload.list {
+                                let elems = each(data);
+                                let elem_exprs = expand_exprs(inner_expr, elems.len());
+                                for (elem, e_expr) in elems.into_iter().zip(elem_exprs) {
+                                    out.push(NestedPayloadItem {
+                                        value: elem,
+                                        expr: e_expr,
+                                        allow_array: true,
+                                        wrapper_data_keys: &[],
+                                        wrapper_or_whole: false,
+                                        create_only: payload.create_only,
+                                    });
+                                }
+                            } else {
+                                out.push(NestedPayloadItem {
+                                    value: data,
+                                    expr: inner_expr,
+                                    allow_array: false,
+                                    wrapper_data_keys: &[],
+                                    wrapper_or_whole: false,
+                                    create_only: payload.create_only,
+                                });
                             }
-                        } else {
-                            out.push((data, payload.create_only));
                         }
-                    }
-                    other => {
-                        out.push((other.clone(), payload.create_only));
+                        other => {
+                            out.push(NestedPayloadItem {
+                                value: other.clone(),
+                                expr: item_expr.clone(),
+                                allow_array: true,
+                                wrapper_data_keys: &payload.data,
+                                wrapper_or_whole: payload.or_whole,
+                                create_only: payload.create_only,
+                            });
+                        }
                     }
                 }
             }
         }
+        out
     }
-    out
 }
 
 impl<'p, 'a> Extractor<'p, 'a> {
