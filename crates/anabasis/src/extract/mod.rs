@@ -217,6 +217,7 @@ pub(crate) struct Extractor<'p, 'a> {
     /// What each call site ran: one target, several, or havoc.
     pub callees: callees::Callees,
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
+    summary_module_values: HashMap<(FileId, SymbolId), Value<'a>>,
     module_pending: HashSet<(FileId, SymbolId)>,
     fn_taint: HashMap<(usize, usize), TaintEntry>,
     active_taint_funcs: HashMap<usize, usize>,
@@ -231,6 +232,7 @@ pub(crate) struct Extractor<'p, 'a> {
     taint_done_false: HashSet<(u8, usize)>,
     taint_pinned: Vec<PinnedRc<'a>>,
     class_taint: HashMap<(usize, usize), TaintEntry>,
+    class_taint_with_classes: HashMap<(usize, usize), TaintEntry>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
     /// The framework layer: entry points and dependency injection.
@@ -351,6 +353,15 @@ pub(crate) struct Extractor<'p, 'a> {
     pub(crate) process_db: ProcessDbState<'a>,
     /// The summary being computed called code it lost track of.
     pub summary_lost: bool,
+    /// `Value::Mutable(id)` containers written with a `Value::SummaryArg`
+    /// inside the current detached summary run (#131).
+    pub(crate) summary_arg_containers: HashSet<u32>,
+    /// Module-level bindings written with a `Value::SummaryArg` inside the
+    /// current detached summary run (#131).
+    pub(crate) summary_arg_globals: HashSet<(FileId, SymbolId)>,
+    /// Class/instance fields written with a `Value::SummaryArg` inside the
+    /// current detached summary run (#131).
+    pub(crate) summary_arg_fields: HashSet<String>,
     /// Pre-evaluated arguments handed to `data.model_call` while expanding a
     /// conditional object argument (`Value::CondObj`) or normalized `where` (#100).
     pub(crate) pre_eval_args: Option<Vec<Value<'a>>>,
@@ -865,6 +876,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             unwrapped_export_args: HashSet::new(),
             callees: callees::Callees::default(),
             module_values: HashMap::new(),
+            summary_module_values: HashMap::new(),
             module_pending: HashSet::new(),
             fn_taint: HashMap::new(),
             active_taint_funcs: HashMap::new(),
@@ -876,6 +888,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             taint_done_false: HashSet::new(),
             taint_pinned: Vec::new(),
             class_taint: HashMap::new(),
+            class_taint_with_classes: HashMap::new(),
             marked: HashSet::new(),
             framework,
             writes,
@@ -924,6 +937,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             mutable_globals: HashMap::new(),
             process_db: ProcessDbState::default(),
             summary_lost: false,
+            summary_arg_containers: HashSet::new(),
+            summary_arg_globals: HashSet::new(),
+            summary_arg_fields: HashSet::new(),
             pre_eval_args: None,
             ran_async: false,
             settled: 0,

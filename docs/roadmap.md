@@ -461,6 +461,22 @@ the follow-ups of shipped work.
   verified across two clean-context soundness reviews (Gemini 4 Neon) and
   clean-origin corpus case `127-order-nested-lines` on `everystate`, TLC, and
   real Postgres. No IR or check report version bump.
+- *Write summaries preserved across non-argument unfollowed calls (done in the PR
+  that closes [#131][#131]).* Tracks argument provenance (`Value::SummaryArg`)
+  and DB-reaching classes/arrow fields (`value_reaches_db_or_class`,
+  `class_reaches_db_or_class`, isolated `summary_module_values` and
+  `class_taint_with_classes` caches) during `void` write-summary extraction in
+  `extract/`. Fire-and-forget hooks that parse HTTP responses (`res.json()`,
+  `response.text()`), log via injected library loggers, call external SDKs, or
+  dispatch statically keep field-level summaries (or zero havoc when only
+  untracked fields/tables are written), while argument-chosen callees,
+  non-plain-data arguments, dynamic invocation (`eval`, `Function`, `Reflect`,
+  `import()`, `Proxy`), project namespace/module-init DB leaks, facade classes,
+  and all `#125` Round-2 escape shapes stay conservatively collapsed to havoc.
+  Verified across two clean-context soundness reviews (Gemini 4 Neon), 118
+  regression scenarios, 12 compiling mutation proofs (`rc=101`), and
+  clean-origin corpus case `131-order-hook-summary` on `everystate`, TLC 1.7.4,
+  and real Postgres + M5 conformance. No IR or check report version bump.
 
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:
@@ -677,6 +693,7 @@ request.
 [#127]: https://github.com/IsraelAraujo70/anabasis/issues/127
 [#128]: https://github.com/IsraelAraujo70/anabasis/pull/128
 [#129]: https://github.com/IsraelAraujo70/anabasis/pull/129
+[#131]: https://github.com/IsraelAraujo70/anabasis/issues/131
 [#132]: https://github.com/IsraelAraujo70/anabasis/pull/132
 [#133]: https://github.com/IsraelAraujo70/anabasis/pull/133
 [#134]: https://github.com/IsraelAraujo70/anabasis/issues/134
