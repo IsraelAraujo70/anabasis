@@ -5,14 +5,15 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty,
-    BindingPattern, Expression, Function, IdentifierReference, SimpleAssignmentTarget,
+    BindingPattern, ChainElement, Expression, Function, IdentifierReference, LogicalOperator,
+    ObjectPropertyKind, SimpleAssignmentTarget,
 };
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
 use super::super::Extractor;
 use super::super::ops::{self, ICond, IOp, Name};
-use super::super::value::{ClassRef, CondLeaf, CondObj, Func, FuncKind, Obj, Value};
+use super::super::value::{ClassRef, CondLeaf, CondObj, Func, FuncKind, Instance, Obj, Value};
 use super::call::callee_set;
 use super::{key_name, strip_parens};
 use crate::project::FileId;
@@ -525,6 +526,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         db_arg: &Value<'a>,
         span: Span,
     ) {
+        // Snapshot before `taint_mutables_in` marks argument containers in
+        // `process_db.containers`, so receiver-only calls like
+        // `this.cache.delete(opts)` do not self-report `args_reach_db = true`.
+        let args_reach_db = args.iter().any(|a| self.value_reaches_db_in_ctx(a));
         for arg in args {
             self.taint_mutables_in(arg, db_arg);
         }
@@ -542,11 +547,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let is_object_call = member.is_some_and(|(o, _)| is_builtin(o, "Object"));
         let is_reflect_call = member.is_some_and(|(o, _)| is_builtin(o, "Reflect"));
         let prop = member.map(|(_, p)| p);
+        let has_spread = arg_nodes
+            .iter()
+            .any(|a| matches!(a, Argument::SpreadElement(_)));
         match prop {
-            Some("assign") if is_object_call && args.len() >= 2 => {
+            Some("assign")
+                if is_object_call && (args.len() >= 2 || (has_spread && !args.is_empty())) =>
+            {
                 let mut named_keys: Vec<String> = Vec::new();
-                let mut dynamic_source = false;
-                for src in &args[1..] {
+                let mut dynamic_source = args.len() < 2;
+                for src in args.get(1..).unwrap_or(&[]) {
                     if !self.value_reaches_db_in_ctx(src) {
                         continue;
                     }
@@ -566,16 +576,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 if dynamic_source || !named_keys.is_empty() {
                     let keys = (!dynamic_source).then_some(named_keys.as_slice());
-                    self.taint_target_object(&args[0], keys);
-                    if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
-                        self.taint_expr_target(target_expr, &args[0], db_arg, span);
-                    }
+                    self.taint_builtin_target_arg(arg_nodes, args, 0, keys, db_arg, span);
                 }
             }
-            Some("defineProperty") if (is_object_call || is_reflect_call) && args.len() >= 2 => {
-                let key = match &args[1] {
-                    Value::Str(s) => Some(s.clone()),
-                    Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+            Some("defineProperty")
+                if (is_object_call || is_reflect_call)
+                    && (args.len() >= 2 || (has_spread && !args.is_empty())) =>
+            {
+                let key = match args.get(1) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    Some(Value::Num(n)) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
                 let keys_arr;
@@ -586,15 +596,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     None => None,
                 };
-                self.taint_target_object(&args[0], keys);
-                if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
-                    self.taint_expr_target(target_expr, &args[0], db_arg, span);
-                }
+                self.taint_builtin_target_arg(arg_nodes, args, 0, keys, db_arg, span);
             }
-            Some("set") if is_reflect_call && args.len() >= 2 => {
-                let key = match &args[1] {
-                    Value::Str(s) => Some(s.clone()),
-                    Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+            Some("set")
+                if is_reflect_call && (args.len() >= 2 || (has_spread && !args.is_empty())) =>
+            {
+                let key = match args.get(1) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    Some(Value::Num(n)) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
                 let keys_arr;
@@ -605,21 +614,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     None => None,
                 };
-                self.taint_target_object(&args[0], keys);
-                if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
-                    self.taint_expr_target(target_expr, &args[0], db_arg, span);
-                }
-                if let Some(recv_arg) = args.get(3) {
-                    self.taint_target_object(recv_arg, keys);
+                self.taint_builtin_target_arg(arg_nodes, args, 0, keys, db_arg, span);
+                if args.len() > 3 || has_spread {
+                    self.taint_builtin_target_arg(arg_nodes, args, 3, keys, db_arg, span);
                 }
             }
             Some("defineProperties" | "setPrototypeOf")
                 if (is_object_call || is_reflect_call) && !args.is_empty() =>
             {
-                self.taint_target_object(&args[0], None);
-                if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
-                    self.taint_expr_target(target_expr, &args[0], db_arg, span);
-                }
+                self.taint_builtin_target_arg(arg_nodes, args, 0, None, db_arg, span);
             }
             _ => {
                 // Collection mutator on a receiver (`registry.set('order', d)`,
@@ -635,58 +638,1258 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     && let Some(recv) = receiver
                     && !matches!(recv, Value::Instance(_) | Value::Class(_))
                 {
-                    self.taint_expr_target(obj_expr, recv, db_arg, span);
-                    if !self.summarizing.is_empty() {
+                    self.taint_expr_target(obj_expr, recv, args_reach_db, db_arg, span);
+                    if !self.summarizing.is_empty() && args_reach_db {
                         self.taint_target_object(recv, None);
                     }
                 }
                 // Unknown function or aliased writer (`assign(this, { hidden: d })`,
                 // `stash(globalMap, d)`): taint passed instances, classes, and
-                // non-DB container bindings (#73 R2 #2b).
+                // non-DB container bindings (#73 R2 #2b, #209).
+                let mut any_needs_expr_target = false;
                 for (i, arg) in args.iter().enumerate() {
-                    if matches!(arg, Value::Instance(_) | Value::Class(_) | Value::OneOf(_)) {
-                        self.taint_target_object(arg, None);
-                    } else if matches!(
-                        arg,
-                        Value::Unknown | Value::SummaryArg | Value::Name(_) | Value::Row(_)
-                    ) && let Some(arg_expr) =
+                    let arg_expr = if has_spread {
+                        None
+                    } else {
                         arg_nodes.get(i).and_then(Argument::as_expression)
-                    {
-                        self.taint_expr_target(arg_expr, arg, db_arg, span);
+                    };
+                    if self.taint_unknown_call_arg(arg, arg_expr, args_reach_db, db_arg, span) {
+                        any_needs_expr_target = true;
+                    }
+                }
+                if has_spread && any_needs_expr_target {
+                    for arg_node in arg_nodes {
+                        let expr = match arg_node {
+                            Argument::SpreadElement(s) => &s.argument,
+                            other => match other.as_expression() {
+                                Some(e) => e,
+                                None => continue,
+                            },
+                        };
+                        self.taint_expr_target(expr, &Value::Unknown, args_reach_db, db_arg, span);
                     }
                 }
             }
         }
     }
-    /// Taints a receiver/argument expression (`registry`, `this.map`, `ns.box`)
-    /// mutated by an unknown call such as `registry.set('k', d)`.
+    /// Taints the target argument at evaluated index `idx` for explicit
+    /// property-mutating built-ins (`Object.assign`, `Object.defineProperty`,
+    /// `Reflect.set`, `Object.defineProperties`, `Object.setPrototypeOf`),
+    /// accounting for spread index shifts and `Value::Mutable` merged with
+    /// `Value::Unknown` / `Instance` / `Class` (#209).
+    fn taint_builtin_target_arg(
+        &mut self,
+        arg_nodes: &'a [Argument<'a>],
+        args: &[Value<'a>],
+        idx: usize,
+        keys: Option<&[String]>,
+        db_arg: &Value<'a>,
+        span: Span,
+    ) {
+        if let Some(target_val) = args.get(idx) {
+            self.taint_target_object(target_val, keys);
+        }
+        let this_target = current_this_target(&self.frame().this);
+        let mut visited_syms = HashSet::new();
+        match expr_for_arg_index(arg_nodes, idx) {
+            ArgExprLookup::Exact(expr) => {
+                self.taint_expr_target_inner(
+                    expr,
+                    this_target,
+                    TargetExprMode::Builtin {
+                        keys,
+                        spread_tuple: false,
+                    },
+                    true,
+                    db_arg,
+                    span,
+                    &mut visited_syms,
+                    0,
+                );
+            }
+            ArgExprLookup::SpreadFallback(exprs) => {
+                for expr in exprs {
+                    self.taint_expr_target_inner(
+                        expr,
+                        this_target,
+                        TargetExprMode::Builtin {
+                            keys,
+                            spread_tuple: true,
+                        },
+                        true,
+                        db_arg,
+                        span,
+                        &mut visited_syms,
+                        0,
+                    );
+                }
+            }
+            ArgExprLookup::None => {}
+        }
+    }
+    /// Whether a `Value::Reaching(alts)` argument inside a detached summary can
+    /// represent a mutable caller/escaped container rather than a pure DB
+    /// function/delegate/nullish union (`cond ? () => prisma... : null`, #209).
+    fn reaching_may_be_detached_target(
+        &self,
+        alts: &[Value<'a>],
+        arg_expr: Option<&'a Expression<'a>>,
+    ) -> bool {
+        if alts.is_empty() {
+            return true;
+        }
+        if let Some(expr) = arg_expr
+            && let Some(root_id) = root_identifier(strip_parens(expr))
+            && let Some(sym) = self.symbol_of(self.file(), root_id)
+            && self
+                .process_db
+                .assigned_locals
+                .contains_key(&(self.file(), sym))
+        {
+            return true;
+        }
+        alts.iter().any(|a| {
+            value_contains(a, &|v| {
+                matches!(
+                    v,
+                    Value::Unknown
+                        | Value::SummaryArg
+                        | Value::Name(_)
+                        | Value::Row(_)
+                        | Value::Cond(_)
+                        | Value::Object(_)
+                        | Value::CondObj(_)
+                        | Value::Array(_)
+                        | Value::Instance(_)
+                        | Value::Class(_)
+                ) || matches!(
+                    v,
+                    Value::Mutable(id)
+                        if self.summary_arg_containers.contains(id)
+                            || self.summary_escaped_mutables.contains(id)
+                )
+            })
+        })
+    }
+    /// Taints one argument passed to a generic unknown call alongside DB access:
+    /// - `Value::Instance(_)` / `Value::Class(_)` alternatives taint only that
+    ///   class's fields / static fields via `taint_target_object(alt, None)`.
+    /// - `Value::Mutable(id)` is already tainted by `taint_mutables_in` at the
+    ///   top of `taint_unknown_call_targets`; inside a detached summary, if `id`
+    ///   aliases a caller argument (`summary_arg_containers`) or escaped mutable
+    ///   alongside a DB-reaching argument (`args_reach_db`), also promote via
+    ///   `taint_target_object`, and still walk `arg_expr` so a `Mutable` merged
+    ///   with `Unknown` (`flag ? localMut : globalMapB`) taints the unknown arm.
+    /// - `Value::Reaching(alts)` recurses through its alternatives, walks
+    ///   `arg_expr` (so reassigned/mixed targets taint their underlying globals),
+    ///   and promotes via `taint_target_object` inside detached summaries only
+    ///   when it can represent a caller/escaped target container (not a pure DB
+    ///   `Func|Null` union).
+    /// - `Value::SummaryArg` promotes inside detached summaries only when an
+    ///   argument reaches DB (`args_reach_db`), keeping receiver-only calls
+    ///   like `this.cache.delete(id)` clean.
+    /// - `Value::Unknown | Value::Name(_) | Value::Row(_) | Value::Cond(_)`
+    ///   alternatives do NOT call `taint_target_object` (which would flip global
+    ///   `shared_db.any_prop = true`); instead they taint the argument
+    ///   expression target via `taint_expr_target` (#209).
+    fn taint_unknown_call_arg(
+        &mut self,
+        arg: &Value<'a>,
+        arg_expr: Option<&'a Expression<'a>>,
+        args_reach_db: bool,
+        db_arg: &Value<'a>,
+        span: Span,
+    ) -> bool {
+        let mut needs_expr_target = false;
+        let mut stack = vec![arg.clone()];
+        let mut seen: HashSet<(u8, usize)> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Value::OneOf(alts) => {
+                    if seen.insert((0, Rc::as_ptr(&alts) as usize)) {
+                        for alt in alts.iter() {
+                            stack.push(alt.clone());
+                        }
+                    }
+                }
+                Value::Reaching(alts) => {
+                    if !self.summarizing.is_empty()
+                        && self.reaching_may_be_detached_target(&alts, arg_expr)
+                    {
+                        self.taint_target_object(&Value::Reaching(alts.clone()), None);
+                    }
+                    needs_expr_target = true;
+                    if seen.insert((1, Rc::as_ptr(&alts) as usize)) {
+                        for alt in alts.iter() {
+                            stack.push(alt.clone());
+                        }
+                    }
+                }
+                Value::Object(o) => {
+                    if o.opaque {
+                        needs_expr_target = true;
+                    }
+                    if seen.insert((2, Rc::as_ptr(&o) as usize)) {
+                        for (_, v) in &o.props {
+                            stack.push(v.clone());
+                        }
+                    }
+                }
+                Value::CondObj(c) => {
+                    collect_cond_obj_values(&c, &mut stack, &mut seen);
+                }
+                Value::Array(items) => {
+                    if seen.insert((4, Rc::as_ptr(&items) as usize)) {
+                        for item in items.iter() {
+                            stack.push(item.clone());
+                        }
+                    }
+                }
+                Value::Instance(_) | Value::Class(_) => {
+                    self.taint_target_object(&cur, None);
+                }
+                Value::Mutable(id) => {
+                    if !self.summarizing.is_empty()
+                        && (self.summary_arg_containers.contains(&id)
+                            || (args_reach_db && self.summary_escaped_mutables.contains(&id)))
+                    {
+                        self.taint_target_object(&cur, None);
+                    }
+                    needs_expr_target = true;
+                }
+                Value::SummaryArg => {
+                    if !self.summarizing.is_empty() && args_reach_db {
+                        self.taint_target_object(&cur, None);
+                    }
+                    needs_expr_target = true;
+                }
+                Value::Unknown | Value::Name(_) | Value::Row(_) | Value::Cond(_) => {
+                    needs_expr_target = true;
+                }
+                _ => {}
+            }
+        }
+        if needs_expr_target && let Some(expr) = arg_expr {
+            self.taint_expr_target(expr, arg, args_reach_db, db_arg, span);
+        }
+        needs_expr_target
+    }
+    /// Taints a receiver/argument expression (`registry`, `this.map`, `ns.box`,
+    /// compound conditionals/logicals/sequences, or local aliases thereof)
+    /// mutated by an unknown call such as `registry.set('k', d)` or
+    /// `stash(cond ? globalA : globalB, d)` (#209).
     fn taint_expr_target(
         &mut self,
         expr: &'a Expression<'a>,
         val: &Value<'a>,
+        args_reach_db: bool,
         db_arg: &Value<'a>,
         span: Span,
     ) {
-        if matches!(
-            val,
-            Value::Instance(_) | Value::Class(_) | Value::Mutable(_)
-        ) {
+        if matches!(val, Value::Instance(_) | Value::Class(_)) {
             return;
         }
-        if let Some(root_id) = root_identifier(expr)
-            && self.symbol_of(self.file(), root_id).is_some()
-        {
-            self.record_binding_db_write(root_id, db_arg, span);
-            let file = self.file();
-            if let Some(sym) = self.symbol_of(file, root_id) {
-                let scoping = self.p.files[file].semantic.scoping();
-                if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
-                    self.record_namespace_member_write(file, sym, expr);
+        let this_target = current_this_target(&self.frame().this);
+        let mut visited_syms = HashSet::new();
+        self.taint_expr_target_inner(
+            expr,
+            this_target,
+            TargetExprMode::Generic,
+            args_reach_db,
+            db_arg,
+            span,
+            &mut visited_syms,
+            0,
+        );
+    }
+    /// Purely evaluates an identifier / `this` / member chain (including
+    /// namespace import exports `ns.export`) without emitting IR ops or
+    /// invoking calls, so `taint_expr_target_inner` can skip DB handles and
+    /// primitives and accurately taint `Value::Instance` / `Value::Class`
+    /// leaves merged with `Value::Unknown` (#209).
+    fn eval_member_chain_pure(
+        &mut self,
+        expr: &'a Expression<'a>,
+        this_target: Option<(ClassRef<'a>, bool)>,
+    ) -> Value<'a> {
+        self.pure += 1;
+        let v = self.eval_member_chain_pure_inner(expr, this_target, 0);
+        self.pure -= 1;
+        v
+    }
+    fn eval_namespace_export_pure(
+        &mut self,
+        obj_expr: &'a Expression<'a>,
+        key: &str,
+    ) -> Option<Value<'a>> {
+        let Expression::Identifier(id) = strip_parens(obj_expr) else {
+            return None;
+        };
+        let file = self.file();
+        let sym = self.symbol_of(file, id)?;
+        let import = self.p.files[file].imports.get(&sym)?;
+        if !matches!(import.name, crate::project::ImportName::Namespace) {
+            return None;
+        }
+        let target = self.p.resolve(file, &import.specifier)?;
+        Some(self.export_value_of(target, key))
+    }
+    fn eval_member_chain_pure_inner(
+        &mut self,
+        expr: &'a Expression<'a>,
+        this_target: Option<(ClassRef<'a>, bool)>,
+        depth: u8,
+    ) -> Value<'a> {
+        if depth > 12 {
+            return Value::Unknown;
+        }
+        match strip_parens(expr) {
+            Expression::ThisExpression(_) => {
+                let frame_this = &self.frame().this;
+                if current_this_target(frame_this).map(|(c, s)| (c.key(), s))
+                    == this_target.map(|(c, s)| (c.key(), s))
+                {
+                    frame_this.clone()
+                } else {
+                    match this_target {
+                        Some((class, false)) => Value::Instance(Rc::new(Instance {
+                            class,
+                            fields: None,
+                            container: true,
+                        })),
+                        Some((class, true)) => Value::Class(class),
+                        None => Value::Unknown,
+                    }
                 }
             }
-        } else if let Some((class, field)) = self.root_this_field(expr) {
-            self.shared_db.fields.insert((class.key(), field));
+            Expression::Identifier(id) => self.lookup(id),
+            Expression::StaticMemberExpression(m) => {
+                if let Some(v) =
+                    self.eval_namespace_export_pure(&m.object, m.property.name.as_str())
+                {
+                    return v;
+                }
+                let obj = self.eval_member_chain_pure_inner(&m.object, this_target, depth + 1);
+                self.member(&obj, m.property.name.as_str())
+            }
+            Expression::PrivateFieldExpression(m) => {
+                let obj = self.eval_member_chain_pure_inner(&m.object, this_target, depth + 1);
+                let key = format!("#{}", m.field.name);
+                self.member(&obj, &key)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if let Expression::StringLiteral(s) = strip_parens(&m.expression)
+                    && let Some(k) = s.value.as_str()
+                    && let Some(v) = self.eval_namespace_export_pure(&m.object, k)
+                {
+                    return v;
+                }
+                let obj = self.eval_member_chain_pure_inner(&m.object, this_target, depth + 1);
+                match strip_parens(&m.expression) {
+                    Expression::StringLiteral(s) => s
+                        .value
+                        .as_str()
+                        .map_or(Value::Unknown, |k| self.member(&obj, k)),
+                    _ => Value::Unknown,
+                }
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    if let Some(v) =
+                        self.eval_namespace_export_pure(&m.object, m.property.name.as_str())
+                    {
+                        return v;
+                    }
+                    let obj = self.eval_member_chain_pure_inner(&m.object, this_target, depth + 1);
+                    self.member(&obj, m.property.name.as_str())
+                }
+                ChainElement::PrivateFieldExpression(m) => {
+                    let obj = self.eval_member_chain_pure_inner(&m.object, this_target, depth + 1);
+                    let key = format!("#{}", m.field.name);
+                    self.member(&obj, &key)
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    if let Expression::StringLiteral(s) = strip_parens(&m.expression)
+                        && let Some(k) = s.value.as_str()
+                        && let Some(v) = self.eval_namespace_export_pure(&m.object, k)
+                    {
+                        return v;
+                    }
+                    let obj = self.eval_member_chain_pure_inner(&m.object, this_target, depth + 1);
+                    match strip_parens(&m.expression) {
+                        Expression::StringLiteral(s) => s
+                            .value
+                            .as_str()
+                            .map_or(Value::Unknown, |k| self.member(&obj, k)),
+                        _ => Value::Unknown,
+                    }
+                }
+                ChainElement::TSNonNullExpression(t) => {
+                    self.eval_member_chain_pure_inner(&t.expression, this_target, depth + 1)
+                }
+                ChainElement::CallExpression(_) => Value::Unknown,
+            },
+            _ => Value::Unknown,
         }
+    }
+    /// Whether the root of a member chain (`this.prisma.order` -> `this.prisma`,
+    /// `prisma.order` -> `prisma`, `ns.modulePrisma.order` -> `ns.modulePrisma`)
+    /// is a DB handle, model delegate, or data-access namespace that must never
+    /// be tainted as a mutated container target (#209).
+    fn member_chain_root_is_db(
+        &mut self,
+        expr: &'a Expression<'a>,
+        this_target: Option<(ClassRef<'a>, bool)>,
+    ) -> bool {
+        let is_db_handle = |v: &Value<'a>| match v {
+            Value::Db(_) | Value::Delegate(..) | Value::Namespace => true,
+            Value::Reaching(alts) => {
+                !alts.is_empty()
+                    && alts
+                        .iter()
+                        .all(|a| matches!(a, Value::Db(_) | Value::Delegate(..) | Value::Namespace))
+            }
+            _ => false,
+        };
+        let mut cur = strip_parens(expr);
+        let mut last_member: Option<&'a Expression<'a>> = None;
+        loop {
+            match cur {
+                Expression::Identifier(id) => {
+                    let v = self.eval_member_chain_pure(cur, this_target);
+                    if is_db_handle(&v) {
+                        return true;
+                    }
+                    if let Some(m) = last_member
+                        && let Some(sym) = self.symbol_of(self.file(), id)
+                        && self.p.files[self.file()]
+                            .imports
+                            .get(&sym)
+                            .is_some_and(|imp| {
+                                matches!(imp.name, crate::project::ImportName::Namespace)
+                            })
+                    {
+                        let mv = self.eval_member_chain_pure(m, this_target);
+                        return is_db_handle(&mv);
+                    }
+                    return false;
+                }
+                Expression::ThisExpression(_) => {
+                    let Some(m) = last_member else {
+                        return false;
+                    };
+                    let v = self.eval_member_chain_pure(m, this_target);
+                    return is_db_handle(&v);
+                }
+                Expression::StaticMemberExpression(m) => {
+                    last_member = Some(cur);
+                    cur = strip_parens(&m.object);
+                }
+                Expression::PrivateFieldExpression(m) => {
+                    last_member = Some(cur);
+                    cur = strip_parens(&m.object);
+                }
+                Expression::ComputedMemberExpression(m) => {
+                    last_member = Some(cur);
+                    cur = strip_parens(&m.object);
+                }
+                Expression::ChainExpression(c) => match &c.expression {
+                    ChainElement::StaticMemberExpression(m) => {
+                        last_member = Some(cur);
+                        cur = strip_parens(&m.object);
+                    }
+                    ChainElement::PrivateFieldExpression(m) => {
+                        last_member = Some(cur);
+                        cur = strip_parens(&m.object);
+                    }
+                    ChainElement::ComputedMemberExpression(m) => {
+                        last_member = Some(cur);
+                        cur = strip_parens(&m.object);
+                    }
+                    ChainElement::TSNonNullExpression(t) => {
+                        cur = strip_parens(&t.expression);
+                    }
+                    ChainElement::CallExpression(_) => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+    /// Taints any `Value::Instance` or `Value::Class` directly in `v` (or inside
+    /// a `Value::OneOf`). Returns `true` when every alternative of `v` was an
+    /// `Instance`, `Class`, `Null`, or `Undefined` (so no holder field/binding
+    /// needs to be over-tainted).
+    fn taint_leaf_instances_and_classes(&mut self, v: &Value<'a>, keys: Option<&[String]>) -> bool {
+        match v {
+            Value::Instance(_) | Value::Class(_) => {
+                self.taint_target_object(v, keys);
+                true
+            }
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                let mut all_handled = true;
+                let mut saw_target = false;
+                for alt in alts.iter() {
+                    if matches!(alt, Value::Null | Value::Undefined) {
+                        continue;
+                    }
+                    if self.taint_leaf_instances_and_classes(alt, keys) {
+                        saw_target = true;
+                    } else {
+                        all_handled = false;
+                    }
+                }
+                saw_target && all_handled
+            }
+            _ => false,
+        }
+    }
+    /// Propagates mutation of an inlined helper's `FormalParameter` back to any
+    /// live caller frame local or captured closure `env` binding holding an
+    /// aliasing `Name`/`Row`, or falls back to process-local `written_any_prop`
+    /// for opaque unknown targets (#209).
+    fn taint_caller_frames_for_param(
+        &mut self,
+        leaf_val: &Value<'a>,
+        args_reach_db: bool,
+        db_arg: &Value<'a>,
+    ) {
+        if self.frames.len() <= 1 {
+            return;
+        }
+        let caller_end = self.frames.len() - 1;
+        let reaching = Value::Reaching(Rc::new(vec![db_arg.clone()]));
+        let mut to_record: Vec<(FileId, SymbolId)> = Vec::new();
+        for frame in &mut self.frames[..caller_end] {
+            for (&sym, val) in &mut frame.locals {
+                if !matches!(val, Value::Reaching(_)) && value_aliases_name_or_row(val, leaf_val) {
+                    *val = reaching.clone();
+                    to_record.push((frame.file, sym));
+                }
+            }
+            if let Some(env) = &frame.env {
+                for (&sym, val) in env.iter() {
+                    if !matches!(val, Value::Reaching(_))
+                        && value_aliases_name_or_row(val, leaf_val)
+                    {
+                        to_record.push((frame.file, sym));
+                    }
+                }
+            }
+        }
+        for key in to_record {
+            self.process_db
+                .assigned_locals
+                .entry(key)
+                .or_default()
+                .push(db_arg.clone());
+        }
+        // Any pre-read sub-property or alias in the caller frame may have
+        // collapsed to `Value::Unknown` (e.g. under `writes.writes(...)` /
+        // dynamic writes); mark process-local `written_any_prop` without
+        // touching global `shared_db.any_prop`.
+        if args_reach_db {
+            self.process_db.written_any_prop = true;
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn taint_expr_target_inner(
+        &mut self,
+        expr: &'a Expression<'a>,
+        this_target: Option<(ClassRef<'a>, bool)>,
+        mode: TargetExprMode<'_>,
+        args_reach_db: bool,
+        db_arg: &Value<'a>,
+        span: Span,
+        visited_syms: &mut HashSet<(FileId, SymbolId)>,
+        depth: u8,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let expr = strip_parens(expr);
+        if matches!(expr, Expression::ThisExpression(_)) {
+            if let Some((class, is_static)) = this_target {
+                let target = if is_static {
+                    Value::Class(class)
+                } else {
+                    Value::Instance(Rc::new(Instance {
+                        class,
+                        fields: None,
+                        container: true,
+                    }))
+                };
+                self.taint_target_object(&target, mode.keys());
+            }
+            return;
+        }
+        let is_ident_root = root_identifier(expr)
+            .is_some_and(|root_id| self.symbol_of(self.file(), root_id).is_some());
+        let this_field = (!is_ident_root)
+            .then(|| root_this_field_for_target(expr, this_target))
+            .flatten();
+        if is_ident_root || this_field.is_some() {
+            if self.member_chain_root_is_db(expr, this_target) {
+                return;
+            }
+            let leaf_val = self.eval_member_chain_pure(expr, this_target);
+            if is_non_target_leaf_value(&leaf_val, mode.is_builtin()) {
+                return;
+            }
+            if self.taint_leaf_instances_and_classes(&leaf_val, mode.keys()) {
+                return;
+            }
+            if let TargetExprMode::Builtin { keys, .. } = mode
+                && matches!(
+                    leaf_val,
+                    Value::Unknown
+                        | Value::SummaryArg
+                        | Value::Name(_)
+                        | Value::Row(_)
+                        | Value::Cond(_)
+                )
+            {
+                self.taint_target_object(&leaf_val, keys);
+            }
+            // Walk enclosing member prefixes (`this.holder.nested.map`,
+            // `@Optional()` `this.holder?.map`) so any `Instance` / `Class` /
+            // `OneOf` DI holder has its accessed field tainted across
+            // controllers without over-tainting the enclosing controller's field
+            // holding the service (#209).
+            let mut tainted_holder_field = false;
+            let mut cur_member = expr;
+            while let Some((parent_expr, prop_key)) = immediate_member_parent(cur_member) {
+                if matches!(strip_parens(parent_expr), Expression::ThisExpression(_)) {
+                    break;
+                }
+                let parent_val = self.eval_member_chain_pure(parent_expr, this_target);
+                let key_arr;
+                let parent_keys = match prop_key {
+                    Some(k) => {
+                        key_arr = [k];
+                        Some(key_arr.as_slice())
+                    }
+                    None => None,
+                };
+                if self.taint_leaf_instances_and_classes(&parent_val, parent_keys) {
+                    tainted_holder_field = true;
+                    break;
+                }
+                cur_member = parent_expr;
+            }
+            if let Some(root_id) = root_identifier(expr)
+                && let Some(sym) = self.symbol_of(self.file(), root_id)
+            {
+                let file = self.file();
+                let scoping = self.p.files[file].semantic.scoping();
+                if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
+                    let is_ns = self.p.files[file].imports.get(&sym).is_some_and(|imp| {
+                        matches!(imp.name, crate::project::ImportName::Namespace)
+                    });
+                    if is_ns {
+                        if !self.record_namespace_member_write(file, sym, expr) {
+                            self.record_binding_db_write(root_id, db_arg, span);
+                        }
+                    } else {
+                        self.record_binding_db_write(root_id, db_arg, span);
+                    }
+                } else {
+                    self.record_binding_db_write(root_id, db_arg, span);
+                    if matches!(
+                        self.p.files[file].semantic.symbol_declaration(sym).kind(),
+                        oxc_ast::AstKind::FormalParameter(_)
+                    ) {
+                        self.taint_caller_frames_for_param(&leaf_val, args_reach_db, db_arg);
+                    }
+                    if visited_syms.insert((file, sym)) {
+                        self.taint_local_alias_origins(
+                            file,
+                            sym,
+                            mode,
+                            args_reach_db,
+                            db_arg,
+                            span,
+                            visited_syms,
+                            depth + 1,
+                        );
+                    }
+                }
+                return;
+            }
+            if !tainted_holder_field && let Some((class, is_static, field)) = this_field {
+                match (field, is_static) {
+                    (Some(f), false) => {
+                        self.shared_db.fields.insert((class.key(), f));
+                    }
+                    (None, false) => {
+                        self.shared_db.any_field.insert(class.key());
+                    }
+                    (Some(f), true) => {
+                        self.shared_db.static_fields.insert((class.key(), f));
+                    }
+                    (None, true) => {
+                        self.shared_db.any_static_field.insert(class.key());
+                    }
+                }
+                return;
+            }
+            return;
+        }
+        match expr {
+            Expression::ConditionalExpression(c) => {
+                self.taint_expr_target_inner(
+                    &c.consequent,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+                self.taint_expr_target_inner(
+                    &c.alternate,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            Expression::LogicalExpression(l) => {
+                // In JS, `a && b` only yields `a` when `a` is falsy (never an
+                // object), so only `b` can be a mutable target for `&&`.
+                if !matches!(l.operator, LogicalOperator::And) {
+                    self.taint_expr_target_inner(
+                        &l.left,
+                        this_target,
+                        mode,
+                        args_reach_db,
+                        db_arg,
+                        span,
+                        visited_syms,
+                        depth + 1,
+                    );
+                }
+                self.taint_expr_target_inner(
+                    &l.right,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            Expression::SequenceExpression(s) => {
+                if let Some(last) = s.expressions.last() {
+                    self.taint_expr_target_inner(
+                        last,
+                        this_target,
+                        mode,
+                        args_reach_db,
+                        db_arg,
+                        span,
+                        visited_syms,
+                        depth + 1,
+                    );
+                }
+            }
+            Expression::AwaitExpression(a) => {
+                self.taint_expr_target_inner(
+                    &a.argument,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            Expression::AssignmentExpression(a) => {
+                self.taint_assignment_target_expr(
+                    &a.left,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+                self.taint_expr_target_inner(
+                    &a.right,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            Expression::ArrayExpression(arr) if mode.walks_array() => {
+                let elem_mode = mode.for_array_element();
+                for elem in &arr.elements {
+                    match elem {
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(s) => {
+                            self.taint_expr_target_inner(
+                                &s.argument,
+                                this_target,
+                                mode,
+                                args_reach_db,
+                                db_arg,
+                                span,
+                                visited_syms,
+                                depth + 1,
+                            );
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                self.taint_expr_target_inner(
+                                    e,
+                                    this_target,
+                                    elem_mode,
+                                    args_reach_db,
+                                    db_arg,
+                                    span,
+                                    visited_syms,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::ObjectExpression(obj) if !mode.is_builtin() => {
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            self.taint_expr_target_inner(
+                                &p.value,
+                                this_target,
+                                mode,
+                                args_reach_db,
+                                db_arg,
+                                span,
+                                visited_syms,
+                                depth + 1,
+                            );
+                        }
+                        ObjectPropertyKind::SpreadProperty(s) => {
+                            self.taint_expr_target_inner(
+                                &s.argument,
+                                this_target,
+                                mode,
+                                args_reach_db,
+                                db_arg,
+                                span,
+                                visited_syms,
+                                depth + 1,
+                            );
+                        }
+                        ObjectPropertyKind::MethodProperty(_) => {}
+                    }
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                self.taint_expr_target_inner(
+                    &m.object,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.taint_expr_target_inner(
+                    &m.object,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            Expression::PrivateFieldExpression(m) => {
+                self.taint_expr_target_inner(
+                    &m.object,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    self.taint_expr_target_inner(
+                        &m.object,
+                        this_target,
+                        mode,
+                        args_reach_db,
+                        db_arg,
+                        span,
+                        visited_syms,
+                        depth + 1,
+                    );
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    self.taint_expr_target_inner(
+                        &m.object,
+                        this_target,
+                        mode,
+                        args_reach_db,
+                        db_arg,
+                        span,
+                        visited_syms,
+                        depth + 1,
+                    );
+                }
+                ChainElement::PrivateFieldExpression(m) => {
+                    self.taint_expr_target_inner(
+                        &m.object,
+                        this_target,
+                        mode,
+                        args_reach_db,
+                        db_arg,
+                        span,
+                        visited_syms,
+                        depth + 1,
+                    );
+                }
+                ChainElement::TSNonNullExpression(t) => {
+                    self.taint_expr_target_inner(
+                        &t.expression,
+                        this_target,
+                        mode,
+                        args_reach_db,
+                        db_arg,
+                        span,
+                        visited_syms,
+                        depth + 1,
+                    );
+                }
+                ChainElement::CallExpression(_) => {}
+            },
+            _ => {}
+        }
+    }
+    /// Follows a local alias (`const target = cond ? globalA : globalB;`,
+    /// `let target; target = this.cacheA;`, `for (const c of globalCaches)`,
+    /// destructuring/parameter defaults, or closure-captured `this.<field>`) so
+    /// passing the alias to an unknown mutator alongside DB access still taints
+    /// its underlying global or `this.<field>` targets without flipping global
+    /// `shared_db.any_prop` (#209).
+    #[allow(clippy::too_many_arguments)]
+    fn taint_local_alias_origins(
+        &mut self,
+        file: FileId,
+        sym: SymbolId,
+        mode: TargetExprMode<'_>,
+        args_reach_db: bool,
+        db_arg: &Value<'a>,
+        span: Span,
+        visited_syms: &mut HashSet<(FileId, SymbolId)>,
+        depth: u8,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let semantic = &self.p.files[file].semantic;
+        let decl = semantic.symbol_declaration(sym);
+        let owner_this = self
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| {
+                (f.file == file && f.locals.contains_key(&sym))
+                    .then(|| current_this_target(&f.this))
+            })
+            .flatten()
+            .or_else(|| enclosing_class_for_node(file, semantic, decl.id()));
+        let mut sources: Vec<&'a Expression<'a>> = Vec::new();
+        match decl.kind() {
+            oxc_ast::AstKind::VariableDeclarator(d) => {
+                collect_binding_defaults(&d.id, sym, &mut sources);
+                if let Some(init) = &d.init {
+                    sources.push(init);
+                } else if let Some(grand) = semantic.nodes().ancestors(decl.id()).nth(2)
+                    && let oxc_ast::AstKind::ForOfStatement(f) = grand.kind()
+                    && f.left.span().contains_inclusive(d.span)
+                {
+                    sources.push(&f.right);
+                }
+            }
+            oxc_ast::AstKind::FormalParameter(p) => {
+                if let Some(init) = &p.initializer {
+                    sources.push(init);
+                }
+                collect_binding_defaults(&p.pattern, sym, &mut sources);
+            }
+            _ => {}
+        }
+        if self.is_mutated(file, sym) {
+            for r in semantic
+                .scoping()
+                .get_resolved_references(sym)
+                .filter(|r| r.is_write())
+            {
+                let ref_span = semantic.nodes().kind(r.node_id()).span();
+                for ancestor in semantic.nodes().ancestors(r.node_id()).take(12) {
+                    match ancestor.kind() {
+                        oxc_ast::AstKind::UpdateExpression(_) => break,
+                        oxc_ast::AstKind::AssignmentExpression(a) => {
+                            if a.left.span().contains_inclusive(ref_span) {
+                                sources.push(&a.right);
+                            }
+                            break;
+                        }
+                        oxc_ast::AstKind::ForOfStatement(f) => {
+                            if f.left.span().contains_inclusive(ref_span) {
+                                sources.push(&f.right);
+                            }
+                            break;
+                        }
+                        oxc_ast::AstKind::ExpressionStatement(_)
+                        | oxc_ast::AstKind::BlockStatement(_)
+                        | oxc_ast::AstKind::Function(_)
+                        | oxc_ast::AstKind::ArrowFunctionExpression(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for src in sources {
+            match strip_parens(src) {
+                Expression::ObjectExpression(_) if mode.is_builtin() => continue,
+                Expression::ArrayExpression(_) if !mode.walks_array() => continue,
+                _ => {}
+            }
+            self.taint_expr_target_inner(
+                src,
+                owner_this,
+                mode,
+                args_reach_db,
+                db_arg,
+                span,
+                visited_syms,
+                depth,
+            );
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn taint_assignment_target_expr(
+        &mut self,
+        target: &'a AssignmentTarget<'a>,
+        this_target: Option<(ClassRef<'a>, bool)>,
+        mode: TargetExprMode<'_>,
+        args_reach_db: bool,
+        db_arg: &Value<'a>,
+        span: Span,
+        visited_syms: &mut HashSet<(FileId, SymbolId)>,
+        depth: u8,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        match target {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if self.symbol_of(self.file(), id).is_some() {
+                    self.record_binding_db_write(id, db_arg, span);
+                    let file = self.file();
+                    if let Some(sym) = self.symbol_of(file, id) {
+                        let scoping = self.p.files[file].semantic.scoping();
+                        if scoping.symbol_scope_id(sym) != scoping.root_scope_id()
+                            && visited_syms.insert((file, sym))
+                        {
+                            self.taint_local_alias_origins(
+                                file,
+                                sym,
+                                mode,
+                                args_reach_db,
+                                db_arg,
+                                span,
+                                visited_syms,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            AssignmentTarget::StaticMemberExpression(s) => {
+                if let Some((class, is_static)) = this_target
+                    && matches!(strip_parens(&s.object), Expression::ThisExpression(_))
+                {
+                    let key = (class.key(), s.property.name.as_str().to_owned());
+                    if is_static {
+                        self.shared_db.static_fields.insert(key);
+                    } else {
+                        self.shared_db.fields.insert(key);
+                    }
+                    return;
+                }
+                if let Expression::Identifier(id) = strip_parens(&s.object)
+                    && let Some(sym) = self.symbol_of(self.file(), id)
+                {
+                    let file = self.file();
+                    if self.record_namespace_export_by_name(file, sym, s.property.name.as_str()) {
+                        return;
+                    }
+                }
+                self.taint_expr_target_inner(
+                    &s.object,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                if let Some((class, is_static)) = this_target
+                    && matches!(strip_parens(&p.object), Expression::ThisExpression(_))
+                {
+                    let key = (class.key(), format!("#{}", p.field.name));
+                    if is_static {
+                        self.shared_db.static_fields.insert(key);
+                    } else {
+                        self.shared_db.fields.insert(key);
+                    }
+                    return;
+                }
+                self.taint_expr_target_inner(
+                    &p.object,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            AssignmentTarget::ComputedMemberExpression(c) => {
+                if let Some((class, is_static)) = this_target
+                    && matches!(strip_parens(&c.object), Expression::ThisExpression(_))
+                {
+                    if let Expression::StringLiteral(s) = strip_parens(&c.expression)
+                        && let Some(field) = s.value.as_str()
+                    {
+                        let key = (class.key(), field.to_owned());
+                        if is_static {
+                            self.shared_db.static_fields.insert(key);
+                        } else {
+                            self.shared_db.fields.insert(key);
+                        }
+                        return;
+                    }
+                    if is_static {
+                        self.shared_db.any_static_field.insert(class.key());
+                    } else {
+                        self.shared_db.any_field.insert(class.key());
+                    }
+                    return;
+                }
+                if let Expression::Identifier(id) = strip_parens(&c.object)
+                    && let Some(sym) = self.symbol_of(self.file(), id)
+                    && let Expression::StringLiteral(s) = strip_parens(&c.expression)
+                    && let Some(name) = s.value.as_str()
+                {
+                    let file = self.file();
+                    if self.record_namespace_export_by_name(file, sym, name) {
+                        return;
+                    }
+                }
+                self.taint_expr_target_inner(
+                    &c.object,
+                    this_target,
+                    mode,
+                    args_reach_db,
+                    db_arg,
+                    span,
+                    visited_syms,
+                    depth + 1,
+                );
+            }
+            AssignmentTarget::TSAsExpression(t) => self.taint_expr_target_inner(
+                &t.expression,
+                this_target,
+                mode,
+                args_reach_db,
+                db_arg,
+                span,
+                visited_syms,
+                depth + 1,
+            ),
+            AssignmentTarget::TSSatisfiesExpression(t) => self.taint_expr_target_inner(
+                &t.expression,
+                this_target,
+                mode,
+                args_reach_db,
+                db_arg,
+                span,
+                visited_syms,
+                depth + 1,
+            ),
+            AssignmentTarget::TSNonNullExpression(t) => self.taint_expr_target_inner(
+                &t.expression,
+                this_target,
+                mode,
+                args_reach_db,
+                db_arg,
+                span,
+                visited_syms,
+                depth + 1,
+            ),
+            AssignmentTarget::TSTypeAssertion(t) => self.taint_expr_target_inner(
+                &t.expression,
+                this_target,
+                mode,
+                args_reach_db,
+                db_arg,
+                span,
+                visited_syms,
+                depth + 1,
+            ),
+            _ => {}
+        }
+    }
+    /// Taints an exported symbol reached through a namespace import by export
+    /// name (`ns.foo` / `ns['foo']`, #209).
+    fn record_namespace_export_by_name(&mut self, file: FileId, sym: SymbolId, name: &str) -> bool {
+        let Some(import) = self.p.files[file].imports.get(&sym) else {
+            return false;
+        };
+        if !matches!(import.name, crate::project::ImportName::Namespace) {
+            return false;
+        }
+        let Some(target) = self.p.resolve(file, &import.specifier) else {
+            return false;
+        };
+        if let Some(decl) = self.exported_declaration(target, name, 0, true) {
+            self.shared_db.globals.insert(decl);
+            if let Some(crate::project::Export::Local(export_sym)) =
+                self.p.files[target].exports.get(name)
+            {
+                self.shared_db.globals.insert((target, *export_sym));
+            }
+            return true;
+        }
+        false
     }
     pub(super) fn taint_target_object(&mut self, target: &Value<'a>, keys: Option<&[String]>) {
         match target {
@@ -755,7 +1958,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
             },
-            Value::Unknown | Value::SummaryArg | Value::Name(_) | Value::Row(_) => match keys {
+            Value::Unknown
+            | Value::SummaryArg
+            | Value::Name(_)
+            | Value::Row(_)
+            | Value::Cond(_) => match keys {
                 Some(ks) => {
                     for k in ks {
                         self.process_db.written_props.insert(k.clone());
@@ -1411,11 +2618,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .entry((file, sym))
             .or_default()
             .push(rhs.clone());
-        let reaching = Value::Reaching(Rc::new(vec![rhs.clone()]));
         for frame in self.frames.iter_mut().rev() {
             if frame.file == file && frame.locals.contains_key(&sym) {
-                if !matches!(frame.locals.get(&sym), Some(Value::Reaching(_))) {
-                    frame.locals.insert(sym, reaching);
+                match frame.locals.get(&sym) {
+                    Some(Value::Reaching(_)) => {}
+                    Some(prev) => {
+                        let prev = prev.clone();
+                        frame
+                            .locals
+                            .insert(sym, Value::Reaching(Rc::new(vec![prev, rhs.clone()])));
+                    }
+                    None => {}
                 }
                 break;
             }
@@ -1606,12 +2819,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     expr = &m.object;
                 }
                 Expression::ComputedMemberExpression(m) => {
-                    export_name = match &m.expression {
+                    export_name = match strip_parens(&m.expression) {
                         Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
                         _ => None,
                     };
                     expr = &m.object;
                 }
+                Expression::ChainExpression(c) => match &c.expression {
+                    ChainElement::StaticMemberExpression(m) => {
+                        export_name = Some(m.property.name.as_str().to_owned());
+                        expr = &m.object;
+                    }
+                    ChainElement::ComputedMemberExpression(m) => {
+                        export_name = match strip_parens(&m.expression) {
+                            Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                            _ => None,
+                        };
+                        expr = &m.object;
+                    }
+                    ChainElement::TSNonNullExpression(t) => expr = &t.expression,
+                    _ => return false,
+                },
                 _ => return false,
             }
         }
@@ -1630,37 +2858,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// If `expr` is a member chain rooted at `this.<field>` (e.g. `this.box.inner`),
     /// returns the current `this` class and outermost field name `"box"`.
-    fn root_this_field(&self, mut expr: &'a Expression<'a>) -> Option<(ClassRef<'a>, String)> {
-        let mut outer_field: Option<String> = None;
-        loop {
-            match strip_parens(expr) {
-                Expression::ThisExpression(_) => {
-                    let field = outer_field?;
-                    let class = match &self.frame().this {
-                        Value::Instance(inst) => inst.class,
-                        Value::Class(c) => *c,
-                        _ => return None,
-                    };
-                    return Some((class, field));
-                }
-                Expression::StaticMemberExpression(m) => {
-                    outer_field = Some(m.property.name.as_str().to_owned());
-                    expr = &m.object;
-                }
-                Expression::PrivateFieldExpression(m) => {
-                    outer_field = Some(format!("#{}", m.field.name));
-                    expr = &m.object;
-                }
-                Expression::ComputedMemberExpression(m) => {
-                    outer_field = match &m.expression {
-                        Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
-                        _ => None,
-                    };
-                    expr = &m.object;
-                }
-                _ => return None,
-            }
-        }
+    fn root_this_field(&self, expr: &'a Expression<'a>) -> Option<(ClassRef<'a>, String)> {
+        let this_target = match &self.frame().this {
+            Value::Instance(inst) => Some((inst.class, false)),
+            Value::Class(c) => Some((*c, true)),
+            _ => None,
+        };
+        let (class, _, field) = root_this_field_for_target(expr, this_target)?;
+        Some((class, field?))
     }
     pub(crate) fn prop_db_written(&self, key: &str) -> bool {
         self.process_db.written_any_prop
@@ -2367,6 +3572,366 @@ fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited: &mut HashSet<
     }
 }
 
+#[derive(Clone, Copy)]
+enum TargetExprMode<'k> {
+    Generic,
+    Builtin {
+        keys: Option<&'k [String]>,
+        spread_tuple: bool,
+    },
+}
+
+impl<'k> TargetExprMode<'k> {
+    fn is_builtin(self) -> bool {
+        matches!(self, TargetExprMode::Builtin { .. })
+    }
+    fn keys(self) -> Option<&'k [String]> {
+        match self {
+            TargetExprMode::Generic => None,
+            TargetExprMode::Builtin { keys, .. } => keys,
+        }
+    }
+    fn walks_array(self) -> bool {
+        matches!(
+            self,
+            TargetExprMode::Generic
+                | TargetExprMode::Builtin {
+                    spread_tuple: true,
+                    ..
+                }
+        )
+    }
+    fn for_array_element(self) -> Self {
+        match self {
+            TargetExprMode::Generic => TargetExprMode::Generic,
+            TargetExprMode::Builtin { keys, .. } => TargetExprMode::Builtin {
+                keys,
+                spread_tuple: false,
+            },
+        }
+    }
+}
+
+enum ArgExprLookup<'a> {
+    Exact(&'a Expression<'a>),
+    SpreadFallback(Vec<&'a Expression<'a>>),
+    None,
+}
+
+/// Maps an evaluated argument index `idx` back to its AST expression, unfolding
+/// statically-known `...[a, b]` array literal spreads and falling back cleanly
+/// if an opaque spread appears at or before `idx` (#209).
+fn expr_for_arg_index<'a>(arg_nodes: &'a [Argument<'a>], idx: usize) -> ArgExprLookup<'a> {
+    let mut pos = 0usize;
+    let mut fallback: Vec<&'a Expression<'a>> = Vec::new();
+    let mut saw_opaque_spread = false;
+    for arg in arg_nodes {
+        match arg {
+            Argument::SpreadElement(s) => {
+                if !saw_opaque_spread
+                    && let Expression::ArrayExpression(arr) = strip_parens(&s.argument)
+                    && !arr.elements.iter().any(|e| {
+                        matches!(e, oxc_ast::ast::ArrayExpressionElement::SpreadElement(_))
+                    })
+                {
+                    for elem in &arr.elements {
+                        if pos == idx {
+                            return elem
+                                .as_expression()
+                                .map_or(ArgExprLookup::None, ArgExprLookup::Exact);
+                        }
+                        pos += 1;
+                    }
+                } else {
+                    saw_opaque_spread = true;
+                    fallback.push(&s.argument);
+                }
+            }
+            other => {
+                if !saw_opaque_spread {
+                    if pos == idx {
+                        return other
+                            .as_expression()
+                            .map_or(ArgExprLookup::None, ArgExprLookup::Exact);
+                    }
+                    pos += 1;
+                } else if let Some(e) = other.as_expression() {
+                    fallback.push(e);
+                }
+            }
+        }
+    }
+    if saw_opaque_spread && !fallback.is_empty() {
+        ArgExprLookup::SpreadFallback(fallback)
+    } else {
+        ArgExprLookup::None
+    }
+}
+
+fn current_this_target<'a>(this: &Value<'a>) -> Option<(ClassRef<'a>, bool)> {
+    match this {
+        Value::Instance(inst) => Some((inst.class, false)),
+        Value::Class(c) => Some((*c, true)),
+        _ => None,
+    }
+}
+
+/// Resolves the lexically enclosing class and static-ness for a declaration
+/// node when its defining frame has already returned (escaped closures, #209).
+fn enclosing_class_for_node<'a>(
+    file: FileId,
+    semantic: &oxc_semantic::Semantic<'a>,
+    node_id: oxc_semantic::NodeId,
+) -> Option<(ClassRef<'a>, bool)> {
+    let mut is_static = false;
+    let mut saw_member = false;
+    for ancestor in semantic.nodes().ancestors(node_id) {
+        match ancestor.kind() {
+            oxc_ast::AstKind::MethodDefinition(m) if !saw_member => {
+                is_static = m.r#static;
+                saw_member = true;
+            }
+            oxc_ast::AstKind::PropertyDefinition(p) if !saw_member => {
+                is_static = p.r#static;
+                saw_member = true;
+            }
+            oxc_ast::AstKind::StaticBlock(_) if !saw_member => {
+                is_static = true;
+                saw_member = true;
+            }
+            oxc_ast::AstKind::Class(class) => {
+                return Some((ClassRef { file, class }, is_static));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Collects default expressions (`AssignmentPattern::right`) applicable to
+/// `sym` inside a destructuring or parameter `BindingPattern` (#209).
+fn collect_binding_defaults<'a>(
+    pattern: &'a BindingPattern<'a>,
+    sym: SymbolId,
+    out: &mut Vec<&'a Expression<'a>>,
+) {
+    match pattern {
+        BindingPattern::BindingIdentifier(_) => {}
+        BindingPattern::AssignmentPattern(p) => {
+            if pattern_binds_sym(&p.left, sym) {
+                out.push(&p.right);
+            }
+            collect_binding_defaults(&p.left, sym, out);
+        }
+        BindingPattern::ObjectPattern(p) => {
+            for prop in &p.properties {
+                collect_binding_defaults(&prop.value, sym, out);
+            }
+            if let Some(rest) = &p.rest {
+                collect_binding_defaults(&rest.argument, sym, out);
+            }
+        }
+        BindingPattern::ArrayPattern(p) => {
+            for elem in p.elements.iter().flatten() {
+                collect_binding_defaults(elem, sym, out);
+            }
+            if let Some(rest) = &p.rest {
+                collect_binding_defaults(&rest.argument, sym, out);
+            }
+        }
+    }
+}
+
+fn pattern_binds_sym(pattern: &BindingPattern<'_>, sym: SymbolId) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => id.symbol_id.get() == Some(sym),
+        BindingPattern::AssignmentPattern(p) => pattern_binds_sym(&p.left, sym),
+        BindingPattern::ObjectPattern(p) => {
+            p.properties
+                .iter()
+                .any(|prop| pattern_binds_sym(&prop.value, sym))
+                || p.rest
+                    .as_ref()
+                    .is_some_and(|r| pattern_binds_sym(&r.argument, sym))
+        }
+        BindingPattern::ArrayPattern(p) => {
+            p.elements
+                .iter()
+                .flatten()
+                .any(|e| pattern_binds_sym(e, sym))
+                || p.rest
+                    .as_ref()
+                    .is_some_and(|r| pattern_binds_sym(&r.argument, sym))
+        }
+    }
+}
+
+fn is_non_target_leaf_value(v: &Value<'_>, is_builtin: bool) -> bool {
+    if !is_builtin && matches!(v, Value::Func(_)) {
+        return true;
+    }
+    matches!(
+        v,
+        Value::Db(_)
+            | Value::Delegate(..)
+            | Value::Namespace
+            | Value::Enum(_)
+            | Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::Null
+            | Value::Undefined
+            | Value::Template(_)
+            | Value::DecimalCtor
+            | Value::IdGenerator
+            | Value::RandomId
+            | Value::Status(_)
+            | Value::Count(_)
+            | Value::Number(_)
+    )
+}
+
+fn immediate_member_parent<'a>(
+    expr: &'a Expression<'a>,
+) -> Option<(&'a Expression<'a>, Option<String>)> {
+    match strip_parens(expr) {
+        Expression::StaticMemberExpression(m) => {
+            Some((&m.object, Some(m.property.name.as_str().to_owned())))
+        }
+        Expression::PrivateFieldExpression(m) => {
+            Some((&m.object, Some(format!("#{}", m.field.name))))
+        }
+        Expression::ComputedMemberExpression(m) => {
+            let key = match strip_parens(&m.expression) {
+                Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                _ => None,
+            };
+            Some((&m.object, key))
+        }
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::StaticMemberExpression(m) => {
+                Some((&m.object, Some(m.property.name.as_str().to_owned())))
+            }
+            ChainElement::PrivateFieldExpression(m) => {
+                Some((&m.object, Some(format!("#{}", m.field.name))))
+            }
+            ChainElement::ComputedMemberExpression(m) => {
+                let key = match strip_parens(&m.expression) {
+                    Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                    _ => None,
+                };
+                Some((&m.object, key))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn collect_cond_obj_values<'a>(
+    c: &Rc<CondObj<'a>>,
+    out: &mut Vec<Value<'a>>,
+    seen: &mut HashSet<(u8, usize)>,
+) {
+    if !seen.insert((3, Rc::as_ptr(c) as usize)) {
+        return;
+    }
+    match c.as_ref() {
+        CondObj::Leaf(CondLeaf::Obj(o)) => {
+            if seen.insert((2, Rc::as_ptr(o) as usize)) {
+                for (_, v) in &o.props {
+                    out.push(v.clone());
+                }
+            }
+        }
+        CondObj::Leaf(_) => {}
+        CondObj::Branch {
+            then, otherwise, ..
+        } => {
+            collect_cond_obj_values(then, out, seen);
+            collect_cond_obj_values(otherwise, out, seen);
+        }
+    }
+}
+
+fn value_aliases_name_or_row(caller_val: &Value<'_>, param_val: &Value<'_>) -> bool {
+    match (caller_val, param_val) {
+        (Value::Name(cn), Value::Name(pn)) => {
+            cn.root == pn.root && (pn.path.starts_with(&cn.path) || cn.path.starts_with(&pn.path))
+        }
+        (Value::Row(cr), Value::Row(pr)) => cr.bind == pr.bind,
+        (Value::Row(cr), Value::Name(pn)) => pn.root == ops::Root::Bind(cr.bind),
+        (Value::Name(cn), Value::Row(pr)) => cn.root == ops::Root::Bind(pr.bind),
+        (Value::OneOf(alts), _) => alts.iter().any(|a| value_aliases_name_or_row(a, param_val)),
+        (_, Value::OneOf(alts)) => alts
+            .iter()
+            .any(|a| value_aliases_name_or_row(caller_val, a)),
+        _ => false,
+    }
+}
+
+/// If `expr` is a member chain rooted at `this.<field>` (or dynamic `this[k]`),
+/// returns `(class, is_static, outermost_field)` for the given `this_target`.
+fn root_this_field_for_target<'a>(
+    mut expr: &'a Expression<'a>,
+    this_target: Option<(ClassRef<'a>, bool)>,
+) -> Option<(ClassRef<'a>, bool, Option<String>)> {
+    let (class, is_static) = this_target?;
+    let mut saw_member = false;
+    let mut outer_field: Option<String> = None;
+    loop {
+        match strip_parens(expr) {
+            Expression::ThisExpression(_) => {
+                if !saw_member {
+                    return None;
+                }
+                return Some((class, is_static, outer_field));
+            }
+            Expression::StaticMemberExpression(m) => {
+                saw_member = true;
+                outer_field = Some(m.property.name.as_str().to_owned());
+                expr = &m.object;
+            }
+            Expression::PrivateFieldExpression(m) => {
+                saw_member = true;
+                outer_field = Some(format!("#{}", m.field.name));
+                expr = &m.object;
+            }
+            Expression::ComputedMemberExpression(m) => {
+                saw_member = true;
+                outer_field = match strip_parens(&m.expression) {
+                    Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                    _ => None,
+                };
+                expr = &m.object;
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    saw_member = true;
+                    outer_field = Some(m.property.name.as_str().to_owned());
+                    expr = &m.object;
+                }
+                ChainElement::PrivateFieldExpression(m) => {
+                    saw_member = true;
+                    outer_field = Some(format!("#{}", m.field.name));
+                    expr = &m.object;
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    saw_member = true;
+                    outer_field = match strip_parens(&m.expression) {
+                        Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                        _ => None,
+                    };
+                    expr = &m.object;
+                }
+                ChainElement::TSNonNullExpression(t) => expr = &t.expression,
+                ChainElement::CallExpression(_) => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
 /// The root identifier of a member chain (`a.b[0].c` -> `a`), if any.
 fn root_identifier<'a>(mut expr: &'a Expression<'a>) -> Option<&'a IdentifierReference<'a>> {
     loop {
@@ -2375,6 +3940,13 @@ fn root_identifier<'a>(mut expr: &'a Expression<'a>) -> Option<&'a IdentifierRef
             Expression::StaticMemberExpression(m) => expr = &m.object,
             Expression::ComputedMemberExpression(m) => expr = &m.object,
             Expression::PrivateFieldExpression(m) => expr = &m.object,
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => expr = &m.object,
+                ChainElement::ComputedMemberExpression(m) => expr = &m.object,
+                ChainElement::PrivateFieldExpression(m) => expr = &m.object,
+                ChainElement::TSNonNullExpression(t) => expr = &t.expression,
+                ChainElement::CallExpression(_) => return None,
+            },
             _ => return None,
         }
     }
