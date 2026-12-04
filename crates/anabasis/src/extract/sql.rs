@@ -53,18 +53,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match class {
             RawStatement::Harmless => {}
             RawStatement::KeyLock(key) => {
-                if self.txs.is_empty() {
-                    self.uncover(
-                        span,
-                        "a lock taken outside any transaction is released when its statement ends: left out",
-                    );
-                    return;
-                }
                 if !self.handle_ok(h) {
                     self.uncover(
                         span,
                         "an advisory lock taken outside the transaction around it: not modeled",
                     );
+                    return;
+                }
+                if self.txs.is_empty() {
+                    if key.is_some() && !self.p.database.may_change(text) {
+                        self.uncover_exact(
+                            span,
+                            "a lock taken outside any transaction is released when its statement ends: left out",
+                        );
+                    } else {
+                        self.uncover(
+                            span,
+                            "an advisory lock statement outside any transaction that the extractor cannot prove side-effect-free: not modeled",
+                        );
+                    }
                     return;
                 }
                 let key = match key {
@@ -94,18 +101,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     );
                     return;
                 };
-                if self.txs.is_empty() {
-                    self.uncover(
-                        span,
-                        "a lock taken outside any transaction is released when its statement ends: left out",
-                    );
-                    return;
-                }
                 if !self.handle_ok(h) {
                     self.uncover(
                         span,
                         "a row lock taken outside the transaction around it: not modeled",
                     );
+                    return;
+                }
+                if self.txs.is_empty() {
+                    if !self.p.database.may_change(text) {
+                        self.uncover_exact(
+                            span,
+                            "a lock taken outside any transaction is released when its statement ends: left out",
+                        );
+                    } else {
+                        self.uncover(
+                            span,
+                            "a row lock statement outside any transaction that the extractor cannot prove side-effect-free: not modeled",
+                        );
+                    }
                     return;
                 }
                 let value = params.get(param.wrapping_sub(1)).and_then(name_of);

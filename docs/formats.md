@@ -11,13 +11,13 @@ format; its value is the format's version.
 
 | Format | Printed by | Field | Version |
 |---|---|---|---|
-| IR | `anabasis extract` | `ir` | 17 |
-| check report | `anabasis check --format json` | `check` | 11 |
+| IR | `anabasis extract` | `ir` | 18 |
+| check report | `anabasis check --format json` | `check` | 12 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
 | watch line | `anabasis watch --format json`, one per check | `watch` | 4 |
 | mutate report | `anabasis mutate --format json` | `mutate` | 1 |
 
-The IR's fields and its history (v0 to v17) are in [`ir.md`](ir.md). A
+The IR's fields and its history (v0 to v18) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.
 `tests/formats.rs` (and `tests/mutate_format.rs` for `mutate`) runs the
 binary and checks each field against this table, so a bump that skips the

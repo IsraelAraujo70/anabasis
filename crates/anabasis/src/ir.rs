@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1914,13 +1914,42 @@ mod ordered_map {
 }
 
 /// Code that touches a tracked entity in a way the IR does not model
-/// exactly. Each entry either sits behind an "any status" operation in the
-/// IR or is not in the model at all; the report must show it either way.
+/// completely, or leaves out. Each entry either sits behind an "any status"
+/// operation in the IR, is not in the model at all, or is omitted because
+/// leaving it out matches database runtime semantics (`exact: true`); the
+/// report must show it either way.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Uncovered {
     pub at: Loc,
     pub why: String,
+    /// Leaving this construct out of the IR matches database runtime semantics
+    /// (for example, a pure single-statement transaction-scoped lock taken on
+    /// the plain client outside any transaction is released when its statement
+    /// ends). Absent (`false`) by default: conservative, non-exact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
+}
+
+impl Uncovered {
+    /// A non-exact uncovered entry (conservative default).
+    pub fn new(at: Loc, why: impl Into<String>) -> Self {
+        Self {
+            at,
+            why: why.into(),
+            exact: false,
+        }
+    }
+
+    /// An uncovered entry whose omission from the IR matches database runtime
+    /// semantics exactly.
+    pub fn exact(at: Loc, why: impl Into<String>) -> Self {
+        Self {
+            at,
+            why: why.into(),
+            exact: true,
+        }
+    }
 }
 
 /// `file:line:column`, relative to the project root, 1-based. The column

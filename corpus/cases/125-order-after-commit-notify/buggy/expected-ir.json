@@ -1,5 +1,5 @@
 {
-  "ir": 17,
+  "ir": 18,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "PENDING", "terminal": ["SHIPPED", "CANCELLED"], "generated": ["id"],

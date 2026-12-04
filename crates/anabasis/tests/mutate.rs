@@ -1212,14 +1212,15 @@ fn pinned_report_22_order_uuidv7_fixed() {
         .map(|o| (o.id, o.status))
         .collect();
     // Unwrapping `$transaction` around `FOR UPDATE` leaves the lock outside any
-    // transaction; the extractor records that as `uncovered`, so `mutate` gives
-    // those two mutants `NotModeled` rather than `Killed`.
+    // transaction; the extractor marks that omission `exact: true` because
+    // Postgres releases the lock when the statement ends, so `mutate` gives
+    // those two mutants real verdicts (`Killed`, #164).
     assert_eq!(
         got,
         vec![
             (
                 "unwrap-transaction@src/orders/orders.service.ts:16:12".into(),
-                Status::NotModeled
+                Status::Killed
             ),
             (
                 "drop-row-lock@src/orders/orders.service.ts:17:7".into(),
@@ -1231,7 +1232,7 @@ fn pinned_report_22_order_uuidv7_fixed() {
             ),
             (
                 "unwrap-transaction@src/orders/orders.service.ts:28:12".into(),
-                Status::NotModeled
+                Status::Killed
             ),
             (
                 "drop-row-lock@src/orders/orders.service.ts:29:7".into(),

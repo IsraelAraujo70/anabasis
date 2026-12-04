@@ -528,7 +528,7 @@ fn mark(
 ) {
     let mut name = name.join(" ");
     // As in the baseline: a finding at code the extractor cannot follow.
-    if at.is_some_and(|at| report.uncovered.iter().any(|u| &u.at == at)) {
+    if at.is_some_and(|at| report.uncovered.iter().any(|u| !u.exact && &u.at == at)) {
         name.push_str(" opaque");
     }
     result["partialFingerprints"] = json!({ FINGERPRINT: name });

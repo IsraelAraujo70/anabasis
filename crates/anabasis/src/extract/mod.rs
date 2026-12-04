@@ -551,10 +551,8 @@ fn extract_once<'a>(
                 }
             }
             for at in unread {
-                ex.uncovered.insert(Uncovered {
-                    at,
-                    why: generic::UNREAD.to_owned(),
-                });
+                ex.uncovered
+                    .insert(Uncovered::new(at, generic::UNREAD.to_owned()));
             }
         }
     }
@@ -1061,13 +1059,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 keys,
             });
             if field.optional {
-                self.uncovered.insert(Uncovered {
-                    at: loc(field.at),
-                    why: format!(
+                self.uncovered.insert(Uncovered::new(
+                    loc(field.at),
+                    format!(
                         "{}.{} is optional: a NULL status is not one of the modeled states",
                         ent.name, field.name
                     ),
-                });
+                ));
             }
         }
         out
@@ -1430,10 +1428,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 at: decl.at,
             }),
             _ => {
-                self.uncovered.insert(Uncovered {
-                    at: decl.at,
-                    why: "a consumer whose message is not a plain first parameter: it stays free, any message may reach it".into(),
-                });
+                self.uncovered.insert(Uncovered::new(
+                    decl.at,
+                    "a consumer whose message is not a plain first parameter: it stays free, any message may reach it",
+                ));
                 None
             }
         }
@@ -1511,26 +1509,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .find(|f| self.p.schema.model(&f.ty).is_some());
             if let Some(f) = related {
                 written.insert(model.clone());
-                self.uncovered.insert(Uncovered {
-                    at: Loc {
+                self.uncovered.insert(Uncovered::new(
+                    Loc {
                         file: rel.clone(),
                         line: f.at.line,
                         column: f.at.column,
                     },
-                    why: format!(
+                    format!(
                         "{model}, whose rows an insert that skips duplicates marks, is related to another model: a cascade or a nested write may remove a marker, so it is not trusted and dedupes nothing"
                     ),
-                });
+                ));
             }
         }
         for (model, at) in &self.untracked_writes {
             if written.contains(model) {
-                self.uncovered.insert(Uncovered {
-                    at: at.clone(),
-                    why: format!(
+                self.uncovered.insert(Uncovered::new(
+                    at.clone(),
+                    format!(
                         "a write of {model}, whose rows an insert that skips duplicates marks: the marker is not trusted, it dedupes nothing"
                     ),
-                });
+                ));
             }
         }
         for p in processes.iter_mut() {
@@ -1589,10 +1587,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 outcome,
             }),
             _ => {
-                self.uncovered.insert(Uncovered {
-                    at: link.at.clone(),
-                    why: "a callback whose row or outcome is not a plain parameter of the method: what it says stays any value".into(),
-                });
+                self.uncovered.insert(Uncovered::new(
+                    link.at.clone(),
+                    "a callback whose row or outcome is not a plain parameter of the method: what it says stays any value",
+                ));
                 None
             }
         }
@@ -1608,10 +1606,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .map(|(link, _)| link.at.clone())
             .collect();
         for at in unused {
-            self.uncovered.insert(Uncovered {
+            self.uncovered.insert(Uncovered::new(
                 at,
-                why: "`callback` names a method that is not an entry point: nothing hears from the provider there".into(),
-            });
+                "`callback` names a method that is not an entry point: nothing hears from the provider there",
+            ));
         }
     }
 
@@ -1676,10 +1674,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     pub(crate) fn uncover(&mut self, span: Span, why: impl Into<String>) {
         let at = self.loc(span);
-        self.uncovered.insert(Uncovered {
-            at,
-            why: why.into(),
-        });
+        self.uncovered.insert(Uncovered::new(at, why));
+    }
+
+    /// Records an uncovered entry whose omission from the IR matches database
+    /// runtime semantics exactly (`exact: true`).
+    pub(crate) fn uncover_exact(&mut self, span: Span, why: impl Into<String>) {
+        let at = self.loc(span);
+        self.uncovered.insert(Uncovered::exact(at, why));
     }
 
     /// Anything may happen to `entity` here.
@@ -1894,12 +1896,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         out.push(table);
                     } else {
                         let at = self.p.loc(file, id.span.start);
-                        self.uncovered.insert(Uncovered {
+                        self.uncovered.insert(Uncovered::new(
                             at,
-                            why: format!(
+                            format!(
                                 "{name} looks like a transition table, but the extractor cannot read it, so follows-transition-table cannot use it"
                             ),
-                        });
+                        ));
                     }
                 }
             }

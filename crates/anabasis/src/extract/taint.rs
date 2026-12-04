@@ -882,13 +882,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     text.split('(').next().unwrap_or(text).trim().to_owned();
                                 let name = super::interp::key_name(&prop.key).unwrap_or_default();
                                 let at = self.p.loc(file, value.span().start);
-                                self.uncovered.insert(Uncovered {
+                                self.uncovered.insert(Uncovered::new(
                                     at,
-                                    why: format!(
+                                    format!(
                                         "the `{label}` field {}.{name} reaches the database, but v1 does not treat it as an entry point: not in the model",
                                         cref.name()
                                     ),
-                                });
+                                ));
                             }
                         }
                     }
@@ -930,13 +930,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // instance of its own class only.
                     if self.counted_calls(f.key()).is_some() || self.scan_func(&f, false) {
                         let at = self.p.loc(file, super::method_start(self.p, file, m));
-                        self.uncovered.insert(Uncovered {
+                        self.uncovered.insert(Uncovered::new(
                             at,
-                            why: format!(
+                            format!(
                                 "{what} {}.{name} reaches the database, but v1 does not treat it as an entry point: not in the model",
                                 cref.name()
                             ),
-                        });
+                        ));
                     }
                 }
             }
@@ -986,10 +986,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 scan.visit_statement(stmt);
                 if scan.found {
                     let at = self.p.loc(file, stmt.span().start);
-                    self.uncovered.insert(Uncovered {
+                    self.uncovered.insert(Uncovered::new(
                         at,
-                        why: "module-level code reaches the database when the module loads: not in the model".into(),
-                    });
+                        "module-level code reaches the database when the module loads: not in the model",
+                    ));
                 }
             }
             self.frames.pop();
@@ -1043,7 +1043,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 };
                 let at = self.p.loc(file, site.span.start);
-                self.uncovered.insert(Uncovered { at, why });
+                self.uncovered.insert(Uncovered::new(at, why));
             }
         }
     }

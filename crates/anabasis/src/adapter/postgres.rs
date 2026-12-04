@@ -269,24 +269,29 @@ fn is_locking_select(tokens: &[Token]) -> bool {
 
 fn advisory(tokens: &[Token]) -> Option<RawStatement> {
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
-    let func = tokens.iter().find_map(|t| match t {
-        Token::Word(w)
-            if w.to_ascii_lowercase().starts_with("pg_")
-                && w.to_ascii_lowercase().contains("advisory") =>
-        {
-            Some(w.to_ascii_lowercase())
+    let mut saw_xact = false;
+    for t in tokens {
+        let Token::Word(w) = t else {
+            continue;
+        };
+        let lower = w.to_ascii_lowercase();
+        if lower.starts_with("pg_") && lower.contains("advisory") {
+            if lower != "pg_advisory_xact_lock" {
+                return Some(RawStatement::OtherLock(
+                    "an advisory lock other than `pg_advisory_xact_lock` (session, shared or try variant): left out",
+                ));
+            }
+            saw_xact = true;
         }
-        _ => None,
-    })?;
-    if func != "pg_advisory_xact_lock" {
-        return Some(RawStatement::OtherLock(
-            "an advisory lock other than `pg_advisory_xact_lock` (session, shared or try variant): left out",
-        ));
     }
+    if !saw_xact {
+        return None;
+    }
+    let func = "pg_advisory_xact_lock";
     // Exactly `SELECT pg_advisory_xact_lock( <key> )`, optionally aliased.
     if !(tokens.len() >= 4
         && word(&tokens[0], "select")
-        && word(&tokens[1], &func)
+        && word(&tokens[1], func)
         && tokens[2] == Token::Punct('('))
     {
         return Some(RawStatement::KeyLock(None));
@@ -354,7 +359,10 @@ fn row_lock(tokens: &[Token], for_at: usize) -> Option<RawStatement> {
     let lock = &tokens[for_at..];
     let plain = matches!(lock, [f, u] if word(f, "for") && word(u, "update"));
     let no_key = matches!(lock, [f, n, k, u] if word(f, "for") && word(n, "no") && word(k, "key") && word(u, "update"));
-    if !(plain || no_key) || !word(tokens.first()?, "select") {
+    if !(plain || no_key)
+        || !word(tokens.first()?, "select")
+        || tokens[..for_at].contains(&Token::Punct(';'))
+    {
         return None;
     }
     let from = tokens.iter().position(|t| word(t, "from"))?;
@@ -532,6 +540,20 @@ mod tests {
             classify("SELECT pg_advisory_lock($1)", &tables()),
             RawStatement::OtherLock(_)
         ));
+        assert!(matches!(
+            classify(
+                "SELECT pg_advisory_xact_lock(1), pg_advisory_lock($1)",
+                &tables()
+            ),
+            RawStatement::OtherLock(_)
+        ));
+        assert!(matches!(
+            classify(
+                "SELECT pg_advisory_xact_lock(pg_advisory_lock($1))",
+                &tables()
+            ),
+            RawStatement::OtherLock(_)
+        ));
     }
 
     #[test]
@@ -557,6 +579,13 @@ mod tests {
         assert!(matches!(
             classify(
                 r#"SELECT id FROM "Order" WHERE id = $1 FOR UPDATE SKIP LOCKED"#,
+                &tables()
+            ),
+            RawStatement::OtherLock(_)
+        ));
+        assert!(matches!(
+            classify(
+                r#"SELECT 1; BEGIN; SELECT id FROM "Order" WHERE id = $1 FOR UPDATE"#,
                 &tables()
             ),
             RawStatement::OtherLock(_)
