@@ -54,12 +54,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     (Some(k), v)
                                 }
                                 _ => {
+                                    let key_has_arg = self.has_summary_arg(&key_val);
                                     let v = match &value {
-                                        Value::Mutable(id) => self.mutable_member(*id, None),
-                                        other if self.value_reaches_db(other) => {
+                                        Value::Mutable(id) => {
+                                            let m = self.mutable_member(*id, None);
+                                            if key_has_arg && let Value::Mutable(mid) = m {
+                                                self.taint_summary_arg_mutable(mid);
+                                            }
+                                            m
+                                        }
+                                        other if self.value_reaches_db_or_class(other) => {
                                             Value::Reaching(Rc::new(vec![other.clone()]))
                                         }
-                                        other => self.dynamic_prop_fallback(other),
+                                        other => {
+                                            let fallback = self.dynamic_prop_fallback(other);
+                                            if key_has_arg && matches!(fallback, Value::Unknown) {
+                                                Value::SummaryArg
+                                            } else {
+                                                fallback
+                                            }
+                                        }
                                     };
                                     (None, v)
                                 }
@@ -79,13 +93,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .collect();
                     let rest_value = match (&value, taken) {
                         (Value::Undefined | Value::Null, _) => Value::Unknown,
+                        (Value::SummaryArg, _) => Value::SummaryArg,
                         (Value::Object(o), Some(taken)) => {
                             Value::Object(Rc::new(o.without(&taken)))
                         }
-                        (_, _) if self.value_reaches_db(&value) => {
+                        (_, _) if self.value_reaches_db_or_class(&value) => {
                             Value::Reaching(Rc::new(vec![value.clone()]))
                         }
                         (Value::Mutable(id), _) => Value::Mutable(*id),
+                        (_, _) if self.has_summary_arg(&value) => Value::SummaryArg,
                         (_, Some(taken)) => Value::Object(Rc::new(Obj {
                             opaque: true,
                             absent: taken,
@@ -102,12 +118,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let Some(element) = element else { continue };
                     let sub = match &value {
                         Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
+                        Value::SummaryArg => Value::SummaryArg,
                         reaching @ Value::Reaching(_) => reaching.clone(),
                         Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
                         Value::OneOf(alts) => self.unsure(alts),
-                        other if self.value_reaches_db(other) => {
+                        other if self.value_reaches_db_or_class(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
+                        other if self.has_summary_arg(other) => Value::SummaryArg,
                         _ => Value::Unknown,
                     };
                     self.bind_pattern(element, sub);
@@ -119,10 +137,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 items.iter().skip(p.elements.len()).cloned().collect();
                             Value::Array(Rc::new(tail))
                         }
+                        Value::SummaryArg => Value::SummaryArg,
                         Value::Mutable(id) => self.mutable_member(*id, None),
-                        other if self.value_reaches_db(other) => {
+                        other if self.value_reaches_db_or_class(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
+                        other if self.has_summary_arg(other) => Value::SummaryArg,
                         _ => Value::Unknown,
                     };
                     self.bind_pattern(&rest.argument, rest_val);
@@ -195,16 +215,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             None => {
                                 let mut alts = alts;
                                 alts.push(taken);
-                                if alts.iter().any(|a| self.value_reaches_db(a)) {
+                                if alts.iter().any(|a| self.value_reaches_db_or_class(a)) {
                                     Value::Reaching(Rc::new(alts))
+                                } else if alts.iter().any(|a| self.has_summary_arg(a)) {
+                                    Value::SummaryArg
                                 } else {
                                     Value::Unknown
                                 }
                             }
                         }
                     }
-                    other if self.value_reaches_db(&taken) => self.merge(taken, other),
-                    other => self.merge_mutables(&taken, &other).unwrap_or(other),
+                    other if self.value_reaches_db_or_class(&taken) => self.merge(taken, other),
+                    other => {
+                        let has_arg = self.has_summary_arg(&taken) || self.has_summary_arg(&other);
+                        if let Some(m) = self.merge_mutables(&taken, &other) {
+                            if has_arg && let Value::Mutable(id) = m {
+                                self.taint_summary_arg_mutable(id);
+                            }
+                            m
+                        } else if has_arg {
+                            Value::SummaryArg
+                        } else {
+                            other
+                        }
+                    }
                 }
             }
         }
@@ -219,7 +253,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// Masks `value` as unknown, keeping it as `Reaching` if it may reach the database.
     pub(super) fn reaching_or_unknown(&mut self, value: Value<'a>) -> Value<'a> {
-        if self.value_reaches_db(&value) {
+        if self.value_reaches_db_or_class(&value) {
             Value::Reaching(Rc::new(vec![value]))
         } else {
             Value::Unknown
@@ -235,8 +269,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         value: Value<'a>,
     ) -> Value<'a> {
         if self.is_mutated(file, symbol) {
-            if self.value_reaches_db(&value) || self.assigned_values_reach_db(file, symbol) {
+            if self.value_reaches_db_or_class(&value) || self.assigned_values_reach_db(file, symbol)
+            {
                 return Value::Reaching(Rc::new(vec![value]));
+            }
+            if self.has_summary_arg(&value) {
+                return Value::SummaryArg;
             }
             return Value::Unknown;
         }
@@ -258,12 +296,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => false,
         };
         if unstable {
-            if self.value_reaches_db(&value) {
+            if self.value_reaches_db_or_class(&value) {
                 return Value::Reaching(Rc::new(vec![value]));
             }
             let id = self.fresh_mutable(file, symbol);
             if self.value_has_sql(&value) {
                 self.process_db.sql_containers.insert(id);
+            }
+            if self.has_summary_arg(&value) {
+                self.taint_summary_arg_mutable(id);
             }
             self.link_nested_mutables(id, &value);
             return Value::Mutable(id);
@@ -332,14 +373,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
             many => {
                 let merged = self.fresh_id();
                 let mut any_sql = false;
+                let mut any_summary_arg = false;
                 for &child in many {
                     if self.process_db.sql_containers.contains(&child) {
                         any_sql = true;
+                    }
+                    if self.summary_arg_containers.contains(&child) {
+                        any_summary_arg = true;
                     }
                     self.link_mutable_pair(merged, child);
                 }
                 if any_sql {
                     self.process_db.sql_containers.insert(merged);
+                }
+                if any_summary_arg {
+                    self.taint_summary_arg_mutable(merged);
                 }
                 Some(Value::Mutable(merged))
             }
@@ -451,14 +499,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let mut named_keys: Vec<String> = Vec::new();
                 let mut dynamic_source = false;
                 for src in &args[1..] {
-                    if !self.value_reaches_db(src) {
+                    if !self.value_reaches_db_or_class(src) {
                         continue;
                     }
                     match src {
                         Value::Object(o) if !o.opaque => {
                             let props = o.props.clone();
                             for (k, v) in props {
-                                if self.value_reaches_db(&v) {
+                                if self.value_reaches_db_or_class(&v) {
                                     named_keys.push(k);
                                 }
                             }
@@ -547,8 +595,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 for (i, arg) in args.iter().enumerate() {
                     if matches!(arg, Value::Instance(_) | Value::Class(_) | Value::OneOf(_)) {
                         self.taint_target_object(arg, None);
-                    } else if matches!(arg, Value::Unknown | Value::Name(_) | Value::Row(_))
-                        && let Some(arg_expr) = arg_nodes.get(i).and_then(Argument::as_expression)
+                    } else if matches!(
+                        arg,
+                        Value::Unknown | Value::SummaryArg | Value::Name(_) | Value::Row(_)
+                    ) && let Some(arg_expr) =
+                        arg_nodes.get(i).and_then(Argument::as_expression)
                     {
                         self.taint_expr_target(arg_expr, arg, db_arg, span);
                     }
@@ -626,7 +677,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.process_db.written_any_prop = true;
                 }
             },
-            Value::Unknown | Value::Name(_) | Value::Row(_) => match keys {
+            Value::Unknown | Value::SummaryArg | Value::Name(_) | Value::Row(_) => match keys {
                 Some(ks) => {
                     for k in ks {
                         self.process_db.written_props.insert(k.clone());
@@ -760,12 +811,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         (Some(k), v)
                     }
                     _ => {
+                        let key_has_arg = self.has_summary_arg(&key);
                         let v = match &obj {
-                            Value::Mutable(id) => self.mutable_member(*id, None),
-                            other if self.value_reaches_db(other) => {
+                            Value::Mutable(id) => {
+                                let m = self.mutable_member(*id, None);
+                                if key_has_arg && let Value::Mutable(mid) = m {
+                                    self.taint_summary_arg_mutable(mid);
+                                }
+                                m
+                            }
+                            other if self.value_reaches_db_or_class(other) => {
                                 Value::Reaching(Rc::new(vec![other.clone()]))
                             }
-                            other => self.dynamic_prop_fallback(other),
+                            other => {
+                                let fallback = self.dynamic_prop_fallback(other);
+                                if key_has_arg && matches!(fallback, Value::Unknown) {
+                                    Value::SummaryArg
+                                } else {
+                                    fallback
+                                }
+                            }
                         };
                         (None, v)
                     }
@@ -788,10 +853,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
     /// Whether `rhs` being assigned may reach the DB, including a NestJS class
-    /// value whose methods/fields reach the DB (`box.C = class { ... }`, #73 R2 #7a).
+    /// value (directly or in a container) whose methods/fields reach the DB
+    /// (`box.C = class { ... }`, #73 R2 #7a, #131).
     fn rhs_reaches_db(&mut self, rhs: &Value<'a>) -> bool {
-        self.value_reaches_db(rhs)
-            || matches!(rhs, Value::Class(c) if self.class_reaches_db(*c, *c, false))
+        self.value_reaches_db_or_class(rhs)
     }
     /// Walks an assignment target so DB-reaching values (and untainted
     /// `Value::Mutable` aliases) written to locals, object properties, array
@@ -867,8 +932,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             if let Some(init) = &p.init {
                                 sub = self.with_default(sub, init);
                             }
-                            if self.value_reaches_db(&sub) {
+                            if self.rhs_reaches_db(&sub) {
                                 self.record_binding_db_write(&p.binding, &sub, span);
+                            } else {
+                                self.record_binding_mutable_write(&p.binding, &sub);
                             }
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
@@ -893,14 +960,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                             (Some(k), v)
                                         }
                                         _ => {
+                                            let key_has_arg = self.has_summary_arg(&key_val);
                                             let v = match rhs {
                                                 Value::Mutable(id) => {
-                                                    self.mutable_member(*id, None)
+                                                    let m = self.mutable_member(*id, None);
+                                                    if key_has_arg && let Value::Mutable(mid) = m {
+                                                        self.taint_summary_arg_mutable(mid);
+                                                    }
+                                                    m
                                                 }
-                                                other if self.value_reaches_db(other) => {
+                                                other if self.value_reaches_db_or_class(other) => {
                                                     Value::Reaching(Rc::new(vec![other.clone()]))
                                                 }
-                                                other => self.dynamic_prop_fallback(other),
+                                                other => {
+                                                    let fallback =
+                                                        self.dynamic_prop_fallback(other);
+                                                    if key_has_arg
+                                                        && matches!(fallback, Value::Unknown)
+                                                    {
+                                                        Value::SummaryArg
+                                                    } else {
+                                                        fallback
+                                                    }
+                                                }
                                             };
                                             (None, v)
                                         }
@@ -922,12 +1004,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let Some(elem) = elem else { continue };
                     let sub = match rhs {
                         Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
+                        Value::SummaryArg => Value::SummaryArg,
                         reaching @ Value::Reaching(_) => reaching.clone(),
                         Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
                         Value::OneOf(alts) => self.unsure(alts),
-                        other if self.value_reaches_db(other) => {
+                        other if self.value_reaches_db_or_class(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
+                        other if self.has_summary_arg(other) => Value::SummaryArg,
                         _ => Value::Unknown,
                     };
                     self.assign_maybe_default(elem, sub, span);
@@ -939,10 +1023,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 items.iter().skip(a.elements.len()).cloned().collect();
                             Value::Array(Rc::new(tail))
                         }
+                        Value::SummaryArg => Value::SummaryArg,
                         Value::Mutable(id) => self.mutable_member(*id, None),
-                        other if self.value_reaches_db(other) => {
+                        other if self.value_reaches_db_or_class(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
                         }
+                        other if self.has_summary_arg(other) => Value::SummaryArg,
                         _ => Value::Unknown,
                     };
                     self.assign_target(&rest.target, &rest_val, span);
@@ -1019,7 +1105,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// binding so later writes to the container propagate to that binding (#73 R2 #1).
     fn record_binding_mutable_write(&mut self, id: &IdentifierReference<'a>, rhs: &Value<'a>) {
         let ids = collect_mutable_ids_dedup(std::slice::from_ref(rhs));
-        if ids.is_empty() {
+        let rhs_has_arg = self.has_summary_arg(rhs);
+        if ids.is_empty() && !rhs_has_arg {
             return;
         }
         let file = self.file();
@@ -1029,6 +1116,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let scoping = self.p.files[file].semantic.scoping();
         if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
             let decl = self.declaration_through_barrels(file, id);
+            if rhs_has_arg {
+                self.summary_arg_globals.insert((file, sym));
+                if let Some(d) = decl {
+                    self.summary_arg_globals.insert(d);
+                }
+            }
             for mut_id in ids {
                 let entry = self.mutable_globals.entry(mut_id).or_default();
                 entry.push((file, sym));
@@ -1052,7 +1145,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Some(prev) => self.merge_mutables(&prev, rhs),
             None => self.merge_mutables(rhs, &Value::Unknown),
         };
-        if let Some(val) = merged {
+        let next_val = match merged {
+            Some(val) => {
+                if rhs_has_arg && let Value::Mutable(mid) = val {
+                    self.taint_summary_arg_mutable(mid);
+                }
+                Some(val)
+            }
+            None if rhs_has_arg => Some(Value::SummaryArg),
+            None => None,
+        };
+        if let Some(val) = next_val {
             for frame in self.frames.iter_mut().rev() {
                 if frame.file == file && frame.locals.contains_key(&sym) {
                     frame.locals.insert(sym, val);
@@ -1071,6 +1174,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         prop: Option<&str>,
         rhs: &Value<'a>,
     ) {
+        if self.has_summary_arg(rhs) {
+            match obj {
+                Value::Mutable(lhs_id) => self.taint_summary_arg_mutable(*lhs_id),
+                Value::Instance(_) | Value::Class(_) => match prop {
+                    Some(p) => {
+                        self.summary_arg_fields.insert(p.to_owned());
+                    }
+                    None => self.summary_lost = true,
+                },
+                _ => {}
+            }
+        }
         let ids = collect_mutable_ids_dedup(std::slice::from_ref(rhs));
         if ids.is_empty() {
             return;
@@ -1581,7 +1696,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     })
             })
             .collect();
-        rights.into_iter().any(|e| self.expr_reaches_db(e, false))
+        rights
+            .into_iter()
+            .any(|e| self.expr_reaches_db_or_class(e, false))
     }
     pub(super) fn bind_function_decl(&mut self, f: &'a Function<'a>) {
         let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {

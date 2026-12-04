@@ -67,6 +67,12 @@ pub(crate) struct WriteSet<'a> {
     accessors: HashSet<String>,
     /// An accessor whose name the extractor cannot read.
     dynamic_accessor: bool,
+    /// Method names declared on classes or object literals (including function-valued
+    /// properties): calling one of these on an unknown/argument receiver may run
+    /// project code rather than a built-in prototype method (#131).
+    methods: HashSet<String>,
+    /// A class/object method whose name is computed.
+    dynamic_method: bool,
 }
 
 impl<'a> WriteSet<'a> {
@@ -120,6 +126,12 @@ impl<'a> WriteSet<'a> {
     /// class.
     pub fn writes_field(&self, field: &str) -> bool {
         self.writes(field) || self.any_field || self.fields.contains(field)
+    }
+
+    /// Whether any project class or object literal declares a method (or
+    /// function-valued property) with this name (#131).
+    pub fn defines_method(&self, name: &str) -> bool {
+        self.dynamic_method || self.methods.contains(name)
     }
 }
 
@@ -175,6 +187,15 @@ impl Finder<'_, '_, '_> {
                 self.set.accessors.insert(name);
             }
             None => self.set.dynamic_accessor = true,
+        }
+    }
+
+    fn method_name(&mut self, key: &oxc_ast::ast::PropertyKey<'_>) {
+        match super::interp::key_name(key) {
+            Some(name) => {
+                self.set.methods.insert(name);
+            }
+            None => self.set.dynamic_method = true,
         }
     }
 
@@ -297,6 +318,9 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
     }
 
     fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if it.value.as_ref().is_none_or(|v| !is_plain_primitive_lit(v)) {
+            self.method_name(&it.key);
+        }
         for decorator in &it.decorators {
             self.visit_decorator(decorator);
         }
@@ -306,6 +330,13 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
             self.visit_expression(value);
             self.this_at = outer;
         }
+    }
+
+    fn visit_object_property(&mut self, it: &oxc_ast::ast::ObjectProperty<'a>) {
+        if !is_plain_primitive_lit(&it.value) {
+            self.method_name(&it.key);
+        }
+        walk::walk_object_property(self, it);
     }
 
     fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
@@ -330,6 +361,8 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
     fn visit_object_method_property(&mut self, it: &oxc_ast::ast::ObjectMethodProperty<'a>) {
         if it.kind != oxc_ast::ast::ObjectMethodKind::Method {
             self.accessor(&it.key);
+        } else {
+            self.method_name(&it.key);
         }
         walk::walk_object_method_property(self, it);
     }
@@ -340,10 +373,23 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
             MethodDefinitionKind::Get | MethodDefinitionKind::Set
         ) {
             self.accessor(&it.key);
+        } else if it.kind == MethodDefinitionKind::Method {
+            self.method_name(&it.key);
         }
         let outer = self.constructor;
         if it.kind == MethodDefinitionKind::Constructor {
             self.constructor = std::ptr::from_ref(&*it.value) as usize;
+            for param in &it.value.params.items {
+                if (param.accessibility.is_some() || param.readonly)
+                    && param
+                        .initializer
+                        .as_ref()
+                        .is_none_or(|v| !is_plain_primitive_lit(v))
+                    && let Some(id) = param.pattern.get_binding_identifier()
+                {
+                    self.set.methods.insert(id.name.as_str().to_owned());
+                }
+            }
         }
         walk::walk_method_definition(self, it);
         self.constructor = outer;
@@ -454,6 +500,20 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
         }
         walk::walk_member_expression(self, it);
     }
+}
+
+/// Whether `e` is a plain primitive literal (never a function or callable).
+fn is_plain_primitive_lit(e: &Expression<'_>) -> bool {
+    matches!(
+        e.get_inner_expression(),
+        Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::TemplateLiteral(_)
+    )
 }
 
 /// Whether `this` is one of the arguments.

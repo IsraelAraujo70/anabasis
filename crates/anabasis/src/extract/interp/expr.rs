@@ -58,7 +58,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             Value::Array(inner) => items.extend(inner.iter().cloned()),
                             other => {
                                 known = false;
-                                if self.value_reaches_db(&other) {
+                                if self.value_reaches_db_or_class(&other) {
                                     reaching.push(other);
                                 } else {
                                     unknown_spreads.push(other);
@@ -78,14 +78,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Array(Rc::new(items))
                 } else {
                     for item in &items {
-                        if self.value_reaches_db(item) {
+                        if self.value_reaches_db_or_class(item) {
                             reaching.push(item.clone());
                         }
                     }
                     if !reaching.is_empty() {
                         Value::Reaching(Rc::new(reaching))
                     } else if let Some(m) = self.merge_mutables_slice(&items, &unknown_spreads) {
+                        if !self.summarizing.is_empty()
+                            && (items.iter().any(|i| self.has_summary_arg(i))
+                                || unknown_spreads.iter().any(|u| self.has_summary_arg(u)))
+                            && let Value::Mutable(id) = m
+                        {
+                            self.taint_summary_arg_mutable(id);
+                        }
                         m
+                    } else if items.iter().any(|i| self.has_summary_arg(i))
+                        || unknown_spreads.iter().any(|u| self.has_summary_arg(u))
+                    {
+                        Value::SummaryArg
                     } else {
                         Value::Unknown
                     }
@@ -99,6 +110,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::NewExpression(n) => self.eval_new(n),
             Expression::AwaitExpression(a) => {
                 if self.pure > 0 {
+                    if !self.summarizing.is_empty()
+                        && self.expr_reaches_db_or_class(&a.argument, false)
+                    {
+                        return Value::Reaching(Rc::new(Vec::new()));
+                    }
                     return Value::Unknown;
                 }
                 let prev_ran_async = std::mem::replace(&mut self.ran_async, false);
@@ -151,24 +167,38 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     UnaryOperator::LogicalNot => match v {
                         Value::Bool(b) => Value::Bool(!b),
                         Value::AmbientCtx(_) => Value::Bool(false),
+                        ref other if self.has_summary_arg(other) => Value::SummaryArg,
                         v => Value::Cond(self.to_cond(&v).not()),
                     },
                     UnaryOperator::Void => Value::Undefined,
                     UnaryOperator::UnaryNegation => match v {
                         Value::Num(n) => Value::Num(-n),
                         Value::Time(t) => Value::Time(Rc::new(TimeLin::constant(0).plus(&t, -1))),
+                        ref other if self.has_summary_arg(other) => Value::SummaryArg,
                         _ => Value::Unknown,
                     },
                     UnaryOperator::UnaryPlus => match v {
                         v @ Value::Num(_) => v,
                         Value::Time(t) => Value::Time(Rc::new(t.number())),
+                        ref other if self.has_summary_arg(other) => Value::SummaryArg,
                         _ => Value::Unknown,
                     },
-                    _ => Value::Unknown,
+                    _ => {
+                        if self.has_summary_arg(&v) {
+                            Value::SummaryArg
+                        } else {
+                            Value::Unknown
+                        }
+                    }
                 }
             }
             Expression::AssignmentExpression(a) => {
                 if self.pure > 0 {
+                    if !self.summarizing.is_empty()
+                        && self.expr_reaches_db_or_class(&a.right, false)
+                    {
+                        return Value::Reaching(Rc::new(Vec::new()));
+                    }
                     return Value::Unknown;
                 }
                 if a.operator.is_logical() {
@@ -183,17 +213,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let site = self.site(a.span);
                     self.emit_branch(ICond::Opaque, site, then);
                     let mut alts = Vec::new();
-                    if self.value_reaches_db(&lhs) {
+                    if self.value_reaches_db_or_class(&lhs) {
                         alts.push(lhs.clone());
                     }
-                    if self.value_reaches_db(&rhs) {
+                    if self.value_reaches_db_or_class(&rhs) {
                         alts.push(rhs.clone());
                     }
                     if !alts.is_empty() {
                         return Value::Reaching(Rc::new(alts));
                     }
                     if let Some(m) = self.merge_mutables(&lhs, &rhs) {
+                        if (self.has_summary_arg(&lhs) || self.has_summary_arg(&rhs))
+                            && let Value::Mutable(id) = m
+                        {
+                            self.summary_arg_containers.insert(id);
+                        }
                         return m;
+                    }
+                    if self.has_summary_arg(&lhs) || self.has_summary_arg(&rhs) {
+                        return Value::SummaryArg;
                     }
                     return Value::Unknown;
                 }
@@ -229,12 +267,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             {
                 Value::Reaching(Rc::new(Vec::new()))
             }
+            Expression::ImportExpression(imp) => {
+                self.eval(&imp.source);
+                if !self.summarizing.is_empty() {
+                    self.summary_lost = true;
+                }
+                Value::Unknown
+            }
             _ => Value::Unknown,
         }
     }
     fn eval_decorator(&mut self, dec: &'a oxc_ast::ast::Decorator<'a>) {
         let v = self.eval(&dec.expression);
-        if self.value_reaches_db(&v) {
+        if self.value_reaches_db_or_class(&v) {
             self.mark_value_sites(&v);
             self.havoc_all(
                 dec.span,
@@ -374,17 +419,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut cond_overflowed = false;
         let mut opaque_db: Vec<Value<'a>> = Vec::new();
         let mut opaque_vals: Vec<Value<'a>> = Vec::new();
+        let mut opaque_has_summary_arg = false;
         let mut has_accessor = false;
         for prop in &o.properties {
             match prop {
                 ObjectPropertyKind::ObjectProperty(p) => {
+                    let mut computed_key_arg = false;
                     let key = match &p.key {
                         PropertyKey::StaticIdentifier(_)
                         | PropertyKey::StaticStringLiteral(_)
                         | PropertyKey::StaticNumericLiteral(_) => key_name(&p.key),
                         other => other.as_expression().and_then(|k| match self.eval(k) {
                             Value::Str(s) => Some(s),
-                            _ => None,
+                            other_k => {
+                                if self.has_summary_arg(&other_k) {
+                                    computed_key_arg = true;
+                                }
+                                None
+                            }
                         }),
                     };
                     let value = self.eval(&p.value);
@@ -400,7 +452,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         _ if proto => {
                             self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                             obj.opaque = true;
-                            if self.value_reaches_db(&value) {
+                            if self.has_summary_arg(&value) {
+                                opaque_has_summary_arg = true;
+                            }
+                            if self.value_reaches_db_or_class(&value) {
                                 opaque_db.push(value.clone());
                             } else {
                                 opaque_vals.push(value.clone());
@@ -426,13 +481,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         None => {
                             self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
-                            if self.value_reaches_db(&value) {
+                            if computed_key_arg || self.has_summary_arg(&value) {
+                                opaque_has_summary_arg = true;
+                            }
+                            if self.value_reaches_db_or_class(&value) {
                                 opaque_db.push(value);
                             } else {
                                 opaque_vals.push(value);
                             }
                             for (_, v) in obj.props.drain(..) {
-                                if self.value_reaches_db(&v) {
+                                if self.has_summary_arg(&v) {
+                                    opaque_has_summary_arg = true;
+                                }
+                                if self.value_reaches_db_or_class(&v) {
                                     opaque_db.push(v);
                                 } else {
                                     opaque_vals.push(v);
@@ -535,7 +596,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     self.apply_closed_spread(&mut obj, closed);
                                 } else {
                                     let ext_val = Value::CondObj(ext);
-                                    if self.value_reaches_db(&ext_val) {
+                                    if self.has_summary_arg(&ext_val) {
+                                        opaque_has_summary_arg = true;
+                                    }
+                                    if self.value_reaches_db_or_class(&ext_val) {
                                         opaque_db.push(ext_val);
                                     } else {
                                         opaque_vals.push(ext_val);
@@ -550,7 +614,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 self.apply_closed_spread(&mut obj, closed);
                             } else {
                                 let ext_val = Value::CondObj(ext);
-                                if self.value_reaches_db(&ext_val) {
+                                if self.has_summary_arg(&ext_val) {
+                                    opaque_has_summary_arg = true;
+                                }
+                                if self.value_reaches_db_or_class(&ext_val) {
                                     opaque_db.push(ext_val);
                                 } else {
                                     opaque_vals.push(ext_val);
@@ -583,7 +650,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     SpreadEval::Value(Value::Undefined | Value::Null | Value::Bool(false)) => {}
                     SpreadEval::Value(other) => {
                         self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
-                        if self.value_reaches_db(&other) {
+                        if self.has_summary_arg(&other) {
+                            opaque_has_summary_arg = true;
+                        }
+                        if self.value_reaches_db_or_class(&other) {
                             opaque_db.push(other);
                         } else {
                             opaque_vals.push(other);
@@ -606,13 +676,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             has_accessor = true;
                         }
                         let f = self.closure(FuncKind::Function(&m.value), false);
-                        if self.value_reaches_db(&f) {
+                        if self.has_summary_arg(&f) {
+                            opaque_has_summary_arg = true;
+                        }
+                        if self.value_reaches_db_or_class(&f) {
                             opaque_db.push(f);
                         } else {
                             opaque_vals.push(f);
                         }
                         for (_, v) in obj.props.drain(..) {
-                            if self.value_reaches_db(&v) {
+                            if self.has_summary_arg(&v) {
+                                opaque_has_summary_arg = true;
+                            }
+                            if self.value_reaches_db_or_class(&v) {
                                 opaque_db.push(v);
                             } else {
                                 opaque_vals.push(v);
@@ -637,11 +713,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if has_accessor {
             // A getter/setter declared before a DB-reaching property (e.g.
             // `{ get run() { return this.d.update(...); }, d: prisma.order }`)
-            // can reach the DB via `this` (#73 R2 #6a).
+            // can reach the DB via `this` (#73 R2 #6a), and one with a
+            // `SummaryArg` property may invoke it via `this` (#131 R2 #7a).
             for (_, v) in &obj.props {
-                if self.value_reaches_db(v) {
+                if self.has_summary_arg(v) {
+                    opaque_has_summary_arg = true;
+                }
+                if self.value_reaches_db_or_class(v) {
                     opaque_db.push(v.clone());
                 }
+            }
+            if !self.summarizing.is_empty() && opaque_has_summary_arg {
+                self.summary_lost = true;
             }
         }
         if !opaque_db.is_empty() {
@@ -650,7 +733,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if self.value_has_sql(&v) {
                     any_sql = true;
                 }
-                if self.value_reaches_db(&v) {
+                if self.value_reaches_db_or_class(&v) {
                     opaque_db.push(v);
                 }
             }
@@ -669,11 +752,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 || prop_vals.iter().any(|v| self.value_has_sql(v));
             let merged_mut = self.merge_mutables_slice(&opaque_vals, &prop_vals);
             if (has_sql || merged_mut.is_some())
-                && prop_vals.iter().any(|v| self.value_reaches_db(v))
+                && prop_vals.iter().any(|v| self.value_reaches_db_or_class(v))
             {
                 let mut reaching: Vec<Value<'a>> = prop_vals
                     .into_iter()
-                    .filter(|v| self.value_reaches_db(v))
+                    .filter(|v| self.value_reaches_db_or_class(v))
                     .collect();
                 if let Some(m) = merged_mut {
                     if has_sql && let Value::Mutable(id) = m {
@@ -694,6 +777,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if has_sql && let Value::Mutable(id) = m {
                     self.process_db.sql_containers.insert(id);
                 }
+                if opaque_has_summary_arg && let Value::Mutable(id) = m {
+                    self.taint_summary_arg_mutable(id);
+                }
                 return m;
             }
             if has_sql {
@@ -702,6 +788,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     params: Vec::new(),
                     dynamic: true,
                 }));
+            }
+            if !self.summarizing.is_empty() && opaque_has_summary_arg {
+                return Value::SummaryArg;
             }
         }
         Value::Object(Rc::new(obj))
@@ -804,6 +893,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let taken = if b { &c.consequent } else { &c.alternate };
                     return self.eval_spread_expr(taken);
                 }
+                let test_has_arg = self.has_summary_arg(&test);
                 let cond = self.to_cond(&test);
                 let mut tv = SpreadEval::Value(Value::Unknown);
                 let then = self.capture(|x| tv = x.eval_spread_expr(&c.consequent));
@@ -819,7 +909,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         otherwise,
                     });
                 }
-                if !has_ops && let (SpreadEval::Value(t_val), SpreadEval::Value(e_val)) = (&tv, &ev)
+                if !test_has_arg
+                    && !has_ops
+                    && let (SpreadEval::Value(t_val), SpreadEval::Value(e_val)) = (&tv, &ev)
                 {
                     if t_val.same(e_val) {
                         return SpreadEval::Value(t_val.clone());
@@ -828,13 +920,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         return SpreadEval::Value(cond_obj);
                     }
                 }
-                if let (Some(a), Some(b)) = (self.as_closed_spread(&tv), self.as_closed_spread(&ev))
+                if !test_has_arg
+                    && let (Some(a), Some(b)) =
+                        (self.as_closed_spread(&tv), self.as_closed_spread(&ev))
                 {
                     return SpreadEval::Closed(self.merge_closed_spreads(a, b));
                 }
                 let t_val = self.spread_eval_to_value(tv);
                 let e_val = self.spread_eval_to_value(ev);
-                SpreadEval::Value(self.merge(t_val, e_val))
+                let merged = self.merge(t_val, e_val);
+                if test_has_arg {
+                    match merged {
+                        Value::Unknown => SpreadEval::Value(Value::SummaryArg),
+                        Value::Mutable(id) => {
+                            self.taint_summary_arg_mutable(id);
+                            SpreadEval::Value(Value::Mutable(id))
+                        }
+                        other => SpreadEval::Value(other),
+                    }
+                } else {
+                    SpreadEval::Value(merged)
+                }
             }
             Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
                 let left = self.eval(&l.left);
@@ -844,6 +950,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if matches!(left, Value::Bool(true)) {
                     return self.eval_spread_expr(&l.right);
                 }
+                let left_has_arg = self.has_summary_arg(&left);
                 let mut right = SpreadEval::Value(Value::Unknown);
                 let ops = self.capture(|x| right = x.eval_spread_expr(&l.right));
                 let lc = self.to_cond(&left);
@@ -851,15 +958,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let no_ops = ops.is_empty();
                 self.emit_branch(lc.clone(), site, ops);
                 if no_ops
+                    && !left_has_arg
                     && let SpreadEval::Value(r_val) = &right
-                    && !self.value_reaches_db(&left)
+                    && !self.value_reaches_db_or_class(&left)
                     && self.merge_mutables(&left, r_val).is_none()
                     && let Some(cond_obj) =
                         self.make_cond_obj(lc, l.span, r_val, &Value::Bool(false))
                 {
                     return SpreadEval::Value(cond_obj);
                 }
-                if let Some(mut closed) = self.as_closed_spread(&right) {
+                if !left_has_arg && let Some(mut closed) = self.as_closed_spread(&right) {
                     for (_, _, always_present) in &mut closed.entries {
                         *always_present = false;
                     }
@@ -867,7 +975,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 let r_val = self.spread_eval_to_value(right);
                 let has_sql = self.value_has_sql(&left) || self.value_has_sql(&r_val);
-                if self.value_reaches_db(&left) || self.value_reaches_db(&r_val) {
+                let has_arg = left_has_arg || self.has_summary_arg(&r_val);
+                if self.value_reaches_db_or_class(&left) || self.value_reaches_db_or_class(&r_val) {
                     let mut alts = if left.same(&r_val) {
                         if matches!(left, Value::Reaching(_)) && !has_sql {
                             return SpreadEval::Value(left);
@@ -889,6 +998,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if has_sql && let Value::Mutable(id) = m {
                         self.process_db.sql_containers.insert(id);
                     }
+                    if has_arg && let Value::Mutable(id) = m {
+                        self.taint_summary_arg_mutable(id);
+                    }
                     return SpreadEval::Value(m);
                 }
                 if has_sql {
@@ -897,6 +1009,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         params: Vec::new(),
                         dynamic: true,
                     })));
+                }
+                if has_arg {
+                    return SpreadEval::Value(Value::SummaryArg);
                 }
                 SpreadEval::Value(Value::Unknown)
             }
@@ -1183,7 +1298,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether `v` may live inside a `Value::CondObj`: no DB reachability, no
     /// code (`Func`/`Instance`/`Class`), no `Mutable`, and no `Sql` fragment.
     fn is_clean_cond_value(&mut self, v: &Value<'a>) -> bool {
-        !self.value_reaches_db(v)
+        !self.value_reaches_db_or_class(v)
+            && !self.has_summary_arg(v)
             && !value_contains(v, &|x| {
                 matches!(
                     x,
@@ -1192,6 +1308,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         | Value::Class(_)
                         | Value::Mutable(_)
                         | Value::Sql(_)
+                        | Value::SummaryArg
                 )
             })
     }
@@ -1403,6 +1520,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let taken = if b { &c.consequent } else { &c.alternate };
             return self.eval_forward(taken, awaited);
         }
+        let test_has_arg = self.has_summary_arg(&test);
         let cond = self.to_cond(&test);
         let mut tv = Value::Unknown;
         let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
@@ -1416,14 +1534,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 then,
                 otherwise,
             });
-            return self.merge(tv, ev);
+            let merged = self.merge(tv, ev);
+            return if test_has_arg {
+                match merged {
+                    Value::Unknown => Value::SummaryArg,
+                    Value::Mutable(id) => {
+                        self.taint_summary_arg_mutable(id);
+                        Value::Mutable(id)
+                    }
+                    other => other,
+                }
+            } else {
+                merged
+            };
         }
-        if !tv.same(&ev)
+        if !test_has_arg
+            && !tv.same(&ev)
             && let Some(cond_obj) = self.make_cond_obj(cond, c.span, &tv, &ev)
         {
             return cond_obj;
         }
-        self.merge(tv, ev)
+        let merged = self.merge(tv, ev);
+        if test_has_arg {
+            match merged {
+                Value::Unknown => Value::SummaryArg,
+                Value::Mutable(id) => {
+                    self.taint_summary_arg_mutable(id);
+                    Value::Mutable(id)
+                }
+                other => other,
+            }
+        } else {
+            merged
+        }
     }
     /// Evaluates `e` with the awaited flag of the expression that wraps it.
     fn eval_forward(&mut self, e: &'a Expression<'a>, awaited: bool) -> Value<'a> {
@@ -1441,7 +1584,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return alts;
         }
         let has_sql = self.value_has_sql(&a) || self.value_has_sql(&b);
-        if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
+        if self.value_reaches_db_or_class(&a) || self.value_reaches_db_or_class(&b) {
             let mut alts = vec![a, b];
             if has_sql {
                 alts.push(Value::Sql(Rc::new(Sql {
@@ -1455,6 +1598,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if has_sql && let Value::Mutable(id) = m {
                 self.process_db.sql_containers.insert(id);
             }
+            if (self.has_summary_arg(&a) || self.has_summary_arg(&b))
+                && let Value::Mutable(id) = m
+            {
+                self.taint_summary_arg_mutable(id);
+            }
             m
         } else if has_sql {
             Value::Sql(Rc::new(Sql {
@@ -1462,6 +1610,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 params: Vec::new(),
                 dynamic: true,
             }))
+        } else if self.has_summary_arg(&a) || self.has_summary_arg(&b) {
+            Value::SummaryArg
         } else {
             Value::Unknown
         }
@@ -1476,7 +1626,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             LogicalOperator::And => None,
             _ => fallback_set(&left, &right),
         };
-        let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right)).then(|| {
+        let reaching = (self.value_reaches_db_or_class(&left)
+            || self.value_reaches_db_or_class(&right))
+        .then(|| {
             if left.same(&right) {
                 if matches!(left, Value::Reaching(_)) {
                     left.clone()
@@ -1498,6 +1650,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return reaching;
                 }
                 if let Some(m) = self.merge_mutables(&left, &right) {
+                    if (self.has_summary_arg(&left) || self.has_summary_arg(&right))
+                        && let Value::Mutable(id) = m
+                    {
+                        self.taint_summary_arg_mutable(id);
+                    }
                     return m;
                 }
                 if no_ops {
@@ -1507,11 +1664,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if let Value::Bool(false) = left {
                         return Value::Bool(false);
                     }
-                    if let Some(cond_obj) =
-                        self.make_cond_obj(lc.clone(), l.span, &right, &Value::Bool(false))
+                    if !self.has_summary_arg(&left)
+                        && let Some(cond_obj) =
+                            self.make_cond_obj(lc.clone(), l.span, &right, &Value::Bool(false))
                     {
                         return cond_obj;
                     }
+                }
+                if self.has_summary_arg(&left) || self.has_summary_arg(&right) {
+                    return Value::SummaryArg;
+                }
+                if !self.plain_data(&right) {
+                    return Value::OneOf(Rc::new(vec![Value::Bool(false), right]));
                 }
                 Value::Cond(ICond::And(vec![lc, rc]))
             }
@@ -1524,7 +1688,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return reaching;
                 }
                 if let Some(m) = self.merge_mutables(&left, &right) {
+                    if (self.has_summary_arg(&left) || self.has_summary_arg(&right))
+                        && let Value::Mutable(id) = m
+                    {
+                        self.taint_summary_arg_mutable(id);
+                    }
                     return m;
+                }
+                if self.has_summary_arg(&left) || self.has_summary_arg(&right) {
+                    return Value::SummaryArg;
+                }
+                if !self.plain_data(&left) || !self.plain_data(&right) {
+                    return Value::OneOf(Rc::new(vec![left, right]));
                 }
                 Value::Cond(ICond::Or(vec![lc, rc]))
             }
@@ -1596,6 +1771,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     fn eval_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>, awaited: bool) -> Value<'a> {
         if self.pure > 0 {
+            if !self.summarizing.is_empty() {
+                let tag_reaches = self.expr_reaches_db_or_class(&t.tag, false);
+                let expr_reaches = t
+                    .quasi
+                    .expressions
+                    .iter()
+                    .any(|e| self.expr_reaches_db_or_class(e, false));
+                if tag_reaches || expr_reaches {
+                    return Value::Reaching(Rc::new(Vec::new()));
+                }
+            }
             return Value::Unknown;
         }
         let start = self.block.len();
@@ -1619,11 +1805,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .zip(&params)
                 .any(|(e, v)| self.value_has_sql(v) || self.p.data.is_fragment(e));
         let data = self.p.data;
-        let value = match data.tagged(self, &t.tag, t.span, text, params, dynamic) {
+        let value = match data.tagged(self, &t.tag, t.span, text, params.clone(), dynamic) {
             Some(v) => v,
             None => {
-                self.eval(&t.tag);
-                Value::Unknown
+                let tag = self.eval(&t.tag);
+                self.note_lost_tagged(&tag, &params);
+                if self.value_reaches_db_or_class(&tag)
+                    || params.iter().any(|p| self.value_reaches_db_or_class(p))
+                {
+                    self.mark_sites(&t.tag);
+                    for e in &t.quasi.expressions {
+                        self.mark_sites(e);
+                    }
+                    self.havoc_all(
+                        t.span,
+                        "tagged template whose tag or interpolated value reaches the database: anything may happen to tracked rows here",
+                    );
+                }
+                if !self.summarizing.is_empty() && params.iter().any(|p| self.has_summary_arg(p)) {
+                    Value::SummaryArg
+                } else {
+                    Value::Unknown
+                }
             }
         };
         self.detach_unawaited(start, awaited, false, t.span);
@@ -1654,10 +1857,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let callee = self.eval(&n.callee);
         if self.pure > 0 && !matches!(callee, Value::Class(_)) {
-            return Value::Unknown;
-        }
-        if !matches!(callee, Value::Class(_) | Value::DecimalCtor) {
-            self.note_lost_callee(&n.callee);
+            let args = self.eval_args(&n.arguments);
+            let mut reaching = Vec::new();
+            if self.callee_class_reaches_db(&callee) {
+                reaching.push(callee);
+            }
+            for a in args {
+                if self.value_reaches_db_or_class(&a) {
+                    reaching.push(a);
+                }
+            }
+            return if reaching.is_empty() {
+                Value::Unknown
+            } else {
+                Value::Reaching(Rc::new(reaching))
+            };
         }
         if matches!(callee, Value::DecimalCtor) {
             return self.decimal_of(&n.arguments);
@@ -1665,6 +1879,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // At module level only a project class is built (its arguments are
         // evaluated without running calls).
         let args = self.eval_args(&n.arguments);
+        if !matches!(callee, Value::Class(_)) {
+            self.note_lost_new(n, &callee, &args);
+        }
         match callee {
             Value::Class(class) => {
                 let mut fields = HashMap::new();
@@ -1685,16 +1902,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     for (i, param) in ctor.params.items.iter().enumerate() {
                         let mut v = args.get(i).cloned().unwrap_or(Value::Undefined);
                         if let Some(init) = &param.initializer
-                            && self.pure == 0
+                            && (self.pure == 0 || !self.summarizing.is_empty())
                         {
                             let prev_file = self.frames.last().map(|f| f.file);
-                            if prev_file == Some(ctor_class.file) {
+                            if self.pure == 0 && prev_file == Some(ctor_class.file) {
                                 v = self.with_default(v, init);
                             } else {
                                 let dv = self.eval_pure_this(ctor_class.file, init, Value::Unknown);
                                 if matches!(v, Value::Undefined) {
                                     v = dv;
-                                } else if self.value_reaches_db(&dv) {
+                                } else if self.value_reaches_db_or_class(&dv) {
                                     v = self.merge(v, dv);
                                 }
                             }
@@ -1704,13 +1921,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             for id in param.pattern.get_binding_identifiers() {
                                 fields.insert(id.name.as_str().to_owned(), v.clone());
                             }
-                        } else if self.value_reaches_db(&v) {
+                        } else if self.value_reaches_db_or_class(&v) {
                             non_prop_db = true;
                         }
                     }
                     for (i, arg) in args.iter().enumerate() {
                         if !prop_params.get(i).copied().unwrap_or(false)
-                            && self.value_reaches_db(arg)
+                            && self.value_reaches_db_or_class(arg)
                         {
                             non_prop_db = true;
                         }
@@ -1718,7 +1935,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if let Some(body) = &ctor.body {
                         ctor_has_body = !body.statements.is_empty();
                     }
-                } else if args.iter().any(|a| self.value_reaches_db(a)) {
+                } else if args.iter().any(|a| self.value_reaches_db_or_class(a)) {
                     non_prop_db = true;
                 }
                 let inst = Value::Instance(Rc::new(Instance {
@@ -1727,11 +1944,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     container: false,
                 }));
                 if self.pure == 0 {
+                    if !self.summarizing.is_empty()
+                        && (ctor_has_body || ctor_found.is_none())
+                        && args.iter().any(|a| self.has_summary_arg(a))
+                    {
+                        self.summary_lost = true;
+                    }
                     if non_prop_db {
                         self.shared_db.any_field.insert(class.key());
                         let db_arg = args
                             .iter()
-                            .find(|a| self.value_reaches_db(a))
+                            .find(|a| self.value_reaches_db_or_class(a))
                             .cloned()
                             .unwrap_or(Value::Reaching(Rc::new(Vec::new())));
                         for arg in &args {
@@ -1739,7 +1962,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         if ctor_has_body || ctor_found.is_none() {
                             for arg in &args {
-                                if self.value_reaches_db(arg) {
+                                if self.value_reaches_db_or_class(arg) {
                                     self.mark_value_sites(arg);
                                 }
                             }
@@ -1755,7 +1978,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             inst.clone(),
                             Some("constructor"),
                         );
-                        if self.value_reaches_db(&ctor_fn) {
+                        if self.value_reaches_db_or_class(&ctor_fn) {
                             self.shared_db.any_field.insert(class.key());
                             for arg in &args {
                                 self.taint_mutables_in(arg, &ctor_fn);
@@ -1769,16 +1992,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     // Instance field initializers run during `new` (#73 R2 #7b).
                     self.check_instance_field_initializers(class, &inst, n.span);
+                } else if !self.summarizing.is_empty() && non_prop_db {
+                    return Value::Reaching(Rc::new(vec![inst]));
                 }
                 inst
             }
             _ => {
-                let db = args.iter().any(|a| self.value_reaches_db(a));
+                let db = args.iter().any(|a| self.value_reaches_db_or_class(a));
                 let reaches_callee = self.callee_class_reaches_db(&callee);
                 if db || reaches_callee {
                     let db_arg = args
                         .iter()
-                        .find(|a| self.value_reaches_db(a))
+                        .find(|a| self.value_reaches_db_or_class(a))
                         .cloned()
                         .unwrap_or_else(|| callee.clone());
                     for arg in &args {
@@ -1791,6 +2016,47 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         "passes database access to a constructor the extractor cannot follow: anything may happen to tracked rows here",
                     );
                     Value::Reaching(Rc::new(vec![db_arg]))
+                } else if !self.summarizing.is_empty() {
+                    let arg_has_summary = args.iter().any(|a| self.has_summary_arg(a));
+                    if self.is_global(&n.callee, "Proxy")
+                        && (arg_has_summary || args.iter().any(|a| self.value_has_risky_func(a)))
+                    {
+                        self.summary_lost = true;
+                        Value::SummaryArg
+                    } else if ["Map", "Set", "WeakMap", "WeakSet"]
+                        .iter()
+                        .any(|g| self.is_global(&n.callee, g))
+                    {
+                        let id = self.fresh_id();
+                        if arg_has_summary {
+                            self.summary_arg_containers.insert(id);
+                        }
+                        Value::Mutable(id)
+                    } else if arg_has_summary
+                        && [
+                            "String",
+                            "Number",
+                            "Boolean",
+                            "Array",
+                            "Object",
+                            "URL",
+                            "URLSearchParams",
+                            "Error",
+                            "TypeError",
+                            "RangeError",
+                            "SyntaxError",
+                            "ReferenceError",
+                            "URIError",
+                            "EvalError",
+                            "AggregateError",
+                        ]
+                        .iter()
+                        .any(|g| self.is_global(&n.callee, g))
+                    {
+                        Value::SummaryArg
+                    } else {
+                        Value::Unknown
+                    }
                 } else {
                     Value::Unknown
                 }
@@ -1817,12 +2083,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// reach the DB (#73 R2 #7a).
     fn callee_class_reaches_db(&mut self, callee: &Value<'a>) -> bool {
         match callee {
-            Value::Class(c) => self.class_reaches_db(*c, *c, false),
+            Value::Class(c) => self.class_reaches_db_or_class(*c, *c, false),
             Value::OneOf(alts) => {
                 let alts = alts.clone();
                 alts.iter().any(|a| self.callee_class_reaches_db(a))
             }
-            other => self.value_reaches_db(other),
+            other => self.value_reaches_db_or_class(other),
         }
     }
     /// Checks instance field initializers along `class`'s inheritance chain
@@ -1861,7 +2127,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     breakables: Vec::new(),
                     home: Some(c),
                 });
-                let reaches = self.expr_reaches_db(init, false);
+                let reaches = self.expr_reaches_db_or_class(init, false);
                 if reaches {
                     self.mark_sites(init);
                 }
@@ -1915,7 +2181,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         other => {
                             let idx = out.len();
-                            let elem = self.reaching_or_unknown(other);
+                            let elem = if self.value_reaches_db_or_class(&other) {
+                                Value::Reaching(Rc::new(vec![other]))
+                            } else if self.has_summary_arg(&other) {
+                                Value::SummaryArg
+                            } else {
+                                Value::Unknown
+                            };
                             match spread_tail {
                                 Some((first, prev)) => {
                                     let combined = self.merge_spread_tail(prev, elem);
@@ -1945,6 +2217,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     fn merge_spread_tail(&mut self, prev: Value<'a>, next: Value<'a>) -> Value<'a> {
         let mut alts = Vec::new();
+        let has_arg = self.has_summary_arg(&prev) || self.has_summary_arg(&next);
         let mut collect = |x: &mut Self, v: Value<'a>| match v {
             Value::Reaching(inner) => {
                 if inner.is_empty() {
@@ -1953,15 +2226,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     alts.extend(inner.iter().cloned());
                 }
             }
-            other if x.value_reaches_db(&other) => alts.push(other),
+            other if x.value_reaches_db_or_class(&other) => alts.push(other),
             _ => {}
         };
         collect(self, prev);
         collect(self, next);
-        if alts.is_empty() {
-            Value::Unknown
-        } else {
+        if !alts.is_empty() {
             Value::Reaching(Rc::new(alts))
+        } else if has_arg {
+            Value::SummaryArg
+        } else {
+            Value::Unknown
         }
     }
 }

@@ -47,6 +47,245 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.with_taint_memo(|ex| ex.value_reaches_db_inner(v))
     }
 
+    /// Like [`Self::value_reaches_db`], but also treats any `Value::Class(c)`
+    /// (directly, inside a container, or referenced by a closure) whose
+    /// static/instance methods or field initializers reach the database as
+    /// DB-reaching, even in NestJS mode where module metadata normally keeps
+    /// `Value::Class` out of `value_reaches_db` (#131).
+    pub(crate) fn value_reaches_db_or_class(&mut self, v: &Value<'a>) -> bool {
+        if self.value_reaches_db(v) {
+            return true;
+        }
+        self.with_taint_memo(|ex| {
+            let mut seen = HashSet::new();
+            ex.value_has_db_class_inner(v, &mut seen, 0)
+        })
+    }
+
+    fn value_has_db_class_inner(
+        &mut self,
+        v: &Value<'a>,
+        seen: &mut HashSet<(u8, usize)>,
+        depth: u32,
+    ) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        match v {
+            Value::Class(c) => {
+                let c = *c;
+                if !seen.insert((0, c.key())) {
+                    return false;
+                }
+                self.class_field_db_written(c, None, true)
+                    || self.class_reaches_db_or_class(c, c, false)
+            }
+            Value::Instance(inst) => {
+                let ptr = Rc::as_ptr(inst) as usize;
+                if !seen.insert((1, ptr)) {
+                    return false;
+                }
+                let inst = inst.clone();
+                if let Some(fields) = &inst.fields
+                    && fields
+                        .values()
+                        .any(|fv| self.value_has_db_class_inner(fv, seen, depth + 1))
+                {
+                    return true;
+                }
+                self.class_field_db_written(inst.class, None, false)
+                    || self.class_reaches_db_or_class(inst.class, inst.class, inst.container)
+            }
+            Value::Unresolved(dep) => {
+                let ptr = Rc::as_ptr(dep) as usize;
+                if !seen.insert((9, ptr)) {
+                    return false;
+                }
+                let dep = dep.clone();
+                let implementations = self.implementations(&dep);
+                if implementations.is_empty() {
+                    return true;
+                }
+                implementations
+                    .into_iter()
+                    .any(|c| self.class_reaches_db_or_class(c, c, false))
+            }
+            Value::Func(f) => {
+                let ptr = Rc::as_ptr(f) as usize;
+                if !seen.insert((2, ptr)) {
+                    return false;
+                }
+                let f = f.clone();
+                if f.bound
+                    .iter()
+                    .any(|b| self.value_has_db_class_inner(b, seen, depth + 1))
+                {
+                    return true;
+                }
+                if self.value_has_db_class_inner(&f.this, seen, depth + 1) {
+                    return true;
+                }
+                self.scan_func_include_classes(&f, false)
+            }
+            Value::Object(o) => {
+                let ptr = Rc::as_ptr(o) as usize;
+                if !seen.insert((3, ptr)) {
+                    return false;
+                }
+                let o = o.clone();
+                o.props
+                    .iter()
+                    .any(|(_, pv)| self.value_has_db_class_inner(pv, seen, depth + 1))
+            }
+            Value::CondObj(c) => self.cond_obj_has_db_class(c, seen, depth + 1),
+            Value::Array(items) => {
+                let ptr = Rc::as_ptr(items) as usize;
+                if !seen.insert((5, ptr)) {
+                    return false;
+                }
+                let items = items.clone();
+                items
+                    .iter()
+                    .any(|iv| self.value_has_db_class_inner(iv, seen, depth + 1))
+            }
+            Value::OneOf(alts) => {
+                let ptr = Rc::as_ptr(alts) as usize;
+                if !seen.insert((6, ptr)) {
+                    return false;
+                }
+                let alts = alts.clone();
+                alts.iter()
+                    .any(|av| self.value_has_db_class_inner(av, seen, depth + 1))
+            }
+            Value::Reaching(alts) => {
+                let ptr = Rc::as_ptr(alts) as usize;
+                if !seen.insert((7, ptr)) {
+                    return false;
+                }
+                let alts = alts.clone();
+                alts.iter()
+                    .any(|av| self.value_has_db_class_inner(av, seen, depth + 1))
+            }
+            Value::Mutable(id) => {
+                if self.process_db.containers.contains(id) {
+                    return true;
+                }
+                let Some(vals) = self.process_db.container_sites.get(id).cloned() else {
+                    return false;
+                };
+                if !seen.insert((8, *id as usize)) {
+                    return false;
+                }
+                vals.iter()
+                    .any(|val| self.value_has_db_class_inner(val, seen, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    fn cond_obj_has_db_class(
+        &mut self,
+        c: &Rc<CondObj<'a>>,
+        seen: &mut HashSet<(u8, usize)>,
+        depth: u32,
+    ) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        if !seen.insert((4, Rc::as_ptr(c) as usize)) {
+            return false;
+        }
+        let c = c.clone();
+        match c.as_ref() {
+            CondObj::Leaf(CondLeaf::Obj(o)) => {
+                if !seen.insert((3, Rc::as_ptr(o) as usize)) {
+                    return false;
+                }
+                o.props
+                    .iter()
+                    .any(|(_, pv)| self.value_has_db_class_inner(pv, seen, depth + 1))
+            }
+            CondObj::Leaf(_) => false,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => {
+                self.cond_obj_has_db_class(then, seen, depth + 1)
+                    || self.cond_obj_has_db_class(otherwise, seen, depth + 1)
+            }
+        }
+    }
+
+    fn scan_func_include_classes(&mut self, f: &Rc<Func<'a>>, mark: bool) -> bool {
+        if self.taint_depth > 32 {
+            return true;
+        }
+        let ptr = Rc::as_ptr(f) as usize;
+        if let Some(&d) = self.active_taint_funcs.get(&ptr) {
+            self.taint_min_cycle = self.taint_min_cycle.min(d);
+            return false;
+        }
+        let d = self.taint_active_depth;
+        self.taint_active_depth += 1;
+        self.active_taint_funcs.insert(ptr, d);
+        let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+        self.taint_depth += 1;
+        let found = self.with_taint_memo(|ex| {
+            ex.frames.push(Frame {
+                file: f.file,
+                locals: HashMap::new(),
+                env: f.env.clone(),
+                this: f.this.clone(),
+                via: Rc::new(Vec::new()),
+                exit: 0,
+                returns: Vec::new(),
+                func: f.key(),
+                breakables: Vec::new(),
+                home: f.home,
+            });
+            let mut scan = Scan {
+                ex,
+                found: false,
+                mark,
+                skip_functions: false,
+                include_classes: true,
+            };
+            match f.kind {
+                FuncKind::Function(func) => {
+                    scan_param_defaults(&mut scan, &func.params);
+                    if let Some(body) = &func.body {
+                        scan.visit_function_body(body);
+                    }
+                }
+                FuncKind::Arrow(arrow) => {
+                    scan_param_defaults(&mut scan, &arrow.params);
+                    match &arrow.body {
+                        oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                            scan.visit_function_body(body)
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                scan.visit_expression(e);
+                            }
+                        }
+                    }
+                }
+            }
+            let found = scan.found;
+            ex.frames.pop();
+            found
+        });
+        let lowest = self.taint_min_cycle;
+        self.taint_depth -= 1;
+        self.taint_active_depth -= 1;
+        self.active_taint_funcs.remove(&ptr);
+        self.taint_min_cycle = if lowest >= d {
+            outer_min
+        } else {
+            outer_min.min(lowest)
+        };
+        found
+    }
+
     fn value_reaches_db_obj(&mut self, o: &Rc<Obj<'a>>) -> bool {
         let ptr = Rc::as_ptr(o) as usize;
         if self.taint_done_false.contains(&(3, ptr)) {
@@ -338,6 +577,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 found: false,
                 mark,
                 skip_functions: false,
+                include_classes: false,
+            };
+            scan.visit_expression(e);
+            scan.found
+        })
+    }
+
+    pub(crate) fn expr_reaches_db_or_class(&mut self, e: &'a Expression<'a>, mark: bool) -> bool {
+        self.with_taint_memo(|ex| {
+            let mut scan = Scan {
+                ex,
+                found: false,
+                mark,
+                skip_functions: false,
+                include_classes: true,
             };
             scan.visit_expression(e);
             scan.found
@@ -351,6 +605,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 found: false,
                 mark,
                 skip_functions: false,
+                include_classes: false,
+            };
+            scan.visit_statement(stmt);
+            scan.found
+        })
+    }
+
+    pub(crate) fn stmt_reaches_db_or_class(&mut self, stmt: &'a Statement<'a>, mark: bool) -> bool {
+        self.with_taint_memo(|ex| {
+            let mut scan = Scan {
+                ex,
+                found: false,
+                mark,
+                skip_functions: false,
+                include_classes: true,
             };
             scan.visit_statement(stmt);
             scan.found
@@ -366,6 +635,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 found: false,
                 mark: true,
                 skip_functions: false,
+                include_classes: false,
             };
             scan.visit_expression(e);
         });
@@ -392,7 +662,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             // A static method: `this` is the class.
             Value::Class(c) => (usize::MAX - c.key(), true),
-            Value::Unknown | Value::Undefined | Value::Null => (0, true),
+            Value::Unknown | Value::SummaryArg | Value::Undefined | Value::Null => (0, true),
             _ => (0, false),
         };
         let cacheable = f.lexical_via.is_none() && f.env.is_none() && this_cacheable;
@@ -495,6 +765,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 found: false,
                 mark,
                 skip_functions: false,
+                include_classes: false,
             };
             match f.kind {
                 FuncKind::Function(func) => {
@@ -644,13 +915,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// whose `this` is `this`, reaches the database: its dependencies are
     /// those the container gives the class of `this`.
     pub(crate) fn parent_reaches_db(&mut self, parent: ClassRef<'a>, this: &Value<'a>) -> bool {
+        self.parent_reaches_db_mode(parent, this, false)
+    }
+
+    pub(crate) fn parent_reaches_db_mode(
+        &mut self,
+        parent: ClassRef<'a>,
+        this: &Value<'a>,
+        include_classes: bool,
+    ) -> bool {
         match this {
-            Value::Instance(i) => self.class_reaches_db(parent, i.class, i.container),
+            Value::Instance(i) => {
+                self.class_reaches_db_mode(parent, i.class, i.container, include_classes)
+            }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
-                alts.iter().any(|a| self.parent_reaches_db(parent, a))
+                alts.iter()
+                    .any(|a| self.parent_reaches_db_mode(parent, a, include_classes))
             }
-            _ => self.class_reaches_db(parent, parent, false),
+            _ => self.class_reaches_db_mode(parent, parent, false, include_classes),
         }
     }
 
@@ -663,27 +946,51 @@ impl<'p, 'a> Extractor<'p, 'a> {
         into: ClassRef<'a>,
         container: bool,
     ) -> bool {
-        self.with_taint_memo(|ex| ex.class_reaches_db_inner(class, into, container))
+        self.with_taint_memo(|ex| ex.class_reaches_db_mode(class, into, container, false))
     }
 
-    fn class_reaches_db_inner(
+    /// Like [`Self::class_reaches_db`], but also follows references to other
+    /// DB-reaching classes inside methods, fields, and static blocks (used by
+    /// `value_reaches_db_or_class` so facade classes delegating to another
+    /// DB-reaching class in NestJS mode cannot hide DB reachability, #131).
+    pub(crate) fn class_reaches_db_or_class(
         &mut self,
         class: ClassRef<'a>,
         into: ClassRef<'a>,
         container: bool,
     ) -> bool {
+        self.with_taint_memo(|ex| ex.class_reaches_db_mode(class, into, container, true))
+    }
+
+    fn class_reaches_db_mode(
+        &mut self,
+        class: ClassRef<'a>,
+        into: ClassRef<'a>,
+        container: bool,
+        include_classes: bool,
+    ) -> bool {
         let key = (class.key(), into.key() * 2 + usize::from(container));
-        match self.class_taint.get(&key) {
-            Some(TaintEntry::Done(done)) => return *done,
+        let cached = if include_classes {
+            self.class_taint_with_classes.get(&key).copied()
+        } else {
+            self.class_taint.get(&key).copied()
+        };
+        match cached {
+            Some(TaintEntry::Done(done)) => return done,
             Some(TaintEntry::Active(d)) => {
-                self.taint_min_cycle = self.taint_min_cycle.min(*d);
+                self.taint_min_cycle = self.taint_min_cycle.min(d);
                 return false;
             }
             None => {}
         }
         let d = self.taint_active_depth;
         self.taint_active_depth += 1;
-        self.class_taint.insert(key, TaintEntry::Active(d));
+        if include_classes {
+            self.class_taint_with_classes
+                .insert(key, TaintEntry::Active(d));
+        } else {
+            self.class_taint.insert(key, TaintEntry::Active(d));
+        }
         let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
         let counted = class.class.body.body.iter().any(|e| match e {
             oxc_ast::ast::ClassElement::MethodDefinition(m) => self
@@ -691,10 +998,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .is_some(),
             _ => false,
         });
-        let found = counted || self.scan_class(class, into, container);
+        let found = counted || self.scan_class_mode(class, into, container, include_classes);
         let lowest = self.taint_min_cycle;
         self.taint_active_depth -= 1;
-        self.class_taint.insert(key, TaintEntry::Done(found));
+        if include_classes {
+            if lowest >= d {
+                self.class_taint_with_classes
+                    .insert(key, TaintEntry::Done(found));
+            } else {
+                self.class_taint_with_classes.remove(&key);
+            }
+        } else {
+            self.class_taint.insert(key, TaintEntry::Done(found));
+        }
         self.taint_min_cycle = if lowest >= d {
             outer_min
         } else {
@@ -703,7 +1019,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         found
     }
 
-    fn scan_class(&mut self, class: ClassRef<'a>, into: ClassRef<'a>, container: bool) -> bool {
+    fn scan_class_mode(
+        &mut self,
+        class: ClassRef<'a>,
+        into: ClassRef<'a>,
+        container: bool,
+        include_classes: bool,
+    ) -> bool {
         let instance = Value::Instance(Rc::new(Instance {
             class,
             fields: None,
@@ -720,7 +1042,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         container.then_some(into),
                         false,
                     );
-                    if self.value_reaches_db(&v) {
+                    let reaches = if include_classes {
+                        self.value_reaches_db_or_class(&v)
+                    } else {
+                        self.value_reaches_db(&v)
+                    };
+                    if reaches {
                         return true;
                     }
                 }
@@ -738,20 +1065,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             container.then_some(into),
                             true,
                         );
-                        if self.value_reaches_db(&v) {
+                        let reaches = if include_classes {
+                            self.value_reaches_db_or_class(&v)
+                        } else {
+                            self.value_reaches_db(&v)
+                        };
+                        if reaches {
                             return true;
                         }
                     }
-                    // Generic mode: a function field, or any initializer,
-                    // is code of the class too.
-                    if self.framework.exported_trigger().is_some()
-                        && let Some(value) = &p.value
-                    {
+                    // A function field (e.g. an arrow field `shut = async () => ...`),
+                    // or any property initializer, is code of the class too (#131).
+                    if let Some(value) = &p.value {
+                        let this = if p.r#static {
+                            Value::Class(class)
+                        } else {
+                            instance.clone()
+                        };
                         self.frames.push(Frame {
                             file: class.file,
                             locals: HashMap::new(),
                             env: None,
-                            this: instance.clone(),
+                            this,
                             via: Rc::new(Vec::new()),
                             exit: 0,
                             returns: Vec::new(),
@@ -764,6 +1099,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             found: false,
                             mark: false,
                             skip_functions: false,
+                            include_classes,
                         };
                         scan.visit_expression(value);
                         let found = scan.found;
@@ -773,9 +1109,72 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                     }
                 }
+                ClassElement::AccessorProperty(a) => {
+                    if let Some(value) = &a.value {
+                        let this = if a.r#static {
+                            Value::Class(class)
+                        } else {
+                            instance.clone()
+                        };
+                        self.frames.push(Frame {
+                            file: class.file,
+                            locals: HashMap::new(),
+                            env: None,
+                            this,
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: Some(class),
+                        });
+                        let mut scan = Scan {
+                            ex: self,
+                            found: false,
+                            mark: false,
+                            skip_functions: false,
+                            include_classes,
+                        };
+                        scan.visit_expression(value);
+                        let found = scan.found;
+                        self.frames.pop();
+                        if found {
+                            return true;
+                        }
+                    }
+                }
+                ClassElement::StaticBlock(b) => {
+                    self.frames.push(Frame {
+                        file: class.file,
+                        locals: HashMap::new(),
+                        env: None,
+                        this: Value::Class(class),
+                        via: Rc::new(Vec::new()),
+                        exit: 0,
+                        returns: Vec::new(),
+                        func: 0,
+                        breakables: Vec::new(),
+                        home: Some(class),
+                    });
+                    let mut scan = Scan {
+                        ex: self,
+                        found: false,
+                        mark: false,
+                        skip_functions: false,
+                        include_classes,
+                    };
+                    for stmt in &b.body {
+                        scan.visit_statement(stmt);
+                    }
+                    let found = scan.found;
+                    self.frames.pop();
+                    if found {
+                        return true;
+                    }
+                }
                 ClassElement::MethodDefinition(m) => {
-                    // Generic mode: `this` in a static method is the class.
-                    let this = if m.r#static && self.framework.exported_trigger().is_some() {
+                    // `this` in a static method is the class; in an instance method, the instance.
+                    let this = if m.r#static {
                         Value::Class(class)
                     } else {
                         instance.clone()
@@ -791,7 +1190,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         env: None,
                         this_bound: false,
                     });
-                    if self.func_reaches_db(&f) {
+                    let reaches = if include_classes {
+                        self.scan_func_include_classes(&f, false)
+                    } else {
+                        self.func_reaches_db(&f)
+                    };
+                    if reaches {
                         return true;
                     }
                 }
@@ -799,9 +1203,36 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         match self.super_class(class) {
-            Some(parent) => self.class_reaches_db(parent, into, container),
+            Some(parent) => self.class_reaches_db_mode(parent, into, container, include_classes),
             None => false,
         }
+    }
+
+    /// Whether `class` (or any superclass) declares a static member named `key`.
+    pub(crate) fn class_has_static_member(&mut self, class: ClassRef<'a>, key: &str) -> bool {
+        let mut cur = Some(class);
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            for el in &c.class.body.body {
+                let hit = match el {
+                    ClassElement::MethodDefinition(m) if m.r#static => {
+                        m.key.is_specific_static_name(key) || m.key.static_name().is_none()
+                    }
+                    ClassElement::PropertyDefinition(p) if p.r#static => {
+                        p.key.is_specific_static_name(key) || p.key.static_name().is_none()
+                    }
+                    ClassElement::AccessorProperty(a) if a.r#static => {
+                        a.key.is_specific_static_name(key) || a.key.static_name().is_none()
+                    }
+                    _ => false,
+                };
+                if hit {
+                    return true;
+                }
+            }
+            cur = self.super_class(c);
+        }
+        false
     }
 
     /// The last net: a write to a tracked entity that no entry point reached
@@ -982,6 +1413,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     found: false,
                     mark: false,
                     skip_functions: true,
+                    include_classes: false,
                 };
                 scan.visit_statement(stmt);
                 if scan.found {
@@ -1055,11 +1487,19 @@ struct Scan<'x, 'p, 'a> {
     mark: bool,
     /// Do not look into function bodies (code that only runs when called).
     skip_functions: bool,
+    /// Also treat `Value::Class` whose static/instance members reach the DB
+    /// as reaching (#131).
+    include_classes: bool,
 }
 
 impl<'a> Scan<'_, '_, 'a> {
     fn hit(&mut self, v: &Value<'a>) {
-        if self.ex.value_reaches_db(v) {
+        let reaches = if self.include_classes {
+            self.ex.value_reaches_db_or_class(v)
+        } else {
+            self.ex.value_reaches_db(v)
+        };
+        if reaches {
             self.found = true;
             if self.mark {
                 self.mark_value(v);
@@ -1226,7 +1666,10 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         }
         if let Some(parent) = home.and_then(|home| self.ex.super_class(home)) {
             let this = self.ex.frame().this.clone();
-            if self.ex.parent_reaches_db(parent, &this) {
+            if self
+                .ex
+                .parent_reaches_db_mode(parent, &this, self.include_classes)
+            {
                 self.found = true;
                 if self.mark {
                     let inst = Value::Instance(Rc::new(Instance {
@@ -1259,6 +1702,19 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
             {
                 self.found = true;
             }
+            return;
+        }
+        if self.include_classes
+            && it.property.name.as_str() == "name"
+            && !self.ex.writes.accessor("name")
+            && !self.ex.prop_db_written("name")
+            && let Expression::Identifier(id) = super::interp::strip_parens(&it.object)
+            && let Value::Class(class) = self.ex.lookup(id)
+            && !self.ex.class_has_static_member(class, "name")
+            && !self.ex.class_field_db_written(class, Some("name"), true)
+        {
+            // Reading `SomeClass.name` (e.g. `new Logger(OrdersService.name)`)
+            // yields a string without invoking or handing out the class.
             return;
         }
         walk::walk_static_member_expression(self, it);

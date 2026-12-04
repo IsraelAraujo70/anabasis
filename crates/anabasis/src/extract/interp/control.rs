@@ -153,7 +153,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     has_status,
                     nums,
                 })),
-                None if self.value_reaches_db(&source) => Value::Reaching(Rc::new(vec![source])),
+                None if self.value_reaches_db_or_class(&source) => {
+                    Value::Reaching(Rc::new(vec![source]))
+                }
+                None if self.has_summary_arg(&source) => Value::SummaryArg,
                 None if let Value::Mutable(id) = source => {
                     let index_written = self.process_db.written_any_prop
                         || self.shared_db.any_prop
@@ -215,14 +218,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
             );
             return;
         }
+        let summarizing = !self.summarizing.is_empty();
+        let stmt_db = |ex: &mut Self, s: &'a Statement<'a>| {
+            if summarizing {
+                ex.stmt_reaches_db_or_class(s, false)
+            } else {
+                ex.stmt_reaches_db(s, false)
+            }
+        };
         let handler_db = t
             .handler
             .as_ref()
-            .is_some_and(|h| h.body.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+            .is_some_and(|h| h.body.body.iter().any(|s| stmt_db(self, s)));
         let finalizer_db = t
             .finalizer
             .as_ref()
-            .is_some_and(|f| f.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+            .is_some_and(|f| f.body.iter().any(|s| stmt_db(self, s)));
         let rethrows = t.handler.as_ref().is_none_or(|h| {
             matches!(h.body.body.last(), Some(Statement::ThrowStatement(_)))
                 && !super::taint::leaves_early(&h.body.body)
@@ -236,14 +247,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // running the block itself tainted a container or local that the
             // handler or finally then uses (#73 R2 #3).
             self.exec_block(&t.block.body);
+            if summarizing {
+                // During write-summary computation, still walk non-DB catch and
+                // finally blocks so an argument-chosen callee inside them cannot
+                // hide behind a rethrow (#131).
+                if let Some(handler) = &t.handler {
+                    let _ = self.capture_catch(handler);
+                }
+                if let Some(finalizer) = &t.finalizer {
+                    let _ = self.capture(|x| x.exec_block(&finalizer.body));
+                }
+            }
             let handler_now = t
                 .handler
                 .as_ref()
-                .is_some_and(|h| h.body.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+                .is_some_and(|h| h.body.body.iter().any(|s| stmt_db(self, s)));
             let finalizer_now = t
                 .finalizer
                 .as_ref()
-                .is_some_and(|f| f.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+                .is_some_and(|f| f.body.iter().any(|s| stmt_db(self, s)));
             if handler_now || finalizer_now {
                 self.unsupported_stmt(
                     stmt,
@@ -252,7 +274,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return;
         }
-        let block_db = t.block.body.iter().any(|s| self.stmt_reaches_db(s, false));
+        let block_db = t.block.body.iter().any(|s| stmt_db(self, s));
         let finalizer_plain = t
             .finalizer
             .as_ref()

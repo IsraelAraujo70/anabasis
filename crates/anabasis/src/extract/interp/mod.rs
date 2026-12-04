@@ -125,7 +125,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.emit(IOp::Exit(exit));
             }
             Statement::ThrowStatement(s) => {
-                self.eval(&s.argument);
+                let thrown = self.eval(&s.argument);
+                if !self.summarizing.is_empty()
+                    && (self.has_summary_arg(&thrown) || self.value_reaches_db_or_class(&thrown))
+                {
+                    self.summary_lost = true;
+                }
                 let site = self.site(s.span);
                 self.emit(IOp::Throw { site });
             }
@@ -218,13 +223,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
     pub(super) fn unsupported_stmt(&mut self, stmt: &'a Statement<'a>, why: &str) {
-        if self.stmt_reaches_db(stmt, true) {
+        let (reaches, refs_arg) = if !self.summarizing.is_empty() {
+            let db = self.stmt_reaches_db_or_class(stmt, true);
+            let (lost, refs_arg) = self.stmt_summary_risk(stmt);
+            if lost {
+                self.summary_lost = true;
+            }
+            (db, refs_arg)
+        } else {
+            (self.stmt_reaches_db(stmt, true), false)
+        };
+        if reaches {
             self.havoc_all(stmt.span(), why);
         }
         // A `return` in it returns some value the run did not see (#66
         // review): the function's result is not only what the rest returns.
         if returns_in(stmt) {
-            self.frame_mut().returns.push(Value::Unknown);
+            self.frame_mut().returns.push(if refs_arg {
+                Value::SummaryArg
+            } else {
+                Value::Unknown
+            });
         }
     }
     fn exec_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
