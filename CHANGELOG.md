@@ -7,6 +7,29 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Closed-key-set preservation for conditional object spreads (#200)
+
+**Changed**
+
+- Preserved closed key sets (`opaque: false`) in `extract/interp/` (`expr.rs`,
+  `call.rs`, `member.rs`, `bind.rs`) when `Value::CondObj` exceeds
+  `MAX_COND_LEAVES` (= 8) or `expand_model_call`'s expansion budget, or when
+  `...(cond && { ... })` / `...(cond ? { ... } : {})` conditional spreads carry
+  non-clean expressions such as helper-computed untainted `Value::Mutable` bags,
+  eliminating false related-entity havocs on partial-update `data` builders
+  without changing IR (`ir` v18) or check report (`check` v12) formats.
+- Kept sound fail-closed collapse for `||`/`??`, opaque branches, computed
+  keys, accessors, `__proto__`, and DB/SQL/code property values in conditional
+  spreads, preserved `To::Unknown` for conditionally written `status` and
+  nested-write havocs when relation keys appear in a spread branch, and unified
+  dynamic-property/computed-destructuring taint fallback (`dynamic_prop_fallback`)
+  across `member.rs` and `bind.rs`.
+- Added clean-origin corpus case `200-order-partial-update-spreads` (`Order` +
+  `Shipment` + `Warehouse` + `Batch`, 7 conditional spreads + mutable JSON
+  metadata helper) verified on `everystate`, TLC 1.7.4, and real Postgres
+  vitest + M5 trace conformance, plus targeted regression tests and 7 compiling
+  mutation proofs in `crates/anabasis/tests/conditional_spread_keys.rs`.
+
 ## 1.0.0 - 2026-12-04
 
 First major release: prebuilt binaries on GitHub Releases,

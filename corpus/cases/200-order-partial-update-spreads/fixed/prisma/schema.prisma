@@ -1,0 +1,61 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+  CANCELLED
+}
+
+enum ShipmentStatus {
+  PENDING
+  DISPATCHED
+  DELIVERED
+  CANCELLED
+}
+
+model Warehouse {
+  id     String  @id @default(uuid())
+  code   String  @unique
+  orders Order[]
+}
+
+model Batch {
+  id     String  @id @default(uuid())
+  code   String  @unique
+  orders Order[]
+}
+
+model Order {
+  id          String      @id @default(uuid())
+  customerId  String
+  externalRef String?     @unique
+  invoiceCode String?     @unique
+  warehouseId String?
+  warehouse   Warehouse?  @relation(fields: [warehouseId], references: [id])
+  batchId     String?
+  batch       Batch?      @relation(fields: [batchId], references: [id])
+  amountCents Int         @default(0)
+  settledAt   DateTime?
+  meta        Json?
+  status      OrderStatus @default(PENDING)
+  shipments   Shipment[]
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+}
+
+model Shipment {
+  id        String         @id @default(uuid())
+  orderId   String
+  order     Order          @relation(fields: [orderId], references: [id])
+  status    ShipmentStatus @default(PENDING)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+}
