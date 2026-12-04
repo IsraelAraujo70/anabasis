@@ -401,9 +401,9 @@ fn block_leaves(block: &[IOp], target: ExitId) -> bool {
 const MAX_COPY_TAIL_DEPTH: usize = 8;
 
 /// Maximum catch sites and catch-handler ops for the inline (`once == false`)
-/// `route_to_catch` form (#192); larger `try/catch` blocks write the handler
-/// once in a `Block` so handler size and nesting depth stay `O(1)`.
-const MAX_INLINE_CATCH_PLACES: usize = 4;
+/// `route_to_catch` form (#192, #117); larger `try/catch` blocks write the
+/// handler once in a `Block` so handler size and nesting depth stay `O(1)`.
+const MAX_INLINE_CATCH_PLACES: usize = 5;
 const MAX_INLINE_HANDLER_OPS: usize = 2;
 
 /// Restructures `block` so that no `Exit(target)` is left: whatever follows
@@ -625,9 +625,10 @@ pub fn has_havoc(ops: &[IOp]) -> bool {
 /// what follows the `try` after them (corpus case `99-order-consumer-catch`).
 ///
 /// An exception can come from any statement (one that fails does nothing,
-/// as if it came just before it) or from code between statements, so the
-/// catch may be taken before each statement, before each `return`, `break`
-/// or `continue`, and at the end; a `throw` always takes it. Outside a
+/// as if it came just before it) or from code between statements (including
+/// before a leading `if`, loop, or block), so the catch may be taken before
+/// the body's first operation, before each statement, before each `return`,
+/// `break` or `continue`, and at the end; a `throw` always takes it. Outside a
 /// transaction what ran before stays. A transaction rolls back when an
 /// exception leaves it, so taking the catch from inside one is taking it
 /// where the transaction began, after a rollback that leaves no trace but
@@ -727,6 +728,13 @@ pub fn route_to_catch(
                     IOp::Exit(_) => {
                         havoc_group = None;
                     }
+                    IOp::Tx { body, .. } => {
+                        havoc_group = None;
+                        *places += if has_havoc(body) { 2 } else { 1 };
+                        if *places > limit {
+                            return true;
+                        }
+                    }
                     _ => {
                         havoc_group = None;
                         *places += 1;
@@ -738,8 +746,11 @@ pub fn route_to_catch(
             }
             false
         }
-        let mut places = 0;
-        if count(ops, &mut places, limit) {
+        let mut places = usize::from(matches!(
+            ops.first(),
+            Some(IOp::If { .. } | IOp::ForEach { .. } | IOp::Block { .. })
+        ));
+        if places > limit || count(ops, &mut places, limit) {
             return true;
         }
         // Account for the trailing catch place when `body` does not end with
@@ -855,8 +866,20 @@ fn route(
             matches!(op, IOp::If { cond: ICond::Opaque, site, then, otherwise }
                 if otherwise.is_empty()
                     && site.at == self.site.at
+                    && site.via == self.site.via
                     && then.len() == self.handler.len() + 1
                     && matches!(then.last(), Some(IOp::Exit(t)) if *t == self.to))
+        }
+        /// A plain-rollback transaction (`rollback` with no havocs): its
+        /// `then` branch is `self.take()` on an opaque condition, so it
+        /// already provides a catch place before the transaction.
+        fn is_plain_rollback(&self, op: &IOp) -> bool {
+            matches!(op, IOp::If { cond: ICond::Opaque, site, then, otherwise }
+                if site.at == self.site.at
+                    && site.via == self.site.via
+                    && then.len() == self.handler.len() + 1
+                    && matches!(then.last(), Some(IOp::Exit(t)) if *t == self.to)
+                    && matches!(otherwise.as_slice(), [IOp::Tx { .. }]))
         }
         /// `if opaque [take]` before `op`, unless it may be just before
         /// already: a place the catch may be taken.
@@ -983,12 +1006,17 @@ fn route(
                     tx @ IOp::Tx { .. } => {
                         havoc_group = None;
                         let (rolled, plain_rollback) = self.rollback(tx);
-                        // Keep a preceding catch place when rollback runs
-                        // havocs (e.g. `CountHavoc` halts without a skip edge),
-                        // so throwing before the transaction still reaches the
-                        // enclosing catch (#192 R1).
-                        if plain_rollback && out.last().is_some_and(|op| self.is_place(op)) {
-                            out.pop();
+                        // Keep or insert a preceding catch place when rollback
+                        // runs havocs (e.g. `CountHavoc` halts without a skip
+                        // edge), so throwing before the transaction still
+                        // reaches the catch without running its havocs
+                        // (#192 R1, #117).
+                        if plain_rollback {
+                            if out.last().is_some_and(|op| self.is_place(op)) {
+                                out.pop();
+                            }
+                        } else {
+                            self.push_place(&mut out);
                         }
                         out.push(rolled);
                     }
@@ -1024,9 +1052,20 @@ fn route(
             }
             out
         }
-        /// `block` on the whole body, the catch may be taken at its end too.
+        /// `block` on the whole body: the catch may be taken before anything
+        /// (a leading `if`, loop, or block included) and at the end too (#117).
         fn body(&self, ops: Vec<IOp>) -> Vec<IOp> {
+            let starts_with_throw = matches!(ops.first(), Some(IOp::Throw { .. }));
             let mut out = self.block(ops, &[]);
+            if !starts_with_throw
+                && !out
+                    .first()
+                    .is_some_and(|op| self.is_place(op) || self.is_plain_rollback(op))
+            {
+                let mut first = Vec::new();
+                self.push_place(&mut first);
+                out.splice(0..0, first);
+            }
             if !matches!(out.last(), Some(IOp::Exit(_))) {
                 self.push_place(&mut out);
             }
@@ -1049,14 +1088,7 @@ fn route(
         site,
         to: catch,
     };
-    // The catch may be taken before anything, a test the body starts with
-    // included.
     let mut cut = router.body(body);
-    if !cut.first().is_some_and(|op| router.is_place(op)) {
-        let mut first = Vec::new();
-        router.push_place(&mut first);
-        cut.splice(0..0, first);
-    }
     if !matches!(cut.last(), Some(IOp::Exit(_))) {
         cut.push(IOp::Exit(after));
     }
@@ -1272,8 +1304,10 @@ mod tests {
     }
 
     /// A transaction the exception leaves rolls back: the catch is taken
-    /// where it began. What its havocs did through other connections stays.
-    /// A throw inside it stays a throw (the run stopping there).
+    /// where it began, either before entering the transaction (without its
+    /// havocs) or after rolling it back (keeping what its havocs did through
+    /// other connections). A throw inside it stays a throw (the run stopping
+    /// there).
     #[test]
     fn a_transaction_the_catch_leaves_rolls_back() {
         assert_eq!(
@@ -1282,7 +1316,7 @@ mod tests {
                 vec![havoc(1)]
             )
             .as_deref(),
-            Some("if[h0 h1][tx[h0 throw] if[h1][]]")
+            Some("if[h1][if[h0 h1][tx[h0 throw] if[h1][]]]")
         );
     }
 
@@ -1786,6 +1820,116 @@ mod tests {
         assert!(
             got.contains(&(vec!["s1".into(), "outer".into()], None)),
             "outer catch must be directly reachable after s1 without executing inner Tx havoc; got runs: {got:?}"
+        );
+    }
+
+    /// Issue #117: in both the plain form and the `once` form, a leading `if`
+    /// testing a status must have a catch place BEFORE the `if` so throwing
+    /// before the test reaches the catch without inheriting the test's guard.
+    #[test]
+    fn a_leading_status_if_has_a_catch_place_before_it_in_both_forms() {
+        let status_if = IOp::If {
+            cond: ICond::Status {
+                bind: 0,
+                negated: false,
+                states: vec!["DONE".into()],
+            },
+            site: site(),
+            then: vec![IOp::Throw { site: site() }],
+            otherwise: vec![call("done")],
+        };
+        let plain = route(vec![status_if.clone()], &[call("fail")], &site(), 99, None).unwrap();
+        assert_eq!(
+            show(&plain),
+            "if[fail][if[fail][if[fail][done if[fail][]]]]"
+        );
+        // First op is an opaque branch running `fail` before the status `if`.
+        assert!(
+            matches!(
+                &plain[..],
+                [IOp::If {
+                    cond: ICond::Opaque,
+                    then,
+                    otherwise,
+                    ..
+                }] if show(then) == "fail"
+                    && matches!(otherwise.first(), Some(IOp::If { cond: ICond::Status { .. }, .. }))
+            ),
+            "plain form must take catch before leading status if: {plain:#?}"
+        );
+        let once = route(vec![status_if], &[call("fail")], &site(), 99, Some(97)).unwrap();
+        assert_eq!(
+            show(&once),
+            "block99[block97[if[exit97][] if[exit97][if[exit97][] done] if[exit97][] exit99] fail]"
+        );
+    }
+
+    /// Issue #117: a leading `ForEach` in plain form also gets a catch place
+    /// before the loop, while a leading `Throw` or plain-rollback `Tx` does
+    /// not duplicate the leading catch place.
+    #[test]
+    fn leading_foreach_throw_and_plain_rollback_tx() {
+        let lp = IOp::ForEach {
+            source: None,
+            bind: 0,
+            site: site(),
+            body: vec![call("step")],
+        };
+        let plain_loop = route(vec![lp], &[call("fail")], &site(), 99, None).unwrap();
+        assert!(
+            matches!(
+                &plain_loop[..],
+                [IOp::If {
+                    cond: ICond::Opaque,
+                    then,
+                    otherwise,
+                    ..
+                }] if show(then) == "fail"
+                    && matches!(otherwise.first(), Some(IOp::ForEach { .. }))
+            ),
+            "plain form must take catch before leading ForEach: {plain_loop:#?}"
+        );
+
+        let plain_throw = route(
+            vec![IOp::Throw { site: site() }],
+            &[call("fail")],
+            &site(),
+            99,
+            None,
+        )
+        .unwrap();
+        assert_eq!(show(&plain_throw), "fail");
+
+        let plain_tx = route(
+            vec![tx(vec![lock_key()])],
+            &[call("fail")],
+            &site(),
+            99,
+            None,
+        )
+        .unwrap();
+        assert_eq!(show(&plain_tx), "if[fail][tx[?] if[fail][]]");
+    }
+
+    /// A non-plain-rollback transaction (one containing a havoc) inside an `if`
+    /// branch still gets a catch place immediately before it so throwing before
+    /// entering the transaction reaches the catch without running its havoc.
+    #[test]
+    fn havoc_tx_inside_if_has_catch_place_before_tx() {
+        let body = vec![IOp::If {
+            cond: ICond::Status {
+                bind: 0,
+                negated: false,
+                states: vec!["A".into()],
+            },
+            site: site(),
+            then: vec![tx(vec![havoc(2)])],
+            otherwise: vec![call("other")],
+        }];
+        let plain = route(body, &[call("fail")], &site(), 99, None).unwrap();
+        assert_eq!(
+            show(&plain),
+            "block99[if[fail exit99][] if[if[fail exit99][] if[h2 fail exit99][tx[h2]]][if[fail exit99][] other] if[fail exit99][]]"
         );
     }
 }
