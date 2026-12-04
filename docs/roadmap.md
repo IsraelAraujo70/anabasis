@@ -542,8 +542,23 @@ the follow-ups of shipped work.
   clean-context Gemini 4 Neon soundness reviews, 15 compiling mutation proofs
   at `rc=101`, `tests/per_object_writes.rs`, and clean-origin corpus case
   `65-order-filter-status-write` passing on `everystate`, TLC 1.7.4, and real
-  Postgres + M5 conformance). Remaining scope: ordinary-method `this` scoping
-  stays tracked in [#130][#130].
+  Postgres + M5 conformance). Follow-up: ordinary-method `this` scoping
+  landed in [#130][#130] below.
+- *Ordinary-method `this` scoping (done in the PR that closes
+  [#130][#130]).* Extends `WriteSet::of` in `extract/writes.rs` with a
+  whole-project soundness audit (`OrdinaryThisAudit`) so `this` written by
+  dynamic key (`Object.assign(this, init)`, `this[k] = v`) or handed out to a
+  call (`onModuleInit() { this.bus.subscribe(this.handle.bind(this)); }`,
+  `register(this)`) inside an ordinary instance method of an eligible class
+  scopes to that class's hierarchy (`this_any`/`this_fields`) rather than
+  poisoning `PrismaClient` subclass wrappers (`runTransaction`/`transaction`)
+  and unrelated `row.status`/`Date` reads across the project. All adversarial
+  `this`-rebind, extraction, prototype, decorator, global-aliasing, `thisArg`,
+  proxy, and cross-file channels fail closed (verified across two clean-context
+  Gemini 4 Neon soundness reviews with conservative round-2 collapses,
+  `tests/ordinary_method_this.rs`, `tests/aliases.rs`, compiling mutation
+  proofs at `rc=101`, and full `ANABASIS_REQUIRE_TLC=1` corpus parity). No IR
+  (`18`) or check report (`12`) version bump.
 - *Leading catch place in the plain catch form (done in the PR that closes
   [#117][#117]).* Aligns the inline plain catch form of `route` in
   `extract/ops.rs` with #115's `once` form by moving leading catch-place

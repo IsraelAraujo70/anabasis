@@ -488,6 +488,47 @@ fn a_field_written_in_a_constructor_is_not_trusted() {
     }
 }
 
+/// `this` handed out or written by a dynamic key in an ordinary method of an
+/// unrelated class (`onModuleInit() { bus.subscribe(this.handle.bind(this)) }`,
+/// `register(this)`, `Object.assign(this, ...)`, `this[k] = v`) leaves the
+/// client subclass's methods followed and row reads trusted (#130).
+#[test]
+fn ordinary_method_this_of_unrelated_class_keeps_client_and_reads_trusted() {
+    for (name, text) in [
+        (
+            "on-module-init-bind",
+            "import { Injectable, type OnModuleInit } from '@nestjs/common';\n\
+             import type { EventBus } from 'event-bus';\n\
+             @Injectable()\n\
+             export class EventsConsumer implements OnModuleInit {\n\
+               constructor(private readonly bus: EventBus) {}\n\
+               onModuleInit() { this.bus.subscribe(this.handle.bind(this)); }\n\
+               handle(_e: unknown) {}\n\
+             }\n",
+        ),
+        (
+            "ordinary-method-register",
+            "declare function register(x: object): void;\n\
+             export class Worker {\n\
+               start() { register(this); }\n\
+             }\n",
+        ),
+        (
+            "ordinary-method-assign-and-computed",
+            "export class Settings {\n\
+               configure(init: object) { Object.assign(this, init); }\n\
+               set(key: string, value: unknown) { (this as Record<string, unknown>)[key] = value; }\n\
+             }\n",
+        ),
+    ] {
+        let ir = ir_after(BOOKINGS, &format!("aliases-130-{name}"), |root| {
+            add_file(root, "src/common/unrelated_method.ts", text);
+        });
+        assert!(trusted_test(&ir), "{name}");
+        assert!(uncovered(&ir).is_empty(), "{name}: {:?}", uncovered(&ir));
+    }
+}
+
 /// The conditions of every `if` in `v`, as JSON text.
 fn find_ifs(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
