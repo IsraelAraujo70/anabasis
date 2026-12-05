@@ -1,0 +1,35 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`cancel` reads the order and writes CANCELLED by id alone without a compare-and-set `where.status` or row lock: a concurrent `ship` can move the order to SHIPPED before `cancel` writes, overwriting the terminal SHIPPED status."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.repo.ts"
+line = 27
+snippet = "return this.db.order.update({ where: { id }, data: { status } });"
+transitions = ["SHIPPED -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+`cancel`'s update has no status in its `where`, and no lock protects the read before it."""
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.repo.ts"
+line = 27
+snippet = "return this.db.order.update({ where: { id }, data: { status } });"
+
+[promises.no-stale-transition]
+verdict = "holds"
+why = """
+The unrelated dynamic write `headers[key] = value` in `src/common/metadata.ts` makes the in-memory `order.status` test opaque, so `no-stale-transition` cannot see a tested-read staleness; `terminal-is-final` and `transition-is-guarded` still catch the unguarded `SHIPPED -> CANCELLED` write."""
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
