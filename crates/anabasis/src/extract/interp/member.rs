@@ -2046,7 +2046,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 match pe {
                     Expression::StringLiteral(_) => {
-                        if self.provider_obj_exposes_tracked(file, obj, None, tracked) {
+                        if self.provider_obj_exposes_tracked(file, obj, None, tracked, false) {
                             return false;
                         }
                         continue;
@@ -2105,9 +2105,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             // Non-tracked project symbol: must be a class declaration
                             // or an unmutated `const` string/Symbol injection token
                             // (rejects function parameters like `provide: token`),
-                            // and cannot alias/inject a tracked holder class under
-                            // an unrelated token.
-                            if self.provider_obj_exposes_tracked(file, obj, None, tracked) {
+                            // and cannot alias/inject a tracked holder class whose
+                            // holder fields may be mutated or the primary ambient client.
+                            if self.provider_obj_exposes_tracked(file, obj, None, tracked, false) {
                                 return false;
                             }
                             let dsem = &self.p.files[df].semantic;
@@ -2133,8 +2133,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             continue;
                         }
                         // External package import token (e.g. `HttpService` from `@nestjs/axios`):
-                        // cannot alias/inject a tracked holder class.
-                        if self.provider_obj_exposes_tracked(file, obj, None, tracked) {
+                        // cannot alias/inject ANY tracked holder class.
+                        if self.provider_obj_exposes_tracked(file, obj, None, tracked, true) {
                             return false;
                         }
                         let is_external_pkg_token = self
@@ -2865,7 +2865,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let is_als_spec = |s: &str| matches!(s, "node:async_hooks" | "async_hooks");
         let is_process_spec = |s: &str| matches!(s, "node:process" | "process");
         let is_prisma_spec = |s: &str| s == "@prisma/client" || s.contains("prisma/client");
-        let is_nestjs_core_spec = |s: &str| s == "@nestjs/core" || s.starts_with("@nestjs/core/");
+        let is_nestjs_core_spec = |s: &str| {
+            s == "@nestjs/core" || s.starts_with("@nestjs/core/") || s.contains("nestjs-discovery")
+        };
         // Closed positive allowlist for `@nestjs/core` exports that cannot
         // enumerate or extract arbitrary DI container instances (`DiscoveryService`,
         // `DiscoveryModule`, `ModulesContainer`, `ModuleRef`, `MetadataScanner`,
@@ -3322,7 +3324,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         continue;
                     }
-                    let safe_bootstrap_method = matches!(
+                    // Read-only accessors that do not return `this` or a
+                    // container-holding microservice instance.
+                    if matches!(method, "getHttpAdapter" | "getUrl" | "getHttpServer") {
+                        continue;
+                    }
+                    // Chainable/fluent bootstrap methods (including `init()` and
+                    // `connectMicroservice()`, which return `app` / `INestMicroservice`
+                    // carrying the internal DI container) are only safe when their
+                    // return value is discarded (statement-level call, optionally
+                    // wrapped in `await` or `void`).
+                    let safe_discarded_bootstrap = matches!(
                         method,
                         "use"
                             | "useGlobalPipes"
@@ -3339,11 +3351,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             | "listen"
                             | "init"
                             | "close"
-                            | "getHttpAdapter"
-                            | "getUrl"
                             | "useLogger"
                             | "flushLogs"
-                            | "getHttpServer"
                             | "setBaseViewsDir"
                             | "setViewEngine"
                             | "useStaticAssets"
@@ -3352,7 +3361,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             | "disable"
                             | "enable"
                     );
-                    if !safe_bootstrap_method {
+                    if !safe_discarded_bootstrap || !is_discarded_call_result(nodes, call_id) {
                         return false;
                     }
                 }
@@ -3413,22 +3422,71 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// Whether a custom provider object `{ provide: X, ... }` aliases or injects
-    /// a tracked holder class under a different token (e.g. `{ provide: 'ALIAS',
-    /// useExisting: OrdersController }` or `{ provide: ConfigService, useFactory:
-    /// (c) => c, inject: [OrdersController] }`).
+    /// a tracked holder class under a different token in a way that could expose
+    /// it to mutation:
+    /// - `useExisting: TrackedClass` is always rejected (aliases an existing
+    ///   tracked singleton under an unrelated token).
+    /// - When `strict_external` is true (`provide: ExternalPkgToken`), any
+    ///   `useClass` or `inject` referencing a tracked class is rejected.
+    /// - Otherwise (`provide:` is a local class/const/string token), `useClass`
+    ///   and `inject` are rejected when the referenced tracked class is the
+    ///   primary ambient client OR has any holder field whose property name is
+    ///   written anywhere in the project (or if `inject` uses `forwardRef` /
+    ///   non-static expressions).
     fn provider_obj_exposes_tracked(
         &self,
         file: FileId,
         obj: &'a oxc_ast::ast::ObjectExpression<'a>,
         allowed_cls: Option<ClassSym>,
         tracked: &TrackedHolders<'a>,
+        strict_external: bool,
     ) -> bool {
-        let is_disallowed_tracked_expr = |e: &'a Expression<'a>| -> bool {
+        let cls_has_written_holder_member = |cls: ClassSym| -> bool {
+            if cls == tracked.primary {
+                return true;
+            }
+            let Some(fields) = tracked.fields.get(&cls) else {
+                return true;
+            };
+            if fields.is_empty() {
+                return true;
+            }
+            if fields
+                .keys()
+                .any(|f| self.writes.writes_prop_or_accessor_static(f))
+            {
+                return true;
+            }
+            if let Some(methods) = tracked.methods.get(&cls)
+                && methods
+                    .iter()
+                    .any(|m| self.writes.writes_prop_or_accessor_static(m))
+            {
+                return true;
+            }
+            false
+        };
+        let check_expr = |e: &'a Expression<'a>, reject_all_tracked: bool| -> bool {
             let e = strip_parens(e);
             match e {
                 Expression::Identifier(id) => self
                     .declaration_through_barrels(file, id)
-                    .is_some_and(|cls| tracked.classes.contains(&cls) && Some(cls) != allowed_cls),
+                    .is_some_and(|cls| {
+                        tracked.classes.contains(&cls)
+                            && Some(cls) != allowed_cls
+                            && (reject_all_tracked || cls_has_written_holder_member(cls))
+                    }),
+                Expression::CallExpression(c)
+                    if self.is_nestjs_common_import(
+                        file,
+                        strip_parens(&c.callee),
+                        "forwardRef",
+                    ) =>
+                {
+                    // Reject `forwardRef(() => TrackedClass)` inside `inject:`
+                    // / `useExisting:`.
+                    true
+                }
                 _ => false,
             }
         };
@@ -3442,8 +3500,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .and_then(|n| n.as_str().map(str::to_owned))
                 .as_deref()
             {
-                Some("useExisting" | "useClass") => {
-                    if is_disallowed_tracked_expr(&op.value) {
+                Some("useExisting") => {
+                    if check_expr(&op.value, true) {
+                        return true;
+                    }
+                }
+                Some("useClass") => {
+                    if check_expr(&op.value, strict_external) {
                         return true;
                     }
                 }
@@ -3455,7 +3518,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         let Some(el_expr) = el.as_expression().map(strip_parens) else {
                             return true;
                         };
-                        if is_disallowed_tracked_expr(el_expr) {
+                        if check_expr(el_expr, strict_external) {
                             return true;
                         }
                         // `{ token: OrdersController, optional: true }`
@@ -3463,7 +3526,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             for tp in &tok_obj.properties {
                                 if let ObjectPropertyKind::ObjectProperty(top) = tp
                                     && top.key.is_specific_static_name("token")
-                                    && is_disallowed_tracked_expr(&top.value)
+                                    && check_expr(&top.value, strict_external)
                                 {
                                     return true;
                                 }
@@ -7301,6 +7364,7 @@ impl RuntimeDynamicLoadAudit<'_> {
         !v.contains("async_hooks")
             && !v.contains("prisma")
             && !v.starts_with("@nestjs/core")
+            && !v.contains("nestjs-discovery")
             && !matches!(
                 v,
                 "module"
@@ -12119,6 +12183,25 @@ fn is_safe_holder_iter_sym(sem: &Semantic<'_>, sym: SymbolId) -> bool {
         }
     }
     true
+}
+
+/// Whether the result of `call_id` is discarded at statement level (optionally
+/// wrapped only in parentheses, `await`, or `void`, never bound to a variable,
+/// cast, chained, passed as an argument, or returned).
+fn is_discarded_call_result(nodes: &oxc_semantic::AstNodes<'_>, call_id: NodeId) -> bool {
+    let mut cur = call_id;
+    loop {
+        let p = nodes.parent_id(cur);
+        if p == cur {
+            return false;
+        }
+        match nodes.kind(p) {
+            AstKind::ParenthesizedExpression(_) | AstKind::AwaitExpression(_) => cur = p,
+            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => cur = p,
+            AstKind::ExpressionStatement(_) => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// Collects the spans of unexported top-level functions in `source` whose ONLY

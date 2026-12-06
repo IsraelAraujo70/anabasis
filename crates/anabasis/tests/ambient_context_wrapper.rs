@@ -3109,6 +3109,54 @@ fn round_2_di_discovery_and_func_call_regressions_fail_closed() {
                 );
             },
         ),
+        (
+            "r3-chain1-app-set-global-prefix-escapes-container",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/main.ts"),
+                    "const app = await NestFactory.create(AppModule);",
+                    "const app = await NestFactory.create(AppModule);\nconst same = app.setGlobalPrefix('') as unknown as { container: unknown };\nvoid same;",
+                );
+            },
+        ),
+        (
+            "r3-chain3-await-app-init-escapes-container",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/main.ts"),
+                    "const app = await NestFactory.create(AppModule);",
+                    "const app = await NestFactory.create(AppModule);\nconst same = (await app.init()) as unknown as { container: unknown };\nvoid same;",
+                );
+            },
+        ),
+        (
+            "r3-connect-microservice-escapes-container",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/main.ts"),
+                    "const app = await NestFactory.create(AppModule);",
+                    "const app = await NestFactory.create(AppModule);\nconst ms = app.connectMicroservice({});\nvoid ms;",
+                );
+            },
+        ),
     ];
 
     for (name, proc_id, mutate) in cases {
