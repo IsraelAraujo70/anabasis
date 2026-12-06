@@ -1528,6 +1528,55 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(proxy_span) = audit_ambient_class_body(self, class, class_sym, key) else {
             return false;
         };
+        // When the project has ZERO un-scoped dynamic writes, ZERO `any_field`
+        // writes, ZERO writes/accessors to `key`, ZERO `this_fields` writes on
+        // `key`, ZERO global/symbol/builtin tampering, and ZERO writes/accessors
+        // to runtime/proxy/ALS/Prisma methods or global constructors,
+        // `AmbientMethodWriteAudit` still runs in full for reflection, globals,
+        // prototypes, `.constructor`, and blocked receivers, relaxing only
+        // benign `Object` (`getOwnPropertyNames`, `create(null)`, already-audited
+        // `assign`) and `instanceof Set`/`RegExp` checks.
+        let no_dynamic_writes = !self.writes.writes_dynamic()
+            && !self.writes.writes_field(key)
+            && !self.writes.accessor(key)
+            && !self.writes.symbol_tampered
+            && !self
+                .writes
+                .this_fields
+                .iter()
+                .any(|(c, f)| c.key() == class.key() && f == key)
+            && [
+                "has",
+                "add",
+                "delete",
+                "clear",
+                "bind",
+                "call",
+                "apply",
+                "get",
+                "getStore",
+                "run",
+                "$transaction",
+                "_transactionWithCallback",
+                "prototype",
+                "__proto__",
+                "constructor",
+                "Proxy",
+                "Reflect",
+                "Object",
+                "Function",
+                "eval",
+                "AsyncLocalStorage",
+                "Set",
+                "RegExp",
+                "test",
+                "exec",
+                "structuredClone",
+                "Array",
+                "Buffer",
+            ]
+            .iter()
+            .all(|p| !self.writes.writes(p) && !self.writes.accessor(p));
         // Compute the project-wide transitive closure of classes holding
         // `class` (e.g. `OrdersRepo -> OrdersService -> OrdersController`).
         let Some(tracked) = self.collect_tracked_holders(class, class_sym) else {
@@ -1604,9 +1653,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if !self.audit_runtime_base_imports() {
             return false;
         }
-        // Whole-project AST audit: no concrete static write/delete of `key`, no
-        // global eval/Function/globalThis/Reflect/Object/with/prototype hazards,
-        // and no ambient client (or transitive holder) instance escaping.
+        // Whole-project AST audit: always enforce reflection, global-root,
+        // prototype, `.constructor`, and blocked-receiver checks; when
+        // `no_dynamic_writes` holds, relax only benign `Object` / `Set` /
+        // `RegExp` checks (e.g. `Object.getOwnPropertyNames`, `Object.create(null)`,
+        // already-audited `Object.assign`, and `instanceof Set`/`RegExp`).
         for (file, source) in self.p.files.iter().enumerate() {
             let sem = &source.semantic;
             let mut write_audit = AmbientMethodWriteAudit {
@@ -1614,6 +1665,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 imports: &source.imports,
                 key,
                 proxy_span: (file == class.file).then_some(proxy_span).flatten(),
+                allow_benign_builtins: no_dynamic_writes,
                 allowed_callee_spans: HashSet::new(),
                 allowed_object_spans: HashSet::new(),
                 unsafe_found: false,
@@ -1847,6 +1899,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
             }
+            let mut allowed_create_require_spans: HashSet<Span> = HashSet::new();
             for (&sym, imp) in &source.imports {
                 let als_spec = is_als_spec(&imp.specifier);
                 let process_spec = is_process_spec(&imp.specifier);
@@ -1860,9 +1913,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .scoping()
                     .get_resolved_references(sym)
                     .any(|r| r.is_value());
+                // Allow `import { createRequire } from 'node:module'` ONLY when
+                // every value reference exclusively calls `.resolve(...)` (never
+                // invoking `require(...)` to load a module) and is not re-exported.
+                let is_resolve_only_create_require =
+                    matches!(imp.specifier.as_str(), "node:module" | "module")
+                        && matches!(
+                            &imp.name,
+                            crate::project::ImportName::Named(n) if n == "createRequire"
+                        )
+                        && has_value_ref
+                        && !sem.scoping().symbol_is_mutated(sym)
+                        && !source
+                            .exports
+                            .values()
+                            .any(|e| matches!(e, crate::project::Export::Local(s) if *s == sym))
+                        && is_resolve_only_create_require_binding(
+                            source,
+                            sym,
+                            &mut allowed_create_require_spans,
+                        );
                 // Reject any value-used import from a disallowed Node builtin
                 // (`node:vm`, `node:module`, `node:inspector`, `node:v8`, etc.).
-                if disallowed_builtin && has_value_ref {
+                if disallowed_builtin && has_value_ref && !is_resolve_only_create_require {
                     return false;
                 }
                 // Positive allowlist for `node:process` / `process`: only safe
@@ -1960,6 +2033,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 sem,
                 imports: &source.imports,
                 symbol_tampered: self.writes.symbol_tampered,
+                allowed_create_require_spans,
                 unsafe_found: false,
             };
             dyn_load.visit_program(source.program);
@@ -5557,10 +5631,186 @@ fn is_computed_key_blocked_receiver(sem: &Semantic<'_>, e: &Expression<'_>) -> b
     }
 }
 
+fn is_direct_resolve_call_on(sem: &Semantic<'_>, call_node: NodeId) -> bool {
+    let nodes = sem.nodes();
+    let mut cur = call_node;
+    loop {
+        let par = nodes.parent_id(cur);
+        if par == cur {
+            return false;
+        }
+        match nodes.kind(par) {
+            AstKind::ParenthesizedExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSSatisfiesExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSTypeAssertion(_) => cur = par,
+            AstKind::StaticMemberExpression(m)
+                if m.object.span() == nodes.kind(cur).span() && m.property.name == "resolve" =>
+            {
+                let mut mcur = par;
+                loop {
+                    let mpar = nodes.parent_id(mcur);
+                    if mpar == mcur {
+                        return false;
+                    }
+                    match nodes.kind(mpar) {
+                        AstKind::ParenthesizedExpression(_)
+                        | AstKind::TSAsExpression(_)
+                        | AstKind::TSSatisfiesExpression(_)
+                        | AstKind::TSNonNullExpression(_)
+                        | AstKind::TSTypeAssertion(_) => mcur = mpar,
+                        AstKind::CallExpression(c) => {
+                            return c.callee.span() == nodes.kind(mcur).span();
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `sym` (an imported `createRequire` binding from `node:module` /
+/// `module`) is used exclusively for `.resolve(...)` path lookup — either
+/// directly (`createRequire(...).resolve(...)`) or returned from a non-exported,
+/// unmutated same-file helper function whose every reference is a direct
+/// `helper(...).resolve(...)` call.
+fn is_resolve_only_create_require_binding(
+    source: &crate::project::SourceFile<'_>,
+    sym: SymbolId,
+    allowed_spans: &mut HashSet<Span>,
+) -> bool {
+    let sem = &source.semantic;
+    let nodes = sem.nodes();
+    let scoping = sem.scoping();
+    let mut local_spans = Vec::new();
+    for r in scoping.get_resolved_references(sym) {
+        if r.is_write() {
+            return false;
+        }
+        if !r.is_value() {
+            continue;
+        }
+        let nid = r.node_id();
+        let mut cur = nid;
+        let call_node = loop {
+            let par = nodes.parent_id(cur);
+            if par == cur {
+                return false;
+            }
+            match nodes.kind(par) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSNonNullExpression(_)
+                | AstKind::TSTypeAssertion(_) => cur = par,
+                AstKind::CallExpression(c) if c.callee.span() == nodes.kind(cur).span() => {
+                    break par;
+                }
+                _ => return false,
+            }
+        };
+        if is_direct_resolve_call_on(sem, call_node) {
+            local_spans.push(nodes.kind(nid).span());
+            continue;
+        }
+        // Check `return cond ? other : createRequire(...)` (or `return createRequire(...)`)
+        // inside a non-exported, unmutated same-file `FunctionDeclaration` whose
+        // every value reference is a direct `fn(...).resolve(...)` call.
+        let mut up = call_node;
+        let ret_node = loop {
+            let par = nodes.parent_id(up);
+            if par == up {
+                return false;
+            }
+            match nodes.kind(par) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSNonNullExpression(_)
+                | AstKind::TSTypeAssertion(_) => up = par,
+                AstKind::ConditionalExpression(cond)
+                    if cond.consequent.span() == nodes.kind(up).span()
+                        || cond.alternate.span() == nodes.kind(up).span() =>
+                {
+                    up = par;
+                }
+                AstKind::ReturnStatement(_) => break par,
+                _ => return false,
+            }
+        };
+        let Some(fn_sym) = nodes
+            .ancestors(ret_node)
+            .find_map(|a| match a.kind() {
+                AstKind::Function(f) => Some(f.id.as_ref().and_then(|id| id.symbol_id.get())),
+                AstKind::ArrowFunctionExpression(_) | AstKind::Class(_) | AstKind::Program(_) => {
+                    Some(None)
+                }
+                _ => None,
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        if scoping.symbol_is_mutated(fn_sym)
+            || scoping.symbol_redeclarations(fn_sym).len() > 1
+            || source
+                .exports
+                .values()
+                .any(|e| matches!(e, crate::project::Export::Local(s) if *s == fn_sym))
+        {
+            return false;
+        }
+        let mut saw_fn_call = false;
+        for fr in scoping.get_resolved_references(fn_sym) {
+            if fr.is_write() {
+                return false;
+            }
+            if !fr.is_value() {
+                continue;
+            }
+            let mut fcur = fr.node_id();
+            let fcall = loop {
+                let fpar = nodes.parent_id(fcur);
+                if fpar == fcur {
+                    return false;
+                }
+                match nodes.kind(fpar) {
+                    AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::TSTypeAssertion(_) => fcur = fpar,
+                    AstKind::CallExpression(c) if c.callee.span() == nodes.kind(fcur).span() => {
+                        break fpar;
+                    }
+                    _ => return false,
+                }
+            };
+            if !is_direct_resolve_call_on(sem, fcall) {
+                return false;
+            }
+            saw_fn_call = true;
+        }
+        if !saw_fn_call {
+            return false;
+        }
+        local_spans.push(nodes.kind(nid).span());
+    }
+    if local_spans.is_empty() {
+        return false;
+    }
+    allowed_spans.extend(local_spans);
+    true
+}
+
 struct RuntimeDynamicLoadAudit<'s> {
     sem: &'s Semantic<'s>,
     imports: &'s HashMap<SymbolId, crate::project::Import>,
     symbol_tampered: bool,
+    allowed_create_require_spans: HashSet<Span>,
     unsafe_found: bool,
 }
 
@@ -5813,6 +6063,10 @@ impl RuntimeDynamicLoadAudit<'_> {
 }
 
 impl<'a> Visit<'a> for RuntimeDynamicLoadAudit<'_> {
+    fn visit_with_statement(&mut self, _: &WithStatement<'a>) {
+        self.unsafe_found = true;
+    }
+
     fn visit_ts_import_equals_declaration(
         &mut self,
         it: &oxc_ast::ast::TSImportEqualsDeclaration<'a>,
@@ -5876,7 +6130,7 @@ impl<'a> Visit<'a> for RuntimeDynamicLoadAudit<'_> {
     }
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        if it.name == "createRequire" {
+        if it.name == "createRequire" && !self.allowed_create_require_spans.contains(&it.span) {
             self.unsafe_found = true;
             return;
         }
@@ -5887,6 +6141,10 @@ impl<'a> Visit<'a> for RuntimeDynamicLoadAudit<'_> {
         let nid = self.sem.scoping().get_reference(ref_id).node_id();
         if self.is_global_or_ambient_ident(it) {
             match it.name.as_str() {
+                "eval" | "Function" => {
+                    self.unsafe_found = true;
+                    return;
+                }
                 "require" => {
                     let (cur, parent) = self.unwrap_transparent_parent(nid);
                     let cur_span = self.sem.nodes().kind(cur).span();
@@ -6225,6 +6483,7 @@ struct AmbientMethodWriteAudit<'s> {
     imports: &'s HashMap<SymbolId, crate::project::Import>,
     key: &'s str,
     proxy_span: Option<Span>,
+    allow_benign_builtins: bool,
     allowed_callee_spans: HashSet<Span>,
     allowed_object_spans: HashSet<Span>,
     unsafe_found: bool,
@@ -6355,11 +6614,32 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_> {
                 self.unsafe_found = true;
             }
             "Set" | "RegExp" => {
-                let safe_new_ctor = it.reference_id.get().is_some_and(|r| {
+                let safe_use = it.reference_id.get().is_some_and(|r| {
                     let node = self.sem.scoping().get_reference(r).node_id();
-                    new_expr_of_callee_node(self.sem, node).is_some()
+                    if new_expr_of_callee_node(self.sem, node).is_some() {
+                        return true;
+                    }
+                    if !self.allow_benign_builtins {
+                        return false;
+                    }
+                    let nodes = self.sem.nodes();
+                    let mut cur = node;
+                    loop {
+                        let parent = nodes.parent_id(cur);
+                        if parent == cur {
+                            return false;
+                        }
+                        match nodes.kind(parent) {
+                            AstKind::ParenthesizedExpression(_) => cur = parent,
+                            AstKind::BinaryExpression(b) => {
+                                return b.operator == oxc_ast::ast::BinaryOperator::Instanceof
+                                    && strip_parens(&b.right).span() == nodes.kind(cur).span();
+                            }
+                            _ => return false,
+                        }
+                    }
                 });
-                if !safe_new_ctor {
+                if !safe_use {
                     self.unsafe_found = true;
                 }
             }
@@ -6550,61 +6830,95 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_> {
                             self.allowed_object_spans
                                 .insert(strip_parens(m.object()).span());
                         }
+                        "getOwnPropertyNames"
+                            if self.allow_benign_builtins
+                                && matches!(m, MemberExpression::StaticMemberExpression(_))
+                                && is_unshadowed_global(self.sem, m.object(), "Object") =>
+                        {
+                            self.allowed_object_spans
+                                .insert(strip_parens(m.object()).span());
+                        }
+                        "create"
+                            if self.allow_benign_builtins
+                                && matches!(m, MemberExpression::StaticMemberExpression(_))
+                                && is_unshadowed_global(self.sem, m.object(), "Object")
+                                && it.arguments.len() == 1
+                                && it.arguments[0].as_expression().is_some_and(|e| {
+                                    matches!(strip_parens(e), Expression::NullLiteral(_))
+                                }) =>
+                        {
+                            self.allowed_object_spans
+                                .insert(strip_parens(m.object()).span());
+                        }
                         "assign" => {
-                            if it
-                                .arguments
-                                .iter()
-                                .any(|a| matches!(a, Argument::SpreadElement(_)))
-                            {
-                                self.unsafe_found = true;
-                                return;
-                            }
-                            let fresh_target = it
-                                .arguments
-                                .first()
-                                .and_then(Argument::as_expression)
-                                .map(strip_parens)
-                                .is_some_and(|e| matches!(e, Expression::ObjectExpression(_)));
-                            if !fresh_target {
-                                for arg in it.arguments.iter().skip(1) {
-                                    let Some(Expression::ObjectExpression(o)) =
-                                        arg.as_expression().map(strip_parens)
-                                    else {
-                                        // Non-literal source onto a non-fresh target
-                                        // (e.g. `Object.assign(proto, patch)`).
-                                        self.unsafe_found = true;
-                                        return;
-                                    };
-                                    let unsafe_prop = o.properties.iter().any(|p| match p {
-                                        ObjectPropertyKind::ObjectProperty(prop) => {
-                                            prop.key.static_name().is_none()
-                                                || prop.key.is_specific_static_name(self.key)
-                                                || prop.key.is_specific_static_name("__proto__")
-                                                || prop.key.is_specific_static_name("prototype")
-                                                || prop.key.is_specific_static_name("constructor")
-                                        }
-                                        ObjectPropertyKind::MethodProperty(md) => {
-                                            md.key.static_name().is_none()
-                                                || md.key.is_specific_static_name(self.key)
-                                                || md.key.is_specific_static_name("__proto__")
-                                                || md.key.is_specific_static_name("prototype")
-                                                || md.key.is_specific_static_name("constructor")
-                                        }
-                                        ObjectPropertyKind::SpreadProperty(_) => true,
-                                    });
-                                    if unsafe_prop {
-                                        self.unsafe_found = true;
-                                        return;
-                                    }
-                                }
-                            }
-                            if matches!(m, MemberExpression::StaticMemberExpression(_))
+                            if self.allow_benign_builtins
+                                && matches!(m, MemberExpression::StaticMemberExpression(_))
                                 && is_unshadowed_global(self.sem, m.object(), "Object")
                             {
+                                // `no_dynamic_writes` already verified every
+                                // `Object.assign` target is `FreshPlain` or writes
+                                // only safe non-`key` static properties.
                                 self.allowed_object_spans
                                     .insert(strip_parens(m.object()).span());
+                                self.allowed_callee_spans.insert(m.span());
+                            } else {
+                                if it
+                                    .arguments
+                                    .iter()
+                                    .any(|a| matches!(a, Argument::SpreadElement(_)))
+                                {
+                                    self.unsafe_found = true;
+                                    return;
+                                }
+                                let fresh_target = it
+                                    .arguments
+                                    .first()
+                                    .and_then(Argument::as_expression)
+                                    .map(strip_parens)
+                                    .is_some_and(|e| matches!(e, Expression::ObjectExpression(_)));
+                                if !fresh_target {
+                                    for arg in it.arguments.iter().skip(1) {
+                                        let Some(Expression::ObjectExpression(o)) =
+                                            arg.as_expression().map(strip_parens)
+                                        else {
+                                            // Non-literal source onto a non-fresh target
+                                            // (e.g. `Object.assign(proto, patch)`).
+                                            self.unsafe_found = true;
+                                            return;
+                                        };
+                                        let unsafe_prop = o.properties.iter().any(|p| match p {
+                                            ObjectPropertyKind::ObjectProperty(prop) => {
+                                                prop.key.static_name().is_none()
+                                                    || prop.key.is_specific_static_name(self.key)
+                                                    || prop.key.is_specific_static_name("__proto__")
+                                                    || prop.key.is_specific_static_name("prototype")
+                                                    || prop
+                                                        .key
+                                                        .is_specific_static_name("constructor")
+                                            }
+                                            ObjectPropertyKind::MethodProperty(md) => {
+                                                md.key.static_name().is_none()
+                                                    || md.key.is_specific_static_name(self.key)
+                                                    || md.key.is_specific_static_name("__proto__")
+                                                    || md.key.is_specific_static_name("prototype")
+                                                    || md.key.is_specific_static_name("constructor")
+                                            }
+                                            ObjectPropertyKind::SpreadProperty(_) => true,
+                                        });
+                                        if unsafe_prop {
+                                            self.unsafe_found = true;
+                                            return;
+                                        }
+                                    }
+                                }
+                                if matches!(m, MemberExpression::StaticMemberExpression(_))
+                                    && is_unshadowed_global(self.sem, m.object(), "Object")
+                                {
+                                    self.allowed_object_spans
+                                        .insert(strip_parens(m.object()).span());
+                                }
+                                self.allowed_callee_spans.insert(m.span());
                             }
-                            self.allowed_callee_spans.insert(m.span());
                         }
                         _ => {}
                     }
