@@ -112,13 +112,24 @@ impl<'a> WriteSet<'a> {
         let mut pre_define_any = false;
         for (file, source) in p.files.iter().enumerate() {
             file_eval.push(has_direct_eval(source.program));
-            collect_define_prop_keys(source.program, &mut pre_define_keys, &mut pre_define_any);
             for node in source.semantic.nodes().iter() {
                 if let AstKind::Class(class) = node.kind() {
                     class_by_ptr
                         .insert(std::ptr::from_ref(class) as usize, ClassRef { file, class });
                 }
             }
+        }
+        let symbol_tampered = symbol_global_may_be_tampered(p, &file_eval);
+        for (file, source) in p.files.iter().enumerate() {
+            collect_define_prop_keys(
+                p,
+                file,
+                &source.semantic,
+                source.program,
+                symbol_tampered,
+                &mut pre_define_keys,
+                &mut pre_define_any,
+            );
         }
         let mut this_any_ptrs: HashSet<usize> = HashSet::new();
         let mut this_field_ptrs: HashSet<(usize, String)> = HashSet::new();
@@ -140,6 +151,7 @@ impl<'a> WriteSet<'a> {
                 set: &mut set,
                 sem: &source.semantic,
                 file_eval: &file_eval,
+                symbol_tampered,
                 pre_define_keys: &pre_define_keys,
                 pre_define_any,
                 class_by_ptr: &class_by_ptr,
@@ -367,6 +379,9 @@ struct Finder<'p, 's, 'w, 'a> {
     set: &'w mut WriteSet<'a>,
     sem: &'s Semantic<'a>,
     file_eval: &'s [bool],
+    /// Whether `Symbol`, `Symbol.for`, `Object.defineProperty`, or
+    /// `Reflect.defineProperty` may be mutated or shadowed via `eval`/`with`.
+    symbol_tampered: bool,
     /// Property names targeted anywhere in the project by `defineProperty`
     /// (which can install a getter/setter on an aliased `Object.prototype`).
     pre_define_keys: &'s HashSet<String>,
@@ -2070,8 +2085,17 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
             && writer(m)
         {
             let name = m.static_property_name().and_then(|n| n.as_str());
+            let safe_symbol_data_def = name == Some("defineProperty")
+                && is_safe_symbol_data_define_property(
+                    self.p,
+                    self.file,
+                    self.sem,
+                    it,
+                    self.symbol_tampered,
+                );
             if let Some(name) = name {
                 match name {
+                    "defineProperty" if safe_symbol_data_def => {}
                     "defineProperty" => match it.arguments.get(1).and_then(Argument::as_expression)
                     {
                         Some(e) => match e.get_inner_expression() {
@@ -2146,6 +2170,7 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                             }
                         }
                     }
+                    Some("defineProperty") if safe_symbol_data_def => {}
                     Some("defineProperty" | "deleteProperty" | "set") => {
                         let static_key = it
                             .arguments
@@ -2410,19 +2435,42 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
 /// Collect property names targeted by `defineProperty` / `defineProperties` /
 /// `__defineGetter__` / `__defineSetter__` / `setPrototypeOf` across the file,
 /// which can install accessors on an aliased `Object.prototype`.
-fn collect_define_prop_keys(program: &Program<'_>, keys: &mut HashSet<String>, any: &mut bool) {
-    struct DefineFinder<'k> {
+#[allow(clippy::too_many_arguments)]
+fn collect_define_prop_keys<'a>(
+    p: &Project<'a>,
+    file: FileId,
+    sem: &Semantic<'a>,
+    program: &Program<'a>,
+    symbol_tampered: bool,
+    keys: &mut HashSet<String>,
+    any: &mut bool,
+) {
+    struct DefineFinder<'p, 's, 'k, 'a> {
+        p: &'p Project<'a>,
+        file: FileId,
+        sem: &'s Semantic<'a>,
+        symbol_tampered: bool,
         keys: &'k mut HashSet<String>,
         any: &'k mut bool,
     }
-    impl<'a> Visit<'a> for DefineFinder<'_> {
+    impl<'a> Visit<'a> for DefineFinder<'_, '_, '_, 'a> {
         fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
             if let Some(m) = it.callee.get_inner_expression().as_member_expression()
                 && let Some(name) = m.static_property_name().and_then(|n| n.as_str())
             {
                 match name {
                     "defineProperty" => {
-                        if let Some(k) = it
+                        if is_safe_symbol_data_define_property(
+                            self.p,
+                            self.file,
+                            self.sem,
+                            it,
+                            self.symbol_tampered,
+                        ) {
+                            // A proven Symbol key with a plain data descriptor
+                            // (including own `value`) cannot define a string
+                            // property or any getter/setter.
+                        } else if let Some(k) = it
                             .arguments
                             .get(1)
                             .and_then(Argument::as_expression)
@@ -2467,8 +2515,1042 @@ fn collect_define_prop_keys(program: &Program<'_>, keys: &mut HashSet<String>, a
             walk::walk_member_expression(self, it);
         }
     }
-    let mut f = DefineFinder { keys, any };
+    let mut f = DefineFinder {
+        p,
+        file,
+        sem,
+        symbol_tampered,
+        keys,
+        any,
+    };
     f.visit_program(program);
+}
+
+/// Whether any file in the project may mutate or shadow `Symbol`, `Symbol.for`,
+/// `Object.defineProperty`, or `Reflect.defineProperty` (or uses `eval`/`Function`/`with`).
+fn symbol_global_may_be_tampered(p: &Project<'_>, file_eval: &[bool]) -> bool {
+    if file_eval.iter().any(|&e| e) {
+        return true;
+    }
+    struct TamperFinder<'p, 's, 'a> {
+        p: &'p Project<'a>,
+        file: FileId,
+        sem: &'s Semantic<'a>,
+        tampered: bool,
+    }
+    impl<'a> TamperFinder<'_, '_, 'a> {
+        fn is_global_root(&self, e: &Expression<'_>) -> bool {
+            ["globalThis", "window", "global", "self"]
+                .iter()
+                .any(|g| is_unshadowed_global(self.sem, e, g))
+        }
+        fn is_watched_host(&self, e: &Expression<'_>) -> bool {
+            self.is_global_root(e)
+                || ["Symbol", "Object", "Reflect"]
+                    .iter()
+                    .any(|g| is_unshadowed_global(self.sem, e, g))
+        }
+        fn check_member_mutation(&mut self, m: &MemberExpression<'_>) {
+            let static_name = m.static_property_name().and_then(|n| n.as_str());
+            if matches!(static_name, Some("Symbol" | "defineProperty" | "for")) {
+                self.tampered = true;
+                return;
+            }
+            let obj = m.object().get_inner_expression();
+            if is_unshadowed_global(self.sem, obj, "Symbol") {
+                self.tampered = true;
+                return;
+            }
+            if self.is_global_root(obj) && static_name.is_none() {
+                let sym_key = match m {
+                    MemberExpression::ComputedMemberExpression(c) => {
+                        is_static_symbol_key(self.p, self.file, self.sem, &c.expression, 0)
+                    }
+                    _ => false,
+                };
+                if !sym_key {
+                    self.tampered = true;
+                    return;
+                }
+            }
+            if (is_unshadowed_global(self.sem, obj, "Object")
+                || is_unshadowed_global(self.sem, obj, "Reflect"))
+                && static_name.is_none()
+            {
+                self.tampered = true;
+            }
+        }
+        fn check_target(&mut self, t: &AssignmentTarget<'_>) {
+            match t {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    if matches!(id.name.as_str(), "Symbol" | "Object" | "Reflect")
+                        && id.reference_id.get().is_some_and(|r| {
+                            self.sem.scoping().get_reference(r).symbol_id().is_none()
+                        })
+                    {
+                        self.tampered = true;
+                    }
+                }
+                AssignmentTarget::ArrayAssignmentTarget(a) => {
+                    for elem in a.elements.iter().flatten() {
+                        match elem {
+                            oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                                d,
+                            ) => self.check_target(&d.binding),
+                            other => {
+                                if let Some(inner) = other.as_assignment_target() {
+                                    self.check_target(inner);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(rest) = &a.rest {
+                        self.check_target(&rest.target);
+                    }
+                }
+                AssignmentTarget::ObjectAssignmentTarget(o) => {
+                    for prop in &o.properties {
+                        match prop {
+                            AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                                if matches!(
+                                    p.binding.name.as_str(),
+                                    "constructor"
+                                        | "Symbol"
+                                        | "Object"
+                                        | "Reflect"
+                                        | "for"
+                                        | "defineProperty"
+                                        | "__proto__"
+                                        | "prototype"
+                                        | "eval"
+                                        | "Function"
+                                ) {
+                                    self.tampered = true;
+                                }
+                            }
+                            AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                                if self.is_watched_destructure_key(&p.name) {
+                                    self.tampered = true;
+                                    return;
+                                }
+                                match &p.binding {
+                                    oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                                        d,
+                                    ) => self.check_target(&d.binding),
+                                    other => {
+                                        if let Some(inner) = other.as_assignment_target() {
+                                            self.check_target(inner);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(rest) = &o.rest {
+                        self.check_target(&rest.target);
+                    }
+                }
+                other => {
+                    if let Some(simple) = other.as_simple_assignment_target()
+                        && let Some(m) = simple_target_member_expr(simple)
+                    {
+                        self.check_member_mutation(m);
+                    }
+                }
+            }
+        }
+        fn is_swagger_decorator_object(&self, prop_node: NodeId) -> bool {
+            let nodes = self.sem.nodes();
+            let obj_node = nodes.parent_id(prop_node);
+            let AstKind::ObjectExpression(obj) = nodes.kind(obj_node) else {
+                return false;
+            };
+            let call_node = nodes.parent_id(obj_node);
+            let AstKind::CallExpression(call) = nodes.kind(call_node) else {
+                return false;
+            };
+            if !call
+                .arguments
+                .iter()
+                .any(|a| a.as_expression().is_some_and(|e| e.span() == obj.span))
+            {
+                return false;
+            }
+            if !matches!(nodes.parent_kind(call_node), AstKind::Decorator(_)) {
+                return false;
+            }
+            let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+                return false;
+            };
+            let Some(sym) = id
+                .reference_id
+                .get()
+                .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+            else {
+                return false;
+            };
+            self.p.files[self.file]
+                .imports
+                .get(&sym)
+                .is_some_and(|imp| imp.specifier == "@nestjs/swagger")
+        }
+        fn is_class_validator_register_decorator_target(&self, member_node: NodeId) -> bool {
+            let nodes = self.sem.nodes();
+            let member_span = nodes.kind(member_node).span();
+            let prop_node = nodes.parent_id(member_node);
+            let AstKind::ObjectProperty(prop) = nodes.kind(prop_node) else {
+                return false;
+            };
+            if prop.value.span() != member_span || !prop.key.is_specific_static_name("target") {
+                return false;
+            }
+            let obj_node = nodes.parent_id(prop_node);
+            let AstKind::ObjectExpression(obj) = nodes.kind(obj_node) else {
+                return false;
+            };
+            let call_node = nodes.parent_id(obj_node);
+            let AstKind::CallExpression(call) = nodes.kind(call_node) else {
+                return false;
+            };
+            if !call
+                .arguments
+                .iter()
+                .any(|a| a.as_expression().is_some_and(|e| e.span() == obj.span))
+            {
+                return false;
+            }
+            let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+                return false;
+            };
+            let Some(sym) = id
+                .reference_id
+                .get()
+                .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+            else {
+                return false;
+            };
+            self.p.files[self.file]
+                .imports
+                .get(&sym)
+                .is_some_and(|imp| {
+                    imp.specifier == "class-validator"
+                        && matches!(&imp.name, ImportName::Named(n) if n == "registerDecorator")
+                })
+        }
+        /// Whether a `.constructor` member expression is strictly one of the
+        /// two safe read-only forms:
+        /// - `<expr>.constructor.name` (strictly reading `.name`, never mutated/called), or
+        /// - `registerDecorator({ target: <expr>.constructor, ... })` from `class-validator`.
+        fn is_safe_constructor_read(&self, span: Span) -> bool {
+            let nodes = self.sem.nodes();
+            let Some(member_node) = nodes.iter().find_map(|n| {
+                matches!(
+                    n.kind(),
+                    AstKind::StaticMemberExpression(m) if m.span == span
+                )
+                .then(|| n.id())
+            }) else {
+                return false;
+            };
+            if self.is_class_validator_register_decorator_target(member_node) {
+                return true;
+            }
+            let parent_node = nodes.parent_id(member_node);
+            let AstKind::StaticMemberExpression(parent_m) = nodes.kind(parent_node) else {
+                return false;
+            };
+            if parent_m.object.span() != span || parent_m.property.name != "name" {
+                return false;
+            }
+            // Reject mutating/calling `<expr>.constructor.name`.
+            let grand = nodes.parent_id(parent_node);
+            !matches!(
+                nodes.kind(grand),
+                AstKind::AssignmentExpression(a) if a.left.span() == parent_m.span
+            ) && !matches!(
+                nodes.kind(grand),
+                AstKind::UpdateExpression(_)
+                    | AstKind::UnaryExpression(UnaryExpression {
+                        operator: UnaryOperator::Delete,
+                        ..
+                    })
+            ) && !matches!(
+                nodes.kind(grand),
+                AstKind::CallExpression(c) if c.callee.span() == parent_m.span
+            )
+        }
+        fn is_watched_destructure_key(&self, key: &PropertyKey<'a>) -> bool {
+            let name = key.static_name();
+            if let Some(s) = name.as_ref().and_then(|n| n.as_str()) {
+                return is_watched_destructure_name(s);
+            }
+            let Some(expr) = key.as_expression() else {
+                return true;
+            };
+            if is_static_symbol_key(self.p, self.file, self.sem, expr, 0) {
+                return false;
+            }
+            const_string_key(self.p, self.file, self.sem, expr, 0)
+                .is_none_or(|s| is_watched_destructure_name(&s))
+        }
+        /// Whether `Object.prototype` at `proto_member_node` is strictly used as
+        /// `Object.prototype.<safeReadOnlyMethod>.call(...)` / `.apply(...)` or in
+        /// a strict identity comparison (`===` / `!==`).
+        fn is_safe_object_prototype_use(&self, proto_member_node: NodeId) -> bool {
+            let nodes = self.sem.nodes();
+            let proto_span = nodes.kind(proto_member_node).span();
+            let parent_node = nodes.parent_id(proto_member_node);
+            if let AstKind::BinaryExpression(b) = nodes.kind(parent_node)
+                && matches!(
+                    b.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+                )
+            {
+                return true;
+            }
+            let AstKind::StaticMemberExpression(m) = nodes.kind(parent_node) else {
+                return false;
+            };
+            if m.object.span() != proto_span
+                || !matches!(
+                    m.property.name.as_str(),
+                    "hasOwnProperty" | "toString" | "propertyIsEnumerable" | "isPrototypeOf"
+                )
+            {
+                return false;
+            }
+            let call_prop_node = nodes.parent_id(parent_node);
+            let AstKind::StaticMemberExpression(cm) = nodes.kind(call_prop_node) else {
+                return false;
+            };
+            if cm.object.span() != m.span || !matches!(cm.property.name.as_str(), "call" | "apply")
+            {
+                return false;
+            }
+            let call_node = nodes.parent_id(call_prop_node);
+            matches!(nodes.kind(call_node), AstKind::CallExpression(c) if c.callee.span() == cm.span)
+        }
+        /// Whether an unshadowed reference to `Symbol`, `Object`, `Reflect`, or
+        /// `globalThis`/`window`/`global`/`self` stays in a non-escaping position
+        /// (direct call, safe static property access, `typeof`/`instanceof`, or a
+        /// non-exported `const` alias of `globalThis` used only for safe static
+        /// keys or static Symbol keys).
+        fn watched_global_ref_safe(&self, id: &IdentifierReference<'a>, name: &str) -> bool {
+            let Some(ref_id) = id.reference_id.get() else {
+                return false;
+            };
+            let node = self.sem.scoping().get_reference(ref_id).node_id();
+            self.watched_node_use_safe(node, name, 0)
+        }
+        fn watched_node_use_safe(&self, node: NodeId, name: &str, depth: u32) -> bool {
+            if depth > 4 {
+                return false;
+            }
+            let nodes = self.sem.nodes();
+            let mut cur = node;
+            let mut parent = nodes.parent_id(cur);
+            while matches!(
+                nodes.kind(parent),
+                AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::TSTypeAssertion(_)
+                    | AstKind::ChainExpression(_)
+            ) {
+                cur = parent;
+                parent = nodes.parent_id(cur);
+            }
+            let cur_span = nodes.kind(cur).span();
+            match nodes.kind(parent) {
+                AstKind::CallExpression(c)
+                    if matches!(name, "Symbol" | "Object") && c.callee.span() == cur_span =>
+                {
+                    true
+                }
+                AstKind::ObjectProperty(prop)
+                    if name == "Object"
+                        && prop.value.span() == cur_span
+                        && prop.key.is_specific_static_name("type")
+                        && self.is_swagger_decorator_object(parent) =>
+                {
+                    true
+                }
+                AstKind::StaticMemberExpression(m) if m.object.span() == cur_span => {
+                    let prop = m.property.name.as_str();
+                    if matches!(
+                        prop,
+                        "__defineGetter__"
+                            | "__defineSetter__"
+                            | "__proto__"
+                            | "constructor"
+                            | "eval"
+                            | "Function"
+                    ) {
+                        return false;
+                    }
+                    if prop == "prototype" {
+                        return name == "Object" && self.is_safe_object_prototype_use(parent);
+                    }
+                    if matches!(name, "globalThis" | "window" | "global" | "self")
+                        && matches!(
+                            prop,
+                            "Symbol"
+                                | "Object"
+                                | "Reflect"
+                                | "globalThis"
+                                | "window"
+                                | "global"
+                                | "self"
+                        )
+                    {
+                        return self.watched_node_use_safe(parent, prop, depth + 1);
+                    }
+                    true
+                }
+                AstKind::ComputedMemberExpression(m) if m.object.span() == cur_span => {
+                    matches!(name, "globalThis" | "window" | "global" | "self")
+                        && is_static_symbol_key(self.p, self.file, self.sem, &m.expression, 0)
+                }
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
+                AstKind::BinaryExpression(b)
+                    if matches!(
+                        b.operator,
+                        BinaryOperator::Instanceof
+                            | BinaryOperator::Equality
+                            | BinaryOperator::Inequality
+                            | BinaryOperator::StrictEquality
+                            | BinaryOperator::StrictInequality
+                    ) =>
+                {
+                    true
+                }
+                AstKind::VariableDeclarator(d)
+                    if depth == 0
+                        && matches!(name, "globalThis" | "window" | "global" | "self")
+                        && d.init.as_ref().is_some_and(|i| i.span() == cur_span) =>
+                {
+                    let BindingPattern::BindingIdentifier(bid) = &d.id else {
+                        return false;
+                    };
+                    let Some(sym) = bid.symbol_id.get() else {
+                        return false;
+                    };
+                    let is_const = matches!(
+                        nodes.parent_kind(parent),
+                        AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+                    );
+                    if !is_const
+                        || self.sem.scoping().symbol_is_mutated(sym)
+                        || self.p.files[self.file]
+                            .exports
+                            .values()
+                            .any(|e| matches!(e, Export::Local(s) if *s == sym))
+                    {
+                        return false;
+                    }
+                    self.sem.scoping().get_resolved_references(sym).all(|r| {
+                        !r.is_value() || self.watched_node_use_safe(r.node_id(), name, depth + 1)
+                    })
+                }
+                _ => false,
+            }
+        }
+    }
+    impl<'a> Visit<'a> for TamperFinder<'_, '_, 'a> {
+        fn visit_with_statement(&mut self, _: &WithStatement<'a>) {
+            self.tampered = true;
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            let name = it.name.as_str();
+            if !matches!(
+                name,
+                "eval"
+                    | "Function"
+                    | "Symbol"
+                    | "Object"
+                    | "Reflect"
+                    | "globalThis"
+                    | "window"
+                    | "global"
+                    | "self"
+            ) {
+                return;
+            }
+            let Some(ref_id) = it.reference_id.get() else {
+                return;
+            };
+            let reference = self.sem.scoping().get_reference(ref_id);
+            if !reference.is_value() || reference.symbol_id().is_some() {
+                return;
+            }
+            if matches!(name, "eval" | "Function") || !self.watched_global_ref_safe(it, name) {
+                self.tampered = true;
+            }
+        }
+        fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+            self.check_target(&it.left);
+            if !self.tampered {
+                walk::walk_assignment_expression(self, it);
+            }
+        }
+        fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
+            if let Some(m) = simple_target_member_expr(&it.argument) {
+                self.check_member_mutation(m);
+            }
+            if !self.tampered {
+                walk::walk_update_expression(self, it);
+            }
+        }
+        fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+            if let Some(t) = it.left.as_assignment_target() {
+                self.check_target(t);
+            }
+            if !self.tampered {
+                walk::walk_for_in_statement(self, it);
+            }
+        }
+        fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+            if !matches!(&it.left, ForStatementLeft::VariableDeclaration(_))
+                && let Some(t) = it.left.as_assignment_target()
+            {
+                self.check_target(t);
+            }
+            if !self.tampered {
+                walk::walk_for_of_statement(self, it);
+            }
+        }
+        fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+            if it.operator == UnaryOperator::Delete
+                && let Some(m) = it.argument.get_inner_expression().as_member_expression()
+            {
+                self.check_member_mutation(m);
+            }
+            if !self.tampered {
+                walk::walk_unary_expression(self, it);
+            }
+        }
+        fn visit_object_pattern(&mut self, it: &ObjectPattern<'a>) {
+            for prop in &it.properties {
+                if self.is_watched_destructure_key(&prop.key) {
+                    self.tampered = true;
+                    return;
+                }
+            }
+            walk::walk_object_pattern(self, it);
+        }
+        fn visit_member_expression(&mut self, it: &MemberExpression<'a>) {
+            if it.static_property_name().and_then(|n| n.as_str()) == Some("constructor") {
+                let is_safe = matches!(it, MemberExpression::StaticMemberExpression(s) if self.is_safe_constructor_read(s.span));
+                if !is_safe {
+                    self.tampered = true;
+                    return;
+                }
+            }
+            if !self.tampered {
+                walk::walk_member_expression(self, it);
+            }
+        }
+        fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+            if is_constructor_member_expr(&it.callee) {
+                self.tampered = true;
+                return;
+            }
+            walk::walk_new_expression(self, it);
+        }
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            if is_constructor_member_expr(&it.callee) {
+                self.tampered = true;
+                return;
+            }
+            if let Some(m) = it.callee.get_inner_expression().as_member_expression() {
+                let prop = m.static_property_name().and_then(|n| n.as_str());
+                if matches!(prop, Some("call" | "apply" | "bind"))
+                    && is_constructor_member_expr(m.object())
+                {
+                    self.tampered = true;
+                    return;
+                }
+                // Guard descriptor / reflection reads that can bypass `.constructor`
+                // or watched-host checks.
+                if is_unshadowed_global(self.sem, m.object(), "Object")
+                    && prop == Some("getOwnPropertyDescriptors")
+                {
+                    self.tampered = true;
+                    return;
+                }
+                if (is_unshadowed_global(self.sem, m.object(), "Object")
+                    || is_unshadowed_global(self.sem, m.object(), "Reflect"))
+                    && prop == Some("getOwnPropertyDescriptor")
+                {
+                    let key_arg = it.arguments.get(1).and_then(Argument::as_expression);
+                    let safe_key = key_arg.is_some_and(|e| {
+                        is_static_symbol_key(self.p, self.file, self.sem, e, 0)
+                            || static_key_name(e).is_some_and(|k| {
+                                !matches!(
+                                    k.as_str(),
+                                    "constructor"
+                                        | "Symbol"
+                                        | "for"
+                                        | "defineProperty"
+                                        | "__proto__"
+                                        | "prototype"
+                                        | "eval"
+                                        | "Function"
+                                )
+                            })
+                    });
+                    if !safe_key {
+                        self.tampered = true;
+                        return;
+                    }
+                }
+                if is_unshadowed_global(self.sem, m.object(), "Reflect") && prop == Some("get") {
+                    let target_arg = it.arguments.first().and_then(Argument::as_expression);
+                    let key_arg = it.arguments.get(1).and_then(Argument::as_expression);
+                    let key_unsafe = match key_arg.and_then(static_key_name) {
+                        Some(k) => matches!(
+                            k.as_str(),
+                            "constructor"
+                                | "Symbol"
+                                | "for"
+                                | "defineProperty"
+                                | "__proto__"
+                                | "prototype"
+                                | "eval"
+                                | "Function"
+                        ),
+                        None => {
+                            let sym_key = key_arg.is_some_and(|e| {
+                                is_static_symbol_key(self.p, self.file, self.sem, e, 0)
+                            });
+                            !sym_key
+                                && target_arg.is_some_and(|t| {
+                                    let inner = t.get_inner_expression();
+                                    self.is_watched_host(inner)
+                                        || matches!(
+                                            inner,
+                                            Expression::ArrowFunctionExpression(_)
+                                                | Expression::FunctionExpression(_)
+                                        )
+                                })
+                        }
+                    };
+                    if key_unsafe {
+                        self.tampered = true;
+                        return;
+                    }
+                }
+                if matches!(prop, Some("__defineGetter__" | "__defineSetter__")) {
+                    let key_is_watched = it
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .and_then(static_key_name)
+                        .is_none_or(|k| matches!(k.as_str(), "Symbol" | "for" | "defineProperty"));
+                    if key_is_watched {
+                        self.tampered = true;
+                        return;
+                    }
+                }
+                if writer(m) {
+                    let first_is_spread =
+                        matches!(it.arguments.first(), Some(Argument::SpreadElement(_)));
+                    let first_is_watched = it
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .is_some_and(|t| self.is_watched_host(t) || is_constructor_member_expr(t));
+                    let reflect_set_receiver = is_reflect(m, "set")
+                        && (it
+                            .arguments
+                            .iter()
+                            .any(|a| matches!(a, Argument::SpreadElement(_)))
+                            || it
+                                .arguments
+                                .get(3)
+                                .and_then(Argument::as_expression)
+                                .is_some_and(|t| {
+                                    self.is_watched_host(t) || is_constructor_member_expr(t)
+                                }));
+                    let key_is_watched = match prop {
+                        Some("defineProperty") => {
+                            let is_safe_sym = is_safe_symbol_data_define_property(
+                                self.p, self.file, self.sem, it, false,
+                            );
+                            !is_safe_sym
+                                && it
+                                    .arguments
+                                    .get(1)
+                                    .and_then(Argument::as_expression)
+                                    .and_then(static_key_name)
+                                    .is_none_or(|k| {
+                                        matches!(k.as_str(), "Symbol" | "for" | "defineProperty")
+                                    })
+                        }
+                        Some("deleteProperty" | "set") => it
+                            .arguments
+                            .get(1)
+                            .and_then(Argument::as_expression)
+                            .and_then(static_key_name)
+                            .is_none_or(|k| {
+                                matches!(k.as_str(), "Symbol" | "for" | "defineProperty")
+                            }),
+                        Some("defineProperties") => true,
+                        Some("assign") => it.arguments.iter().skip(1).any(|arg| {
+                            arg.as_expression()
+                                .map(Expression::get_inner_expression)
+                                .is_some_and(|e| {
+                                    matches!(
+                                        e,
+                                        Expression::ObjectExpression(o)
+                                            if o.properties.iter().any(|p| match p {
+                                                ObjectPropertyKind::ObjectProperty(op) => {
+                                                    let n = op.key.static_name();
+                                                    matches!(
+                                                        n.as_ref().and_then(|s| s.as_str()),
+                                                        Some("Symbol" | "for" | "defineProperty")
+                                                    )
+                                                }
+                                                ObjectPropertyKind::MethodProperty(mp) => {
+                                                    let n = mp.key.static_name();
+                                                    matches!(
+                                                        n.as_ref().and_then(|s| s.as_str()),
+                                                        Some("Symbol" | "for" | "defineProperty")
+                                                    )
+                                                }
+                                                ObjectPropertyKind::SpreadProperty(_) => false,
+                                            })
+                                    )
+                                })
+                        }),
+                        _ => false,
+                    };
+                    if first_is_spread || first_is_watched || reflect_set_receiver || key_is_watched
+                    {
+                        self.tampered = true;
+                        return;
+                    }
+                }
+            }
+            if !self.tampered {
+                walk::walk_call_expression(self, it);
+            }
+        }
+    }
+    for (file, source) in p.files.iter().enumerate() {
+        let mut f = TamperFinder {
+            p,
+            file,
+            sem: &source.semantic,
+            tampered: false,
+        };
+        f.visit_program(source.program);
+        if f.tampered {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `call` is `Object.defineProperty(target, symKey, dataDesc)` (or
+/// `Reflect.defineProperty(...)`) where `symKey` is a proven `Symbol(...)` /
+/// `Symbol.for(...)` value and `dataDesc` is a plain object literal data
+/// descriptor containing an own `value` property (and no `get`/`set`/`__proto__`,
+/// spreads, or computed keys). Such a call cannot define a string property or
+/// install any getter/setter (even if `Object.prototype.get`/`set` were set,
+/// `ToPropertyDescriptor` throws on the conflicting own `value` property).
+fn is_safe_symbol_data_define_property<'a>(
+    p: &Project<'a>,
+    file: FileId,
+    sem: &Semantic<'a>,
+    call: &CallExpression<'a>,
+    symbol_tampered: bool,
+) -> bool {
+    if symbol_tampered || call.arguments.len() != 3 {
+        return false;
+    }
+    if call
+        .arguments
+        .iter()
+        .any(|a| matches!(a, Argument::SpreadElement(_)))
+    {
+        return false;
+    }
+    let Some(m) = call.callee.get_inner_expression().as_member_expression() else {
+        return false;
+    };
+    if m.static_property_name().and_then(|n| n.as_str()) != Some("defineProperty") {
+        return false;
+    }
+    let host_ok = is_unshadowed_global(sem, m.object(), "Object")
+        || is_unshadowed_global(sem, m.object(), "Reflect");
+    if !host_ok {
+        return false;
+    }
+    let Some(key_expr) = call.arguments[1].as_expression() else {
+        return false;
+    };
+    let Some(desc_expr) = call.arguments[2].as_expression() else {
+        return false;
+    };
+    is_static_symbol_key(p, file, sem, key_expr, 0)
+        && is_plain_data_descriptor_with_value(desc_expr)
+}
+
+fn is_symbol_literal_call(sem: &Semantic<'_>, expr: &Expression<'_>) -> bool {
+    let Expression::CallExpression(c) = expr.get_inner_expression() else {
+        return false;
+    };
+    if c.arguments
+        .iter()
+        .any(|a| matches!(a, Argument::SpreadElement(_)))
+    {
+        return false;
+    }
+    let is_str_arg = |arg: &Argument<'_>| {
+        arg.as_expression()
+            .is_some_and(|e| matches!(e.get_inner_expression(), Expression::StringLiteral(_)))
+    };
+    if is_unshadowed_global(sem, &c.callee, "Symbol") {
+        return c.arguments.is_empty() || (c.arguments.len() == 1 && is_str_arg(&c.arguments[0]));
+    }
+    if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression()
+        && m.property.name == "for"
+        && is_unshadowed_global(sem, &m.object, "Symbol")
+    {
+        return c.arguments.len() == 1 && is_str_arg(&c.arguments[0]);
+    }
+    false
+}
+
+fn is_static_symbol_key<'a>(
+    p: &Project<'a>,
+    file: FileId,
+    sem: &Semantic<'a>,
+    expr: &Expression<'a>,
+    depth: u32,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if is_symbol_literal_call(sem, expr) {
+        return true;
+    }
+    let Expression::Identifier(id) = expr.get_inner_expression() else {
+        return false;
+    };
+    let scoping = sem.scoping();
+    let Some(sym) = id
+        .reference_id
+        .get()
+        .and_then(|r| scoping.get_reference(r).symbol_id())
+    else {
+        return false;
+    };
+    if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+        return false;
+    }
+    let decl = sem.symbol_declaration(sym);
+    if let AstKind::VariableDeclarator(d) = decl.kind() {
+        let is_plain_ident =
+            matches!(&d.id, BindingPattern::BindingIdentifier(b) if b.symbol_id.get() == Some(sym));
+        let is_const = matches!(
+            sem.nodes().kind(sem.nodes().parent_id(decl.id())),
+            AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+        );
+        return is_plain_ident
+            && is_const
+            && d.init
+                .as_ref()
+                .is_some_and(|init| is_static_symbol_key(p, file, sem, init, depth + 1));
+    }
+    // Follow named imports of an exported `const SYM = Symbol(...)` across project files.
+    if let Some(imp) = p.files[file].imports.get(&sym)
+        && let Some(target_file) = p.resolve(file, &imp.specifier)
+    {
+        let export_name = match &imp.name {
+            ImportName::Named(n) => n.as_str(),
+            ImportName::Default => "default",
+            ImportName::Namespace => return false,
+        };
+        if let Some(Export::Local(target_sym)) = p.files[target_file].exports.get(export_name) {
+            let tsem = &p.files[target_file].semantic;
+            if tsem.scoping().symbol_is_mutated(*target_sym)
+                || tsem.scoping().symbol_redeclarations(*target_sym).len() > 1
+            {
+                return false;
+            }
+            let tdecl = tsem.symbol_declaration(*target_sym);
+            if let AstKind::VariableDeclarator(d) = tdecl.kind() {
+                let is_plain_ident = matches!(
+                    &d.id,
+                    BindingPattern::BindingIdentifier(b) if b.symbol_id.get() == Some(*target_sym)
+                );
+                let is_const = matches!(
+                    tsem.nodes().kind(tsem.nodes().parent_id(tdecl.id())),
+                    AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+                );
+                return is_plain_ident
+                    && is_const
+                    && d.init.as_ref().is_some_and(|init| {
+                        is_static_symbol_key(p, target_file, tsem, init, depth + 1)
+                    });
+            }
+        }
+    }
+    false
+}
+
+fn is_watched_destructure_name(name: &str) -> bool {
+    matches!(
+        name,
+        "constructor"
+            | "Symbol"
+            | "for"
+            | "defineProperty"
+            | "__proto__"
+            | "prototype"
+            | "eval"
+            | "Function"
+    )
+}
+
+fn const_string_key<'a>(
+    p: &Project<'a>,
+    file: FileId,
+    sem: &Semantic<'a>,
+    expr: &Expression<'a>,
+    depth: u32,
+) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match expr.get_inner_expression() {
+        Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
+            .quasis
+            .first()
+            .and_then(|q| q.value.cooked.as_ref())
+            .and_then(|c| c.as_str())
+            .map(str::to_string),
+        Expression::Identifier(id) => {
+            let scoping = sem.scoping();
+            let sym = id
+                .reference_id
+                .get()
+                .and_then(|r| scoping.get_reference(r).symbol_id())?;
+            if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+                return None;
+            }
+            let decl = sem.symbol_declaration(sym);
+            if let AstKind::VariableDeclarator(d) = decl.kind() {
+                let is_plain_ident = matches!(
+                    &d.id,
+                    BindingPattern::BindingIdentifier(b) if b.symbol_id.get() == Some(sym)
+                );
+                let is_const = matches!(
+                    sem.nodes().kind(sem.nodes().parent_id(decl.id())),
+                    AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+                );
+                if is_plain_ident && is_const {
+                    return d
+                        .init
+                        .as_ref()
+                        .and_then(|init| const_string_key(p, file, sem, init, depth + 1));
+                }
+                return None;
+            }
+            if let Some(imp) = p.files[file].imports.get(&sym)
+                && let Some(target_file) = p.resolve(file, &imp.specifier)
+            {
+                let export_name = match &imp.name {
+                    ImportName::Named(n) => n.as_str(),
+                    ImportName::Default => "default",
+                    ImportName::Namespace => return None,
+                };
+                if let Some(Export::Local(target_sym)) =
+                    p.files[target_file].exports.get(export_name)
+                {
+                    let tsem = &p.files[target_file].semantic;
+                    if tsem.scoping().symbol_is_mutated(*target_sym)
+                        || tsem.scoping().symbol_redeclarations(*target_sym).len() > 1
+                    {
+                        return None;
+                    }
+                    let tdecl = tsem.symbol_declaration(*target_sym);
+                    if let AstKind::VariableDeclarator(d) = tdecl.kind() {
+                        let is_plain_ident = matches!(
+                            &d.id,
+                            BindingPattern::BindingIdentifier(b) if b.symbol_id.get() == Some(*target_sym)
+                        );
+                        let is_const = matches!(
+                            tsem.nodes().kind(tsem.nodes().parent_id(tdecl.id())),
+                            AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+                        );
+                        if is_plain_ident && is_const {
+                            return d.init.as_ref().and_then(|init| {
+                                const_string_key(p, target_file, tsem, init, depth + 1)
+                            });
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_constructor_member_expr(expr: &Expression<'_>) -> bool {
+    expr.get_inner_expression()
+        .as_member_expression()
+        .is_some_and(|m| m.static_property_name().and_then(|n| n.as_str()) == Some("constructor"))
+}
+
+fn simple_target_member_expr<'b, 'a>(
+    t: &'b SimpleAssignmentTarget<'a>,
+) -> Option<&'b MemberExpression<'a>> {
+    match t {
+        SimpleAssignmentTarget::TSAsExpression(e) => {
+            e.expression.get_inner_expression().as_member_expression()
+        }
+        SimpleAssignmentTarget::TSSatisfiesExpression(e) => {
+            e.expression.get_inner_expression().as_member_expression()
+        }
+        SimpleAssignmentTarget::TSNonNullExpression(e) => {
+            e.expression.get_inner_expression().as_member_expression()
+        }
+        SimpleAssignmentTarget::TSTypeAssertion(e) => {
+            e.expression.get_inner_expression().as_member_expression()
+        }
+        other => other.as_member_expression(),
+    }
+}
+
+fn is_plain_data_descriptor_with_value(expr: &Expression<'_>) -> bool {
+    let Expression::ObjectExpression(obj) = expr.get_inner_expression() else {
+        return false;
+    };
+    let mut has_value = false;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return false;
+        };
+        if !matches!(
+            &p.key,
+            PropertyKey::StaticIdentifier(_) | PropertyKey::StringLiteral(_)
+        ) {
+            return false;
+        }
+        let name = p.key.static_name();
+        match name.as_ref().and_then(|n| n.as_str()) {
+            Some("value") => has_value = true,
+            Some("writable" | "enumerable" | "configurable") => {}
+            _ => return false,
+        }
+    }
+    has_value
 }
 
 /// Whether `program` contains a direct `eval(...)` call, which can inspect or
