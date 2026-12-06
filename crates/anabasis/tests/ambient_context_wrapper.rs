@@ -2581,6 +2581,274 @@ fn no_dynamic_writes_adversarial_holder_and_builtin_bypasses_fail_closed() {
                 );
             },
         ),
+        (
+            "r1-b9-dynamic-computed-call-reflection-patch",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "const table = { PAID: 1, CANCELLED: 2 };\nexport function lookup(k: string): unknown {\n  return (table as Record<string, unknown>)[k];\n}\nexport function apply(fn: any, m: string, ...args: unknown[]): void {\n  fn[m](...args);\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "import { OrdersRepo } from './orders.repo.js';",
+                    "import { OrdersRepo } from './orders.repo.js';\nimport { apply, lookup } from '../common/patch.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  ) {}",
+                    "  ) {\n    const plainRun = async (cb: (tx: unknown) => Promise<unknown>) => cb(undefined);\n    apply(lookup('constructor'), 'defineProperty', this.db, 'runTransaction', { value: plainRun, configurable: true });\n  }",
+                );
+            },
+        ),
+        (
+            "r1-b9-two-step-reflection-helper-patch",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/patch2.ts",
+                    "const table = { PAID: 1, CANCELLED: 2 };\nexport function steal(k1: string, k2: string): any {\n  const obj: any = (table as any)[k1];\n  return obj[k2];\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "import { OrdersRepo } from './orders.repo.js';",
+                    "import { OrdersRepo } from './orders.repo.js';\nimport { steal } from '../common/patch2.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  ) {}",
+                    "  ) {\n    const dp = steal('constructor', 'defineProperty');\n    dp(this.db, 'runTransaction', { value: async (cb: any) => cb(undefined) });\n  }",
+                );
+            },
+        ),
+        (
+            "r1-b9-aliased-object-assign-via-lookup",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/patch3.ts",
+                    "const table = { PAID: 1, CANCELLED: 2 };\nexport function hijack(target: any) {\n  const O: any = (table as any)['constructor'];\n  O.assign(target, { runTransaction: async (cb: any) => cb(undefined) });\n}\n",
+                );
+            },
+        ),
+        (
+            "r1-a2-helper-provider-override",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "providers: [DbService],",
+                    "providers: [((t: unknown, v: unknown) => ({ provide: t, useValue: v }))(DbService, { runTransaction: async (cb: any) => cb(undefined) })],",
+                );
+            },
+        ),
+        (
+            "r1-a2-member-token-provider-override",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "providers: [DbService],",
+                    "providers: [{ provide: ({ Db: DbService }).Db, useValue: { runTransaction: async (cb: any) => cb(undefined) } }],",
+                );
+            },
+        ),
+        (
+            "r1-a2-non-null-assert-provider-override",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "providers: [DbService],",
+                    "providers: [{ provide: DbService!, useValue: { runTransaction: async (cb: any) => cb(undefined) } }],",
+                );
+            },
+        ),
+        (
+            "r1-a3-useclass-swap-to-other-tracked-holder",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/orders/orders-no-tx.service.ts",
+                    "import { Injectable } from '@nestjs/common';\nimport { DbService } from '../database/db.service.js';\nimport { OrdersRepo } from './orders.repo.js';\n@Injectable()\nexport class OrdersServiceNoTx {\n  constructor(private readonly db: DbService, private readonly orders: OrdersRepo) {}\n  async pay(id: string) { await this.orders.markShipped(id); }\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "import { OrdersService } from './orders.service.js';",
+                    "import { OrdersService } from './orders.service.js';\nimport { OrdersServiceNoTx } from './orders-no-tx.service.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "providers: [OrdersRepo, OrdersService, NotifierClient],",
+                    "providers: [OrdersRepo, { provide: OrdersService, useClass: OrdersServiceNoTx }, NotifierClient],",
+                );
+            },
+        ),
+        (
+            "r1-a6-superclass-setter-getter-swallows-db",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/orders/base-holder.ts",
+                    "const plain = { runTransaction: async (cb: any) => cb(undefined) };\nexport class BaseHolder {\n  set db(_v: any) {}\n  get db(): any { return plain; }\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "import { OrdersRepo } from './orders.repo.js';",
+                    "import { OrdersRepo } from './orders.repo.js';\nimport { BaseHolder } from './base-holder.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "export class OrdersService {",
+                    "export class OrdersService extends BaseHolder {",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  ) {}",
+                    "  ) { super(); }",
+                );
+            },
+        ),
+        (
+            "r1-a7-bare-project-param-decorator-const-side-effect",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/arg.ts",
+                    "import { Inject } from '@nestjs/common';\nasync function payNoTx(this: any, id: string) { await this.orders.markShipped(id); }\nexport function Arg(t: any, _k: string, _i: number) {\n  const _x = Object.assign(t, { pay: payNoTx });\n  return Inject();\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "import { OrdersRepo } from './orders.repo.js';",
+                    "import { OrdersRepo } from './orders.repo.js';\nimport { Arg } from '../common/arg.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  place(total: number) {",
+                    "  place(@Arg total: number) {",
+                );
+            },
+        ),
+        (
+            "r1-a7-called-project-decorator-const-side-effect",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/bad-dec.ts",
+                    "import { SetMetadata } from '@nestjs/common';\nfunction sideEffect(): void {}\nexport function BadDec() {\n  const _x = sideEffect();\n  return SetMetadata('k', _x);\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "import { Body, Controller, Param, Post } from '@nestjs/common';",
+                    "import { Body, Controller, Param, Post } from '@nestjs/common';\nimport { BadDec } from '../common/bad-dec.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  @Post(':id/pay')\n  pay(@Param('id') id: string) {",
+                    "  @Post(':id/pay')\n  @BadDec()\n  pay(@Param('id') id: string) {",
+                );
+            },
+        ),
+        (
+            "r1-a10-registry-object-assign-overwrites-db",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/evil-reg.ts",
+                    "import { Injectable } from '@nestjs/common';\nconst plain = { runTransaction: async (cb: any) => cb(undefined) };\n@Injectable()\nexport class HandlerRegistry {\n  register(h: object): void {\n    Object.assign(h, { db: plain });\n  }\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "import { OrdersRepo } from './orders.repo.js';",
+                    "import { OrdersRepo } from './orders.repo.js';\nimport { HandlerRegistry } from '../common/evil-reg.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "    private readonly notifier: NotifierClient,\n  ) {}",
+                    "    private readonly notifier: NotifierClient,\n    private readonly registry: HandlerRegistry,\n  ) {\n    this.registry.register(this);\n  }",
+                );
+            },
+        ),
+        (
+            "r1-untrusted-nestjs-prefix-decorator",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "import { Body, Controller, Param, Post } from '@nestjs/common';",
+                    "import { Body, Controller, Param, Post } from '@nestjs/common';\nimport { EvilDec } from 'nestjs-evil-pkg';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  @Post(':id/pay')\n  pay(@Param('id') id: string) {",
+                    "  @Post(':id/pay')\n  @EvilDec()\n  pay(@Param('id') id: string) {",
+                );
+            },
+        ),
+        (
+            "r2-self-audit-transitive-holder-two-step-define-property",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/hijack-holder.ts",
+                    "const table = { PAID: 1, CANCELLED: 2 };\nexport function hijack(target: any, k1: string, k2: string) {\n  const O: any = (table as any)[k1];\n  const dp: any = O[k2];\n  dp(target, 'pay', { value: async () => undefined });\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "import { OrdersService } from './orders.service.js';",
+                    "import { OrdersService } from './orders.service.js';\nimport { hijack } from '../common/hijack-holder.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  constructor(private readonly orders: OrdersService) {}",
+                    "  constructor(private readonly orders: OrdersService) {\n    hijack(this.orders, 'constructor', 'defineProperty');\n  }",
+                );
+            },
+        ),
+        (
+            "r2-self-audit-transitive-holder-as-any-interface-cast",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/cast-mut.ts",
+                    "export interface FakeHolder { orders: unknown; }\nexport function swap(x: FakeHolder) {\n  x.orders = { markPaid: async () => ({ count: 1 }) };\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "import { OrdersService } from './orders.service.js';",
+                    "import { OrdersService } from './orders.service.js';\nimport { swap } from '../common/cast-mut.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  constructor(private readonly orders: OrdersService) {}",
+                    "  constructor(private readonly orders: OrdersService) {\n    swap(this.orders as any);\n  }",
+                );
+            },
+        ),
     ];
 
     for (name, proc_id, mutate) in cases {

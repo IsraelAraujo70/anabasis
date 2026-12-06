@@ -1595,6 +1595,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(tracked) = self.collect_tracked_holders(class, class_sym) else {
             return false;
         };
+        // Reject any tracked holder class (or any ancestor in its `extends`
+        // chain) that defines a getter/setter, `accessor`, computed member,
+        // initialized property for a holder field, or an unresolved superclass
+        // (so constructor `this.db = db` cannot be intercepted by a base setter).
+        if !self.holder_field_superclass_chain_safe(&tracked) {
+            return false;
+        }
         // Audit every imported `PrismaClient` and `AsyncLocalStorage` binding
         // across the project so `(PrismaClient as any)[p][k] = ...` and
         // `(AsyncLocalStorage as any)[p][r] = ...` fail closed.
@@ -1642,7 +1649,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return false;
         }
         if no_dynamic_writes {
-            return self.audit_tracked_holders_no_dynamic_writes(class, class_sym, &tracked);
+            return self
+                .audit_tracked_holders_no_dynamic_writes(class, class_sym, proxy_span, &tracked);
         }
         // Regime 1 (`!no_dynamic_writes`): full escape isolation so tracked
         // classes/instances can never reach an unrelated dynamic write.
@@ -1707,6 +1715,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             };
             for (at, node) in mod_refs {
                 let Some(parent_mod) = is_safe_module_class_ref(self, at, node) else {
+                    if std::env::var_os("ANABASIS_DBG_R2").is_some() {
+                        eprintln!(
+                            "DBG_R2: step1 mod_ref failed in {:?} (mod {:?})",
+                            self.p.files[at].rel, self.p.files[mod_file].rel
+                        );
+                    }
                     return false;
                 };
                 if let Some(pm) = parent_mod
@@ -1754,23 +1768,123 @@ impl<'p, 'a> Extractor<'p, 'a> {
         true
     }
 
-    /// Regime 2 (`no_dynamic_writes`) holder integrity audit: because the entire
-    /// project has zero un-scoped dynamic writes, zero static writes to `key` or
-    /// reflection/proxy/ALS/Prisma methods, and passed `AmbientMethodWriteAudit`,
-    /// no project code can mutate `db[key]`. It remains only to verify that:
-    /// 1. Every tracked class is unmutated, unredeclared, and carries only safe
-    ///    metadata/param decorators (no custom mutating decorators).
-    /// 2. No tracked class is overridden in NestJS `@Module({ providers })` with
-    ///    a non-tracked `useValue`/`useFactory`/`useClass`.
-    /// 3. No holder field on any tracked class is overwritten/deleted (inside
-    ///    the class, including constructors, or anywhere else in the project),
-    ///    and no tracked class passes bare `this` to external/unknown code.
-    /// 4. No primary ambient client instance is passed directly to an external
-    ///    (non-project) function or method call.
+    /// Resolves a class's direct `extends Parent` heritage statically using `&self`.
+    fn resolve_static_super_class(&self, cls: ClassRef<'a>) -> Option<ClassRef<'a>> {
+        let heritage = cls.class.heritage.as_ref()?;
+        let Expression::Identifier(id) = strip_parens(&heritage.expression) else {
+            return None;
+        };
+        let (df, ds) = self.declaration_through_barrels(cls.file, id)?;
+        let AstKind::Class(c) = self.p.files[df].semantic.symbol_declaration(ds).kind() else {
+            return None;
+        };
+        Some(ClassRef { file: df, class: c })
+    }
+
+    /// Verifies that no tracked holder class or any ancestor in its `extends`
+    /// chain defines a getter, setter, `accessor`, computed member, or
+    /// initialized property for a holder field, and that every ancestor class
+    /// resolves to a project class.
+    fn holder_field_superclass_chain_safe(&self, tracked: &TrackedHolders<'a>) -> bool {
+        for (&cls_id, fields) in &tracked.fields {
+            let Some(&cls) = tracked.class_refs.get(&cls_id) else {
+                return false;
+            };
+            let mut queue: Vec<ClassRef<'a>> = vec![cls];
+            let mut seen: HashSet<usize> = HashSet::new();
+            while let Some(c) = queue.pop() {
+                if !seen.insert(c.key()) {
+                    continue;
+                }
+                for elem in &c.class.body.body {
+                    match elem {
+                        ClassElement::MethodDefinition(m)
+                            if matches!(
+                                m.kind,
+                                MethodDefinitionKind::Get | MethodDefinitionKind::Set
+                            ) =>
+                        {
+                            let bad = match m
+                                .key
+                                .static_name()
+                                .and_then(|n| n.as_str().map(str::to_owned))
+                            {
+                                Some(name) => fields.contains_key(&name),
+                                None => true,
+                            };
+                            if bad {
+                                return false;
+                            }
+                        }
+                        ClassElement::AccessorProperty(a) => {
+                            let bad = match a
+                                .key
+                                .static_name()
+                                .and_then(|n| n.as_str().map(str::to_owned))
+                            {
+                                Some(name) => fields.contains_key(&name),
+                                None => true,
+                            };
+                            if bad {
+                                return false;
+                            }
+                        }
+                        ClassElement::PropertyDefinition(p) if !p.r#static => {
+                            let bad = match p
+                                .key
+                                .static_name()
+                                .and_then(|n| n.as_str().map(str::to_owned))
+                            {
+                                Some(name) => fields.contains_key(&name) && p.value.is_some(),
+                                None => true,
+                            };
+                            if bad {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(heritage) = &c.class.heritage {
+                    match strip_parens(&heritage.expression) {
+                        Expression::CallExpression(call) => {
+                            let mut bases = Vec::new();
+                            if !self.collect_mixin_base_classes(c.file, call, 0, &mut bases) {
+                                return false;
+                            }
+                            queue.extend(bases);
+                        }
+                        _ => {
+                            let Some(parent) = self.resolve_static_super_class(c) else {
+                                return false;
+                            };
+                            queue.push(parent);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Regime 2 (`no_dynamic_writes`) holder integrity audit:
+    /// 1. Enforces full Regime 1 escape isolation on the primary ambient class
+    ///    and its `@Module` registrations, plus transitive confinement of every
+    ///    primary ambient client instance across the project.
+    /// 2. Requires every tracked class to be unmutated, unredeclared, and carry
+    ///    only audited metadata/param decorators.
+    /// 3. Rejects every static write or accessor anywhere in the project on any
+    ///    holder field name (blocks `Object.assign(h, { db: plain })`, `h.db = ...`).
+    /// 4. Audits every NestJS custom provider object `{ provide: ..., ... }` in
+    ///    the project: `provide:` must be a statically-known non-tracked token
+    ///    (or an identity `{ provide: C, useClass/useExisting: C }` on a tracked
+    ///    non-primary class).
+    /// 5. Audits holder field and `this` integrity on every tracked holder class.
     fn audit_tracked_holders_no_dynamic_writes(
         &self,
         primary_class: ClassRef<'a>,
         primary_sym: SymbolId,
+        proxy_span: Option<Span>,
         tracked: &TrackedHolders<'a>,
     ) -> bool {
         let primary_id = (primary_class.file, primary_sym);
@@ -1789,9 +1903,92 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return false;
             }
         }
-        // Scan every custom provider object `{ provide: X, ... }` across the
-        // project: reject any provider that overrides the primary ambient class
-        // or overrides any tracked holder class with a non-tracked replacement.
+        // 1. Full Regime 1 class-reference isolation for the primary ambient
+        //    class and its `@Module` registrations (blocks `provider(DbService, fake)`,
+        //    `DbService.prototype`, aliasing `DbService`, etc.).
+        let mut primary_new_spans: HashMap<FileId, Vec<Span>> = HashMap::new();
+        let mut primary_factory_new_spans: HashMap<FileId, HashSet<Span>> = HashMap::new();
+        let mut primary_factory_arg_spans: HashMap<FileId, HashSet<Span>> = HashMap::new();
+        let mut module_classes: HashSet<ClassSym> = HashSet::new();
+        let Some(primary_refs) = self.module_references(primary_class.file, primary_sym) else {
+            return false;
+        };
+        for (at, node) in primary_refs {
+            let sem = &self.p.files[at].semantic;
+            let Some(ref_info) = safe_ambient_class_ref(
+                self,
+                at,
+                node,
+                at == primary_class.file,
+                proxy_span,
+                true,
+                tracked,
+            ) else {
+                return false;
+            };
+            if let Some(mod_cls) = ref_info.module_cls {
+                module_classes.insert(mod_cls);
+            }
+            if let Some((new_span, arg_spans)) = ref_info.factory_provider {
+                primary_factory_new_spans
+                    .entry(at)
+                    .or_default()
+                    .insert(new_span);
+                primary_factory_arg_spans
+                    .entry(at)
+                    .or_default()
+                    .extend(arg_spans);
+            }
+            if let Some(new_span) = new_expr_of_callee_node(sem, node) {
+                primary_new_spans.entry(at).or_default().push(new_span);
+            }
+        }
+        let mut mod_queue: Vec<ClassSym> = module_classes.iter().copied().collect();
+        while let Some((mod_file, mod_sym)) = mod_queue.pop() {
+            let Some(mod_refs) = self.module_references(mod_file, mod_sym) else {
+                return false;
+            };
+            for (at, node) in mod_refs {
+                let Some(parent_mod) = is_safe_module_class_ref(self, at, node) else {
+                    return false;
+                };
+                if let Some(pm) = parent_mod
+                    && module_classes.insert(pm)
+                {
+                    mod_queue.push(pm);
+                }
+            }
+        }
+        // 2. Reject any non-fresh static write or accessor anywhere in the
+        //    project to any holder field name (catches `Object.assign(h, { db: plain })`,
+        //    `svc.db = fake`, `Object.prototype.db = ...`, etc.).
+        //    For primary ambient fields, any non-fresh static write fails closed;
+        //    for transitive holder fields, allow only when every holder class
+        //    declaring that field has zero escaping references (so no external
+        //    write can alias an instance of it even under TS type erasure) AND
+        //    every write is a direct `this.f = ...` / `id.f = ...` on a disjoint
+        //    concrete non-tracked class (never `Object.assign` or prototype).
+        for (&cls_id, fields) in &tracked.fields {
+            for (field_name, target) in fields {
+                if self.writes.accessor(field_name) {
+                    return false;
+                }
+                if self.writes.writes_prop_or_accessor_static(field_name) {
+                    let disjoint_ok = *target != Some(primary_id)
+                        && self.holder_class_instances_never_escape(cls_id, tracked)
+                        && self
+                            .all_non_fresh_writes_to_field_are_disjoint_typed(field_name, tracked);
+                    if !disjoint_ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        // 3. Audit EVERY custom provider object `{ provide: X, ... }` across the
+        //    project: reject computed/spread keys, non-static `provide:` tokens
+        //    (e.g. helper param `provide: token`, `provide: Tokens.Db`, `DbService!`),
+        //    any override of `primary_id`, and any non-identity replacement of a
+        //    tracked holder class.
         for (file, source) in self.p.files.iter().enumerate() {
             let sem = &source.semantic;
             for node in sem.nodes().iter() {
@@ -1822,65 +2019,132 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                     }
                 }
-                // Reject obfuscated custom provider objects like
-                // `{ ['pro' + 'vide']: DbService, useValue: fake }`.
                 if has_provider_binding_key && has_computed_or_spread {
                     return false;
                 }
                 let Some(provide_expr) = provide_expr else {
                     continue;
                 };
-                let target_cls = match strip_parens(provide_expr) {
-                    Expression::Identifier(id) => self
-                        .declaration_through_barrels(file, id)
-                        .filter(|d| tracked.classes.contains(d)),
-                    _ => None,
-                };
-                let Some(target_cls) = target_cls else {
-                    continue;
-                };
-                if target_cls == primary_id {
+                if has_computed_or_spread {
                     return false;
                 }
-                let mut saw_safe_replacement = false;
-                for p in &obj.properties {
-                    let ObjectPropertyKind::ObjectProperty(op) = p else {
-                        return false;
-                    };
-                    match op
-                        .key
-                        .static_name()
-                        .and_then(|n| n.as_str().map(str::to_owned))
-                        .as_deref()
-                    {
-                        Some("provide") => {}
-                        Some("useClass" | "useExisting") => {
-                            saw_safe_replacement = true;
-                            let ok = match strip_parens(&op.value) {
-                                Expression::Identifier(id) => self
-                                    .declaration_through_barrels(file, id)
-                                    .is_some_and(|d| tracked.classes.contains(&d)),
-                                _ => false,
-                            };
-                            if !ok {
+                // Only unwrap plain parentheses (reject `DbService!`, `as any`, etc.).
+                let mut pe = provide_expr;
+                while let Expression::ParenthesizedExpression(p) = pe {
+                    pe = &p.expression;
+                }
+                match pe {
+                    Expression::StringLiteral(_) => continue,
+                    Expression::Identifier(id) => {
+                        if self.is_nestjs_core_import(file, pe, "APP_GUARD")
+                            || self.is_nestjs_core_import(file, pe, "APP_INTERCEPTOR")
+                            || self.is_nestjs_core_import(file, pe, "APP_FILTER")
+                            || self.is_nestjs_core_import(file, pe, "APP_PIPE")
+                        {
+                            continue;
+                        }
+                        if let Some((df, ds)) = self.declaration_through_barrels(file, id) {
+                            if (df, ds) == primary_id {
                                 return false;
                             }
+                            if tracked.classes.contains(&(df, ds)) {
+                                // Only allow exact identity `{ provide: C, useClass/useExisting: C }`.
+                                let mut saw_identity = false;
+                                for p in &obj.properties {
+                                    let ObjectPropertyKind::ObjectProperty(op) = p else {
+                                        return false;
+                                    };
+                                    match op
+                                        .key
+                                        .static_name()
+                                        .and_then(|n| n.as_str().map(str::to_owned))
+                                        .as_deref()
+                                    {
+                                        Some("provide") => {}
+                                        Some("useClass" | "useExisting") => {
+                                            saw_identity = true;
+                                            let mut ve = &op.value;
+                                            while let Expression::ParenthesizedExpression(par) = ve
+                                            {
+                                                ve = &par.expression;
+                                            }
+                                            let ok = matches!(
+                                                ve,
+                                                Expression::Identifier(vid)
+                                                    if self.declaration_through_barrels(file, vid)
+                                                        == Some((df, ds))
+                                            );
+                                            if !ok {
+                                                return false;
+                                            }
+                                        }
+                                        _ => return false,
+                                    }
+                                }
+                                if !saw_identity {
+                                    return false;
+                                }
+                                continue;
+                            }
+                            // Non-tracked project symbol: must be a class declaration
+                            // or an unmutated `const` string/Symbol injection token
+                            // (rejects function parameters like `provide: token`).
+                            let dsem = &self.p.files[df].semantic;
+                            let is_safe_token_decl = match dsem.symbol_declaration(ds).kind() {
+                                AstKind::Class(_) => true,
+                                AstKind::VariableDeclarator(vd)
+                                    if !dsem.scoping().symbol_is_mutated(ds)
+                                        && dsem.scoping().symbol_redeclarations(ds).len() <= 1 =>
+                                {
+                                    vd.init.as_ref().is_some_and(|init| {
+                                        let init = strip_parens(init);
+                                        matches!(init, Expression::StringLiteral(_))
+                                            || crate::extract::writes::is_safe_symbol_key_expr(
+                                                self.p, df, dsem, init, false,
+                                            )
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if !is_safe_token_decl {
+                                return false;
+                            }
+                            continue;
                         }
-                        _ => return false,
+                        // External package import token (e.g. `HttpService` from `@nestjs/axios`).
+                        let is_external_pkg_token = self
+                            .symbol_of(file, id)
+                            .and_then(|s| self.p.files[file].imports.get(&s))
+                            .is_some_and(|imp| {
+                                !imp.specifier.starts_with('.')
+                                    && !imp.specifier.starts_with('/')
+                                    && self.p.resolve(file, &imp.specifier).is_none()
+                            });
+                        if !is_external_pkg_token {
+                            return false;
+                        }
                     }
-                }
-                if !saw_safe_replacement {
-                    return false;
+                    _ => return false,
                 }
             }
         }
-        // Audit holder field integrity on every tracked holder class:
-        // - no constructor or method of the class may overwrite/delete a holder
-        //   field (except plain `this.f = param` in constructor from a matching
-        //   typed unmutated parameter);
-        // - note: external writes like `svc.db = fake` already record `"db"` in
-        //   `self.writes.props` and fail closed via `eval_member`'s
-        //   `self.field_written("db", cls)` check!
+        // 4. Transitive confinement of every primary ambient client instance
+        //    across the project (blocks passing `this.db` / `db` to `apply(...)`,
+        //    dynamic reflection helpers, `Object.defineProperty`, external code).
+        for file in 0..self.p.files.len() {
+            if !audit_primary_instances_in_file_regime2(
+                self,
+                file,
+                primary_id,
+                tracked,
+                primary_new_spans.get(&file),
+                primary_factory_new_spans.get(&file),
+                primary_factory_arg_spans.get(&file),
+            ) {
+                return false;
+            }
+        }
+        // 5. Audit holder field & `this` integrity on every tracked holder class.
         for (&cls_id, fields) in &tracked.fields {
             let Some(&cls) = tracked.class_refs.get(&cls_id) else {
                 return false;
@@ -1891,6 +2155,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ex: self,
                 file: cls.file,
                 cls_ref: cls,
+                primary_id,
                 fields,
                 own_methods: &own_methods,
                 own_private_methods: &own_private_methods,
@@ -1902,6 +2167,254 @@ impl<'p, 'a> Extractor<'p, 'a> {
             audit.visit_class(cls.class);
             if audit.unsafe_found {
                 return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff no instance of tracked holder `cls_id` can escape to
+    /// external/unrelated code (every class reference passes
+    /// `safe_ambient_class_ref`, no `new Cls(...)` or param/var typed `Cls`
+    /// escapes, and no holder field pointing to `cls_id` escapes).
+    fn holder_class_instances_never_escape(
+        &self,
+        cls_id: ClassSym,
+        tracked: &TrackedHolders<'a>,
+    ) -> bool {
+        let Some(refs) = self.module_references(cls_id.0, cls_id.1) else {
+            return false;
+        };
+        for (at, node) in refs {
+            let sem = &self.p.files[at].semantic;
+            if new_expr_of_callee_node(sem, node).is_some() {
+                return false;
+            }
+            if safe_ambient_class_ref(self, at, node, false, None, false, tracked).is_none() {
+                return false;
+            }
+        }
+        // Ensure no other class holds `cls_id` in a field and no param/var is
+        // typed as `cls_id` outside a constructor.
+        for fields in tracked.fields.values() {
+            if fields.values().any(|t| *t == Some(cls_id)) {
+                return false;
+            }
+        }
+        for (file, source) in self.p.files.iter().enumerate() {
+            let sem = &source.semantic;
+            for node in sem.nodes().iter() {
+                match node.kind() {
+                    AstKind::FormalParameter(p) => {
+                        let mut visited = HashSet::new();
+                        if p.type_annotation.as_deref().is_some_and(|t| {
+                            self.type_matches_tracked(
+                                file,
+                                &t.type_annotation,
+                                &HashSet::from([cls_id]),
+                                0,
+                                &mut visited,
+                            ) == Some(Some(cls_id))
+                        }) {
+                            return false;
+                        }
+                    }
+                    AstKind::VariableDeclarator(d) => {
+                        let mut visited = HashSet::new();
+                        if d.type_annotation.as_deref().is_some_and(|t| {
+                            self.type_matches_tracked(
+                                file,
+                                &t.type_annotation,
+                                &HashSet::from([cls_id]),
+                                0,
+                                &mut visited,
+                            ) == Some(Some(cls_id))
+                        }) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff every write/assign to property `field_name` across
+    /// the entire project is either:
+    /// - `this.<field_name> = ...` inside a non-tracked class (not an ancestor
+    ///   of any tracked class), OR
+    /// - `id.<field_name> = ...` where `id` is a local/parameter with an
+    ///   explicit type annotation resolving to a concrete non-tracked project
+    ///   class or interface (never `any`, `unknown`, `object`, union, generic,
+    ///   or any tracked class/ancestor), OR
+    /// - a fresh local object literal `{ <field_name>: ... }` / fresh
+    ///   `Object.assign(freshThis, ...)`.
+    ///
+    /// Rejects `Object.assign(nonFresh, { <field_name>: ... })`, `delete`,
+    /// computed writes, prototype writes, and untyped/`any` writes.
+    fn all_non_fresh_writes_to_field_are_disjoint_typed(
+        &self,
+        field_name: &str,
+        tracked: &TrackedHolders<'a>,
+    ) -> bool {
+        // Collect all tracked classes AND all their ancestor classes so a write
+        // typed as a base class of a tracked holder is also rejected.
+        let mut forbidden_classes: HashSet<ClassSym> = tracked.classes.clone();
+        for &cref in tracked.class_refs.values() {
+            let mut cur = cref;
+            let mut seen = HashSet::new();
+            while seen.insert(cur.key()) {
+                if let Some(parent) = self.resolve_static_super_class(cur) {
+                    if let Some(pid) = parent.class.id.as_ref().and_then(|i| i.symbol_id.get()) {
+                        forbidden_classes.insert((parent.file, pid));
+                    }
+                    cur = parent;
+                } else {
+                    break;
+                }
+            }
+        }
+        let is_disjoint_type = |file: FileId, ty: &'a TSType<'a>| -> bool {
+            let TSType::TSTypeReference(r) = ty else {
+                return false;
+            };
+            let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                return false;
+            };
+            let Some((df, ds)) = self.declaration_through_barrels(file, id) else {
+                return false;
+            };
+            if forbidden_classes.contains(&(df, ds)) {
+                return false;
+            }
+            matches!(
+                self.p.files[df].semantic.symbol_declaration(ds).kind(),
+                AstKind::Class(_)
+            )
+        };
+        for (file, source) in self.p.files.iter().enumerate() {
+            let sem = &source.semantic;
+            let nodes = sem.nodes();
+            for node in nodes.iter() {
+                match node.kind() {
+                    AstKind::AssignmentExpression(a) => {
+                        let Some(simple) = a.left.as_simple_assignment_target() else {
+                            continue;
+                        };
+                        let Some(m) = simple_target_member(simple) else {
+                            continue;
+                        };
+                        if !m
+                            .static_property_name()
+                            .and_then(|n| n.as_str())
+                            .is_some_and(|s| s == field_name)
+                        {
+                            continue;
+                        }
+                        match strip_parens(m.object()) {
+                            Expression::ThisExpression(_) => {
+                                let ok =
+                                    enclosing_class_ref(self, file, node.id()).is_some_and(|cls| {
+                                        cls.class
+                                            .id
+                                            .as_ref()
+                                            .and_then(|i| i.symbol_id.get())
+                                            .is_some_and(|sym| {
+                                                !forbidden_classes.contains(&(cls.file, sym))
+                                            })
+                                    });
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                            Expression::Identifier(id) => {
+                                let Some(sym) = id
+                                    .reference_id
+                                    .get()
+                                    .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                                else {
+                                    return false;
+                                };
+                                if sem.scoping().symbol_is_mutated(sym) {
+                                    return false;
+                                }
+                                let ok = match sem.symbol_declaration(sym).kind() {
+                                    AstKind::FormalParameter(p) => {
+                                        p.type_annotation.as_deref().is_some_and(|t| {
+                                            is_disjoint_type(file, &t.type_annotation)
+                                        })
+                                    }
+                                    AstKind::VariableDeclarator(vd) => {
+                                        vd.type_annotation.as_deref().is_some_and(|t| {
+                                            is_disjoint_type(file, &t.type_annotation)
+                                        }) || vd.init.as_ref().is_some_and(|init| {
+                                            matches!(
+                                                strip_parens(init),
+                                                Expression::ObjectExpression(_)
+                                                    | Expression::NewExpression(_)
+                                            )
+                                        })
+                                    }
+                                    _ => false,
+                                };
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    AstKind::UpdateExpression(u) => {
+                        if let Some(m) = simple_target_member(&u.argument)
+                            && m.static_property_name()
+                                .and_then(|n| n.as_str())
+                                .is_some_and(|s| s == field_name)
+                        {
+                            return false;
+                        }
+                    }
+                    AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
+                        if let Some(m) = strip_parens(&u.argument).as_member_expression()
+                            && m.static_property_name()
+                                .and_then(|n| n.as_str())
+                                .is_some_and(|s| s == field_name)
+                        {
+                            return false;
+                        }
+                    }
+                    AstKind::CallExpression(c) => {
+                        // Reject `Object.assign(nonFresh, { <field_name>: ... })`.
+                        if let Expression::StaticMemberExpression(m) = strip_parens(&c.callee)
+                            && m.property.name == "assign"
+                            && is_unshadowed_global(sem, &m.object, "Object")
+                        {
+                            let touches_field = c.arguments.iter().skip(1).any(|arg| {
+                                matches!(
+                                    arg.as_expression().map(strip_parens),
+                                    Some(Expression::ObjectExpression(o))
+                                        if o.properties.iter().any(|p| match p {
+                                            ObjectPropertyKind::ObjectProperty(op) => {
+                                                op.key.is_specific_static_name(field_name)
+                                            }
+                                            _ => false,
+                                        })
+                                )
+                            });
+                            if touches_field {
+                                let fresh_target = c
+                                    .arguments
+                                    .first()
+                                    .and_then(Argument::as_expression)
+                                    .map(strip_parens)
+                                    .is_some_and(|e| matches!(e, Expression::ObjectExpression(_)));
+                                if !fresh_target {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         true
@@ -1925,20 +2438,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn is_external_nestjs_ecosystem_import(&self, file: FileId, expr: &'a Expression<'a>) -> bool {
-        match strip_parens(expr) {
-            Expression::Identifier(id) => self
-                .symbol_of(file, id)
-                .and_then(|s| self.p.files[file].imports.get(&s))
-                .is_some_and(|imp| {
-                    !imp.specifier.starts_with('.')
-                        && !imp.specifier.starts_with('/')
-                        && self.p.resolve(file, &imp.specifier).is_none()
-                        && (imp.specifier.contains("/nestjs-")
-                            || imp.specifier.starts_with("nestjs-"))
-                }),
-            _ => false,
-        }
+    fn is_verified_external_nestjs_decorator(
+        &self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+    ) -> bool {
+        self.is_pkg_import_matching(file, expr, "@gvrs/nestjs-hcaptcha", |n| {
+            n == "VerifyCaptcha"
+        })
     }
 
     fn is_pkg_import_matching(
@@ -2069,7 +2576,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     matches!(n, "OnWorkerEvent" | "OnQueueEvent")
                 }) || self.is_pkg_import_matching(file, callee, "@nestjs/bull", |n| {
                     matches!(n, "Process" | "OnQueueEvent")
-                }) || self.is_external_nestjs_ecosystem_import(file, callee)
+                }) || self.is_verified_external_nestjs_decorator(file, callee)
                 {
                     return true;
                 }
@@ -2083,10 +2590,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             HolderDecPos::Prop => {}
         }
-        // Project-defined NestJS metadata / param decorators:
+        // Project-defined NestJS metadata / param decorators MUST be invoked
+        // as calls (`@Foo(...)`, never bare `@Foo`, which passes the class or
+        // prototype directly to `Foo`):
         // - `export const Foo = createParamDecorator(...)` (Param position)
         // - `export const Foo = (...) => SetMetadata(...)` (Class / Method)
         // - `export function Foo(...) { return applyDecorators(d1, d2, ...); }`
+        let Expression::CallExpression(_) = strip_parens(expr) else {
+            return false;
+        };
         let Expression::Identifier(id) = callee else {
             return false;
         };
@@ -6981,6 +7493,65 @@ fn verified_nestjs_factory_provider<'p, 'a>(
     Some(((file, mod_sym), new_expr.span, allowed_arg_spans))
 }
 
+/// Returns `true` iff the class referenced by `id_node` in `file` (or any
+/// ancestor in its `extends` chain) declares a `static get name()`,
+/// `static set name()`, `static accessor name`, or has an unresolved ancestor.
+fn class_has_static_accessor_name<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    id_node: NodeId,
+) -> bool {
+    let AstKind::IdentifierReference(id) = ex.p.files[file].semantic.nodes().kind(id_node) else {
+        return true;
+    };
+    let Some((df, ds)) = ex.declaration_through_barrels(file, id) else {
+        return true;
+    };
+    let AstKind::Class(c) = ex.p.files[df].semantic.symbol_declaration(ds).kind() else {
+        return true;
+    };
+    let mut cur = ClassRef { file: df, class: c };
+    let mut seen = HashSet::new();
+    while seen.insert(cur.key()) {
+        for elem in &cur.class.body.body {
+            match elem {
+                ClassElement::MethodDefinition(m)
+                    if m.r#static
+                        && matches!(
+                            m.kind,
+                            MethodDefinitionKind::Get | MethodDefinitionKind::Set
+                        )
+                        && m.key
+                            .static_name()
+                            .and_then(|n| n.as_str().map(|s| s == "name"))
+                            .unwrap_or(true) =>
+                {
+                    return true;
+                }
+                ClassElement::AccessorProperty(a)
+                    if a.r#static
+                        && a.key
+                            .static_name()
+                            .and_then(|n| n.as_str().map(|s| s == "name"))
+                            .unwrap_or(true) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if cur.class.heritage.is_some() {
+            let Some(parent) = ex.resolve_static_super_class(cur) else {
+                return true;
+            };
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 /// Checks whether a runtime value reference `node` to a tracked class symbol is
 /// in an inert position:
 /// - direct element of `providers`/`exports` (and `controllers` for transitive
@@ -7028,15 +7599,37 @@ fn safe_ambient_class_ref<'p, 'a>(
     while matches!(nodes.parent_kind(cur), AstKind::ParenthesizedExpression(_)) {
         cur = nodes.parent_id(cur);
     }
+    // Unwrap `forwardRef(() => Mod)` from `@nestjs/common` (circular module imports).
+    if let AstKind::ArrowFunctionExpression(arrow) = nodes.parent_kind(cur)
+        && arrow
+            .body
+            .as_expression()
+            .is_some_and(|e| e.span() == nodes.kind(cur).span())
+        && arrow.params.items.is_empty()
+        && arrow.params.rest.is_none()
+    {
+        let maybe_arrow = nodes.parent_id(cur);
+        let maybe_call = nodes.parent_id(maybe_arrow);
+        if let AstKind::CallExpression(c) = nodes.kind(maybe_call)
+            && c.arguments.len() == 1
+            && ex.is_nestjs_common_import(file, &c.callee, "forwardRef")
+        {
+            cur = maybe_call;
+        }
+    }
     let cur_span = nodes.kind(cur).span();
     let parent = nodes.parent_id(cur);
     match nodes.kind(parent) {
-        // Read-only `Class.name` (e.g. `new Logger(OrdersService.name)`).
+        // Read-only `Class.name` (e.g. `new Logger(OrdersService.name)`):
+        // ECMAScript defines `name` as an own data property on every class
+        // constructor, so an unrelated class's instance `get name()` cannot
+        // intercept it; only reject if `Class` itself (or an ancestor) defines
+        // a `static get/set/accessor name` or a static write targets `name`.
         AstKind::StaticMemberExpression(m)
             if m.object.span() == cur_span
                 && m.property.name == "name"
                 && !is_member_written_or_deleted(sem, parent)
-                && !ex.writes.accessor("name") =>
+                && !class_has_static_accessor_name(ex, file, node) =>
         {
             Some(SafeAmbientClassRef {
                 module_cls: None,
@@ -7163,6 +7756,24 @@ fn is_safe_module_class_ref<'p, 'a>(
     while matches!(nodes.parent_kind(cur), AstKind::ParenthesizedExpression(_)) {
         cur = nodes.parent_id(cur);
     }
+    // Unwrap `forwardRef(() => Mod)` from `@nestjs/common` (circular module imports).
+    if let AstKind::ArrowFunctionExpression(arrow) = nodes.parent_kind(cur)
+        && arrow
+            .body
+            .as_expression()
+            .is_some_and(|e| e.span() == nodes.kind(cur).span())
+        && arrow.params.items.is_empty()
+        && arrow.params.rest.is_none()
+    {
+        let maybe_arrow = nodes.parent_id(cur);
+        let maybe_call = nodes.parent_id(maybe_arrow);
+        if let AstKind::CallExpression(c) = nodes.kind(maybe_call)
+            && c.arguments.len() == 1
+            && ex.is_nestjs_common_import(file, &c.callee, "forwardRef")
+        {
+            cur = maybe_call;
+        }
+    }
     let cur_span = nodes.kind(cur).span();
     let parent = nodes.parent_id(cur);
     match nodes.kind(parent) {
@@ -7176,8 +7787,10 @@ fn is_safe_module_class_ref<'p, 'a>(
             let Expression::StaticMemberExpression(m) = strip_parens(&c.callee) else {
                 return None;
             };
-            (m.property.name == "create"
-                && ex.is_nestjs_core_import(file, &m.object, "NestFactory"))
+            (matches!(
+                m.property.name.as_str(),
+                "create" | "createApplicationContext"
+            ) && ex.is_nestjs_core_import(file, &m.object, "NestFactory"))
             .then_some(None)
         }
         // `@Module({ imports: [..., Mod, ...], exports: [..., Mod, ...] })`
@@ -7195,12 +7808,6 @@ fn is_safe_module_class_ref<'p, 'a>(
                 return None;
             }
             let prop_name = prop.key.static_name();
-            if !matches!(
-                prop_name.as_ref().and_then(|n| n.as_str()),
-                Some("imports" | "exports")
-            ) {
-                return None;
-            }
             let obj_node = nodes.parent_id(prop_node);
             let AstKind::ObjectExpression(obj) = nodes.kind(obj_node) else {
                 return None;
@@ -7209,6 +7816,23 @@ fn is_safe_module_class_ref<'p, 'a>(
             let AstKind::CallExpression(c) = nodes.kind(call_node) else {
                 return None;
             };
+            if prop_name.as_ref().and_then(|n| n.as_str()) == Some("include") {
+                // `SwaggerModule.createDocument(app, config, { include: [Mod, ...] })`
+                let Expression::StaticMemberExpression(m) = strip_parens(&c.callee) else {
+                    return None;
+                };
+                return (m.property.name == "createDocument"
+                    && ex.is_pkg_import_matching(file, &m.object, "@nestjs/swagger", |n| {
+                        n == "SwaggerModule"
+                    }))
+                .then_some(None);
+            }
+            if !matches!(
+                prop_name.as_ref().and_then(|n| n.as_str()),
+                Some("imports" | "exports")
+            ) {
+                return None;
+            }
             if c.arguments.len() != 1
                 || c.arguments[0]
                     .as_expression()
@@ -7281,6 +7905,58 @@ enum HolderDecPos {
     Prop,
 }
 
+/// Returns `true` iff `expr` is strictly side-effect-free (no calls, `new`,
+/// assignments, updates, `delete`, `await`, `yield`, or computed member reads)
+/// so it is safe as a `const` initializer inside a project decorator factory.
+fn is_strictly_pure_decorator_init(expr: &Expression<'_>) -> bool {
+    match strip_parens(expr) {
+        Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::Identifier(_) => true,
+        Expression::TemplateLiteral(t) => t.expressions.iter().all(is_strictly_pure_decorator_init),
+        Expression::StaticMemberExpression(m) => {
+            !is_object_prototype_prop(m.property.name.as_str())
+                && m.property.name != "prototype"
+                && is_strictly_pure_decorator_init(&m.object)
+        }
+        Expression::UnaryExpression(u) => {
+            u.operator != UnaryOperator::Delete && is_strictly_pure_decorator_init(&u.argument)
+        }
+        Expression::BinaryExpression(b) => {
+            is_strictly_pure_decorator_init(&b.left) && is_strictly_pure_decorator_init(&b.right)
+        }
+        Expression::LogicalExpression(l) => {
+            is_strictly_pure_decorator_init(&l.left) && is_strictly_pure_decorator_init(&l.right)
+        }
+        Expression::ConditionalExpression(c) => {
+            is_strictly_pure_decorator_init(&c.test)
+                && is_strictly_pure_decorator_init(&c.consequent)
+                && is_strictly_pure_decorator_init(&c.alternate)
+        }
+        Expression::ArrayExpression(a) => a.elements.iter().all(|el| match el {
+            oxc_ast::ast::ArrayExpressionElement::SpreadElement(s) => {
+                is_strictly_pure_decorator_init(&s.argument)
+            }
+            oxc_ast::ast::ArrayExpressionElement::Elision(_) => true,
+            other => other
+                .as_expression()
+                .is_some_and(is_strictly_pure_decorator_init),
+        }),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(prop) => {
+                prop.key.static_name().is_some() && is_strictly_pure_decorator_init(&prop.value)
+            }
+            ObjectPropertyKind::SpreadProperty(sp) => is_strictly_pure_decorator_init(&sp.argument),
+            ObjectPropertyKind::MethodProperty(_) => false,
+        }),
+        _ => false,
+    }
+}
+
 fn extract_single_return_after_consts<'a>(
     stmts: &'a [Statement<'a>],
 ) -> Option<&'a Expression<'a>> {
@@ -7291,6 +7967,12 @@ fn extract_single_return_after_consts<'a>(
         };
         if vd.kind != VariableDeclarationKind::Const {
             return None;
+        }
+        for decl in &vd.declarations {
+            let init_expr = decl.init.as_ref()?;
+            if !is_strictly_pure_decorator_init(init_expr) {
+                return None;
+            }
         }
     }
     let Statement::ReturnStatement(r) = last else {
@@ -7650,6 +8332,7 @@ struct HolderFieldIntegrityAudit<'x, 'p, 'a> {
     ex: &'x Extractor<'p, 'a>,
     file: FileId,
     cls_ref: ClassRef<'a>,
+    primary_id: ClassSym,
     fields: &'x HolderFields,
     own_methods: &'x HashSet<String>,
     own_private_methods: &'x HashSet<String>,
@@ -7660,25 +8343,22 @@ struct HolderFieldIntegrityAudit<'x, 'p, 'a> {
 }
 
 impl<'a> HolderFieldIntegrityAudit<'_, '_, 'a> {
-    /// Whether `field_name` on `self.cls_ref` is declared with a type resolving
-    /// to a project class (so `this.<field>.<method>(this)` stays inside
-    /// project code already audited by `WriteSet` + `AmbientMethodWriteAudit`).
-    fn is_project_class_field(&self, field_name: &str) -> bool {
-        let check_ty = |ty: &TSType<'a>| -> bool {
+    /// Resolves `field_name` on `self.cls_ref` to its declared project class
+    /// `(file, sym)`, if any.
+    fn resolve_project_class_field(&self, field_name: &str) -> Option<ClassSym> {
+        let check_ty = |ty: &TSType<'a>| -> Option<ClassSym> {
             let TSType::TSTypeReference(r) = ty else {
-                return false;
+                return None;
             };
             let TSTypeName::IdentifierReference(id) = &r.type_name else {
-                return false;
+                return None;
             };
-            self.ex
-                .declaration_through_barrels(self.file, id)
-                .is_some_and(|(df, ds)| {
-                    matches!(
-                        self.ex.p.files[df].semantic.symbol_declaration(ds).kind(),
-                        AstKind::Class(_)
-                    )
-                })
+            let (df, ds) = self.ex.declaration_through_barrels(self.file, id)?;
+            matches!(
+                self.ex.p.files[df].semantic.symbol_declaration(ds).kind(),
+                AstKind::Class(_)
+            )
+            .then_some((df, ds))
         };
         for elem in &self.cls_ref.class.body.body {
             match elem {
@@ -7688,7 +8368,7 @@ impl<'a> HolderFieldIntegrityAudit<'_, '_, 'a> {
                     return p
                         .type_annotation
                         .as_deref()
-                        .is_some_and(|t| check_ty(&t.type_annotation));
+                        .and_then(|t| check_ty(&t.type_annotation));
                 }
                 ClassElement::MethodDefinition(m)
                     if m.kind == MethodDefinitionKind::Constructor =>
@@ -7703,14 +8383,120 @@ impl<'a> HolderFieldIntegrityAudit<'_, '_, 'a> {
                             return param
                                 .type_annotation
                                 .as_deref()
-                                .is_some_and(|t| check_ty(&t.type_annotation));
+                                .and_then(|t| check_ty(&t.type_annotation));
                         }
                     }
                 }
                 _ => {}
             }
         }
-        false
+        None
+    }
+
+    /// Verifies that `this.<field_name>.<method_name>(..., this, ...)` invokes
+    /// a concrete method on a resolved non-overridden project class whose body
+    /// only reads properties of that parameter or stores it in a collection on
+    /// `this` (`this.<col>.set(..., param)` / `.add(param)` / `.push(param)`),
+    /// with zero mutations or escapes (e.g. `Object.assign(param, ...)`).
+    fn is_safe_self_registration_call(
+        &self,
+        field_name: &str,
+        method_name: &str,
+        arg_idx: usize,
+    ) -> bool {
+        let Some((rc_file, rc_sym)) = self.resolve_project_class_field(field_name) else {
+            return false;
+        };
+        let rsem = &self.ex.p.files[rc_file].semantic;
+        if rsem.scoping().symbol_is_mutated(rc_sym)
+            || rsem.scoping().symbol_redeclarations(rc_sym).len() > 1
+        {
+            return false;
+        }
+        let AstKind::Class(rcls) = rsem.symbol_declaration(rc_sym).kind() else {
+            return false;
+        };
+        if rcls.heritage.is_some() {
+            return false;
+        }
+        let Some(meth) = rcls.body.body.iter().find_map(|el| match el {
+            ClassElement::MethodDefinition(m)
+                if !m.r#static
+                    && m.kind == MethodDefinitionKind::Method
+                    && m.key.is_specific_static_name(method_name) =>
+            {
+                Some(m)
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(param) = meth.value.params.items.get(arg_idx) else {
+            return false;
+        };
+        let Some(pid) = param.pattern.get_binding_identifier() else {
+            return false;
+        };
+        let Some(psym) = pid.symbol_id.get() else {
+            return false;
+        };
+        if rsem.scoping().symbol_is_mutated(psym) {
+            return false;
+        }
+        let rnodes = rsem.nodes();
+        for r in rsem.scoping().get_resolved_references(psym) {
+            if !r.is_value() {
+                continue;
+            }
+            let nid = r.node_id();
+            let mut cur = nid;
+            let mut parent = rnodes.parent_id(cur);
+            while matches!(
+                rnodes.kind(parent),
+                AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::TSTypeAssertion(_)
+            ) {
+                cur = parent;
+                parent = rnodes.parent_id(cur);
+            }
+            let cspan = rnodes.kind(cur).span();
+            let ok = match rnodes.kind(parent) {
+                // Read-only static property read on `param` (e.g. `handler.origin`).
+                AstKind::StaticMemberExpression(m)
+                    if m.object.span() == cspan
+                        && !is_object_prototype_prop(m.property.name.as_str())
+                        && !is_member_written_or_deleted(rsem, parent) =>
+                {
+                    true
+                }
+                // `this.<collection>.set(..., param)` / `.add(param)` / `.push(param)`.
+                AstKind::CallExpression(call)
+                    if call
+                        .arguments
+                        .iter()
+                        .any(|a| a.as_expression().is_some_and(|e| e.span() == cspan)) =>
+                {
+                    matches!(
+                        strip_parens(&call.callee),
+                        Expression::StaticMemberExpression(cm)
+                            if matches!(cm.property.name.as_str(), "set" | "add" | "push")
+                                && matches!(
+                                    strip_parens(&cm.object),
+                                    Expression::StaticMemberExpression(fm)
+                                        if matches!(strip_parens(&fm.object), Expression::ThisExpression(_))
+                                )
+                    )
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -7877,10 +8663,38 @@ impl<'a> Visit<'a> for HolderFieldIntegrityAudit<'_, '_, 'a> {
                 self.unsafe_found = true;
                 return;
             }
-            if self.fields.contains_key(prop) {
-                if find_node_by_span(sem, it.span)
-                    .is_some_and(|nid| is_member_written_or_deleted(sem, nid))
-                {
+            if let Some(&target_cls) = self.fields.get(prop) {
+                let Some(nid) = find_node_by_span(sem, it.span) else {
+                    self.unsafe_found = true;
+                    return;
+                };
+                if is_member_written_or_deleted(sem, nid) {
+                    self.unsafe_found = true;
+                    return;
+                }
+                if target_cls == Some(self.primary_id) {
+                    if !is_safe_primary_instance_use_regime2(
+                        self.ex,
+                        self.file,
+                        nid,
+                        self.primary_id,
+                        self.tracked,
+                        None,
+                        Some(self.cls_ref),
+                        0,
+                    ) {
+                        self.unsafe_found = true;
+                    }
+                } else if !is_safe_transitive_holder_use_regime2(
+                    self.ex,
+                    self.file,
+                    nid,
+                    target_cls,
+                    self.primary_id,
+                    self.tracked,
+                    Some(self.cls_ref),
+                    0,
+                ) {
                     self.unsafe_found = true;
                 }
                 return;
@@ -7913,9 +8727,10 @@ impl<'a> Visit<'a> for HolderFieldIntegrityAudit<'_, '_, 'a> {
 
     fn visit_this_expression(&mut self, it: &oxc_ast::ast::ThisExpression) {
         // In Regime 2 (`no_dynamic_writes`), allow passing `this` directly into
-        // `this.<projectClassField>.<method>(this)` (e.g. `this.registry.register(this)`)
-        // because every project class method is already audited by `WriteSet`
-        // and `AmbientMethodWriteAudit`.
+        // `this.<projectClassField>.<method>(this)` ONLY when the target method
+        // on the resolved project class is verified to only read properties of
+        // that parameter or store it in a `this.<col>` collection (zero
+        // mutations / `Object.assign` / escapes).
         let sem = &self.ex.p.files[self.file].semantic;
         let nodes = sem.nodes();
         let safe_project_self_reg = nodes
@@ -7928,10 +8743,18 @@ impl<'a> Visit<'a> for HolderFieldIntegrityAudit<'_, '_, 'a> {
                 let AstKind::CallExpression(call) = nodes.kind(parent) else {
                     return false;
                 };
-                if !call.arguments.iter().any(|a| {
+                let Some(arg_idx) = call.arguments.iter().position(|a| {
                     a.as_expression()
                         .is_some_and(|e| strip_parens(e).span() == it.span)
-                }) {
+                }) else {
+                    return false;
+                };
+                if call
+                    .arguments
+                    .iter()
+                    .take(arg_idx)
+                    .any(|a| matches!(a, Argument::SpreadElement(_)))
+                {
                     return false;
                 }
                 let Expression::StaticMemberExpression(meth_m) = strip_parens(&call.callee) else {
@@ -7942,7 +8765,11 @@ impl<'a> Visit<'a> for HolderFieldIntegrityAudit<'_, '_, 'a> {
                     return false;
                 };
                 matches!(strip_parens(&field_m.object), Expression::ThisExpression(_))
-                    && self.is_project_class_field(field_m.property.name.as_str())
+                    && self.is_safe_self_registration_call(
+                        field_m.property.name.as_str(),
+                        meth_m.property.name.as_str(),
+                        arg_idx,
+                    )
             });
         if !safe_project_self_reg {
             self.unsafe_found = true;
@@ -8521,10 +9348,7 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_, '_, 'a> {
                     self.unsafe_found = true;
                     return;
                 }
-                "assign"
-                    if is_unshadowed_global(self.sem, it.object(), "Object")
-                        && !self.allowed_callee_spans.contains(&it.span()) =>
-                {
+                "assign" if !self.allowed_callee_spans.contains(&it.span()) => {
                     self.unsafe_found = true;
                     return;
                 }
@@ -8591,12 +9415,16 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_, '_, 'a> {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        if matches!(
-            strip_parens(&it.callee),
-            Expression::Identifier(id) if id.name == "Function"
-        ) {
-            self.unsafe_found = true;
-            return;
+        match strip_parens(&it.callee) {
+            Expression::Identifier(id) if id.name == "Function" => {
+                self.unsafe_found = true;
+                return;
+            }
+            Expression::ComputedMemberExpression(cm) if cm.static_property_name().is_none() => {
+                self.unsafe_found = true;
+                return;
+            }
+            _ => {}
         }
         walk::walk_new_expression(self, it);
     }
@@ -8617,9 +9445,25 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_, '_, 'a> {
                 self.allowed_object_spans.insert(id.span);
             }
             other => {
-                if let Some(m) = other.as_member_expression()
-                    && let Some(name) = m.static_property_name().and_then(|n| n.as_str())
-                {
+                if let Some(m) = other.as_member_expression() {
+                    let Some(name) = m.static_property_name().and_then(|n| n.as_str()) else {
+                        // Reject dynamic computed method calls `fn[m](...)`
+                        // (e.g. `Object['defineProperty'](...)` via reflection)
+                        // unless `fn` is a proven unmutated `const` plain
+                        // dispatch table `{ A: fnA, B: fnB }`.
+                        let safe_dispatch = self.allow_benign_builtins
+                            && matches!(
+                                m,
+                                MemberExpression::ComputedMemberExpression(cm)
+                                    if is_safe_const_dispatch_table_call(self.p, self.file, self.sem, cm)
+                            );
+                        if !safe_dispatch {
+                            self.unsafe_found = true;
+                            return;
+                        }
+                        walk::walk_call_expression(self, it);
+                        return;
+                    };
                     match name {
                         "Function" | "setPrototypeOf" | "defineProperties" | "deleteProperty"
                         | "__defineGetter__" | "__defineSetter__" => {
@@ -9284,6 +10128,1374 @@ fn find_node_by_span(sem: &Semantic<'_>, span: Span) -> Option<NodeId> {
     sem.nodes().iter().find_map(|n| {
         matches!(n.kind(), AstKind::StaticMemberExpression(m) if m.span == span).then(|| n.id())
     })
+}
+
+/// Returns `true` iff `cm` (`TABLE[key]`) is a dynamic call against a proven
+/// unmutated single-declaration `const` plain dispatch object literal whose
+/// property values are functions/arrows/non-reflection identifiers (no spreads,
+/// no computed keys, no `__proto__`). Calling `TABLE[k](...)` binds `this` to
+/// `TABLE` (never to `Object`, `Reflect`, or an ambient client instance).
+fn is_safe_const_dispatch_table_call(
+    p: &crate::project::Project<'_>,
+    file: FileId,
+    sem: &Semantic<'_>,
+    cm: &oxc_ast::ast::ComputedMemberExpression<'_>,
+) -> bool {
+    let Expression::Identifier(id) = strip_parens(&cm.object) else {
+        return false;
+    };
+    let Some(sym) = id
+        .reference_id
+        .get()
+        .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+    else {
+        return false;
+    };
+    if sem.scoping().symbol_is_mutated(sym) || sem.scoping().symbol_redeclarations(sym).len() > 1 {
+        return false;
+    }
+    let decl_node = sem.symbol_declaration(sym);
+    let AstKind::VariableDeclarator(vd) = decl_node.kind() else {
+        return false;
+    };
+    if !matches!(
+        sem.nodes().parent_kind(decl_node.id()),
+        AstKind::VariableDeclaration(decl) if decl.kind == VariableDeclarationKind::Const
+    ) {
+        return false;
+    }
+    let Some(mut init) = vd.init.as_ref().map(strip_parens) else {
+        return false;
+    };
+    if let Expression::CallExpression(c) = init
+        && let Expression::StaticMemberExpression(m) = strip_parens(&c.callee)
+        && is_unshadowed_global(sem, &m.object, "Object")
+        && m.property.name == "freeze"
+        && c.arguments.len() == 1
+        && let Some(arg) = c.arguments[0].as_expression()
+    {
+        init = strip_parens(arg);
+    }
+    let Expression::ObjectExpression(obj) = init else {
+        return false;
+    };
+    if obj.properties.is_empty() {
+        return false;
+    }
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(op) = prop else {
+            return false;
+        };
+        let key_ok = if let Some(name) = op.key.static_name() {
+            name.as_str()
+                .is_some_and(|s| !is_object_prototype_prop(s) && s != "prototype")
+        } else if let Some(ke) = op.key.as_expression() {
+            if let Some(s) = resolve_const_string_literal(p, file, sem, ke, 0) {
+                !is_object_prototype_prop(&s) && s != "prototype"
+            } else if let Expression::StaticMemberExpression(em) = strip_parens(ke)
+                && let Expression::Identifier(eid) = strip_parens(&em.object)
+                && let Some((ef, es)) = resolve_symbol_through_barrels_static(p, file, eid)
+                && let AstKind::TSEnumDeclaration(en) =
+                    p.files[ef].semantic.symbol_declaration(es).kind()
+            {
+                en.body.members.iter().any(|mem| {
+                    mem.id
+                        .static_name()
+                        .as_str()
+                        .is_some_and(|n| n == em.property.name.as_str())
+                        && matches!(
+                            &mem.initializer,
+                            Some(Expression::StringLiteral(sl))
+                                if sl.value.as_str().is_some_and(|s| !is_object_prototype_prop(s) && s != "prototype")
+                        )
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !key_ok {
+            return false;
+        }
+        match strip_parens(&op.value) {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {}
+            Expression::Identifier(vid)
+                if !matches!(
+                    vid.name.as_str(),
+                    "Object"
+                        | "Reflect"
+                        | "Function"
+                        | "eval"
+                        | "globalThis"
+                        | "window"
+                        | "global"
+                        | "self"
+                ) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Resolves an identifier through project imports/re-exports without `&Extractor`.
+fn resolve_symbol_through_barrels_static(
+    p: &crate::project::Project<'_>,
+    file: FileId,
+    id: &IdentifierReference<'_>,
+) -> Option<(FileId, SymbolId)> {
+    let mut cur_file = file;
+    let mut sym = id.reference_id.get().and_then(|r| {
+        p.files[cur_file]
+            .semantic
+            .scoping()
+            .get_reference(r)
+            .symbol_id()
+    })?;
+    for _ in 0..16 {
+        let Some(imp) = p.files[cur_file].imports.get(&sym) else {
+            return Some((cur_file, sym));
+        };
+        let target = p.resolve(cur_file, &imp.specifier)?;
+        let name = match &imp.name {
+            crate::project::ImportName::Named(n) => n.as_str(),
+            crate::project::ImportName::Default => "default",
+            crate::project::ImportName::Namespace => return None,
+        };
+        let (tf, ts) = resolve_export_static(p, target, name, 0)?;
+        cur_file = tf;
+        sym = ts;
+    }
+    None
+}
+
+fn resolve_export_static(
+    p: &crate::project::Project<'_>,
+    file: FileId,
+    name: &str,
+    depth: u32,
+) -> Option<(FileId, SymbolId)> {
+    if depth > 16 {
+        return None;
+    }
+    match p.files[file].exports.get(name) {
+        Some(crate::project::Export::Local(s)) => Some((file, *s)),
+        Some(crate::project::Export::From { specifier, name: n }) => {
+            let target = p.resolve(file, specifier)?;
+            let next_name = match n {
+                crate::project::ImportName::Named(s) => s.as_str(),
+                crate::project::ImportName::Default => "default",
+                crate::project::ImportName::Namespace => return None,
+            };
+            resolve_export_static(p, target, next_name, depth + 1)
+        }
+        None => {
+            for star in &p.files[file].star_exports {
+                if let Some(target) = p.resolve(file, star)
+                    && let Some(hit) = resolve_export_static(p, target, name, depth + 1)
+                {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Returns `true` iff `ty` is explicitly typed as the primary ambient class,
+/// `Pick<Primary, ...>`, `Omit<Primary, ...>`, or (when `include_prisma_client`
+/// is true) a Prisma client / transaction client type.
+fn is_primary_or_tx_client_type<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    ty: &'a TSType<'a>,
+    primary_id: ClassSym,
+    include_prisma_client: bool,
+    depth: u32,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match ty {
+        TSType::TSParenthesizedType(p) => is_primary_or_tx_client_type(
+            ex,
+            file,
+            &p.type_annotation,
+            primary_id,
+            include_prisma_client,
+            depth + 1,
+        ),
+        TSType::TSUnionType(u) => {
+            let mut saw_client = false;
+            for t in &u.types {
+                match t {
+                    TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_) => {}
+                    other => {
+                        if !is_primary_or_tx_client_type(
+                            ex,
+                            file,
+                            other,
+                            primary_id,
+                            include_prisma_client,
+                            depth + 1,
+                        ) {
+                            return false;
+                        }
+                        saw_client = true;
+                    }
+                }
+            }
+            saw_client
+        }
+        TSType::TSTypeReference(r) => match &r.type_name {
+            TSTypeName::IdentifierReference(id) => {
+                if ex.declaration_through_barrels(file, id) == Some(primary_id) {
+                    return true;
+                }
+                if matches!(id.name.as_str(), "Pick" | "Omit")
+                    && let Some(params) = &r.type_arguments
+                    && let Some(first) = params.params.first()
+                {
+                    return is_primary_or_tx_client_type(
+                        ex,
+                        file,
+                        first,
+                        primary_id,
+                        include_prisma_client,
+                        depth + 1,
+                    );
+                }
+                if let Some((df, ds)) = ex.declaration_through_barrels(file, id) {
+                    if let AstKind::TSTypeAliasDeclaration(ta) =
+                        ex.p.files[df].semantic.symbol_declaration(ds).kind()
+                    {
+                        return is_primary_or_tx_client_type(
+                            ex,
+                            df,
+                            &ta.type_annotation,
+                            primary_id,
+                            include_prisma_client,
+                            depth + 1,
+                        );
+                    }
+                    return false;
+                }
+                if !include_prisma_client {
+                    return false;
+                }
+                // External `@prisma/client` client type import (direct or via local barrel).
+                is_prisma_package_export(ex, file, id, "PrismaClient")
+            }
+            TSTypeName::QualifiedName(q) => {
+                if !include_prisma_client {
+                    return false;
+                }
+                // `Prisma.TransactionClient` or `Prisma.DefaultPrismaClient` (direct or via barrel).
+                if let TSTypeName::IdentifierReference(id) = &q.left
+                    && matches!(
+                        q.right.name.as_str(),
+                        "TransactionClient" | "DefaultPrismaClient"
+                    )
+                {
+                    return is_prisma_package_export(ex, file, id, "Prisma");
+                }
+                false
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `id` in `file` imports `expected` from `@prisma/client`
+/// (or a generated `prisma/client` path), directly or through local re-export
+/// barrels (`export * from '@prisma/client'` / `export { Prisma } from ...`).
+fn is_prisma_package_export<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    id: &IdentifierReference<'a>,
+    expected: &str,
+) -> bool {
+    let is_prisma_spec = |s: &str| s == "@prisma/client" || s.contains("prisma/client");
+    fn trace_export(
+        p: &crate::project::Project<'_>,
+        file: FileId,
+        name: &str,
+        expected: &str,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let is_prisma_spec = |s: &str| s == "@prisma/client" || s.contains("prisma/client");
+        match p.files[file].exports.get(name) {
+            Some(crate::project::Export::From { specifier, name: n }) => {
+                if is_prisma_spec(specifier) {
+                    return matches!(n, crate::project::ImportName::Named(s) if s == expected);
+                }
+                let Some(target) = p.resolve(file, specifier) else {
+                    return false;
+                };
+                let crate::project::ImportName::Named(next) = n else {
+                    return false;
+                };
+                trace_export(p, target, next, expected, depth + 1)
+            }
+            Some(crate::project::Export::Local(_)) => false,
+            None => {
+                for star in &p.files[file].star_exports {
+                    if is_prisma_spec(star) && name == expected {
+                        return true;
+                    }
+                    if let Some(target) = p.resolve(file, star)
+                        && trace_export(p, target, name, expected, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+    let Some(sym) = ex.symbol_of(file, id) else {
+        return false;
+    };
+    let Some(imp) = ex.p.files[file].imports.get(&sym) else {
+        return false;
+    };
+    let crate::project::ImportName::Named(n) = &imp.name else {
+        return false;
+    };
+    if is_prisma_spec(&imp.specifier) {
+        return n == expected;
+    }
+    let Some(target) = ex.p.resolve(file, &imp.specifier) else {
+        return false;
+    };
+    trace_export(ex.p, target, n, expected, 0)
+}
+
+/// Resolves the enclosing `ClassRef` for AST node `nid` in `file`, if any.
+fn enclosing_class_ref<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    nid: NodeId,
+) -> Option<ClassRef<'a>> {
+    let nodes = ex.p.files[file].semantic.nodes();
+    let mut cur = nid;
+    loop {
+        if let AstKind::Class(c) = nodes.kind(cur) {
+            return Some(ClassRef { file, class: c });
+        }
+        let parent = nodes.parent_id(cur);
+        if parent == cur {
+            return None;
+        }
+        cur = parent;
+    }
+}
+
+/// Resolves the `FormalParameters` of a project function or class method called
+/// by `call` in `file`, returning `(decl_file, params)` if resolved.
+fn resolve_project_call_params<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    call: &'a CallExpression<'a>,
+    enclosing_cls: Option<ClassRef<'a>>,
+) -> Option<(FileId, &'a oxc_ast::ast::FormalParameters<'a>)> {
+    let resolve_method_on_class = |mut cls: ClassRef<'a>, name: &str| {
+        let mut seen = HashSet::new();
+        while seen.insert(cls.key()) {
+            for el in &cls.class.body.body {
+                if let ClassElement::MethodDefinition(m) = el
+                    && !m.r#static
+                    && m.kind == MethodDefinitionKind::Method
+                    && m.key.is_specific_static_name(name)
+                {
+                    return Some((cls.file, m.value.params.as_ref()));
+                }
+            }
+            cls = ex.resolve_static_super_class(cls)?;
+        }
+        None
+    };
+    let resolve_field_class = |mut cls: ClassRef<'a>, field_name: &str| {
+        let mut seen = HashSet::new();
+        while seen.insert(cls.key()) {
+            let check_ty = |f: FileId, ty: &'a TSType<'a>| -> Option<ClassRef<'a>> {
+                let TSType::TSTypeReference(r) = ty else {
+                    return None;
+                };
+                let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    return None;
+                };
+                let (df, ds) = ex.declaration_through_barrels(f, id)?;
+                let AstKind::Class(c) = ex.p.files[df].semantic.symbol_declaration(ds).kind()
+                else {
+                    return None;
+                };
+                Some(ClassRef { file: df, class: c })
+            };
+            for el in &cls.class.body.body {
+                match el {
+                    ClassElement::PropertyDefinition(p)
+                        if !p.r#static && p.key.is_specific_static_name(field_name) =>
+                    {
+                        return p
+                            .type_annotation
+                            .as_deref()
+                            .and_then(|t| check_ty(cls.file, &t.type_annotation));
+                    }
+                    ClassElement::MethodDefinition(m)
+                        if m.kind == MethodDefinitionKind::Constructor =>
+                    {
+                        for param in &m.value.params.items {
+                            if param.has_modifier()
+                                && param
+                                    .pattern
+                                    .get_binding_identifier()
+                                    .is_some_and(|id| id.name == field_name)
+                            {
+                                return param
+                                    .type_annotation
+                                    .as_deref()
+                                    .and_then(|t| check_ty(cls.file, &t.type_annotation));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cls = ex.resolve_static_super_class(cls)?;
+        }
+        None
+    };
+    match strip_parens(&call.callee) {
+        Expression::Identifier(id) => {
+            let (df, ds) = ex.declaration_through_barrels(file, id)?;
+            let dsem = &ex.p.files[df].semantic;
+            if dsem.scoping().symbol_is_mutated(ds)
+                || dsem.scoping().symbol_redeclarations(ds).len() > 1
+            {
+                return None;
+            }
+            match dsem.symbol_declaration(ds).kind() {
+                AstKind::Function(f) => Some((df, f.params.as_ref())),
+                AstKind::VariableDeclarator(vd) => match vd.init.as_ref().map(strip_parens) {
+                    Some(Expression::ArrowFunctionExpression(a)) => Some((df, a.params.as_ref())),
+                    Some(Expression::FunctionExpression(f)) => Some((df, f.params.as_ref())),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        Expression::StaticMemberExpression(m) => {
+            let method_name = m.property.name.as_str();
+            match strip_parens(&m.object) {
+                Expression::ThisExpression(_) => {
+                    resolve_method_on_class(enclosing_cls?, method_name)
+                }
+                Expression::StaticMemberExpression(fm)
+                    if matches!(strip_parens(&fm.object), Expression::ThisExpression(_)) =>
+                {
+                    let target = resolve_field_class(enclosing_cls?, fm.property.name.as_str())?;
+                    resolve_method_on_class(target, method_name)
+                }
+                Expression::Identifier(cid) => {
+                    let (df, ds) = ex.declaration_through_barrels(file, cid)?;
+                    let dsem = &ex.p.files[df].semantic;
+                    if let AstKind::Class(c) = dsem.symbol_declaration(ds).kind() {
+                        for el in &c.body.body {
+                            if let ClassElement::MethodDefinition(md) = el
+                                && md.r#static
+                                && md.kind == MethodDefinitionKind::Method
+                                && md.key.is_specific_static_name(method_name)
+                            {
+                                return Some((df, md.value.params.as_ref()));
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Regime 2 confinement audit for every primary ambient client instance in
+/// `file` (`new Primary(...)` and every param/var explicitly typed as
+/// `Primary`, `Pick<Primary, ...>`, or `Prisma.TransactionClient`).
+fn audit_primary_instances_in_file_regime2<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    primary_id: ClassSym,
+    tracked: &TrackedHolders<'a>,
+    new_spans: Option<&Vec<Span>>,
+    factory_new_spans: Option<&HashSet<Span>>,
+    factory_arg_spans: Option<&HashSet<Span>>,
+) -> bool {
+    let source = &ex.p.files[file];
+    let sem = &source.semantic;
+    let nodes = sem.nodes();
+    if let Some(spans) = new_spans {
+        for node in nodes.iter() {
+            if let AstKind::NewExpression(n) = node.kind()
+                && spans.contains(&n.span)
+                && !factory_new_spans.is_some_and(|fs| fs.contains(&n.span))
+                && !is_safe_primary_instance_use_regime2(
+                    ex,
+                    file,
+                    node.id(),
+                    primary_id,
+                    tracked,
+                    factory_arg_spans,
+                    enclosing_class_ref(ex, file, node.id()),
+                    0,
+                )
+            {
+                return false;
+            }
+        }
+    }
+    let mut typed_syms: Vec<(SymbolId, Option<ClassRef<'a>>)> = Vec::new();
+    for node in nodes.iter() {
+        match node.kind() {
+            AstKind::FormalParameter(p)
+                if p.type_annotation.as_deref().is_some_and(|t| {
+                    is_primary_or_tx_client_type(
+                        ex,
+                        file,
+                        &t.type_annotation,
+                        primary_id,
+                        file != primary_id.0,
+                        0,
+                    )
+                }) =>
+            {
+                let Some(id) = p.pattern.get_binding_identifier() else {
+                    return false;
+                };
+                if let Some(sym) = id.symbol_id.get() {
+                    typed_syms.push((sym, enclosing_class_ref(ex, file, node.id())));
+                }
+            }
+            AstKind::VariableDeclarator(d)
+                if d.type_annotation.as_deref().is_some_and(|t| {
+                    is_primary_or_tx_client_type(
+                        ex,
+                        file,
+                        &t.type_annotation,
+                        primary_id,
+                        file != primary_id.0,
+                        0,
+                    )
+                }) =>
+            {
+                let Some(id) = d.id.get_binding_identifier() else {
+                    return false;
+                };
+                if let Some(sym) = id.symbol_id.get() {
+                    typed_syms.push((sym, enclosing_class_ref(ex, file, node.id())));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (sym, enc_cls) in typed_syms {
+        if sem.scoping().symbol_is_mutated(sym) {
+            return false;
+        }
+        let is_root = sem.scoping().symbol_scope_id(sym) == sem.scoping().root_scope_id();
+        if is_root {
+            let Some(refs) = ex.module_references(file, sym) else {
+                return false;
+            };
+            for (ref_file, ref_node) in refs {
+                if !is_safe_primary_instance_use_regime2(
+                    ex,
+                    ref_file,
+                    ref_node,
+                    primary_id,
+                    tracked,
+                    if ref_file == file {
+                        factory_arg_spans
+                    } else {
+                        None
+                    },
+                    enclosing_class_ref(ex, ref_file, ref_node),
+                    0,
+                ) {
+                    return false;
+                }
+            }
+        } else {
+            for r in sem.scoping().get_resolved_references(sym) {
+                if !r.is_value() {
+                    continue;
+                }
+                if !is_safe_primary_instance_use_regime2(
+                    ex,
+                    file,
+                    r.node_id(),
+                    primary_id,
+                    tracked,
+                    factory_arg_spans,
+                    enc_cls,
+                    0,
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether an expression producing the primary ambient client (or a
+/// `Prisma.TransactionClient` alias) at `(file, node)` is confined so it can
+/// never escape into untyped/`any`/`unknown` reflection helpers (like
+/// `apply(fn, m, this.db, ...)` or `Object.defineProperty(this.db, ...)`).
+#[allow(clippy::too_many_arguments)]
+fn is_safe_primary_instance_use_regime2<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    node: NodeId,
+    primary_id: ClassSym,
+    tracked: &TrackedHolders<'a>,
+    factory_arg_spans: Option<&HashSet<Span>>,
+    enclosing_cls: Option<ClassRef<'a>>,
+    depth: u32,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let sem = &ex.p.files[file].semantic;
+    let nodes = sem.nodes();
+    if factory_arg_spans.is_some_and(|as_| as_.contains(&nodes.kind(node).span())) {
+        return true;
+    }
+    let mut cur = node;
+    let mut parent = nodes.parent_id(cur);
+    while matches!(
+        nodes.kind(parent),
+        AstKind::ParenthesizedExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSSatisfiesExpression(_)
+            | AstKind::TSTypeAssertion(_)
+            | AstKind::ChainExpression(_)
+    ) {
+        cur = parent;
+        parent = nodes.parent_id(cur);
+    }
+    let span = nodes.kind(cur).span();
+    match nodes.kind(parent) {
+        AstKind::StaticMemberExpression(m) if m.object.span() == span => {
+            let prop = m.property.name.as_str();
+            if is_object_prototype_prop(prop) || is_member_written_or_deleted(sem, parent) {
+                return false;
+            }
+            ex.p.data.model_accessor(&ex.p.schema, prop).is_some()
+                || ex.p.data.client_member(&ex.p.schema, prop)
+                || matches!(prop, "$connect" | "$disconnect" | "$transaction")
+                || tracked
+                    .methods
+                    .get(&primary_id)
+                    .is_some_and(|ms| ms.contains(prop))
+        }
+        AstKind::IfStatement(i) => i.test.span() == span,
+        AstKind::UnaryExpression(u) => matches!(
+            u.operator,
+            UnaryOperator::LogicalNot | UnaryOperator::Typeof
+        ),
+        AstKind::BinaryExpression(b) => matches!(
+            b.operator,
+            oxc_ast::ast::BinaryOperator::Equality
+                | oxc_ast::ast::BinaryOperator::Inequality
+                | oxc_ast::ast::BinaryOperator::StrictEquality
+                | oxc_ast::ast::BinaryOperator::StrictInequality
+                | oxc_ast::ast::BinaryOperator::Instanceof
+        ),
+        AstKind::LogicalExpression(l) => {
+            if l.operator == LogicalOperator::And && l.left.span() == span {
+                true
+            } else {
+                is_safe_primary_instance_use_regime2(
+                    ex,
+                    file,
+                    parent,
+                    primary_id,
+                    tracked,
+                    factory_arg_spans,
+                    enclosing_cls,
+                    depth + 1,
+                )
+            }
+        }
+        AstKind::ConditionalExpression(c) => {
+            if c.test.span() == span {
+                true
+            } else {
+                is_safe_primary_instance_use_regime2(
+                    ex,
+                    file,
+                    parent,
+                    primary_id,
+                    tracked,
+                    factory_arg_spans,
+                    enclosing_cls,
+                    depth + 1,
+                )
+            }
+        }
+        // `const client = tx ?? this.prisma;` (unmutated const; all uses audited).
+        AstKind::VariableDeclarator(d)
+            if depth <= 2 && d.init.as_ref().is_some_and(|i| i.span() == span) =>
+        {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return false;
+            };
+            let Some(sym) = id.symbol_id.get() else {
+                return false;
+            };
+            let is_const = matches!(
+                nodes.parent_kind(parent),
+                AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+            );
+            if !is_const || sem.scoping().symbol_is_mutated(sym) {
+                return false;
+            }
+            if sem.scoping().symbol_scope_id(sym) == sem.scoping().root_scope_id() {
+                let Some(refs) = ex.module_references(file, sym) else {
+                    return false;
+                };
+                refs.into_iter().all(|(ref_file, ref_node)| {
+                    is_safe_primary_instance_use_regime2(
+                        ex,
+                        ref_file,
+                        ref_node,
+                        primary_id,
+                        tracked,
+                        if ref_file == file {
+                            factory_arg_spans
+                        } else {
+                            None
+                        },
+                        enclosing_class_ref(ex, ref_file, ref_node),
+                        depth + 1,
+                    )
+                })
+            } else {
+                sem.scoping().get_resolved_references(sym).all(|r| {
+                    !r.is_value()
+                        || is_safe_primary_instance_use_regime2(
+                            ex,
+                            file,
+                            r.node_id(),
+                            primary_id,
+                            tracked,
+                            factory_arg_spans,
+                            enclosing_cls,
+                            depth + 1,
+                        )
+                })
+            }
+        }
+        // Default parameter initializer `client: Prisma.TransactionClient = this.prisma`:
+        // safe because `client` is itself audited in `audit_primary_instances_in_file_regime2`.
+        AstKind::FormalParameter(p) if p.initializer.as_ref().is_some_and(|i| i.span() == span) => {
+            p.type_annotation.as_deref().is_some_and(|t| {
+                is_primary_or_tx_client_type(ex, file, &t.type_annotation, primary_id, true, 0)
+            })
+        }
+        // `storage.run({ tx, afterCommit: [] }, cb)` in an `AsyncLocalStorage`
+        // store helper file (already verified by `audit_runtime_base_imports`).
+        AstKind::ObjectProperty(prop) if prop.value.span() == span => {
+            let obj_node = nodes.parent_id(parent);
+            let call_node = nodes.parent_id(obj_node);
+            let imports_als = ex.p.files[file].imports.values().any(|imp| {
+                matches!(imp.specifier.as_str(), "node:async_hooks" | "async_hooks")
+                    && matches!(
+                        &imp.name,
+                        crate::project::ImportName::Named(n) if n == "AsyncLocalStorage"
+                    )
+            });
+            imports_als
+                && matches!(nodes.kind(obj_node), AstKind::ObjectExpression(_))
+                && matches!(
+                    nodes.kind(call_node),
+                    AstKind::CallExpression(c)
+                        if c.arguments
+                            .first()
+                            .and_then(Argument::as_expression)
+                            .is_some_and(|e| e.span() == nodes.kind(obj_node).span())
+                            && matches!(
+                                strip_parens(&c.callee),
+                                Expression::StaticMemberExpression(m) if m.property.name == "run"
+                            )
+                )
+        }
+        // `private get db() { return this.prisma; }` on a tracked holder class:
+        // safe if the getter is private and every `this.<getter>` in that class
+        // is itself used safely.
+        AstKind::ReturnStatement(ret)
+            if ret.argument.as_ref().is_some_and(|a| a.span() == span) =>
+        {
+            let Some(cls) = enclosing_cls else {
+                return false;
+            };
+            // Walk up to the enclosing `MethodDefinition`.
+            let mut mnode = parent;
+            let getter_name: Option<String> = loop {
+                match nodes.kind(mnode) {
+                    AstKind::MethodDefinition(m)
+                        if m.kind == MethodDefinitionKind::Get
+                            && m.accessibility == Some(oxc_ast::ast::TSAccessibility::Private) =>
+                    {
+                        break m
+                            .key
+                            .static_name()
+                            .and_then(|n| n.as_str().map(str::to_owned));
+                    }
+                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                        let p = nodes.parent_id(mnode);
+                        if matches!(nodes.kind(p), AstKind::MethodDefinition(_)) {
+                            mnode = p;
+                            continue;
+                        }
+                        break None;
+                    }
+                    AstKind::Class(_) => break None,
+                    _ => {
+                        let p = nodes.parent_id(mnode);
+                        if p == mnode {
+                            break None;
+                        }
+                        mnode = p;
+                    }
+                }
+            };
+            let Some(gname) = getter_name else {
+                return false;
+            };
+            // Verify every `this.<gname>` inside `cls` is used safely.
+            let cls_span = cls.class.span;
+            for n in nodes.iter() {
+                if let AstKind::StaticMemberExpression(sm) = n.kind()
+                    && cls_span.contains_inclusive(sm.span)
+                    && matches!(strip_parens(&sm.object), Expression::ThisExpression(_))
+                    && sm.property.name == gname.as_str()
+                    && !is_safe_primary_instance_use_regime2(
+                        ex,
+                        file,
+                        n.id(),
+                        primary_id,
+                        tracked,
+                        factory_arg_spans,
+                        Some(cls),
+                        depth + 1,
+                    )
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        // Constructor `this.db = db` inside a tracked holder's constructor.
+        AstKind::AssignmentExpression(a) if a.right.span() == span => {
+            matches!(
+                a.left.as_simple_assignment_target().and_then(simple_target_member),
+                Some(m) if matches!(strip_parens(m.object()), Expression::ThisExpression(_))
+            )
+        }
+        // Passing `this.prisma` / `tx` to `Boolean(x)` (pure truthiness check)
+        // or as a positional argument to a resolved project function/method
+        // whose corresponding parameter is explicitly typed as `Primary`,
+        // `Pick<Primary, ...>`, or `Prisma.TransactionClient` (and thus itself
+        // transitively audited by `audit_primary_instances_in_file_regime2`).
+        AstKind::CallExpression(call) => {
+            if call.arguments.len() == 1
+                && is_unshadowed_global(sem, &call.callee, "Boolean")
+                && !ex.writes.writes_prop_or_accessor_static("Boolean")
+            {
+                return true;
+            }
+            let Some(arg_idx) = call
+                .arguments
+                .iter()
+                .position(|a| a.as_expression().is_some_and(|e| e.span() == span))
+            else {
+                return false;
+            };
+            if call
+                .arguments
+                .iter()
+                .take(arg_idx)
+                .any(|a| matches!(a, Argument::SpreadElement(_)))
+            {
+                return false;
+            }
+            // Inside `primary_id.0` (the ambient client's own file, already
+            // verified by `audit_ambient_class_body`), allow
+            // `PrismaClient.prototype.$transaction.call(service, ...)` via a
+            // local `const` binding.
+            if file == primary_id.0
+                && arg_idx == 0
+                && let Expression::StaticMemberExpression(cm) = strip_parens(&call.callee)
+                && cm.property.name == "call"
+                && let Expression::Identifier(fn_id) = strip_parens(&cm.object)
+                && let Some(fn_sym) = fn_id
+                    .reference_id
+                    .get()
+                    .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                && !sem.scoping().symbol_is_mutated(fn_sym)
+                && let AstKind::VariableDeclarator(vd) = sem.symbol_declaration(fn_sym).kind()
+                && vd.init.as_ref().is_some_and(|init| {
+                    matches!(
+                        strip_parens(init),
+                        Expression::StaticMemberExpression(tm)
+                            if tm.property.name == "$transaction"
+                                && matches!(
+                                    strip_parens(&tm.object),
+                                    Expression::StaticMemberExpression(pm)
+                                        if pm.property.name == "prototype"
+                                            && matches!(
+                                                strip_parens(&pm.object),
+                                                Expression::Identifier(pid)
+                                                    if is_prisma_package_export(ex, file, pid, "PrismaClient")
+                                            )
+                                )
+                    )
+                })
+            {
+                return true;
+            }
+            // `super(prismaService)` inside a subclass constructor: verify the
+            // superclass constructor's corresponding parameter is typed as
+            // `Primary` / `Prisma.TransactionClient`.
+            if matches!(strip_parens(&call.callee), Expression::Super(_)) {
+                let Some(enc) = enclosing_cls else {
+                    return false;
+                };
+                let Some(parent_cls) = ex.resolve_static_super_class(enc) else {
+                    return false;
+                };
+                let Some(ctor) = constructor(parent_cls) else {
+                    return false;
+                };
+                let Some(param) = ctor.params.items.get(arg_idx) else {
+                    return false;
+                };
+                return param.type_annotation.as_deref().is_some_and(|t| {
+                    is_primary_or_tx_client_type(
+                        ex,
+                        parent_cls.file,
+                        &t.type_annotation,
+                        primary_id,
+                        true,
+                        0,
+                    )
+                });
+            }
+            let Some((param_file, params)) =
+                resolve_project_call_params(ex, file, call, enclosing_cls)
+            else {
+                return false;
+            };
+            let Some(param) = params.items.get(arg_idx) else {
+                return false;
+            };
+            param.type_annotation.as_deref().is_some_and(|t| {
+                is_primary_or_tx_client_type(
+                    ex,
+                    param_file,
+                    &t.type_annotation,
+                    primary_id,
+                    true,
+                    0,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Confines a transitive holder field reference (`this.<holder>`) in Regime 2
+/// so a transitive holder instance (e.g. `this.orders: OrdersService`) can
+/// never be passed to untyped/`any`/`unknown` reflection helpers like
+/// `hijack(this.orders)` or cast via `this.orders as any` into a mutator.
+#[allow(clippy::too_many_arguments)]
+fn is_safe_transitive_holder_use_regime2<'p, 'a>(
+    ex: &Extractor<'p, 'a>,
+    file: FileId,
+    node: NodeId,
+    target_cls: Option<ClassSym>,
+    primary_id: ClassSym,
+    tracked: &TrackedHolders<'a>,
+    enclosing_cls: Option<ClassRef<'a>>,
+    depth: u32,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let sem = &ex.p.files[file].semantic;
+    let nodes = sem.nodes();
+    let mut cur = node;
+    let mut parent = nodes.parent_id(cur);
+    let mut saw_type_cast = false;
+    while matches!(
+        nodes.kind(parent),
+        AstKind::ParenthesizedExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSSatisfiesExpression(_)
+            | AstKind::TSTypeAssertion(_)
+            | AstKind::ChainExpression(_)
+    ) {
+        if matches!(
+            nodes.kind(parent),
+            AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_)
+        ) {
+            saw_type_cast = true;
+        }
+        cur = parent;
+        parent = nodes.parent_id(cur);
+    }
+    let span = nodes.kind(cur).span();
+    match nodes.kind(parent) {
+        AstKind::StaticMemberExpression(m) if m.object.span() == span => {
+            let prop = m.property.name.as_str();
+            if is_object_prototype_prop(prop) || is_member_written_or_deleted(sem, parent) {
+                return false;
+            }
+            if let Some(cls_id) = target_cls
+                && let Some(&next_cls) = tracked.fields.get(&cls_id).and_then(|fm| fm.get(prop))
+            {
+                if next_cls == Some(primary_id) {
+                    return is_safe_primary_instance_use_regime2(
+                        ex,
+                        file,
+                        parent,
+                        primary_id,
+                        tracked,
+                        None,
+                        enclosing_cls,
+                        depth + 1,
+                    );
+                }
+                return is_safe_transitive_holder_use_regime2(
+                    ex,
+                    file,
+                    parent,
+                    next_cls,
+                    primary_id,
+                    tracked,
+                    enclosing_cls,
+                    depth + 1,
+                );
+            }
+            // Non-holder static member read/call on the transitive holder
+            // (must be a non-proto member and never written/deleted).
+            true
+        }
+        AstKind::IfStatement(i) => i.test.span() == span,
+        AstKind::UnaryExpression(u) => matches!(
+            u.operator,
+            UnaryOperator::LogicalNot | UnaryOperator::Typeof
+        ),
+        AstKind::BinaryExpression(b) => matches!(
+            b.operator,
+            oxc_ast::ast::BinaryOperator::Equality
+                | oxc_ast::ast::BinaryOperator::Inequality
+                | oxc_ast::ast::BinaryOperator::StrictEquality
+                | oxc_ast::ast::BinaryOperator::StrictInequality
+                | oxc_ast::ast::BinaryOperator::Instanceof
+        ),
+        AstKind::LogicalExpression(l) => {
+            if l.operator == LogicalOperator::And && l.left.span() == span {
+                true
+            } else {
+                is_safe_transitive_holder_use_regime2(
+                    ex,
+                    file,
+                    parent,
+                    target_cls,
+                    primary_id,
+                    tracked,
+                    enclosing_cls,
+                    depth + 1,
+                )
+            }
+        }
+        AstKind::ConditionalExpression(c) => {
+            if c.test.span() == span {
+                true
+            } else {
+                is_safe_transitive_holder_use_regime2(
+                    ex,
+                    file,
+                    parent,
+                    target_cls,
+                    primary_id,
+                    tracked,
+                    enclosing_cls,
+                    depth + 1,
+                )
+            }
+        }
+        AstKind::VariableDeclarator(d)
+            if !saw_type_cast
+                && depth <= 2
+                && d.init.as_ref().is_some_and(|i| i.span() == span) =>
+        {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return false;
+            };
+            let Some(sym) = id.symbol_id.get() else {
+                return false;
+            };
+            let is_const = matches!(
+                nodes.parent_kind(parent),
+                AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+            );
+            if !is_const
+                || sem.scoping().symbol_is_mutated(sym)
+                || sem.scoping().symbol_scope_id(sym) == sem.scoping().root_scope_id()
+            {
+                return false;
+            }
+            sem.scoping().get_resolved_references(sym).all(|r| {
+                !r.is_value()
+                    || is_safe_transitive_holder_use_regime2(
+                        ex,
+                        file,
+                        r.node_id(),
+                        target_cls,
+                        primary_id,
+                        tracked,
+                        enclosing_cls,
+                        depth + 1,
+                    )
+            })
+        }
+        // Storing `this.<holder>` in a `private` array field on `this` inside
+        // the constructor (`this.items = [..., this.<holder>, ...]`) where
+        // every use of `this.items` in the class only iterates/maps/forEach-es
+        // and invokes static non-proto methods or reads `.constructor.name` on
+        // each element (never escaping the element as an argument).
+        AstKind::ArrayExpression(arr) if !saw_type_cast => {
+            let Some(cls) = enclosing_cls else {
+                return false;
+            };
+            let assign_node = nodes.parent_id(parent);
+            let AstKind::AssignmentExpression(a) = nodes.kind(assign_node) else {
+                return false;
+            };
+            if a.right.span() != arr.span {
+                return false;
+            }
+            let Some(m) = a
+                .left
+                .as_simple_assignment_target()
+                .and_then(simple_target_member)
+            else {
+                return false;
+            };
+            if !matches!(strip_parens(m.object()), Expression::ThisExpression(_)) {
+                return false;
+            }
+            let Some(arr_field) = m.static_property_name().and_then(|n| n.as_str()) else {
+                return false;
+            };
+            let is_private_field = cls.class.body.body.iter().any(|el| {
+                matches!(
+                    el,
+                    ClassElement::PropertyDefinition(p)
+                        if !p.r#static
+                            && p.accessibility == Some(oxc_ast::ast::TSAccessibility::Private)
+                            && p.key.is_specific_static_name(arr_field)
+                )
+            });
+            if !is_private_field || ex.writes.writes_prop_or_accessor_static(arr_field) {
+                return false;
+            }
+            // Verify every `this.<arr_field>` access inside `cls` is either
+            // this assignment or `.map/.forEach` / `for..of` with safe element uses.
+            let cls_span = cls.class.span;
+            for n in nodes.iter() {
+                let AstKind::StaticMemberExpression(sm) = n.kind() else {
+                    continue;
+                };
+                if !cls_span.contains_inclusive(sm.span)
+                    || !matches!(strip_parens(&sm.object), Expression::ThisExpression(_))
+                    || sm.property.name != arr_field
+                {
+                    continue;
+                }
+                let nid = n.id();
+                let p = nodes.parent_id(nid);
+                if p == assign_node {
+                    continue;
+                }
+                let safe_iter = match nodes.kind(p) {
+                    AstKind::StaticMemberExpression(cm)
+                        if cm.object.span() == sm.span
+                            && matches!(cm.property.name.as_str(), "map" | "forEach") =>
+                    {
+                        let call_id = nodes.parent_id(p);
+                        matches!(
+                            nodes.kind(call_id),
+                            AstKind::CallExpression(call)
+                                if call.arguments.len() == 1
+                                    && call.arguments[0].as_expression().is_some_and(|e| {
+                                        is_safe_holder_iter_callback(sem, strip_parens(e))
+                                    })
+                        )
+                    }
+                    AstKind::ForOfStatement(fo) if fo.right.span() == sm.span => match &fo.left {
+                        ForStatementLeft::VariableDeclaration(vd) if vd.declarations.len() == 1 => {
+                            vd.declarations[0]
+                                .id
+                                .get_binding_identifier()
+                                .and_then(|id| id.symbol_id.get())
+                                .is_some_and(|sym| is_safe_holder_iter_sym(sem, sym))
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !safe_iter {
+                    return false;
+                }
+            }
+            true
+        }
+        AstKind::CallExpression(call) => {
+            if call.arguments.len() == 1
+                && is_unshadowed_global(sem, &call.callee, "Boolean")
+                && !ex.writes.writes_prop_or_accessor_static("Boolean")
+            {
+                return true;
+            }
+            // Reject passing a transitive holder instance to any function/method
+            // via a type cast (`evil(this.orders as any)`) or into an untyped/
+            // `any`/`unknown` parameter. Only allow `super(this.<holder>)` or
+            // calls where the target parameter is explicitly typed as the exact
+            // tracked class `target_cls`.
+            if saw_type_cast {
+                return false;
+            }
+            let Some(cls_id) = target_cls else {
+                return false;
+            };
+            let Some(arg_idx) = call
+                .arguments
+                .iter()
+                .position(|a| a.as_expression().is_some_and(|e| e.span() == span))
+            else {
+                return false;
+            };
+            if call
+                .arguments
+                .iter()
+                .take(arg_idx)
+                .any(|a| matches!(a, Argument::SpreadElement(_)))
+            {
+                return false;
+            }
+            let check_param = |pf: FileId, params: &'a oxc_ast::ast::FormalParameters<'a>| {
+                let Some(param) = params.items.get(arg_idx) else {
+                    return false;
+                };
+                param.type_annotation.as_deref().is_some_and(|t| {
+                    matches!(
+                        &t.type_annotation,
+                        TSType::TSTypeReference(r)
+                            if matches!(
+                                &r.type_name,
+                                TSTypeName::IdentifierReference(id)
+                                    if ex.declaration_through_barrels(pf, id) == Some(cls_id)
+                            )
+                    )
+                })
+            };
+            if matches!(strip_parens(&call.callee), Expression::Super(_)) {
+                let Some(enc) = enclosing_cls else {
+                    return false;
+                };
+                let Some(parent_cls) = ex.resolve_static_super_class(enc) else {
+                    return false;
+                };
+                let Some(ctor) = constructor(parent_cls) else {
+                    return false;
+                };
+                return check_param(parent_cls.file, ctor.params.as_ref());
+            }
+            let Some((param_file, params)) =
+                resolve_project_call_params(ex, file, call, enclosing_cls)
+            else {
+                return false;
+            };
+            check_param(param_file, params)
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_holder_iter_callback(sem: &Semantic<'_>, expr: &Expression<'_>) -> bool {
+    let params = match expr {
+        Expression::ArrowFunctionExpression(a) => &a.params,
+        Expression::FunctionExpression(f) => &f.params,
+        _ => return false,
+    };
+    if params.items.len() != 1 || params.rest.is_some() {
+        return false;
+    }
+    params.items[0]
+        .pattern
+        .get_binding_identifier()
+        .and_then(|id| id.symbol_id.get())
+        .is_some_and(|sym| is_safe_holder_iter_sym(sem, sym))
+}
+
+fn is_safe_holder_iter_sym(sem: &Semantic<'_>, sym: SymbolId) -> bool {
+    if sem.scoping().symbol_is_mutated(sym) {
+        return false;
+    }
+    let nodes = sem.nodes();
+    for r in sem.scoping().get_resolved_references(sym) {
+        if !r.is_value() {
+            continue;
+        }
+        let nid = r.node_id();
+        let parent = nodes.parent_id(nid);
+        let span = nodes.kind(nid).span();
+        let AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
+            return false;
+        };
+        if m.object.span() != span || is_member_written_or_deleted(sem, parent) {
+            return false;
+        }
+        let prop = m.property.name.as_str();
+        if prop == "constructor" {
+            let gp = nodes.parent_id(parent);
+            let ok = matches!(
+                nodes.kind(gp),
+                AstKind::StaticMemberExpression(pm)
+                    if pm.object.span() == m.span
+                        && pm.property.name == "name"
+                        && !is_member_written_or_deleted(sem, gp)
+            );
+            if !ok {
+                return false;
+            }
+        } else if is_object_prototype_prop(prop) || prop == "prototype" {
+            return false;
+        }
+    }
+    true
 }
 
 /// Builds a `Value::Func` for a method or getter declared on `class`.

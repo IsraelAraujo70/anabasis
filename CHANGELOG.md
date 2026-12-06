@@ -11,7 +11,7 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Added**
 
-- Added `[project].exclude` glob filtering in `crates/anabasis/src/config.rs`, `crates/anabasis/src/project.rs`, and `crates/anabasis/src/lib.rs` to exclude sibling apps or test/CLI harnesses in a monorepo (`*`, `**`, `?` over `/` segments). Rejects empty, absolute, backslash, `..`, duplicate, or unmatched patterns; excludes matching files from `Project::files` and `watch` inputs (so any import into an excluded file fails closed as external); and discloses active `[project].exclude` patterns in `report.notes` across `check`, `check_entities`, and `check_changed`.
+- Added `[project].exclude` glob filtering in `crates/anabasis/src/config.rs`, `crates/anabasis/src/project.rs`, and `crates/anabasis/src/lib.rs` to exclude sibling apps or test/CLI harnesses in a monorepo (`*`, `**`, `?` over `/` segments). Rejects empty, absolute, backslash, `..`, duplicate, or unmatched patterns; omits matching files from `Project::files` and `watch` inputs (value imports into excluded files fail closed as external, while side-effect-only imports into excluded files are omitted per explicit user opt-in); and discloses active `[project].exclude` patterns in `report.notes` across `check`, `check_entities`, and `check_changed`.
 
 **Fixed**
 
