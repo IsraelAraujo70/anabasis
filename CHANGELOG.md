@@ -7,7 +7,20 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
-### Symbol-keyed data `Object.defineProperty` no longer poisons `WriteSet`
+### Real-world ambient wrapper, `TxContext.tx`, barrel re-exports, and NestJS mixin hardening
+
+**Fixed**
+
+- Modeled reading a verified `GetClient` static getter on an `AsyncLocalStorage` store helper class (e.g. `TxContext.tx`) directly in `crates/anabasis/src/extract/interp/member.rs` (`static_member`) and `crates/anabasis/src/extract/interp/ambient.rs` (`ambient_store_get_client`): returns `Handle::Tx(tx_id)` inside the matching active ambient transaction, `Value::Undefined` outside any transaction (when not summarizing and the store + runtime base imports are verified sound), and `Value::Reaching` otherwise (including inside non-ambient `$transaction(cb)`), allowing read-only `TxContext.tx` usage across repositories without dropping writes.
+- Allowed source-ordered `export *` barrels (`export * from './local'; export * from '@pkg/external';`) in `crates/anabasis/src/extract/interp/resolve.rs` (`exported_declaration`, `ExportLookup`) to resolve local bindings provided before a trailing external package `export *` (matching ESM ambiguity rules and TypeScript/SWC/esbuild CJS `__exportStar` precedence, while keeping external-before-local `export *`, trailing `export * as Ns`, explicit non-local exports, and shadowing conflicts fail-closed).
+- Extended and hardened `crates/anabasis/src/extract/interp/member.rs`:
+  - Recognized NestJS mapped-type and Passport mixins (`PartialType`, `OmitType`, `PickType`, `IntersectionType` from `@nestjs/swagger` / `@nestjs/mapped-types`, `AuthGuard` / `PassportStrategy` from `@nestjs/passport`, including nested calls, only when unresolved externally) in `descends` and `collect_tracked_holders`.
+  - Fixed a lattice-widening infinite loop in `collect_tracked_holders` (`Some(existing) if existing.is_some() && *existing != *target`), added O(N) subclass precomputation, cycle-safe `visited` tracking in `type_matches_tracked`, memoized `declaration_through_barrels`, and cached the static project-wide ambient audit (`ambient_static_audit_cache`).
+  - Extended `SafeProxyGetAudit` so every branch of the `Proxy` `get` trap is positively audited (no skipped branches): verified same-file raw-query forwarding helpers (`rawFromTransaction`), verified pure throw-or-forward guards (`rawOutsideTransaction`, via provenance-aware `PureNoMutationAudit` requiring proven `RegExp`/string/narrowed-array receivers, verified external `Prisma.sql` imports, and zero project-wide writes/accessors to every built-in method called on verified unmutated literal `Set`s), verified `$transaction` forwarding helpers (`transactionFromContext` delegating callbacks to the configured wrapper and non-callbacks to verified `PrismaClient.prototype.$transaction.call` or sequential array awaits), strict `===`/`!==` comparisons, global `Set`/`RegExp` tamper checks, read-only `PrismaClient.prototype.<method>`, and `TxContext.tx ?? this.db` in `is_safe_ambient_instance_use`.
+  - Hardened `audit_runtime_base_imports` with a closed positive allowlist of non-metaprogramming Node builtins (rejecting `node:vm`, `node:module`, `node:inspector`, `node:v8`, `node:repl`, `node:worker_threads`, unknown `node:*`, and `default`/`namespace` imports of `node:async_hooks`, `node:process`, and `@prisma/client`), `new AsyncLocalStorage()` prototype/alias escapes (`is_safe_als_new_use`, `AlsThisPropAudit`), `.constructor` reads outside `.constructor.name` / `class-validator`'s `registerDecorator`, computed member access on literals/builtins, and dynamic/builtin loader channels (`RuntimeDynamicLoadAudit`: `require`, `import()`, `createRequire`, `process.getBuiltinModule` / `mainModule` / `binding` / `_linkedBinding` / `dlopen`, `module.constructor._load`, and `process`/`module`/`globalThis` aliasing or computed access).
+- Updated `crates/anabasis/tests/ambient_context_wrapper.rs` with precision and adversarial fail-closed tests for all new shapes and bypass channels. No IR (`18`) or check report (`12`) version bump.
+
+### Symbol-keyed data `Object.defineProperty` no longer poisons `WriteSet` (#217)
 
 **Fixed**
 

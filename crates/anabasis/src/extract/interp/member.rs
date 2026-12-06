@@ -995,6 +995,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// binding that holds some class) may be anything; a class of a package
     /// or a global one (`PrismaClient`, `Error`) is none of the project's.
     fn descends(&mut self, class: ClassRef<'a>, ancestor: ClassRef<'a>) -> bool {
+        self.descends_inner(class, ancestor, 0)
+    }
+    fn descends_inner(&mut self, class: ClassRef<'a>, ancestor: ClassRef<'a>, depth: u32) -> bool {
+        if depth > 16 {
+            return true;
+        }
         let mut at = class;
         for _ in 0..32 {
             if at.key() == ancestor.key() {
@@ -1003,16 +1009,144 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let Some(heritage) = &at.class.heritage else {
                 return false;
             };
-            let Expression::Identifier(id) = &heritage.expression else {
-                return true;
-            };
-            match self.super_class(at) {
-                Some(parent) => at = parent,
-                None => {
-                    let outside = self.symbol_of(at.file, id).is_none()
-                        || self.imported_name(at.file, id).is_some();
-                    return !outside;
+            match strip_parens(&heritage.expression) {
+                Expression::Identifier(id) => match self.super_class(at) {
+                    Some(parent) => at = parent,
+                    None => {
+                        let outside = self.symbol_of(at.file, id).is_none()
+                            || self.imported_name(at.file, id).is_some();
+                        return !outside;
+                    }
+                },
+                Expression::CallExpression(call) => {
+                    return self.mixin_call_descends(at.file, call, ancestor, depth + 1);
                 }
+                _ => return true,
+            }
+        }
+        true
+    }
+    /// Whether a library mixin call in an `extends` clause (e.g.
+    /// `PartialType(BaseDto)`, `OmitType(BaseDto, [...])`, `PickType(...)`,
+    /// `IntersectionType(A, B)` from `@nestjs/swagger` / `@nestjs/mapped-types`,
+    /// or `AuthGuard(...)` / `PassportStrategy(Strategy)` from `@nestjs/passport`)
+    /// may descend from `ancestor`. Any unknown mixin fails closed (`true`).
+    fn mixin_call_descends(
+        &mut self,
+        file: FileId,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+        ancestor: ClassRef<'a>,
+        depth: u32,
+    ) -> bool {
+        let mut bases = Vec::new();
+        if !self.collect_mixin_base_classes(file, call, depth, &mut bases) {
+            return true;
+        }
+        bases
+            .into_iter()
+            .any(|b| self.descends_inner(b, ancestor, depth))
+    }
+
+    /// Collects the concrete project base classes wrapped by a known NestJS
+    /// library mixin call (`PartialType`, `OmitType`, `PickType`,
+    /// `IntersectionType` from `@nestjs/swagger` / `@nestjs/mapped-types`, or
+    /// `AuthGuard` / `PassportStrategy` from `@nestjs/passport`). Returns
+    /// `false` (fail closed) on any unknown mixin or non-class base expression.
+    fn collect_mixin_base_classes(
+        &self,
+        file: FileId,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+        depth: u32,
+        out: &mut Vec<ClassRef<'a>>,
+    ) -> bool {
+        if depth > 16
+            || call
+                .arguments
+                .iter()
+                .any(|a| matches!(a, Argument::SpreadElement(_)))
+        {
+            return false;
+        }
+        let Expression::Identifier(callee) = strip_parens(&call.callee) else {
+            return false;
+        };
+        let Some(sym) = self.symbol_of(file, callee) else {
+            return false;
+        };
+        let Some(imp) = self.p.files[file].imports.get(&sym) else {
+            return false;
+        };
+        let crate::project::ImportName::Named(name) = &imp.name else {
+            return false;
+        };
+        let spec = imp.specifier.as_str();
+        if self.p.resolve(file, spec).is_some() {
+            // A tsconfig `paths` override mapping `@nestjs/swagger` (etc.) to a
+            // project file is not the library mixin: fail closed.
+            return false;
+        }
+        let name = name.as_str();
+        let base_args: Vec<&'a Expression<'a>> = match (spec, name) {
+            ("@nestjs/passport", "AuthGuard") => return true,
+            ("@nestjs/passport", "PassportStrategy") => {
+                let Some(arg0) = call.arguments.first().and_then(Argument::as_expression) else {
+                    return false;
+                };
+                vec![arg0]
+            }
+            (
+                "@nestjs/swagger" | "@nestjs/mapped-types",
+                "PartialType" | "OmitType" | "PickType",
+            ) => {
+                let Some(arg0) = call.arguments.first().and_then(Argument::as_expression) else {
+                    return false;
+                };
+                vec![arg0]
+            }
+            ("@nestjs/swagger" | "@nestjs/mapped-types", "IntersectionType") => {
+                if call.arguments.is_empty() {
+                    return false;
+                }
+                let mut args = Vec::with_capacity(call.arguments.len());
+                for a in &call.arguments {
+                    let Some(e) = a.as_expression() else {
+                        return false;
+                    };
+                    args.push(e);
+                }
+                args
+            }
+            _ => return false,
+        };
+        for expr in base_args {
+            match strip_parens(expr) {
+                Expression::CallExpression(inner) => {
+                    if !self.collect_mixin_base_classes(file, inner, depth + 1, out) {
+                        return false;
+                    }
+                }
+                Expression::Identifier(id) => {
+                    if self.symbol_of(file, id).is_none() || self.imported_name(file, id).is_some()
+                    {
+                        continue;
+                    }
+                    let Some((decl_file, decl_sym)) = self.declaration_through_barrels(file, id)
+                    else {
+                        return false;
+                    };
+                    let AstKind::Class(c) = self.p.files[decl_file]
+                        .semantic
+                        .symbol_declaration(decl_sym)
+                        .kind()
+                    else {
+                        return false;
+                    };
+                    out.push(ClassRef {
+                        file: decl_file,
+                        class: c,
+                    });
+                }
+                _ => return false,
             }
         }
         true
@@ -1078,6 +1212,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         && m.kind == MethodDefinitionKind::Get
                         && m.key.is_specific_static_name(key) =>
                 {
+                    if let Some(v) = self.ambient_store_get_client(class, key) {
+                        return v;
+                    }
                     return self.getter_value(class, &m.value, Value::Class(class));
                 }
                 _ => {}
@@ -1321,6 +1458,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
         class: ClassRef<'a>,
         key: &str,
     ) -> bool {
+        // Reject any accessor named `key` or any DB-tainted write to `key`/class
+        // (process-dependent checks must not be cached across processes).
+        if self.writes.accessor(key)
+            || self.process_db.written_props.contains(key)
+            || self.shared_db.props.contains(key)
+            || self.process_db.written_any_prop
+            || self.shared_db.any_prop
+            || self.class_field_db_written(class, Some(key), false)
+            || self.class_field_db_written(class, Some(key), true)
+        {
+            return false;
+        }
+        let cache_key = (class.key(), key.to_owned());
+        if let Some(&cached) = self.ambient_static_audit_cache.get(&cache_key) {
+            return cached;
+        }
+        let ok = self.ambient_wrapper_method_unwritten_static(class, key);
+        self.ambient_static_audit_cache.insert(cache_key, ok);
+        ok
+    }
+
+    fn ambient_wrapper_method_unwritten_static(&mut self, class: ClassRef<'a>, key: &str) -> bool {
         let Some(class_id) = &class.class.id else {
             return false;
         };
@@ -1360,17 +1519,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if other.key() != class.key() && self.descends(other, class) {
                 return false;
             }
-        }
-        // Reject any accessor named `key` or any DB-tainted write to `key`/class.
-        if self.writes.accessor(key)
-            || self.process_db.written_props.contains(key)
-            || self.shared_db.props.contains(key)
-            || self.process_db.written_any_prop
-            || self.shared_db.any_prop
-            || self.class_field_db_written(class, Some(key), false)
-            || self.class_field_db_written(class, Some(key), true)
-        {
-            return false;
         }
         // Audit `class`'s own body: constructor may only write non-`key` static
         // fields on `this` and optionally return `this` or a verified read-only
@@ -1463,6 +1611,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let sem = &source.semantic;
             let mut write_audit = AmbientMethodWriteAudit {
                 sem,
+                imports: &source.imports,
                 key,
                 proxy_span: (file == class.file).then_some(proxy_span).flatten(),
                 allowed_callee_spans: HashSet::new(),
@@ -1601,16 +1750,164 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// the project so neither constructor can be reached via computed bracket
     /// access or prototype mutation (`(PrismaClient as any)[p][k] = ...`,
     /// `(AsyncLocalStorage as any)[p][r] = ...`).
-    fn audit_runtime_base_imports(&self) -> bool {
-        for source in &self.p.files {
+    pub(super) fn audit_runtime_base_imports(&self) -> bool {
+        let is_als_spec = |s: &str| matches!(s, "node:async_hooks" | "async_hooks");
+        let is_process_spec = |s: &str| matches!(s, "node:process" | "process");
+        let is_prisma_spec = |s: &str| s == "@prisma/client" || s.contains("prisma/client");
+        // Closed positive allowlist for Node builtins that cannot load or mutate
+        // in-process runtime modules (`node:vm`, `node:module`, `node:inspector`,
+        // `node:v8`, `node:repl`, `node:worker_threads`, or any unknown `node:*`
+        // fail closed).
+        let is_disallowed_node_builtin = |s: &str| {
+            if let Some(rest) = s.strip_prefix("node:") {
+                !matches!(rest, "async_hooks" | "process") && !is_safe_node_builtin_name(rest)
+            } else {
+                matches!(
+                    s,
+                    "vm" | "module"
+                        | "inspector"
+                        | "inspector/promises"
+                        | "v8"
+                        | "repl"
+                        | "worker_threads"
+                )
+            }
+        };
+
+        // Precompute which local files transitively `export *` a Prisma client
+        // package so `import * as db from './database'` cannot hide
+        // `db.PrismaClient.prototype` mutation.
+        let mut prisma_star_files: Vec<bool> = self
+            .p
+            .files
+            .iter()
+            .enumerate()
+            .map(|(file, src)| {
+                src.star_exports
+                    .iter()
+                    .any(|s| is_prisma_spec(s) && self.p.resolve(file, s).is_none())
+            })
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (file, src) in self.p.files.iter().enumerate() {
+                if prisma_star_files[file] {
+                    continue;
+                }
+                if src
+                    .star_exports
+                    .iter()
+                    .filter_map(|s| self.p.resolve(file, s))
+                    .any(|target| prisma_star_files[target])
+                {
+                    prisma_star_files[file] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        for (file, source) in self.p.files.iter().enumerate() {
             let sem = &source.semantic;
             let nodes = sem.nodes();
+            // Reject direct `export *` and `export { ... } from` re-exports of
+            // sensitive/disallowed Node builtins or PrismaClient.
+            if source
+                .star_exports
+                .iter()
+                .any(|s| is_als_spec(s) || is_process_spec(s) || is_disallowed_node_builtin(s))
+            {
+                return false;
+            }
+            for exp in source.exports.values() {
+                if let crate::project::Export::From { specifier, name } = exp {
+                    if is_als_spec(specifier)
+                        || is_process_spec(specifier)
+                        || is_disallowed_node_builtin(specifier)
+                    {
+                        return false;
+                    }
+                    if is_prisma_spec(specifier)
+                        && matches!(
+                            name,
+                            crate::project::ImportName::Named(n)
+                                if n == "PrismaClient" || n == "default"
+                        )
+                    {
+                        return false;
+                    }
+                    if is_prisma_spec(specifier)
+                        && matches!(
+                            name,
+                            crate::project::ImportName::Namespace
+                                | crate::project::ImportName::Default
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
             for (&sym, imp) in &source.imports {
+                let als_spec = is_als_spec(&imp.specifier);
+                let process_spec = is_process_spec(&imp.specifier);
+                let disallowed_builtin = is_disallowed_node_builtin(&imp.specifier);
+                let prisma_spec = is_prisma_spec(&imp.specifier);
+                let prisma_barrel = self
+                    .p
+                    .resolve(file, &imp.specifier)
+                    .is_some_and(|target| prisma_star_files[target]);
+                let has_value_ref = sem
+                    .scoping()
+                    .get_resolved_references(sym)
+                    .any(|r| r.is_value());
+                // Reject any value-used import from a disallowed Node builtin
+                // (`node:vm`, `node:module`, `node:inspector`, `node:v8`, etc.).
+                if disallowed_builtin && has_value_ref {
+                    return false;
+                }
+                // Positive allowlist for `node:process` / `process`: only safe
+                // named properties (rejects `default`, `Default`, `Namespace`,
+                // `getBuiltinModule`, `mainModule`, `binding`, etc.).
+                if process_spec && has_value_ref {
+                    let allowed_proc = matches!(
+                        &imp.name,
+                        crate::project::ImportName::Named(n)
+                            if RuntimeDynamicLoadAudit::is_safe_process_prop(n)
+                    );
+                    if !allowed_proc {
+                        return false;
+                    }
+                }
+                // Positive allowlist for `node:async_hooks` / `async_hooks`:
+                // only `AsyncLocalStorage` (rejects `default`, `Default`, `Namespace`).
+                if als_spec && has_value_ref {
+                    let allowed_als = matches!(
+                        &imp.name,
+                        crate::project::ImportName::Named(n) if n == "AsyncLocalStorage"
+                    );
+                    if !allowed_als {
+                        return false;
+                    }
+                }
+                // Reject namespace/default (including `{ default as x }`) imports
+                // of Prisma client or a local barrel that `export *`s Prisma client.
+                if (prisma_spec || prisma_barrel)
+                    && (matches!(
+                        &imp.name,
+                        crate::project::ImportName::Namespace | crate::project::ImportName::Default
+                    ) || matches!(
+                        &imp.name,
+                        crate::project::ImportName::Named(n) if n == "default"
+                    ))
+                    && has_value_ref
+                {
+                    return false;
+                }
                 let is_prisma_client = matches!(
                     &imp.name,
                     crate::project::ImportName::Named(n) if n == "PrismaClient"
                 );
-                let is_als = matches!(imp.specifier.as_str(), "node:async_hooks" | "async_hooks")
+                let is_als = als_spec
                     && matches!(
                         &imp.name,
                         crate::project::ImportName::Named(n) if n == "AsyncLocalStorage"
@@ -1632,6 +1929,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         continue;
                     }
                     let node = r.node_id();
+                    if is_als {
+                        if self.is_safe_als_new_use(file, node) {
+                            continue;
+                        }
+                        return false;
+                    }
                     if new_expr_of_callee_node(sem, node).is_some() {
                         continue;
                     }
@@ -1644,15 +1947,192 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     .as_ref()
                                     .is_some_and(|h| h.expression.span() == span)
                         );
-                        if is_extends {
+                        if is_extends || is_safe_readonly_prisma_proto_member(sem, node) {
                             continue;
                         }
                     }
                     return false;
                 }
             }
+            // Reject `require('node:async_hooks')` / `require('@prisma/client')`,
+            // dynamic `require(x)` / `import(x)`, or `createRequire(...)`.
+            let mut dyn_load = RuntimeDynamicLoadAudit {
+                sem,
+                imports: &source.imports,
+                symbol_tampered: self.writes.symbol_tampered,
+                unsafe_found: false,
+            };
+            dyn_load.visit_program(source.program);
+            if dyn_load.unsafe_found {
+                return false;
+            }
         }
         true
+    }
+
+    /// Whether `sym` in `file` is a verified named import of `expected_name`
+    /// (e.g. `"Prisma"` or `"PrismaClient"`) from an external/generated Prisma
+    /// client module (never a local project source file shadowing `prisma/client`).
+    pub(super) fn is_verified_prisma_import(
+        &self,
+        file: FileId,
+        sym: SymbolId,
+        expected_name: &str,
+    ) -> bool {
+        let Some(imp) = self.p.files[file].imports.get(&sym) else {
+            return false;
+        };
+        if !matches!(&imp.name, crate::project::ImportName::Named(n) if n == expected_name) {
+            return false;
+        }
+        let is_prisma_spec = |s: &str| s == "@prisma/client" || s.contains("prisma/client");
+        if is_prisma_spec(&imp.specifier) && self.p.resolve(file, &imp.specifier).is_none() {
+            return true;
+        }
+        // Allow re-exporting through a local barrel that `export *`s an
+        // external/generated Prisma client and does not locally shadow `expected_name`.
+        let mut stack = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(target) = self.p.resolve(file, &imp.specifier) {
+            stack.push(target);
+        } else {
+            return false;
+        }
+        let mut found_external_prisma = false;
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let src = &self.p.files[cur];
+            if src.exports.contains_key(expected_name) {
+                return false;
+            }
+            for spec in &src.star_exports {
+                if let Some(next) = self.p.resolve(cur, spec) {
+                    stack.push(next);
+                } else if is_prisma_spec(spec) {
+                    found_external_prisma = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        found_external_prisma
+    }
+
+    /// Ensures `new AsyncLocalStorage()` cannot escape to
+    /// `Object.getPrototypeOf(als).getStore = ...` or arbitrary aliases: it
+    /// must directly initialize an unmutated `const` binding or a `static`
+    /// class property whose every value use is `.getStore()` or `.run(...)`.
+    fn is_safe_als_new_use(&self, file: FileId, node: NodeId) -> bool {
+        let sem = &self.p.files[file].semantic;
+        let Some(new_span) = new_expr_of_callee_node(sem, node) else {
+            return false;
+        };
+        let nodes = sem.nodes();
+        let mut cur = node;
+        while nodes.kind(cur).span() != new_span {
+            let parent = nodes.parent_id(cur);
+            if parent == cur {
+                return false;
+            }
+            cur = parent;
+        }
+        let mut parent = nodes.parent_id(cur);
+        while matches!(
+            nodes.kind(parent),
+            AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+        ) {
+            cur = parent;
+            parent = nodes.parent_id(cur);
+        }
+        let cur_span = nodes.kind(cur).span();
+        match nodes.kind(parent) {
+            AstKind::VariableDeclarator(d)
+                if d.init.as_ref().is_some_and(|i| i.span() == cur_span) =>
+            {
+                let BindingPattern::BindingIdentifier(id) = &d.id else {
+                    return false;
+                };
+                let Some(sym) = id.symbol_id.get() else {
+                    return false;
+                };
+                let is_const = matches!(
+                    nodes.parent_kind(parent),
+                    AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+                );
+                if !is_const
+                    || sem.scoping().symbol_is_mutated(sym)
+                    || sem.scoping().symbol_redeclarations(sym).len() > 1
+                {
+                    return false;
+                }
+                let is_root = sem.scoping().symbol_scope_id(sym) == sem.scoping().root_scope_id();
+                if is_root {
+                    let Some(refs) = self.module_references(file, sym) else {
+                        return false;
+                    };
+                    refs.into_iter()
+                        .all(|(rf, rn)| is_safe_als_instance_member(&self.p.files[rf].semantic, rn))
+                } else {
+                    sem.scoping()
+                        .get_resolved_references(sym)
+                        .all(|r| !r.is_value() || is_safe_als_instance_member(sem, r.node_id()))
+                }
+            }
+            AstKind::PropertyDefinition(p)
+                if p.r#static && p.value.as_ref().is_some_and(|v| v.span() == cur_span) =>
+            {
+                let Some(prop_name) = p.key.static_name() else {
+                    return false;
+                };
+                let Some(prop_name) = prop_name.as_str() else {
+                    return false;
+                };
+                let body_node = nodes.parent_id(parent);
+                let cls_node = nodes.parent_id(body_node);
+                let AstKind::Class(c) = nodes.kind(cls_node) else {
+                    return false;
+                };
+                let Some(cls_sym) = c.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+                    return false;
+                };
+                if sem.scoping().symbol_is_mutated(cls_sym)
+                    || sem.scoping().symbol_redeclarations(cls_sym).len() > 1
+                {
+                    return false;
+                }
+                let Some(refs) = self.module_references(file, cls_sym) else {
+                    return false;
+                };
+                // Any `Class.<prop_name>` across the project must strictly call `.getStore()` / `.run(...)`.
+                for (rf, rn) in refs {
+                    let rsem = &self.p.files[rf].semantic;
+                    let rnodes = rsem.nodes();
+                    let rspan = rnodes.kind(rn).span();
+                    let m_node = rnodes.parent_id(rn);
+                    if let AstKind::StaticMemberExpression(m) = rnodes.kind(m_node)
+                        && m.object.span() == rspan
+                        && m.property.name == prop_name
+                        && (is_member_written_or_deleted(rsem, m_node)
+                            || !is_safe_als_instance_member(rsem, m_node))
+                    {
+                        return false;
+                    }
+                }
+                // Inside `c`, every `this.<prop_name>` must also strictly call `.getStore()` / `.run(...)`.
+                let mut this_check = AlsThisPropAudit {
+                    sem,
+                    prop_name,
+                    unsafe_found: false,
+                };
+                this_check.visit_class(c);
+                !this_check.unsafe_found
+            }
+            _ => false,
+        }
     }
 
     fn is_nestjs_common_import(
@@ -1696,6 +2176,42 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut fields: HashMap<ClassSym, HolderFields> = HashMap::new();
         classes.insert((ambient_class.file, ambient_sym));
         class_refs.insert((ambient_class.file, ambient_sym), ambient_class);
+
+        // Precompute direct subclass edges once in O(N) so subclass propagation
+        // inside the fixpoint loop is O(edges) instead of O(N^2 * passes).
+        let mut direct_subclasses: HashMap<usize, Vec<ClassRef<'a>>> = HashMap::new();
+        let mut wild_subclasses: Vec<ClassRef<'a>> = Vec::new();
+        for i in 0..self.classes.all.len() {
+            let sub = self.classes.all[i];
+            let Some(heritage) = &sub.class.heritage else {
+                continue;
+            };
+            match strip_parens(&heritage.expression) {
+                Expression::Identifier(id) => match self.super_class(sub) {
+                    Some(parent) => {
+                        direct_subclasses.entry(parent.key()).or_default().push(sub);
+                    }
+                    None => {
+                        let outside = self.symbol_of(sub.file, id).is_none()
+                            || self.imported_name(sub.file, id).is_some();
+                        if !outside {
+                            wild_subclasses.push(sub);
+                        }
+                    }
+                },
+                Expression::CallExpression(call) => {
+                    let mut bases = Vec::new();
+                    if self.collect_mixin_base_classes(sub.file, call, 0, &mut bases) {
+                        for b in bases {
+                            direct_subclasses.entry(b.key()).or_default().push(sub);
+                        }
+                    } else {
+                        wild_subclasses.push(sub);
+                    }
+                }
+                _ => wild_subclasses.push(sub),
+            }
+        }
 
         loop {
             let mut changed = false;
@@ -1772,35 +2288,58 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             entry.insert(name.clone(), *target);
                             changed = true;
                         }
-                        Some(existing) if *existing != *target => {
+                        Some(existing) if existing.is_some() && *existing != *target => {
                             *existing = None;
                             changed = true;
                         }
                         Some(_) => {}
                     }
                 }
-                // Propagate holder fields to any subclass of `c`.
-                for j in 0..self.classes.all.len() {
-                    let sub = self.classes.all[j];
-                    if sub.key() != c.key() && self.descends(sub, c) {
-                        let sub_sym = sub.class.id.as_ref()?.symbol_id.get()?;
-                        let sub_id = (sub.file, sub_sym);
-                        if classes.insert(sub_id) {
-                            changed = true;
+                // Propagate holder fields to any subclass of `c` via BFS on `direct_subclasses`
+                // plus any `wild_subclasses` with unknown heritage.
+                let mut seen_subs: HashSet<usize> = HashSet::new();
+                seen_subs.insert(c.key());
+                let mut queue: Vec<ClassRef<'a>> = Vec::new();
+                if let Some(subs) = direct_subclasses.get(&c.key()) {
+                    for &s in subs {
+                        if seen_subs.insert(s.key()) {
+                            queue.push(s);
                         }
-                        class_refs.entry(sub_id).or_insert(sub);
-                        let sub_entry = fields.entry(sub_id).or_default();
-                        for (name, target) in &found_fields {
-                            match sub_entry.get_mut(name) {
-                                None => {
-                                    sub_entry.insert(name.clone(), *target);
-                                    changed = true;
-                                }
-                                Some(existing) if *existing != *target => {
-                                    *existing = None;
-                                    changed = true;
-                                }
-                                Some(_) => {}
+                    }
+                }
+                for &s in &wild_subclasses {
+                    if seen_subs.insert(s.key()) {
+                        queue.push(s);
+                    }
+                }
+                let mut qi = 0;
+                while qi < queue.len() {
+                    let sub = queue[qi];
+                    qi += 1;
+                    let sub_sym = sub.class.id.as_ref()?.symbol_id.get()?;
+                    let sub_id = (sub.file, sub_sym);
+                    if classes.insert(sub_id) {
+                        changed = true;
+                    }
+                    class_refs.entry(sub_id).or_insert(sub);
+                    let sub_entry = fields.entry(sub_id).or_default();
+                    for (name, target) in &found_fields {
+                        match sub_entry.get_mut(name) {
+                            None => {
+                                sub_entry.insert(name.clone(), *target);
+                                changed = true;
+                            }
+                            Some(existing) if existing.is_some() && *existing != *target => {
+                                *existing = None;
+                                changed = true;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    if let Some(next_subs) = direct_subclasses.get(&sub.key()) {
+                        for &ns in next_subs {
+                            if seen_subs.insert(ns.key()) {
+                                queue.push(ns);
                             }
                         }
                     }
@@ -1850,8 +2389,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         decorators: &'a [Decorator<'a>],
         targets: &HashSet<(FileId, SymbolId)>,
     ) -> Option<Option<(FileId, SymbolId)>> {
-        let from_ty =
-            ty.and_then(|t| self.type_matches_tracked(file, &t.type_annotation, targets, 0));
+        let mut visited = HashSet::new();
+        let from_ty = ty.and_then(|t| {
+            self.type_matches_tracked(file, &t.type_annotation, targets, 0, &mut visited)
+        });
         let from_dec = self.decorators_inject_tracked(file, decorators, targets);
         merge_tracked_match(from_ty, from_dec)
     }
@@ -1867,6 +2408,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         ty: &'a TSType<'a>,
         targets: &HashSet<(FileId, SymbolId)>,
         depth: u32,
+        visited: &mut HashSet<(FileId, SymbolId)>,
     ) -> Option<Option<(FileId, SymbolId)>> {
         if depth > 8 {
             return Some(None);
@@ -1883,19 +2425,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .semantic
                         .symbol_declaration(decl.1)
                         .kind()
+                        && visited.insert(decl)
                     {
                         let inner = self.type_matches_tracked(
                             decl.0,
                             &alias.type_annotation,
                             targets,
                             depth + 1,
+                            visited,
                         );
                         acc = merge_tracked_match(acc, inner);
                     }
                 }
                 if let Some(args) = &r.type_arguments {
                     for param in &args.params {
-                        let inner = self.type_matches_tracked(file, param, targets, depth + 1);
+                        let inner =
+                            self.type_matches_tracked(file, param, targets, depth + 1, visited);
                         acc = merge_tracked_match(acc, inner);
                     }
                 }
@@ -1906,7 +2451,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 for t in &u.types {
                     acc = merge_tracked_match(
                         acc,
-                        self.type_matches_tracked(file, t, targets, depth + 1),
+                        self.type_matches_tracked(file, t, targets, depth + 1, visited),
                     );
                 }
                 acc
@@ -1916,49 +2461,59 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 for t in &i.types {
                     acc = merge_tracked_match(
                         acc,
-                        self.type_matches_tracked(file, t, targets, depth + 1),
+                        self.type_matches_tracked(file, t, targets, depth + 1, visited),
                     );
                 }
                 acc
             }
             TSType::TSParenthesizedType(p) => {
-                self.type_matches_tracked(file, &p.type_annotation, targets, depth + 1)
+                self.type_matches_tracked(file, &p.type_annotation, targets, depth + 1, visited)
             }
             TSType::TSTypeOperatorType(o) => {
-                self.type_matches_tracked(file, &o.type_annotation, targets, depth + 1)
+                self.type_matches_tracked(file, &o.type_annotation, targets, depth + 1, visited)
             }
             TSType::TSArrayType(a) => {
-                self.type_matches_tracked(file, &a.element_type, targets, depth + 1)
+                self.type_matches_tracked(file, &a.element_type, targets, depth + 1, visited)
             }
             TSType::TSTupleType(t) => {
                 let mut acc = None;
                 for el in &t.element_types {
                     let inner = match el {
-                        TSTupleElement::TSOptionalType(o) => {
-                            self.type_matches_tracked(file, &o.type_annotation, targets, depth + 1)
-                        }
-                        TSTupleElement::TSRestType(r) => {
-                            self.type_matches_tracked(file, &r.type_annotation, targets, depth + 1)
-                        }
+                        TSTupleElement::TSOptionalType(o) => self.type_matches_tracked(
+                            file,
+                            &o.type_annotation,
+                            targets,
+                            depth + 1,
+                            visited,
+                        ),
+                        TSTupleElement::TSRestType(r) => self.type_matches_tracked(
+                            file,
+                            &r.type_annotation,
+                            targets,
+                            depth + 1,
+                            visited,
+                        ),
                         TSTupleElement::TSNamedTupleMember(m) => match &m.element_type {
                             TSTupleElement::TSOptionalType(o) => self.type_matches_tracked(
                                 file,
                                 &o.type_annotation,
                                 targets,
                                 depth + 1,
+                                visited,
                             ),
                             TSTupleElement::TSRestType(r) => self.type_matches_tracked(
                                 file,
                                 &r.type_annotation,
                                 targets,
                                 depth + 1,
+                                visited,
                             ),
                             other => other.as_ts_type().and_then(|inner| {
-                                self.type_matches_tracked(file, inner, targets, depth + 1)
+                                self.type_matches_tracked(file, inner, targets, depth + 1, visited)
                             }),
                         },
                         other => other.as_ts_type().and_then(|inner| {
-                            self.type_matches_tracked(file, inner, targets, depth + 1)
+                            self.type_matches_tracked(file, inner, targets, depth + 1, visited)
                         }),
                     };
                     acc = merge_tracked_match(acc, inner);
@@ -1976,6 +2531,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     &t.type_annotation,
                                     targets,
                                     depth + 1,
+                                    visited,
                                 )
                             })
                         }
@@ -1985,6 +2541,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 &i.type_annotation.type_annotation,
                                 targets,
                                 depth + 1,
+                                visited,
                             ),
                         _ => None,
                     };
@@ -1993,13 +2550,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 acc
             }
             TSType::TSIndexedAccessType(i) => {
-                let a = self.type_matches_tracked(file, &i.object_type, targets, depth + 1);
-                let b = self.type_matches_tracked(file, &i.index_type, targets, depth + 1);
+                let a =
+                    self.type_matches_tracked(file, &i.object_type, targets, depth + 1, visited);
+                let b = self.type_matches_tracked(file, &i.index_type, targets, depth + 1, visited);
                 merge_tracked_match(a, b)
             }
             TSType::TSConditionalType(c) => {
-                let a = self.type_matches_tracked(file, &c.true_type, targets, depth + 1);
-                let b = self.type_matches_tracked(file, &c.false_type, targets, depth + 1);
+                let a = self.type_matches_tracked(file, &c.true_type, targets, depth + 1, visited);
+                let b = self.type_matches_tracked(file, &c.false_type, targets, depth + 1, visited);
                 merge_tracked_match(a, b)
             }
             TSType::TSTypeQuery(q) => {
@@ -2498,32 +3056,6 @@ impl<'a> Visit<'a> for AmbientClassThisAudit<'_, '_, 'a> {
     }
 }
 
-/// Span of `class`'s constructor `return new Proxy(this, { get })` when the
-/// constructor returns a verified read-only `get`-trap proxy.
-pub(super) fn safe_ambient_proxy_span<'p, 'a>(
-    ex: &Extractor<'p, 'a>,
-    class_ref: ClassRef<'a>,
-) -> Option<Span> {
-    let class_sym = class_ref.class.id.as_ref()?.symbol_id.get()?;
-    for element in &class_ref.class.body.body {
-        if let ClassElement::MethodDefinition(m) = element
-            && m.kind == MethodDefinitionKind::Constructor
-            && let Some(body) = &m.value.body
-        {
-            for stmt in &body.statements {
-                if let Statement::ReturnStatement(r) = stmt
-                    && let Some(arg) = &r.argument
-                    && let Expression::NewExpression(n) = strip_parens(arg)
-                    && is_safe_ambient_proxy_new(ex, class_ref.file, class_ref, class_sym, n)
-                {
-                    return Some(n.span);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Checks whether `new Proxy(this, { get(target, prop, receiver?) { ... } })`
 /// is a read-only `get`-trap proxy that can ONLY forward property reads from
 /// `target` or the verified ambient `AsyncLocalStorage` transaction client,
@@ -2643,6 +3175,9 @@ fn is_safe_ambient_proxy_new<'p, 'a>(
         sem,
         prop_sym,
         receiver_sym,
+        in_transaction_branch: false,
+        in_raw_methods_branch: false,
+        helper_depth: 0,
         safe_stores: HashMap::new(),
         safe_clients,
         safe_values: HashSet::new(),
@@ -2683,6 +3218,13 @@ struct SafeProxyGetAudit<'x, 'p, 'a> {
     sem: &'x Semantic<'a>,
     prop_sym: SymbolId,
     receiver_sym: Option<SymbolId>,
+    /// Inside an `if (prop === '$transaction')` branch.
+    in_transaction_branch: bool,
+    /// Inside an `if (... && RAW_METHODS.has(prop))` branch where `RAW_METHODS`
+    /// only contains Prisma raw SQL method names.
+    in_raw_methods_branch: bool,
+    /// Nesting depth when auditing same-file helper functions.
+    helper_depth: u32,
     /// Local `const store = TxContext.getStore()` -> expected `client_key` (`None` for bare store).
     safe_stores: HashMap<SymbolId, Option<String>>,
     /// Locals guaranteed to hold `target` or the verified active ambient tx client.
@@ -2730,6 +3272,147 @@ impl<'a> SafeProxyGetAudit<'_, '_, 'a> {
         }
     }
 
+    /// If `e` is an unmutated, non-exported `const SET = new Set(['a', 'b', ...])`
+    /// in `self.file` whose every runtime use is `SET.has(...)`, returns its
+    /// static string elements.
+    fn const_string_set_literals(&self, e: &Expression<'a>) -> Option<Vec<String>> {
+        let sym = self.ref_sym(e)?;
+        let scoping = self.sem.scoping();
+        if scoping.symbol_is_mutated(sym)
+            || scoping.symbol_redeclarations(sym).len() > 1
+            || self.ex.p.files[self.file]
+                .exports
+                .values()
+                .any(|exp| matches!(exp, crate::project::Export::Local(s) if *s == sym))
+        {
+            return None;
+        }
+        let decl = self.sem.symbol_declaration(sym);
+        let AstKind::VariableDeclarator(d) = decl.kind() else {
+            return None;
+        };
+        let is_const = matches!(
+            self.sem.nodes().parent_kind(decl.id()),
+            AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+        );
+        if !is_const {
+            return None;
+        }
+        let Expression::NewExpression(new_expr) = strip_parens(d.init.as_ref()?) else {
+            return None;
+        };
+        if !is_unshadowed_global(self.sem, &new_expr.callee, "Set") {
+            return None;
+        }
+        let [arg0] = new_expr.arguments.as_slice() else {
+            return None;
+        };
+        let Expression::ArrayExpression(arr) = strip_parens(arg0.as_expression()?) else {
+            return None;
+        };
+        let mut items = Vec::with_capacity(arr.elements.len());
+        for elem in &arr.elements {
+            let Expression::StringLiteral(s) = strip_parens(elem.as_expression()?) else {
+                return None;
+            };
+            items.push(s.value.as_str()?.to_owned());
+        }
+        // Every value reference to `SET` must be strictly `SET.has(...)`.
+        let nodes = self.sem.nodes();
+        for r in scoping.get_resolved_references(sym) {
+            if !r.is_value() {
+                continue;
+            }
+            let rnode = r.node_id();
+            let rspan = nodes.kind(rnode).span();
+            let parent = nodes.parent_id(rnode);
+            let AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
+                return None;
+            };
+            if m.object.span() != rspan
+                || m.property.name != "has"
+                || is_member_written_or_deleted(self.sem, parent)
+            {
+                return None;
+            }
+            let call_node = nodes.parent_id(parent);
+            let AstKind::CallExpression(c) = nodes.kind(call_node) else {
+                return None;
+            };
+            if c.callee.span() != m.span {
+                return None;
+            }
+        }
+        Some(items)
+    }
+
+    fn verified_const_set_has_prop(
+        &self,
+        c: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> Option<Vec<String>> {
+        if c.arguments.len() != 1
+            || c.arguments
+                .iter()
+                .any(|a| matches!(a, Argument::SpreadElement(_)))
+        {
+            return None;
+        }
+        let Expression::StaticMemberExpression(m) = strip_parens(&c.callee) else {
+            return None;
+        };
+        if m.property.name != "has" {
+            return None;
+        }
+        let arg0 = c.arguments[0].as_expression()?;
+        if !self.is_prop_ident(arg0) {
+            return None;
+        }
+        self.const_string_set_literals(&m.object)
+    }
+
+    /// Whether `e` is strictly `prop === '<expected>'` (or `'<expected>' === prop`).
+    fn is_strict_prop_eq_literal(&self, e: &'a Expression<'a>, expected: &str) -> bool {
+        let Expression::BinaryExpression(b) = strip_parens(e) else {
+            return false;
+        };
+        if b.operator != oxc_ast::ast::BinaryOperator::StrictEquality {
+            return false;
+        }
+        let check = |a: &'a Expression<'a>, lit: &'a Expression<'a>| {
+            self.is_prop_ident(a)
+                && matches!(
+                    strip_parens(lit),
+                    Expression::StringLiteral(s) if s.value.as_str() == Some(expected)
+                )
+        };
+        check(&b.left, &b.right) || check(&b.right, &b.left)
+    }
+
+    /// Whether `e` guards `prop` as belonging to a verified `const` literal `Set`
+    /// containing only Prisma raw SQL method names (`$queryRaw`, `$queryRawUnsafe`,
+    /// `$queryRawTyped`, `$executeRaw`, `$executeRawUnsafe`).
+    fn is_raw_methods_guard(&self, e: &'a Expression<'a>) -> bool {
+        const PRISMA_RAW_METHODS: &[&str] = &[
+            "$queryRaw",
+            "$queryRawUnsafe",
+            "$queryRawTyped",
+            "$executeRaw",
+            "$executeRawUnsafe",
+        ];
+        match strip_parens(e) {
+            Expression::CallExpression(c) => {
+                self.verified_const_set_has_prop(c).is_some_and(|xs| {
+                    !xs.is_empty() && xs.iter().all(|s| PRISMA_RAW_METHODS.contains(&s.as_str()))
+                })
+            }
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                (self.is_safe_cond(&l.left) && self.is_raw_methods_guard(&l.right))
+                    || (self.is_raw_methods_guard(&l.left) && self.is_safe_cond(&l.right))
+            }
+            _ => false,
+        }
+    }
+
     fn check_stmt(&mut self, stmt: &'a Statement<'a>) -> bool {
         match stmt {
             Statement::BlockStatement(b) => b.body.iter().all(|s| self.check_stmt(s)),
@@ -2773,9 +3456,21 @@ impl<'a> SafeProxyGetAudit<'_, '_, 'a> {
                 true
             }
             Statement::IfStatement(i) => {
-                self.is_safe_cond(&i.test)
-                    && self.check_stmt(&i.consequent)
-                    && i.alternate.as_ref().is_none_or(|alt| self.check_stmt(alt))
+                if !self.is_safe_cond(&i.test) {
+                    return false;
+                }
+                let prev_tx = self.in_transaction_branch;
+                let prev_raw = self.in_raw_methods_branch;
+                if self.is_strict_prop_eq_literal(&i.test, "$transaction") {
+                    self.in_transaction_branch = true;
+                }
+                if self.is_raw_methods_guard(&i.test) {
+                    self.in_raw_methods_branch = true;
+                }
+                let then_ok = self.check_stmt(&i.consequent);
+                self.in_transaction_branch = prev_tx;
+                self.in_raw_methods_branch = prev_raw;
+                then_ok && i.alternate.as_ref().is_none_or(|alt| self.check_stmt(alt))
             }
             Statement::ReturnStatement(r) => r
                 .argument
@@ -2824,7 +3519,11 @@ impl<'a> SafeProxyGetAudit<'_, '_, 'a> {
                         ) && matches!(strip_parens(c), Expression::StringLiteral(_))
                     };
                     let is_prop_cmp = |a: &'a Expression<'a>, c: &'a Expression<'a>| {
-                        self.is_prop_ident(a)
+                        matches!(
+                            b.operator,
+                            oxc_ast::ast::BinaryOperator::StrictEquality
+                                | oxc_ast::ast::BinaryOperator::StrictInequality
+                        ) && self.is_prop_ident(a)
                             && (matches!(strip_parens(c), Expression::StringLiteral(_))
                                 || matches!(
                                     strip_parens(c),
@@ -2865,6 +3564,7 @@ impl<'a> SafeProxyGetAudit<'_, '_, 'a> {
                         .ex
                         .verified_proxy_store_get_call(self.file, self.client_class, c)
                         .is_some()
+                    || self.verified_const_set_has_prop(c).is_some()
                 {
                     return true;
                 }
@@ -2992,33 +3692,33 @@ impl<'a> SafeProxyGetAudit<'_, '_, 'a> {
                 {
                     return false;
                 }
-                let Some(m) = strip_parens(&c.callee).as_member_expression() else {
-                    return false;
-                };
-                match m.static_property_name().and_then(|n| n.as_str()) {
-                    Some("get") => {
-                        is_unshadowed_global(self.sem, m.object(), "Reflect")
-                            && (2..=3).contains(&c.arguments.len())
-                            && c.arguments[0]
-                                .as_expression()
-                                .is_some_and(|a| self.is_safe_client_expr(a))
-                            && c.arguments[1]
-                                .as_expression()
-                                .is_some_and(|a| self.is_prop_ident(a))
-                            && c.arguments.get(2).is_none_or(|a| {
-                                a.as_expression()
-                                    .is_some_and(|e| self.is_safe_receiver_expr(e))
-                            })
-                    }
-                    Some("bind") => {
-                        c.arguments.len() == 1
-                            && self.is_safe_return_expr(m.object())
-                            && c.arguments[0]
-                                .as_expression()
-                                .is_some_and(|a| self.is_safe_receiver_expr(a))
-                    }
-                    _ => false,
+                if let Some(m) = strip_parens(&c.callee).as_member_expression() {
+                    return match m.static_property_name().and_then(|n| n.as_str()) {
+                        Some("get") => {
+                            is_unshadowed_global(self.sem, m.object(), "Reflect")
+                                && (2..=3).contains(&c.arguments.len())
+                                && c.arguments[0]
+                                    .as_expression()
+                                    .is_some_and(|a| self.is_safe_client_expr(a))
+                                && c.arguments[1]
+                                    .as_expression()
+                                    .is_some_and(|a| self.is_prop_ident(a))
+                                && c.arguments.get(2).is_none_or(|a| {
+                                    a.as_expression()
+                                        .is_some_and(|e| self.is_safe_receiver_expr(e))
+                                })
+                        }
+                        Some("bind") => {
+                            c.arguments.len() == 1
+                                && self.is_safe_return_expr(m.object())
+                                && c.arguments[0]
+                                    .as_expression()
+                                    .is_some_and(|a| self.is_safe_receiver_expr(a))
+                        }
+                        _ => false,
+                    };
                 }
+                self.is_safe_proxy_helper_call(c)
             }
             Expression::ConditionalExpression(c) => {
                 self.is_safe_cond(&c.test)
@@ -3027,6 +3727,2258 @@ impl<'a> SafeProxyGetAudit<'_, '_, 'a> {
             }
             _ => false,
         }
+    }
+
+    fn lookup_local_helper(&self, e: &Expression<'a>) -> Option<&'a Function<'a>> {
+        let sym = self.ref_sym(e)?;
+        let scoping = self.sem.scoping();
+        if scoping.symbol_is_mutated(sym)
+            || scoping.symbol_redeclarations(sym).len() > 1
+            || self.ex.p.files[self.file]
+                .exports
+                .values()
+                .any(|exp| matches!(exp, crate::project::Export::Local(s) if *s == sym))
+        {
+            return None;
+        }
+        let AstKind::Function(f) = self.sem.symbol_declaration(sym).kind() else {
+            return None;
+        };
+        if f.r#async || f.generator || f.body.is_none() {
+            return None;
+        }
+        Some(f)
+    }
+
+    fn is_safe_proxy_helper_call(&self, c: &'a oxc_ast::ast::CallExpression<'a>) -> bool {
+        if self.helper_depth >= 2 {
+            return false;
+        }
+        let Some(f) = self.lookup_local_helper(&c.callee) else {
+            return false;
+        };
+        if f.params.rest.is_some()
+            || f.params.items.iter().any(|p| p.initializer.is_some())
+            || f.params.items.len() != c.arguments.len()
+        {
+            return false;
+        }
+        let Some(body) = &f.body else {
+            return false;
+        };
+        // Form 1: direct client-forwarding helper `rawFromTransaction(tx, prop)`
+        if c.arguments.len() == 2
+            && c.arguments[0]
+                .as_expression()
+                .is_some_and(|a| self.is_safe_client_expr(a))
+            && c.arguments[1]
+                .as_expression()
+                .is_some_and(|a| self.is_prop_ident(a))
+        {
+            let Some(p0) = f.params.items[0]
+                .pattern
+                .get_binding_identifier()
+                .and_then(|id| id.symbol_id.get())
+            else {
+                return false;
+            };
+            let Some(p1) = f.params.items[1]
+                .pattern
+                .get_binding_identifier()
+                .and_then(|id| id.symbol_id.get())
+            else {
+                return false;
+            };
+            if self.sem.scoping().symbol_is_mutated(p0)
+                || self.sem.scoping().symbol_is_mutated(p1)
+                || !body.statements.last().is_some_and(stmt_always_returns)
+            {
+                return false;
+            }
+            let mut safe_clients = HashSet::new();
+            safe_clients.insert(p0);
+            let mut nested = SafeProxyGetAudit {
+                ex: self.ex,
+                file: self.file,
+                client_class: self.client_class,
+                class_sym: self.class_sym,
+                sem: self.sem,
+                prop_sym: p1,
+                receiver_sym: None,
+                in_transaction_branch: false,
+                in_raw_methods_branch: false,
+                helper_depth: self.helper_depth + 1,
+                safe_stores: HashMap::new(),
+                safe_clients,
+                safe_values: HashSet::new(),
+            };
+            return body.statements.iter().all(|s| nested.check_stmt(s));
+        }
+        // Form 2: throw-or-forward guard helper inside `RAW_METHODS` branch
+        // (`rawOutsideTransaction(prop, Reflect.get(target, prop, receiver), receiver)`)
+        if self.in_raw_methods_branch
+            && c.arguments.len() == 3
+            && c.arguments[0]
+                .as_expression()
+                .is_some_and(|a| self.is_prop_ident(a))
+            && c.arguments[1]
+                .as_expression()
+                .is_some_and(|a| self.is_safe_return_expr(a))
+            && c.arguments[2]
+                .as_expression()
+                .is_some_and(|a| self.is_safe_receiver_expr(a))
+        {
+            return self.is_safe_raw_guard_helper(f, body);
+        }
+        // Form 3: `$transaction` forwarding helper inside `prop === '$transaction'` branch
+        // (`transactionFromContext(receiver)`)
+        if self.in_transaction_branch
+            && c.arguments.len() == 1
+            && c.arguments[0]
+                .as_expression()
+                .is_some_and(|a| self.is_safe_receiver_expr(a))
+        {
+            return self.is_safe_tx_forwarding_helper(f, body);
+        }
+        false
+    }
+
+    fn is_safe_raw_guard_helper(
+        &self,
+        f: &'a Function<'a>,
+        body: &'a oxc_ast::ast::FunctionBody<'a>,
+    ) -> bool {
+        let Some(p0) = f.params.items[0]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        let Some(fn_sym) = f.params.items[1]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        let Some(recv_sym) = f.params.items[2]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        if self.sem.scoping().symbol_is_mutated(p0)
+            || self.sem.scoping().symbol_is_mutated(fn_sym)
+            || self.sem.scoping().symbol_is_mutated(recv_sym)
+        {
+            return false;
+        }
+        let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
+            return false;
+        };
+        let Some(Expression::ArrowFunctionExpression(arrow)) =
+            ret.argument.as_ref().map(strip_parens)
+        else {
+            return false;
+        };
+        if arrow.r#async || !arrow.params.items.is_empty() {
+            return false;
+        }
+        let Some(args_sym) = arrow
+            .params
+            .rest
+            .as_ref()
+            .and_then(|r| r.rest.argument.get_binding_identifier())
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        if self.sem.scoping().symbol_is_mutated(args_sym) {
+            return false;
+        }
+        let oxc_ast::ast::ArrowFunctionBody::FunctionBody(ab) = &arrow.body else {
+            return false;
+        };
+        let Some((last, init_stmts)) = ab.statements.split_last() else {
+            return false;
+        };
+        // Last statement must be `return fn_sym.apply(recv_sym, args_sym)`.
+        let Statement::ReturnStatement(last_ret) = last else {
+            return false;
+        };
+        let Some(Expression::CallExpression(apply_call)) =
+            last_ret.argument.as_ref().map(strip_parens)
+        else {
+            return false;
+        };
+        let Expression::StaticMemberExpression(apply_m) = strip_parens(&apply_call.callee) else {
+            return false;
+        };
+        if apply_m.property.name != "apply"
+            || self.ref_sym(&apply_m.object) != Some(fn_sym)
+            || apply_call.arguments.len() != 2
+            || apply_call.arguments[0]
+                .as_expression()
+                .is_none_or(|a| self.ref_sym(a) != Some(recv_sym))
+            || apply_call.arguments[1]
+                .as_expression()
+                .is_none_or(|a| self.ref_sym(a) != Some(args_sym))
+        {
+            return false;
+        }
+        // Preceding statements may only be pure `const` bindings or
+        // `if (<pure>) { throw new Error(...); }` guards with zero mutations.
+        let mut pure = PureNoMutationAudit::new(self.ex, self.file, self.sem);
+        pure.string_syms.insert(p0);
+        pure.array_syms.insert(args_sym);
+        for stmt in init_stmts {
+            match stmt {
+                Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const => {
+                    for d in &vd.declarations {
+                        let Some(init) = &d.init else {
+                            return false;
+                        };
+                        let kind = pure.eval_and_audit_expr(init);
+                        if pure.unsafe_found {
+                            return false;
+                        }
+                        if let BindingPattern::BindingIdentifier(id) = &d.id
+                            && let Some(sym) = id.symbol_id.get()
+                        {
+                            match kind {
+                                PureKind::String => {
+                                    pure.string_syms.insert(sym);
+                                }
+                                PureKind::StringOrUndefined => {
+                                    pure.string_or_undef_syms.insert(sym);
+                                }
+                                _ => {}
+                            }
+                        } else if !matches!(&d.id, BindingPattern::ArrayPattern(_)) {
+                            return false;
+                        }
+                    }
+                }
+                Statement::IfStatement(i) if i.alternate.is_none() => {
+                    pure.check_expr(&i.test);
+                    if pure.unsafe_found {
+                        return false;
+                    }
+                    let saved = pure.enter_truthy_narrowing(&i.test);
+                    let throw_ok = is_pure_throw_error_stmt(&i.consequent, &mut pure);
+                    pure.restore_narrowing(saved);
+                    if !throw_ok || pure.unsafe_found {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn is_safe_tx_forwarding_helper(
+        &self,
+        f: &'a Function<'a>,
+        body: &'a oxc_ast::ast::FunctionBody<'a>,
+    ) -> bool {
+        let Some(svc_sym) = f.params.items[0]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        if self.sem.scoping().symbol_is_mutated(svc_sym) {
+            return false;
+        }
+        let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
+            return false;
+        };
+        let Some(Expression::ArrowFunctionExpression(arrow)) =
+            ret.argument.as_ref().map(strip_parens)
+        else {
+            return false;
+        };
+        if arrow.r#async
+            || arrow.params.rest.is_some()
+            || !(1..=2).contains(&arrow.params.items.len())
+            || arrow.params.items.iter().any(|p| p.initializer.is_some())
+        {
+            return false;
+        }
+        let Some(arg_sym) = arrow.params.items[0]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        let opt_sym = match arrow.params.items.get(1) {
+            Some(p) => {
+                let Some(s) = p
+                    .pattern
+                    .get_binding_identifier()
+                    .and_then(|id| id.symbol_id.get())
+                else {
+                    return false;
+                };
+                Some(s)
+            }
+            None => None,
+        };
+        if self.sem.scoping().symbol_is_mutated(arg_sym)
+            || opt_sym.is_some_and(|s| self.sem.scoping().symbol_is_mutated(s))
+        {
+            return false;
+        }
+        match &arrow.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(ab) => {
+                if !ab.statements.last().is_some_and(stmt_always_returns) {
+                    return false;
+                }
+                let mut tx_locals: HashSet<SymbolId> = HashSet::new();
+                for stmt in &ab.statements {
+                    if !self.check_tx_forwarding_stmt(
+                        stmt,
+                        svc_sym,
+                        arg_sym,
+                        opt_sym,
+                        &mut tx_locals,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
+            other => other
+                .as_expression()
+                .is_some_and(|e| self.is_client_tx_call(e, svc_sym, arg_sym, opt_sym)),
+        }
+    }
+
+    fn check_tx_forwarding_stmt(
+        &self,
+        stmt: &'a Statement<'a>,
+        svc_sym: SymbolId,
+        arg_sym: SymbolId,
+        opt_sym: Option<SymbolId>,
+        tx_locals: &mut HashSet<SymbolId>,
+    ) -> bool {
+        match stmt {
+            Statement::BlockStatement(b) => b
+                .body
+                .iter()
+                .all(|s| self.check_tx_forwarding_stmt(s, svc_sym, arg_sym, opt_sym, tx_locals)),
+            Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const => {
+                for d in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else {
+                        return false;
+                    };
+                    let Some(sym) = id.symbol_id.get() else {
+                        return false;
+                    };
+                    if self.sem.scoping().symbol_is_mutated(sym) {
+                        return false;
+                    }
+                    let Some(init) = &d.init else {
+                        return false;
+                    };
+                    if !self.is_safe_client_expr(init) {
+                        return false;
+                    }
+                    tx_locals.insert(sym);
+                }
+                true
+            }
+            Statement::IfStatement(i) if i.alternate.is_none() => {
+                // `if (typeof arg === 'function') return svc.<wrapper>(arg, options?);`
+                if self.is_typeof_function_check(&i.test, arg_sym) {
+                    return self.is_wrapper_return_stmt(&i.consequent, svc_sym, arg_sym, opt_sym);
+                }
+                // `if (!tx || !Array.isArray(arg)) return clientTransaction(svc, arg, options?);`
+                if self.is_tx_array_fallback_cond(&i.test, arg_sym, tx_locals) {
+                    return self.is_client_tx_return_stmt(&i.consequent, svc_sym, arg_sym, opt_sym);
+                }
+                false
+            }
+            Statement::ReturnStatement(r) => r.argument.as_ref().is_some_and(|arg| {
+                self.is_client_tx_call(arg, svc_sym, arg_sym, opt_sym)
+                    || self.is_sequential_array_await_iife(arg, arg_sym)
+            }),
+            _ => false,
+        }
+    }
+
+    fn is_typeof_function_check(&self, e: &'a Expression<'a>, arg_sym: SymbolId) -> bool {
+        let Expression::BinaryExpression(b) = strip_parens(e) else {
+            return false;
+        };
+        if b.operator != oxc_ast::ast::BinaryOperator::StrictEquality {
+            return false;
+        }
+        let check = |a: &'a Expression<'a>, lit: &'a Expression<'a>| {
+            matches!(
+                strip_parens(a),
+                Expression::UnaryExpression(u)
+                    if u.operator == UnaryOperator::Typeof && self.ref_sym(&u.argument) == Some(arg_sym)
+            ) && matches!(
+                strip_parens(lit),
+                Expression::StringLiteral(s) if s.value.as_str() == Some("function")
+            )
+        };
+        check(&b.left, &b.right) || check(&b.right, &b.left)
+    }
+
+    fn is_tx_array_fallback_cond(
+        &self,
+        e: &'a Expression<'a>,
+        arg_sym: SymbolId,
+        tx_locals: &HashSet<SymbolId>,
+    ) -> bool {
+        match strip_parens(e) {
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Or => {
+                self.is_tx_array_fallback_cond(&l.left, arg_sym, tx_locals)
+                    && self.is_tx_array_fallback_cond(&l.right, arg_sym, tx_locals)
+            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                match strip_parens(&u.argument) {
+                    Expression::Identifier(_) => self
+                        .ref_sym(&u.argument)
+                        .is_some_and(|s| tx_locals.contains(&s)),
+                    Expression::CallExpression(c) => {
+                        c.arguments.len() == 1
+                            && c.arguments[0]
+                                .as_expression()
+                                .is_some_and(|a| self.ref_sym(a) == Some(arg_sym))
+                            && matches!(
+                                strip_parens(&c.callee),
+                                Expression::StaticMemberExpression(m)
+                                    if m.property.name == "isArray"
+                                        && is_unshadowed_global(self.sem, &m.object, "Array")
+                            )
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_wrapper_return_stmt(
+        &self,
+        stmt: &'a Statement<'a>,
+        svc_sym: SymbolId,
+        arg_sym: SymbolId,
+        opt_sym: Option<SymbolId>,
+    ) -> bool {
+        let ret = match stmt {
+            Statement::ReturnStatement(r) => r,
+            Statement::BlockStatement(b) => match b.body.as_slice() {
+                [Statement::ReturnStatement(r)] => r,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(Expression::CallExpression(c)) = ret.argument.as_ref().map(strip_parens) else {
+            return false;
+        };
+        let Expression::StaticMemberExpression(m) = strip_parens(&c.callee) else {
+            return false;
+        };
+        if self.ref_sym(&m.object) != Some(svc_sym) {
+            return false;
+        }
+        let full = format!("{}.{}", self.client_class.name(), m.property.name.as_str());
+        if self.ex.wrapper_name(Some(&full)).is_none() {
+            return false;
+        }
+        self.args_match_tx_forward(&c.arguments, arg_sym, opt_sym)
+    }
+
+    fn is_client_tx_return_stmt(
+        &self,
+        stmt: &'a Statement<'a>,
+        svc_sym: SymbolId,
+        arg_sym: SymbolId,
+        opt_sym: Option<SymbolId>,
+    ) -> bool {
+        let ret = match stmt {
+            Statement::ReturnStatement(r) => r,
+            Statement::BlockStatement(b) => match b.body.as_slice() {
+                [Statement::ReturnStatement(r)] => r,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        ret.argument
+            .as_ref()
+            .is_some_and(|e| self.is_client_tx_call(e, svc_sym, arg_sym, opt_sym))
+    }
+
+    fn args_match_tx_forward(
+        &self,
+        args: &'a [Argument<'a>],
+        arg_sym: SymbolId,
+        opt_sym: Option<SymbolId>,
+    ) -> bool {
+        if args.is_empty() || args.len() > 2 {
+            return false;
+        }
+        let arg0_ok = args[0]
+            .as_expression()
+            .is_some_and(|e| self.ref_sym(e) == Some(arg_sym));
+        let arg1_ok = match args.get(1) {
+            None => true,
+            Some(a) => {
+                opt_sym.is_some()
+                    && a.as_expression()
+                        .is_some_and(|e| self.ref_sym(e) == opt_sym)
+            }
+        };
+        arg0_ok && arg1_ok
+    }
+
+    /// Recognizes `PrismaClient.prototype.$transaction.call(svc, arg, options?)`
+    /// or a same-file non-exported helper doing strictly that.
+    fn is_client_tx_call(
+        &self,
+        e: &'a Expression<'a>,
+        svc_sym: SymbolId,
+        arg_sym: SymbolId,
+        opt_sym: Option<SymbolId>,
+    ) -> bool {
+        let Expression::CallExpression(c) = strip_parens(e) else {
+            return false;
+        };
+        if c.arguments
+            .iter()
+            .any(|a| matches!(a, Argument::SpreadElement(_)))
+        {
+            return false;
+        }
+        // Direct `PrismaClient.prototype.$transaction.call(svc, arg, opt?)`
+        if let Expression::StaticMemberExpression(m) = strip_parens(&c.callee)
+            && m.property.name == "call"
+            && self.is_prisma_proto_tx_expr(&m.object, None)
+            && c.arguments.len() >= 2
+            && c.arguments[0]
+                .as_expression()
+                .is_some_and(|a| self.ref_sym(a) == Some(svc_sym))
+            && self.args_match_tx_forward(&c.arguments[1..], arg_sym, opt_sym)
+        {
+            return true;
+        }
+        // Same-file helper `clientTransaction(svc, arg, opt?)`
+        let Some(f) = self.lookup_local_helper(&c.callee) else {
+            return false;
+        };
+        if f.params.rest.is_some()
+            || f.params.items.iter().any(|p| p.initializer.is_some())
+            || !(2..=3).contains(&f.params.items.len())
+            || c.arguments.len() < 2
+            || c.arguments.len() > f.params.items.len()
+        {
+            return false;
+        }
+        if c.arguments[0]
+            .as_expression()
+            .is_none_or(|a| self.ref_sym(a) != Some(svc_sym))
+            || !self.args_match_tx_forward(&c.arguments[1..], arg_sym, opt_sym)
+        {
+            return false;
+        }
+        let Some(p_svc) = f.params.items[0]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        let Some(p_arg) = f.params.items[1]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        let p_opt = f.params.items.get(2).and_then(|p| {
+            p.pattern
+                .get_binding_identifier()
+                .and_then(|id| id.symbol_id.get())
+        });
+        if self.sem.scoping().symbol_is_mutated(p_svc)
+            || self.sem.scoping().symbol_is_mutated(p_arg)
+            || p_opt.is_some_and(|s| self.sem.scoping().symbol_is_mutated(s))
+        {
+            return false;
+        }
+        let Some(body) = &f.body else {
+            return false;
+        };
+        let mut tx_fn_sym: Option<SymbolId> = None;
+        let Some((last, init_stmts)) = body.statements.split_last() else {
+            return false;
+        };
+        for stmt in init_stmts {
+            let Statement::VariableDeclaration(vd) = stmt else {
+                return false;
+            };
+            if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+                return false;
+            }
+            let d = &vd.declarations[0];
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return false;
+            };
+            let Some(sym) = id.symbol_id.get() else {
+                return false;
+            };
+            if self.sem.scoping().symbol_is_mutated(sym) {
+                return false;
+            }
+            let Some(init) = &d.init else {
+                return false;
+            };
+            if !self.is_prisma_proto_tx_expr(init, None) {
+                return false;
+            }
+            tx_fn_sym = Some(sym);
+        }
+        let Statement::ReturnStatement(ret) = last else {
+            return false;
+        };
+        let Some(Expression::CallExpression(call)) = ret.argument.as_ref().map(strip_parens) else {
+            return false;
+        };
+        let Expression::StaticMemberExpression(m) = strip_parens(&call.callee) else {
+            return false;
+        };
+        m.property.name == "call"
+            && self.is_prisma_proto_tx_expr(&m.object, tx_fn_sym)
+            && call.arguments.len() >= 2
+            && call.arguments[0]
+                .as_expression()
+                .is_some_and(|a| self.ref_sym(a) == Some(p_svc))
+            && self.args_match_tx_forward(&call.arguments[1..], p_arg, p_opt)
+    }
+
+    fn is_prisma_proto_tx_expr(&self, e: &'a Expression<'a>, alias: Option<SymbolId>) -> bool {
+        if let Some(a) = alias
+            && self.ref_sym(e) == Some(a)
+        {
+            return true;
+        }
+        let Expression::StaticMemberExpression(m) = strip_parens(e) else {
+            return false;
+        };
+        if m.property.name != "$transaction" {
+            return false;
+        }
+        let Expression::StaticMemberExpression(proto) = strip_parens(&m.object) else {
+            return false;
+        };
+        if proto.property.name != "prototype" {
+            return false;
+        }
+        self.ref_sym(&proto.object).is_some_and(|sym| {
+            self.ex
+                .is_verified_prisma_import(self.file, sym, "PrismaClient")
+        })
+    }
+
+    /// Recognizes `(async () => { const results = []; for (const q of arg) { results.push(await q); } return results; })()`.
+    fn is_sequential_array_await_iife(&self, e: &'a Expression<'a>, arg_sym: SymbolId) -> bool {
+        let Expression::CallExpression(c) = strip_parens(e) else {
+            return false;
+        };
+        if !c.arguments.is_empty() {
+            return false;
+        }
+        let Expression::ArrowFunctionExpression(arrow) = strip_parens(&c.callee) else {
+            return false;
+        };
+        if !arrow.r#async || !arrow.params.items.is_empty() || arrow.params.rest.is_some() {
+            return false;
+        }
+        let oxc_ast::ast::ArrowFunctionBody::FunctionBody(ab) = &arrow.body else {
+            return false;
+        };
+        let [
+            Statement::VariableDeclaration(vd),
+            Statement::ForOfStatement(fo),
+            Statement::ReturnStatement(ret),
+        ] = ab.statements.as_slice()
+        else {
+            return false;
+        };
+        if vd.kind != VariableDeclarationKind::Const || vd.declarations.len() != 1 {
+            return false;
+        }
+        let BindingPattern::BindingIdentifier(res_id) = &vd.declarations[0].id else {
+            return false;
+        };
+        let Some(res_sym) = res_id.symbol_id.get() else {
+            return false;
+        };
+        if self.sem.scoping().symbol_is_mutated(res_sym)
+            || !vd.declarations[0]
+                .init
+                .as_ref()
+                .map(strip_parens)
+                .is_some_and(
+                    |i| matches!(i, Expression::ArrayExpression(a) if a.elements.is_empty()),
+                )
+        {
+            return false;
+        }
+        if self.ref_sym(&fo.right) != Some(arg_sym) {
+            return false;
+        }
+        let ForStatementLeft::VariableDeclaration(loop_vd) = &fo.left else {
+            return false;
+        };
+        if loop_vd.declarations.len() != 1 {
+            return false;
+        }
+        let BindingPattern::BindingIdentifier(q_id) = &loop_vd.declarations[0].id else {
+            return false;
+        };
+        let Some(q_sym) = q_id.symbol_id.get() else {
+            return false;
+        };
+        let push_stmt = match &fo.body {
+            Statement::BlockStatement(b) => match b.body.as_slice() {
+                [s] => s,
+                _ => return false,
+            },
+            s => s,
+        };
+        let Statement::ExpressionStatement(es) = push_stmt else {
+            return false;
+        };
+        let Expression::CallExpression(push_c) = strip_parens(&es.expression) else {
+            return false;
+        };
+        let Expression::StaticMemberExpression(push_m) = strip_parens(&push_c.callee) else {
+            return false;
+        };
+        if push_m.property.name != "push"
+            || self.ref_sym(&push_m.object) != Some(res_sym)
+            || push_c.arguments.len() != 1
+        {
+            return false;
+        }
+        let Some(Expression::AwaitExpression(aw)) =
+            push_c.arguments[0].as_expression().map(strip_parens)
+        else {
+            return false;
+        };
+        self.ref_sym(&aw.argument) == Some(q_sym)
+            && ret
+                .argument
+                .as_ref()
+                .is_some_and(|a| self.ref_sym(a) == Some(res_sym))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureKind {
+    String,
+    StringOrUndefined,
+    Undefined,
+    Other,
+}
+
+impl PureKind {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::String, Self::String) => Self::String,
+            (Self::Undefined, Self::Undefined) => Self::Undefined,
+            (Self::String | Self::StringOrUndefined, Self::Undefined | Self::StringOrUndefined)
+            | (Self::Undefined | Self::StringOrUndefined, Self::String | Self::StringOrUndefined) => {
+                Self::StringOrUndefined
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+struct PureNarrowingSnapshot {
+    added_strings: Vec<SymbolId>,
+    added_arrays: Vec<SymbolId>,
+    added_array_members: Vec<(SymbolId, String)>,
+}
+
+/// Strict read-only purity audit for throw-or-forward guard helpers inside
+/// `RAW_METHODS` branches of an ambient client `Proxy`. Rejects every property
+/// mutation, `delete`, `this`, `with`, function/class/object escapes, and any
+/// call outside verified RegExp `.test(string)`, string-proven methods,
+/// `Array.isArray`, narrowed `Array.join(stringLit)`, verified `Prisma.sql`,
+/// or audited same-file pure helpers.
+struct PureNoMutationAudit<'x, 'p, 'a> {
+    ex: &'x Extractor<'p, 'a>,
+    file: FileId,
+    sem: &'x Semantic<'a>,
+    visited_helpers: HashMap<SymbolId, PureKind>,
+    active_helpers: HashSet<SymbolId>,
+    string_syms: HashSet<SymbolId>,
+    string_or_undef_syms: HashSet<SymbolId>,
+    array_syms: HashSet<SymbolId>,
+    array_member_narrowed: HashSet<(SymbolId, String)>,
+    return_kind: Option<PureKind>,
+    depth: u32,
+    unsafe_found: bool,
+}
+
+impl<'x, 'p, 'a> PureNoMutationAudit<'x, 'p, 'a> {
+    fn new(ex: &'x Extractor<'p, 'a>, file: FileId, sem: &'x Semantic<'a>) -> Self {
+        Self {
+            ex,
+            file,
+            sem,
+            visited_helpers: HashMap::new(),
+            active_helpers: HashSet::new(),
+            string_syms: HashSet::new(),
+            string_or_undef_syms: HashSet::new(),
+            array_syms: HashSet::new(),
+            array_member_narrowed: HashSet::new(),
+            return_kind: None,
+            depth: 0,
+            unsafe_found: false,
+        }
+    }
+
+    fn ref_sym(&self, e: &Expression<'_>) -> Option<SymbolId> {
+        let Expression::Identifier(id) = strip_parens(e) else {
+            return None;
+        };
+        id.reference_id
+            .get()
+            .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+    }
+
+    fn check_expr(&mut self, e: &Expression<'a>) {
+        if !self.unsafe_found {
+            self.visit_expression(e);
+        }
+    }
+
+    fn eval_and_audit_expr(&mut self, e: &Expression<'a>) -> PureKind {
+        self.check_expr(e);
+        if self.unsafe_found {
+            return PureKind::Other;
+        }
+        self.expr_kind(e)
+    }
+
+    fn is_verified_regexp_expr(&self, e: &Expression<'_>) -> bool {
+        match strip_parens(e) {
+            Expression::RegExpLiteral(_) => true,
+            Expression::NewExpression(n) => {
+                is_unshadowed_global(self.sem, &n.callee, "RegExp")
+                    && (1..=2).contains(&n.arguments.len())
+                    && n.arguments.iter().all(|a| {
+                        a.as_expression().is_some_and(|e| {
+                            matches!(strip_parens(e), Expression::StringLiteral(_))
+                        })
+                    })
+            }
+            Expression::Identifier(_) => self.ref_sym(e).is_some_and(|sym| {
+                !self.sem.scoping().symbol_is_mutated(sym)
+                    && self.sem.scoping().symbol_redeclarations(sym).len() <= 1
+                    && matches!(
+                        self.sem.symbol_declaration(sym).kind(),
+                        AstKind::VariableDeclarator(d)
+                            if matches!(&d.id, BindingPattern::BindingIdentifier(_))
+                                && d.init.as_ref().is_some_and(|i| self.is_verified_regexp_expr(i))
+                    )
+            }),
+            _ => false,
+        }
+    }
+
+    fn is_verified_prisma_sql_call(&self, c: &CallExpression<'_>) -> bool {
+        let Expression::StaticMemberExpression(m) = strip_parens(&c.callee) else {
+            return false;
+        };
+        m.property.name == "sql"
+            && self
+                .ref_sym(&m.object)
+                .is_some_and(|sym| self.ex.is_verified_prisma_import(self.file, sym, "Prisma"))
+    }
+
+    fn is_verified_string_array_expr(&self, e: &Expression<'_>) -> bool {
+        match strip_parens(e) {
+            Expression::Identifier(_) => self
+                .ref_sym(e)
+                .is_some_and(|sym| self.array_syms.contains(&sym)),
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                if prop == "strings"
+                    && matches!(
+                        strip_parens(&m.object),
+                        Expression::CallExpression(c) if self.is_verified_prisma_sql_call(c)
+                    )
+                {
+                    return true;
+                }
+                !self.ex.writes.accessor(prop)
+                    && self.ref_sym(&m.object).is_some_and(|sym| {
+                        self.array_member_narrowed.contains(&(sym, prop.to_owned()))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_kind(&self, e: &Expression<'_>) -> PureKind {
+        match strip_parens(e) {
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => PureKind::String,
+            Expression::Identifier(id) => {
+                if id.name == "undefined"
+                    && id
+                        .reference_id
+                        .get()
+                        .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                        .is_none()
+                {
+                    return PureKind::Undefined;
+                }
+                if let Some(sym) = self.ref_sym(e) {
+                    if self.string_syms.contains(&sym) {
+                        return PureKind::String;
+                    }
+                    if self.string_or_undef_syms.contains(&sym) {
+                        return PureKind::StringOrUndefined;
+                    }
+                    if !self.sem.scoping().symbol_is_mutated(sym)
+                        && self.sem.scoping().symbol_redeclarations(sym).len() <= 1
+                        && let AstKind::VariableDeclarator(d) =
+                            self.sem.symbol_declaration(sym).kind()
+                        && matches!(&d.id, BindingPattern::BindingIdentifier(_))
+                        && let Some(init) = &d.init
+                        && matches!(strip_parens(init), Expression::StringLiteral(_))
+                    {
+                        return PureKind::String;
+                    }
+                }
+                PureKind::Other
+            }
+            Expression::ComputedMemberExpression(m)
+                if self.expr_kind(&m.object) == PureKind::String =>
+            {
+                PureKind::String
+            }
+            Expression::CallExpression(c) => match strip_parens(&c.callee) {
+                Expression::StaticMemberExpression(m) => {
+                    let prop = m.property.name.as_str();
+                    if (self.expr_kind(&m.object) == PureKind::String
+                        && matches!(
+                            prop,
+                            "trim" | "replace" | "slice" | "toLowerCase" | "toUpperCase" | "charAt"
+                        ))
+                        || (prop == "join" && self.is_verified_string_array_expr(&m.object))
+                    {
+                        PureKind::String
+                    } else {
+                        PureKind::Other
+                    }
+                }
+                Expression::Identifier(_) => self
+                    .ref_sym(&c.callee)
+                    .and_then(|sym| self.visited_helpers.get(&sym).copied())
+                    .unwrap_or(PureKind::Other),
+                _ => PureKind::Other,
+            },
+            _ => PureKind::Other,
+        }
+    }
+
+    fn is_verified_string_expr(&self, e: &Expression<'_>) -> bool {
+        self.expr_kind(e) == PureKind::String
+    }
+
+    fn is_pure_numeric_expr(&self, e: &Expression<'_>) -> bool {
+        match strip_parens(e) {
+            Expression::NumericLiteral(_) => true,
+            Expression::Identifier(_) => self.ref_sym(e).is_some_and(|sym| {
+                self.sem.scoping().symbol_scope_id(sym) != self.sem.scoping().root_scope_id()
+            }),
+            Expression::UnaryExpression(u)
+                if matches!(
+                    u.operator,
+                    UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus
+                ) =>
+            {
+                self.is_pure_numeric_expr(&u.argument)
+            }
+            Expression::BinaryExpression(b) => {
+                self.is_pure_numeric_expr(&b.left) && self.is_pure_numeric_expr(&b.right)
+            }
+            Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+                self.is_verified_string_expr(&m.object)
+                    || self.is_verified_string_array_expr(&m.object)
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_truthy_narrowings(
+        &self,
+        e: &Expression<'_>,
+        strings: &mut Vec<SymbolId>,
+        arrays: &mut Vec<SymbolId>,
+        array_members: &mut Vec<(SymbolId, String)>,
+    ) {
+        match strip_parens(e) {
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                self.collect_truthy_narrowings(&l.left, strings, arrays, array_members);
+                self.collect_truthy_narrowings(&l.right, strings, arrays, array_members);
+            }
+            Expression::BinaryExpression(b)
+                if b.operator == oxc_ast::ast::BinaryOperator::StrictEquality =>
+            {
+                let mut check = |a: &Expression<'_>, lit: &Expression<'_>| {
+                    if let Expression::UnaryExpression(u) = strip_parens(a)
+                        && u.operator == UnaryOperator::Typeof
+                        && matches!(
+                            strip_parens(lit),
+                            Expression::StringLiteral(s) if s.value.as_str() == Some("string")
+                        )
+                        && let Some(sym) = self.ref_sym(&u.argument)
+                    {
+                        strings.push(sym);
+                    }
+                };
+                check(&b.left, &b.right);
+                check(&b.right, &b.left);
+            }
+            Expression::CallExpression(c)
+                if c.arguments.len() == 1
+                    && matches!(
+                        strip_parens(&c.callee),
+                        Expression::StaticMemberExpression(m)
+                            if m.property.name == "isArray"
+                                && is_unshadowed_global(self.sem, &m.object, "Array")
+                    ) =>
+            {
+                if let Some(arg) = c.arguments[0].as_expression() {
+                    match strip_parens(arg) {
+                        Expression::Identifier(_) => {
+                            if let Some(sym) = self.ref_sym(arg) {
+                                arrays.push(sym);
+                            }
+                        }
+                        Expression::StaticMemberExpression(m) => {
+                            let prop = m.property.name.as_str();
+                            if !self.ex.writes.accessor(prop)
+                                && let Some(sym) = self.ref_sym(&m.object)
+                            {
+                                array_members.push((sym, prop.to_owned()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expression::Identifier(_) => {
+                if let Some(sym) = self.ref_sym(e)
+                    && self.string_or_undef_syms.contains(&sym)
+                {
+                    strings.push(sym);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn enter_truthy_narrowing(&mut self, test: &Expression<'_>) -> PureNarrowingSnapshot {
+        let mut strings = Vec::new();
+        let mut arrays = Vec::new();
+        let mut array_members = Vec::new();
+        self.collect_truthy_narrowings(test, &mut strings, &mut arrays, &mut array_members);
+        let mut added_strings = Vec::new();
+        for s in strings {
+            if self.string_syms.insert(s) {
+                added_strings.push(s);
+            }
+        }
+        let mut added_arrays = Vec::new();
+        for a in arrays {
+            if self.array_syms.insert(a) {
+                added_arrays.push(a);
+            }
+        }
+        let mut added_array_members = Vec::new();
+        for am in array_members {
+            if self.array_member_narrowed.insert(am.clone()) {
+                added_array_members.push(am);
+            }
+        }
+        PureNarrowingSnapshot {
+            added_strings,
+            added_arrays,
+            added_array_members,
+        }
+    }
+
+    fn restore_narrowing(&mut self, snap: PureNarrowingSnapshot) {
+        for s in snap.added_strings {
+            self.string_syms.remove(&s);
+        }
+        for a in snap.added_arrays {
+            self.array_syms.remove(&a);
+        }
+        for am in snap.added_array_members {
+            self.array_member_narrowed.remove(&am);
+        }
+    }
+}
+
+fn is_pure_throw_error_stmt<'a>(
+    stmt: &'a Statement<'a>,
+    pure: &mut PureNoMutationAudit<'_, '_, 'a>,
+) -> bool {
+    let throw_stmt = match stmt {
+        Statement::ThrowStatement(t) => t,
+        Statement::BlockStatement(b) => match b.body.as_slice() {
+            [Statement::ThrowStatement(t)] => t,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Expression::NewExpression(n) = strip_parens(&throw_stmt.argument) else {
+        return false;
+    };
+    if !is_unshadowed_global(pure.sem, &n.callee, "Error") {
+        return false;
+    }
+    for arg in &n.arguments {
+        let Some(e) = arg.as_expression() else {
+            return false;
+        };
+        pure.check_expr(e);
+        if pure.unsafe_found {
+            return false;
+        }
+    }
+    true
+}
+
+impl<'a> Visit<'a> for PureNoMutationAudit<'_, '_, 'a> {
+    fn visit_with_statement(&mut self, _: &WithStatement<'a>) {
+        self.unsafe_found = true;
+    }
+
+    fn visit_this_expression(&mut self, _: &oxc_ast::ast::ThisExpression) {
+        self.unsafe_found = true;
+    }
+
+    fn visit_object_expression(&mut self, _: &oxc_ast::ast::ObjectExpression<'a>) {
+        self.unsafe_found = true;
+    }
+
+    fn visit_object_pattern(&mut self, _: &ObjectPattern<'a>) {
+        self.unsafe_found = true;
+    }
+
+    fn visit_variable_declarator(&mut self, it: &oxc_ast::ast::VariableDeclarator<'a>) {
+        if self.unsafe_found {
+            return;
+        }
+        if let Some(init) = &it.init {
+            let kind = self.eval_and_audit_expr(init);
+            if self.unsafe_found {
+                return;
+            }
+            if let BindingPattern::BindingIdentifier(id) = &it.id
+                && let Some(sym) = id.symbol_id.get()
+            {
+                match kind {
+                    PureKind::String => {
+                        self.string_syms.insert(sym);
+                    }
+                    PureKind::StringOrUndefined => {
+                        self.string_or_undef_syms.insert(sym);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.visit_binding_pattern(&it.id);
+    }
+
+    fn visit_if_statement(&mut self, it: &oxc_ast::ast::IfStatement<'a>) {
+        if self.unsafe_found {
+            return;
+        }
+        self.visit_expression(&it.test);
+        if self.unsafe_found {
+            return;
+        }
+        let saved = self.enter_truthy_narrowing(&it.test);
+        self.visit_statement(&it.consequent);
+        self.restore_narrowing(saved);
+        if !self.unsafe_found
+            && let Some(alt) = &it.alternate
+        {
+            self.visit_statement(alt);
+        }
+    }
+
+    fn visit_logical_expression(&mut self, it: &oxc_ast::ast::LogicalExpression<'a>) {
+        if self.unsafe_found {
+            return;
+        }
+        self.visit_expression(&it.left);
+        if self.unsafe_found {
+            return;
+        }
+        if it.operator == LogicalOperator::And {
+            let saved = self.enter_truthy_narrowing(&it.left);
+            self.visit_expression(&it.right);
+            self.restore_narrowing(saved);
+        } else {
+            self.visit_expression(&it.right);
+        }
+    }
+
+    fn visit_return_statement(&mut self, it: &oxc_ast::ast::ReturnStatement<'a>) {
+        if self.unsafe_found {
+            return;
+        }
+        let kind = match &it.argument {
+            Some(arg) => self.eval_and_audit_expr(arg),
+            None => PureKind::Undefined,
+        };
+        if !self.unsafe_found {
+            self.return_kind = Some(match self.return_kind {
+                Some(prev) => prev.join(kind),
+                None => kind,
+            });
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        // Allow assigning only to local (non-root, non-global) plain `Identifier`s
+        // (e.g. `i += 1`, `out += c`). If a `string_syms` variable is assigned a
+        // non-string value, drop it from `string_syms`.
+        let target_sym = match &it.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => id
+                .reference_id
+                .get()
+                .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                .filter(|&sym| {
+                    self.sem.scoping().symbol_scope_id(sym) != self.sem.scoping().root_scope_id()
+                }),
+            _ => None,
+        };
+        let Some(sym) = target_sym else {
+            self.unsafe_found = true;
+            return;
+        };
+        let rhs_kind = self.eval_and_audit_expr(&it.right);
+        if self.unsafe_found {
+            return;
+        }
+        if self.string_syms.contains(&sym)
+            && !(matches!(
+                it.operator,
+                oxc_ast::ast::AssignmentOperator::Assign
+                    | oxc_ast::ast::AssignmentOperator::Addition
+            ) && rhs_kind == PureKind::String)
+        {
+            self.string_syms.remove(&sym);
+        }
+    }
+
+    fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
+        let target_sym = match &it.argument {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => id
+                .reference_id
+                .get()
+                .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                .filter(|&sym| {
+                    self.sem.scoping().symbol_scope_id(sym) != self.sem.scoping().root_scope_id()
+                }),
+            _ => None,
+        };
+        let Some(sym) = target_sym else {
+            self.unsafe_found = true;
+            return;
+        };
+        self.string_syms.remove(&sym);
+        walk::walk_update_expression(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        if is_unshadowed_global(self.sem, &it.callee, "Error") {
+            walk::walk_new_expression(self, it);
+            return;
+        }
+        if is_unshadowed_global(self.sem, &it.callee, "RegExp")
+            && (1..=2).contains(&it.arguments.len())
+            && it.arguments.iter().all(|a| {
+                a.as_expression()
+                    .is_some_and(|e| matches!(strip_parens(e), Expression::StringLiteral(_)))
+            })
+        {
+            return;
+        }
+        self.unsafe_found = true;
+    }
+
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_semantic::ScopeFlags) {
+        self.unsafe_found = true;
+    }
+
+    fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+        self.unsafe_found = true;
+    }
+
+    fn visit_member_expression(&mut self, it: &MemberExpression<'a>) {
+        if matches!(
+            it.static_property_name().and_then(|n| n.as_str()),
+            Some("__proto__" | "prototype" | "constructor")
+        ) {
+            self.unsafe_found = true;
+            return;
+        }
+        walk::walk_member_expression(self, it);
+    }
+
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        if it.operator == UnaryOperator::Delete {
+            self.unsafe_found = true;
+            return;
+        }
+        walk::walk_unary_expression(self, it);
+    }
+
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        let Some(sym) = it
+            .reference_id
+            .get()
+            .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+        else {
+            // Only allow safe primitive/constructor globals (never `eval`,
+            // `Function`, `Proxy`, `Reflect`, `Object`, `Set`, `process`, etc.).
+            if !matches!(it.name.as_str(), "undefined" | "Array" | "Error" | "RegExp") {
+                self.unsafe_found = true;
+            }
+            return;
+        };
+        // Reject referencing imports, functions, classes, or module-level
+        // non-primitive/non-RegExp objects (such as a fake `{ test() { ... } }`
+        // or passing a function declaration as a `.replace` callback). Direct
+        // calls to verified same-file helpers and `Prisma.sql` handle their
+        // own callee without delegating here.
+        if self.ex.p.files[self.file].imports.contains_key(&sym) {
+            self.unsafe_found = true;
+            return;
+        }
+        let decl = self.sem.symbol_declaration(sym);
+        match decl.kind() {
+            AstKind::Function(_) | AstKind::Class(_) => {
+                self.unsafe_found = true;
+            }
+            AstKind::VariableDeclarator(d)
+                if self.sem.scoping().symbol_scope_id(sym)
+                    == self.sem.scoping().root_scope_id() =>
+            {
+                let safe_const = !self.sem.scoping().symbol_is_mutated(sym)
+                    && self.sem.scoping().symbol_redeclarations(sym).len() <= 1
+                    && matches!(&d.id, BindingPattern::BindingIdentifier(_))
+                    && d.init.as_ref().is_some_and(|init| {
+                        self.is_verified_regexp_expr(init)
+                            || matches!(
+                                strip_parens(init),
+                                Expression::StringLiteral(_)
+                                    | Expression::NumericLiteral(_)
+                                    | Expression::BooleanLiteral(_)
+                            )
+                    });
+                if !safe_const {
+                    self.unsafe_found = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if self.unsafe_found {
+            return;
+        }
+        let callee = strip_parens(&it.callee);
+        match callee {
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                // Builtin methods called inside `rawOutsideTransaction` are only
+                // pure when the project has no static or dynamic write/accessor
+                // that could replace the method on its prototype or `Prisma`.
+                if self.ex.writes.writes(prop) || self.ex.writes.accessor(prop) {
+                    self.unsafe_found = true;
+                    return;
+                }
+                if is_unshadowed_global(self.sem, &m.object, "Array") && prop == "isArray" {
+                    if it.arguments.len() != 1
+                        || matches!(it.arguments[0], Argument::SpreadElement(_))
+                    {
+                        self.unsafe_found = true;
+                        return;
+                    }
+                    for arg in &it.arguments {
+                        self.visit_argument(arg);
+                    }
+                    return;
+                }
+                if self.is_verified_prisma_sql_call(it) {
+                    if self.ex.writes.writes("strings") || self.ex.writes.accessor("strings") {
+                        self.unsafe_found = true;
+                        return;
+                    }
+                    for arg in &it.arguments {
+                        self.visit_argument(arg);
+                    }
+                    return;
+                }
+                // Audit the receiver first so any nested calls/expressions inside
+                // it (e.g. `stripLiteralsAndComments(text).trim()`) are audited
+                // and their `visited_helpers` return kinds are recorded.
+                self.visit_expression(&m.object);
+                if self.unsafe_found {
+                    return;
+                }
+                let has_spread = it
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                if has_spread {
+                    self.unsafe_found = true;
+                    return;
+                }
+                for arg in &it.arguments {
+                    self.visit_argument(arg);
+                    if self.unsafe_found {
+                        return;
+                    }
+                }
+                // `re.test(str)`: requires a proven RegExp literal/const receiver
+                // AND a proven string argument (so `re.test(evilObj)` cannot
+                // trigger an arbitrary `toString()`).
+                if prop == "test" {
+                    let ok = self.is_verified_regexp_expr(&m.object)
+                        && it.arguments.len() == 1
+                        && it.arguments[0]
+                            .as_expression()
+                            .is_some_and(|a| self.is_verified_string_expr(a));
+                    if !ok {
+                        self.unsafe_found = true;
+                    }
+                    return;
+                }
+                // `arr.join(sep?)`: requires a proven string array (`Prisma.sql(...).strings`
+                // or `Array.isArray`-narrowed binding/member) and string-literal separator.
+                if prop == "join" {
+                    let ok = self.is_verified_string_array_expr(&m.object)
+                        && it.arguments.len() <= 1
+                        && it.arguments.first().is_none_or(|a| {
+                            a.as_expression().is_some_and(|e| {
+                                matches!(strip_parens(e), Expression::StringLiteral(_))
+                            })
+                        });
+                    if !ok {
+                        self.unsafe_found = true;
+                    }
+                    return;
+                }
+                // String methods require a proven string receiver and strictly
+                // non-callback arguments.
+                if self.is_verified_string_expr(&m.object) {
+                    let ok = match prop {
+                        "trim" | "toLowerCase" | "toUpperCase" => it.arguments.is_empty(),
+                        "replace" => {
+                            it.arguments.len() == 2
+                                && it.arguments[0].as_expression().is_some_and(|p| {
+                                    self.is_verified_regexp_expr(p)
+                                        || self.is_verified_string_expr(p)
+                                })
+                                && it.arguments[1]
+                                    .as_expression()
+                                    .is_some_and(|r| self.is_verified_string_expr(r))
+                        }
+                        "match" | "split" => {
+                            (1..=2).contains(&it.arguments.len())
+                                && it.arguments[0].as_expression().is_some_and(|p| {
+                                    self.is_verified_regexp_expr(p)
+                                        || self.is_verified_string_expr(p)
+                                })
+                                && it.arguments.get(1).is_none_or(|lim| {
+                                    lim.as_expression()
+                                        .is_some_and(|e| self.is_pure_numeric_expr(e))
+                                })
+                        }
+                        "indexOf" | "startsWith" | "endsWith" | "includes" => {
+                            (1..=2).contains(&it.arguments.len())
+                                && it.arguments[0]
+                                    .as_expression()
+                                    .is_some_and(|s| self.is_verified_string_expr(s))
+                                && it.arguments.get(1).is_none_or(|pos| {
+                                    pos.as_expression()
+                                        .is_some_and(|e| self.is_pure_numeric_expr(e))
+                                })
+                        }
+                        "slice" => {
+                            (1..=2).contains(&it.arguments.len())
+                                && it.arguments.iter().all(|a| {
+                                    a.as_expression()
+                                        .is_some_and(|e| self.is_pure_numeric_expr(e))
+                                })
+                        }
+                        "charAt" => {
+                            it.arguments.len() == 1
+                                && it.arguments[0]
+                                    .as_expression()
+                                    .is_some_and(|e| self.is_pure_numeric_expr(e))
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        self.unsafe_found = true;
+                    }
+                    return;
+                }
+                self.unsafe_found = true;
+            }
+            Expression::Identifier(id) => {
+                let sym = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| self.sem.scoping().get_reference(r).symbol_id());
+                let Some(sym) = sym else {
+                    self.unsafe_found = true;
+                    return;
+                };
+                if self.sem.scoping().symbol_is_mutated(sym)
+                    || self.sem.scoping().symbol_redeclarations(sym).len() > 1
+                {
+                    self.unsafe_found = true;
+                    return;
+                }
+                let AstKind::Function(f) = self.sem.symbol_declaration(sym).kind() else {
+                    self.unsafe_found = true;
+                    return;
+                };
+                if f.r#async || f.generator || f.params.rest.is_some() {
+                    self.unsafe_found = true;
+                    return;
+                }
+                let Some(body) = &f.body else {
+                    self.unsafe_found = true;
+                    return;
+                };
+                // Audit arguments first and capture their proven kinds.
+                let mut arg_kinds = Vec::with_capacity(it.arguments.len());
+                let mut arg_arrays = Vec::with_capacity(it.arguments.len());
+                for arg in &it.arguments {
+                    let Some(e) = arg.as_expression() else {
+                        self.unsafe_found = true;
+                        return;
+                    };
+                    let kind = self.eval_and_audit_expr(e);
+                    if self.unsafe_found {
+                        return;
+                    }
+                    arg_kinds.push(kind);
+                    arg_arrays.push(self.is_verified_string_array_expr(e));
+                }
+                if self.active_helpers.contains(&sym) || self.depth >= 4 {
+                    self.unsafe_found = true;
+                    return;
+                }
+                // Bind formal parameters whose call-site argument is proven
+                // string or string-array, audit the body, and record its return kind.
+                let mut added_strings = Vec::new();
+                let mut added_arrays = Vec::new();
+                for (idx, param) in f.params.items.iter().enumerate() {
+                    if param.initializer.is_some() {
+                        self.unsafe_found = true;
+                        return;
+                    }
+                    let Some(p_sym) = param
+                        .pattern
+                        .get_binding_identifier()
+                        .and_then(|bid| bid.symbol_id.get())
+                    else {
+                        self.unsafe_found = true;
+                        return;
+                    };
+                    if arg_kinds.get(idx).copied() == Some(PureKind::String)
+                        && self.string_syms.insert(p_sym)
+                    {
+                        added_strings.push(p_sym);
+                    }
+                    if arg_arrays.get(idx).copied() == Some(true) && self.array_syms.insert(p_sym) {
+                        added_arrays.push(p_sym);
+                    }
+                }
+                let prev_ret = self.return_kind.take();
+                self.active_helpers.insert(sym);
+                self.depth += 1;
+                for s in &body.statements {
+                    self.visit_statement(s);
+                    if self.unsafe_found {
+                        break;
+                    }
+                }
+                self.depth -= 1;
+                self.active_helpers.remove(&sym);
+                let body_ret = self.return_kind.take().unwrap_or(PureKind::Undefined);
+                self.return_kind = prev_ret;
+                for s in added_strings {
+                    self.string_syms.remove(&s);
+                }
+                for a in added_arrays {
+                    self.array_syms.remove(&a);
+                }
+                if !self.unsafe_found {
+                    self.visited_helpers
+                        .entry(sym)
+                        .and_modify(|prev| *prev = prev.join(body_ret))
+                        .or_insert(body_ret);
+                }
+            }
+            _ => {
+                self.unsafe_found = true;
+            }
+        }
+    }
+}
+
+/// Whether `als_node` (an expression producing an `AsyncLocalStorage` instance)
+/// is used strictly for `.getStore()` or `.run(...)` (never mutated or leaked
+/// to `Object.getPrototypeOf(als)` or any other call).
+fn is_safe_als_instance_member(sem: &Semantic<'_>, als_node: NodeId) -> bool {
+    let nodes = sem.nodes();
+    let mut cur = als_node;
+    let mut parent = nodes.parent_id(cur);
+    while matches!(
+        nodes.kind(parent),
+        AstKind::ParenthesizedExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSSatisfiesExpression(_)
+            | AstKind::ChainExpression(_)
+    ) {
+        cur = parent;
+        parent = nodes.parent_id(cur);
+    }
+    let span = nodes.kind(cur).span();
+    let AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
+        return false;
+    };
+    if m.object.span() != span
+        || !matches!(m.property.name.as_str(), "getStore" | "run")
+        || is_member_written_or_deleted(sem, parent)
+    {
+        return false;
+    }
+    let call_node = nodes.parent_id(parent);
+    matches!(nodes.kind(call_node), AstKind::CallExpression(c) if c.callee.span() == m.span)
+}
+
+fn is_safe_node_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "assert"
+            | "assert/strict"
+            | "buffer"
+            | "child_process"
+            | "cluster"
+            | "constants"
+            | "crypto"
+            | "dgram"
+            | "diagnostics_channel"
+            | "dns"
+            | "dns/promises"
+            | "domain"
+            | "events"
+            | "fs"
+            | "fs/promises"
+            | "http"
+            | "http2"
+            | "https"
+            | "net"
+            | "os"
+            | "path"
+            | "path/posix"
+            | "path/win32"
+            | "perf_hooks"
+            | "punycode"
+            | "querystring"
+            | "readline"
+            | "readline/promises"
+            | "sqlite"
+            | "stream"
+            | "stream/consumers"
+            | "stream/promises"
+            | "stream/web"
+            | "string_decoder"
+            | "timers"
+            | "timers/promises"
+            | "tls"
+            | "trace_events"
+            | "tty"
+            | "url"
+            | "util"
+            | "util/types"
+            | "wasi"
+            | "zlib"
+    )
+}
+
+/// Whether reading `.constructor` on `m` is one of the two harmless metadata
+/// patterns: `x.constructor.name` or `registerDecorator({ target: x.constructor })`
+/// from `class-validator`. Every other `.constructor` read (e.g.
+/// `({}).constructor.constructor(...)`) fails closed.
+fn is_safe_constructor_read(
+    sem: &Semantic<'_>,
+    imports: &HashMap<SymbolId, crate::project::Import>,
+    m: &MemberExpression<'_>,
+) -> bool {
+    if !matches!(m, MemberExpression::StaticMemberExpression(_)) {
+        return false;
+    }
+    let Some(nid) = find_node_by_span(sem, m.span()) else {
+        return false;
+    };
+    let nodes = sem.nodes();
+    let parent = nodes.parent_id(nid);
+    match nodes.kind(parent) {
+        AstKind::StaticMemberExpression(outer)
+            if outer.object.span() == m.span()
+                && outer.property.name == "name"
+                && !is_member_written_or_deleted(sem, parent) =>
+        {
+            true
+        }
+        AstKind::ObjectProperty(prop)
+            if prop.value.span() == m.span()
+                && prop
+                    .key
+                    .static_name()
+                    .is_some_and(|n| n.as_str() == Some("target")) =>
+        {
+            let obj_id = nodes.parent_id(parent);
+            let call_id = nodes.parent_id(obj_id);
+            let AstKind::CallExpression(call) = nodes.kind(call_id) else {
+                return false;
+            };
+            let Expression::Identifier(callee_id) = strip_parens(&call.callee) else {
+                return false;
+            };
+            callee_id
+                .reference_id
+                .get()
+                .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                .and_then(|sym| imports.get(&sym))
+                .is_some_and(|imp| {
+                    imp.specifier == "class-validator"
+                        && matches!(
+                            &imp.name,
+                            crate::project::ImportName::Named(n) if n == "registerDecorator"
+                        )
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` is a literal, primitive, or global builtin on which a computed
+/// property lookup (`(/x/ as any)['__pro' + 'to__']`, `RegExp[k]`, `({})[k]`)
+/// could reach prototype or constructor objects.
+fn is_computed_key_blocked_receiver(sem: &Semantic<'_>, e: &Expression<'_>) -> bool {
+    match strip_parens(e) {
+        Expression::RegExpLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::Identifier(id) => {
+            let is_global = id
+                .reference_id
+                .get()
+                .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                .is_none_or(|sym| sem.scoping().symbol_flags(sym).is_ambient());
+            is_global
+                && matches!(
+                    id.name.as_str(),
+                    "Object"
+                        | "Array"
+                        | "String"
+                        | "RegExp"
+                        | "Number"
+                        | "Boolean"
+                        | "Symbol"
+                        | "BigInt"
+                        | "Set"
+                        | "Map"
+                        | "WeakMap"
+                        | "WeakSet"
+                        | "Promise"
+                        | "Function"
+                        | "Reflect"
+                        | "Proxy"
+                        | "Error"
+                        | "Date"
+                        | "JSON"
+                        | "Math"
+                        | "Intl"
+                        | "process"
+                        | "module"
+                        | "require"
+                        | "globalThis"
+                        | "global"
+                        | "window"
+                        | "self"
+                )
+        }
+        _ => false,
+    }
+}
+
+struct RuntimeDynamicLoadAudit<'s> {
+    sem: &'s Semantic<'s>,
+    imports: &'s HashMap<SymbolId, crate::project::Import>,
+    symbol_tampered: bool,
+    unsafe_found: bool,
+}
+
+impl RuntimeDynamicLoadAudit<'_> {
+    fn is_safe_dynamic_specifier_str(v: &str) -> bool {
+        if let Some(rest) = v.strip_prefix("node:") {
+            return is_safe_node_builtin_name(rest);
+        }
+        !v.contains("async_hooks")
+            && !v.contains("prisma")
+            && !matches!(
+                v,
+                "module"
+                    | "process"
+                    | "vm"
+                    | "inspector"
+                    | "inspector/promises"
+                    | "v8"
+                    | "repl"
+                    | "worker_threads"
+                    | "test"
+            )
+    }
+
+    fn is_safe_dynamic_specifier(e: &Expression<'_>) -> bool {
+        match strip_parens(e) {
+            Expression::StringLiteral(s) => s
+                .value
+                .as_str()
+                .is_some_and(Self::is_safe_dynamic_specifier_str),
+            _ => false,
+        }
+    }
+
+    fn is_dangerous_loader_prop(name: &str) -> bool {
+        matches!(
+            name,
+            "getBuiltinModule"
+                | "createRequire"
+                | "mainModule"
+                | "_load"
+                | "_linkedBinding"
+                | "dlopen"
+        )
+    }
+
+    fn is_safe_process_prop(name: &str) -> bool {
+        matches!(
+            name,
+            "env"
+                | "cwd"
+                | "stdout"
+                | "stderr"
+                | "stdin"
+                | "pid"
+                | "ppid"
+                | "kill"
+                | "exitCode"
+                | "argv"
+                | "on"
+                | "once"
+                | "off"
+                | "removeListener"
+                | "emit"
+                | "exit"
+                | "abort"
+                | "execPath"
+                | "memoryUsage"
+                | "cpuUsage"
+                | "resourceUsage"
+                | "listenerCount"
+                | "getActiveResourcesInfo"
+                | "hrtime"
+                | "uptime"
+                | "version"
+                | "versions"
+                | "platform"
+                | "arch"
+                | "nextTick"
+                | "title"
+                | "umask"
+                | "chdir"
+                | "setMaxListeners"
+        )
+    }
+
+    fn is_sensitive_global_prop(name: &str) -> bool {
+        matches!(
+            name,
+            "process"
+                | "module"
+                | "require"
+                | "Reflect"
+                | "Object"
+                | "Proxy"
+                | "Function"
+                | "eval"
+                | "Set"
+                | "RegExp"
+                | "AsyncLocalStorage"
+                | "PrismaClient"
+                | "globalThis"
+                | "global"
+                | "window"
+                | "self"
+        )
+    }
+
+    fn is_global_or_ambient_ident(&self, id: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+        let Some(ref_id) = id.reference_id.get() else {
+            return true;
+        };
+        let Some(sym) = self.sem.scoping().get_reference(ref_id).symbol_id() else {
+            return true;
+        };
+        self.sem.scoping().symbol_flags(sym).is_ambient()
+    }
+
+    fn unwrap_transparent_parent(&self, mut node: NodeId) -> (NodeId, NodeId) {
+        let nodes = self.sem.nodes();
+        loop {
+            let parent = nodes.parent_id(node);
+            if matches!(
+                nodes.kind(parent),
+                AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::TSTypeAssertion(_)
+            ) {
+                node = parent;
+            } else {
+                return (node, parent);
+            }
+        }
+    }
+
+    fn is_local_const_symbol_expr(&self, e: &Expression<'_>) -> bool {
+        if self.symbol_tampered {
+            return false;
+        }
+        let Expression::Identifier(id) = strip_parens(e) else {
+            return false;
+        };
+        let Some(sym) = id
+            .reference_id
+            .get()
+            .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        if self.sem.scoping().symbol_is_mutated(sym)
+            || self.sem.scoping().symbol_redeclarations(sym).len() > 1
+        {
+            return false;
+        }
+        let AstKind::VariableDeclarator(d) = self.sem.symbol_declaration(sym).kind() else {
+            return false;
+        };
+        let Some(init) = &d.init else {
+            return false;
+        };
+        let Expression::CallExpression(c) = strip_parens(init) else {
+            return false;
+        };
+        match strip_parens(&c.callee) {
+            Expression::Identifier(_) => is_unshadowed_global(self.sem, &c.callee, "Symbol"),
+            Expression::StaticMemberExpression(m) => {
+                m.property.name == "for" && is_unshadowed_global(self.sem, &m.object, "Symbol")
+            }
+            _ => false,
+        }
+    }
+
+    fn is_safe_process_use(&self, nid: NodeId) -> bool {
+        let nodes = self.sem.nodes();
+        let (cur, parent) = self.unwrap_transparent_parent(nid);
+        let cur_span = nodes.kind(cur).span();
+        match nodes.kind(parent) {
+            AstKind::UnaryExpression(u) => u.operator == UnaryOperator::Typeof,
+            AstKind::StaticMemberExpression(m) => {
+                m.object.span() == cur_span
+                    && Self::is_safe_process_prop(m.property.name.as_str())
+                    && (m.property.name == "exitCode"
+                        || !is_member_written_or_deleted(self.sem, parent))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_safe_module_use(&self, nid: NodeId) -> bool {
+        let nodes = self.sem.nodes();
+        let (cur, parent) = self.unwrap_transparent_parent(nid);
+        let cur_span = nodes.kind(cur).span();
+        match nodes.kind(parent) {
+            AstKind::UnaryExpression(u) => u.operator == UnaryOperator::Typeof,
+            AstKind::StaticMemberExpression(m) => {
+                m.object.span() == cur_span && m.property.name == "exports"
+            }
+            _ => false,
+        }
+    }
+
+    fn is_safe_global_obj_use(&self, nid: NodeId) -> bool {
+        let nodes = self.sem.nodes();
+        let (cur, parent) = self.unwrap_transparent_parent(nid);
+        let cur_span = nodes.kind(cur).span();
+        match nodes.kind(parent) {
+            AstKind::UnaryExpression(u) => u.operator == UnaryOperator::Typeof,
+            AstKind::StaticMemberExpression(m) => {
+                m.object.span() == cur_span
+                    && !Self::is_sensitive_global_prop(m.property.name.as_str())
+            }
+            AstKind::VariableDeclarator(vd)
+                if vd.init.as_ref().is_some_and(|i| i.span() == cur_span) =>
+            {
+                let BindingPattern::BindingIdentifier(id) = &vd.id else {
+                    return false;
+                };
+                let Some(sym) = id.symbol_id.get() else {
+                    return false;
+                };
+                if self.sem.scoping().symbol_is_mutated(sym)
+                    || self.sem.scoping().symbol_redeclarations(sym).len() > 1
+                {
+                    return false;
+                }
+                self.sem.scoping().get_resolved_references(sym).all(|r| {
+                    if !r.is_value() {
+                        return true;
+                    }
+                    let (rcur, rpar) = self.unwrap_transparent_parent(r.node_id());
+                    let rspan = nodes.kind(rcur).span();
+                    match nodes.kind(rpar) {
+                        AstKind::StaticMemberExpression(m) => {
+                            m.object.span() == rspan
+                                && !Self::is_sensitive_global_prop(m.property.name.as_str())
+                        }
+                        AstKind::ComputedMemberExpression(m) => {
+                            m.object.span() == rspan
+                                && self.is_local_const_symbol_expr(&m.expression)
+                        }
+                        _ => false,
+                    }
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for RuntimeDynamicLoadAudit<'_> {
+    fn visit_ts_import_equals_declaration(
+        &mut self,
+        it: &oxc_ast::ast::TSImportEqualsDeclaration<'a>,
+    ) {
+        if let oxc_ast::ast::TSModuleReference::ExternalModuleReference(ext) = &it.module_reference
+        {
+            let safe = ext
+                .expression
+                .value
+                .as_str()
+                .is_some_and(Self::is_safe_dynamic_specifier_str);
+            if !safe {
+                self.unsafe_found = true;
+                return;
+            }
+        }
+        walk::walk_ts_import_equals_declaration(self, it);
+    }
+
+    fn visit_import_expression(&mut self, it: &oxc_ast::ast::ImportExpression<'a>) {
+        if !Self::is_safe_dynamic_specifier(&it.source) {
+            self.unsafe_found = true;
+            return;
+        }
+        walk::walk_import_expression(self, it);
+    }
+
+    fn visit_member_expression(&mut self, it: &MemberExpression<'a>) {
+        if let Some(name) = it.static_property_name().and_then(|n| n.as_str()) {
+            if Self::is_dangerous_loader_prop(name) {
+                self.unsafe_found = true;
+                return;
+            }
+            if name == "constructor" && !is_safe_constructor_read(self.sem, self.imports, it) {
+                self.unsafe_found = true;
+                return;
+            }
+        }
+        if let MemberExpression::ComputedMemberExpression(cm) = it
+            && is_computed_key_blocked_receiver(self.sem, &cm.object)
+            && !(matches!(strip_parens(&cm.object), Expression::ArrayExpression(_))
+                && matches!(strip_parens(&cm.expression), Expression::NumericLiteral(_)))
+        {
+            self.unsafe_found = true;
+            return;
+        }
+        walk::walk_member_expression(self, it);
+    }
+
+    fn visit_object_pattern(&mut self, it: &ObjectPattern<'a>) {
+        for prop in &it.properties {
+            if prop.key.static_name().is_some_and(|n| {
+                n.as_str()
+                    .is_some_and(|s| s == "constructor" || Self::is_dangerous_loader_prop(s))
+            }) {
+                self.unsafe_found = true;
+                return;
+            }
+        }
+        walk::walk_object_pattern(self, it);
+    }
+
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        if it.name == "createRequire" {
+            self.unsafe_found = true;
+            return;
+        }
+        let Some(ref_id) = it.reference_id.get() else {
+            walk::walk_identifier_reference(self, it);
+            return;
+        };
+        let nid = self.sem.scoping().get_reference(ref_id).node_id();
+        if self.is_global_or_ambient_ident(it) {
+            match it.name.as_str() {
+                "require" => {
+                    let (cur, parent) = self.unwrap_transparent_parent(nid);
+                    let cur_span = self.sem.nodes().kind(cur).span();
+                    let is_direct_callee = matches!(
+                        self.sem.nodes().kind(parent),
+                        AstKind::CallExpression(c) if strip_parens(&c.callee).span() == cur_span
+                    );
+                    if !is_direct_callee {
+                        self.unsafe_found = true;
+                        return;
+                    }
+                }
+                "process" if !self.is_safe_process_use(nid) => {
+                    self.unsafe_found = true;
+                    return;
+                }
+                "module" if !self.is_safe_module_use(nid) => {
+                    self.unsafe_found = true;
+                    return;
+                }
+                "globalThis" | "global" | "window" | "self"
+                    if !self.is_safe_global_obj_use(nid) =>
+                {
+                    self.unsafe_found = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        walk::walk_identifier_reference(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let callee = strip_parens(&it.callee);
+        let is_global_require = matches!(
+            callee,
+            Expression::Identifier(id)
+                if id.name == "require" && self.is_global_or_ambient_ident(id)
+        );
+        // `module.require(...)` / `globalThis.require(...)` always take at least
+        // 1 argument; 0-arg `service.require()` methods cannot load a module.
+        let is_member_require = matches!(
+            callee,
+            Expression::StaticMemberExpression(m)
+                if m.property.name == "require" && !it.arguments.is_empty()
+        );
+        if is_global_require || is_member_require {
+            let safe_lit = it.arguments.len() == 1
+                && it.arguments[0]
+                    .as_expression()
+                    .is_some_and(Self::is_safe_dynamic_specifier);
+            if !safe_lit {
+                self.unsafe_found = true;
+                return;
+            }
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+struct AlsThisPropAudit<'s> {
+    sem: &'s Semantic<'s>,
+    prop_name: &'s str,
+    unsafe_found: bool,
+}
+
+impl<'a> Visit<'a> for AlsThisPropAudit<'_> {
+    fn visit_static_member_expression(&mut self, it: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if matches!(strip_parens(&it.object), Expression::ThisExpression(_))
+            && it.property.name == self.prop_name
+        {
+            let ok = find_node_by_span(self.sem, it.span).is_some_and(|nid| {
+                !is_member_written_or_deleted(self.sem, nid)
+                    && is_safe_als_instance_member(self.sem, nid)
+            });
+            if !ok {
+                self.unsafe_found = true;
+                return;
+            }
+        }
+        walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_computed_member_expression(
+        &mut self,
+        it: &oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        if matches!(strip_parens(&it.object), Expression::ThisExpression(_)) {
+            self.unsafe_found = true;
+            return;
+        }
+        walk::walk_computed_member_expression(self, it);
     }
 }
 
@@ -3270,6 +6222,7 @@ fn simple_target_member<'b, 'a>(
 /// calls, and unsafe `Object.assign`.
 struct AmbientMethodWriteAudit<'s> {
     sem: &'s Semantic<'s>,
+    imports: &'s HashMap<SymbolId, crate::project::Import>,
     key: &'s str,
     proxy_span: Option<Span>,
     allowed_callee_spans: HashSet<Span>,
@@ -3333,11 +6286,32 @@ impl AmbientMethodWriteAudit<'_> {
                                 }
                             }
                         },
-                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(_) => {}
+                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            if p.binding.name == "Set"
+                                && p.binding
+                                    .reference_id
+                                    .get()
+                                    .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                                    .is_none()
+                            {
+                                self.unsafe_found = true;
+                            }
+                        }
                     }
                 }
                 if let Some(rest) = &o.rest {
                     self.check_assignment_target(&rest.target);
+                }
+            }
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if id.name == "Set"
+                    && id
+                        .reference_id
+                        .get()
+                        .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                        .is_none()
+                {
+                    self.unsafe_found = true;
                 }
             }
             other => {
@@ -3379,6 +6353,15 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_> {
             }
             "Object" if !self.allowed_object_spans.contains(&it.span) => {
                 self.unsafe_found = true;
+            }
+            "Set" | "RegExp" => {
+                let safe_new_ctor = it.reference_id.get().is_some_and(|r| {
+                    let node = self.sem.scoping().get_reference(r).node_id();
+                    new_expr_of_callee_node(self.sem, node).is_some()
+                });
+                if !safe_new_ctor {
+                    self.unsafe_found = true;
+                }
             }
             _ => {}
         }
@@ -3428,8 +6411,38 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_> {
                         .proxy_span
                         .is_some_and(|ps| ps.contains_inclusive(it.span())) =>
                 {
-                    // Only allow read-only `Class.prototype` inside `class`'s
-                    // own verified constructor proxy.
+                    let is_readonly_prisma_proto =
+                        matches!(it, MemberExpression::StaticMemberExpression(_))
+                            && match strip_parens(it.object()) {
+                                Expression::Identifier(id) => {
+                                    id.reference_id.get().is_some_and(|r| {
+                                        let reference = self.sem.scoping().get_reference(r);
+                                        reference.symbol_id().is_some_and(|sym| {
+                                            self.imports.get(&sym).is_some_and(|imp| {
+                                                matches!(
+                                                    &imp.name,
+                                                    crate::project::ImportName::Named(n)
+                                                        if n == "PrismaClient"
+                                                ) && (imp.specifier == "@prisma/client"
+                                                    || imp.specifier.contains("prisma/client"))
+                                            })
+                                        }) && is_safe_readonly_prisma_proto_member(
+                                            self.sem,
+                                            reference.node_id(),
+                                        )
+                                    })
+                                }
+                                _ => false,
+                            };
+                    if !is_readonly_prisma_proto {
+                        // Only allow read-only `Class.prototype` inside `class`'s
+                        // own verified constructor proxy or read-only
+                        // `PrismaClient.prototype.<method>`.
+                        self.unsafe_found = true;
+                        return;
+                    }
+                }
+                "constructor" if !is_safe_constructor_read(self.sem, self.imports, it) => {
                     self.unsafe_found = true;
                     return;
                 }
@@ -3442,6 +6455,14 @@ impl<'a> Visit<'a> for AmbientMethodWriteAudit<'_> {
                 }
                 _ => {}
             }
+        }
+        if let MemberExpression::ComputedMemberExpression(cm) = it
+            && is_computed_key_blocked_receiver(self.sem, &cm.object)
+            && !(matches!(strip_parens(&cm.object), Expression::ArrayExpression(_))
+                && matches!(strip_parens(&cm.expression), Expression::NumericLiteral(_)))
+        {
+            self.unsafe_found = true;
+            return;
         }
         walk::walk_member_expression(self, it);
     }
@@ -3639,9 +6660,15 @@ fn audit_ambient_instances_in_file<'p, 'a>(
                 }
             }
             AstKind::VariableDeclarator(d) => {
+                let mut visited = HashSet::new();
                 if let Some(ty) = &d.type_annotation
-                    && let Some(target_cls) =
-                        ex.type_matches_tracked(file, &ty.type_annotation, &tracked.classes, 0)
+                    && let Some(target_cls) = ex.type_matches_tracked(
+                        file,
+                        &ty.type_annotation,
+                        &tracked.classes,
+                        0,
+                        &mut visited,
+                    )
                 {
                     let Some(id) = d.id.get_binding_identifier() else {
                         return false;
@@ -3765,11 +6792,17 @@ fn is_safe_ambient_instance_use<'p, 'a>(
                 | oxc_ast::ast::BinaryOperator::StrictInequality
                 | oxc_ast::ast::BinaryOperator::Instanceof
         ),
+        AstKind::LogicalExpression(l)
+            if matches!(l.operator, LogicalOperator::Coalesce | LogicalOperator::Or) =>
+        {
+            is_safe_ambient_instance_use(ex, file, parent, target_cls, tracked, depth + 1)
+        }
         // Allow `const db = new DbService();` (including module-level `export
-        // const db = new DbService();`) ONLY if `db` is `const`, unmutated, and
-        // EVERY reference across all importing files is safe.
+        // const db = new DbService();`) or `const client = TxContext.tx ?? this.db;`
+        // ONLY if the binding is `const`, unmutated, and EVERY reference across
+        // all importing files is safe.
         AstKind::VariableDeclarator(d)
-            if depth == 0 && d.init.as_ref().is_some_and(|i| i.span() == span) =>
+            if depth <= 2 && d.init.as_ref().is_some_and(|i| i.span() == span) =>
         {
             let BindingPattern::BindingIdentifier(id) = &d.id else {
                 return false;
@@ -3815,6 +6848,30 @@ fn is_safe_ambient_instance_use<'p, 'a>(
         }
         _ => false,
     }
+}
+
+/// Whether `node` (an identifier reference to `PrismaClient`) is strictly a
+/// read-only static property access `PrismaClient.prototype.<prop>` (e.g.
+/// `const fn = PrismaClient.prototype.$transaction; fn.call(...)`), never
+/// mutating/deleting or leaking `PrismaClient.prototype`.
+fn is_safe_readonly_prisma_proto_member(sem: &Semantic<'_>, node: NodeId) -> bool {
+    let nodes = sem.nodes();
+    let id_span = nodes.kind(node).span();
+    let proto_node = nodes.parent_id(node);
+    let AstKind::StaticMemberExpression(m) = nodes.kind(proto_node) else {
+        return false;
+    };
+    if m.object.span() != id_span
+        || m.property.name != "prototype"
+        || is_member_written_or_deleted(sem, proto_node)
+    {
+        return false;
+    }
+    let prop_node = nodes.parent_id(proto_node);
+    let AstKind::StaticMemberExpression(m2) = nodes.kind(prop_node) else {
+        return false;
+    };
+    m2.object.span() == m.span && !is_member_written_or_deleted(sem, prop_node)
 }
 
 fn is_member_written_or_deleted(sem: &Semantic<'_>, member_node: NodeId) -> bool {
