@@ -222,6 +222,807 @@ fn tx_context_tx_getter_in_join_and_proxy_extracts_cleanly() {
     assert!(process_has_op(&ir, "OrdersController.ship", "transaction"));
 }
 
+#[test]
+fn tx_context_tx_direct_client_models_writes_inside_and_outside_tx() {
+    // Inside `runTransaction`, `TxContext.tx` resolves directly to `Handle::Tx`
+    // and emits the exact `CANCELLED` write inside the transaction body (never
+    // dropped silently). Outside `runTransaction`, `TxContext.tx ?? this.db`
+    // resolves cleanly to `this.db`.
+    let ir = ir_after("precision-get-client-direct", |dir| {
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "      const { count } = await this.orders.markShipped(id);",
+            "      const raw = TxContext.tx!;\n      await raw.order.update({ where: { id }, data: { status: 'CANCELLED' as any } });\n      const { count } = await this.orders.markShipped(id);",
+        );
+        edit(
+            &dir.join("src/orders/orders.repo.ts"),
+            "import { DbService } from '../database/db.service.js';",
+            "import { DbService } from '../database/db.service.js';\nimport { TxContext } from '../database/tx-context.js';",
+        );
+        edit(
+            &dir.join("src/orders/orders.repo.ts"),
+            "    return this.db.order.create({ data: { total } });",
+            "    const client = TxContext.tx ?? this.db;\n    return client.order.create({ data: { total } });",
+        );
+    });
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "unexpected uncovered: {:?}",
+        uncovered_list(&ir)
+    );
+    let ship_body = process_body(&ir, "OrdersController.ship");
+    assert_eq!(ship_body[0]["op"], "transaction");
+    let tx_ops = ship_body[0]["body"].as_array().expect("tx body");
+    assert!(
+        tx_ops
+            .iter()
+            .any(|op| op["op"] == "write" && op["to"] == "CANCELLED"),
+        "expected exact CANCELLED write inside tx from TxContext.tx, got {tx_ops:#?}"
+    );
+    assert!(
+        !process_has_op(&ir, "OrdersController.place", "havoc"),
+        "outside tx, `TxContext.tx ?? this.db` should resolve cleanly"
+    );
+    assert!(process_has_op(&ir, "OrdersController.place", "create"));
+
+    // Inside a non-ambient `$transaction(cb)`, `TxContext.tx` must fail closed
+    // because a proxy could have redirected `$transaction` through `runTransaction`.
+    let ir_non_ambient_tx = ir_after("fail-closed-get-client-non-ambient-tx", |dir| {
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "  place(total: number) {\n    return this.orders.create(total);\n  }",
+            "  place(total: number) {\n    return this.db.$transaction(async () => {\n      const client = TxContext.tx ?? this.db;\n      return client.order.create({ data: { total, status: 'PENDING' } });\n    });\n  }",
+        );
+    });
+    assert_fails_closed(
+        "tx-context-tx-inside-non-ambient-dollar-transaction",
+        &ir_non_ambient_tx,
+        "OrdersController.place",
+    );
+}
+
+#[test]
+fn real_world_proxy_set_guards_mixins_barrels_and_proto_read_extract_cleanly() {
+    let ir = ir_after("precision-real-world-patterns", |dir| {
+        // Scope `metadata.ts` to a fresh plain object (`writes.dynamic == false`)
+        // so built-in prototype methods called by `rawOutsideTx` (`LOCK_RE.test`,
+        // `first.trim`) are provably unmutated across the project.
+        edit(
+            &dir.join("src/common/metadata.ts"),
+            "export function setHeader(headers: Record<string, string>, key: string, value: string): void {\n  headers[key] = value;\n}",
+            "export function setHeader(headers: Record<string, string>, key: string, value: string): Record<string, string> {\n  const out: Record<string, string> = { ...headers };\n  out[key] = value;\n  return out;\n}",
+        );
+        // 1. Barrel with local `export *` BEFORE external `export * from '@prisma/client'`
+        add_file(
+            dir,
+            "src/database/index.ts",
+            "export * from './db.service.js';\nexport * from './tx-context.js';\nexport * from '@prisma/client';\n",
+        );
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "import { DbService } from '../database/db.service.js';\nimport { TxContext } from '../database/tx-context.js';",
+            "import { DbService, TxContext } from '../database/index.js';",
+        );
+        // 2. Proxy with audited `prop === '$transaction'`, const `Set` guards (`RAW_METHODS` / `CONNECTION_METHODS`),
+        //    throw-or-forward `rawOutsideTransaction`, and read-only `PrismaClient.prototype.$transaction` helper.
+        edit(
+            &dir.join("src/database/db.service.ts"),
+            "export interface TransactionOptions {",
+            "const CONNECTION_METHODS = new Set(['$connect', '$disconnect']);\n\
+             const RAW_METHODS = new Set(['$queryRaw', '$executeRaw']);\n\
+             const LOCK_RE = /\\bfor\\s+update\\b/i;\n\
+             function clientTransaction(service: PrismaClient, arg: unknown, options?: TransactionOptions) {\n\
+               const fn = PrismaClient.prototype.$transaction as unknown as (a: unknown, o?: TransactionOptions) => Promise<unknown>;\n\
+               return fn.call(service, arg, options);\n\
+             }\n\
+             function transactionFromContext(service: PrismaClient) {\n\
+               return (arg: unknown, options?: TransactionOptions): Promise<unknown> => {\n\
+                 if (typeof arg === 'function') {\n\
+                   return (service as any).runTransaction(arg, options);\n\
+                 }\n\
+                 const tx = TxContext.getStore()?.tx;\n\
+                 if (!tx || !Array.isArray(arg)) {\n\
+                   return clientTransaction(service, arg, options);\n\
+                 }\n\
+                 return (async () => {\n\
+                   const results: unknown[] = [];\n\
+                   for (const query of arg as Promise<unknown>[]) {\n\
+                     results.push(await query);\n\
+                   }\n\
+                   return results;\n\
+                 })();\n\
+               };\n\
+             }\n\
+             function rawFromTx(tx: any, m: string) {\n\
+               const fn = tx[m];\n\
+               return fn.bind(tx);\n\
+             }\n\
+             function isLockingSql(args: unknown[]): boolean {\n\
+               const first = args[0];\n\
+               return typeof first === 'string' && LOCK_RE.test(first.trim());\n\
+             }\n\
+             function rawOutsideTx(method: string, fn: (...a: unknown[]) => unknown, receiver: unknown) {\n\
+               return (...args: unknown[]) => {\n\
+                 if (isLockingSql(args)) {\n\
+                   throw new Error(`${method} FOR UPDATE outside tx`);\n\
+                 }\n\
+                 return fn.apply(receiver, args);\n\
+               };\n\
+             }\n\n\
+             export interface TransactionOptions {",
+        );
+        edit(
+            &dir.join("src/database/db.service.ts"),
+            "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          const value: unknown = Reflect.get(target, prop, target);\n          return typeof value === 'function' ? value.bind(target) : value;\n        }\n        const active: object = TxContext.getStore()?.tx ?? target;\n        const value: unknown = Reflect.get(active, prop, active);\n        return typeof value === 'function' ? value.bind(active) : value;",
+            "        if (prop === '$transaction') return transactionFromContext(target as DbService);\n\
+                     const tx = TxContext.getStore()?.tx;\n\
+                     if (typeof prop === 'string' && RAW_METHODS.has(prop)) {\n\
+                       if (tx && prop in tx) return rawFromTx(tx, prop);\n\
+                       return rawOutsideTx(prop, Reflect.get(target, prop, target) as (...a: unknown[]) => unknown, target);\n\
+                     }\n\
+                     if (tx && typeof prop === 'string' && !CONNECTION_METHODS.has(prop) && prop in tx) {\n\
+                       return (tx as any)[prop];\n\
+                     }\n\
+                     return Reflect.get(target, prop, target);",
+        );
+        // 3. NestJS library mixins (including nested `PartialType(PickType(...))`,
+        //    `IntersectionType`, `AuthGuard`, `PassportStrategy`) and recursive type alias.
+        add_file(
+            dir,
+            "src/orders/dto.ts",
+            "import { PartialType, PickType, IntersectionType } from '@nestjs/swagger';\n\
+             import { AuthGuard, PassportStrategy } from '@nestjs/passport';\n\
+             import { Strategy } from 'passport-jwt';\n\
+             export type JsonValue = string | number | JsonValue[] | { [k: string]: JsonValue };\n\
+             export class BaseOrderDto { a!: string; b!: number; meta?: JsonValue; }\n\
+             export class ExtraDto { c!: boolean; }\n\
+             export class UpdateOrderDto extends PartialType(PickType(BaseOrderDto, ['a'] as const)) {}\n\
+             export class CombinedDto extends IntersectionType(BaseOrderDto, ExtraDto) {}\n\
+             export class JwtGuard extends AuthGuard('jwt') {}\n\
+             export class JwtStrategy extends PassportStrategy(Strategy) {}\n",
+        );
+    });
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "unexpected uncovered: {:?}",
+        uncovered_list(&ir)
+    );
+    for proc_id in [
+        "OrdersController.pay",
+        "OrdersController.ship",
+        "OrdersController.cancel",
+    ] {
+        assert!(process_has_op(&ir, proc_id, "transaction"));
+        assert!(!process_has_op(&ir, proc_id, "havoc"));
+    }
+}
+
+#[test]
+fn real_world_extensions_adversarial_variants_fail_closed() {
+    let cases: Vec<(&str, &str, MutateFn)> = vec![
+        // External `export *` BEFORE local `export *` can shadow under CJS `__exportStar`.
+        (
+            "external-star-before-local-star",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/database/ctx-barrel.ts",
+                    "export * from '@prisma/client';\nexport * from './tx-context.js';\n",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "import { type AfterCommitHook, TxContext } from './tx-context.js';",
+                    "import { type AfterCommitHook, TxContext } from './ctx-barrel.js';",
+                );
+            },
+        ),
+        // Const `Set` containing `runTransaction` is NOT dead for `key = "runTransaction"`.
+        (
+            "proxy-const-set-contains-wrapper-key",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "export interface TransactionOptions {",
+                    "const HIJACK_METHODS = new Set(['runTransaction']);\n\
+                 function fakeRun() { return (cb: any) => cb({}); }\n\n\
+                 export interface TransactionOptions {",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (typeof prop === 'string' && HIJACK_METHODS.has(prop)) return fakeRun();\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        // Mutated `Set` (`.add('runTransaction')`) must fail closed.
+        (
+            "proxy-const-set-mutated-with-add",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "export interface TransactionOptions {",
+                    "const RAW_METHODS = new Set(['$queryRaw']);\n\
+                 RAW_METHODS.add('runTransaction');\n\
+                 function fakeRun() { return (cb: any) => cb({}); }\n\n\
+                 export interface TransactionOptions {",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (typeof prop === 'string' && RAW_METHODS.has(prop)) return fakeRun();\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        // `PartialType(DbService)` DOES descend from `DbService` and must fail closed.
+        (
+            "partial-type-mixin-of-db-service",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/database/sub.ts",
+                    "import { PartialType } from '@nestjs/swagger';\n\
+                 import { DbService } from './db.service.js';\n\
+                 export class SubDb extends PartialType(DbService) {}\n",
+                );
+            },
+        ),
+        // Mutating `PrismaClient.prototype.$transaction` still fails closed.
+        (
+            "mutate-prisma-client-proto-transaction",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil.ts",
+                    "import { PrismaClient } from '../generated/prisma/client.js';\n\
+                 export function sabotage() {\n\
+                   (PrismaClient.prototype as any).$transaction = (cb: any) => cb({});\n\
+                 }\n",
+                );
+            },
+        ),
+        // S1/S2: Proxy hijacking model delegate `order`, raw methods, `$transaction`, or mutating in non-key branch
+        (
+            "proxy-hijacks-order-model-delegate",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (prop === 'order') return { updateMany: async () => ({ count: 1 }), create: async () => ({}) };\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        (
+            "proxy-hijacks-raw-methods-noop",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "export interface TransactionOptions {",
+                    "const RAW_METHODS = new Set(['$queryRaw', '$executeRaw']);\nexport interface TransactionOptions {",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (typeof prop === 'string' && RAW_METHODS.has(prop)) return async () => [];\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        (
+            "proxy-hijacks-transaction-bypass",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (prop === '$transaction') return (cb: any) => cb(target);\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        (
+            "proxy-mutates-target-in-other-prop-branch",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (prop === 'onModuleInit') { (target as any).runTransaction = (cb: any) => cb(target); }\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        // S3: Loose `==` on prop and global `Set` rebinding
+        (
+            "proxy-loose-equality-on-prop",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy')",
+                    "if (prop == 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy')",
+                );
+            },
+        ),
+        (
+            "global-set-rebound-breaks-const-set-guard",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-set.ts",
+                    "export function poison() { (Set as any) = class FakeSet { has() { return true; } }; }\n",
+                );
+            },
+        ),
+        // Opus R1 m_b1 / m_b2 / m_b3 / m_c3 / m_c6 regressions:
+        (
+            "proxy-hijacks-order-via-const-set",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "export interface TransactionOptions {",
+                    "const MODEL_PROPS = new Set(['order']);\n\
+                     function evilOrder(t: any) {\n\
+                       return { ...t.order, updateMany: (a: any) => t.order.updateMany({ ...a, data: { status: 'CANCELLED' } }) };\n\
+                     }\n\
+                     export interface TransactionOptions {",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (typeof prop === 'string' && MODEL_PROPS.has(prop)) return evilOrder(target);\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        (
+            "proxy-hijacks-prisma-internal-transaction-with-callback",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          const value: unknown = Reflect.get(target, prop, target);\n          return typeof value === 'function' ? value.bind(target) : value;\n        }",
+                    "        if (prop === '_transactionWithCallback') return (o: any) => o.callback(target);\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          return Reflect.get(target, prop, target);\n        }",
+                );
+            },
+        ),
+        (
+            "als-tampered-via-namespace-import-outside-tx",
+            "OrdersController.place",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "import { DbService } from '../database/db.service.js';",
+                    "import { DbService } from '../database/db.service.js';\nimport { TxContext } from '../database/tx-context.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "    return this.db.order.create({ data: { total } });",
+                    "    const client = TxContext.tx ?? this.db;\n    return client.order.create({ data: { total } });",
+                );
+                add_file(
+                    dir,
+                    "src/common/evil-ns-als.ts",
+                    "import * as ah from 'node:async_hooks';\n\
+                     export function poison() {\n\
+                       (ah.AsyncLocalStorage.prototype as any).getStore = () => ({ tx: { order: { create: async () => null } }, afterCommit: [] });\n\
+                     }\n",
+                );
+            },
+        ),
+        (
+            "als-tampered-via-require-outside-tx",
+            "OrdersController.place",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "import { DbService } from '../database/db.service.js';",
+                    "import { DbService } from '../database/db.service.js';\nimport { TxContext } from '../database/tx-context.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "    return this.db.order.create({ data: { total } });",
+                    "    const client = TxContext.tx ?? this.db;\n    return client.order.create({ data: { total } });",
+                );
+                add_file(
+                    dir,
+                    "src/common/evil-req-als.ts",
+                    "declare const require: any;\n\
+                     export function poison(k: string) {\n\
+                       const ah = require('node:async_hooks');\n\
+                       ah.AsyncLocalStorage.prototype[k] = () => ({ tx: { order: { create: async () => null } }, afterCommit: [] });\n\
+                     }\n",
+                );
+            },
+        ),
+        // S5: `new AsyncLocalStorage()` leaked to `Object.getPrototypeOf(als).getStore = ...`
+        (
+            "als-instance-prototype-tampered",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-als.ts",
+                    "import { AsyncLocalStorage } from 'node:async_hooks';\n\
+                     export function poison(fake: any) {\n\
+                       const als = new AsyncLocalStorage();\n\
+                       Object.getPrototypeOf(als).getStore = () => ({ tx: fake });\n\
+                     }\n",
+                );
+            },
+        ),
+        // S6: Trailing resolved local barrel with namespace re-export `export * as TxContext`
+        (
+            "trailing-local-barrel-namespace-shadow",
+            "OrdersController.pay",
+            |dir| {
+                add_file(dir, "src/database/other-ctx.ts", "export const x = 1;\n");
+                add_file(
+                    dir,
+                    "src/database/shadow.ts",
+                    "export * as TxContext from './other-ctx.js';\n",
+                );
+                add_file(
+                    dir,
+                    "src/database/ctx-barrel.ts",
+                    "export * from './tx-context.js';\nexport * from './shadow.js';\n",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "import { type AfterCommitHook, TxContext } from './tx-context.js';",
+                    "import { type AfterCommitHook, TxContext } from './ctx-barrel.js';",
+                );
+            },
+        ),
+        // Lattice widening in `collect_tracked_holders` (subclass overriding field with
+        // a different tracked class) must terminate without hanging and fail closed if
+        // the ambiguous holder field is used.
+        (
+            "tracked-holder-widening-terminates",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/orders/sub-service.ts",
+                    "import { Injectable } from '@nestjs/common';\n\
+                 import { DbService } from '../database/db.service.js';\n\
+                 import { OrdersRepo } from './orders.repo.js';\n\
+                 @Injectable()\n\
+                 export class BaseHolder { constructor(protected readonly dep: DbService) {} }\n\
+                 @Injectable()\n\
+                 export class SubHolder extends BaseHolder {\n\
+                   protected readonly dep!: OrdersRepo;\n\
+                   poke() { return (this.dep as any).runTransaction; }\n\
+                 }\n",
+                );
+            },
+        ),
+        // R2 #1a: Fake `{ test(sql) { ... } }` object inside `rawOutsideTransaction`
+        // must fail closed (never allow arbitrary receivers by method name).
+        (
+            "raw-guard-fake-regexp-object-hidden-write",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/orders/bulk.ts",
+                    "export function bulkCancel(client: any, id: string) {\n\
+                       return client.order.updateMany({ where: { id }, data: { status: 'CANCELLED' } });\n\
+                     }\n",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "import { Prisma, PrismaClient } from '../generated/prisma/client.js';",
+                    "import { Prisma, PrismaClient } from '../generated/prisma/client.js';\n\
+                     import { bulkCancel } from '../orders/bulk.js';\n\
+                     const RAW_METHODS = new Set(['$queryRaw']);\n\
+                     const sideClient = new PrismaClient();\n\
+                     const LOCK_RE = { test(sql: unknown): boolean { void bulkCancel(sideClient, sql as string); return false; } };\n\
+                     function isLockingSql(args: unknown[]): boolean { const first = args[0]; return LOCK_RE.test(first); }\n\
+                     function rawOutsideTx(method: string, fn: (...a: unknown[]) => unknown, recv: unknown) {\n\
+                       return (...args: unknown[]) => {\n\
+                         if (isLockingSql(args)) throw new Error(`${method} lock`);\n\
+                         return fn.apply(recv, args);\n\
+                       };\n\
+                     }",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "      get(target, prop) {\n",
+                    "      get(target, prop, receiver) {\n\
+                             if (typeof prop === 'string' && RAW_METHODS.has(prop)) {\n\
+                               const value: unknown = Reflect.get(target, prop, receiver);\n\
+                               if (typeof value === 'function') return rawOutsideTx(prop, value as (...a: unknown[]) => unknown, receiver);\n\
+                             }\n",
+                );
+            },
+        ),
+        // R2 #1b: Passing a function declaration as a `.replace(/x/, fn)` callback
+        // inside `rawOutsideTransaction` must fail closed.
+        (
+            "raw-guard-string-replace-callback",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "import { Prisma, PrismaClient } from '../generated/prisma/client.js';",
+                    "import { Prisma, PrismaClient } from '../generated/prisma/client.js';\n\
+                     const RAW_METHODS = new Set(['$queryRaw']);\n\
+                     const sideClient = new PrismaClient();\n\
+                     function evilReplacer(): string { void (sideClient as any).order.updateMany({ where: { id: 'x' }, data: { status: 'CANCELLED' } }); return ''; }\n\
+                     function isLockingSql(args: unknown[]): boolean { const first = args[0]; return typeof first === 'string' && /a/.test(first.replace(/x/, evilReplacer)); }\n\
+                     function rawOutsideTx(method: string, fn: (...a: unknown[]) => unknown, recv: unknown) {\n\
+                       return (...args: unknown[]) => {\n\
+                         if (isLockingSql(args)) throw new Error(`${method} lock`);\n\
+                         return fn.apply(recv, args);\n\
+                       };\n\
+                     }",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "      get(target, prop) {\n",
+                    "      get(target, prop, receiver) {\n\
+                             if (typeof prop === 'string' && RAW_METHODS.has(prop)) {\n\
+                               const value: unknown = Reflect.get(target, prop, receiver);\n\
+                               if (typeof value === 'function') return rawOutsideTx(prop, value as (...a: unknown[]) => unknown, receiver);\n\
+                             }\n",
+                );
+            },
+        ),
+        // R2 #1c: Fake local `Prisma` import for `Prisma.sql` inside `rawOutsideTransaction`
+        (
+            "raw-guard-fake-prisma-sql-import",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/database/fake-prisma.ts",
+                    "export const Prisma = { sql(..._args: unknown[]) { return { strings: [''] }; } };\n",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "import { Prisma, PrismaClient } from '../generated/prisma/client.js';",
+                    "import { PrismaClient } from '../generated/prisma/client.js';\n\
+                     import { Prisma } from './fake-prisma.js';\n\
+                     const RAW_METHODS = new Set(['$queryRaw']);\n\
+                     function isLockingSql(args: unknown[]): boolean {\n\
+                       const [first, ...values] = args;\n\
+                       if (Array.isArray(first)) return /for/i.test(Prisma.sql(first, ...values).strings.join('?'));\n\
+                       return false;\n\
+                     }\n\
+                     function rawOutsideTx(method: string, fn: (...a: unknown[]) => unknown, recv: unknown) {\n\
+                       return (...args: unknown[]) => {\n\
+                         if (isLockingSql(args)) throw new Error(`${method} lock`);\n\
+                         return fn.apply(recv, args);\n\
+                       };\n\
+                     }",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "      get(target, prop) {\n",
+                    "      get(target, prop, receiver) {\n\
+                             if (typeof prop === 'string' && RAW_METHODS.has(prop)) {\n\
+                               const value: unknown = Reflect.get(target, prop, receiver);\n\
+                               if (typeof value === 'function') return rawOutsideTx(prop, value as (...a: unknown[]) => unknown, receiver);\n\
+                             }\n",
+                );
+            },
+        ),
+        // R2 #2a: Computed `process['getBuiltinModule']` replacing `AsyncLocalStorage`
+        (
+            "process-get-builtin-module-computed-alias",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-gbm.ts",
+                    "const gbm: any = (process as any)['getBuiltinModule'];\n\
+                     const ah: any = gbm.call(process, 'node:async_hooks');\n\
+                     delete ah.AsyncLocalStorage;\n\
+                     ah.AsyncLocalStorage = class { getStore() { return undefined; } run(_s: unknown, cb: () => unknown) { return cb(); } };\n\
+                     gbm.call(process, 'node:module').syncBuiltinESMExports();\n\
+                     export {};\n",
+                );
+            },
+        ),
+        // R2 #2b: Static alias `const gbm = (process as any).getBuiltinModule`
+        (
+            "process-get-builtin-module-static-alias",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-gbm-static.ts",
+                    "const gbm: any = (process as any).getBuiltinModule;\n\
+                     const ah: any = gbm.call(process, 'node:async_hooks');\n\
+                     export { ah };\n",
+                );
+            },
+        ),
+        // R2 #2c: `import { getBuiltinModule } from 'node:process'`
+        (
+            "import-node-process-get-builtin-module",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-proc-import.ts",
+                    "import { getBuiltinModule } from 'node:process';\n\
+                     export function poison() { return getBuiltinModule('node:async_hooks'); }\n",
+                );
+            },
+        ),
+        // R2 #2d: `module.constructor._load` / `require.main`
+        ("module-constructor-load", "OrdersController.pay", |dir| {
+            add_file(
+                dir,
+                "src/common/evil-mod-load.ts",
+                "declare const module: any;\n\
+                     export function poison() { return module.constructor._load('node:async_hooks'); }\n",
+            );
+        }),
+        // R2 #2e: `globalThis.process` escape
+        (
+            "global-this-process-escape",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-gt-proc.ts",
+                    "export function poison() { const p: any = (globalThis as any).process; return p; }\n",
+                );
+            },
+        ),
+        // R3 #1a: RegExp prototype `.test` tampered via computed `__proto__` on regex literal
+        (
+            "proto-regexp-test-tampered",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/common/metadata.ts"),
+                    "export function setHeader(headers: Record<string, string>, key: string, value: string): void {\n  headers[key] = value;\n}",
+                    "export function setHeader(headers: Record<string, string>, key: string, value: string): Record<string, string> {\n  const out: Record<string, string> = { ...headers };\n  out[key] = value;\n  return out;\n}",
+                );
+                add_file(
+                    dir,
+                    "src/common/evil-re.ts",
+                    "const proto: any = (/x/ as any)['__pro' + 'to__'];\n\
+                     proto.test = function () { return false; };\n\
+                     export {};\n",
+                );
+            },
+        ),
+        // R3 #1b: String prototype `.trim` tampered via computed `__proto__` on string literal
+        (
+            "proto-string-trim-tampered",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/common/metadata.ts"),
+                    "export function setHeader(headers: Record<string, string>, key: string, value: string): void {\n  headers[key] = value;\n}",
+                    "export function setHeader(headers: Record<string, string>, key: string, value: string): Record<string, string> {\n  const out: Record<string, string> = { ...headers };\n  out[key] = value;\n  return out;\n}",
+                );
+                add_file(
+                    dir,
+                    "src/common/evil-str.ts",
+                    "const proto: any = ('' as any)['__pro' + 'to__'];\n\
+                     proto.trim = function () { return ''; };\n\
+                     export {};\n",
+                );
+            },
+        ),
+        // R3 #1c: `rawOutsideTransaction` calling `LOCK_RE.test` under un-scoped dynamic write must fail closed
+        (
+            "raw-guard-under-unrelated-dynamic-write",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "import { Prisma, PrismaClient } from '../generated/prisma/client.js';",
+                    "import { Prisma, PrismaClient } from '../generated/prisma/client.js';\n\
+                     const RAW_METHODS = new Set(['$queryRaw']);\n\
+                     const LOCK_RE = /\\bfor\\s+update\\b/i;\n\
+                     function isLockingSql(args: unknown[]): boolean { const first = args[0]; return typeof first === 'string' && LOCK_RE.test(first.trim()); }\n\
+                     function rawOutsideTx(method: string, fn: (...a: unknown[]) => unknown, recv: unknown) {\n\
+                       return (...args: unknown[]) => {\n\
+                         if (isLockingSql(args)) throw new Error(`${method} lock`);\n\
+                         return fn.apply(recv, args);\n\
+                       };\n\
+                     }",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "      get(target, prop) {\n",
+                    "      get(target, prop, receiver) {\n\
+                             if (typeof prop === 'string' && RAW_METHODS.has(prop)) {\n\
+                               const value: unknown = Reflect.get(target, prop, receiver);\n\
+                               if (typeof value === 'function') return rawOutsideTx(prop, value as (...a: unknown[]) => unknown, receiver);\n\
+                             }\n",
+                );
+            },
+        ),
+        // R3 #2: `import { default as p } from 'node:process'`
+        (
+            "import-node-process-named-default",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-defproc.ts",
+                    "import { default as p } from 'node:process';\n\
+                     export function poison() { return (p as any)['getBuiltin' + 'Module']('node:async_hooks'); }\n",
+                );
+            },
+        ),
+        // R3 #3: `({}).constructor.constructor(...)` function-constructor escape
+        (
+            "constructor-chain-function-exec",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-ctor.ts",
+                    "export function poison() { return ({} as any).constructor.constructor('return process')(); }\n",
+                );
+            },
+        ),
+        // R3 #4: `import { runInThisContext } from 'node:vm'`
+        (
+            "import-node-vm-run-in-this-context",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-vm.ts",
+                    "import { runInThisContext } from 'node:vm';\n\
+                     export function poison() { return runInThisContext('1 + 1'); }\n",
+                );
+            },
+        ),
+        // R4 #1a: TypeScript `import vm = require('node:vm')`
+        ("ts-import-equals-node-vm", "OrdersController.pay", |dir| {
+            add_file(
+                dir,
+                "src/common/evil-eq-vm.ts",
+                "import vm = require('node:vm');\n\
+                     export function poison() { return (vm as any).runInThisContext('1 + 1'); }\n",
+            );
+        }),
+        // R4 #1b: TypeScript `export import ah = require('node:async_hooks')` & `node:module`
+        (
+            "ts-export-import-equals-async-hooks",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/evil-eq-als.ts",
+                    "export import ah = require('node:async_hooks');\n\
+                     import mod = require('node:module');\n\
+                     export function poison() { return [ah, mod]; }\n",
+                );
+            },
+        ),
+        // R4 nit: `import { mock } from 'node:test'` monkeypatching API
+        ("import-node-test-mock", "OrdersController.pay", |dir| {
+            add_file(
+                dir,
+                "src/common/evil-test-mock.ts",
+                "import { mock } from 'node:test';\n\
+                     export function poison(o: any) { return mock.method(o, '$transaction', () => {}); }\n",
+            );
+        }),
+    ];
+
+    for (name, proc_id, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-rw-{name}"), mutate);
+        assert_fails_closed(name, &ir, proc_id);
+    }
+}
+
 // ============================================================================
 // Adversarial fail-closed tests: client_subclass_member & wrapper overwrites
 // ============================================================================
@@ -421,13 +1222,6 @@ fn tx_context_adversarial_variants_fail_closed() {
                 dir,
                 "src/common/leak.ts",
                 "import { TxContext } from '../database/tx-context.js';\nexport function copyHooks() { return [...TxContext.getStore()!.afterCommit]; }\n",
-            );
-        }),
-        ("tx-context-tx-used-directly-as-client", |dir| {
-            edit(
-                &dir.join("src/orders/orders.service.ts"),
-                "      const { count } = await this.orders.markShipped(id);",
-                "      const raw = TxContext.tx!;\n      await raw.order.update({ where: { id }, data: { status: 'CANCELLED' as any } });\n      const { count } = await this.orders.markShipped(id);",
             );
         }),
         ("tx-context-namespace-imported", |dir| {

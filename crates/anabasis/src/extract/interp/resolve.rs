@@ -12,6 +12,14 @@ use super::super::{Extractor, Frame};
 use super::{prop_name, strip_parens};
 use crate::project::{Export, FileId, ImportName};
 
+#[derive(Clone, Copy)]
+enum ExportLookup {
+    Found(FileId, SymbolId),
+    Absent,
+    ExternalOnly,
+    AmbiguousOrUnknown,
+}
+
 impl<'p, 'a> Extractor<'p, 'a> {
     /// The project file and symbol that declare what `id` names, following
     /// imports; `None` for anything from a package.
@@ -39,7 +47,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         id: &IdentifierReference<'a>,
     ) -> Option<(FileId, SymbolId)> {
         let symbol = self.symbol_of(file, id)?;
-        self.declaration_in(file, symbol, 0, true)
+        if let Some(&cached) = self.decl_barrel_cache.borrow().get(&(file, symbol)) {
+            return cached;
+        }
+        let res = self.declaration_in(file, symbol, 0, true);
+        self.decl_barrel_cache
+            .borrow_mut()
+            .insert((file, symbol), res);
+        res
     }
     fn declaration_in(
         &self,
@@ -65,52 +80,86 @@ impl<'p, 'a> Extractor<'p, 'a> {
         depth: u32,
         stars: bool,
     ) -> Option<(FileId, SymbolId)> {
-        if depth > 16 {
-            return None;
-        }
-        match self.p.files[file].exports.get(name) {
-            Some(Export::Local(symbol)) => self.declaration_in(file, *symbol, depth + 1, stars),
-            Some(Export::From { specifier, name }) => {
-                let target = self.p.resolve(file, specifier)?;
-                let name = import_key(name)?;
-                self.exported_declaration(target, name, depth + 1, stars)
-            }
-            // Through `export *`: every star the file has must resolve, and
-            // each either surely lacks the name or gives one binding for
-            // it; one that cannot be followed (a package, a namespace, an
-            // `export ... from` a package) may be what the name is, so
-            // nothing is (review round 2).
-            None if stars && name != "default" => {
-                let mut found: Vec<(FileId, SymbolId)> = Vec::new();
-                for specifier in &self.p.files[file].star_exports {
-                    let target = self.p.resolve(file, specifier)?;
-                    if self.surely_lacks(target, name, depth + 1) {
-                        continue;
-                    }
-                    let d = self.exported_declaration(target, name, depth + 1, stars)?;
-                    if !found.contains(&d) {
-                        found.push(d);
-                    }
-                }
-                match found.as_slice() {
-                    [one] => Some(*one),
-                    _ => None,
-                }
-            }
-            None => None,
+        match self.lookup_export(file, name, depth, stars) {
+            ExportLookup::Found(f, s) => Some((f, s)),
+            ExportLookup::Absent
+            | ExportLookup::ExternalOnly
+            | ExportLookup::AmbiguousOrUnknown => None,
         }
     }
-    /// Whether module `file` exports no `name`: not itself, and through
-    /// none of its `export *` (each resolving to a project file).
-    fn surely_lacks(&self, file: FileId, name: &str, depth: u32) -> bool {
-        let source = &self.p.files[file];
-        depth <= 16
-            && !source.exports.contains_key(name)
-            && source.star_exports.iter().all(|s| {
-                self.p
-                    .resolve(file, s)
-                    .is_some_and(|t| self.surely_lacks(t, name, depth + 1))
-            })
+    fn lookup_export(&self, file: FileId, name: &str, depth: u32, stars: bool) -> ExportLookup {
+        if depth > 16 {
+            return ExportLookup::AmbiguousOrUnknown;
+        }
+        match self.p.files[file].exports.get(name) {
+            Some(Export::Local(symbol)) => {
+                match self.declaration_in(file, *symbol, depth + 1, stars) {
+                    Some((f, s)) => ExportLookup::Found(f, s),
+                    None => ExportLookup::AmbiguousOrUnknown,
+                }
+            }
+            Some(Export::From { specifier, name }) => {
+                let Some(target) = self.p.resolve(file, specifier) else {
+                    return ExportLookup::AmbiguousOrUnknown;
+                };
+                let Some(name) = import_key(name) else {
+                    return ExportLookup::AmbiguousOrUnknown;
+                };
+                match self.lookup_export(target, name, depth + 1, stars) {
+                    ExportLookup::Found(f, s) => ExportLookup::Found(f, s),
+                    _ => ExportLookup::AmbiguousOrUnknown,
+                }
+            }
+            // Through `export *`: walk in source order. Any unresolvable package
+            // star BEFORE a local match could shadow the name under CJS
+            // `__exportStar` (and may be where the name lives), so fail closed.
+            // Once a local `export *` has provided the name, a LATER pure
+            // external package star cannot shadow it in ESM (ambiguous link
+            // error) or in TypeScript/SWC/esbuild CJS (`__exportStar` skips
+            // existing own properties; note Babel `loose`/`constantReexports`
+            // overwrite-last emitters are outside this assumption). Any explicit
+            // non-local export, namespace re-export, conflicting local binding,
+            // or depth overflow always fails closed.
+            None if stars && name != "default" => {
+                let mut found: Option<(FileId, SymbolId)> = None;
+                let mut saw_external_before = false;
+                for specifier in &self.p.files[file].star_exports {
+                    let Some(target) = self.p.resolve(file, specifier) else {
+                        if found.is_none() {
+                            saw_external_before = true;
+                        }
+                        continue;
+                    };
+                    match self.lookup_export(target, name, depth + 1, stars) {
+                        ExportLookup::Absent => {}
+                        ExportLookup::ExternalOnly => {
+                            if found.is_none() {
+                                saw_external_before = true;
+                            }
+                        }
+                        ExportLookup::Found(f, s) => {
+                            if saw_external_before {
+                                return ExportLookup::AmbiguousOrUnknown;
+                            }
+                            match found {
+                                None => found = Some((f, s)),
+                                Some(prev) if prev == (f, s) => {}
+                                Some(_) => return ExportLookup::AmbiguousOrUnknown,
+                            }
+                        }
+                        ExportLookup::AmbiguousOrUnknown => {
+                            return ExportLookup::AmbiguousOrUnknown;
+                        }
+                    }
+                }
+                match found {
+                    Some((f, s)) => ExportLookup::Found(f, s),
+                    None if saw_external_before => ExportLookup::ExternalOnly,
+                    None => ExportLookup::Absent,
+                }
+            }
+            None => ExportLookup::Absent,
+        }
     }
     /// The name an identifier was imported under, if it is an import that
     /// does not resolve to a project file.

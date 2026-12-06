@@ -101,6 +101,10 @@ pub(crate) struct WriteSet<'a> {
     methods: HashSet<String>,
     /// A class/object method whose name is computed.
     dynamic_method: bool,
+    /// Whether the whole-project global/reflection tamper audit tripped
+    /// (`eval`/`Function`/`with`, `globalThis`/`Object`/`Reflect`/`Symbol`
+    /// aliasing, `.constructor` escape, etc.).
+    pub symbol_tampered: bool,
 }
 
 impl<'a> WriteSet<'a> {
@@ -120,6 +124,7 @@ impl<'a> WriteSet<'a> {
             }
         }
         let symbol_tampered = symbol_global_may_be_tampered(p, &file_eval);
+        set.symbol_tampered = symbol_tampered;
         for (file, source) in p.files.iter().enumerate() {
             collect_define_prop_keys(
                 p,
@@ -270,6 +275,22 @@ impl<'a> WriteSet<'a> {
     /// method among them.
     pub fn writes_dynamic(&self) -> bool {
         self.dynamic
+    }
+
+    /// Whether a concrete static write, field write, or accessor targets `prop`
+    /// (or any dynamic accessor exists), ignoring unrelated `writes.dynamic`.
+    pub fn writes_prop_or_accessor_static(&self, prop: &str) -> bool {
+        self.props.contains(prop)
+            || self.fields.contains(prop)
+            || self.accessors.contains(prop)
+            || self.dynamic_accessor
+    }
+
+    /// Whether a concrete static write or field write targets `prop` (or any
+    /// dynamic accessor exists), without rejecting an own static getter
+    /// declaration with that name.
+    pub fn writes_prop_or_field_static(&self, prop: &str) -> bool {
+        self.props.contains(prop) || self.fields.contains(prop) || self.dynamic_accessor
     }
 
     /// Whether reading a property with this name may run a getter.

@@ -19,7 +19,6 @@ use super::super::ops::{self, IOp};
 use super::super::value::{ClassRef, Func, FuncKind, Handle, Value};
 use super::super::{BindKind, Extractor, Frame};
 use super::call::func_params;
-use super::member::safe_ambient_proxy_span;
 use super::{chain_opaque, key_name, prop_name, strip_parens};
 use crate::adapter::table::TableAccess;
 use crate::ir::Isolation;
@@ -251,6 +250,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return false;
         };
         let owner_class_span = class_decl(&self.p.files[owner.0].semantic, owner.1).map(|c| c.span);
+        let run_keys = class_info.and_then(|info| {
+            info.helpers.values().find_map(|h| match h {
+                StoreHelperKind::Run { keys, .. } => keys.clone(),
+                _ => None,
+            })
+        });
+        let store_read_ok = |at: FileId, sem: &Semantic<'_>, call: NodeId, span: Span| {
+            let inside_owner =
+                at == owner.0 && owner_class_span.is_some_and(|s| s.contains_inclusive(span));
+            let inside_wrapper =
+                at == client_class.file && wrapper_spans.iter().any(|s| s.contains_inclusive(span));
+            if inside_owner || inside_wrapper {
+                return true;
+            }
+            match &run_keys {
+                Some((ck, qk)) => context_use_ok(sem, call, ck, qk, 0),
+                None => true,
+            }
+        };
         for (at, node) in refs {
             let sem = &self.p.files[at].semantic;
             let nodes = sem.nodes();
@@ -299,7 +317,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         return false;
                     }
                     let ok = match o.property.name.as_str() {
-                        "getStore" => c.arguments.is_empty(),
+                        "getStore" => {
+                            c.arguments.is_empty() && store_read_ok(at, sem, call, c.span)
+                        }
                         "run" => {
                             (at == owner.0
                                 && owner_class_span.is_some_and(|s| s.contains_inclusive(c.span)))
@@ -320,7 +340,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         return false;
                     };
                     match helper {
-                        StoreHelperKind::GetStore | StoreHelperKind::HasTransaction { .. } => {
+                        StoreHelperKind::GetStore => {
+                            let call = nodes.parent_id(member);
+                            let AstKind::CallExpression(c) = nodes.kind(call) else {
+                                return false;
+                            };
+                            if c.callee.span() != m.span
+                                || !c.arguments.is_empty()
+                                || !store_read_ok(at, sem, call, c.span)
+                            {
+                                return false;
+                            }
+                        }
+                        StoreHelperKind::HasTransaction { .. } => {
                             let call = nodes.parent_id(member);
                             let AstKind::CallExpression(c) = nodes.kind(call) else {
                                 return false;
@@ -468,6 +500,69 @@ impl<'p, 'a> Extractor<'p, 'a> {
             info.helpers.get(m.property.name.as_str()),
             Some(StoreHelperKind::HasTransaction { .. })
         ) && self.proxy_store_is_sound(owner, Some(&field), Some(&info), client_class)
+    }
+
+    /// Models reading a verified `GetClient` static getter on an
+    /// `AsyncLocalStorage` store helper class (e.g. `TxContext.tx`):
+    /// - inside the matching active ambient transaction -> `Handle::Tx(tx_id)`
+    /// - outside any transaction (and not summarizing) when the store class is
+    ///   verified sound (`proxy_store_is_sound` + `audit_runtime_base_imports`)
+    ///   -> `Value::Undefined`
+    /// - otherwise (inside a non-ambient `$transaction`, summarizing, another
+    ///   ambient store, or unverified store) -> `Value::Reaching` (fail closed).
+    pub(super) fn ambient_store_get_client(
+        &mut self,
+        class: ClassRef<'a>,
+        key: &str,
+    ) -> Option<Value<'a>> {
+        let class_sym = class.class.id.as_ref()?.symbol_id.get()?;
+        let field = self.find_store_field_name(class.file, class.class)?;
+        let info = self.classify_store_class(class.file, class_sym, class.class, &field)?;
+        let Some(StoreHelperKind::GetClient { client_key }) = info.helpers.get(key) else {
+            return None;
+        };
+        let store_unwritten = !self.writes.symbol_tampered
+            && !self.writes.writes_prop_or_accessor_static("getStore")
+            && !self.writes.writes_prop_or_accessor_static("run")
+            && !self.writes.writes_prop_or_field_static(key)
+            && !self.writes.writes_prop_or_field_static(client_key)
+            && self.audit_runtime_base_imports();
+        if !store_unwritten {
+            return Some(Value::Reaching(Rc::new(Vec::new())));
+        }
+        if let Some((store, tx_id)) = &self.ambient_ctx
+            && store.store.owner == (class.file, class_sym)
+            && store.store.field.as_deref() == Some(field.as_str())
+            && store.client_key.as_deref() == Some(client_key.as_str())
+        {
+            return Some(Value::Db(Handle::Tx(*tx_id)));
+        }
+        if self.ambient.is_none()
+            && self.txs.is_empty()
+            && self.summarizing.is_empty()
+            && self.pure == 0
+            && !self.p.config.transactions.ambient.is_empty()
+        {
+            let owner = (class.file, class_sym);
+            for i in 0..self.classes.all.len() {
+                let c = self.classes.all[i];
+                let name_matches = c.class.id.as_ref().is_some_and(|id| {
+                    self.p
+                        .config
+                        .transactions
+                        .ambient
+                        .iter()
+                        .any(|a| a == id.name.as_str())
+                });
+                if name_matches
+                    && self.extends_client(c)
+                    && self.proxy_store_is_sound(owner, Some(&field), Some(&info), c)
+                {
+                    return Some(Value::Undefined);
+                }
+            }
+        }
+        Some(Value::Reaching(Rc::new(Vec::new())))
     }
 
     /// Whether `<id>.<prop>` inside `client_class`'s constructor proxy is a
@@ -670,7 +765,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let snapshot_call_span = shape.snapshot_store_call_span;
         let owner = store.owner;
         let class_span = class_decl(&self.p.files[owner.0].semantic, owner.1).map(|c| c.span);
-        let wrapper_proxy_span = func.home.and_then(|c| safe_ambient_proxy_span(self, c));
         let run_helper_spans: Vec<Span> = class_info
             .as_ref()
             .map(|info| {
@@ -730,24 +824,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             continue;
                         }
                         StoreHelperKind::GetClient { .. } => {
-                            // `TxContext.tx` is a getter: allow only inside
-                            // `TxContext`, inside the ambient client's safe
-                            // constructor proxy, inside the wrapper's own join,
-                            // or as a pure boolean presence test (`!`, `!!`,
-                            // `if`, `Boolean(...)`, `!== undefined`, `!= null`).
-                            let inside_class = at == owner.0
-                                && class_span.is_some_and(|s| s.contains_inclusive(m.span));
-                            let inside_proxy = at == file
-                                && wrapper_proxy_span.is_some_and(|s| s.contains_inclusive(m.span));
-                            let in_join =
-                                at == file && shape.join_client_getter_spans.contains(&m.span);
-                            if !inside_class
-                                && !inside_proxy
-                                && !in_join
-                                && !is_boolean_presence_test(sem, member)
-                            {
-                                return None;
-                            }
+                            // `TxContext.tx` is modeled directly by `static_member`
+                            // via `ambient_store_get_client` (`Handle::Tx(tx)` inside
+                            // the active ambient tx, `Undefined` outside when verified
+                            // sound, `Reaching` otherwise). Mutation is already
+                            // rejected above (`is_member_mutated`).
                             continue;
                         }
                         StoreHelperKind::HasTransaction { .. } => {
@@ -2771,62 +2852,6 @@ fn is_member_mutated(sem: &Semantic<'_>, member_node: NodeId) -> bool {
             AstKind::UnaryExpression(u) => return u.operator == UnaryOperator::Delete,
             _ => return false,
         }
-    }
-}
-
-/// Whether a read of `TxContext.tx` at `member_node` is only used as a pure
-/// boolean presence test (`!TxContext.tx`, `!!TxContext.tx`, `if (TxContext.tx)`,
-/// `Boolean(TxContext.tx)`, `TxContext.tx !== undefined`, `TxContext.tx != null`).
-fn is_boolean_presence_test(sem: &Semantic<'_>, member_node: NodeId) -> bool {
-    let nodes = sem.nodes();
-    let mut cur = member_node;
-    let mut parent = nodes.parent_id(cur);
-    while matches!(
-        nodes.kind(parent),
-        AstKind::ParenthesizedExpression(_)
-            | AstKind::TSNonNullExpression(_)
-            | AstKind::ChainExpression(_)
-    ) {
-        cur = parent;
-        parent = nodes.parent_id(cur);
-    }
-    let span = nodes.kind(cur).span();
-    match nodes.kind(parent) {
-        AstKind::IfStatement(i) => i.test.span() == span,
-        AstKind::UnaryExpression(u) => u.operator == UnaryOperator::LogicalNot,
-        AstKind::BinaryExpression(b)
-            if matches!(
-                b.operator,
-                BinaryOperator::Equality
-                    | BinaryOperator::Inequality
-                    | BinaryOperator::StrictEquality
-                    | BinaryOperator::StrictInequality
-            ) =>
-        {
-            let other = if b.left.span() == span {
-                &b.right
-            } else {
-                &b.left
-            };
-            match strip_parens(other) {
-                Expression::NullLiteral(_) => true,
-                Expression::Identifier(id) => id.name == "undefined",
-                _ => false,
-            }
-        }
-        AstKind::CallExpression(c) if c.arguments.len() == 1 => {
-            matches!(
-                strip_parens(&c.callee),
-                Expression::Identifier(id)
-                    if id.name == "Boolean"
-                        && id
-                            .reference_id
-                            .get()
-                            .and_then(|r| sem.scoping().get_reference(r).symbol_id())
-                            .is_none()
-            )
-        }
-        _ => false,
     }
 }
 

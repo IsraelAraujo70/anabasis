@@ -78,6 +78,8 @@ impl<'a> ClassIndex<'a> {
     }
 }
 
+type DeclKey = (FileId, SymbolId);
+
 #[derive(Clone, Copy)]
 pub(crate) enum TaintEntry {
     Active(usize),
@@ -301,6 +303,11 @@ pub(crate) struct Extractor<'p, 'a> {
     /// The store of the open ambient transaction, with its id: inside it,
     /// `getStore()` on that store is the context the wrapper put there.
     pub ambient_ctx: Option<(interp::AmbientStore, u32)>,
+    /// Cached project-wide static soundness audit result for
+    /// `ambient_wrapper_method_unwritten`, keyed by `(class.key(), key)`.
+    pub ambient_static_audit_cache: HashMap<(usize, String), bool>,
+    /// Memoized `declaration_through_barrels` results by `(file, symbol)`.
+    pub decl_barrel_cache: std::cell::RefCell<HashMap<DeclKey, Option<DeclKey>>>,
     /// The transaction the last ambient wrapper body opened.
     pub ambient_opened: Option<u32>,
     /// What each hook queued on an ambient transaction's after-commit
@@ -992,6 +999,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ambient_body_depth: None,
             ambient_store: None,
             ambient_ctx: None,
+            ambient_static_audit_cache: HashMap::new(),
+            decl_barrel_cache: std::cell::RefCell::new(HashMap::new()),
             ambient_opened: None,
             after_commit: HashMap::new(),
             lost_queues: HashSet::new(),
