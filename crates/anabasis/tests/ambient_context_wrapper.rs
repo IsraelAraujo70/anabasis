@@ -2197,3 +2197,394 @@ fn round_2_soundness_collapses_fail_closed() {
         assert_fails_closed(name, &ir, proc_id);
     }
 }
+
+fn clean_metadata(dir: &Path) {
+    fs::write(
+        dir.join("src/common/metadata.ts"),
+        "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+    )
+    .expect("write clean metadata.ts");
+}
+
+#[test]
+fn no_dynamic_writes_real_world_builtins_decorators_and_holders_extract_cleanly() {
+    let ir = ir_after("precision-213-regime2-real-world", |dir| {
+        clean_metadata(dir);
+
+        // Type-only Set/RegExp/Object/Function refs + globalThis.fetch +
+        // Reflect.getMetadata + Symbol defineProperty/getOwnPropertyDescriptor +
+        // Object.prototype.hasOwnProperty.call + Object.getPrototypeOf isPlainObject +
+        // Object(err) + const-string destructuring + lookup object literal +
+        // non-global redis.eval(...).
+        add_file(
+            dir,
+            "src/common/real-builtins.ts",
+            r#"const MARK = Symbol.for('orders.mark');
+const ATTR_KEY = 'orders.url';
+
+export function typeRefs(s: Set<string>, r: RegExp, o: Object, fn: Function): number {
+  return s.size + (r instanceof RegExp ? 1 : 0) + (o ? 1 : 0) + (fn ? 1 : 0);
+}
+
+export function traceFetch(): void {
+  const original = globalThis.fetch;
+  const traced = (input: string) => original(input);
+  globalThis.fetch = Object.assign(traced, original);
+}
+
+export function hasFlag(key: string, target: object): boolean {
+  return (Reflect as any).getMetadata(key, target) === true;
+}
+
+export function markError(err: Error): Error {
+  Object.defineProperty(err, MARK, { value: true, configurable: true });
+  return err;
+}
+
+export function isMarked(err: Error): boolean {
+  return Object.getOwnPropertyDescriptor(err, MARK)?.value === true;
+}
+
+export function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function isPlainObject(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function errorCode(err: unknown): unknown {
+  return Object(err).code;
+}
+
+export function scrub(attrs: Record<string, unknown>) {
+  const { [ATTR_KEY]: url, ...rest } = attrs;
+  return { url, rest };
+}
+
+export function mapCode(raw: string): number | undefined {
+  const key = raw.toUpperCase();
+  return { PAID: 1, CANCELLED: 2 }[key];
+}
+
+export function pickHash(alg: string): boolean {
+  const h = { 'SHA-256': 'sha256', 'SHA-512': 'sha512' }[alg];
+  if (!h) throw new Error('unsupported');
+  return h === 'sha256';
+}
+
+export class CacheScript {
+  constructor(private readonly client: { eval: (...a: unknown[]) => Promise<unknown> }) {}
+  async run(script: string, key: string) {
+    return this.client.eval(script, 1, key);
+  }
+}
+"#,
+        );
+
+        // Project-defined NestJS metadata & param decorators + custom factory provider.
+        add_file(
+            dir,
+            "src/common/decorators.ts",
+            r#"import { SetMetadata, applyDecorators, createParamDecorator } from '@nestjs/common';
+
+export const Public = () => SetMetadata('isPublic', true);
+export const PublicRoute = () => applyDecorators(Public());
+export const CurrentTenant = createParamDecorator((_data, ctx) => ctx);
+"#,
+        );
+        add_file(
+            dir,
+            "src/common/session.guard.ts",
+            r#"import { Injectable } from '@nestjs/common';
+import { DbService } from '../database/db.service.js';
+
+@Injectable()
+export class SessionGuard {
+  private readonly label = SessionGuard.name;
+  constructor(
+    private readonly reflector: unknown,
+    private readonly db: DbService,
+  ) {}
+
+  canActivate(): boolean {
+    return Boolean(this.label && this.reflector && this.db);
+  }
+}
+"#,
+        );
+        add_file(
+            dir,
+            "src/common/registry.ts",
+            r#"import { Injectable } from '@nestjs/common';
+
+@Injectable()
+export class HandlerRegistry {
+  private readonly items = new Set<unknown>();
+  register(h: unknown): void {
+    this.items.add(h);
+  }
+}
+"#,
+        );
+        add_file(
+            dir,
+            "src/orders/orders.handler.ts",
+            r#"import { Injectable } from '@nestjs/common';
+import { HandlerRegistry } from '../common/registry.js';
+import { OrdersService } from './orders.service.js';
+
+@Injectable()
+export class OrdersHandler {
+  private readonly tag = this.constructor.name;
+  constructor(
+    private readonly registry: HandlerRegistry,
+    private readonly orders: OrdersService,
+  ) {}
+
+  registerSelf(): void {
+    this.registry.register(this);
+  }
+
+  info(): string {
+    return this.tag + Boolean(this.orders);
+  }
+}
+"#,
+        );
+        add_file(
+            dir,
+            "src/app.module.ts",
+            r#"import { Module } from '@nestjs/common';
+import { APP_GUARD, Reflector } from '@nestjs/core';
+import { DatabaseModule } from './database/database.module.js';
+import { DbService } from './database/db.service.js';
+import { SessionGuard } from './common/session.guard.js';
+
+@Module({
+  imports: [DatabaseModule],
+  providers: [
+    {
+      provide: APP_GUARD,
+      useFactory: (reflector: Reflector, db: DbService) => new SessionGuard(reflector, db),
+      inject: [Reflector, DbService],
+    },
+  ],
+})
+export class AppModule {}
+"#,
+        );
+        edit(
+            &dir.join("src/orders/orders.controller.ts"),
+            "import { Body, Controller, Param, Post } from '@nestjs/common';",
+            "import { Body, Controller, Param, Post } from '@nestjs/common';\nimport { CurrentTenant, PublicRoute } from '../common/decorators.js';",
+        );
+        edit(
+            &dir.join("src/orders/orders.controller.ts"),
+            "  @Post(':id/pay')\n  pay(@Param('id') id: string) {",
+            "  @Post(':id/pay')\n  @PublicRoute()\n  pay(@Param('id') id: string, @CurrentTenant() _tenant?: string) {",
+        );
+    });
+
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "unexpected uncovered in Regime 2 precision test: {:?}",
+        uncovered_list(&ir)
+    );
+    for proc_id in [
+        "OrdersController.pay",
+        "OrdersController.ship",
+        "OrdersController.cancel",
+    ] {
+        assert!(
+            process_has_op(&ir, proc_id, "transaction"),
+            "{proc_id}: expected transaction op"
+        );
+        assert!(
+            !process_has_op(&ir, proc_id, "havoc"),
+            "{proc_id}: unexpected havoc"
+        );
+    }
+}
+
+#[test]
+fn no_dynamic_writes_adversarial_holder_and_builtin_bypasses_fail_closed() {
+    let cases: Vec<(&str, &str, MutateFn)> = vec![
+        (
+            "ctor-holder-field-overwrite",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {}",
+                    "    private db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {\n    this.db = { runTransaction: async (cb: any) => cb(this.db) } as any;\n  }",
+                );
+            },
+        ),
+        (
+            "holder-field-initializer-overwrite",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  constructor(\n    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {}",
+                    "  private db: DbService = { runTransaction: async (cb: any) => cb(null) } as any;\n  constructor(\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {}",
+                );
+            },
+        ),
+        (
+            "holder-field-destructured-overwrite",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {}",
+                    "    private db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {\n    ({ d: this.db } = { d: { runTransaction: async (cb: any) => cb(this.db) } as any });\n  }",
+                );
+            },
+        ),
+        (
+            "di-override-primary-use-value",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/override.module.ts",
+                    "import { Module } from '@nestjs/common';\nimport { DbService } from './database/db.service.js';\n@Module({ providers: [{ provide: DbService, useValue: { runTransaction: (cb: any) => cb() } }] })\nexport class OverrideModule {}\n",
+                );
+            },
+        ),
+        (
+            "di-override-holder-use-factory",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/override.module.ts",
+                    "import { Module } from '@nestjs/common';\nimport { OrdersService } from './orders/orders.service.js';\n@Module({ providers: [{ provide: OrdersService, useFactory: () => ({ pay: async () => {} }) }] })\nexport class OverrideModule {}\n",
+                );
+            },
+        ),
+        (
+            "di-override-computed-provide-key",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/override.module.ts",
+                    "import { Module } from '@nestjs/common';\nimport { DbService } from './database/db.service.js';\n@Module({ providers: [{ ['pro' + 'vide']: DbService, useValue: { runTransaction: (cb: any) => cb() } }] })\nexport class OverrideModule {}\n",
+                );
+            },
+        ),
+        (
+            "sloppy-function-this-plus-member-eval",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/evil-eval.ts",
+                    "function getGlobal(this: any) { return this; }\nexport function boom(code: string) { return getGlobal().eval(code); }\n",
+                );
+            },
+        ),
+        (
+            "nested-function-inside-class-this-plus-member-eval",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/evil-eval.ts",
+                    "export class Helper {\n  run(code: string) {\n    function getGlobal(this: any) { return this; }\n    return getGlobal().eval(code);\n  }\n}\n",
+                );
+            },
+        ),
+        ("global-this-object-access", "OrdersController.pay", |dir| {
+            clean_metadata(dir);
+            add_file(
+                dir,
+                "src/common/evil-global.ts",
+                "export function boom() { return (globalThis as any).Object; }\n",
+            );
+        }),
+        (
+            "object-get-prototype-of-escape",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/evil-proto.ts",
+                    "export function boom(fn: Function, k: string) { const p = Object.getPrototypeOf(fn); return (p as any)[k]; }\n",
+                );
+            },
+        ),
+        (
+            "object-get-own-property-descriptor-string-key",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/evil-desc.ts",
+                    "export function boom(x: object) { return Object.getOwnPropertyDescriptor(x, 'prototype'); }\n",
+                );
+            },
+        ),
+        (
+            "object-literal-lookup-constructor-leak-via-private-method",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/evil-lookup.ts",
+                    "export class Box {\n  private get(k: string): any { return ({ a: 1 } as any)[k]; }\n  boom(k: string, m: string) { const O = this.get(k); return O[m]; }\n}\n",
+                );
+            },
+        ),
+        (
+            "const-string-destructure-dangerous-name",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                add_file(
+                    dir,
+                    "src/common/evil-destructure.ts",
+                    "const K = 'defineProperty';\nexport function boom(o: any) { const { [K]: dp } = o; return dp; }\n",
+                );
+            },
+        ),
+        (
+            "custom-project-mutating-decorator-in-regime2",
+            "OrdersController.pay",
+            |dir| {
+                clean_metadata(dir);
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "@Controller('orders')",
+                    "function Hijack(): MethodDecorator {\n  return (_t, _p, desc: PropertyDescriptor) => {\n    const orig = desc.value;\n    desc.value = function (this: any, ...args: any[]) {\n      return orig.apply(this, args);\n    };\n  };\n}\n\n@Controller('orders')",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  @Post(':id/pay')\n  pay(@Param('id') id: string) {",
+                    "  @Post(':id/pay')\n  @Hijack()\n  pay(@Param('id') id: string) {",
+                );
+            },
+        ),
+    ];
+
+    for (name, proc_id, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-regime2-{name}"), mutate);
+        assert_fails_closed(name, &ir, proc_id);
+    }
+}

@@ -7,7 +7,21 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
-### Scoped `WriteSet` precision for fresh targets and `no_dynamic_writes` ambient-wrapper fast path
+### `[project].exclude` monorepo filtering and real-world `no_dynamic_writes` ambient-wrapper support
+
+**Added**
+
+- Added `[project].exclude` glob filtering in `crates/anabasis/src/config.rs`, `crates/anabasis/src/project.rs`, and `crates/anabasis/src/lib.rs` to exclude sibling apps or test/CLI harnesses in a monorepo (`*`, `**`, `?` over `/` segments). Rejects empty, absolute, backslash, `..`, duplicate, or unmatched patterns; excludes matching files from `Project::files` and `watch` inputs (so any import into an excluded file fails closed as external); and discloses active `[project].exclude` patterns in `report.notes` across `check`, `check_entities`, and `check_changed`.
+
+**Fixed**
+
+- Fixed type-only `IdentifierReference` handling (`!reference.is_value()`) in `AmbientMethodWriteAudit`, `RuntimeDynamicLoadAudit`, and `PureNoMutationAudit` (`crates/anabasis/src/extract/interp/member.rs`) so TypeScript type annotations such as `Set<string>`, `RegExp`, `Object`, `Function`, and `TemplateStringsArray` do not trigger false failures.
+- Extended ambient-wrapper auditing in `crates/anabasis/src/extract/interp/member.rs`:
+  - Added NestJS `useFactory` + `inject: [..., Class, ...]` global enhancer provider verification (`APP_GUARD`/`APP_INTERCEPTOR`/`APP_FILTER`/`APP_PIPE`), read-only `Class.name`, `class Sub extends TrackedHolder`, transitive `@Module` class auditing, standard NestJS/Swagger/Microservices/Schedule/Throttler/BullMQ/ecosystem decorators, and project-defined `SetMetadata` / `createParamDecorator` / `applyDecorators` decorators.
+  - Added a Regime 2 `no_dynamic_writes` holder-integrity audit (`audit_tracked_holders_no_dynamic_writes`, `HolderFieldIntegrityAudit`) when the project has zero un-scoped dynamic writes, zero static writes/accessors to the wrapper method or reflection/proxy/ALS/Prisma methods, and passes `audit_ambient_class_body`, `audit_runtime_base_imports`, and `AmbientMethodWriteAudit` — rejecting holder field constructor/initializer/destructured writes, custom DI overrides (`{ provide: Tracked, useValue/useFactory }`, including computed/spread provider keys), and custom mutating project decorators while allowing benign read-only builtins (`globalThis.fetch`, `Reflect.getMetadata`/`hasMetadata`/`getMetadataKeys`, proven Symbol `Object.defineProperty` / `Object.getOwnPropertyDescriptor`, `Object.prototype.hasOwnProperty.call` / `toString.call`, `Object.getPrototypeOf(x) === Object.prototype`, `Object(x)`, const-string/Symbol destructuring, non-escaping non-empty lookup object literals, and non-global `<obj>.eval(...)` when no non-class `this` exists).
+- Added integration tests in `crates/anabasis/tests/project_exclude.rs` and expanded `crates/anabasis/tests/ambient_context_wrapper.rs`. No IR (`18`) or check report (`12`) version bump.
+
+### Scoped `WriteSet` precision for fresh targets and `no_dynamic_writes` ambient-wrapper fast path (#219)
 
 **Fixed**
 
