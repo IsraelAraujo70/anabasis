@@ -7,7 +7,18 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
-### Real-world ambient wrapper, `TxContext.tx`, barrel re-exports, and NestJS mixin hardening
+### Scoped `WriteSet` precision for fresh targets and `no_dynamic_writes` ambient-wrapper fast path
+
+**Fixed**
+
+- Tightened `crates/anabasis/src/extract/writes.rs` to avoid false `WriteSet.dynamic` / `WriteSet.any_field` triggers on provably fresh or read-only real-world write patterns while preserving soundness:
+  - Classified fresh function/arrow expressions, `structuredClone(...)` (when `!symbol_tampered`), object-rest destructuring bindings (`const { a, ...rest } = obj`), non-exported reassigned `let` bindings initialized/written only with `FreshPlain` or `null`/`undefined`, non-exported same-file helper parameters passed exclusively `FreshPlain` arguments, plain-parent subclasses returning fresh `this`, and `Object.assign(fresh, ...spreads)` as `TargetKind::FreshPlain` / `TargetKind::FreshClass` (while keeping configured `[transactions].ambient` classes out of `resolve_safe_class`).
+  - Resolved unmutated `const` string-literal computed keys (`static_key_name_with_sem`), scoped read-only `this` arguments passed to resolved helpers (`is_read_only_this_call`), scoped verified read-only `new Proxy(this, { get })` in configured ambient client subclass constructors to `this_any` on that class (preserving `SafeProxyGetAudit`), and extended safe non-exported literal/enum key arrays (`Object.values(SafeEnum)`, `array_binding_refs_read_only`, `enum_binding_is_read_only_across_project`, blocking write/length/3rd-arg callback/namespace escapes).
+  - Hardened `symbol_global_may_be_tampered` to also watch `Proxy`, `Function`, `eval`, `structuredClone`, `Array`, `Buffer`, `Set`, and `RegExp`, and checked enum member names against `Object.prototype` keys to guard numeric TS enum reverse mappings.
+- Added a sound `no_dynamic_writes` path in `ambient_wrapper_method_unwritten_static` (`crates/anabasis/src/extract/interp/member.rs`) that always runs the full transitive holder closure (`collect_tracked_holders`), `safe_ambient_class_ref`, `is_safe_module_class_ref`, `audit_runtime_base_imports`, `audit_ambient_instances_in_file`, `HolderClassAudit`, and `AmbientMethodWriteAudit` (enforcing all reflection, `Reflect`, global-root, prototype, `.constructor`, and blocked-receiver checks), relaxing only benign `Object` (`getOwnPropertyNames`, `create(null)`, already-audited `assign`) and `instanceof Set`/`RegExp` checks (still rejecting `Set`/`RegExp` aliasing) when `!writes_dynamic`, `!writes_field(key)`, `!accessor(key)`, `!symbol_tampered`, no `this_fields` write on `key`, and no writes/accessors to runtime/proxy/ALS/Prisma/Set/RegExp methods or global constructors exist; extended `RuntimeDynamicLoadAudit` to reject `eval`/`Function`/`with`, and allowed `.resolve(...)`-only `createRequire` imports from `node:module` that never invoke `require(...)`.
+- Added precision and adversarial fail-closed tests in `crates/anabasis/tests/writes_precision_and_soundness.rs`. No IR (`18`) or check report (`12`) version bump.
+
+### Real-world ambient wrapper, `TxContext.tx`, barrel re-exports, and NestJS mixin hardening (#218)
 
 **Fixed**
 

@@ -163,6 +163,8 @@ impl<'a> WriteSet<'a> {
                 classes_with_unsafe_subclass: &classes_with_unsafe_subclass,
                 class: None,
                 ordinary_class: None,
+                ambient_client_class: None,
+                in_ambient_ctor: None,
                 this_at: None,
                 this_in_class_method: false,
                 in_static_init: false,
@@ -414,10 +416,15 @@ struct Finder<'p, 's, 'w, 'a> {
     /// Project classes that have a direct or transitive unsafe subclass
     /// (returning constructor, custom decorator, etc.).
     classes_with_unsafe_subclass: &'s HashSet<usize>,
-    /// The class being walked, when it extends nothing (construction-time `this`).
+    /// The class being walked, when it extends nothing (or a safe plain class).
     class: Option<usize>,
     /// The class being walked, when eligible for ordinary-method `this` scoping.
     ordinary_class: Option<usize>,
+    /// The class being walked, when it is a configured `[transactions] ambient`
+    /// client subclass whose constructor may return a read-only `new Proxy(this, { get })`.
+    ambient_client_class: Option<usize>,
+    /// Non-`None` while walking the constructor body of `ambient_client_class`.
+    in_ambient_ctor: Option<usize>,
     /// The class `this` is the instance being built of (or the class
     /// itself, in a static block) where the walk is; `None` anywhere else.
     this_at: Option<usize>,
@@ -471,7 +478,9 @@ impl Finder<'_, '_, '_, '_> {
                 TargetKind::FreshClass(class) => {
                     self.classes.insert(class);
                 }
-                TargetKind::Any => self.set.dynamic = true,
+                TargetKind::Any => {
+                    self.set.dynamic = true;
+                }
             },
         }
     }
@@ -587,7 +596,9 @@ impl Finder<'_, '_, '_, '_> {
                     } else {
                         self.this_in_doubt(Doubt::Write);
                     }
-                } else if let Some(prop) = static_key_name(&c.expression) {
+                } else if let Some(prop) =
+                    static_key_name_with_sem(self.sem, self.file_eval[self.file], &c.expression)
+                {
                     self.static_property_of(&c.object, prop);
                 } else {
                     self.any_property_of(&c.object);
@@ -679,7 +690,9 @@ impl Finder<'_, '_, '_, '_> {
                     TargetKind::FreshPlain
                 }
             }
-            Expression::ArrayExpression(_) => TargetKind::FreshPlain,
+            Expression::ArrayExpression(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::FunctionExpression(_) => TargetKind::FreshPlain,
             Expression::NewExpression(n) => {
                 if is_fresh_builtin_new(self.sem, n) {
                     TargetKind::FreshPlain
@@ -772,6 +785,15 @@ impl Finder<'_, '_, '_, '_> {
         if is_unshadowed_global(self.sem, callee, "Array") {
             return TargetKind::FreshPlain;
         }
+        // `structuredClone(...)` allocates a fresh deep clone with no shared
+        // references to existing DB rows, inputs, or class instances.
+        if !self.symbol_tampered
+            && c.arguments.len() == 1
+            && !matches!(c.arguments[0], Argument::SpreadElement(_))
+            && is_unshadowed_global(self.sem, callee, "structuredClone")
+        {
+            return TargetKind::FreshPlain;
+        }
         if let Expression::StaticMemberExpression(m) = callee {
             let prop = m.property.name.as_str();
             if is_unshadowed_global(self.sem, &m.object, "Array") && matches!(prop, "from" | "of") {
@@ -790,10 +812,6 @@ impl Finder<'_, '_, '_, '_> {
                     return TargetKind::FreshPlain;
                 }
                 if prop == "assign"
-                    && !c
-                        .arguments
-                        .iter()
-                        .any(|a| matches!(a, Argument::SpreadElement(_)))
                     && let Some(first) = c.arguments.first().and_then(Argument::as_expression)
                 {
                     return self.classify_target(first, depth + 1);
@@ -845,9 +863,29 @@ impl Finder<'_, '_, '_, '_> {
         if scoping.symbol_redeclarations(symbol).len() > 1 {
             return TargetKind::Any;
         }
-        let AstKind::VariableDeclarator(d) = self.sem.symbol_declaration(symbol).kind() else {
+        let decl_node = self.sem.symbol_declaration(symbol);
+        match decl_node.kind() {
+            // Parameter of a non-exported same-file function whose every call
+            // site passes a `FreshPlain` argument at this position, or an
+            // object-rest destructuring parameter (`function f({ a, ...rest })`).
+            AstKind::FormalParameter(fp) if !scoping.symbol_is_mutated(symbol) => {
+                if is_object_pattern_rest_binding(&fp.pattern, symbol)
+                    || self.is_fresh_plain_local_fn_param(decl_node.id(), depth)
+                {
+                    return TargetKind::FreshPlain;
+                }
+                return TargetKind::Any;
+            }
+            _ => {}
+        }
+        let AstKind::VariableDeclarator(d) = decl_node.kind() else {
             return TargetKind::Any;
         };
+        // `const { a, ...rest } = obj`: object-rest destructuring always
+        // allocates a brand-new ordinary object (`CopyDataProperties`).
+        if !scoping.symbol_is_mutated(symbol) && is_object_pattern_rest_binding(&d.id, symbol) {
+            return TargetKind::FreshPlain;
+        }
         if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
             return TargetKind::Any;
         }
@@ -857,11 +895,19 @@ impl Finder<'_, '_, '_, '_> {
                 .as_ref()
                 .map_or(TargetKind::Any, |i| self.classify_target(i, depth + 1));
         }
-        // A reassigned `let` binding is still `FreshPlain` if its initializer
-        // (when present) and every write to it are plain `=` assignments of
-        // `FreshPlain` values.
+        // A non-exported reassigned `let` binding is still `FreshPlain` if its
+        // initializer (when present) and every write to it are `=` / `??=`
+        // assignments of `FreshPlain` or `null`/`undefined` (writing onto
+        // `null`/`undefined` throws `TypeError` and mutates nothing).
+        if is_exported_symbol(self.p, self.file, symbol) {
+            return TargetKind::Any;
+        }
+        let is_fresh_or_nullish = |e: &Expression<'_>| {
+            self.classify_target(e, depth + 1) == TargetKind::FreshPlain
+                || is_null_or_undefined_expr(self.sem, e)
+        };
         if let Some(init) = &d.init
-            && self.classify_target(init, depth + 1) != TargetKind::FreshPlain
+            && !is_fresh_or_nullish(init)
         {
             return TargetKind::Any;
         }
@@ -876,14 +922,281 @@ impl Finder<'_, '_, '_, '_> {
             let AstKind::AssignmentExpression(a) = nodes.kind(parent) else {
                 return TargetKind::Any;
             };
-            if a.operator != AssignmentOperator::Assign
-                || a.left.span() != span
-                || self.classify_target(&a.right, depth + 1) != TargetKind::FreshPlain
+            if !matches!(
+                a.operator,
+                AssignmentOperator::Assign | AssignmentOperator::LogicalNullish
+            ) || a.left.span() != span
+                || !is_fresh_or_nullish(&a.right)
             {
                 return TargetKind::Any;
             }
         }
         TargetKind::FreshPlain
+    }
+
+    /// Whether `param_node` is a formal parameter of a non-exported, unmutated
+    /// same-file `Function` declaration whose every reference is a direct call
+    /// passing a `FreshPlain` argument at this parameter's position (e.g.
+    /// `fillBuffer(buf: Buffer, ...)` called only with fresh `Buffer`s).
+    fn is_fresh_plain_local_fn_param(&self, param_node: NodeId, depth: u32) -> bool {
+        if self.file_eval[self.file] || depth > 4 {
+            return false;
+        }
+        let nodes = self.sem.nodes();
+        let params_id = nodes.parent_id(param_node);
+        let AstKind::FormalParameters(params) = nodes.kind(params_id) else {
+            return false;
+        };
+        let param_span = nodes.kind(param_node).span();
+        let Some(param_idx) = params.items.iter().position(|p| p.span == param_span) else {
+            return false;
+        };
+        if params.items[param_idx].initializer.is_some() {
+            return false;
+        }
+        let fn_id = nodes.parent_id(params_id);
+        let AstKind::Function(f) = nodes.kind(fn_id) else {
+            return false;
+        };
+        let Some(fn_sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+            return false;
+        };
+        let scoping = self.sem.scoping();
+        if scoping.symbol_is_mutated(fn_sym)
+            || scoping.symbol_redeclarations(fn_sym).len() > 1
+            || is_exported_symbol(self.p, self.file, fn_sym)
+        {
+            return false;
+        }
+        let mut saw_call = false;
+        for r in scoping.get_resolved_references(fn_sym) {
+            if !r.is_value() {
+                continue;
+            }
+            let (cur, parent) = skip_transparent_up(self.sem, r.node_id());
+            let cur_span = nodes.kind(cur).span();
+            let AstKind::CallExpression(call) = nodes.kind(parent) else {
+                return false;
+            };
+            if call.callee.span() != cur_span
+                || call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)))
+            {
+                return false;
+            }
+            let Some(arg) = call
+                .arguments
+                .get(param_idx)
+                .and_then(Argument::as_expression)
+            else {
+                return false;
+            };
+            if self.classify_target(arg, depth + 1) != TargetKind::FreshPlain {
+                return false;
+            }
+            saw_call = true;
+        }
+        saw_call
+    }
+
+    /// Whether `param_node` is a formal parameter of a `private` class method
+    /// whose every `this.<method>(...)` call in the enclosing class passes an
+    /// owned object with `path` holding a `FreshPlain` slot, and no reference to
+    /// `param_sym` inside the method overwrites or escapes `path`.
+    fn is_owned_private_method_param_member(
+        &self,
+        param_node: NodeId,
+        param_sym: SymbolId,
+        path: &[String],
+        depth: u32,
+    ) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        let nodes = self.sem.nodes();
+        let params_id = nodes.parent_id(param_node);
+        let AstKind::FormalParameters(params) = nodes.kind(params_id) else {
+            return false;
+        };
+        let param_span = nodes.kind(param_node).span();
+        let Some(param_idx) = params.items.iter().position(|p| p.span == param_span) else {
+            return false;
+        };
+        if params.items[param_idx].initializer.is_some() {
+            return false;
+        }
+        let fn_id = nodes.parent_id(params_id);
+        let method_id = nodes.parent_id(fn_id);
+        let AstKind::MethodDefinition(m) = nodes.kind(method_id) else {
+            return false;
+        };
+        if m.r#static
+            || m.kind != MethodDefinitionKind::Method
+            || m.accessibility != Some(oxc_ast::ast::TSAccessibility::Private)
+        {
+            return false;
+        }
+        let Some(method_name) = m.key.static_name() else {
+            return false;
+        };
+        let Some(method_name) = method_name.as_str() else {
+            return false;
+        };
+        let body_id = nodes.parent_id(method_id);
+        let class_id = nodes.parent_id(body_id);
+        let AstKind::Class(cls) = nodes.kind(class_id) else {
+            return false;
+        };
+        // First ensure `param_sym` itself is never mutated/escaped inside the method.
+        let scoping = self.sem.scoping();
+        if !scoping.get_resolved_references(param_sym).all(|r| {
+            !r.is_write() && self.check_owned_static_ref(r.node_id(), path, false, depth + 1)
+        }) {
+            return false;
+        }
+        let Some((last, prefix)) = path.split_last() else {
+            return false;
+        };
+        if !prefix.is_empty() {
+            return false;
+        }
+        // Check that `method_name` is never referenced outside direct `this.<method>(...)`
+        // calls inside `cls` (and never read on any non-`this` object anywhere in the file),
+        // and that every call passes an argument whose `last` slot is owned `FreshPlain`.
+        struct PrivateCallFinder<'f, 'p, 'a, 's, 'w> {
+            finder: &'f Finder<'p, 'a, 's, 'w>,
+            method_name: &'f str,
+            last_prop: &'f str,
+            class_span: Span,
+            arg_idx: usize,
+            depth: u32,
+            call_count: usize,
+            member_count: usize,
+            unsafe_ref: bool,
+        }
+        impl<'a> Visit<'a> for PrivateCallFinder<'_, '_, 'a, '_, '_> {
+            fn visit_static_member_expression(
+                &mut self,
+                it: &oxc_ast::ast::StaticMemberExpression<'a>,
+            ) {
+                if it.property.name == self.method_name {
+                    if !self.class_span.contains_inclusive(it.span)
+                        || !matches!(
+                            it.object.get_inner_expression(),
+                            Expression::ThisExpression(_)
+                        )
+                    {
+                        self.unsafe_ref = true;
+                        return;
+                    }
+                    self.member_count += 1;
+                }
+                walk::walk_static_member_expression(self, it);
+            }
+            fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+                if let Expression::StaticMemberExpression(m) = it.callee.get_inner_expression()
+                    && m.property.name == self.method_name
+                    && self.class_span.contains_inclusive(m.span)
+                    && matches!(
+                        m.object.get_inner_expression(),
+                        Expression::ThisExpression(_)
+                    )
+                {
+                    if it
+                        .arguments
+                        .iter()
+                        .any(|a| matches!(a, Argument::SpreadElement(_)))
+                    {
+                        self.unsafe_ref = true;
+                        return;
+                    }
+                    let ok = it
+                        .arguments
+                        .get(self.arg_idx)
+                        .and_then(Argument::as_expression)
+                        .is_some_and(|arg_expr| {
+                            self.finder.is_owned_static_member(
+                                arg_expr,
+                                self.last_prop,
+                                self.depth + 1,
+                            )
+                        });
+                    if !ok {
+                        self.unsafe_ref = true;
+                        return;
+                    }
+                    self.call_count += 1;
+                }
+                walk::walk_call_expression(self, it);
+            }
+        }
+        let mut cf = PrivateCallFinder {
+            finder: self,
+            method_name,
+            last_prop: last,
+            class_span: cls.span,
+            arg_idx: param_idx,
+            depth,
+            call_count: 0,
+            member_count: 0,
+            unsafe_ref: false,
+        };
+        cf.visit_program(self.p.files[self.file].program);
+        !cf.unsafe_ref && cf.call_count > 0 && cf.member_count == cf.call_count
+    }
+
+    fn private_method_keeps_param_path_owned(
+        &self,
+        call_arg_node: NodeId,
+        method_name: &str,
+        arg_idx: usize,
+        path: &[String],
+        depth: u32,
+    ) -> bool {
+        let nodes = self.sem.nodes();
+        let Some(cls) = nodes.ancestors(call_arg_node).find_map(|a| match a.kind() {
+            AstKind::Class(c) => Some(c),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(m) = cls.body.body.iter().find_map(|el| match el {
+            ClassElement::MethodDefinition(m)
+                if !m.r#static
+                    && m.kind == MethodDefinitionKind::Method
+                    && m.accessibility == Some(oxc_ast::ast::TSAccessibility::Private)
+                    && m.key
+                        .static_name()
+                        .is_some_and(|n| n.as_str() == Some(method_name)) =>
+            {
+                Some(m)
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(param) = m.value.params.items.get(arg_idx) else {
+            return false;
+        };
+        if param.initializer.is_some() {
+            return false;
+        }
+        let Some(p_sym) = param
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        let scoping = self.sem.scoping();
+        if scoping.symbol_is_mutated(p_sym) || scoping.symbol_redeclarations(p_sym).len() > 1 {
+            return false;
+        }
+        scoping.get_resolved_references(p_sym).all(|r| {
+            !r.is_write() && self.check_owned_static_ref(r.node_id(), path, false, depth + 1)
+        })
     }
 
     /// Resolve `callee` (an identifier) to a safe project class whose `new C(...)`
@@ -942,6 +1255,9 @@ impl Finder<'_, '_, '_, '_> {
             return false;
         }
         let decl_node = self.sem.symbol_declaration(symbol);
+        if matches!(decl_node.kind(), AstKind::FormalParameter(_)) {
+            return self.is_owned_private_method_param_member(decl_node.id(), symbol, &path, depth);
+        }
         let AstKind::VariableDeclarator(d) = decl_node.kind() else {
             return false;
         };
@@ -1017,6 +1333,33 @@ impl Finder<'_, '_, '_, '_> {
             return true;
         }
         if allow_return && is_direct_return_use(self.sem, cur, parent) {
+            return true;
+        }
+        // Passing an owned object into a `private` method on `this` (`this.recordAction(state, ...)`)
+        // keeps `path` owned if that private method's parameter never overwrites/escapes `path`.
+        if depth < 6
+            && let AstKind::CallExpression(call) = nodes.kind(parent)
+            && !call
+                .arguments
+                .iter()
+                .any(|a| matches!(a, Argument::SpreadElement(_)))
+            && let Expression::StaticMemberExpression(callee_m) = call.callee.get_inner_expression()
+            && matches!(
+                callee_m.object.get_inner_expression(),
+                Expression::ThisExpression(_)
+            )
+            && let Some(arg_idx) = call.arguments.iter().position(|a| {
+                a.as_expression()
+                    .is_some_and(|e| e.span() == nodes.kind(cur).span())
+            })
+            && self.private_method_keeps_param_path_owned(
+                ref_node,
+                callee_m.property.name.as_str(),
+                arg_idx,
+                path,
+                depth + 1,
+            )
+        {
             return true;
         }
 
@@ -1122,6 +1465,14 @@ impl Finder<'_, '_, '_, '_> {
         };
         let (null_proto, is_array) = match init.get_inner_expression() {
             Expression::CallExpression(c) if is_object_create_null(self.sem, c) => (true, false),
+            Expression::CallExpression(c)
+                if !self.symbol_tampered
+                    && c.arguments.len() == 1
+                    && !matches!(c.arguments[0], Argument::SpreadElement(_))
+                    && is_unshadowed_global(self.sem, &c.callee, "structuredClone") =>
+            {
+                (false, false)
+            }
             Expression::ObjectExpression(o) => {
                 if !is_pure_plain_object_lit(o) {
                     return false;
@@ -1174,10 +1525,12 @@ impl Finder<'_, '_, '_, '_> {
         // - arrays require a numeric index key (never `Array.prototype` strings);
         // - plain objects require null prototype or a provably safe key.
         if is_array {
-            if !is_numeric_index_key(self.p, self.file, self.sem, key_expr) {
+            if !is_numeric_index_key(self.p, self.file, self.sem, self.symbol_tampered, key_expr) {
                 return false;
             }
-        } else if !null_proto && !is_safe_index_key(self.p, self.file, self.sem, key_expr) {
+        } else if !null_proto
+            && !is_safe_index_key(self.p, self.file, self.sem, self.symbol_tampered, key_expr)
+        {
             return false;
         }
 
@@ -1258,11 +1611,23 @@ impl Finder<'_, '_, '_, '_> {
             }
             AstKind::ComputedMemberExpression(m) if m.object.span() == cur_span => {
                 if is_array {
-                    if !is_numeric_index_key(self.p, self.file, self.sem, &m.expression) {
+                    if !is_numeric_index_key(
+                        self.p,
+                        self.file,
+                        self.sem,
+                        self.symbol_tampered,
+                        &m.expression,
+                    ) {
                         return false;
                     }
                 } else if !null_proto {
-                    if !is_safe_index_key(self.p, self.file, self.sem, &m.expression) {
+                    if !is_safe_index_key(
+                        self.p,
+                        self.file,
+                        self.sem,
+                        self.symbol_tampered,
+                        &m.expression,
+                    ) {
                         return false;
                     }
                     if self.pre_define_any || !self.pre_define_keys.is_empty() {
@@ -1735,11 +2100,9 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                     self.audit.global_unsafe = true;
                 }
                 self.audit.extracted_methods.insert(name);
-            } else if !prop
-                .key
-                .as_expression()
-                .is_some_and(|e| is_numeric_index_key(self.p, self.file, self.sem, e))
-            {
+            } else if !prop.key.as_expression().is_some_and(|e| {
+                is_numeric_index_key(self.p, self.file, self.sem, self.symbol_tampered, e)
+            }) {
                 self.audit.global_unsafe = true;
             }
         }
@@ -1762,11 +2125,9 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                             self.audit.global_unsafe = true;
                         }
                         self.audit.extracted_methods.insert(name);
-                    } else if !p
-                        .name
-                        .as_expression()
-                        .is_some_and(|e| is_numeric_index_key(self.p, self.file, self.sem, e))
-                    {
+                    } else if !p.name.as_expression().is_some_and(|e| {
+                        is_numeric_index_key(self.p, self.file, self.sem, self.symbol_tampered, e)
+                    }) {
                         self.audit.global_unsafe = true;
                     }
                 }
@@ -1914,19 +2275,42 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
         {
             self.mark_safe_global_ident(&h.expression);
         }
-        let plain = it.heritage.is_none()
-            && !it.declare
+        let plain = class_always_returns_fresh_this(self.p, self.file_eval, self.file, it, 0);
+        let safe_ord = !self.classes_with_unsafe_subclass.contains(&ptr)
+            && class_safe_for_ordinary_methods(self.p, self.file_eval, self.file, it, 0);
+        let is_ambient_cls = !it.declare
+            && it.id.as_ref().is_some_and(|id| {
+                self.p
+                    .config
+                    .transactions
+                    .ambient
+                    .iter()
+                    .any(|a| a == id.name.as_str())
+            })
             && it
                 .decorators
                 .iter()
-                .all(|d| is_nestjs_metadata_decorator(self.p, self.file, d));
-        let safe_ord = !self.classes_with_unsafe_subclass.contains(&ptr)
-            && class_safe_for_ordinary_methods(self.p, self.file_eval, self.file, it, 0);
+                .all(|d| is_nestjs_metadata_decorator(self.p, self.file, d))
+            && it.heritage.as_ref().is_some_and(|h| {
+                matches!(
+                    h.expression.get_inner_expression(),
+                    Expression::Identifier(id)
+                        if id.reference_id.get()
+                            .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                            .and_then(|sym| self.p.files[self.file].imports.get(&sym))
+                            .is_some_and(|imp| matches!(&imp.name, ImportName::Named(n) if n == "PrismaClient"))
+                )
+            });
         let outer = std::mem::replace(&mut self.class, plain.then_some(ptr));
         let outer_ord = std::mem::replace(&mut self.ordinary_class, safe_ord.then_some(ptr));
+        let outer_amb = std::mem::replace(
+            &mut self.ambient_client_class,
+            is_ambient_cls.then_some(ptr),
+        );
         walk::walk_class(self, it);
         self.class = outer;
         self.ordinary_class = outer_ord;
+        self.ambient_client_class = outer_amb;
     }
 
     // A computed key and a decorator run with the `this` around the class;
@@ -2082,19 +2466,30 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
             (None, None)
         };
         let in_cls = fn_ptr == self.class_method;
+        let in_amb_ctor = if fn_ptr == self.constructor {
+            self.ambient_client_class
+        } else {
+            None
+        };
         let outer = std::mem::replace(&mut self.this_at, at);
         let outer_method_this = std::mem::replace(&mut self.method_this, m_this);
         let outer_in_cls = std::mem::replace(&mut self.this_in_class_method, in_cls);
+        let outer_amb_ctor = std::mem::replace(&mut self.in_ambient_ctor, in_amb_ctor);
         walk::walk_function(self, it, flags);
         self.this_at = outer;
         self.method_this = outer_method_this;
         self.this_in_class_method = outer_in_cls;
+        self.in_ambient_ctor = outer_amb_ctor;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         // `this` handed to any call (a library's `set`, an aliased
-        // `Object.assign`, `this.handle.bind(this)`) may get any field written.
-        if hands_this_with_sem(self.sem, self.file_eval[self.file], &it.arguments) {
+        // `Object.assign`, `this.handle.bind(this)`) may get any field written,
+        // unless the callee is a resolved function whose corresponding
+        // parameter is strictly read-only.
+        if hands_this_with_sem(self.sem, self.file_eval[self.file], &it.arguments)
+            && !is_read_only_this_call(self.p, self.file_eval, self.file, it)
+        {
             self.this_in_doubt(Doubt::Handed);
         }
         self.audit_call_for_ordinary_this(it);
@@ -2160,37 +2555,37 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
                     self.set.dynamic = true;
                 }
             }
-            if has_spread {
+            if name == Some("assign") {
+                match it.arguments.first().and_then(Argument::as_expression) {
+                    None => {
+                        self.audit.has_non_this_object_assign = true;
+                        self.set.dynamic = true;
+                    }
+                    Some(target)
+                        if matches!(
+                            target.get_inner_expression(),
+                            Expression::ThisExpression(_)
+                        ) =>
+                    {
+                        self.this_in_doubt(Doubt::Write);
+                    }
+                    Some(target) => {
+                        self.audit.has_non_this_object_assign = true;
+                        if !has_spread
+                            && let Some(keys) = static_assign_keys(self.sem, &it.arguments[1..])
+                        {
+                            for k in keys {
+                                self.static_property_of(target, k);
+                            }
+                        } else {
+                            self.any_property_of(target);
+                        }
+                    }
+                }
+            } else if has_spread {
                 self.set.dynamic = true;
             } else {
                 match name {
-                    Some("assign") => {
-                        match it.arguments.first().and_then(Argument::as_expression) {
-                            None => {
-                                self.audit.has_non_this_object_assign = true;
-                                self.set.dynamic = true;
-                            }
-                            Some(target)
-                                if matches!(
-                                    target.get_inner_expression(),
-                                    Expression::ThisExpression(_)
-                                ) =>
-                            {
-                                self.this_in_doubt(Doubt::Write);
-                            }
-                            Some(target) => {
-                                self.audit.has_non_this_object_assign = true;
-                                if let Some(keys) = static_assign_keys(self.sem, &it.arguments[1..])
-                                {
-                                    for k in keys {
-                                        self.static_property_of(target, k);
-                                    }
-                                } else {
-                                    self.any_property_of(target);
-                                }
-                            }
-                        }
-                    }
                     Some("defineProperty") if safe_symbol_data_def => {}
                     Some("defineProperty" | "deleteProperty" | "set") => {
                         let static_key = it
@@ -2289,7 +2684,16 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        if hands_this_with_sem(self.sem, self.file_eval[self.file], &it.arguments) {
+        let ambient_readonly_proxy = self
+            .in_ambient_ctor
+            .filter(|_| is_ambient_readonly_proxy_new(self.sem, it));
+        if let Some(cls_ptr) = ambient_readonly_proxy {
+            // Scope `new Proxy(this, { get })` in a configured `[transactions] ambient`
+            // `PrismaClient` subclass constructor to `this_any` on that class
+            // instead of poisoning global `writes.any_field` (keeping `field_written`
+            // true on the subclass so `SafeProxyGetAudit` always verifies the Proxy).
+            self.classes.insert(cls_ptr);
+        } else if hands_this_with_sem(self.sem, self.file_eval[self.file], &it.arguments) {
             self.this_in_doubt(Doubt::Handed);
         }
         let callee = it.callee.get_inner_expression();
@@ -2573,7 +2977,22 @@ fn symbol_global_may_be_tampered(p: &Project<'_>, file_eval: &[bool]) -> bool {
         }
         fn check_member_mutation(&mut self, m: &MemberExpression<'_>) {
             let static_name = m.static_property_name().and_then(|n| n.as_str());
-            if matches!(static_name, Some("Symbol" | "defineProperty" | "for")) {
+            if matches!(
+                static_name,
+                Some(
+                    "Symbol"
+                        | "defineProperty"
+                        | "for"
+                        | "Proxy"
+                        | "Function"
+                        | "eval"
+                        | "structuredClone"
+                        | "Array"
+                        | "Buffer"
+                        | "Set"
+                        | "RegExp"
+                )
+            ) {
                 self.tampered = true;
                 return;
             }
@@ -2604,10 +3023,23 @@ fn symbol_global_may_be_tampered(p: &Project<'_>, file_eval: &[bool]) -> bool {
         fn check_target(&mut self, t: &AssignmentTarget<'_>) {
             match t {
                 AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    if matches!(id.name.as_str(), "Symbol" | "Object" | "Reflect")
-                        && id.reference_id.get().is_some_and(|r| {
-                            self.sem.scoping().get_reference(r).symbol_id().is_none()
-                        })
+                    if matches!(
+                        id.name.as_str(),
+                        "Symbol"
+                            | "Object"
+                            | "Reflect"
+                            | "Proxy"
+                            | "Function"
+                            | "eval"
+                            | "structuredClone"
+                            | "Array"
+                            | "Buffer"
+                            | "Set"
+                            | "RegExp"
+                    ) && id
+                        .reference_id
+                        .get()
+                        .is_some_and(|r| self.sem.scoping().get_reference(r).symbol_id().is_none())
                     {
                         self.tampered = true;
                     }
@@ -2639,12 +3071,18 @@ fn symbol_global_may_be_tampered(p: &Project<'_>, file_eval: &[bool]) -> bool {
                                         | "Symbol"
                                         | "Object"
                                         | "Reflect"
+                                        | "Proxy"
                                         | "for"
                                         | "defineProperty"
                                         | "__proto__"
                                         | "prototype"
                                         | "eval"
                                         | "Function"
+                                        | "structuredClone"
+                                        | "Array"
+                                        | "Buffer"
+                                        | "Set"
+                                        | "RegExp"
                                 ) {
                                     self.tampered = true;
                                 }
@@ -3428,12 +3866,18 @@ fn is_watched_destructure_name(name: &str) -> bool {
         name,
         "constructor"
             | "Symbol"
+            | "Proxy"
             | "for"
             | "defineProperty"
             | "__proto__"
             | "prototype"
             | "eval"
             | "Function"
+            | "structuredClone"
+            | "Array"
+            | "Buffer"
+            | "Set"
+            | "RegExp"
     )
 }
 
@@ -3607,6 +4051,216 @@ fn static_key_name(e: &Expression<'_>) -> Option<String> {
             .map(str::to_owned),
         _ => None,
     }
+}
+
+/// Like [`static_key_name`], also resolving unmutated single-declaration `const`
+/// string literal bindings in the same file (never prototype-mutating keys).
+fn static_key_name_with_sem(
+    sem: &Semantic<'_>,
+    has_eval: bool,
+    e: &Expression<'_>,
+) -> Option<String> {
+    if let Some(k) = static_key_name(e) {
+        return Some(k);
+    }
+    if has_eval {
+        return None;
+    }
+    let Expression::Identifier(id) = e.get_inner_expression() else {
+        return None;
+    };
+    let scoping = sem.scoping();
+    let sym = id
+        .reference_id
+        .get()
+        .and_then(|r| scoping.get_reference(r).symbol_id())?;
+    if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+        return None;
+    }
+    let decl = sem.symbol_declaration(sym);
+    let AstKind::VariableDeclarator(d) = decl.kind() else {
+        return None;
+    };
+    let is_const = matches!(
+        sem.nodes().parent_kind(decl.id()),
+        AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
+    );
+    if !is_const || !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
+        return None;
+    }
+    let k = static_key_name(d.init.as_ref()?)?;
+    (!is_proto_write_key(&k)).then_some(k)
+}
+
+/// Whether `new_expr` is `new Proxy(this, { get(...) { ... } })` whose handler
+/// is an inline object literal defining ONLY a `get` trap (no `set`,
+/// `defineProperty`, `deleteProperty`, `setPrototypeOf`, `apply`, or `construct`).
+fn is_ambient_readonly_proxy_new(sem: &Semantic<'_>, new_expr: &NewExpression<'_>) -> bool {
+    if !is_unshadowed_global(sem, new_expr.callee.get_inner_expression(), "Proxy")
+        || new_expr.arguments.len() != 2
+    {
+        return false;
+    }
+    if !new_expr.arguments[0]
+        .as_expression()
+        .is_some_and(|t| matches!(t.get_inner_expression(), Expression::ThisExpression(_)))
+    {
+        return false;
+    }
+    let Some(Expression::ObjectExpression(handler)) = new_expr.arguments[1]
+        .as_expression()
+        .map(Expression::get_inner_expression)
+    else {
+        return false;
+    };
+    if handler.properties.len() != 1 {
+        return false;
+    }
+    match &handler.properties[0] {
+        ObjectPropertyKind::MethodProperty(m) => {
+            m.kind == oxc_ast::ast::ObjectMethodKind::Method
+                && super::interp::key_name(&m.key).as_deref() == Some("get")
+        }
+        ObjectPropertyKind::ObjectProperty(p) => {
+            super::interp::key_name(&p.key).as_deref() == Some("get")
+                && matches!(
+                    p.value.get_inner_expression(),
+                    Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+                )
+        }
+        ObjectPropertyKind::SpreadProperty(_) => false,
+    }
+}
+
+/// Whether `call` passes `this` ONLY into formal parameters of a resolved
+/// same-file or directly-imported `Function` that strictly reads static
+/// properties on those parameters (never mutating, calling, or escaping them).
+fn is_read_only_this_call(
+    p: &Project<'_>,
+    file_eval: &[bool],
+    file: FileId,
+    call: &CallExpression<'_>,
+) -> bool {
+    if file_eval[file]
+        || call
+            .arguments
+            .iter()
+            .any(|a| matches!(a, Argument::SpreadElement(_)))
+    {
+        return false;
+    }
+    let Expression::Identifier(callee_id) = call.callee.get_inner_expression() else {
+        return false;
+    };
+    let sem = &p.files[file].semantic;
+    let Some(sym) = callee_id
+        .reference_id
+        .get()
+        .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+    else {
+        return false;
+    };
+    let (target_file, target_sym) = if let Some(imp) = p.files[file].imports.get(&sym) {
+        let ImportName::Named(name) = &imp.name else {
+            return false;
+        };
+        let Some(target) = p.resolve(file, &imp.specifier) else {
+            return false;
+        };
+        let Some(Export::Local(tsym)) = p.files[target].exports.get(name) else {
+            return false;
+        };
+        (target, *tsym)
+    } else {
+        (file, sym)
+    };
+    if file_eval[target_file] {
+        return false;
+    }
+    let target_sem = &p.files[target_file].semantic;
+    let scoping = target_sem.scoping();
+    if scoping.symbol_is_mutated(target_sym) || scoping.symbol_redeclarations(target_sym).len() > 1
+    {
+        return false;
+    }
+    let AstKind::Function(f) = target_sem.symbol_declaration(target_sym).kind() else {
+        return false;
+    };
+    if f.body.is_none() || f.params.rest.is_some() {
+        return false;
+    }
+    for (idx, arg) in call.arguments.iter().enumerate() {
+        let Some(expr) = arg.as_expression() else {
+            return false;
+        };
+        if !expr_hands_this_with_sem(sem, file_eval[file], expr, 0) {
+            continue;
+        }
+        if !matches!(expr.get_inner_expression(), Expression::ThisExpression(_)) {
+            return false;
+        }
+        let Some(param) = f.params.items.get(idx) else {
+            return false;
+        };
+        if param.initializer.is_some() {
+            return false;
+        }
+        let Some(p_sym) = param
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return false;
+        };
+        if !param_is_strictly_read_only(target_sem, p_sym) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every value reference to `param_sym` is strictly a non-mutated,
+/// non-callee `StaticMemberExpression` property read (`param.prop`) or a
+/// read-only test (`!param`, `typeof param`, `param === null`).
+fn param_is_strictly_read_only(sem: &Semantic<'_>, param_sym: SymbolId) -> bool {
+    let scoping = sem.scoping();
+    if scoping.symbol_is_mutated(param_sym) || scoping.symbol_redeclarations(param_sym).len() > 1 {
+        return false;
+    }
+    let nodes = sem.nodes();
+    for r in scoping.get_resolved_references(param_sym) {
+        if r.is_write() {
+            return false;
+        }
+        if !r.is_value() {
+            continue;
+        }
+        let (cur, parent) = skip_transparent_up(sem, r.node_id());
+        if parent == cur {
+            return false;
+        }
+        if is_read_only_use(sem, cur, parent, true) {
+            continue;
+        }
+        let cur_span = nodes.kind(cur).span();
+        let AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
+            return false;
+        };
+        if m.object.span() != cur_span {
+            return false;
+        }
+        let prop = m.property.name.as_str();
+        if is_object_proto_key(prop) {
+            return false;
+        }
+        let (next_node, next_par) = skip_transparent_up(sem, parent);
+        if is_member_write_site(sem, next_node, next_par)
+            || is_call_or_tag_callee(sem, next_node, next_par)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn js_num_key(n: f64) -> String {
@@ -3826,6 +4480,15 @@ fn resolve_safe_class(
         }
         _ => return None,
     };
+    if class.id.as_ref().is_some_and(|id| {
+        p.config
+            .transactions
+            .ambient
+            .iter()
+            .any(|a| a == id.name.as_str())
+    }) {
+        return None;
+    }
     if !class_always_returns_fresh_this(p, file_eval, file, class, depth) {
         return None;
     }
@@ -4022,17 +4685,56 @@ fn is_object_create_null(sem: &Semantic<'_>, c: &CallExpression<'_>) -> bool {
             .is_some_and(|e| matches!(e.get_inner_expression(), Expression::NullLiteral(_)))
 }
 
+fn is_object_pattern_rest_binding(pat: &BindingPattern<'_>, sym: SymbolId) -> bool {
+    match pat {
+        BindingPattern::ObjectPattern(o) => {
+            if let Some(rest) = &o.rest
+                && let BindingPattern::BindingIdentifier(id) = &rest.argument
+                && id.symbol_id.get() == Some(sym)
+            {
+                return true;
+            }
+            o.properties
+                .iter()
+                .any(|p| is_object_pattern_rest_binding(&p.value, sym))
+        }
+        BindingPattern::ArrayPattern(a) => {
+            a.elements
+                .iter()
+                .flatten()
+                .any(|el| is_object_pattern_rest_binding(el, sym))
+                || a.rest
+                    .as_ref()
+                    .is_some_and(|r| is_object_pattern_rest_binding(&r.argument, sym))
+        }
+        BindingPattern::AssignmentPattern(a) => is_object_pattern_rest_binding(&a.left, sym),
+        BindingPattern::BindingIdentifier(_) => false,
+    }
+}
+
+fn is_null_or_undefined_expr(sem: &Semantic<'_>, e: &Expression<'_>) -> bool {
+    match e.get_inner_expression() {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) if id.name == "undefined" => id
+            .reference_id
+            .get()
+            .is_some_and(|r| sem.scoping().get_reference(r).symbol_id().is_none()),
+        _ => false,
+    }
+}
+
 /// Whether `key_expr` is guaranteed to evaluate to a finite number (safe for
 /// owned arrays without hitting `Array.prototype` string methods like `"map"`).
 fn is_numeric_index_key(
     p: &Project<'_>,
     file: FileId,
     sem: &Semantic<'_>,
+    symbol_tampered: bool,
     key_expr: &Expression<'_>,
 ) -> bool {
     match key_expr.get_inner_expression() {
         Expression::NumericLiteral(n) => n.value.is_finite(),
-        Expression::Identifier(id) => is_numeric_key_identifier(p, file, sem, id),
+        Expression::Identifier(id) => is_numeric_key_identifier(p, file, sem, symbol_tampered, id),
         _ => false,
     }
 }
@@ -4041,6 +4743,7 @@ fn is_numeric_key_identifier(
     p: &Project<'_>,
     file: FileId,
     sem: &Semantic<'_>,
+    symbol_tampered: bool,
     id: &IdentifierReference<'_>,
 ) -> bool {
     let scoping = sem.scoping();
@@ -4078,7 +4781,7 @@ fn is_numeric_key_identifier(
         let var_decl = nodes.parent_id(decl.id());
         let parent = nodes.parent_id(var_decl);
         if let AstKind::ForOfStatement(for_of) = nodes.kind(parent) {
-            return is_safe_literal_array_kind(p, file, sem, &for_of.right, true);
+            return is_safe_literal_array_kind(p, file, sem, symbol_tampered, &for_of.right, true);
         }
         return false;
     }
@@ -4091,6 +4794,7 @@ fn is_safe_index_key(
     p: &Project<'_>,
     file: FileId,
     sem: &Semantic<'_>,
+    symbol_tampered: bool,
     key_expr: &Expression<'_>,
 ) -> bool {
     match key_expr.get_inner_expression() {
@@ -4103,7 +4807,7 @@ fn is_safe_index_key(
             .as_ref()
             .and_then(|s| s.as_str())
             .is_some_and(|k| !is_object_proto_key(k)),
-        Expression::Identifier(id) => is_safe_key_identifier(p, file, sem, id),
+        Expression::Identifier(id) => is_safe_key_identifier(p, file, sem, symbol_tampered, id),
         _ => false,
     }
 }
@@ -4112,6 +4816,7 @@ fn is_safe_key_identifier(
     p: &Project<'_>,
     file: FileId,
     sem: &Semantic<'_>,
+    symbol_tampered: bool,
     id: &IdentifierReference<'_>,
 ) -> bool {
     let scoping = sem.scoping();
@@ -4153,7 +4858,7 @@ fn is_safe_key_identifier(
         let var_decl = nodes.parent_id(decl.id());
         let parent = nodes.parent_id(var_decl);
         if let AstKind::ForOfStatement(for_of) = nodes.kind(parent) {
-            return is_safe_literal_array_kind(p, file, sem, &for_of.right, false);
+            return is_safe_literal_array_kind(p, file, sem, symbol_tampered, &for_of.right, false);
         }
         return false;
     }
@@ -4198,26 +4903,36 @@ fn is_safe_literal_array_kind(
     p: &Project<'_>,
     file: FileId,
     sem: &Semantic<'_>,
+    symbol_tampered: bool,
     expr: &Expression<'_>,
     numeric_only: bool,
 ) -> bool {
-    let check_arr = |a: &oxc_ast::ast::ArrayExpression<'_>| {
+    if symbol_tampered {
+        return false;
+    }
+    let check_elem =
+        |f: FileId, s: &Semantic<'_>, e: &Expression<'_>| match e.get_inner_expression() {
+            Expression::NumericLiteral(n) => n.value.is_finite(),
+            Expression::StringLiteral(st) if !numeric_only => {
+                st.value.as_str().is_some_and(|k| !is_object_proto_key(k))
+            }
+            Expression::StaticMemberExpression(m) if !numeric_only => {
+                is_safe_ts_enum_expr(p, f, s, &m.object, 0)
+            }
+            _ => false,
+        };
+    let check_arr = |f: FileId, s: &Semantic<'_>, a: &oxc_ast::ast::ArrayExpression<'_>| {
         a.elements.iter().all(|el| match el {
             oxc_ast::ast::ArrayExpressionElement::SpreadElement(_)
             | oxc_ast::ast::ArrayExpressionElement::Elision(_) => false,
-            other => other
-                .as_expression()
-                .is_some_and(|e| match e.get_inner_expression() {
-                    Expression::NumericLiteral(n) => n.value.is_finite(),
-                    Expression::StringLiteral(s) if !numeric_only => {
-                        s.value.as_str().is_some_and(|k| !is_object_proto_key(k))
-                    }
-                    _ => false,
-                }),
+            other => other.as_expression().is_some_and(|e| check_elem(f, s, e)),
         })
     };
     match expr.get_inner_expression() {
-        Expression::ArrayExpression(a) => check_arr(a),
+        Expression::ArrayExpression(a) => check_arr(file, sem, a),
+        Expression::CallExpression(c) if !numeric_only => {
+            is_object_values_of_safe_enum(p, file, sem, c)
+        }
         Expression::Identifier(id) => {
             let scoping = sem.scoping();
             let Some(sym) = id
@@ -4236,33 +4951,410 @@ fn is_safe_literal_array_kind(
             let AstKind::VariableDeclarator(d) = sem.symbol_declaration(sym).kind() else {
                 return false;
             };
-            let Some(Expression::ArrayExpression(a)) =
-                d.init.as_ref().map(Expression::get_inner_expression)
-            else {
+            let Some(init) = d.init.as_ref().map(Expression::get_inner_expression) else {
                 return false;
             };
-            if !check_arr(a) {
+            let init_ok = match init {
+                Expression::ArrayExpression(a) => check_arr(file, sem, a),
+                Expression::CallExpression(c) if !numeric_only => {
+                    is_object_values_of_safe_enum(p, file, sem, c)
+                }
+                _ => false,
+            };
+            if !init_ok {
                 return false;
             }
-            // Ensure the array is never mutated or aliased.
-            let nodes = sem.nodes();
-            scoping.get_resolved_references(sym).all(|r| {
-                if r.is_write() {
-                    return false;
-                }
-                let (cur, par) = skip_transparent_up(sem, r.node_id());
-                let cur_span = nodes.kind(cur).span();
-                match nodes.kind(par) {
-                    AstKind::ForOfStatement(f) => f.right.span() == cur_span,
-                    AstKind::StaticMemberExpression(m) if m.object.span() == cur_span => {
-                        matches!(m.property.name.as_str(), "length" | "includes")
-                    }
-                    _ => false,
-                }
-            })
+            // Ensure the array is never mutated or aliased anywhere in this file.
+            array_binding_refs_read_only(p, file, sem, sym, 0)
         }
         _ => false,
     }
+}
+
+fn is_object_values_of_safe_enum(
+    p: &Project<'_>,
+    file: FileId,
+    sem: &Semantic<'_>,
+    c: &CallExpression<'_>,
+) -> bool {
+    let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
+        return false;
+    };
+    m.property.name == "values"
+        && is_unshadowed_global(sem, &m.object, "Object")
+        && c.arguments.len() == 1
+        && c.arguments[0]
+            .as_expression()
+            .is_some_and(|arg| is_safe_ts_enum_expr(p, file, sem, arg, 0))
+}
+
+fn is_safe_ts_enum_expr(
+    p: &Project<'_>,
+    file: FileId,
+    sem: &Semantic<'_>,
+    expr: &Expression<'_>,
+    depth: u32,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Expression::Identifier(id) = expr.get_inner_expression() else {
+        return false;
+    };
+    let Some((target_file, target_sym)) = resolve_const_binding(p, file, sem, id, 0) else {
+        return false;
+    };
+    let tsem = &p.files[target_file].semantic;
+    if tsem.scoping().symbol_is_mutated(target_sym)
+        || tsem.scoping().symbol_redeclarations(target_sym).len() > 1
+    {
+        return false;
+    }
+    let AstKind::TSEnumDeclaration(en) = tsem.symbol_declaration(target_sym).kind() else {
+        return false;
+    };
+    let members_safe = !en.declare
+        && en.body.members.iter().all(|mem| {
+            // Numeric TS enums emit reverse mappings (`Enum[0] = "memberName"`),
+            // so `Object.values(Enum)` yields member names too; reject any
+            // member whose own name is an `Object.prototype` key.
+            let name_safe = match &mem.id {
+                oxc_ast::ast::TSEnumMemberName::Identifier(id) => {
+                    !is_object_proto_key(id.name.as_str())
+                }
+                oxc_ast::ast::TSEnumMemberName::String(s)
+                | oxc_ast::ast::TSEnumMemberName::ComputedString(s) => {
+                    s.value.as_str().is_some_and(|k| !is_object_proto_key(k))
+                }
+                oxc_ast::ast::TSEnumMemberName::ComputedTemplateString(t)
+                    if t.expressions.is_empty() && t.quasis.len() == 1 =>
+                {
+                    t.quasis[0]
+                        .value
+                        .cooked
+                        .as_ref()
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|k| !is_object_proto_key(k))
+                }
+                _ => false,
+            };
+            name_safe
+                && match &mem.initializer {
+                    None => true,
+                    Some(init) => match init.get_inner_expression() {
+                        Expression::StringLiteral(s) => {
+                            s.value.as_str().is_some_and(|k| !is_object_proto_key(k))
+                        }
+                        Expression::NumericLiteral(n) => n.value.is_finite(),
+                        _ => false,
+                    },
+                }
+        });
+    members_safe && enum_binding_is_read_only_across_project(p, target_file, target_sym)
+}
+
+fn file_reexports_target_file(
+    p: &Project<'_>,
+    from: FileId,
+    target_file: FileId,
+    depth: u32,
+) -> bool {
+    if from == target_file {
+        return true;
+    }
+    if depth > 12 {
+        return false;
+    }
+    if p.files[from]
+        .star_exports
+        .iter()
+        .filter_map(|s| p.resolve(from, s))
+        .any(|next| file_reexports_target_file(p, next, target_file, depth + 1))
+    {
+        return true;
+    }
+    p.files[from].exports.values().any(|exp| match exp {
+        Export::From { specifier, .. } => p
+            .resolve(from, specifier)
+            .is_some_and(|next| file_reexports_target_file(p, next, target_file, depth + 1)),
+        Export::Local(_) => false,
+    })
+}
+
+fn enum_binding_is_read_only_across_project(
+    p: &Project<'_>,
+    target_file: FileId,
+    target_sym: SymbolId,
+) -> bool {
+    let check_refs = |file: FileId, sem: &Semantic<'_>, sym: SymbolId| -> bool {
+        let nodes = sem.nodes();
+        sem.scoping().get_resolved_references(sym).all(|r| {
+            if r.is_write() {
+                return false;
+            }
+            if !r.is_value() {
+                return true;
+            }
+            let (cur, par) = skip_transparent_up(sem, r.node_id());
+            let cur_span = nodes.kind(cur).span();
+            match nodes.kind(par) {
+                AstKind::StaticMemberExpression(m) if m.object.span() == cur_span => {
+                    let (next_node, next_par) = skip_transparent_up(sem, par);
+                    !is_member_write_site(sem, next_node, next_par)
+                }
+                AstKind::CallExpression(c) => {
+                    if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression()
+                        && m.property.name == "values"
+                        && is_unshadowed_global(sem, &m.object, "Object")
+                        && c.arguments.len() == 1
+                        && c.arguments[0]
+                            .as_expression()
+                            .is_some_and(|e| e.span() == cur_span)
+                    {
+                        return true;
+                    }
+                    // Allow `@IsEnum(MyEnum)` decorator from `class-validator`.
+                    if matches!(nodes.parent_kind(par), AstKind::Decorator(_))
+                        && let Expression::Identifier(id) = c.callee.get_inner_expression()
+                        && let Some(csym) = id
+                            .reference_id
+                            .get()
+                            .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                        && p.files[file]
+                            .imports
+                            .get(&csym)
+                            .is_some_and(|imp| imp.specifier == "class-validator")
+                    {
+                        return true;
+                    }
+                    false
+                }
+                // Allow `@ApiProperty({ enum: MyEnum })` decorator from `@nestjs/swagger`.
+                AstKind::ObjectProperty(prop)
+                    if prop.value.span() == cur_span
+                        && prop.key.is_specific_static_name("enum") =>
+                {
+                    let obj_id = nodes.parent_id(par);
+                    let AstKind::ObjectExpression(obj) = nodes.kind(obj_id) else {
+                        return false;
+                    };
+                    let call_id = nodes.parent_id(obj_id);
+                    let AstKind::CallExpression(call) = nodes.kind(call_id) else {
+                        return false;
+                    };
+                    if !call
+                        .arguments
+                        .iter()
+                        .any(|a| a.as_expression().is_some_and(|e| e.span() == obj.span))
+                        || !matches!(nodes.parent_kind(call_id), AstKind::Decorator(_))
+                    {
+                        return false;
+                    }
+                    let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+                        return false;
+                    };
+                    let Some(csym) = id
+                        .reference_id
+                        .get()
+                        .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                    else {
+                        return false;
+                    };
+                    p.files[file]
+                        .imports
+                        .get(&csym)
+                        .is_some_and(|imp| imp.specifier == "@nestjs/swagger")
+                }
+                _ => false,
+            }
+        })
+    };
+    if !check_refs(target_file, &p.files[target_file].semantic, target_sym) {
+        return false;
+    }
+    if !is_exported_symbol(p, target_file, target_sym) {
+        return true;
+    }
+    for (f, src) in p.files.iter().enumerate() {
+        for (&sym, imp) in &src.imports {
+            let Some(resolved_file) = p.resolve(f, &imp.specifier) else {
+                continue;
+            };
+            match &imp.name {
+                ImportName::Named(n) => {
+                    if resolve_exported_sym(p, resolved_file, n, 0)
+                        == Some((target_file, target_sym))
+                        && !check_refs(f, &src.semantic, sym)
+                    {
+                        return false;
+                    }
+                }
+                ImportName::Namespace => {
+                    if src
+                        .semantic
+                        .scoping()
+                        .get_resolved_references(sym)
+                        .any(|r| r.is_value())
+                        && file_reexports_target_file(p, resolved_file, target_file, 0)
+                    {
+                        return false;
+                    }
+                }
+                ImportName::Default => {}
+            }
+        }
+    }
+    true
+}
+
+fn resolve_const_binding(
+    p: &Project<'_>,
+    file: FileId,
+    sem: &Semantic<'_>,
+    id: &IdentifierReference<'_>,
+    depth: u32,
+) -> Option<(FileId, SymbolId)> {
+    if depth > 12 {
+        return None;
+    }
+    let sym = id
+        .reference_id
+        .get()
+        .and_then(|r| sem.scoping().get_reference(r).symbol_id())?;
+    if let Some(imp) = p.files[file].imports.get(&sym) {
+        let ImportName::Named(name) = &imp.name else {
+            return None;
+        };
+        let target = p.resolve(file, &imp.specifier)?;
+        resolve_exported_sym(p, target, name, depth + 1)
+    } else {
+        Some((file, sym))
+    }
+}
+
+fn resolve_exported_sym(
+    p: &Project<'_>,
+    file: FileId,
+    name: &str,
+    depth: u32,
+) -> Option<(FileId, SymbolId)> {
+    if depth > 12 {
+        return None;
+    }
+    if let Some(exp) = p.files[file].exports.get(name) {
+        return match exp {
+            Export::Local(sym) => Some((file, *sym)),
+            Export::From { specifier, name } => {
+                let ImportName::Named(next_name) = name else {
+                    return None;
+                };
+                let target = p.resolve(file, specifier)?;
+                resolve_exported_sym(p, target, next_name, depth + 1)
+            }
+        };
+    }
+    let mut found = None;
+    for spec in &p.files[file].star_exports {
+        let Some(target) = p.resolve(file, spec) else {
+            continue;
+        };
+        if let Some(res) = resolve_exported_sym(p, target, name, depth + 1) {
+            if found.is_some() && found != Some(res) {
+                return None;
+            }
+            found = Some(res);
+        }
+    }
+    found
+}
+
+fn array_binding_refs_read_only(
+    p: &Project<'_>,
+    file: FileId,
+    sem: &Semantic<'_>,
+    sym: SymbolId,
+    depth: u32,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let nodes = sem.nodes();
+    sem.scoping().get_resolved_references(sym).all(|r| {
+        if r.is_write() {
+            return false;
+        }
+        if !r.is_value() {
+            return true;
+        }
+        let (cur, par) = skip_transparent_up(sem, r.node_id());
+        let cur_span = nodes.kind(cur).span();
+        match nodes.kind(par) {
+            AstKind::ForOfStatement(f) => f.right.span() == cur_span,
+            // `[...ARR, extra]` copies elements into a new array without exposing `ARR`.
+            AstKind::SpreadElement(_) => {
+                matches!(nodes.parent_kind(par), AstKind::ArrayExpression(_))
+            }
+            AstKind::StaticMemberExpression(m) if m.object.span() == cur_span => {
+                let (next_node, next_par) = skip_transparent_up(sem, par);
+                let next_span = nodes.kind(next_node).span();
+                match m.property.name.as_str() {
+                    "length" => !is_member_write_site(sem, next_node, next_par),
+                    "includes" | "indexOf" | "slice" => {
+                        matches!(
+                            nodes.kind(next_par),
+                            AstKind::CallExpression(c) if c.callee.span() == next_span
+                        )
+                    }
+                    // Reject callbacks with >2 params or rest params so the 3rd
+                    // `(element, index, array)` argument cannot escape `ARR`.
+                    "map" | "flatMap" | "filter" | "some" | "every" | "forEach" | "find" => {
+                        matches!(
+                            nodes.kind(next_par),
+                            AstKind::CallExpression(c)
+                                if c.callee.span() == next_span
+                                    && c.arguments.len() == 1
+                                    && c.arguments[0].as_expression().is_some_and(|arg| {
+                                        matches!(
+                                            arg.get_inner_expression(),
+                                            Expression::ArrowFunctionExpression(af)
+                                                if af.params.items.len() <= 2
+                                                    && af.params.rest.is_none()
+                                        )
+                                    })
+                        )
+                    }
+                    _ => false,
+                }
+            }
+            AstKind::NewExpression(n)
+                if is_unshadowed_global(sem, &n.callee, "Set")
+                    && n.arguments.len() == 1
+                    && n.arguments[0]
+                        .as_expression()
+                        .is_some_and(|e| e.span() == cur_span) =>
+            {
+                true
+            }
+            // Local `const xs = cond ? [...] : ARR;` where `xs` is itself read-only.
+            AstKind::ConditionalExpression(c)
+                if c.consequent.span() == cur_span || c.alternate.span() == cur_span =>
+            {
+                let (_, cpar) = skip_transparent_up(sem, par);
+                if let AstKind::VariableDeclarator(vd) = nodes.kind(cpar)
+                    && let BindingPattern::BindingIdentifier(bi) = &vd.id
+                    && let Some(alias_sym) = bi.symbol_id.get()
+                    && !sem.scoping().symbol_is_mutated(alias_sym)
+                    && sem.scoping().symbol_redeclarations(alias_sym).len() <= 1
+                    && !is_exported_symbol(p, file, alias_sym)
+                {
+                    array_binding_refs_read_only(p, file, sem, alias_sym, depth + 1)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    })
 }
 
 fn enclosing_callable(sem: &Semantic<'_>, node: NodeId) -> (NodeId, bool) {
@@ -4756,7 +5848,7 @@ fn sym_is_proto_safe(
             AstKind::ComputedMemberExpression(m) if m.object.span() == cur_span => {
                 let (m_cur, m_par) = skip_transparent_up(sem, par);
                 if is_member_write_site(sem, m_cur, m_par) && !is_null_proto {
-                    let safe_key = is_safe_index_key(p, file, sem, &m.expression)
+                    let safe_key = is_safe_index_key(p, file, sem, true, &m.expression)
                         || is_guaranteed_numeric_key(
                             p,
                             file,
@@ -4816,7 +5908,7 @@ fn is_guaranteed_numeric_key(
     if depth > 4 {
         return false;
     }
-    if is_numeric_index_key(p, file, sem, e) {
+    if is_numeric_index_key(p, file, sem, true, e) {
         return true;
     }
     match e.get_inner_expression() {
