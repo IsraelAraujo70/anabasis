@@ -7,6 +7,13 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Symbol-keyed data `Object.defineProperty` no longer poisons `WriteSet`
+
+**Fixed**
+
+- Stopped `Object.defineProperty(target, symKey, dataDesc)` and `Reflect.defineProperty(...)` calls with a proven `Symbol(...)` / `Symbol.for(...)` key (inline or unmutated `const`, including cross-file named imports) and a plain data descriptor containing an own `value` property (no `get`/`set`/`__proto__`, spreads, or computed keys) from setting `WriteSet.dynamic`, `WriteSet.dynamic_accessor`, or `pre_define_any` in `crates/anabasis/src/extract/writes.rs`, backed by a whole-project `Symbol`/`Object`/`Reflect`/`globalThis` tamper audit (`symbol_global_may_be_tampered`). Documented analyzer boundary: dynamic runtime code generation (e.g. `Function` reached via dynamic indexing, `vm.runInThisContext`, or string timers) and CommonJS/cyclic namespace export rebinding remain outside static `WriteSet` visibility, matching the base analyzer.
+- Added precision and adversarial fail-closed tests in `crates/anabasis/tests/symbol_define_property.rs`. No IR (`18`) or check report (`12`) version bump.
+
 ### Proxy-backed ambient client subclass wrappers and `TxContext` helpers (#213)
 
 **Added**
