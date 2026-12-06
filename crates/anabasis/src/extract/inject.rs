@@ -72,23 +72,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 None => Value::Unknown,
             };
         };
-        // A configured ambient client is the interpreter's to resolve,
-        // whatever the container binds to its class.
-        if let Some(TSType::TSTypeReference(r)) = ty.map(|t| &t.type_annotation)
-            && let TSTypeName::IdentifierReference(id) = &r.type_name
-            && self
-                .p
-                .config
-                .transactions
-                .ambient
-                .iter()
-                .any(|a| a == id.name.as_str())
-        {
-            return match ty {
-                Some(ty) => self.value_of_type(file, ty),
-                None => Value::Unknown,
-            };
-        }
         if !field && self.constructor_below(declaring, into) {
             return match ty {
                 Some(ty) => self.value_of_type(file, ty),
@@ -109,6 +92,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
             None => ty.and_then(|ty| self.type_token(file, ty)),
         };
         let same_as_type = token.is_some() && ty.and_then(|t| self.type_token(file, t)) == token;
+        // A configured ambient client is the interpreter's to resolve only when
+        // no decorator overrides its injection token (e.g. `@Inject('RAW_DB')`
+        // or a custom/unknown decorator must still go through DI).
+        let is_ambient_type = matches!(
+            ty.map(|t| &t.type_annotation),
+            Some(TSType::TSTypeReference(r))
+                if matches!(
+                    &r.type_name,
+                    TSTypeName::IdentifierReference(id)
+                        if self.p.config.transactions.ambient.iter().any(|a| a == id.name.as_str())
+                )
+        );
+        if is_ambient_type
+            && !unread
+            && !matches!(injection, Some(Injection::Unknown))
+            && (!explicit_named || same_as_type)
+        {
+            return match ty {
+                Some(ty) => self.value_of_type(file, ty),
+                None => Value::Unknown,
+            };
+        }
         if let Some(token) = token {
             match self.provided(&token, &class_token(into)) {
                 Provided::Resolved(v) => return v,
@@ -119,12 +124,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
             }
-        } else if explicit_named {
+        } else if explicit_named
+            || (is_ambient_type && (unread || matches!(injection, Some(Injection::Unknown))))
+        {
             return self.opaque_injection(file, ty, Vec::new());
         }
-        match ty {
+        let v = match ty {
             Some(ty) => self.value_of_type(file, ty),
             None => Value::Unknown,
+        };
+        // Preserve `container: true` across DI hops when `provided()` falls back
+        // (e.g. incomplete module graph): a constructor parameter or `@Inject`
+        // property of a container-built class is itself container-built, so its
+        // own `@Inject(...)` overrides are still enforced.
+        if !field || injection.is_some() {
+            match v {
+                Value::Instance(inst) if !inst.container => Value::Instance(Rc::new(Instance {
+                    class: inst.class,
+                    fields: inst.fields.clone(),
+                    container: true,
+                })),
+                other => other,
+            }
+        } else {
+            v
         }
     }
 

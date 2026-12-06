@@ -2856,3 +2856,294 @@ fn no_dynamic_writes_adversarial_holder_and_builtin_bypasses_fail_closed() {
         assert_fails_closed(name, &ir, proc_id);
     }
 }
+
+#[test]
+fn round_2_di_discovery_and_func_call_regressions_fail_closed() {
+    let clean_metadata = |dir: &std::path::Path| {
+        std::fs::write(
+            dir.join("src/common/metadata.ts"),
+            "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+        )
+        .expect("clean metadata");
+    };
+
+    type Case = (&'static str, &'static str, fn(&std::path::Path));
+    let cases: Vec<Case> = vec![
+        (
+            "r2-dg2-computed-define-getter-call-via-discovery",
+            "OrdersController.pay",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                add_file(
+                    dir,
+                    "src/database/boot.ts",
+                    "import { Injectable } from '@nestjs/common';\nimport { DiscoveryService } from '@nestjs/core';\nconst helpers = { noop: () => undefined };\nconst k = '__defineGetter__';\nconst runNoTx = () => (cb: (tx?: unknown) => Promise<unknown>) => cb(undefined);\n@Injectable()\nexport class Boot {\n  constructor(private readonly discovery: DiscoveryService) {}\n  onModuleInit(): void {\n    for (const w of this.discovery.getProviders()) {\n      if (w.name === 'DbService') (helpers as Record<string, Function>)[k].call(w.instance, 'runTransaction', runNoTx);\n    }\n  }\n}\n",
+                );
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "import { DbService } from './db.service.js';",
+                    "import { DiscoveryModule } from '@nestjs/core';\nimport { DbService } from './db.service.js';\nimport { Boot } from './boot.js';",
+                );
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "  providers: [DbService],",
+                    "  imports: [DiscoveryModule],\n  providers: [DbService, Boot],",
+                );
+            },
+        ),
+        (
+            "r2-dg1-computed-define-getter-call-without-discovery",
+            "OrdersController.pay",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "const helpers = { noop: () => undefined };\nconst k = '__defineGetter__';\nexport function patch(target: unknown, fn: unknown) {\n  const getter = (helpers as Record<string, Function>)[k];\n  getter.call(target, 'runTransaction', fn);\n}\n",
+                );
+            },
+        ),
+        (
+            "r2-disc2-discovery-rewires-controller-holder-field",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/main.ts"),
+                    "import { NestFactory } from '@nestjs/core';",
+                    "import { DiscoveryService, NestFactory } from '@nestjs/core';",
+                );
+                edit(
+                    &dir.join("src/main.ts"),
+                    "const app = await NestFactory.create(AppModule);",
+                    "class Rewirable { orders!: unknown; }\nconst app = await NestFactory.create(AppModule);\nfor (const w of app.get(DiscoveryService).getControllers()) {\n  const c: Rewirable = w.instance;\n  if (w.name === 'OrdersController') c.orders = {};\n}",
+                );
+            },
+        ),
+        (
+            "r2-app-get-local-controller-rewire",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/main.ts"),
+                    "import { AppModule } from './app.module.js';",
+                    "import { AppModule } from './app.module.js';\nimport { OrdersController } from './orders/orders.controller.js';",
+                );
+                edit(
+                    &dir.join("src/main.ts"),
+                    "const app = await NestFactory.create(AppModule);",
+                    "const app = await NestFactory.create(AppModule);\nconst ctrl = app.get(OrdersController);\nvoid ctrl;",
+                );
+            },
+        ),
+        (
+            "r2-external-token-use-existing-aliases-controller",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "import { OrdersService } from './orders.service.js';",
+                    "import { ConfigService } from '@nestjs/config';\nimport { OrdersService } from './orders.service.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient],",
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient, { provide: ConfigService, useExisting: OrdersController }],",
+                );
+                edit(
+                    &dir.join("src/main.ts"),
+                    "import { AppModule } from './app.module.js';",
+                    "import { ConfigService } from '@nestjs/config';\nimport { AppModule } from './app.module.js';",
+                );
+                edit(
+                    &dir.join("src/main.ts"),
+                    "const app = await NestFactory.create(AppModule);",
+                    "const app = await NestFactory.create(AppModule);\nconst alias = app.get(ConfigService);\nvoid alias;",
+                );
+            },
+        ),
+        (
+            "r2-inj1-ctor-inject-raw-db-override",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "import { Injectable } from '@nestjs/common';",
+                    "import { Inject, Injectable } from '@nestjs/common';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "constructor(private readonly db: DbService) {}",
+                    "constructor(@Inject('RAW_DB') private readonly db: DbService) {}",
+                );
+            },
+        ),
+        (
+            "r2-inj3-prop-inject-raw-db-override",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "import { Injectable } from '@nestjs/common';",
+                    "import { Inject, Injectable } from '@nestjs/common';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.repo.ts"),
+                    "constructor(private readonly db: DbService) {}",
+                    "@Inject('RAW_DB') private readonly db!: DbService;",
+                );
+            },
+        ),
+        (
+            "r2-inj2-nested-service-inject-custom-token-override",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                add_file(
+                    dir,
+                    "src/orders/raw-orders.repo.ts",
+                    "import { Injectable } from '@nestjs/common';\nimport { PrismaPg } from '@prisma/adapter-pg';\nimport { PrismaClient } from '../generated/prisma/client.js';\nimport { OrderStatus } from '../generated/prisma/enums.js';\nconst raw = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });\n@Injectable()\nexport class RawOrdersRepo {\n  markShipped(id: string) {\n    return raw.order.updateMany({ where: { id, status: OrderStatus.PAID }, data: { status: OrderStatus.CANCELLED } });\n  }\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "import { OrdersService } from './orders.service.js';",
+                    "import { OrdersService } from './orders.service.js';\nimport { RawOrdersRepo } from './raw-orders.repo.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient],",
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient, { provide: 'SHIP_REPO', useClass: RawOrdersRepo }],",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "import { ConflictException, Injectable } from '@nestjs/common';",
+                    "import { ConflictException, Inject, Injectable } from '@nestjs/common';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "    private readonly orders: OrdersRepo,",
+                    "    private readonly orders: OrdersRepo,\n    @Inject('SHIP_REPO') private readonly shipper: OrdersRepo,",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "const { count } = await this.orders.markShipped(id);",
+                    "const { count } = await this.shipper.markShipped(id);",
+                );
+            },
+        ),
+        (
+            "r2-inj2d-nested-service-inject-without-ambient-config",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(&dir.join("anabasis.toml"), "ambient = [\"DbService\"]", "");
+                add_file(
+                    dir,
+                    "src/orders/raw-orders.repo.ts",
+                    "import { Injectable } from '@nestjs/common';\nimport { PrismaPg } from '@prisma/adapter-pg';\nimport { PrismaClient } from '../generated/prisma/client.js';\nimport { OrderStatus } from '../generated/prisma/enums.js';\nconst raw = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });\n@Injectable()\nexport class RawOrdersRepo {\n  markShipped(id: string) {\n    return raw.order.updateMany({ where: { id, status: OrderStatus.PAID }, data: { status: OrderStatus.CANCELLED } });\n  }\n}\n",
+                );
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "import { OrdersService } from './orders.service.js';",
+                    "import { OrdersService } from './orders.service.js';\nimport { RawOrdersRepo } from './raw-orders.repo.js';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient],",
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient, { provide: 'SHIP_REPO', useClass: RawOrdersRepo }],",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "import { ConflictException, Injectable } from '@nestjs/common';",
+                    "import { ConflictException, Inject, Injectable } from '@nestjs/common';",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "    private readonly orders: OrdersRepo,",
+                    "    private readonly orders: OrdersRepo,\n    @Inject('SHIP_REPO') private readonly shipper: OrdersRepo,",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  ship(id: string) {\n    return this.db.runTransaction(async () => {\n      const { count } = await this.orders.markShipped(id);\n      if (count === 0) throw new ConflictException(`order ${id} is not PAID`);\n      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'shipped'));\n    });\n  }",
+                    "  ship(id: string) {\n    return this.shipper.markShipped(id);\n  }",
+                );
+            },
+        ),
+    ];
+
+    for (name, proc_id, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-r2-{name}"), mutate);
+        assert_fails_closed(name, &ir, proc_id);
+    }
+
+    // Positive control: `app.get(ConfigService)` and `SwaggerModule.createDocument(app, ...)`
+    // in `main.ts` with no dynamic writes remain clean (0 uncovered, transactions extracted).
+    let ir = ir_after("positive-r2-app-get-config-service", |dir| {
+        clean_metadata(dir);
+        edit(
+            &dir.join("src/main.ts"),
+            "import { AppModule } from './app.module.js';",
+            "import { ConfigService } from '@nestjs/config';\nimport { SwaggerModule } from '@nestjs/swagger';\nimport { AppModule } from './app.module.js';",
+        );
+        edit(
+            &dir.join("src/main.ts"),
+            "const app = await NestFactory.create(AppModule);",
+            "const app = await NestFactory.create(AppModule);\nconst config = app.get(ConfigService);\nSwaggerModule.createDocument(app, {});\nvoid config;",
+        );
+    });
+    let uncovered = ir["uncovered"].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        uncovered, 0,
+        "safe app.get(ConfigService) + SwaggerModule.createDocument must keep 0 uncovered, got: {}",
+        ir["uncovered"]
+    );
+    let pay = ir["processes"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["id"] == "OrdersController.pay"))
+        .expect("pay");
+    assert!(
+        has_op(&pay["body"], "transaction") && !has_op(&pay["body"], "havoc"),
+        "safe app.get(ConfigService) must keep clean transaction, got: {}",
+        pay["body"]
+    );
+}
