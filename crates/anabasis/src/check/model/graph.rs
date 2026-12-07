@@ -408,7 +408,11 @@ impl<'m> ProcCompiler<'m> {
     /// after it.
     pub(super) fn outcomes(stmt: &Stmt) -> Vec<(Outcome, bool)> {
         match &stmt.kind {
-            StmtKind::Create { .. } | StmtKind::ReadMany { .. } => {
+            StmtKind::Create { must_hit: true, .. } => vec![(Outcome::Hit, false)],
+            StmtKind::Create {
+                must_hit: false, ..
+            }
+            | StmtKind::ReadMany { .. } => {
                 vec![(Outcome::Hit, false), (Outcome::Miss, false)]
             }
             StmtKind::Read {
@@ -445,6 +449,9 @@ impl<'m> ProcCompiler<'m> {
                 let s = &self.stmts[*stmt];
                 s.used_fields(&mut uses);
                 match &s.kind {
+                    StmtKind::Create { slot, .. } => {
+                        defs.extend(slot.clone());
+                    }
                     StmtKind::Read {
                         field,
                         nums,

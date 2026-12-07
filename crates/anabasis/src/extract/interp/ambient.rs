@@ -211,7 +211,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             || self.ambient_pending.is_some()
             || self.pure > 0
             || self.writes.symbol_tampered
-            || self.writes.writes_dynamic()
             || self.writes.writes_prop_or_field_static(key)
             || self.writes.accessor(key)
         {
@@ -1584,7 +1583,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 && self.pure == 0
                 && !self.p.config.transactions.ambient.is_empty()
                 && !self.writes.symbol_tampered
-                && !self.writes.writes_dynamic()
                 && !self.writes.writes_prop_or_accessor_static("getStore")
                 && !self.writes.writes_prop_or_accessor_static("run")
                 && self.audit_runtime_base_imports()

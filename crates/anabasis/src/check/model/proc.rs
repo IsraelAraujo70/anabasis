@@ -58,6 +58,7 @@ pub(super) struct Named {
 
 #[derive(Debug, Clone)]
 pub(super) enum BindKind {
+    Create,
     Read {
         row: Row,
     },
@@ -448,6 +449,13 @@ impl<'m> ProcCompiler<'m> {
     pub(super) fn index(&mut self, ops: &[Op], lp: Option<usize>) {
         for op in ops {
             match op {
+                Op::Create {
+                    entity,
+                    bind: Some(bind),
+                    ..
+                } => {
+                    self.add_bind(bind, entity, BindKind::Create, lp);
+                }
                 Op::Read {
                     entity, row, bind, ..
                 } => {
@@ -600,6 +608,15 @@ impl<'m> ProcCompiler<'m> {
                         through: Some(root.clone()),
                     };
                 }
+                BindKind::Create => {
+                    return Named {
+                        class: Some(Class::Picked {
+                            bind: root.clone(),
+                            lp: info.lp,
+                        }),
+                        through: None,
+                    };
+                }
                 _ => {}
             }
         }
@@ -711,7 +728,20 @@ impl<'m> ProcCompiler<'m> {
                     lock: Lock::Row { entity, row },
                     ..
                 } if self.mine(entity) => named.extend(self.named_row(row)),
-                Op::Create { entity, set, .. } => {
+                Op::Create {
+                    entity, set, bind, ..
+                } => {
+                    if self.mine(entity)
+                        && let Some(bind) = bind
+                    {
+                        named.push(Named {
+                            class: Some(Class::Picked {
+                                bind: bind.clone(),
+                                lp: self.binds[bind].lp,
+                            }),
+                            through: None,
+                        });
+                    }
                     named.extend(self.parent_named(entity, set).into_iter().map(|(_, n)| n));
                 }
                 Op::Call { target, args, .. } => {

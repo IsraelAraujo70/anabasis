@@ -3,11 +3,7 @@
 # `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
 # step that can leave the row breaking it.
 
-[[uncovered]]
-file = "src/payments/payments.service.ts"
-line = 16
-snippet = "await tx.ledgerEntry.create({ data: { paymentId: payment.id, kind: EntryKind.DEBIT, amount } });"
-why = "The DEBIT entry names its payment by the id the create of the same transaction returned, which the extractor cannot name. Modeled as an entry of any payment: it counts in no promise, which counts REVERSAL entries only."
+uncovered = []
 
 [promises.terminal-is-final]
 verdict = "holds"

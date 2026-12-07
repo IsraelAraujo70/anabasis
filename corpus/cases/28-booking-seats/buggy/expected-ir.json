@@ -44,11 +44,11 @@
           "then": [
             { "op": "throw", "at": "src/shows/shows.service.ts:11:7", "via": ["src/shows/shows.controller.ts:16:12"] }
           ] },
-        { "op": "create", "entity": "Show", "status": {"default": true},
+        { "op": "create", "entity": "Show", "status": {"default": true}, "bind": "show",
           "at": "src/shows/shows.service.ts:13:24", "via": ["src/shows/shows.controller.ts:16:12"] },
         { "op": "for_each", "bind": "label", "at": "src/shows/shows.service.ts:14:5", "via": ["src/shows/shows.controller.ts:16:12"],
           "body": [
-            { "op": "create", "entity": "Seat", "status": {"default": true}, "set": {"showId": "?"},
+            { "op": "create", "entity": "Seat", "status": {"default": true}, "set": {"showId": "show.id"},
               "at": "src/shows/shows.service.ts:15:13", "via": ["src/shows/shows.controller.ts:16:12"] }
           ] }
       ] }
@@ -62,7 +62,5 @@
         {"cmp": [{"field": "status", "row": "b"}, "!=", "ACTIVE"]}
       ]} }
   ],
-  "uncovered": [
-    { "at": "src/shows/shows.service.ts:15:13", "why": "a value of Seat.showId the extractor cannot evaluate: modeled as any value" }
-  ]
+  "uncovered": []
 }

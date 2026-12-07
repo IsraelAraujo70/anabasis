@@ -2253,7 +2253,15 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                         let add = |base: &str| -> String {
                             let ex: Vec<String> = deltas
                                 .iter()
-                                .map(|(d, n)| format!("!.{n} = {base}.{n} + {}.{d}", s.l))
+                                .map(|(d, n)| {
+                                    let sum = arith(
+                                        s.nums,
+                                        "+",
+                                        &format!("{base}.{n}"),
+                                        &format!("{}.{d}", s.l),
+                                    );
+                                    format!("!.{n} = {sum}")
+                                })
                                 .collect();
                             format!("[{base} EXCEPT {}]", ex.join(", "))
                         };
@@ -2946,7 +2954,16 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
     }
     s.outcome = Some(outcome);
     match (&stmt.kind, outcome) {
-        (StmtKind::Create { status, set, stamp }, Outcome::Hit) => {
+        (
+            StmtKind::Create {
+                status,
+                set,
+                stamp,
+                slot,
+                ..
+            },
+            Outcome::Hit,
+        ) => {
             // Several rows: any of them that is absent.
             let r = if par.is_some() {
                 par.clone()
@@ -3017,6 +3034,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     s,
                 );
             }
+            if let (Some(f), Some(r)) = (slot, r) {
+                s.set_local(&[(f.clone(), r.to_owned())]);
+            }
             s.seen = Some((t, row_vals));
         }
         (
@@ -3054,12 +3074,17 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     // Related rows' numbers: with what the run's own
                     // transaction added and has not committed.
                     let d = delta_field(fields[*i]);
-                    let pending = if stmt.in_tx && has_field(proc, &d) {
-                        format!(" + {}.{d}", s.l)
+                    let val = if stmt.in_tx && has_field(proc, &d) {
+                        arith(
+                            s.nums,
+                            "+",
+                            &format!("{vv}.{}", fields[*i]),
+                            &format!("{}.{d}", s.l),
+                        )
                     } else {
-                        String::new()
+                        format!("{vv}.{}", fields[*i])
                     };
-                    updates.push((f.clone(), format!("{vv}.{}{pending}", fields[*i])));
+                    updates.push((f.clone(), val));
                     s.fresh.insert(f.clone());
                 }
                 vv
@@ -3182,8 +3207,8 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     let e = s.num_in(u.expr(), field_dom(model, *i));
                     let d = delta_field(fields[*i]);
                     let v = match u {
-                        NUpdate::Add(_) => format!("{}.{d} + {e}", s.l),
-                        NUpdate::Sub(_) => format!("{}.{d} - {e}", s.l),
+                        NUpdate::Add(_) => arith(s.nums, "+", &format!("{}.{d}", s.l), &e),
+                        NUpdate::Sub(_) => arith(s.nums, "-", &format!("{}.{d}", s.l), &e),
                         NUpdate::Set(_) => unreachable!("a pending change is an addition"),
                     };
                     local.push((d, v));
@@ -3196,8 +3221,8 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     let old = format!("{vv}.{}", fields[*i]);
                     let v = match u {
                         NUpdate::Set(_) => e,
-                        NUpdate::Add(_) => format!("{old} + {e}"),
-                        NUpdate::Sub(_) => format!("{old} - {e}"),
+                        NUpdate::Add(_) => arith(s.nums, "+", &old, &e),
+                        NUpdate::Sub(_) => arith(s.nums, "-", &old, &e),
                     };
                     updates.push((*i, v));
                 }
@@ -3721,8 +3746,8 @@ fn bulk_write(
             let old = format!("{vv}.{}", fields[*i]);
             let v = match u {
                 NUpdate::Set(_) => e,
-                NUpdate::Add(_) => format!("{old} + {e}"),
-                NUpdate::Sub(_) => format!("{old} - {e}"),
+                NUpdate::Add(_) => arith(s.nums, "+", &old, &e),
+                NUpdate::Sub(_) => arith(s.nums, "-", &old, &e),
             };
             if *i < model.nums.len() {
                 // A number leaving the range is followed no further.

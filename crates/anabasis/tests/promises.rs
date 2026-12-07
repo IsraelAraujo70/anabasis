@@ -1080,7 +1080,7 @@ fn related_rows_outside_the_subset_are_an_error_at_their_place() {
         (
             "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.amount > 0).count() <= 1);",
             "4:79",
-            "`amount` is not an enum field",
+            "`amount` is not an enum or String field",
         ),
         (
             "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === p.status).count() <= 1);",
@@ -1090,7 +1090,7 @@ fn related_rows_outside_the_subset_are_an_error_at_their_place() {
         (
             "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).sum((e) => e.kind) <= p.amount);",
             "4:88",
-            "`kind` is a EntryKind: `sum` totals a required `Int` field",
+            "`kind` is a EntryKind: `sum` totals a required `Int` or `Decimal` field",
         ),
         (
             "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).filter((e) => e.kind === EntryKind.DEBIT));",
@@ -1120,7 +1120,7 @@ fn related_rows_outside_the_subset_are_an_error_at_their_place() {
         (
             "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= p.status);",
             "4:88",
-            "compare a count or a sum with an integer or an `Int` field",
+            "compare a count or an `Int` sum with an integer or an `Int` field",
         ),
         (
             "promise<Payment>('a', (p) => rows<Payment>((e) => e.id === p.id).count() <= 1);",

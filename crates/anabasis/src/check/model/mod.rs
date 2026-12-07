@@ -600,6 +600,11 @@ pub enum StmtKind {
         set: Vec<(usize, NExpr)>,
         /// What it puts in the lease's time field.
         stamp: Option<Stamp>,
+        /// Several rows: the slot field set to the row this create allocates.
+        slot: Option<String>,
+        /// When `true`, this create is specialized to produce the tracked row
+        /// (or a tracked slot) and cannot silently create an unmodeled row.
+        must_hit: bool,
     },
     Read {
         field: Option<String>,

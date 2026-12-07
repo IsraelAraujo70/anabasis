@@ -115,13 +115,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // defines `.catch` or `fn` resolves exclusively to untouched `async`
         // functions (guaranteed to return a native Promise), summarize the inner
         // detached call directly instead of falling back to havoc.
-        if !self.writes.writes("catch")
-            && !self.writes.accessor("catch")
-            && !self.writes.writes("then")
-            && !self.writes.accessor("then")
-            && !self.writes.writes("Promise")
-            && !self.writes.writes("prototype")
-            && !self.writes.writes("__proto__")
+        if !self.writes.writes_builtin("catch")
+            && !self.writes.writes_builtin("then")
+            && !self.writes.writes_builtin("Promise")
             && !self.writes.symbol_tampered
             && let Some(member) = super::interp::strip_parens(&call.callee).as_member_expression()
             && super::interp::prop_name(member) == Some("catch")
@@ -175,7 +171,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         &mut self,
         call: &'a oxc_ast::ast::CallExpression<'a>,
     ) -> bool {
-        if self.writes.writes_dynamic() || self.writes.symbol_tampered {
+        if self.writes.builtin_proto_written || self.writes.symbol_tampered {
             return false;
         }
         let callee_expr = super::interp::strip_parens(&call.callee);
@@ -320,6 +316,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             std::mem::take(&mut self.choices),
             std::mem::take(&mut self.loops),
             std::mem::take(&mut self.ambient_loops),
+            std::mem::replace(&mut self.current_loop, 0),
             std::mem::take(&mut self.tries),
             self.summarize_at.take(),
             std::mem::take(&mut self.process_db),
@@ -329,6 +326,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             std::mem::take(&mut self.summary_arg_fields),
             self.pre_eval_args.take(),
             std::mem::replace(&mut self.ran_async, false),
+            std::mem::replace(&mut self.after_commit_depth, 0),
+            std::mem::take(&mut self.primitive_names),
         );
         let ops = self.capture(|x| {
             x.call_func_with_spread(
@@ -348,6 +347,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             choices,
             loops,
             ambient_loops,
+            saved_current_loop,
             tries,
             summarize_at,
             saved_process_db,
@@ -357,7 +357,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             saved_summary_arg_fields,
             saved_pre_eval_args,
             saved_ran_async,
+            saved_after_commit_depth,
+            saved_primitive_names,
         ) = saved;
+        self.primitive_names = saved_primitive_names;
+        self.after_commit_depth = saved_after_commit_depth;
         self.ambient = ambient;
         self.ambient_ctx = ambient_ctx;
         self.ambient_store = ambient_store;
@@ -367,6 +371,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.choices = choices;
         self.loops = loops;
         self.ambient_loops = ambient_loops;
+        self.current_loop = saved_current_loop;
         self.tries = tries;
         self.summarize_at = summarize_at;
         self.summary_arg_containers = saved_summary_arg_containers;
@@ -521,6 +526,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     items.iter().any(|item| walk(item, arg_containers, seen))
                 }
+                Value::Guarded {
+                    value, fallback, ..
+                } => walk(value, arg_containers, seen) || walk(fallback, arg_containers, seen),
                 Value::OneOf(alts) => {
                     if !seen.insert((3, Rc::as_ptr(alts) as usize)) {
                         return false;
@@ -848,6 +856,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .iter()
                     .any(|i| self.value_has_risky_func_inner(i, seen, depth + 1))
             }
+            Value::Guarded {
+                value, fallback, ..
+            } => {
+                let value = value.clone();
+                let fallback = fallback.clone();
+                self.value_has_risky_func_inner(&value, seen, depth + 1)
+                    || self.value_has_risky_func_inner(&fallback, seen, depth + 1)
+            }
             Value::Object(o) => {
                 if !seen.insert((2, Rc::as_ptr(o) as usize)) {
                     return false;
@@ -1143,6 +1159,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 | Value::Null
                 | Value::Bool(_)
                 | Value::Num(_)
+                | Value::Number(_)
+                | Value::Decimal(_)
+                | Value::Time(_)
+                | Value::DefinedScalar
+                | Value::RandomId
                 | Value::Str(_)
                 | Value::Template(_)
                 | Value::Name(_)
@@ -1157,6 +1178,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     items.iter().all(|item| walk(item, seen))
                 }
+                Value::OneOf(alts) => {
+                    if !seen.insert((3, Rc::as_ptr(alts) as usize)) {
+                        return true;
+                    }
+                    alts.iter().all(|alt| walk(alt, seen))
+                }
                 Value::Object(o) => {
                     if !seen.insert((1, Rc::as_ptr(o) as usize)) {
                         return true;
@@ -1164,6 +1191,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     !o.opaque && o.props.iter().all(|(_, v)| walk(v, seen))
                 }
                 Value::CondObj(c) => walk_cond(c, seen),
+                Value::Guarded {
+                    value, fallback, ..
+                } => walk(value, seen) && walk(fallback, seen),
                 _ => false,
             }
         }

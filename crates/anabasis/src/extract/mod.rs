@@ -12,7 +12,7 @@
 //! code no entry point reaches, an `uncovered` entry alone.
 
 mod callees;
-mod escape;
+pub(crate) mod escape;
 mod finalize;
 mod generic;
 mod inject;
@@ -125,6 +125,9 @@ pub(crate) struct EntityInfo {
     /// Foreign keys to other entities, in schema order: the field and the
     /// entity it names a row of.
     pub rels: Vec<(String, String)>,
+    /// Logical scalar links declared in `rows(...)` promises (not Prisma
+    /// `@relation`s): `(child_field, target_entity, target_ref_field)`.
+    pub logical_rels: Vec<(String, String, String)>,
     /// Fields of `generated` with no random default that some create set to
     /// a random id: only those are generated (a row nothing creates that way
     /// may carry any id).
@@ -135,6 +138,9 @@ pub(crate) struct EntityInfo {
     pub set_later: BTreeSet<String>,
     /// The tracked enum fields (some of `nums`), with their values.
     pub enums: BTreeMap<String, Vec<String>>,
+    /// For required `String` fields tracked via synthetic finite domains from
+    /// `rows(...)` filters: the sentinel label representing any other string.
+    pub other_labels: BTreeMap<String, String>,
     /// For an outbox some consumer is fed by: the text fields its delivery
     /// filters on, which a create records when it sets them to a literal.
     pub tags: Vec<String>,
@@ -142,6 +148,7 @@ pub(crate) struct EntityInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BindKind {
+    Create,
     Read,
     ReadMany,
     Write,
@@ -258,6 +265,11 @@ pub(crate) struct Extractor<'p, 'a> {
     /// unknown. Handing out `event.id` changes nothing above it (`event.type`
     /// is still what it was); handing out `event` changes every field.
     pub dirty: HashSet<ops::Name>,
+    /// `Name`s proven at runtime (e.g. via `typeof x === 'string' | 'number'`)
+    /// to hold an immutable JS primitive value in the current branch, so handing
+    /// the value itself out cannot mutate it in place (ancestor mutations still
+    /// invalidate via `self.changed`).
+    pub primitive_names: HashSet<ops::Name>,
     /// Above zero while evaluating module-level initializers: no calls run.
     pub(crate) pure: u32,
     /// Some entity has tracked numeric fields: comparisons of integers are
@@ -330,6 +342,9 @@ pub(crate) struct Extractor<'p, 'a> {
     /// inside when the open ambient transaction began.
     pub loops: u32,
     pub ambient_loops: u32,
+    /// Monotonic loop instance counter and current active loop id (`0` outside loops).
+    pub loop_seq: u64,
+    pub current_loop: u64,
     /// How many bodies of a `try` around database work the run is inside
     /// (`ops::route_to_catch`).
     pub tries: u32,
@@ -431,7 +446,30 @@ pub(crate) struct ProcessDbState<'a> {
     pub assigned_locals: HashMap<(FileId, SymbolId), Vec<Value<'a>>>,
     pub written_props: HashSet<String>,
     pub written_any_prop: bool,
+    /// Non-DB in-memory property names written during this process (kept
+    /// separate from `written_props` / `written_any_prop` so ordinary object
+    /// mutations do not DB-taint `this.prisma` / service instances).
+    pub non_db_written_props: HashSet<String>,
+    /// Whether a computed/dynamic non-DB property write occurred in this process.
+    pub non_db_written_any_prop: bool,
+    /// Monotonic counter bumped whenever a DB or non-DB property write occurs
+    /// in the current process, so rows read *after* an unrelated earlier write
+    /// are not retroactively invalidated.
+    pub written_epoch: u64,
+    /// Local `Value::Mutable(id)` arrays initialized from an array literal of
+    /// objects that have only been appended to via `.push(...)` (even across
+    /// inlined helper calls and loops). `Some(elems)` is the deduplicated set of
+    /// pushed element shapes; `None` means invalidated by an untracked mutation
+    /// or escape.
+    pub pushed_arrays: HashMap<u32, Option<Vec<Value<'a>>>>,
+    /// Local `Value::Mutable(id)` objects whose top-level scalar properties are
+    /// snapshotted at creation alongside the active `current_loop` id and
+    /// optional closed key list (`Some(keys)` when the source literal was
+    /// non-opaque), invalidated on any mutation, unknown call, or shared escape.
+    pub tracked_objs: HashMap<u32, Option<TrackedObj<'a>>>,
 }
+
+pub(crate) type TrackedObj<'a> = (u64, Rc<value::Obj<'a>>, Option<Vec<String>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BreakKind {
@@ -760,19 +798,63 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
-        // The foreign keys a count of related rows ties to a promise's row,
-        // by the model they are fields of.
+        // The foreign keys (and logical scalar keys) a count or sum of related
+        // rows ties to a promise's row, by the model they are fields of.
         let mut counted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Logical scalar links from `rows(...)` promises that have no schema
+        // `@relation`: child_model -> set of `(child_field, parent_model, parent_ref)`.
+        let mut logical_links: BTreeMap<String, BTreeSet<(String, String, String)>> =
+            BTreeMap::new();
+        // String literals referenced by `rows(...)` filters on `String` fields:
+        // `(child_model, field)` -> set of literals.
+        let mut string_domains: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        fn collect_string_literals(
+            expr: &ir::Expr,
+            model: &crate::adapter::prisma::schema::ModelDef,
+            out: &mut BTreeMap<(String, String), BTreeSet<String>>,
+        ) {
+            match expr {
+                ir::Expr::Cmp { left, right, .. } => {
+                    for (a, b) in [(left, right), (right, left)] {
+                        if let (ir::Term::Field { field, .. }, ir::Term::State(lit)) = (a, b)
+                            && model.field(field).is_some_and(|f| f.ty == "String")
+                        {
+                            out.entry((model.name.clone(), field.clone()))
+                                .or_default()
+                                .insert(lit.clone());
+                        }
+                    }
+                }
+                ir::Expr::Outcome { .. } => {}
+                ir::Expr::Not(e) | ir::Expr::Ever(e) => collect_string_literals(e, model, out),
+                ir::Expr::And(es) | ir::Expr::Or(es) => {
+                    for e in es {
+                        collect_string_literals(e, model, out);
+                    }
+                }
+            }
+        }
         for promise in &promises.promises {
-            if let ir::Rule::Holds(e) = &promise.rule {
-                let mut terms = Vec::new();
-                e.counts(&mut terms);
-                for t in terms {
-                    if let ir::Term::Count { count } = t {
-                        counted
-                            .entry(count.entity.clone())
-                            .or_default()
-                            .insert(count.field.clone());
+            for r in promise.related() {
+                counted
+                    .entry(r.entity.clone())
+                    .or_default()
+                    .insert(r.field.clone());
+                if let Some(child_model) = p.schema.model(&r.entity) {
+                    let has_schema_rel = child_model
+                        .relations()
+                        .iter()
+                        .any(|(fk, ..)| fk.name == r.field);
+                    if !has_schema_rel {
+                        let refd = r.references.clone().unwrap_or_else(|| "id".to_owned());
+                        logical_links.entry(r.entity.clone()).or_default().insert((
+                            r.field.clone(),
+                            promise.entity.clone(),
+                            refd,
+                        ));
+                    }
+                    if let Some(filter) = &r.filter {
+                        collect_string_literals(filter, child_model, &mut string_domains);
                     }
                 }
             }
@@ -812,6 +894,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if named.contains(&fk.name) {
                     relational.insert(model.name.clone());
                     todo.push(target.to_owned());
+                }
+            }
+            if let Some(links) = logical_links.get(&model.name) {
+                relational.insert(model.name.clone());
+                for (_, target, _) in links {
+                    todo.push(target.clone());
                 }
             }
         }
@@ -872,8 +960,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .map(|f| f.name.clone())
                 .collect();
             // A field a promise names that is typed by an enum (not the
-            // status): tracked as a value of that enum.
-            let enums: BTreeMap<String, Vec<String>> = model
+            // status), or a required String field filtered against literals in
+            // a `rows(...)` promise: tracked over a finite domain.
+            let mut enums: BTreeMap<String, Vec<String>> = model
                 .fields
                 .iter()
                 .filter(|f| named.contains(&f.name) && !f.list)
@@ -886,6 +975,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ))
                 })
                 .collect();
+            let mut other_labels: BTreeMap<String, String> = BTreeMap::new();
+            for f in model
+                .fields
+                .iter()
+                .filter(|f| f.ty == "String" && !f.optional && !f.list && named.contains(&f.name))
+            {
+                if let Some(literals) = string_domains.get(&(model.name.clone(), f.name.clone()))
+                    && !literals.is_empty()
+                {
+                    let mut sentinel = "__other__".to_owned();
+                    while literals.contains(&sentinel) {
+                        sentinel.push('_');
+                    }
+                    let mut values: Vec<String> = literals.iter().cloned().collect();
+                    values.push(sentinel.clone());
+                    enums.insert(f.name.clone(), values);
+                    other_labels.insert(f.name.clone(), sentinel);
+                }
+            }
             ents.push(EntityInfo {
                 name: model.name.clone(),
                 model: index,
@@ -921,9 +1029,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 promised,
                 generated,
                 rels: Vec::new(),
+                logical_rels: Vec::new(),
                 made: BTreeSet::new(),
                 set_later,
                 enums,
+                other_labels,
                 tags: promises
                     .deliveries
                     .iter()
@@ -936,13 +1046,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         relational.extend(related.iter().cloned());
         let is_entity = |name: &str| ents.iter().any(|e: &EntityInfo| e.name == name);
-        let rels: Vec<Vec<(String, String)>> = ents
+        type EntityRels = (Vec<(String, String)>, Vec<(String, String, String)>);
+        let rels: Vec<EntityRels> = ents
             .iter()
             .map(|e| {
                 if !relational.contains(&e.name) {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 }
-                p.schema.models[e.model]
+                let mut schema_rels: Vec<(String, String)> = p.schema.models[e.model]
                     .relations()
                     .into_iter()
                     .filter(|(_, target, refd)| {
@@ -953,11 +1064,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 .is_some_and(|f| f.id || f.unique)
                     })
                     .map(|(fk, target, _)| (fk.name.clone(), target.to_owned()))
-                    .collect()
+                    .collect();
+                let mut logical = Vec::new();
+                if let Some(links) = logical_links.get(&e.name) {
+                    for (fk, target, refd) in links {
+                        if is_entity(target) && !schema_rels.iter().any(|(f, _)| f == fk) {
+                            schema_rels.push((fk.clone(), target.clone()));
+                            logical.push((fk.clone(), target.clone(), refd.clone()));
+                        }
+                    }
+                }
+                (schema_rels, logical)
             })
             .collect();
-        for (e, r) in ents.iter_mut().zip(rels) {
+        for (e, (r, lr)) in ents.iter_mut().zip(rels) {
             e.rels = r;
+            e.logical_rels = lr;
         }
         // Counts and sums of related rows are numbers the code compares.
         let track_nums = ents.iter().any(|e| !e.nums.is_empty())
@@ -999,6 +1121,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             writes,
             classes,
             dirty: HashSet::new(),
+            primitive_names: HashSet::new(),
             pure: 0,
             track_nums,
             track_times,
@@ -1029,6 +1152,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             lost_queues: HashSet::new(),
             loops: 0,
             ambient_loops: 0,
+            loop_seq: 0,
+            current_loop: 0,
             tries: 0,
             next_id: 0,
             clock: 0,
@@ -1077,7 +1202,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let values = ent.enums.get(f).cloned().unwrap_or_default();
                     ir::NumField {
                         name: f.clone(),
-                        enum_name: (!values.is_empty()).then(|| def.ty.clone()),
+                        enum_name: (!values.is_empty() && schema.enum_def(&def.ty).is_some())
+                            .then(|| def.ty.clone()),
                         values,
                         at: loc(def.at),
                         scale: def.scale,
@@ -1106,7 +1232,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .filter(|f| ent.set_later.contains(&f.name))
                 .map(|f| f.name.clone())
                 .collect();
-            let relations: Vec<ir::Relation> = model
+            let mut relations: Vec<ir::Relation> = model
                 .relations()
                 .into_iter()
                 .filter(|(fk, ..)| ent.rels.iter().any(|(f, _)| *f == fk.name))
@@ -1118,6 +1244,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     at: loc(fk.at),
                 })
                 .collect();
+            for (fk_name, target, refd) in &ent.logical_rels {
+                if let Some(fk) = model.field(fk_name) {
+                    relations.push(ir::Relation {
+                        field: fk.name.clone(),
+                        entity: target.clone(),
+                        references: refd.clone(),
+                        optional: fk.optional,
+                        at: loc(fk.at),
+                    });
+                }
+            }
             // A key of random ids only never collides.
             let keys: Vec<Vec<String>> = if self.keyed.contains(&ent.name) {
                 model
@@ -1687,6 +1824,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> ir::Process {
         self.binds.clear();
         self.dirty.clear();
+        self.primitive_names.clear();
         self.block.clear();
         self.txs.clear();
         self.ambient = None;
@@ -1700,6 +1838,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.lost_queues.clear();
         self.loops = 0;
         self.ambient_loops = 0;
+        self.loop_seq = 0;
+        self.current_loop = 0;
         self.pending_name = None;
         self.callback_outcome = None;
         self.process_db = ProcessDbState::default();

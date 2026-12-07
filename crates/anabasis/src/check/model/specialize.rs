@@ -573,6 +573,8 @@ impl<'m> ProcCompiler<'m> {
                         status,
                         set: Vec::new(),
                         stamp: None,
+                        slot: None,
+                        must_hit: false,
                     };
                     out.push(Self::parent_stmt(kind, at, via));
                 }
@@ -680,6 +682,7 @@ impl<'m> ProcCompiler<'m> {
                     entity,
                     status,
                     set,
+                    bind,
                     at,
                     via,
                     ..
@@ -716,7 +719,38 @@ impl<'m> ProcCompiler<'m> {
                             (i, e)
                         })
                         .collect();
-                    out.push(Self::stmt(StmtKind::Create { status, set, stamp }, at, via));
+                    if let Some(bind) = bind {
+                        let picked = Class::Picked {
+                            bind: bind.clone(),
+                            lp: self.binds[bind].lp,
+                        };
+                        if assign.get(&picked).copied().unwrap_or(false) {
+                            let slot = mode.multi.then(|| self.slot_field(&picked));
+                            out.push(Self::stmt(
+                                StmtKind::Create {
+                                    status,
+                                    set,
+                                    stamp,
+                                    slot,
+                                    must_hit: true,
+                                },
+                                at,
+                                via,
+                            ));
+                        }
+                    } else {
+                        out.push(Self::stmt(
+                            StmtKind::Create {
+                                status,
+                                set,
+                                stamp,
+                                slot: None,
+                                must_hit: false,
+                            },
+                            at,
+                            via,
+                        ));
+                    }
                 }
                 Op::Read {
                     entity,
@@ -1370,6 +1404,7 @@ impl<'m> ProcCompiler<'m> {
                 continue;
             }
             match info.kind {
+                BindKind::Create => {}
                 BindKind::ReadMany => resets.push(listed_field(name)),
                 BindKind::Read { .. } => {
                     resets.push(bind_field(name));

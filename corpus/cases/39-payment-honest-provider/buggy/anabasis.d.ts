@@ -117,22 +117,32 @@ export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | n
 /**
  * Inside a promise over one row, the rows of another model tied to it:
  * `rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL)`.
- * `where` compares one foreign key of `Row` to the promise's model with the
- * promise row's id, with `===`; it may also test the status and enum fields
- * of `Row` against their values, with `===` and `!==`, joined by `&&`, `||`
- * and `!`.
+ * `where` compares one foreign key (or scalar key of matching type) of `Row`
+ * to the promise row's id or unique field, with `===`; it may also test the
+ * status, enum, and required string fields of `Row` against their values, with
+ * `===` and `!==`, joined by `&&`, `||` and `!`.
  */
 export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
+
+/** A `Decimal` value whose ordering and equality are checked through methods. */
+export interface DecimalComparable {
+  gt(other: DecimalComparable | number | string): boolean;
+  gte(other: DecimalComparable | number | string): boolean;
+  lt(other: DecimalComparable | number | string): boolean;
+  lte(other: DecimalComparable | number | string): boolean;
+  eq(other: DecimalComparable | number | string): boolean;
+}
 
 /** The rows `rows(...)` selected, as the database has them committed. */
 export interface Rows<Row> {
   /** How many there are. Compare it with an integer or an `Int` field of the promise's row. */
   count(): number;
-  /** The total of one required `Int` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
+  /** The total of one required `Int` or `Decimal` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
   sum(field: (row: Row) => number): number;
-  /** Each of them passes `test`, a test of their status and enum fields; true when there are none. */
+  sum<T extends DecimalComparable>(field: (row: Row) => T): T;
+  /** Each of them passes `test`, a test of their status, enum, and string fields; true when there are none. */
   every(test: (row: Row) => boolean): boolean;
-  /** One of them at least passes `test`, a test of their status and enum fields; false when there are none. */
+  /** One of them at least passes `test`, a test of their status, enum, and string fields; false when there are none. */
   some(test: (row: Row) => boolean): boolean;
 }
 

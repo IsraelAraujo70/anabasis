@@ -102,22 +102,30 @@ pub(crate) fn lower(
         .collect();
     let mut lowered_entity = entity.clone();
     for n in &numbers {
+        let scale = n.term.of.as_deref().and_then(|f| {
+            n.child
+                .fields
+                .iter()
+                .find(|cf| cf.name == f)
+                .and_then(|cf| cf.scale)
+        });
         lowered_entity.fields.push(NumField {
             name: n.field.clone(),
             enum_name: None,
             values: Vec::new(),
             at: promise.at.clone(),
-            // A count, or a sum of an `Int` field: an integer.
-            scale: None,
+            scale,
         });
     }
     let holds = match &promise.rule {
         Rule::Holds(e) => Rule::Holds(replace_terms(e, &numbers)),
         other => other.clone(),
     };
+    let redundant_fks = compute_redundant_fks(&ir, entity, &numbers);
     let mut l = Lowerer {
         parent: entity,
         numbers: &numbers,
+        redundant_fks: &redundant_fks,
         related: BTreeSet::new(),
         gone: BTreeSet::new(),
         renamed: BTreeMap::new(),
@@ -169,6 +177,7 @@ fn key_count(term: &RelatedRows) -> RelatedRows {
     RelatedRows {
         entity: term.entity.clone(),
         field: term.field.clone(),
+        references: term.references.clone(),
         filter: None,
         of: None,
     }
@@ -206,6 +215,10 @@ fn replace_terms(e: &Expr, numbers: &[Number<'_>]) -> Expr {
 struct Lowerer<'l, 'r> {
     parent: &'l Entity,
     numbers: &'l [Number<'r>],
+    /// `(child_entity, child_fk_field, parent_col)` triples where every row of
+    /// `child_entity` provably satisfies `child.child_fk_field == parent.parent_col`
+    /// whenever `child.link == parent.ref_field`.
+    redundant_fks: &'l BTreeSet<(String, String, String)>,
     related: BTreeSet<Loc>,
     /// Binds of statements on related rows that left: a test of what they
     /// found is opaque.
@@ -267,6 +280,7 @@ impl Lowerer<'_, '_> {
                 set,
                 tags,
                 on_conflict,
+                bind,
                 at,
                 via,
             } if *entity == self.parent.name => {
@@ -282,6 +296,7 @@ impl Lowerer<'_, '_> {
                     set: rename_vals(set, &self.renamed),
                     tags: tags.clone(),
                     on_conflict: *on_conflict,
+                    bind: bind.clone(),
                     at: at.clone(),
                     via: via.clone(),
                 });
@@ -552,6 +567,7 @@ impl Lowerer<'_, '_> {
             }
         }
         let row = self.parent_row(child, set.get(link).map(|v| self.val(v)).as_ref());
+        let known_row = matches!(&row, Row::Unique { .. });
         let key = key_count(numbers[0].term);
         let keyed_on_link = entity.keys.iter().any(|k| *k == [link.clone()]);
         let mut ops = Vec::new();
@@ -603,13 +619,17 @@ impl Lowerer<'_, '_> {
                 });
             }
         } else {
-            // No key the count stands for. A create that fails on another
-            // key stops its run, a run the model already has. One that skips
-            // on another key inserts nothing and goes on: the write standing
-            // for it may already find no row and add nothing (as every
-            // write may), which is that run. Should that write stop missing
-            // where its row is known, a skip needs its own branch here
-            // (`tests/unique.rs` fails then).
+            // No key the count stands for. A throwing create on a known parent
+            // row cannot succeed without inserting the child row: if the row
+            // does not exist, it throws (rolling back the transaction) rather
+            // than silently committing with no row inserted. A skipping create
+            // keeps `OnNoMatch::Noop` so a skipped conflict continues.
+            if on_conflict == OnConflict::Throw
+                && known_row
+                && let Some(Op::Write { on_no_match, .. }) = ops.first_mut()
+            {
+                *on_no_match = OnNoMatch::Throw;
+            }
             out.extend(ops);
         }
     }
@@ -839,11 +859,34 @@ impl Lowerer<'_, '_> {
             .iter()
             .find(|m| m.field == *link && m.op == CmpOp::Eq)
             .map(|m| self.val(&m.value));
-        // The rest of the filter: the status and enum fields only.
+        let ref_field = entity
+            .relations
+            .iter()
+            .find(|r| r.field == *link)
+            .map_or("id", |r| r.references.as_str());
+        let parent_root = match &parent {
+            Some(Val::Name(p)) => p.strip_suffix(&format!(".{ref_field}")),
+            _ => None,
+        };
+        // The rest of the filter: status, enum fields, and provably-redundant
+        // parent-column equalities (`child.accountId == parent_bind.accountId`).
         let mut enums: Vec<&FieldCmp> = Vec::new();
         let mut plain = true;
         for m in matches {
             if m.field == *link && m.op == CmpOp::Eq {
+                continue;
+            }
+            if m.op == CmpOp::Eq
+                && let Some(root) = parent_root
+                && let Val::Name(v) = self.val(&m.value)
+                && let Some(parent_col) = v.strip_prefix(&format!("{root}."))
+                && !parent_col.contains('.')
+                && self.redundant_fks.contains(&(
+                    child.to_owned(),
+                    m.field.clone(),
+                    parent_col.to_owned(),
+                ))
+            {
                 continue;
             }
             match (&m.value, entity.fields.iter().find(|f| f.name == m.field)) {
@@ -894,6 +937,235 @@ impl Lowerer<'_, '_> {
             }),
         }
     }
+}
+
+/// Precomputes `(child_entity, child_fk_field, parent_col)` triples where every
+/// created row of `child_entity` provably satisfies
+/// `child.child_fk_field == parent.parent_col` whenever
+/// `child.link == parent.ref_field`, and neither side is ever mutated or
+/// havocked. Under these conditions an aggregate filter matching both
+/// `child.link == b.ref_field` and `child.child_fk_field == b.parent_col`
+/// selects the exact same rows as `child.link == b.ref_field` alone.
+fn compute_redundant_fks(
+    ir: &super::model::IrRef<'_>,
+    parent: &Entity,
+    numbers: &[Number<'_>],
+) -> BTreeSet<(String, String, String)> {
+    let mut out = BTreeSet::new();
+    let mut parent_has_create = false;
+    let mut parent_havoc_all = false;
+    let mut parent_havoc_fields: BTreeSet<String> = BTreeSet::new();
+    let mut parent_written_fields: BTreeSet<String> = BTreeSet::new();
+
+    let mut child_havoc_all: BTreeSet<String> = BTreeSet::new();
+    let mut child_havoc_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut child_written_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut child_creates: BTreeMap<String, Vec<BTreeMap<String, Val>>> = BTreeMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        ops: &[Op],
+        parent_name: &str,
+        parent_has_create: &mut bool,
+        parent_havoc_all: &mut bool,
+        parent_havoc_fields: &mut BTreeSet<String>,
+        parent_written_fields: &mut BTreeSet<String>,
+        child_havoc_all: &mut BTreeSet<String>,
+        child_havoc_fields: &mut BTreeMap<String, BTreeSet<String>>,
+        child_written_fields: &mut BTreeMap<String, BTreeSet<String>>,
+        child_creates: &mut BTreeMap<String, Vec<BTreeMap<String, Val>>>,
+    ) {
+        for op in ops {
+            match op {
+                Op::Create { entity, set, .. } => {
+                    if entity == parent_name {
+                        *parent_has_create = true;
+                    } else {
+                        child_creates
+                            .entry(entity.clone())
+                            .or_default()
+                            .push(set.clone());
+                    }
+                }
+                Op::Write { entity, set, .. } => {
+                    if entity == parent_name {
+                        parent_written_fields.extend(set.keys().cloned());
+                    } else {
+                        child_written_fields
+                            .entry(entity.clone())
+                            .or_default()
+                            .extend(set.keys().cloned());
+                    }
+                }
+                Op::Havoc { entity, fields, .. } => {
+                    if entity == parent_name {
+                        match fields {
+                            None => *parent_havoc_all = true,
+                            Some(fs) => parent_havoc_fields.extend(fs.iter().cloned()),
+                        }
+                    } else {
+                        match fields {
+                            None => {
+                                child_havoc_all.insert(entity.clone());
+                            }
+                            Some(fs) => {
+                                child_havoc_fields
+                                    .entry(entity.clone())
+                                    .or_default()
+                                    .extend(fs.iter().cloned());
+                            }
+                        }
+                    }
+                }
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    walk(
+                        then,
+                        parent_name,
+                        parent_has_create,
+                        parent_havoc_all,
+                        parent_havoc_fields,
+                        parent_written_fields,
+                        child_havoc_all,
+                        child_havoc_fields,
+                        child_written_fields,
+                        child_creates,
+                    );
+                    walk(
+                        otherwise,
+                        parent_name,
+                        parent_has_create,
+                        parent_havoc_all,
+                        parent_havoc_fields,
+                        parent_written_fields,
+                        child_havoc_all,
+                        child_havoc_fields,
+                        child_written_fields,
+                        child_creates,
+                    );
+                }
+                Op::Transaction { body, .. }
+                | Op::ForEach { body, .. }
+                | Op::Block { body, .. } => walk(
+                    body,
+                    parent_name,
+                    parent_has_create,
+                    parent_havoc_all,
+                    parent_havoc_fields,
+                    parent_written_fields,
+                    child_havoc_all,
+                    child_havoc_fields,
+                    child_written_fields,
+                    child_creates,
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    for proc in ir.processes.iter() {
+        walk(
+            &proc.body,
+            &parent.name,
+            &mut parent_has_create,
+            &mut parent_havoc_all,
+            &mut parent_havoc_fields,
+            &mut parent_written_fields,
+            &mut child_havoc_all,
+            &mut child_havoc_fields,
+            &mut child_written_fields,
+            &mut child_creates,
+        );
+    }
+    if !parent_has_create || parent_havoc_all {
+        return out;
+    }
+
+    let mut seen_children: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for n in numbers {
+        let child = n.child;
+        let link = n.term.field.as_str();
+        if !seen_children.insert((child.name.as_str(), link)) {
+            continue;
+        }
+        if child_havoc_all.contains(&child.name) {
+            continue;
+        }
+        let c_havoc = child_havoc_fields.get(&child.name);
+        let c_written = child_written_fields.get(&child.name);
+        if c_havoc.is_some_and(|fs| fs.contains(link))
+            || c_written.is_some_and(|fs| fs.contains(link))
+        {
+            continue;
+        }
+        let Some(creates) = child_creates.get(&child.name) else {
+            continue;
+        };
+        if creates.is_empty() {
+            continue;
+        }
+        let ref_field = child
+            .relations
+            .iter()
+            .find(|r| r.field == link)
+            .map_or("id", |r| r.references.as_str());
+        let link_suffix = format!(".{ref_field}");
+
+        // Candidate child fields: every relation/field set on the first Create
+        // from the same root bind as `link`.
+        let first_root = match creates[0].get(link) {
+            Some(Val::Name(v)) => v.strip_suffix(&link_suffix),
+            _ => None,
+        };
+        let Some(first_root) = first_root else {
+            continue;
+        };
+        if first_root.is_empty() {
+            continue;
+        }
+        let first_prefix = format!("{first_root}.");
+        let candidates: Vec<(String, String)> = creates[0]
+            .iter()
+            .filter(|(k, _)| k.as_str() != link)
+            .filter_map(|(k, v)| match v {
+                Val::Name(s) => s
+                    .strip_prefix(&first_prefix)
+                    .filter(|col| !col.contains('.'))
+                    .map(|col| (k.clone(), col.to_owned())),
+                _ => None,
+            })
+            .collect();
+
+        for (child_fk, parent_col) in candidates {
+            if parent_havoc_fields.contains(&parent_col)
+                || parent_written_fields.contains(&parent_col)
+                || c_havoc.is_some_and(|fs| fs.contains(&child_fk))
+                || c_written.is_some_and(|fs| fs.contains(&child_fk))
+            {
+                continue;
+            }
+            let all_match = creates.iter().all(|set| {
+                let Some(Val::Name(link_val)) = set.get(link) else {
+                    return false;
+                };
+                let Some(root) = link_val.strip_suffix(&link_suffix) else {
+                    return false;
+                };
+                if root.is_empty() {
+                    return false;
+                }
+                matches!(
+                    set.get(&child_fk),
+                    Some(Val::Name(fk_val)) if *fk_val == format!("{root}.{parent_col}")
+                )
+            });
+            if all_match {
+                out.insert((child.name.clone(), child_fk, parent_col));
+            }
+        }
+    }
+    out
 }
 
 fn state_names(e: &Entity) -> Vec<String> {

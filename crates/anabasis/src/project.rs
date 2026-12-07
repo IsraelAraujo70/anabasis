@@ -77,6 +77,7 @@ pub struct Project<'a> {
     by_path: HashMap<PathBuf, FileId>,
     resolver: Resolver,
     resolved: RefCell<HashMap<(FileId, String), Option<FileId>>>,
+    pub(crate) class_dispatch: std::cell::OnceCell<crate::extract::escape::ClassDispatchIndex>,
 }
 
 const SCHEMA_PATH: &str = "prisma/schema.prisma";
@@ -254,6 +255,7 @@ impl<'a> Project<'a> {
             by_path,
             resolver,
             resolved: RefCell::new(HashMap::new()),
+            class_dispatch: std::cell::OnceCell::new(),
         })
     }
 

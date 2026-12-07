@@ -279,7 +279,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if let (Some(IVal::Name(n)), Value::Str(s)) = (self.num_val(field), label)
                     && let Some(values) = self.enum_field_of(&n)
                 {
-                    return if values.contains(s) {
+                    return if values.contains(s) && !self.is_other_label_of(&n, s) {
                         ICond::Cmp {
                             left: IVal::Name(n),
                             op,
@@ -333,6 +333,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => None,
         }
     }
+    fn is_other_label_of(&self, name: &Name, s: &str) -> bool {
+        let ops::Root::Bind(b) = name.root else {
+            return false;
+        };
+        let Some(e) = self.binds[b].entity else {
+            return false;
+        };
+        match name.path.as_slice() {
+            [field] => self.ents[e].other_labels.get(field).map(String::as_str) == Some(s),
+            _ => false,
+        }
+    }
     /// The integer a value is, as the IR can name it: a literal, an input
     /// (or a field of an element of a list the IR does not track), or a
     /// tracked numeric field of a read. `None` for anything else.
@@ -360,7 +372,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // A field of an input handed to code the extractor cannot follow
             // may be an object it changed in place (a `Decimal`, a `Date`):
             // it still names its row, but not a number.
-            Value::Name(name) if self.dirty.contains(name) || self.changed(name) => None,
+            Value::Name(name)
+                if (!self.primitive_names.contains(name) && self.dirty.contains(name))
+                    || self.changed(name) =>
+            {
+                None
+            }
             Value::Name(name) => match &name.root {
                 ops::Root::Param(_) => Some(IVal::Name(name.clone())),
                 // The number a `count` or `aggregate` returned.
@@ -502,7 +519,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.eval_args(&call.arguments);
                 return Value::Cond(self.num_cmp(&number, CmpOp::Eq, &Value::Num(0.0)));
             }
-            "toFixed" if !self.writes.writes("toFixed") && !self.writes.accessor("toFixed") => {
+            "toFixed" if !self.writes.writes_builtin("toFixed") => {
                 let args = self.eval_args(&call.arguments);
                 if !args.iter().any(|a| self.value_reaches_db_in_ctx(a))
                     && matches!(
@@ -517,11 +534,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 return Value::Unknown;
             }
-            "toString"
-                if call.arguments.is_empty()
-                    && !self.writes.writes("toString")
-                    && !self.writes.accessor("toString") =>
-            {
+            "toString" if call.arguments.is_empty() && !self.writes.writes_builtin("toString") => {
                 if self
                     .num_val(&Value::Decimal(Rc::new(number.clone())))
                     .is_some()
@@ -563,6 +576,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn to_cond(&self, v: &Value<'a>) -> ICond {
         match v {
             Value::Cond(c) => c.clone(),
+            Value::Guarded { cond, .. } => cond.clone(),
             Value::Row(r) => ICond::Matched(r.bind),
             Value::Count(bind) => ICond::Matched(*bind),
             Value::Tally { list, states } => some_of(*list, states),

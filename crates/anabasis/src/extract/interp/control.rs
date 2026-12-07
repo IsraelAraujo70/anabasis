@@ -164,6 +164,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     pub(super) fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
         self.loops += 1;
+        let saved_loop = self.current_loop;
+        self.loop_seq += 1;
+        self.current_loop = self.loop_seq;
         let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
         // A constant array (or finite `OneOf` of constant arrays): one body per
@@ -194,6 +197,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 Value::Undefined
             });
+        } else if let Value::Mutable(id) = &source
+            && !self.process_db.containers.contains(id)
+            && !self.process_db.class_containers.contains(id)
+            && !self.summary_arg_containers.contains(id)
+            && let Some(Some(elems)) = self.process_db.pushed_arrays.get(id).cloned()
+            && !elems.is_empty()
+            && elems.len() <= 24
+            && let Some(left_decl) = unroll_left
+        {
+            let bind = self.new_bind(BindKind::Element, None, Some("each".to_owned()), None);
+            let exit = self.fresh_id();
+            self.frame_mut().breakables.push(Breakable {
+                exit,
+                kind: BreakKind::Loop,
+                labels,
+            });
+            self.clock += 1;
+            let body = self.capture(|x| {
+                x.alternatives(s.span, &elems, |x, elem| {
+                    match left_decl {
+                        Ok(pattern) => x.bind_pattern(pattern, elem),
+                        Err(target) => x.assign_target(target, &elem, s.span),
+                    }
+                    x.exec(&s.body);
+                    Value::Undefined
+                });
+            });
+            self.clock += 1;
+            self.frame_mut().breakables.pop();
+            let site = self.site(s.span);
+            let body = ops::eliminate_exits(body, exit, &site);
+            if !body.is_empty() {
+                self.emit(IOp::ForEach {
+                    source: None,
+                    bind,
+                    site,
+                    body,
+                });
+            }
         } else {
             if matches!(source, Value::Array(_)) {
                 self.make_dirty(&source);
@@ -224,6 +266,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     row: ops::IRow::All,
                     has_status,
                     nums,
+                    written_epoch: self.process_db.written_epoch,
+                    created_fields: None,
                 })),
                 None if self.value_reaches_db_in_ctx(&source) => {
                     Value::Reaching(Rc::new(vec![source]))
@@ -274,6 +318,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 });
             }
         }
+        self.current_loop = saved_loop;
         self.loops -= 1;
     }
 
@@ -362,6 +407,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.eval(test);
         }
         self.loops += 1;
+        let saved_loop = self.current_loop;
+        self.loop_seq += 1;
+        self.current_loop = self.loop_seq;
         let bind = self.new_bind(BindKind::Element, None, Some("step".to_owned()), None);
         let exit = self.fresh_id();
         self.frame_mut().breakables.push(Breakable {
@@ -391,6 +439,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 body,
             });
         }
+        self.current_loop = saved_loop;
         self.loops -= 1;
     }
     pub(super) fn exec_try(&mut self, stmt: &'a Statement<'a>, t: &'a TryStatement<'a>) {

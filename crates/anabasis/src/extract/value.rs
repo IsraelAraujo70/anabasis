@@ -42,8 +42,8 @@ pub enum Value<'a> {
     Name(Name),
     /// The `status` of a read or loop element.
     Status(BindId),
-    /// The row a read returned (or a loop element).
-    Row(Rc<RowVal>),
+    /// The row a read or create returned (or a loop element).
+    Row(Rc<RowVal<'a>>),
     /// What a read of many rows returned.
     Rows {
         bind: BindId,
@@ -129,6 +129,19 @@ pub enum Value<'a> {
     /// conditional spreads such as `...(cond ? { status: S } : {})` or
     /// `...(cond && { status: S })`, #100).
     CondObj(Rc<CondObj<'a>>),
+    /// A bounded decision tree of string literal tags returned by a pure
+    /// classifier helper (e.g. `if (a) return 'DISCARD'; if (b) return 'APPLY'; ...`).
+    CondStr(Rc<CondStr>),
+    /// A provably truthy non-nullish scalar (e.g. `Decimal`) guarded by `cond`,
+    /// falling back to `Null`/`Undefined` when `cond` does not hold (e.g.
+    /// `parsed.greaterThan(0) ? parsed : null`).
+    Guarded {
+        cond: ICond,
+        value: Rc<Value<'a>>,
+        fallback: Rc<Value<'a>>,
+        /// Name proven to hold a JS primitive when `cond` holds.
+        prim: Option<Name>,
+    },
     /// An argument (or value derived from an argument) of a `void`-started
     /// method currently being summarized (#131). Represents plain data from
     /// the caller while tracking values that could choose a callee or
@@ -160,6 +173,60 @@ pub enum CondObj<'a> {
         then: Rc<CondObj<'a>>,
         otherwise: Rc<CondObj<'a>>,
     },
+}
+
+/// A bounded decision tree of string literal tags (from pure classifier helpers
+/// and ternary string expressions).
+#[derive(Clone, Debug)]
+pub enum CondStr {
+    Leaf(String),
+    Branch {
+        cond: ICond,
+        then: Rc<CondStr>,
+        otherwise: Rc<CondStr>,
+    },
+}
+
+impl CondStr {
+    pub fn leaves(&self) -> usize {
+        match self {
+            CondStr::Leaf(_) => 1,
+            CondStr::Branch {
+                then, otherwise, ..
+            } => then.leaves() + otherwise.leaves(),
+        }
+    }
+
+    pub fn from_value(v: &Value<'_>) -> Option<Rc<CondStr>> {
+        match v {
+            Value::Str(s) => Some(Rc::new(CondStr::Leaf(s.clone()))),
+            Value::CondStr(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// Combines two string decision trees under `cond`, collapsing identical
+    /// leaves and capping total leaves at `max_leaves`.
+    pub fn branch(
+        cond: ICond,
+        then: Rc<CondStr>,
+        otherwise: Rc<CondStr>,
+        max_leaves: usize,
+    ) -> Option<Rc<CondStr>> {
+        if let (CondStr::Leaf(a), CondStr::Leaf(b)) = (then.as_ref(), otherwise.as_ref())
+            && a == b
+        {
+            return Some(then);
+        }
+        if then.leaves() + otherwise.leaves() > max_leaves {
+            return None;
+        }
+        Some(Rc::new(CondStr::Branch {
+            cond,
+            then,
+            otherwise,
+        }))
+    }
 }
 
 /// Maximum number of leaves kept for conditional object spreads before
@@ -532,13 +599,18 @@ impl<'a> Obj<'a> {
     }
 }
 
-pub struct RowVal {
+pub struct RowVal<'a> {
     pub bind: BindId,
     pub entity: usize,
     pub row: IRow,
     pub has_status: bool,
     /// The tracked numeric fields the row carries.
     pub nums: Rc<BTreeSet<String>>,
+    /// `ProcessDbState::written_epoch` when this row was read.
+    pub written_epoch: u64,
+    /// For a row returned by `create`, the scalar fields written into it
+    /// (plus enum defaults), when no `select` clause narrowed the result.
+    pub created_fields: Option<Rc<Obj<'a>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -678,6 +750,21 @@ impl<'a> Value<'a> {
                 (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
                 (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
                 (Value::CondObj(a), Value::CondObj(b)) => Rc::ptr_eq(a, b),
+                (Value::CondStr(a), Value::CondStr(b)) => Rc::ptr_eq(a, b),
+                (
+                    Value::Guarded {
+                        cond: ca,
+                        value: va,
+                        fallback: fa,
+                        prim: pa,
+                    },
+                    Value::Guarded {
+                        cond: cb,
+                        value: vb,
+                        fallback: fb,
+                        prim: pb,
+                    },
+                ) => ca == cb && pa == pb && inner(va, vb, seen) && inner(fa, fb, seen),
                 (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
                 (Value::Reaching(a), Value::Reaching(b)) => Rc::ptr_eq(a, b),
                 (Value::OneOf(a), Value::OneOf(b)) => Rc::ptr_eq(a, b),

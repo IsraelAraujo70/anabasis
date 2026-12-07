@@ -225,6 +225,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             row,
                             has_status,
                             nums: Rc::new(nums),
+                            written_epoch: self.process_db.written_epoch,
+                            created_fields: None,
                         }))]));
                         let empty = Value::Array(Rc::new(Vec::new()));
                         return Value::OneOf(Rc::new(vec![one_row, empty]));

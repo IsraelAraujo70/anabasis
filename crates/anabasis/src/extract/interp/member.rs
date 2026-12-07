@@ -27,6 +27,24 @@ use crate::project::FileId;
 
 impl<'p, 'a> Extractor<'p, 'a> {
     fn narrow_non_nullish(&mut self, object: Value<'a>, span: Span) -> Value<'a> {
+        if let Value::Guarded {
+            cond,
+            value,
+            fallback,
+            ..
+        } = &object
+            && matches!(fallback.as_ref(), Value::Null | Value::Undefined)
+        {
+            if self.pure == 0 {
+                let site = self.site(span);
+                self.emit_branch(
+                    cond.clone().not(),
+                    site.clone(),
+                    vec![ops::IOp::Throw { site }],
+                );
+            }
+            return (**value).clone();
+        }
         if let Value::OneOf(alts) = &object
             && alts
                 .iter()
@@ -259,17 +277,65 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if self.prop_db_written(key) {
                     return Value::Reaching(Rc::new(Vec::new()));
                 }
-                if self.writes.writes(key) || self.changed(&n.child(key)) {
+                let child = n.child(key);
+                if self.writes.writes(key)
+                    || self.changed(&child)
+                    || self.process_db.written_props.contains(key)
+                    || self.process_db.written_any_prop
+                    || self.process_db.non_db_written_props.contains(key)
+                    || self.process_db.non_db_written_any_prop
+                    || self.writes.builtin_proto_written
+                    || self.writes.accessor(key)
+                {
                     return Value::Unknown;
                 }
-                Value::Name(n.child(key))
+                Value::Name(child)
             }
             Value::Row(r) => {
                 if self.prop_db_written(key) {
                     return Value::Reaching(Rc::new(Vec::new()));
                 }
-                if self.writes.writes(key) || self.changed(&Name::bind(r.bind).child(key)) {
+                let child = Name::bind(r.bind).child(key);
+                let written_since_read = self.process_db.written_epoch > r.written_epoch
+                    && (self.process_db.written_props.contains(key)
+                        || self.process_db.written_any_prop
+                        || self.process_db.non_db_written_props.contains(key)
+                        || self.process_db.non_db_written_any_prop);
+                if self.writes.writes(key)
+                    || self.changed(&child)
+                    || written_since_read
+                    || self.writes.builtin_proto_written
+                    || self.writes.accessor(key)
+                {
                     return Value::Unknown;
+                }
+                if self
+                    .binds
+                    .get(r.bind)
+                    .is_some_and(|b| b.kind == crate::extract::BindKind::Create)
+                {
+                    let is_id = self
+                        .p
+                        .schema
+                        .model(&self.ents[r.entity].name)
+                        .and_then(|m| m.fields.iter().find(|f| f.name == key))
+                        .is_some_and(|f| f.id);
+                    if is_id {
+                        return Value::Name(Name::bind(r.bind).child(key));
+                    }
+                    if let Some(cf) = &r.created_fields {
+                        let v = cf.get(key);
+                        if !matches!(v, Value::Unknown | Value::Undefined) {
+                            return v;
+                        }
+                    }
+                    if self.ents[r.entity].status_field.as_deref() == Some(key)
+                        || self.ents[r.entity].nums.iter().any(|f| f == key)
+                        || self.ents[r.entity].times.iter().any(|f| f == key)
+                    {
+                        return Value::Unknown;
+                    }
+                    return Value::Name(Name::bind(r.bind).child(key));
                 }
                 if self.ents[r.entity].status_field.as_deref() == Some(key) {
                     return if r.has_status {
@@ -306,6 +372,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::WriteResult(bind) if key == self.p.data.count_key() => Value::Count(*bind),
             Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
+            Value::Guarded {
+                value, fallback, ..
+            } => {
+                let a = self.member(value, key);
+                let b = self.member(fallback, key);
+                one_of(vec![a, b])
+            }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
                 let values = alts.iter().map(|a| self.member(a, key)).collect();
@@ -435,6 +508,42 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Reaching(Rc::new(sites))
         } else if self.summary_arg_containers.contains(&id) {
             Value::SummaryArg
+        } else if let Some(k) = key
+            && !self.process_db.class_containers.contains(&id)
+            && !self.writes.builtin_proto_written
+            && !self.writes.symbol_tampered
+            && !self.writes.writes_builtin("Object")
+            && !self.writes.accessor(k)
+            && let Some(Some((alloc_loop, obj, closed_keys))) =
+                self.process_db.tracked_objs.get(&id)
+            && *alloc_loop == self.current_loop
+        {
+            if let Some((_, val)) = obj.props.iter().rev().find(|(pk, _)| pk == k) {
+                if let Value::Name(n) = val
+                    && self.changed(n)
+                {
+                    Value::Mutable(id)
+                } else {
+                    val.clone()
+                }
+            } else if let Some(keys) = closed_keys
+                && !keys.iter().any(|pk| pk == k)
+                && !matches!(
+                    k,
+                    "constructor"
+                        | "toString"
+                        | "valueOf"
+                        | "hasOwnProperty"
+                        | "isPrototypeOf"
+                        | "propertyIsEnumerable"
+                        | "toLocaleString"
+                        | "__proto__"
+                )
+            {
+                Value::Undefined
+            } else {
+                Value::Mutable(id)
+            }
         } else {
             Value::Mutable(id)
         }
@@ -717,6 +826,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     "reads a property that may invoke a defined getter reaching the database: anything may happen to tracked rows here",
                 );
             }
+            Value::Class(class)
+                if key.is_some_and(|k| {
+                    matches!(
+                        self.ambient_store_get_client(*class, k),
+                        Some(Value::Db(_) | Value::Undefined)
+                    )
+                }) => {}
             Value::Instance(_) | Value::Class(_)
                 if self.class_db_accessor(object, key, MethodDefinitionKind::Get, true) =>
             {
@@ -839,7 +955,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(fields) = &inst.fields
             && let Some(v) = fields.get(key)
         {
-            return self.unless_assigned(key, v.clone(), inst.class);
+            return self.unless_assigned_value(key, v.clone(), inst.class);
         }
         let mut class = Some(inst.class);
         while let Some(c) = class {
@@ -1237,6 +1353,50 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         true
     }
+    /// Whether the field `key` of an instance of `class` (or of `class` itself)
+    /// may be written by concrete static writes, class-hierarchy `this` writes,
+    /// accessors, built-in prototype tampering, or in-process writes, ignoring
+    /// unrelated `writes.dynamic` bracket writes on other objects (H2).
+    fn field_written_for_value(&mut self, key: &str, class: ClassRef<'a>) -> bool {
+        if self.writes.writes_prop_or_accessor_static(key)
+            || self.writes.builtin_proto_written
+            || self.process_db.written_any_prop
+            || self.process_db.written_props.contains(key)
+            || self.process_db.non_db_written_any_prop
+            || self.process_db.non_db_written_props.contains(key)
+        {
+            return true;
+        }
+        for i in 0..self.writes.this_any.len() {
+            let m = self.writes.this_any[i];
+            if self.descends(class, m) || self.descends(m, class) {
+                return true;
+            }
+        }
+        for i in 0..self.writes.this_fields.len() {
+            let (m, field) = (
+                self.writes.this_fields[i].0,
+                self.writes.this_fields[i].1.as_str(),
+            );
+            if field == key && (self.descends(class, m) || self.descends(m, class)) {
+                return true;
+            }
+        }
+        false
+    }
+    /// Variant of `unless_assigned` for constructed DTO fields and static
+    /// class methods, ignoring unrelated `writes.dynamic` bracket writes on
+    /// other objects (H2).
+    fn unless_assigned_value(&mut self, key: &str, v: Value<'a>, class: ClassRef<'a>) -> Value<'a> {
+        if self.field_written_for_value(key, class)
+            && !self.value_reaches_db_in_ctx(&v)
+            && !matches!(v, Value::Mutable(_))
+        {
+            Value::Unknown
+        } else {
+            v
+        }
+    }
     /// The value a class field starts with, unless the code assigns the
     /// field somewhere: then any value (a database handle it starts with is
     /// kept, so its statements are still followed).
@@ -1265,7 +1425,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     {
                         return v;
                     }
-                    return self.unless_assigned(key, v, class);
+                    return self.unless_assigned_value(key, v, class);
                 }
                 ClassElement::PropertyDefinition(p)
                     if p.r#static && p.key.is_specific_static_name(key) =>
@@ -1815,12 +1975,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             };
             for (at, node) in mod_refs {
                 let Some(parent_mod) = is_safe_module_class_ref(self, at, node) else {
-                    if std::env::var_os("ANABASIS_DBG_R2").is_some() {
-                        eprintln!(
-                            "DBG_R2: step1 mod_ref failed in {:?} (mod {:?})",
-                            self.p.files[at].rel, self.p.files[mod_file].rel
-                        );
-                    }
                     return false;
                 };
                 if let Some(pm) = parent_mod

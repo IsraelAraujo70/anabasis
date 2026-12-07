@@ -65,6 +65,19 @@ fn count(ops: &[IOp]) -> usize {
 /// a create or write uses.
 fn referenced(ops: &[IOp]) -> HashSet<BindId> {
     let mut out = Vec::new();
+    fn row_bind(row: &IRow, out: &mut Vec<BindId>) {
+        if let IRow::Unique {
+            value:
+                Some(Name {
+                    root: Root::Bind(b),
+                    ..
+                }),
+            ..
+        } = row
+        {
+            out.push(*b);
+        }
+    }
     fn walk(ops: &[IOp], out: &mut Vec<BindId>) {
         for op in ops {
             match op {
@@ -82,29 +95,44 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
                     }
                 }
                 IOp::Write {
+                    row,
                     set,
                     matches,
                     same_as,
+                    related,
                     ..
                 } => {
+                    row_bind(row, out);
                     val_binds(set.iter().map(|(_, u)| u.val()), out);
                     val_binds(matches.iter().map(|(_, _, v)| v), out);
                     out.extend(same_as.iter().copied());
+                    for r in related {
+                        row_bind(&r.row, out);
+                        val_binds(r.matches.iter().map(|(_, _, v)| v), out);
+                    }
                 }
-                IOp::Read { matches, .. } | IOp::Aggregate { matches, .. } => {
+                IOp::Read { row, matches, .. } => {
+                    row_bind(row, out);
                     val_binds(matches.iter().map(|(_, _, v)| v), out);
                 }
-                // A lock on a row named through a read (its parent row,
-                // `seat.showId`) keeps that read.
-                IOp::LockRow {
-                    row:
-                        IRow::Unique {
-                            value: Some(name), ..
-                        },
+                IOp::ReadMany { matches, .. } | IOp::Aggregate { matches, .. } => {
+                    val_binds(matches.iter().map(|(_, _, v)| v), out);
+                }
+                // A lock on a row named through a read or create (its parent row,
+                // `seat.showId`, or `tx.id`) keeps that bind.
+                IOp::LockRow { row, .. } => row_bind(row, out),
+                IOp::LockKey {
+                    key: IKey::Known { parts, .. },
                     ..
                 } => {
-                    if let Root::Bind(b) = &name.root {
-                        out.push(*b);
+                    for part in parts {
+                        if let IKeyPart::Value(Some(Name {
+                            root: Root::Bind(b),
+                            ..
+                        })) = part
+                        {
+                            out.push(*b);
+                        }
                     }
                 }
                 IOp::If {
@@ -631,6 +659,11 @@ impl Render<'_> {
                 | IOp::Aggregate { bind, .. } => {
                     self.name(*bind);
                 }
+                IOp::Create {
+                    bind: Some(bind), ..
+                } if self.refs.contains(bind) => {
+                    self.name(*bind);
+                }
                 IOp::Write { bind, .. } if self.refs.contains(bind) => {
                     self.name(*bind);
                 }
@@ -759,6 +792,7 @@ impl Render<'_> {
                 set,
                 tags,
                 on_conflict,
+                bind,
                 site,
             } => Op::Create {
                 entity: ent(entity),
@@ -766,6 +800,7 @@ impl Render<'_> {
                 set: set.iter().map(|(f, v)| (f.clone(), self.val(v))).collect(),
                 tags: tags.iter().cloned().collect(),
                 on_conflict: *on_conflict,
+                bind: bind.filter(|b| self.refs.contains(b)).map(|b| self.name(b)),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },

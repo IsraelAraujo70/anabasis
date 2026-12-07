@@ -334,6 +334,10 @@ pub enum Op {
         /// (`createMany` with `skipDuplicates`).
         #[serde(default, skip_serializing_if = "OnConflict::is_throw")]
         on_conflict: OnConflict,
+        /// Name given to the created row when a later operation references its
+        /// identity (e.g. `tx.id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
@@ -1617,6 +1621,8 @@ pub enum Term {
 pub struct RelatedRows {
     pub entity: String,
     pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<String>,
     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
     pub filter: Option<Box<Expr>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1629,6 +1635,7 @@ impl RelatedRows {
         RelatedRows {
             entity,
             field,
+            references: None,
             filter: None,
             of: None,
         }

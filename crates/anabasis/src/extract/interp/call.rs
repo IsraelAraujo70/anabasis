@@ -321,11 +321,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // argument cannot carry DB-reaching coercion hooks (`valueOf`/`toPrimitive`),
         // while `Number(t)` / `String(t)` of a time becomes an opaque time.
         if self.is_global(callee, "Number")
-            && !self.writes.writes("Number")
-            && !self.writes.writes("prototype")
-            && !self.writes.writes("__proto__")
+            && !self.writes.writes_builtin("Number")
             && !self.writes.symbol_tampered
-            && !self.writes.writes_dynamic()
         {
             let args = self.eval_args(&call.arguments);
             if !args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
@@ -334,7 +331,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 if let [arg] = args.as_slice() {
                     match arg {
-                        Value::Num(_) => return arg.clone(),
+                        Value::Num(_) | Value::Number(_) => return arg.clone(),
                         Value::Name(n) => {
                             let is_num_bind = match &n.root {
                                 super::super::ops::Root::Bind(b) => {
@@ -355,7 +352,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 _ => false,
                             };
                             if is_num_bind {
-                                return arg.clone();
+                                // Coercing a Decimal or numeric row field via `Number(...)`
+                                // yields a JS number (no longer a Decimal.js object), so
+                                // numeric `<`, `<=`, `>`, `>=` comparisons apply directly.
+                                return Value::Number(super::super::ops::IVal::Name(n.clone()));
                             }
                         }
                         _ => {}
@@ -434,10 +434,158 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .unwrap_or_default();
                 self.reaching_call_method(call, &alts, Some(prop))
             }
+            Value::Mutable(id)
+                if prop == "sort"
+                    && self.pure == 0
+                    && !self.writes.writes_builtin("sort")
+                    && !self.process_db.containers.contains(id)
+                    && !self.process_db.class_containers.contains(id)
+                    && !self.summary_arg_containers.contains(id)
+                    && self
+                        .process_db
+                        .pushed_arrays
+                        .get(id)
+                        .is_some_and(|s| s.is_some()) =>
+            {
+                let id = *id;
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                let args = self.eval_args(&call.arguments);
+                if !has_spread
+                    && let [Value::Func(cmp)] = args.as_slice()
+                    && self.is_pure_single_expr_callback(cmp)
+                {
+                    return Value::Mutable(id);
+                }
+                self.invalidate_pushed_array(id);
+                if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                    let db_arg = args
+                        .iter()
+                        .find(|a| self.value_reaches_db_in_ctx(a))
+                        .cloned()
+                        .unwrap_or(Value::Reaching(Rc::new(Vec::new())));
+                    self.taint_mutable(id, &db_arg);
+                    self.call_havoc(call.span);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "passes database access to `{}.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span())
+                        ),
+                    );
+                }
+                Value::Mutable(id)
+            }
+            Value::Mutable(id)
+                if prop == "push"
+                    && self.pure == 0
+                    && !self.writes.writes_builtin("push")
+                    && !self.process_db.containers.contains(id)
+                    && !self.process_db.class_containers.contains(id)
+                    && !self.summary_arg_containers.contains(id)
+                    && !self.summary_escaped_mutables.contains(id)
+                    && self
+                        .process_db
+                        .pushed_arrays
+                        .get(id)
+                        .is_some_and(|s| s.is_some()) =>
+            {
+                let id = *id;
+                let mut pushed: Vec<Value<'a>> = Vec::new();
+                let mut ok = true;
+                let mut evaled_args: Vec<Value<'a>> = Vec::new();
+                for arg in &call.arguments {
+                    match arg {
+                        Argument::SpreadElement(s) => {
+                            let sv = self.eval(&s.argument);
+                            evaled_args.push(sv.clone());
+                            let mut items = Vec::new();
+                            let mut spread_ok = true;
+                            match &sv {
+                                Value::Array(xs) => items.extend(xs.iter().cloned()),
+                                Value::OneOf(alts)
+                                    if !alts.is_empty()
+                                        && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
+                                {
+                                    for a in alts.iter() {
+                                        if let Value::Array(xs) = a {
+                                            items.extend(xs.iter().cloned());
+                                        }
+                                    }
+                                }
+                                Value::Mutable(other_id) => {
+                                    if let Some(Some(xs)) =
+                                        self.process_db.pushed_arrays.get(other_id)
+                                    {
+                                        items.extend(xs.iter().cloned());
+                                    } else {
+                                        spread_ok = false;
+                                    }
+                                }
+                                _ => spread_ok = false,
+                            }
+                            if spread_ok && items.iter().all(|x| matches!(x, Value::Object(_))) {
+                                pushed.extend(items);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                let av = self.eval(e);
+                                evaled_args.push(av.clone());
+                                if matches!(av, Value::Object(_)) {
+                                    pushed.push(av);
+                                } else {
+                                    ok = false;
+                                }
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                if evaled_args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                    let db_arg = evaled_args
+                        .iter()
+                        .find(|a| self.value_reaches_db_in_ctx(a))
+                        .cloned()
+                        .unwrap_or(Value::Reaching(Rc::new(Vec::new())));
+                    self.taint_mutable(id, &db_arg);
+                    self.taint_target_object(&Value::Mutable(id), None);
+                    self.call_havoc(call.span);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "passes database access to `{}.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span())
+                        ),
+                    );
+                } else if ok {
+                    if let Some(Some(slot)) = self.process_db.pushed_arrays.get_mut(&id) {
+                        for item in pushed {
+                            if !slot.iter().any(|e| e.same(&item)) {
+                                slot.push(item);
+                            }
+                            if slot.len() > 24 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        self.invalidate_pushed_array(id);
+                    }
+                } else {
+                    self.invalidate_pushed_array(id);
+                }
+                Value::Unknown
+            }
             Value::OneOf(alts)
                 if prop == "push"
-                    && !self.writes.writes("push")
-                    && !self.writes.accessor("push")
+                    && !self.writes.writes_builtin("push")
                     && !alts.is_empty()
                     && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
             {
@@ -490,8 +638,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::OneOf(alts)
                 if prop == "filter"
-                    && !self.writes.writes("filter")
-                    && !self.writes.accessor("filter")
+                    && !self.writes.writes_builtin("filter")
                     && !alts.is_empty()
                     && alts.len() <= 8
                     && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
@@ -543,8 +690,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::OneOf(alts)
                 if prop == "sort"
-                    && !self.writes.writes("sort")
-                    && !self.writes.accessor("sort")
+                    && !self.writes.writes_builtin("sort")
                     && !alts.is_empty()
                     && alts.len() <= 8
                     && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
@@ -596,6 +742,68 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     );
                 }
                 Value::Unknown
+            }
+            // `(TABLE[key] ?? []).includes(x)` / `.some(fn)` / `.every(fn)` on
+            // the `Miss` branch: either the fallback array ran, or `Missing`
+            // (undefined / Object.prototype member, lacking these array
+            // methods) threw TypeError and never returned.
+            Value::OneOf(alts)
+                if alts.len() == 2
+                    && matches!(prop, "includes" | "some" | "every")
+                    && !BUILTIN_MEMBERS.contains(&prop)
+                    && !call.optional
+                    && !strip_parens(&call.callee)
+                        .as_member_expression()
+                        .is_some_and(|m| m.optional())
+                    && matches!(
+                        (alts.first(), alts.get(1)),
+                        (Some(Value::Array(_)), Some(Value::Missing))
+                            | (Some(Value::Missing), Some(Value::Array(_)))
+                    ) =>
+            {
+                let items = match (alts.first(), alts.get(1)) {
+                    (Some(Value::Array(items)), Some(Value::Missing))
+                    | (Some(Value::Missing), Some(Value::Array(items))) => items.clone(),
+                    _ => unreachable!(),
+                };
+                if prop == "includes" {
+                    let args = self.eval_args(&call.arguments);
+                    let site = self.site(call.span);
+                    self.emit_branch(ICond::Opaque, site.clone(), vec![IOp::Throw { site }]);
+                    if items.is_empty() {
+                        Value::Bool(false)
+                    } else {
+                        let states: Option<Vec<String>> = items
+                            .iter()
+                            .map(|i| i.as_str().map(str::to_owned))
+                            .collect();
+                        match (args.first(), states) {
+                            (Some(Value::Status(bind)), Some(states)) => {
+                                Value::Cond(ICond::Status {
+                                    bind: *bind,
+                                    negated: false,
+                                    states: self.valid_states(*bind, &states),
+                                })
+                            }
+                            _ => Value::Cond(ICond::Opaque),
+                        }
+                    }
+                } else if items.is_empty() {
+                    let args = self.eval_args(&call.arguments);
+                    let site = self.site(call.span);
+                    self.emit_branch(ICond::Opaque, site.clone(), vec![IOp::Throw { site }]);
+                    if matches!(args.first(), Some(Value::Func(_))) {
+                        Value::Bool(prop == "every")
+                    } else {
+                        Value::Unknown
+                    }
+                } else {
+                    let alts = alts.clone();
+                    self.alternatives(call.span, &alts, |x, alt| match alt {
+                        Value::Undefined | Value::Null => x.nullish_call(call),
+                        alt => x.call_method(call, alt, object_expr, prop),
+                    })
+                }
             }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
@@ -677,6 +885,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::Array(items) if prop == "includes" => {
                 let args = self.eval_args(&call.arguments);
+                if items.is_empty() {
+                    return Value::Bool(false);
+                }
                 let states: Option<Vec<String>> = items
                     .iter()
                     .map(|i| i.as_str().map(str::to_owned))
@@ -690,11 +901,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     _ => Value::Cond(ICond::Opaque),
                 }
             }
-            Value::Array(items)
-                if prop == "push"
-                    && !self.writes.writes("push")
-                    && !self.writes.accessor("push") =>
-            {
+            Value::Array(items) if items.is_empty() && matches!(prop, "some" | "every") => {
+                let args = self.eval_args(&call.arguments);
+                if matches!(args.first(), Some(Value::Func(_))) {
+                    Value::Bool(prop == "every")
+                } else {
+                    self.receiver_handed_out(&object, prop);
+                    Value::Unknown
+                }
+            }
+            Value::Array(items) if prop == "push" && !self.writes.writes_builtin("push") => {
                 let has_spread = call
                     .arguments
                     .iter()
@@ -729,19 +945,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Unknown
             }
             Value::Array(items)
-                if prop == "map"
-                    && items.is_empty()
-                    && !self.writes.writes("map")
-                    && !self.writes.accessor("map") =>
+                if prop == "map" && items.is_empty() && !self.writes.writes_builtin("map") =>
             {
                 self.eval_args(&call.arguments);
                 Value::Array(Rc::new(Vec::new()))
             }
-            Value::Array(items)
-                if prop == "filter"
-                    && !self.writes.writes("filter")
-                    && !self.writes.accessor("filter") =>
-            {
+            Value::Array(items) if prop == "filter" && !self.writes.writes_builtin("filter") => {
                 let has_spread = call
                     .arguments
                     .iter()
@@ -771,11 +980,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 Value::Unknown
             }
-            Value::Array(items)
-                if prop == "sort"
-                    && !self.writes.writes("sort")
-                    && !self.writes.accessor("sort") =>
-            {
+            Value::Array(items) if prop == "sort" && !self.writes.writes_builtin("sort") => {
                 let has_spread = call
                     .arguments
                     .iter()
@@ -809,9 +1014,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Unknown
             }
             Value::Num(_) | Value::Number(_) | Value::Name(_)
-                if prop == "toFixed"
-                    && !self.writes.writes("toFixed")
-                    && !self.writes.accessor("toFixed") =>
+                if prop == "toFixed" && !self.writes.writes_builtin("toFixed") =>
             {
                 let args = self.eval_args(&call.arguments);
                 if !args.iter().any(|a| self.value_reaches_db_in_ctx(a))
@@ -956,7 +1159,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         ];
         let array_copies_elements =
             matches!(object, Value::Array(_)) && matches!(prop, "at" | "concat" | "slice");
-        if READS_ONLY.contains(&prop) && !array_copies_elements && !self.writes.writes(prop) {
+        if READS_ONLY.contains(&prop) && !array_copies_elements && !self.writes.writes_builtin(prop)
+        {
             return;
         }
         if matches!(
@@ -1005,6 +1209,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             row: ops::IRow::All,
             has_status: true,
             nums,
+            written_epoch: self.process_db.written_epoch,
+            created_fields: None,
         }));
         let before = self.block.len();
         let result = self.call_func(&f, vec![row], call.span);
@@ -1147,9 +1353,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Some value of a `OneOf`, unknown which, where the interpreter cannot
     /// keep them apart: as any other value chosen at run time.
     pub(super) fn unsure(&mut self, alts: &Rc<Vec<Value<'a>>>) -> Value<'a> {
-        let v = Value::Reaching(alts.clone());
-        if self.value_reaches_db(&v) {
-            v
+        if alts.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+            Value::Reaching(alts.clone())
+        } else if !self.summarizing.is_empty() && alts.iter().any(|a| self.has_summary_arg(a)) {
+            Value::SummaryArg
         } else {
             Value::Unknown
         }
@@ -1191,11 +1398,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         if self.frames.iter().any(|f| f.func == key) {
             self.make_dirty(&func.this);
+            self.invalidate_pushed_arrays_in(&func.this);
+            self.invalidate_tracked_objs_in(&func.this);
             for a in &args {
                 self.make_dirty(a);
+                self.invalidate_pushed_arrays_in(a);
+                self.invalidate_tracked_objs_in(a);
             }
             if let Some((_, ref tail)) = spread_tail {
                 self.make_dirty(tail);
+                self.invalidate_pushed_arrays_in(tail);
+                self.invalidate_tracked_objs_in(tail);
             }
             if self.value_reaches_db_in_ctx(&Value::Func(func.clone()))
                 || args.iter().any(|a| self.value_reaches_db_in_ctx(a))
@@ -1217,6 +1430,54 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.summary_lost = true;
             }
             return Value::Unknown;
+        }
+        // When `func.this` may dispatch to a subclass, structural `implements`
+        // type, or DI-overridden implementation not guaranteed to match `func`,
+        // an alternative runtime override could mutate any local array or
+        // tracked object passed in `args`: invalidate them before inlining.
+        let callee_dispatch_exact = match &func.this {
+            Value::Instance(inst) => {
+                (inst.container || inst.fields.is_some())
+                    && inst
+                        .class
+                        .class
+                        .id
+                        .as_ref()
+                        .and_then(|id| id.symbol_id.get())
+                        .is_some_and(|sym| {
+                            !super::super::escape::class_has_subclass_or_impl(
+                                self.p,
+                                inst.class.file,
+                                sym,
+                                inst.class.class,
+                            ) && (!inst.container
+                                || !super::super::escape::class_has_di_override(
+                                    self.p,
+                                    inst.class.file,
+                                    sym,
+                                ))
+                        })
+            }
+            Value::Class(c) => c
+                .class
+                .id
+                .as_ref()
+                .and_then(|id| id.symbol_id.get())
+                .is_some_and(|sym| {
+                    !super::super::escape::class_has_subclass_or_impl(self.p, c.file, sym, c.class)
+                }),
+            Value::Undefined | Value::Unknown => true,
+            _ => false,
+        };
+        if !callee_dispatch_exact {
+            for a in &args {
+                self.invalidate_pushed_arrays_in(a);
+                self.invalidate_tracked_objs_in(a);
+            }
+            if let Some((_, ref tail)) = spread_tail {
+                self.invalidate_pushed_arrays_in(tail);
+                self.invalidate_tracked_objs_in(tail);
+            }
         }
         // The argument fields a promise counting the calls reads, as the IR
         // can name them when the call is made (the callee may change them).
@@ -1538,6 +1799,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         for arg in &args {
             self.make_dirty(arg);
+            self.invalidate_pushed_arrays_in(arg);
+            self.invalidate_tracked_objs_in(arg);
+        }
+        if let Some(recv) = receiver {
+            self.invalidate_tracked_objs_in(recv);
+            let readonly_array_method = member.is_some_and(|(_, p)| {
+                matches!(
+                    p,
+                    "filter"
+                        | "map"
+                        | "slice"
+                        | "find"
+                        | "some"
+                        | "every"
+                        | "includes"
+                        | "indexOf"
+                        | "lastIndexOf"
+                        | "forEach"
+                        | "reduce"
+                        | "flatMap"
+                        | "join"
+                        | "concat"
+                        | "at"
+                )
+            });
+            if !readonly_array_method {
+                self.invalidate_pushed_arrays_in(recv);
+            }
         }
         let fragment = args.iter().any(|v| self.value_has_sql(v));
         let db_return = if reaches {
