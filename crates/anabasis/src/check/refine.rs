@@ -2387,6 +2387,7 @@ fn unbuilt_report(slice: &RefinementSlice, over: Over, start: Instant) -> Refine
         transition_tables: Vec::new(),
         promises: Vec::new(),
         providers: slice.providers.clone(),
+        assumptions: Vec::new(),
         uncovered: Vec::new(),
     };
     let entity = slice.primary_entity();

@@ -253,6 +253,7 @@ impl Slice {
             transition_tables: self.transition_tables.clone(),
             promises: self.promises.clone(),
             providers: self.providers.clone(),
+            assumptions: Vec::new(),
             uncovered: Vec::new(),
         })
     }
@@ -1029,6 +1030,7 @@ pub(crate) fn check_since_of(
             not_selected: Vec::new(),
             since: None,
             notes,
+            assumptions: ir.assumptions.clone(),
             entry_points: ir
                 .processes
                 .iter()
@@ -1299,6 +1301,7 @@ fn unbuilt(slice: &Slice, over: run::Over, start: Instant) -> SliceReport {
         transition_tables: slice.transition_tables.clone(),
         promises: slice.promises.clone(),
         providers: slice.providers.clone(),
+        assumptions: Vec::new(),
         uncovered: Vec::new(),
     };
     let entity = slice.entity();

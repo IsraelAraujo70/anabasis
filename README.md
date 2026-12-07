@@ -39,7 +39,8 @@ adapters planned; today it reads NestJS + Prisma + Postgres.
 > **The generated model contains every behaviour the code can have.** It may
 > contain more, never fewer.
 
-- The model passes: the code keeps that promise, within the declared bounds.
+- The model passes: the code keeps that promise, within the declared bounds
+  and under the soundness assumptions below.
 - The model fails: a real bug, or an effect of the simplification. The report
   shows the trace for a person to check.
 - Nothing the extractor does not understand is dropped silently. It becomes
@@ -47,6 +48,33 @@ adapters planned; today it reads NestJS + Prisma + Postgres.
   with file and line.
 
 Every design decision that conflicts with this contract loses.
+
+### Soundness assumptions (H1–H3)
+
+The zero-false-pass guarantee applies to **honest developers writing idiomatic
+TypeScript**, under three explicit assumptions (documented in detail in
+[`docs/model.md`](docs/model.md#assumptions-behind-the-contract)):
+
+- **H1 (Single data-access client):** only the configured data-access adapter
+  (Prisma) writes to tracked database tables. Importing a secondary database
+  driver (`pg`, `knex`, `typeorm`, `kysely`, `drizzle-orm`, `pg-boss`, etc.) in
+  any loaded file is flagged as **not covered** and rejected in `[trust]`.
+- **H2 (Idiomatic TypeScript, no adversarial metaprogramming):** project code
+  does not smuggle database writes into third-party library objects through
+  reflection, dynamic-key aliasing, prototype pollution, or runtime shadowing
+  (such as `Object.keys`/`Object.values` aliasing into a `Map`, `Proxy` traps
+  on external clients, `accessor` shadowing a method, or mutating library
+  prototypes). Out-of-model examples are documented in
+  `crates/anabasis/tests/fixtures/out-of-model-trust`.
+- **H3 (Honest external types under `[trust]`):** when `anabasis.toml` lists an
+  external package under `[trust].packages` (for example `ioredis` or
+  `@nestjs/microservices`), an injected dependency whose declared type comes
+  from that package and whose DI token is not bound to a project class or a
+  database-reaching provider is assumed not to write to tracked tables. Any
+  visible contradiction in the DI graph fails with a configuration error;
+  callbacks passed to trusted clients that reach the database still produce
+  havoc + **not covered**; and every relied-on assumption is disclosed in the
+  IR, check report, and SARIF log.
 
 ## Quickstart
 

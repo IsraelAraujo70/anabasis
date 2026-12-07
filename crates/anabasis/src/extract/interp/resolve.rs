@@ -424,6 +424,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             Value::Unknown
                         }
                     }
+                    (Some(init), false) => {
+                        if matches!(self.eval_pure(file, init), Value::Reaching(_)) {
+                            Value::Reaching(Rc::new(Vec::new()))
+                        } else {
+                            Value::Unknown
+                        }
+                    }
                     _ => Value::Unknown,
                 }
             }
@@ -485,6 +492,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// known package, else whatever the data-access adapter says (its enums,
     /// its namespace), else nothing.
     fn external_import(&self, specifier: &str, name: &ImportName) -> Value<'a> {
+        if crate::config::is_secondary_db_driver(specifier) {
+            return Value::Reaching(Rc::new(Vec::new()));
+        }
         let ImportName::Named(name) = name else {
             return Value::Unknown;
         };

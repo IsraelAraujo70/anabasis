@@ -221,6 +221,7 @@ pub(super) fn resolve_summaries(ir: IrRef<'_>, entity: &Entity, target: Target<'
         transition_tables: ir.transition_tables.to_vec(),
         promises: ir.promises.to_vec(),
         providers: ir.providers.to_vec(),
+        assumptions: Vec::new(),
         uncovered: Vec::new(),
     })
 }

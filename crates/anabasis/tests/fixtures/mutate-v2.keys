@@ -1,5 +1,4 @@
 .checker
-.mutate
 .mutants
 .mutants[].at
 .mutants[].covered_by
@@ -18,6 +17,7 @@
 .mutants[].status
 .mutants[].what
 .mutants[].why
+.mutate
 .notes
 .original
 .original.findings

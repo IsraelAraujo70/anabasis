@@ -30,6 +30,10 @@ pub struct Config {
     /// refine (`docs/refinement.md`, #25).
     #[serde(default)]
     pub refinements: Vec<RefinementConfig>,
+    /// External packages whose injected dependencies are trusted not to write
+    /// to tracked database tables under contract assumptions H1–H3.
+    #[serde(default)]
+    pub trust: TrustConfig,
 }
 
 /// One `[[refinements]]` entry in `anabasis.toml` linking an extracted entity
@@ -290,6 +294,138 @@ where
     Ok(raw)
 }
 
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustConfig {
+    /// External npm packages (e.g. `"ioredis"`, `"@nestjs/microservices"`)
+    /// whose injected types are trusted not to write to tracked database tables
+    /// when the DI graph does not bind their token to a project class or
+    /// database-reaching provider.
+    #[serde(default, deserialize_with = "deserialize_trust_packages")]
+    pub packages: Vec<String>,
+}
+
+/// Secondary database drivers and query builders whose imports bypass the
+/// configured data-access adapter (contract assumption H1). Importing any of
+/// these in a loaded file emits `not covered`, and listing them in
+/// `[trust].packages` is rejected as a configuration error.
+pub const SECONDARY_DB_DRIVERS: &[&str] = &[
+    "pg",
+    "pg-native",
+    "pg-pool",
+    "pg-promise",
+    "postgres",
+    "knex",
+    "typeorm",
+    "kysely",
+    "drizzle-orm",
+    "pg-boss",
+    "sequelize",
+    "slonik",
+    "mikro-orm",
+    "@mikro-orm/core",
+    "@mikro-orm/postgresql",
+    "@mikro-orm/mysql",
+    "@mikro-orm/sqlite",
+    "@mikro-orm/mongodb",
+    "mysql",
+    "mysql2",
+    "better-sqlite3",
+    "sqlite3",
+    "mongodb",
+    "mongoose",
+    "tedious",
+    "oracledb",
+    "@neondatabase/serverless",
+    "@vercel/postgres",
+    "@planetscale/database",
+    "@libsql/client",
+    "@supabase/supabase-js",
+];
+
+/// Whether module specifier `spec` matches package `pkg` (exact or subpath).
+pub fn package_matches(spec: &str, pkg: &str) -> bool {
+    spec == pkg
+        || spec
+            .strip_prefix(pkg)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `spec` imports a known secondary database driver (exact or subpath).
+pub fn is_secondary_db_driver(spec: &str) -> bool {
+    SECONDARY_DB_DRIVERS
+        .iter()
+        .any(|&drv| package_matches(spec, drv))
+}
+
+fn is_prisma_package(spec: &str) -> bool {
+    package_matches(spec, "prisma") || spec.starts_with("@prisma/")
+}
+
+fn deserialize_trust_packages<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    for pkg in &raw {
+        validate_trust_package(pkg).map_err(serde::de::Error::custom)?;
+        if !seen.insert(pkg.as_str()) {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate package \"{pkg}\" in [trust].packages"
+            )));
+        }
+    }
+    Ok(raw)
+}
+
+fn validate_trust_package(pkg: &str) -> Result<(), String> {
+    if pkg.is_empty() {
+        return Err("[trust].packages must not contain an empty package name".into());
+    }
+    if pkg.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "[trust].packages entry \"{pkg}\" must not contain whitespace"
+        ));
+    }
+    if pkg.starts_with('.') || pkg.starts_with('/') || pkg.contains('\\') || pkg.ends_with('/') {
+        return Err(format!(
+            "[trust].packages entry \"{pkg}\" must be an external package name, not a path"
+        ));
+    }
+    if pkg.contains('*')
+        || pkg.contains(':')
+        || pkg
+            .split('/')
+            .any(|s| s.is_empty() || s == ".." || s == ".")
+    {
+        return Err(format!(
+            "[trust].packages entry \"{pkg}\" is not a valid package name"
+        ));
+    }
+    if let Some(rest) = pkg.strip_prefix('@') {
+        let mut parts = rest.split('/');
+        let scope = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        if scope.is_empty() || name.is_empty() {
+            return Err(format!(
+                "[trust].packages scoped entry \"{pkg}\" must be in `@scope/name` form"
+            ));
+        }
+    }
+    if is_secondary_db_driver(pkg) {
+        return Err(format!(
+            "[trust].packages must not trust database driver \"{pkg}\" (violates soundness assumption H1)"
+        ));
+    }
+    if is_prisma_package(pkg) {
+        return Err(format!(
+            "[trust].packages must not trust data-access package \"{pkg}\""
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityConfig {
@@ -371,5 +507,47 @@ mod tests {
             "{}",
             unknown.message()
         );
+    }
+
+    #[test]
+    fn trust_packages_validates_entries_and_rejects_db_drivers() {
+        let ok = parse("[trust]\npackages = [\"ioredis\", \"@nestjs/microservices\"]\n")
+            .expect("valid trust config");
+        assert_eq!(ok.trust.packages, vec!["ioredis", "@nestjs/microservices"]);
+
+        for (bad, needle) in [
+            ("", "empty package name"),
+            ("ioredis extra", "whitespace"),
+            ("./local", "not a path"),
+            ("../local", "not a path"),
+            ("/abs/pkg", "not a path"),
+            ("ioredis/*", "not a valid package name"),
+            ("node:fs", "not a valid package name"),
+            ("@scope", "@scope/name"),
+            ("pg", "database driver"),
+            ("pg-boss", "database driver"),
+            ("knex", "database driver"),
+            ("typeorm", "database driver"),
+            ("kysely", "database driver"),
+            ("drizzle-orm", "database driver"),
+            ("drizzle-orm/node-postgres", "database driver"),
+            ("sequelize", "database driver"),
+            ("@mikro-orm/postgresql", "database driver"),
+            ("prisma", "data-access package"),
+            ("@prisma/client", "data-access package"),
+            ("@prisma/adapter-pg", "data-access package"),
+        ] {
+            let toml = format!("[trust]\npackages = [\"{bad}\"]\n");
+            let err = parse(&toml).expect_err(&format!("must reject {bad:?}"));
+            assert!(
+                err.message().contains(needle),
+                "bad={bad:?}: expected `{needle}` in `{}`",
+                err.message()
+            );
+        }
+
+        let dup = parse("[trust]\npackages = [\"ioredis\", \"ioredis\"]\n")
+            .expect_err("duplicate must fail");
+        assert!(dup.message().contains("duplicate package \"ioredis\""));
     }
 }

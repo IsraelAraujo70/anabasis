@@ -352,6 +352,7 @@ mod tests {
             not_selected: Vec::new(),
             since: None,
             notes: Vec::new(),
+            assumptions: Vec::new(),
             entry_points: Vec::new(),
             uncovered: Vec::new(),
             calls: CallCounts::default(),

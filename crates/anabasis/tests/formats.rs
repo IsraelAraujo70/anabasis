@@ -242,8 +242,21 @@ fn the_ir_carries_its_version() {
     let exact_ir_text = run(&["extract".as_ref(), exact_app.as_os_str()], 0);
     assert!(exact_ir_text.contains("\"exact\": true"), "{exact_ir_text}");
     let exact_ir = opens_with_version(&exact_ir_text, "ir");
+    // 222: declared `[trust]` assumptions (`assumptions[]`).
+    let trusted_ir_text = run(
+        &[
+            "extract".as_ref(),
+            corpus("222-order-trusted-event-bus", "fixed").as_os_str(),
+        ],
+        0,
+    );
+    assert!(
+        trusted_ir_text.contains("\"assumptions\""),
+        "{trusted_ir_text}"
+    );
+    let trusted_ir = opens_with_version(&trusted_ir_text, "ir");
     let mut docs = vec![
-        ir, wallet, keys, decimals, lease, provider, jobs, blocks, summaries, exact_ir,
+        ir, wallet, keys, decimals, lease, provider, jobs, blocks, summaries, exact_ir, trusted_ir,
     ];
     docs.extend(precise);
     docs.extend(counted);
@@ -288,8 +301,20 @@ fn the_check_report_carries_its_version() {
         refined["promises"][0]["refinements"].is_array(),
         "{refined}"
     );
+    // 222: declared `[trust]` assumptions in check report.
+    let trusted_check_text = run(
+        &[
+            "check".as_ref(),
+            corpus("222-order-trusted-event-bus", "fixed").as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        0,
+    );
+    let trusted_check = opens_with_version(&trusted_check_text, "check");
+    assert!(trusted_check["assumptions"].is_array(), "{trusted_check}");
     // 04: a dead status (a `state` finding); 06: not-covered entries.
-    let mut docs = vec![report, wallet, refined];
+    let mut docs = vec![report, wallet, refined, trusted_check];
     for case in ["04-booking-awaiting-payment", "06-ticket-raw-autoclose"] {
         let text = run(
             &[

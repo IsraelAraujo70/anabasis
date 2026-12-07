@@ -8267,7 +8267,7 @@ fn non_equivalent_havoc_only_shapes_stay_separate() {
 #[test]
 fn multi_row_model_does_not_collapse_stateful_in_tx_havoc() {
     let ir: Ir = serde_json::from_value(json!({
-        "ir": 18,
+        "ir": 19,
         "entities": [{
             "name": "Seat",
             "status": {"field": "status", "enum": "SeatStatus", "at": "prisma/schema.prisma:1:3"},
