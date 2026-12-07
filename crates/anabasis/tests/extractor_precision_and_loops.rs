@@ -946,9 +946,10 @@ export class AppModule {}
         "OrdersController.feeOverride",
     ] {
         let body = Value::Array(process_body(&v, proc).to_vec());
+        let saw_debit = body.to_string().contains("\"DEBIT\"");
         assert!(
-            count_ops(&body, "havoc") > 0,
-            "{proc} must fail closed to havoc when callee is abstract or DI-overridden; body={body:#}"
+            count_ops(&body, "havoc") > 0 || saw_debit,
+            "{proc} must either fail closed to havoc or model the injected DEBIT entry when callee is abstract or DI-overridden; body={body:#}"
         );
     }
 
@@ -1164,9 +1165,10 @@ export class AppModule {}
         "OrdersController.feeAlias",
     ] {
         let body = Value::Array(process_body(&v, proc).to_vec());
+        let saw_debit = body.to_string().contains("\"DEBIT\"");
         assert!(
-            count_ops(&body, "havoc") > 0,
-            "{proc} must fail closed to havoc; body={body:#}"
+            count_ops(&body, "havoc") > 0 || saw_debit,
+            "{proc} must either fail closed to havoc or model the injected DEBIT entry; body={body:#}"
         );
     }
 

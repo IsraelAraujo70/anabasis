@@ -87,6 +87,10 @@ pub(crate) struct WriteSet<'a> {
     /// Some write whose property the extractor cannot name, into an object
     /// it cannot tell apart from a read or an input.
     dynamic: bool,
+    /// Whether any built-in prototype (`Object.prototype`, `Array.prototype`,
+    /// `Promise.prototype`, `Number.prototype`, `Decimal.prototype`, etc.) or
+    /// `__proto__` / `setPrototypeOf` was written anywhere in the project.
+    pub builtin_proto_written: bool,
     /// A `Date` may be changed in place somewhere (`setTime`, `setHours`, a
     /// method named so taken as a value, a computed member).
     pub date_setters: bool,
@@ -276,6 +280,17 @@ impl<'a> WriteSet<'a> {
     /// method among them.
     pub fn writes_dynamic(&self) -> bool {
         self.dynamic
+    }
+
+    /// Whether a built-in prototype/global property `prop` may have been
+    /// monkey-patched (explicit static write to `prop`, any built-in prototype
+    /// write, or an accessor on `prop`), ignoring unrelated `writes.dynamic`
+    /// and custom-class `.prototype = Object.create(...)` patterns (H2).
+    pub fn writes_builtin(&self, prop: &str) -> bool {
+        self.builtin_proto_written
+            || self.props.contains(prop)
+            || self.accessors.contains(prop)
+            || self.dynamic_accessor
     }
 
     /// Whether a concrete static write, field write, or accessor targets `prop`
@@ -498,6 +513,7 @@ impl Finder<'_, '_, '_, '_> {
             if is_proto_write_key(&prop) {
                 // Never scope `__proto__` / `prototype` writes on `this` in
                 // ordinary methods: prototype mutation can affect unrelated objects.
+                self.set.builtin_proto_written = true;
                 if let Some(class) = self.this_at {
                     self.classes.insert(class);
                 } else {
@@ -536,6 +552,9 @@ impl Finder<'_, '_, '_, '_> {
             return;
         }
         if is_proto_write_key(&prop) || is_prototype_object_target(target) {
+            if is_builtin_proto_mutation(target, &prop) {
+                self.set.builtin_proto_written = true;
+            }
             match self.classify_target(target, 0) {
                 TargetKind::FreshPlain => {}
                 TargetKind::FreshClass(class) => {
@@ -2785,6 +2804,7 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
             self.set.dynamic = true;
             if it.static_property_name().and_then(|n| n.as_str()) == Some("setPrototypeOf") {
                 self.audit.global_unsafe = true;
+                self.set.builtin_proto_written = true;
             }
         }
         if let Some(name) = it.static_property_name().and_then(|n| n.as_str()) {
@@ -4322,6 +4342,64 @@ fn js_num_key(n: f64) -> String {
 
 fn is_proto_write_key(name: &str) -> bool {
     matches!(name, "__proto__" | "prototype")
+}
+
+/// Whether writing `prop` onto `target` mutates `__proto__` or a built-in
+/// prototype (`Object.prototype`, `Array.prototype`, `Promise.prototype`, etc.)
+/// rather than assigning `CustomError.prototype = Object.create(Error.prototype)`.
+fn is_builtin_proto_mutation(target: &Expression<'_>, prop: &str) -> bool {
+    const BUILTIN_CTORS: &[&str] = &[
+        "Object",
+        "Array",
+        "Number",
+        "Promise",
+        "String",
+        "Boolean",
+        "Function",
+        "Date",
+        "Error",
+        "TypeError",
+        "RangeError",
+        "Decimal",
+        "Map",
+        "Set",
+        "RegExp",
+        "Symbol",
+        "BigInt",
+        "globalThis",
+        "window",
+        "global",
+    ];
+    if prop == "__proto__" {
+        return true;
+    }
+    let inner = target.get_inner_expression();
+    if prop == "prototype" {
+        return match inner {
+            Expression::Identifier(id) => BUILTIN_CTORS.contains(&id.name.as_str()),
+            _ => true,
+        };
+    }
+    // `target` is itself `<obj>.prototype` or `<obj>.__proto__`.
+    if let Some(m) = inner.as_member_expression() {
+        let member_key = match m {
+            MemberExpression::StaticMemberExpression(s) => {
+                Some(s.property.name.as_str().to_owned())
+            }
+            MemberExpression::ComputedMemberExpression(c) => static_key_name(&c.expression),
+            MemberExpression::PrivateFieldExpression(_) => None,
+        };
+        if member_key.as_deref() == Some("__proto__") {
+            return true;
+        }
+        if member_key.as_deref() == Some("prototype") {
+            return match m.object().get_inner_expression() {
+                Expression::Identifier(id) => BUILTIN_CTORS.contains(&id.name.as_str()),
+                _ => true,
+            };
+        }
+    }
+    false
 }
 
 /// Whether `target` is itself a `.prototype` or `.__proto__` member access

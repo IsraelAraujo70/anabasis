@@ -3,6 +3,7 @@
 # `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
 # step that can leave the rows breaking it.
 
+uncovered = []
 
 [promises.terminal-is-final]
 verdict = "holds"
@@ -24,9 +25,3 @@ why = "No transition table is declared."
 verdict = "holds"
 why = """
 Every hold takes the row lock of the seat's show before it looks for an active hold, and keeps it until its create commits: a second hold of the seat waits, then finds the first one. The show is the seat's (`seat.showId`, which nothing writes after the seat is made), so two holds of one seat take the same lock."""
-
-[[uncovered]]
-file = "src/shows/shows.service.ts"
-line = 15
-snippet = "await this.prisma.seat.create({ data: { showId: show.id, label } });"
-why = "The id of the show just created (`show.id`): the extractor does not follow what a create returns, so the seat's show is any show. Only the model of the promise over two holds reads Seat.showId, and there through the seat a hold reads."

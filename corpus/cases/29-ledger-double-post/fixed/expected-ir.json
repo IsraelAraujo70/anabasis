@@ -120,6 +120,7 @@
               "set": {
                 "amount": "body.amount"
               },
+              "bind": "payment",
               "at": "src/payments/payments.service.ts:15:29",
               "via": [
                 "src/payments/payments.controller.ts:15:12"
@@ -136,7 +137,7 @@
                 "kind": {
                   "label": "DEBIT"
                 },
-                "paymentId": "?"
+                "paymentId": "payment.id"
               },
               "at": "src/payments/payments.service.ts:16:13",
               "via": [
@@ -323,10 +324,5 @@
       }
     }
   ],
-  "uncovered": [
-    {
-      "at": "src/payments/payments.service.ts:16:13",
-      "why": "a value of LedgerEntry.paymentId the extractor cannot evaluate: modeled as any value"
-    }
-  ]
+  "uncovered": []
 }

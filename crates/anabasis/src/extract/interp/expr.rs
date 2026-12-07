@@ -13,8 +13,8 @@ use oxc_ast::ast::{
 
 use super::super::ops::{self, ICond, IOp, Name};
 use super::super::value::{
-    ClassRef, CondLeaf, CondObj, Func, FuncKind, Handle, Instance, MAX_COND_LEAVES, Obj, Sql,
-    TPart, TimeLin, Value, strip_elapsed,
+    ClassRef, CondLeaf, CondObj, CondStr, Func, FuncKind, Handle, Instance, MAX_COND_LEAVES, Obj,
+    Sql, TPart, TimeLin, Value, strip_elapsed,
 };
 use super::super::{BindKind, Extractor, Frame};
 use super::bind::value_contains;
@@ -27,6 +27,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
         let v = self.eval_unnarrowed(e);
         let v = self.narrowed(e, v);
+        let v = self.chosen_str(v);
         if may_run_code(e) {
             self.may_have_run();
         }
@@ -58,6 +59,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 && alts.iter().all(|x| matches!(x, Value::Array(_))) =>
                         {
                             return spread;
+                        }
+                        Value::Mutable(id)
+                            if self.pure == 0
+                                && !self.process_db.containers.contains(id)
+                                && !self.process_db.class_containers.contains(id)
+                                && !self.summary_arg_containers.contains(id)
+                                && let Some(Some(elems)) =
+                                    self.process_db.pushed_arrays.get(id).cloned() =>
+                        {
+                            let copy_id = self.fresh_id();
+                            self.process_db
+                                .container_links
+                                .entry(copy_id)
+                                .or_default()
+                                .push(*id);
+                            self.process_db
+                                .container_links
+                                .entry(*id)
+                                .or_default()
+                                .push(copy_id);
+                            self.process_db.pushed_arrays.insert(copy_id, Some(elems));
+                            return Value::Mutable(copy_id);
                         }
                         _ => {
                             if self.pure == 0 {
@@ -208,10 +231,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 if let Some(m) = member {
                     let obj = self.eval(m.object());
-                    if let oxc_ast::ast::MemberExpression::ComputedMemberExpression(c) = m {
-                        self.eval(&c.expression);
-                    }
-                    self.dirty_member_write(&obj);
+                    let prop = match m {
+                        oxc_ast::ast::MemberExpression::StaticMemberExpression(s) => {
+                            Some(s.property.name.as_str().to_owned())
+                        }
+                        oxc_ast::ast::MemberExpression::ComputedMemberExpression(c) => {
+                            match self.eval(&c.expression) {
+                                Value::Str(s) => Some(s),
+                                Value::Num(n) if n.is_finite() => Some(super::bind::js_num_key(n)),
+                                _ => None,
+                            }
+                        }
+                        oxc_ast::ast::MemberExpression::PrivateFieldExpression(p) => {
+                            Some(format!("#{}", p.field.name))
+                        }
+                    };
+                    self.dirty_member_write(&obj, prop.as_deref());
                 } else {
                     self.eval(&u.argument);
                 }
@@ -587,6 +622,84 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
                 ObjectPropertyKind::SpreadProperty(s) => match self.eval_spread_expr(&s.argument) {
+                    SpreadEval::Value(Value::OneOf(alts))
+                        if !alts.is_empty()
+                            && alts.iter().all(|a| matches!(a, Value::Object(_))) =>
+                    {
+                        let mut any_opaque = false;
+                        let mut keys: Vec<String> = Vec::new();
+                        let mut seen_keys = std::collections::HashSet::new();
+                        for alt in alts.iter() {
+                            if let Value::Object(o) = alt {
+                                any_opaque |= o.opaque;
+                                for (k, _) in &o.props {
+                                    if seen_keys.insert(k.clone()) {
+                                        keys.push(k.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let mut props = Vec::with_capacity(keys.len());
+                        for k in keys {
+                            let mut merged: Option<Value<'a>> = None;
+                            for alt in alts.iter() {
+                                if let Value::Object(o) = alt {
+                                    let v = o.get(&k);
+                                    merged = Some(match merged {
+                                        Some(acc) => self.merge(acc, v),
+                                        None => v,
+                                    });
+                                }
+                            }
+                            props.push((k, merged.unwrap_or(Value::Undefined)));
+                        }
+                        let absent = if any_opaque {
+                            let mut iter = alts.iter().filter_map(|a| match a {
+                                Value::Object(o) if o.opaque => Some(&o.absent),
+                                _ => None,
+                            });
+                            let mut common = iter.next().cloned().unwrap_or_default();
+                            for next in iter {
+                                common.retain(|k| next.contains(k));
+                            }
+                            common
+                        } else {
+                            Vec::new()
+                        };
+                        let inner = Rc::new(Obj {
+                            props,
+                            opaque: any_opaque,
+                            absent,
+                        });
+                        if inner.opaque {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            let next_absent = if obj.opaque {
+                                obj.absent
+                                    .iter()
+                                    .filter(|k| inner.absent.contains(k) && !obj.has(k))
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                inner
+                                    .absent
+                                    .iter()
+                                    .filter(|k| !obj.has(k))
+                                    .cloned()
+                                    .collect()
+                            };
+                            self.overridable(&mut obj);
+                            obj.absent = next_absent;
+                            obj.props.extend(inner.props.iter().cloned());
+                        } else {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            if obj.opaque {
+                                for (k, _) in &inner.props {
+                                    obj.absent.retain(|a| a != k);
+                                }
+                            }
+                            obj.props.extend(inner.props.iter().cloned());
+                        }
+                    }
                     SpreadEval::Value(Value::Object(inner)) => {
                         if inner.opaque {
                             self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
@@ -738,6 +851,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     SpreadEval::Value(Value::Undefined | Value::Null | Value::Bool(false)) => {}
                     SpreadEval::Value(other) => {
                         self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                        let mut copied_props: Vec<(String, Value<'a>)> = Vec::new();
+                        if let Value::Row(ref r) = other
+                            && self
+                                .binds
+                                .get(r.bind)
+                                .is_some_and(|b| b.kind == crate::extract::BindKind::Create)
+                            && let Some(ref cf) = r.created_fields
+                        {
+                            for (k, _) in &cf.props {
+                                let v = self.member(&other, k);
+                                if !matches!(v, Value::Unknown | Value::Undefined) {
+                                    copied_props.push((k.clone(), v));
+                                }
+                            }
+                        } else if let Value::Mutable(id) = other
+                            && !self.process_db.containers.contains(&id)
+                            && !self.process_db.class_containers.contains(&id)
+                            && !self.summary_arg_containers.contains(&id)
+                            && !self.writes.builtin_proto_written
+                            && !self.writes.symbol_tampered
+                            && !self.writes.writes_builtin("Object")
+                            && let Some(Some((alloc_loop, tracked, _))) =
+                                self.process_db.tracked_objs.get(&id)
+                            && *alloc_loop == self.current_loop
+                        {
+                            for (k, v) in &tracked.props {
+                                if !self.writes.accessor(k)
+                                    && !matches!(v, Value::Name(n) if self.changed(n))
+                                {
+                                    copied_props.push((k.clone(), v.clone()));
+                                }
+                            }
+                        }
                         if self.pure == 0 {
                             if let Value::Row(ref r) = other {
                                 // Shallow `{ ...order }` copies scalar properties
@@ -762,6 +908,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         self.overridable(&mut obj);
                         obj.absent.clear();
+                        obj.props.extend(copied_props);
                     }
                 },
                 ObjectPropertyKind::MethodProperty(m) => match (key_name(&m.key), m.kind) {
@@ -876,13 +1023,61 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return Value::Reaching(Rc::new(reaching));
             }
             if let Some(m) = merged_mut {
-                if has_sql && let Value::Mutable(id) = m {
-                    self.process_db.sql_containers.insert(id);
+                // `{ ...m, ... }` constructs a fresh shallow object: allocate a
+                // new mutable id linked to `m` for DB/summary taint propagation
+                // so top-level writes/deletes on the copy do not invalidate
+                // `tracked_objs` of the original spread source.
+                let new_id = self.fresh_id();
+                if let Value::Mutable(old_id) = m {
+                    self.link_mutable_pair(new_id, old_id);
+                    if self.process_db.containers.contains(&old_id) {
+                        let sites = self
+                            .process_db
+                            .container_sites
+                            .get(&old_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.taint_mutable(new_id, &Value::Reaching(Rc::new(sites)));
+                    }
+                    if self.process_db.sql_containers.contains(&old_id) {
+                        self.process_db.sql_containers.insert(new_id);
+                    }
                 }
-                if opaque_has_summary_arg && let Value::Mutable(id) = m {
-                    self.taint_summary_arg_mutable(id);
+                if has_sql {
+                    self.process_db.sql_containers.insert(new_id);
                 }
-                return m;
+                if opaque_has_summary_arg {
+                    self.taint_summary_arg_mutable(new_id);
+                }
+                if !self.process_db.containers.contains(&new_id)
+                    && !self.process_db.class_containers.contains(&new_id)
+                    && !self.summary_arg_containers.contains(&new_id)
+                    && !self.writes.builtin_proto_written
+                    && !self.writes.symbol_tampered
+                    && !self.writes.writes_builtin("Object")
+                {
+                    let scalar_props: Vec<(String, Value<'a>)> = obj
+                        .props
+                        .iter()
+                        .filter(|(_, v)| super::bind::is_tracked_scalar(v))
+                        .cloned()
+                        .collect();
+                    if !scalar_props.is_empty() {
+                        self.process_db.tracked_objs.insert(
+                            new_id,
+                            Some((
+                                self.current_loop,
+                                Rc::new(Obj {
+                                    props: scalar_props,
+                                    opaque: true,
+                                    absent: Vec::new(),
+                                }),
+                                None,
+                            )),
+                        );
+                    }
+                }
+                return Value::Mutable(new_id);
             }
             if has_sql {
                 return Value::Sql(Rc::new(Sql {
@@ -1057,7 +1252,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if matches!(left, Value::Bool(false) | Value::Null | Value::Undefined) {
                     return SpreadEval::Value(left);
                 }
-                if matches!(left, Value::Bool(true)) {
+                if matches!(
+                    left,
+                    Value::Bool(true) | Value::Object(_) | Value::Array(_) | Value::Mutable(_)
+                ) {
                     return self.eval_spread_expr(&l.right);
                 }
                 let left_has_arg = self.has_summary_arg(&left);
@@ -1663,9 +1861,53 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         if !test_has_arg
             && !tv.same(&ev)
-            && let Some(cond_obj) = self.make_cond_obj(cond, c.span, &tv, &ev)
+            && let Some(cond_obj) = self.make_cond_obj(cond.clone(), c.span, &tv, &ev)
         {
             return cond_obj;
+        }
+        if !test_has_arg
+            && let (Some(tcs), Some(ecs)) = (CondStr::from_value(&tv), CondStr::from_value(&ev))
+            && let Some(branch) = CondStr::branch(cond.clone(), tcs, ecs, MAX_COND_LEAVES)
+        {
+            return match branch.as_ref() {
+                CondStr::Leaf(s) => Value::Str(s.clone()),
+                _ => Value::CondStr(branch),
+            };
+        }
+        if !test_has_arg && !matches!(cond, ICond::Opaque) {
+            let tv_guarded = matches!(tv, Value::Decimal(_))
+                && !self.value_reaches_db_in_ctx(&tv)
+                && !self.has_summary_arg(&tv)
+                && !self.value_has_sql(&tv);
+            let ev_guarded = matches!(ev, Value::Decimal(_))
+                && !self.value_reaches_db_in_ctx(&ev)
+                && !self.has_summary_arg(&ev)
+                && !self.value_has_sql(&ev);
+            let prim_of = |v: &Value<'a>| match v {
+                Value::Decimal(inner) => match inner.as_ref() {
+                    Value::Name(n) if self.primitive_names.contains(n) => Some(n.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if tv_guarded && matches!(ev, Value::Null | Value::Undefined) {
+                let prim = prim_of(&tv);
+                return Value::Guarded {
+                    cond,
+                    value: Rc::new(tv),
+                    fallback: Rc::new(ev),
+                    prim,
+                };
+            }
+            if ev_guarded && matches!(tv, Value::Null | Value::Undefined) {
+                let prim = prim_of(&ev);
+                return Value::Guarded {
+                    cond: cond.not(),
+                    value: Rc::new(ev),
+                    fallback: Rc::new(tv),
+                    prim,
+                };
+            }
         }
         let merged = self.merge(tv, ev);
         if test_has_arg {
@@ -1690,6 +1932,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn merge(&mut self, a: Value<'a>, b: Value<'a>) -> Value<'a> {
         if a.same(&b) {
             return a;
+        }
+        match (&a, &b) {
+            (
+                Value::Null | Value::Undefined,
+                Value::Guarded {
+                    cond,
+                    value,
+                    fallback,
+                    prim,
+                },
+            )
+            | (
+                Value::Guarded {
+                    cond,
+                    value,
+                    fallback,
+                    prim,
+                },
+                Value::Null | Value::Undefined,
+            ) if matches!(fallback.as_ref(), Value::Null | Value::Undefined) => {
+                return Value::Guarded {
+                    cond: ICond::And(vec![ICond::Opaque, cond.clone()]),
+                    value: value.clone(),
+                    fallback: fallback.clone(),
+                    prim: prim.clone(),
+                };
+            }
+            _ => {}
         }
         // Both sides code known exactly (`cond ? this.card : this.bank`):
         // exactly one of them, each followed as an alternative (#66).
@@ -1756,6 +2026,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     fn eval_logical(&mut self, l: &'a LogicalExpression<'a>, awaited: bool) -> Value<'a> {
         let left = self.eval(&l.left);
+        if l.operator == LogicalOperator::Coalesce
+            && matches!(
+                left,
+                Value::Db(_)
+                    | Value::AmbientCtx(_)
+                    | Value::Delegate(..)
+                    | Value::Bool(_)
+                    | Value::Num(_)
+                    | Value::Str(_)
+                    | Value::Decimal(_)
+                    | Value::Array(_)
+                    | Value::Object(_)
+                    | Value::Func(_)
+                    | Value::Class(_)
+                    | Value::Enum(_)
+            )
+        {
+            return left;
+        }
         let mut right = Value::Unknown;
         let ops = self.capture(|x| right = x.eval_forward(&l.right, awaited));
         // As a value, `a || b` is one of its operands: exactly which ones
@@ -1862,8 +2151,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.emit_branch(ICond::Opaque, site, ops);
                 match left {
                     Value::Null | Value::Undefined => right,
-                    // `paid._sum.amount ?? 0`: the sum, 0 over no rows, as
-                    // the IR's aggregate counts it.
+                    // `paid._sum.amount ?? 0` or `paid._sum.amount ?? new Decimal(0)`:
+                    // the sum, 0 over no rows, as the IR's aggregate counts it.
                     Value::Name(ref n)
                         if matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Aggregate)
                             && n.path.len() == 2
@@ -1874,6 +2163,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             root: n.root.clone(),
                             path: Vec::new(),
                         })
+                    }
+                    Value::Name(ref n)
+                        if matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Aggregate)
+                            && n.path.len() == 2
+                            && n.path[0] == self.p.data.sum_key()
+                            && matches!(
+                                &right,
+                                Value::Decimal(d)
+                                    if matches!(d.as_ref(), Value::Num(z) if *z == 0.0)
+                                        || matches!(d.as_ref(), Value::Str(s) if s == "0")
+                            ) =>
+                    {
+                        Value::Decimal(Rc::new(Value::Name(Name {
+                            root: n.root.clone(),
+                            path: Vec::new(),
+                        })))
                     }
                     // A time field that holds no instant reads as 0, the
                     // epoch: long ago, as the IR takes it.
@@ -2026,10 +2331,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if class.class.heritage.is_some()
             || class.class.declare
             || self.class_reaches_db(class, class, false)
-            || self.writes.writes_dynamic()
+            || self.writes.builtin_proto_written
             || self.writes.symbol_tampered
-            || self.writes.writes("__proto__")
-            || self.writes.writes("prototype")
             || self.writes.accessor("__proto__")
             || self.writes.accessor("prototype")
             || self.writes.this_any.iter().any(|c| c.key() == class.key())
@@ -2296,7 +2599,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         self.summary_lost = true;
                     }
                     if non_prop_db {
-                        self.shared_db.any_field.insert(class.key());
                         let db_arg = args
                             .iter()
                             .find(|a| self.value_reaches_db_in_ctx(a))
@@ -2316,6 +2618,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 "passes database access to a constructor whose body the extractor does not execute: anything may happen to tracked rows here",
                             );
                         }
+                        return Value::Reaching(Rc::new(vec![inst, db_arg]));
                     } else if ctor_has_body && let Some((ctor_class, ctor)) = ctor_found {
                         let ctor_fn = super::member::class_method(
                             ctor_class,

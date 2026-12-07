@@ -399,6 +399,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     row,
                     has_status,
                     nums,
+                    written_epoch: self.process_db.written_epoch,
+                    created_fields: None,
                 }))
             }
             Effect::ReadMany => {
@@ -439,6 +441,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Effect::Create => {
                 let data_expr = self.call_arg_prop_expr(call, &keys.data);
                 let data_val = get(&keys.data);
+                let has_select = !matches!(get(&keys.select), Value::Undefined);
+                let base = self
+                    .pending_name
+                    .take()
+                    .unwrap_or_else(|| lower_first(&name));
+                let bind = self.new_bind(BindKind::Create, Some(entity), Some(base), None);
                 self.create_row(
                     t,
                     entity,
@@ -447,11 +455,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     data_expr,
                     OnConflict::Throw,
                     m.nested_writes,
+                    Some(bind),
                     span,
                     site,
                 );
-                let has_select = !matches!(get("select"), Value::Undefined);
-                self.created_row_value(model, &data_val, has_select)
+                if has_select {
+                    Value::Unknown
+                } else {
+                    let created_fields = match self.created_row_value(model, &data_val, false) {
+                        Value::Object(o) => Some(o),
+                        _ => None,
+                    };
+                    let (has_status, nums) = self.selected(t, entity, &arg);
+                    Value::Row(Rc::new(RowVal {
+                        bind,
+                        entity,
+                        row: IRow::All,
+                        has_status,
+                        nums,
+                        written_epoch: self.process_db.written_epoch,
+                        created_fields,
+                    }))
+                }
             }
             // Rows written out in the call: one create each, in order (the
             // library inserts them in one statement; no other run sees part of it,
@@ -470,6 +495,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 None,
                                 on_conflict,
                                 m.nested_writes,
+                                None,
                                 span,
                                 site.clone(),
                             );
@@ -492,6 +518,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                         None,
                                         on_conflict,
                                         m.nested_writes,
+                                        None,
                                         span,
                                         site.clone(),
                                     );
@@ -499,6 +526,43 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                             Value::Unknown
                         });
+                    }
+                    (Value::Mutable(id), Some(on_conflict))
+                        if let Some(Some(elems)) = self.process_db.pushed_arrays.get(id)
+                            && elems.iter().all(|e| matches!(e, Value::Object(_))) =>
+                    {
+                        let elems = elems.clone();
+                        if !elems.is_empty() {
+                            let bind = self.new_bind(
+                                BindKind::Element,
+                                Some(entity),
+                                Some("item".to_owned()),
+                                None,
+                            );
+                            let body = self.capture(|x| {
+                                x.alternatives(span, &elems, |x, data| {
+                                    x.create_row(
+                                        t,
+                                        entity,
+                                        model,
+                                        &data,
+                                        None,
+                                        on_conflict,
+                                        m.nested_writes,
+                                        None,
+                                        span,
+                                        site.clone(),
+                                    );
+                                    Value::Unknown
+                                });
+                            });
+                            self.emit(IOp::ForEach {
+                                source: None,
+                                bind,
+                                site,
+                                body,
+                            });
+                        }
                     }
                     _ => self.havoc(
                         entity,
@@ -620,6 +684,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // A row its `where` finds is updated, not created: on its
                     // own key the create part never fails, it is skipped.
                     on_conflict: OnConflict::Skip,
+                    bind: None,
                     site: site.clone(),
                 };
                 let to = self.data_status(t, entity, &update, span);
@@ -795,22 +860,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
         })))
     }
 
+    fn field_from_data(&self, data: &Value<'a>, key: &str) -> Value<'a> {
+        match data {
+            Value::Object(obj) => obj.get(key),
+            Value::CondObj(tree) => {
+                use crate::extract::value::{CondLeaf, CondObj};
+                fn collect<'a>(tree: &CondObj<'a>, key: &str, out: &mut Vec<Value<'a>>) -> bool {
+                    match tree {
+                        CondObj::Leaf(CondLeaf::Obj(o)) => {
+                            out.push(o.get(key));
+                            true
+                        }
+                        CondObj::Leaf(_) => false,
+                        CondObj::Branch {
+                            then, otherwise, ..
+                        } => collect(then, key, out) && collect(otherwise, key, out),
+                    }
+                }
+                let mut vals = Vec::new();
+                if collect(tree, key, &mut vals)
+                    && !vals.is_empty()
+                    && vals[1..].iter().all(|v| v.same(&vals[0]))
+                {
+                    vals.swap_remove(0)
+                } else {
+                    Value::Unknown
+                }
+            }
+            _ => Value::Unknown,
+        }
+    }
+
     /// Returns an opaque object carrying the model's written scalar fields
     /// (plus provably defined `@id` and enum `@default` fields) when `create`
     /// has no `select` clause.
-    fn created_row_value(&self, model: usize, data: &Value<'a>, has_select: bool) -> Value<'a> {
+    fn created_row_value(&mut self, model: usize, data: &Value<'a>, has_select: bool) -> Value<'a> {
         if has_select {
             return Value::Unknown;
         }
+        let inst_obj = self.instance_as_data_value(data);
+        let data = inst_obj.as_ref().unwrap_or(data);
         let mut props = Vec::new();
         for f in &self.p.schema.models[model].fields {
             if f.list || f.relation.is_some() {
                 continue;
             }
-            let raw = match data {
-                Value::Object(obj) => obj.get(&f.name),
-                _ => Value::Unknown,
-            };
+            let raw = self.field_from_data(data, &f.name);
             let val = if let Some(v) = self.scalar_column_value(f, &raw) {
                 Some(v)
             } else if matches!(raw, Value::Undefined) || (f.id && !f.optional) {
@@ -846,7 +941,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// singular `update` (`m.throws`) when `select` is absent, plus scalar
     /// `@id` from `where` when not overwritten by `data`.
     fn updated_row_value(
-        &self,
+        &mut self,
         t: &Table,
         model: usize,
         where_val: &Value<'a>,
@@ -856,23 +951,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if has_select {
             return Value::Unknown;
         }
+        let inst_obj = self.instance_as_data_value(data);
+        let data = inst_obj.as_ref().unwrap_or(data);
         let mut props = Vec::new();
         for f in &self.p.schema.models[model].fields {
             if f.list || f.relation.is_some() {
                 continue;
             }
-            let raw = match data {
-                Value::Object(obj) => match obj.get(&f.name) {
-                    Value::Object(inner)
-                        if !inner.opaque
-                            && inner.props.len() == 1
-                            && inner.props[0].0 == t.write.set =>
-                    {
-                        inner.props[0].1.clone()
-                    }
-                    other => other,
-                },
-                _ => Value::Unknown,
+            let raw = match self.field_from_data(data, &f.name) {
+                Value::Object(inner)
+                    if !inner.opaque
+                        && inner.props.len() == 1
+                        && inner.props[0].0 == t.write.set =>
+                {
+                    inner.props[0].1.clone()
+                }
+                other => other,
             };
             if let Some(v) = self.scalar_column_value(f, &raw) {
                 props.push((f.name.clone(), v));
@@ -933,7 +1027,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             Value::Status(b) => Some(Value::Status(*b)),
-            Value::Name(n) if !self.changed(n) && !self.dirty.contains(n) => {
+            Value::Name(n) if !self.changed(n) => {
                 if is_decimal {
                     Some(Value::Decimal(Rc::new(Value::Name(n.clone()))))
                 } else {
@@ -1177,6 +1271,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         data_expr: Option<ExprCtx<'a>>,
         on_conflict: OnConflict,
         nested_writes: bool,
+        bind: Option<crate::extract::ops::BindId>,
         span: Span,
         site: crate::extract::ops::Site,
     ) {
@@ -1200,6 +1295,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             set,
             tags,
             on_conflict,
+            bind,
             site,
         });
     }
@@ -1791,10 +1887,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // any value covers it.
                     match model.field(&field).and_then(|f| f.default.as_deref()) {
                         Some(d) => match self.ents[entity].enums.get(&field) {
-                            Some(values) if values.iter().any(|v| v == d.trim()) => {
-                                IVal::Label(d.trim().to_owned())
+                            Some(values) => {
+                                let other = self.ents[entity].other_labels.get(&field);
+                                let raw = if other.is_some() {
+                                    d.trim().trim_matches('"')
+                                } else {
+                                    d.trim()
+                                };
+                                if values.iter().any(|v| v == raw)
+                                    && other.map(String::as_str) != Some(raw)
+                                {
+                                    IVal::Label(raw.to_owned())
+                                } else if let Some(sentinel) = other {
+                                    IVal::Label(sentinel.clone())
+                                } else {
+                                    IVal::Unknown
+                                }
                             }
-                            Some(_) => IVal::Unknown,
                             None => match crate::ir::parse_decimal(d.trim().trim_matches('"')) {
                                 Some(crate::ir::Val::Int(n)) => IVal::Int(n),
                                 Some(crate::ir::Val::Dec { dec }) => IVal::Dec(dec),
@@ -1805,7 +1914,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
                 other => self
-                    .field_val(entity, &field, &other)
+                    .field_write_val(entity, &field, &other)
                     .unwrap_or(IVal::Unknown),
             };
             if val == IVal::Unknown {
@@ -1868,9 +1977,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
                         let (key, v) = &inner.props[0];
                         let val = match key {
-                            k if *k == w.set => self.field_val(entity, &field, v),
+                            k if *k == w.set => self.field_write_val(entity, &field, v),
                             _ if self.ents[entity].enums.contains_key(&field) => None,
-                            _ => self.field_val(entity, &field, v),
+                            _ => self.field_write_val(entity, &field, v),
                         }
                         .unwrap_or(IVal::Unknown);
                         match (key, val) {
@@ -1882,7 +1991,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                     }
                     other => IUpdate::Set(
-                        self.field_val(entity, &field, &other)
+                        self.field_write_val(entity, &field, &other)
                             .unwrap_or(IVal::Unknown),
                     ),
                 },
@@ -1919,16 +2028,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// A value of a tracked field of `entity`: for an enum field, one of its
     /// values or a tracked enum field of a read; otherwise a number (a
     /// `Decimal` field also takes a decimal string).
+    ///
+    /// For a required `String` field tracked via a synthetic finite domain,
+    /// this returns `Some` only for the tracked string literals (never the
+    /// synthetic sentinel), so `where` filters never conflate distinct
+    /// non-tracked strings.
     pub(crate) fn field_val(&self, entity: usize, field: &str, v: &Value<'a>) -> Option<IVal> {
         match self.ents[entity].enums.get(field) {
-            Some(values) => match v {
-                Value::Str(s) if values.contains(s) => Some(IVal::Label(s.clone())),
-                Value::Name(_) => match self.num_val(v)? {
-                    IVal::Name(n) if self.enum_field_of(&n).is_some() => Some(IVal::Name(n)),
+            Some(values) => {
+                let other = self.ents[entity]
+                    .other_labels
+                    .get(field)
+                    .map(String::as_str);
+                match v {
+                    Value::Str(s) if values.contains(s) && other != Some(s.as_str()) => {
+                        Some(IVal::Label(s.clone()))
+                    }
+                    Value::Name(_) => match self.num_val(v)? {
+                        IVal::Name(n) if self.enum_field_of(&n).is_some() => Some(IVal::Name(n)),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            },
+                }
+            }
             None => match v {
                 Value::Str(_) if self.ents[entity].decimals.contains(field) => {
                     self.num_val(&Value::Decimal(std::rc::Rc::new(v.clone())))
@@ -1936,6 +2058,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 other => self.num_val(other),
             },
         }
+    }
+
+    /// Like `field_val`, for values written by a create or update: maps any
+    /// concrete string outside a `String` field's synthetic tracked literals
+    /// to its sentinel label.
+    pub(crate) fn field_write_val(
+        &self,
+        entity: usize,
+        field: &str,
+        v: &Value<'a>,
+    ) -> Option<IVal> {
+        if let Some(val) = self.field_val(entity, field, v) {
+            return Some(val);
+        }
+        if matches!(v, Value::Str(_))
+            && let Some(sentinel) = self.ents[entity].other_labels.get(field)
+        {
+            return Some(IVal::Label(sentinel.clone()));
+        }
+        None
     }
 
     fn uncover_value(&mut self, entity: usize, field: &str, span: Span) {

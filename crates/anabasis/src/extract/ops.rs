@@ -222,6 +222,8 @@ pub enum IOp {
         /// For an outbox row: text fields a delivery filters on, set to a literal.
         tags: Vec<(String, String)>,
         on_conflict: crate::ir::OnConflict,
+        /// Bind for the created row when returned from a singular `create`.
+        bind: Option<BindId>,
         site: Site,
     },
     Read {

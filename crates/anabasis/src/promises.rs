@@ -157,22 +157,32 @@ export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | n
 /**
  * Inside a promise over one row, the rows of another model tied to it:
  * `rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL)`.
- * `where` compares one foreign key of `Row` to the promise's model with the
- * promise row's id, with `===`; it may also test the status and enum fields
- * of `Row` against their values, with `===` and `!==`, joined by `&&`, `||`
- * and `!`.
+ * `where` compares one foreign key (or scalar key of matching type) of `Row`
+ * to the promise row's id or unique field, with `===`; it may also test the
+ * status, enum, and required string fields of `Row` against their values, with
+ * `===` and `!==`, joined by `&&`, `||` and `!`.
  */
 export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
+
+/** A `Decimal` value whose ordering and equality are checked through methods. */
+export interface DecimalComparable {
+  gt(other: DecimalComparable | number | string): boolean;
+  gte(other: DecimalComparable | number | string): boolean;
+  lt(other: DecimalComparable | number | string): boolean;
+  lte(other: DecimalComparable | number | string): boolean;
+  eq(other: DecimalComparable | number | string): boolean;
+}
 
 /** The rows `rows(...)` selected, as the database has them committed. */
 export interface Rows<Row> {
   /** How many there are. Compare it with an integer or an `Int` field of the promise's row. */
   count(): number;
-  /** The total of one required `Int` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
+  /** The total of one required `Int` or `Decimal` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
   sum(field: (row: Row) => number): number;
-  /** Each of them passes `test`, a test of their status and enum fields; true when there are none. */
+  sum<T extends DecimalComparable>(field: (row: Row) => T): T;
+  /** Each of them passes `test`, a test of their status, enum, and string fields; true when there are none. */
   every(test: (row: Row) => boolean): boolean;
-  /** One of them at least passes `test`, a test of their status and enum fields; false when there are none. */
+  /** One of them at least passes `test`, a test of their status, enum, and string fields; false when there are none. */
   some(test: (row: Row) => boolean): boolean;
 }
 
@@ -356,6 +366,9 @@ struct Row<'s> {
     /// The promise's own row: `rows(...)` of another model may appear. Not
     /// inside the filter or test of a `rows(...)`, which speak of its rows.
     top: bool,
+    /// Inside the filter or test of a `rows(...)`: required `String` fields
+    /// may be compared with string literals.
+    allow_strings: bool,
 }
 
 /// Which rows a promise's parameters are.
@@ -980,6 +993,7 @@ impl<'a> Reader<'_, 'a> {
             relations,
             in_ever: false,
             top: true,
+            allow_strings: false,
         };
         let holds = self.expr(&row, body)?;
         // The rows of one model are tied to the promise's row by one foreign
@@ -988,10 +1002,9 @@ impl<'a> Reader<'_, 'a> {
         let mut related = Vec::new();
         holds.related(&mut related);
         for (i, r) in related.iter().enumerate() {
-            if let Some(other) = related[..i]
-                .iter()
-                .find(|o| o.entity == r.entity && o.field != r.field)
-            {
+            if let Some(other) = related[..i].iter().find(|o| {
+                o.entity == r.entity && (o.field != r.field || o.references != r.references)
+            }) {
                 return Err(self.error(
                     call.span,
                     format!(
@@ -1032,7 +1045,7 @@ impl<'a> Reader<'_, 'a> {
         // The model of a promise counts every number in one unit.
         let mut named = BTreeSet::new();
         holds.fields(&mut named);
-        let scales: BTreeSet<u32> = named
+        let mut scales: BTreeSet<u32> = named
             .iter()
             .filter(|f| {
                 model_def
@@ -1041,6 +1054,11 @@ impl<'a> Reader<'_, 'a> {
             })
             .map(|f| self.scale(&row, f).unwrap_or(0))
             .collect();
+        for r in &related {
+            if r.of.is_some() {
+                scales.insert(self.sum_scale(r).unwrap_or(0));
+            }
+        }
         if scales.len() > 1 {
             return Err(self.error(
                 body.span(),
@@ -1328,11 +1346,21 @@ impl<'a> Reader<'_, 'a> {
                 let Some(arg) = arg.as_expression() else {
                     return Err(self.error(call.span, "a comparison takes one argument"));
                 };
-                let left = self.term(row, member.object())?;
-                if !matches!(&left, Term::Field { field, .. } if self.scale(row, field).is_some()) {
+                let left = match strip_parens(member.object()) {
+                    Expression::CallExpression(c) if is_rows_method(strip_parens(member.object())) => {
+                        self.aggregate(row, c)?
+                    }
+                    other => self.term(row, other)?,
+                };
+                let left_is_decimal = match &left {
+                    Term::Field { field, .. } => self.scale(row, field).is_some(),
+                    Term::Sum { sum } => self.sum_scale(sum).is_some(),
+                    _ => false,
+                };
+                if !left_is_decimal {
                     return Err(self.error(
                         member.object().span(),
-                        "Decimal.js methods compare a `Decimal` field of the row",
+                        "Decimal.js methods compare a `Decimal` field or `Decimal` sum",
                     ));
                 }
                 let right = match arg.without_parentheses() {
@@ -1342,6 +1370,16 @@ impl<'a> Reader<'_, 'a> {
                             Some(Val::Dec { dec }) => Term::Dec { dec },
                             _ => return Err(self.error(lit.span, "not a decimal number")),
                         }
+                    }
+                    Expression::CallExpression(c) if is_rows_method(arg.without_parentheses()) => {
+                        let t = self.aggregate(row, c)?;
+                        if !matches!(&t, Term::Sum { sum } if self.sum_scale(sum).is_some()) {
+                            return Err(self.error(
+                                c.span,
+                                "compare a `Decimal` with a `Decimal` field, a `Decimal` sum, or a number",
+                            ));
+                        }
+                        t
                     }
                     other => self.term(row, other)?,
                 };
@@ -1400,6 +1438,25 @@ impl<'a> Reader<'_, 'a> {
             .field(field)?
             .scale
             .map(crate::ir::unit_scale)
+    }
+
+    /// The decimal places of the field totalled by a `Term::Sum`.
+    fn sum_scale(&self, r: &RelatedRows) -> Option<u32> {
+        let field = r.of.as_deref()?;
+        self.schema
+            .model(&r.entity)?
+            .field(field)?
+            .scale
+            .map(crate::ir::unit_scale)
+    }
+
+    /// The unit scale of a numeric field or sum term (0 for `Int`).
+    fn term_scale(&self, row: &Row<'_>, t: &Term) -> Option<u32> {
+        match t {
+            Term::Field { field, .. } => Some(self.scale(row, field).unwrap_or(0)),
+            Term::Sum { sum } => Some(self.sum_scale(sum).unwrap_or(0)),
+            _ => None,
+        }
     }
 
     /// `gateway(p) === 'PAID'` or `gateway(p) !== undefined`, either way
@@ -1568,7 +1625,17 @@ impl<'a> Reader<'_, 'a> {
             }
             return Ok(Expr::Cmp { left, op, right });
         }
-        if !matches!(left, Term::Field { .. }) && !matches!(right, Term::Field { .. }) {
+        if (matches!(left, Term::Sum { .. }) || matches!(right, Term::Sum { .. }))
+            && row.params.len() == 2
+        {
+            return Err(self.error(
+                span,
+                "a promise over two rows, or about a step, cannot sum rows: write it with `promise` over one row",
+            ));
+        }
+        if !matches!(left, Term::Field { .. } | Term::Sum { .. })
+            && !matches!(right, Term::Field { .. } | Term::Sum { .. })
+        {
             return Err(self.error(span, "compares two literals: name a field of the row"));
         }
         if lk == Kind::Int {
@@ -1576,10 +1643,7 @@ impl<'a> Reader<'_, 'a> {
             // counts in, and two fields must count the same units.
             let scales: Vec<u32> = [&left, &right]
                 .into_iter()
-                .filter_map(|t| match t {
-                    Term::Field { field, .. } => Some(self.scale(row, field).unwrap_or(0)),
-                    _ => None,
-                })
+                .filter_map(|t| self.term_scale(row, t))
                 .collect();
             if scales.windows(2).any(|w| w[0] != w[1]) {
                 return Err(self.error(
@@ -1629,7 +1693,8 @@ impl<'a> Reader<'_, 'a> {
                 _ => {}
             }
             // The values of the field on the other side: the status's
-            // states, or the values of another enum field.
+            // states, or the values of another enum field. String fields in a
+            // `rows(...)` filter accept any string literal.
             let (field, field_model) = [&left, &right]
                 .into_iter()
                 .find_map(|t| match t {
@@ -1637,28 +1702,31 @@ impl<'a> Reader<'_, 'a> {
                     _ => None,
                 })
                 .expect("one side is a field");
-            let values = field_model
-                .field(field)
-                .and_then(|f| self.schema.enum_def(&f.ty))
-                .map(|e| e.values.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let what = if field == "status" {
-                "a status"
-            } else {
-                "a value"
-            };
-            for t in [&left, &right] {
-                if let Term::State(s) = t
-                    && !values.contains(s)
-                {
-                    return Err(self.error(
-                        span,
-                        format!(
-                            "`{s}` is not {what} of {}.{field} (it has {})",
-                            row.model,
-                            values.join(", ")
-                        ),
-                    ));
+            let is_string_field = field_model.field(field).is_some_and(|f| f.ty == "String");
+            if !is_string_field {
+                let values = field_model
+                    .field(field)
+                    .and_then(|f| self.schema.enum_def(&f.ty))
+                    .map(|e| e.values.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let what = if field == "status" {
+                    "a status"
+                } else {
+                    "a value"
+                };
+                for t in [&left, &right] {
+                    if let Term::State(s) = t
+                        && !values.contains(s)
+                    {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "`{s}` is not {what} of {}.{field} (it has {})",
+                                row.model,
+                                values.join(", ")
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -1743,6 +1811,7 @@ impl<'a> Reader<'_, 'a> {
                     };
                     let is_enum = self.schema.enum_def(&field.ty).is_some();
                     let is_ref = model.relations().iter().any(|(fk, ..)| fk.name == key);
+                    let is_string_filter = row.allow_strings && field.ty == "String";
                     // Only the model of two rows holds foreign keys: in any
                     // other, a key would read as nothing the model tracks.
                     if is_ref && row.shape != Shape::Two {
@@ -1753,7 +1822,12 @@ impl<'a> Reader<'_, 'a> {
                             ),
                         ));
                     }
-                    if !is_enum && !is_ref && field.ty != "Int" && field.ty != "Decimal" {
+                    if !is_enum
+                        && !is_ref
+                        && !is_string_filter
+                        && field.ty != "Int"
+                        && field.ty != "Decimal"
+                    {
                         return Err(self.error(
                             m.span,
                             format!(
@@ -1878,6 +1952,7 @@ impl<'a> Reader<'_, 'a> {
             relations: Vec::new(),
             in_ever: true,
             top: false,
+            allow_strings: false,
         };
         Ok(Expr::Ever(Box::new(self.expr(&inner, body)?)))
     }
@@ -2244,7 +2319,7 @@ impl<'a> Reader<'_, 'a> {
                 None => tests.push(e),
             }
         }
-        let Some(link) = link else {
+        let Some((link, references)) = link else {
             return Err(self.error(
                 body.span(),
                 format!(
@@ -2261,6 +2336,7 @@ impl<'a> Reader<'_, 'a> {
             relations: Vec::new(),
             in_ever: false,
             top: false,
+            allow_strings: true,
         };
         let mut filter: Option<Expr> = None;
         for t in tests {
@@ -2274,6 +2350,7 @@ impl<'a> Reader<'_, 'a> {
             RelatedRows {
                 entity: child_def.name.clone(),
                 field: link,
+                references,
                 filter: filter.map(Box::new),
                 of: None,
             },
@@ -2321,15 +2398,18 @@ impl<'a> Reader<'_, 'a> {
         Ok((param, body))
     }
 
-    /// The foreign key of `child` that `e` ties to the promise's row's id
+    /// The foreign key (or logical scalar key of matching type) of `child`
+    /// that `e` ties to the promise's row's id or unique field
     /// (`e.paymentId === p.id`, either way round), if `e` is that.
+    /// Returns `(field, None)` for a schema relation and `(field, Some(refd))`
+    /// for a logical scalar key.
     fn link_of(
         &self,
         row: &Row<'_>,
         child: &str,
         param: &str,
         e: &'a Expression<'a>,
-    ) -> Result<Option<String>, Report> {
+    ) -> Result<Option<(String, Option<String>)>, Report> {
         let Expression::BinaryExpression(b) = strip_parens(e) else {
             return Ok(None);
         };
@@ -2351,13 +2431,13 @@ impl<'a> Reader<'_, 'a> {
         };
         let model = self.schema.model(child).expect("checked by the caller");
         let is_key = model.relations().iter().any(|(f, ..)| f.name == fk);
-        let names_row = self
+        let parent_field = self
             .schema
             .model(row.model)
             .and_then(|m| m.field(refd))
-            .is_some_and(|f| f.id || f.unique);
+            .filter(|f| f.id || f.unique);
         // Neither a foreign key nor the row's id: a test, not a tie.
-        if !is_key && !names_row {
+        if !is_key && parent_field.is_none() {
             return Ok(None);
         }
         if !matches!(
@@ -2367,20 +2447,38 @@ impl<'a> Reader<'_, 'a> {
             return Err(self.error(b.span, "the rows are tied to the promise's row with ==="));
         }
         match model.relations().into_iter().find(|(f, ..)| f.name == fk) {
-            Some((_, target, r)) if target == row.model && r == refd => Ok(Some(fk.to_owned())),
+            Some((_, target, r)) if target == row.model && r == refd => {
+                Ok(Some((fk.to_owned(), None)))
+            }
             Some((_, target, r)) => Err(self.error(
                 b.span,
-                format!("`{child}.{fk}` names a {target} by its `{r}`, not a {} by its `{refd}`", row.model),
+                format!(
+                    "`{child}.{fk}` names a {target} by its `{r}`, not a {} by its `{refd}`",
+                    row.model
+                ),
             )),
-            None => Err(self.error(
-                b.span,
-                format!("`{child}.{fk}` is not a foreign key: tie the rows by a relation of {child} to {}", row.model),
-            )),
+            None => {
+                if let Some(pf) = parent_field
+                    && let Some(cf) = model.field(fk)
+                    && !cf.id
+                    && !cf.list
+                    && cf.relation_fields.is_empty()
+                    && self.schema.model(&cf.ty).is_none()
+                    && cf.ty == pf.ty
+                {
+                    Ok(Some((fk.to_owned(), Some(refd.to_owned()))))
+                } else {
+                    Err(self.error(
+                        b.span,
+                        format!("`{child}.{fk}` is not a foreign key or matching scalar key: tie the rows by a relation or matching key of {child} to {}", row.model),
+                    ))
+                }
+            }
         }
     }
 
-    /// A test of a related row's status and enum fields, with ===, !==, &&,
-    /// || and !.
+    /// A test of a related row's status, enum, and required string fields,
+    /// with ===, !==, &&, || and !.
     fn child_test(&self, crow: &Row<'_>, e: &'a Expression<'a>) -> Result<Expr, Report> {
         let parsed = self.expr(crow, e)?;
         let model = self
@@ -2397,13 +2495,13 @@ impl<'a> Reader<'_, 'a> {
                 Expr::Cmp { left, right, .. } => {
                     for t in [left, right] {
                         if let Term::Field { field, .. } = t
-                            && model
-                                .field(field)
-                                .is_none_or(|f| r.schema.enum_def(&f.ty).is_none())
+                            && model.field(field).is_none_or(|f| {
+                                r.schema.enum_def(&f.ty).is_none() && f.ty != "String"
+                            })
                         {
                             return Err(r.error(
                                 span,
-                                format!("`{field}` is not an enum field: the rows may be filtered and tested by their status and enum fields only"),
+                                format!("`{field}` is not an enum or String field: the rows may be filtered and tested by their status, enum, and required String fields only"),
                             ));
                         }
                     }
@@ -2434,7 +2532,17 @@ impl<'a> Reader<'_, 'a> {
         let side = |e: &'a Expression<'a>| -> Result<Term, Report> {
             match strip_parens(e) {
                 Expression::CallExpression(c) if is_rows_method(strip_parens(e)) => {
-                    self.aggregate(row, c)
+                    let t = self.aggregate(row, c)?;
+                    if let Term::Sum { sum } = &t
+                        && self.sum_scale(sum).is_some()
+                    {
+                        let field = sum.of.as_deref().unwrap_or("field");
+                        return Err(self.error(
+                            c.span,
+                            format!("`{field}` is a Decimal: compare its sum with Decimal.js methods (`.lte(...)`, `.gte(...)`, `.eq(...)`)"),
+                        ));
+                    }
+                    Ok(t)
                 }
                 other => {
                     let t = self.term(row, other)?;
@@ -2448,7 +2556,7 @@ impl<'a> Reader<'_, 'a> {
                         }
                         _ => Err(self.error(
                             other.span(),
-                            "compare a count or a sum with an integer or an `Int` field of the row",
+                            "compare a count or an `Int` sum with an integer or an `Int` field of the row",
                         )),
                     }
                 }
@@ -2493,12 +2601,23 @@ impl<'a> Reader<'_, 'a> {
                 };
                 let model = self.schema.model(&related.entity).expect("checked above");
                 match model.field(field) {
-                    Some(f) if f.ty == "Int" && !f.optional && !f.list => {}
+                    Some(f)
+                        if (f.ty == "Int" || (f.ty == "Decimal" && f.scale.is_some()))
+                            && !f.optional
+                            && !f.list => {}
+                    Some(f) if f.ty == "Decimal" && f.scale.is_none() => {
+                        return Err(self.error(
+                            body.span(),
+                            format!(
+                                "`{field}` is a `numeric` with no scale: it keeps every decimal place, which the model cannot count; declare `@db.Decimal(p, s)`"
+                            ),
+                        ));
+                    }
                     Some(f) => {
                         return Err(self.error(
                             body.span(),
                             format!(
-                                "`{field}` is a {}{}: `sum` totals a required `Int` field",
+                                "`{field}` is a {}{}: `sum` totals a required `Int` or `Decimal` field",
                                 f.ty,
                                 if f.optional { "?" } else { "" }
                             ),
@@ -2561,6 +2680,7 @@ impl<'a> Reader<'_, 'a> {
             relations: Vec::new(),
             in_ever: false,
             top: false,
+            allow_strings: true,
         };
         let test = self.child_test(&crow, body)?;
         let test = if every {

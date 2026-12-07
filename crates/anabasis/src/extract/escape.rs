@@ -6,6 +6,8 @@
 //! `delete where.status`, `helper(data)`, `const alias = data`. Every such
 //! reference makes the binding opaque.
 
+use std::collections::HashSet;
+
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, BindingPattern, CallExpression, Expression, FormalParameters, ObjectMethodKind,
@@ -127,6 +129,135 @@ impl<'a> Extractor<'_, 'a> {
         same_callable_without_loop(sem, decl_node, ref_node)
     }
 
+    /// Whether `symbol` is a local `let` variable whose every reassignment is a
+    /// direct top-level `sym = rhs;` statement in the same block as its
+    /// declaration, with no closure or hoisted function reading it before the
+    /// last reassignment.
+    pub(crate) fn is_straight_line_local(&self, file: FileId, symbol: SymbolId) -> bool {
+        if calls_eval(self.p, file) {
+            return false;
+        }
+        let sem = &self.p.files[file].semantic;
+        let scoping = sem.scoping();
+        if scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
+            || scoping.symbol_redeclarations(symbol).len() > 1
+        {
+            return false;
+        }
+        let nodes = sem.nodes();
+        let decl_node = scoping.symbol_declaration(symbol);
+        let mut cur = decl_node;
+        let var_decl_id = loop {
+            match nodes.kind(cur) {
+                AstKind::VariableDeclaration(vd) => {
+                    if vd.kind != oxc_ast::ast::VariableDeclarationKind::Let {
+                        return false;
+                    }
+                    break cur;
+                }
+                AstKind::FormalParameter(_)
+                | AstKind::Function(_)
+                | AstKind::ArrowFunctionExpression(_)
+                | AstKind::CatchParameter(_)
+                | AstKind::Program(_) => return false,
+                _ => {
+                    let p = nodes.parent_id(cur);
+                    if p == cur {
+                        return false;
+                    }
+                    cur = p;
+                }
+            }
+        };
+        let decl_block = nodes.parent_id(var_decl_id);
+        if !matches!(
+            nodes.kind(decl_block),
+            AstKind::BlockStatement(_) | AstKind::FunctionBody(_)
+        ) {
+            return false;
+        }
+        let is_callable = |id: NodeId| {
+            matches!(
+                nodes.kind(id),
+                AstKind::Function(_)
+                    | AstKind::ArrowFunctionExpression(_)
+                    | AstKind::StaticBlock(_)
+                    | AstKind::Program(_)
+            )
+        };
+        let callable_of = |mut id: NodeId| -> NodeId {
+            loop {
+                let p = nodes.parent_id(id);
+                if p == id || is_callable(p) {
+                    return p;
+                }
+                id = p;
+            }
+        };
+        let decl_callable = callable_of(decl_block);
+        let mut max_write_end = nodes.kind(var_decl_id).span().end;
+        let mut has_write = false;
+        let mut reads = Vec::new();
+        for r in scoping.get_resolved_references(symbol) {
+            let ref_node = r.node_id();
+            if r.is_write() {
+                has_write = true;
+                let AstKind::IdentifierReference(write_id) = nodes.kind(ref_node) else {
+                    return false;
+                };
+                let assign_id = nodes.parent_id(ref_node);
+                let AstKind::AssignmentExpression(a) = nodes.kind(assign_id) else {
+                    return false;
+                };
+                if a.operator != oxc_ast::ast::AssignmentOperator::Assign
+                    || !matches!(
+                        &a.left,
+                        oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id)
+                            if id.span == write_id.span
+                    )
+                {
+                    return false;
+                }
+                let expr_stmt_id = nodes.parent_id(assign_id);
+                if !matches!(nodes.kind(expr_stmt_id), AstKind::ExpressionStatement(_)) {
+                    return false;
+                }
+                if nodes.parent_id(expr_stmt_id) != decl_block {
+                    return false;
+                }
+                max_write_end = max_write_end.max(a.span.end);
+            }
+            if r.is_read() {
+                reads.push(ref_node);
+            }
+        }
+        if !has_write {
+            return false;
+        }
+        for ref_node in reads {
+            let ref_callable = callable_of(ref_node);
+            if ref_callable != decl_callable {
+                if nodes.kind(ref_node).span().start < max_write_end {
+                    return false;
+                }
+                let mut c = ref_node;
+                while c != decl_block {
+                    if let AstKind::Function(f) = nodes.kind(c)
+                        && f.is_declaration()
+                    {
+                        return false;
+                    }
+                    let p = nodes.parent_id(c);
+                    if p == c {
+                        return false;
+                    }
+                    c = p;
+                }
+            }
+        }
+        true
+    }
+
     /// Whether `symbol` is a local array binding (`const arr = []`) that only
     /// receives direct non-loop `arr.push(...)` calls followed by read-only
     /// uses or a single final forwarding call, OR an array parameter whose uses
@@ -134,6 +265,14 @@ impl<'a> Extractor<'_, 'a> {
     /// read-only `for..of`, or read-only callee arguments).
     pub(crate) fn is_local_push_or_readonly_array(&self, file: FileId, symbol: SymbolId) -> bool {
         local_push_or_readonly_array_inner(self.p, file, symbol, 0)
+    }
+
+    /// Whether `symbol` is a non-exported top-level `const` lookup table whose
+    /// every reference in its file is a provably read-only lookup or
+    /// `Object.entries`/`keys`/`values` iteration (e.g. a status transition
+    /// predecessor table).
+    pub(crate) fn is_readonly_const_table(&self, file: FileId, symbol: SymbolId) -> bool {
+        readonly_const_table_inner(self.p, file, symbol)
     }
 
     /// Something writes into the value bound to `symbol` through a property
@@ -525,9 +664,15 @@ fn is_readonly_array_ref(p: &Project<'_>, file: FileId, ref_node: NodeId, depth:
                 }
                 if matches!(prop, "filter" | "map" | "some" | "every" | "find")
                     && c.arguments.len() == 1
-                    && c.arguments[0]
-                        .as_expression()
-                        .is_some_and(is_pure_inline_arrow)
+                    && c.arguments[0].as_expression().is_some_and(|e| {
+                        is_pure_inline_arrow(e)
+                            || (matches!(prop, "some" | "every")
+                                && matches!(
+                                    e.get_inner_expression(),
+                                    Expression::ArrowFunctionExpression(a)
+                                        if a.params.rest.is_none() && a.params.items.len() <= 2
+                                ))
+                    })
                 {
                     return true;
                 }
@@ -1503,7 +1648,7 @@ fn imported_at_run_time(p: &Project<'_>, file: FileId) -> bool {
 }
 
 /// Whether `file` calls `eval` (directly, so it sees the local scope).
-fn calls_eval(p: &Project<'_>, file: FileId) -> bool {
+pub(crate) fn calls_eval(p: &Project<'_>, file: FileId) -> bool {
     struct Eval(bool);
     impl<'a> Visit<'a> for Eval {
         fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
@@ -1801,7 +1946,182 @@ fn this_or_field_callee_of<'a>(
     })
 }
 
-fn class_has_subclass_or_impl(
+/// Precomputed whole-project index of subclassed/implemented classes and
+/// NestJS DI provider overrides, so `class_has_subclass_or_impl` and
+/// `class_has_di_override` are O(1) instead of scanning every AST node on
+/// every local binding.
+pub(crate) struct ClassDispatchIndex {
+    subclassed_syms: HashSet<(FileId, SymbolId)>,
+    subclassed_names: HashSet<String>,
+    di_override_syms: HashSet<(FileId, SymbolId)>,
+    di_override_any: bool,
+}
+
+impl ClassDispatchIndex {
+    fn build(p: &Project<'_>) -> Self {
+        let mut idx = Self {
+            subclassed_syms: HashSet::new(),
+            subclassed_names: HashSet::new(),
+            di_override_syms: HashSet::new(),
+            di_override_any: false,
+        };
+        let record_ident =
+            |idx: &mut Self, f: FileId, id: &oxc_ast::ast::IdentifierReference<'_>| {
+                let sem = &p.files[f].semantic;
+                if let Some(ref_id) = id.reference_id.get()
+                    && let Some(sym) = sem.scoping().get_reference(ref_id).symbol_id()
+                    && let Some((df, dsym)) = resolve_local_or_imported_decl(p, f, sym, 0)
+                {
+                    idx.subclassed_syms.insert((df, dsym));
+                } else {
+                    idx.subclassed_names.insert(id.name.as_str().to_owned());
+                }
+            };
+        for (f, src) in p.files.iter().enumerate() {
+            let sem = &src.semantic;
+            for n in sem.nodes().iter() {
+                match n.kind() {
+                    AstKind::Class(c) => {
+                        if let Some(sc) = &c.heritage {
+                            match sc.expression.get_inner_expression() {
+                                Expression::Identifier(id) => record_ident(&mut idx, f, id),
+                                Expression::StaticMemberExpression(m) => {
+                                    idx.subclassed_names
+                                        .insert(m.property.name.as_str().to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                        for imp in &c.implements {
+                            match &imp.expression {
+                                oxc_ast::ast::TSTypeName::IdentifierReference(id) => {
+                                    record_ident(&mut idx, f, id);
+                                }
+                                oxc_ast::ast::TSTypeName::QualifiedName(q) => {
+                                    idx.subclassed_names
+                                        .insert(q.right.name.as_str().to_owned());
+                                }
+                                oxc_ast::ast::TSTypeName::ThisExpression(_) => {}
+                            }
+                        }
+                    }
+                    AstKind::ObjectExpression(obj) => {
+                        let has_override_key = obj.properties.iter().any(|prop| match prop {
+                            ObjectPropertyKind::ObjectProperty(prop) => {
+                                prop.key.is_specific_static_name("useClass")
+                                    || prop.key.is_specific_static_name("useFactory")
+                                    || prop.key.is_specific_static_name("useValue")
+                                    || prop.key.is_specific_static_name("useExisting")
+                            }
+                            _ => false,
+                        });
+                        if !has_override_key {
+                            continue;
+                        }
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                                continue;
+                            };
+                            if !prop.key.is_specific_static_name("provide") {
+                                continue;
+                            }
+                            match prop.value.get_inner_expression() {
+                                Expression::StringLiteral(_) | Expression::NumericLiteral(_) => {}
+                                Expression::Identifier(id) => {
+                                    let Some(sym) = id
+                                        .reference_id
+                                        .get()
+                                        .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                                    else {
+                                        idx.di_override_any = true;
+                                        continue;
+                                    };
+                                    if let Some(imp) = p.files[f].imports.get(&sym)
+                                        && p.resolve(f, &imp.specifier).is_none()
+                                    {
+                                        continue;
+                                    }
+                                    match resolve_local_or_imported_decl(p, f, sym, 0) {
+                                        Some((df, dsym)) => {
+                                            idx.di_override_syms.insert((df, dsym));
+                                        }
+                                        None => {
+                                            idx.di_override_any = true;
+                                        }
+                                    }
+                                }
+                                Expression::StaticMemberExpression(m) => {
+                                    if let Expression::Identifier(obj_id) =
+                                        m.object.get_inner_expression()
+                                        && let Some(sym) = obj_id.reference_id.get().and_then(|r| {
+                                            sem.scoping().get_reference(r).symbol_id()
+                                        })
+                                    {
+                                        if let Some(imp) = p.files[f].imports.get(&sym) {
+                                            if matches!(imp.name, ImportName::Namespace) {
+                                                let Some(ns_file) = p.resolve(f, &imp.specifier)
+                                                else {
+                                                    continue;
+                                                };
+                                                match resolve_export_decl(
+                                                    p,
+                                                    ns_file,
+                                                    m.property.name.as_str(),
+                                                    0,
+                                                ) {
+                                                    Some((df, dsym)) => {
+                                                        idx.di_override_syms.insert((df, dsym));
+                                                    }
+                                                    None => {
+                                                        idx.di_override_any = true;
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            if p.resolve(f, &imp.specifier).is_none() {
+                                                continue;
+                                            }
+                                        }
+                                        if let Some((df, dsym)) =
+                                            resolve_local_or_imported_decl(p, f, sym, 0)
+                                            && matches!(
+                                                p.files[df]
+                                                    .semantic
+                                                    .symbol_declaration(dsym)
+                                                    .kind(),
+                                                AstKind::TSEnumDeclaration(_)
+                                            )
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    idx.di_override_any = true;
+                                }
+                                Expression::CallExpression(c)
+                                    if matches!(
+                                        c.callee.get_inner_expression(),
+                                        Expression::Identifier(id) if id.name == "Symbol"
+                                    ) => {}
+                                _ => {
+                                    idx.di_override_any = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        idx
+    }
+}
+
+fn class_dispatch_index<'p>(p: &'p Project<'_>) -> &'p ClassDispatchIndex {
+    p.class_dispatch
+        .get_or_init(|| ClassDispatchIndex::build(p))
+}
+
+pub(crate) fn class_has_subclass_or_impl(
     p: &Project<'_>,
     target_file: FileId,
     target_sym: SymbolId,
@@ -1810,144 +2130,21 @@ fn class_has_subclass_or_impl(
     let Some(name) = target.id.as_ref().map(|id| id.name.as_str()) else {
         return true;
     };
-    let matches_ident = |file: FileId, id: &oxc_ast::ast::IdentifierReference<'_>| -> bool {
-        let sem = &p.files[file].semantic;
-        if let Some(ref_id) = id.reference_id.get()
-            && let Some(sym) = sem.scoping().get_reference(ref_id).symbol_id()
-            && let Some((df, dsym)) = resolve_local_or_imported_decl(p, file, sym, 0)
-        {
-            return (df, dsym) == (target_file, target_sym);
-        }
-        id.name.as_str() == name
-    };
-    p.files.iter().enumerate().any(|(f, src)| {
-        src.semantic.nodes().iter().any(|n| {
-            let AstKind::Class(c) = n.kind() else {
-                return false;
-            };
-            let extends_match =
-                c.heritage
-                    .as_ref()
-                    .is_some_and(|sc| match sc.expression.get_inner_expression() {
-                        Expression::Identifier(id) => matches_ident(f, id),
-                        Expression::StaticMemberExpression(m) => m.property.name.as_str() == name,
-                        _ => false,
-                    });
-            let implements_match = c.implements.iter().any(|imp| match &imp.expression {
-                oxc_ast::ast::TSTypeName::IdentifierReference(id) => matches_ident(f, id),
-                oxc_ast::ast::TSTypeName::QualifiedName(q) => q.right.name.as_str() == name,
-                oxc_ast::ast::TSTypeName::ThisExpression(_) => false,
-            });
-            extends_match || implements_match
-        })
-    })
+    let idx = class_dispatch_index(p);
+    idx.subclassed_syms.contains(&(target_file, target_sym)) || idx.subclassed_names.contains(name)
 }
 
 /// Conservative check for NestJS custom provider overrides
 /// (`{ provide: TargetClass, useClass / useFactory / useValue / useExisting: ... }`),
 /// resolving imported aliases back to their declaring `(FileId, SymbolId)` and
 /// failing closed on unresolvable non-literal `provide:` tokens.
-fn class_has_di_override(p: &Project<'_>, target_file: FileId, target_sym: SymbolId) -> bool {
-    p.files.iter().enumerate().any(|(f, src)| {
-        let sem = &src.semantic;
-        sem.nodes().iter().any(|n| {
-            let AstKind::ObjectExpression(obj) = n.kind() else {
-                return false;
-            };
-            let has_override_key = obj.properties.iter().any(|prop| match prop {
-                ObjectPropertyKind::ObjectProperty(p) => {
-                    p.key.is_specific_static_name("useClass")
-                        || p.key.is_specific_static_name("useFactory")
-                        || p.key.is_specific_static_name("useValue")
-                        || p.key.is_specific_static_name("useExisting")
-                }
-                _ => false,
-            });
-            if !has_override_key {
-                return false;
-            }
-            obj.properties.iter().any(|prop| match prop {
-                ObjectPropertyKind::ObjectProperty(prop)
-                    if prop.key.is_specific_static_name("provide") =>
-                {
-                    match prop.value.get_inner_expression() {
-                        Expression::StringLiteral(_) | Expression::NumericLiteral(_) => false,
-                        Expression::Identifier(id) => {
-                            let Some(sym) = id
-                                .reference_id
-                                .get()
-                                .and_then(|r| sem.scoping().get_reference(r).symbol_id())
-                            else {
-                                return true;
-                            };
-                            // An import from an external package (e.g. `APP_GUARD` from
-                            // `@nestjs/core`) cannot refer to a project class.
-                            if let Some(imp) = p.files[f].imports.get(&sym)
-                                && p.resolve(f, &imp.specifier).is_none()
-                            {
-                                return false;
-                            }
-                            match resolve_local_or_imported_decl(p, f, sym, 0) {
-                                Some((df, dsym)) => (df, dsym) == (target_file, target_sym),
-                                None => true,
-                            }
-                        }
-                        Expression::StaticMemberExpression(m) => {
-                            if let Expression::Identifier(obj_id) = m.object.get_inner_expression()
-                                && let Some(sym) = obj_id
-                                    .reference_id
-                                    .get()
-                                    .and_then(|r| sem.scoping().get_reference(r).symbol_id())
-                            {
-                                if let Some(imp) = p.files[f].imports.get(&sym) {
-                                    if matches!(imp.name, ImportName::Namespace) {
-                                        let Some(ns_file) = p.resolve(f, &imp.specifier) else {
-                                            return false;
-                                        };
-                                        return match resolve_export_decl(
-                                            p,
-                                            ns_file,
-                                            m.property.name.as_str(),
-                                            0,
-                                        ) {
-                                            Some((df, dsym)) => {
-                                                (df, dsym) == (target_file, target_sym)
-                                            }
-                                            None => true,
-                                        };
-                                    }
-                                    if p.resolve(f, &imp.specifier).is_none() {
-                                        return false;
-                                    }
-                                }
-                                if let Some((df, dsym)) =
-                                    resolve_local_or_imported_decl(p, f, sym, 0)
-                                    && matches!(
-                                        p.files[df].semantic.symbol_declaration(dsym).kind(),
-                                        AstKind::TSEnumDeclaration(_)
-                                    )
-                                {
-                                    return false;
-                                }
-                            }
-                            true
-                        }
-                        Expression::CallExpression(c)
-                            if matches!(
-                                c.callee.get_inner_expression(),
-                                Expression::Identifier(id) if id.name == "Symbol"
-                            ) =>
-                        {
-                            false
-                        }
-                        // Non-literal `provide:` (e.g. helper call): fail closed.
-                        _ => true,
-                    }
-                }
-                _ => false,
-            })
-        })
-    })
+pub(crate) fn class_has_di_override(
+    p: &Project<'_>,
+    target_file: FileId,
+    target_sym: SymbolId,
+) -> bool {
+    let idx = class_dispatch_index(p);
+    idx.di_override_any || idx.di_override_syms.contains(&(target_file, target_sym))
 }
 
 /// A method call on the value runs a project function that never reads
@@ -1956,4 +2153,242 @@ fn callee_ignores_this(p: &Project<'_>, sem: &Semantic<'_>, call: &CallExpressio
     file_of(p, sem)
         .and_then(|file| callee_of(p, file, &call.callee))
         .is_some_and(|c| !c.uses_this)
+}
+
+/// Checks whether a non-exported top-level `const` lookup table is never
+/// mutated or escaped anywhere in `file`: every reference is either a
+/// read-only element lookup (`TABLE[k]` / `TABLE.k`, optionally with `?? []`)
+/// whose result is only read with `.includes`/`.some`/`.every`/`.length`, or
+/// an `Object.entries`/`keys`/`values` iteration in a `for..of` whose value
+/// binding is only used read-only.
+fn readonly_const_table_inner(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
+    if calls_eval(p, file) {
+        return false;
+    }
+    let f = &p.files[file];
+    if f.exports
+        .values()
+        .any(|e| matches!(e, crate::project::Export::Local(s) if *s == symbol))
+    {
+        return false;
+    }
+    let sem = &f.semantic;
+    let scoping = sem.scoping();
+    if scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
+        || scoping.symbol_is_mutated(symbol)
+        || scoping.symbol_redeclarations(symbol).len() > 1
+    {
+        return false;
+    }
+    let decl_node = scoping.symbol_declaration(symbol);
+    let is_const = matches!(sem.nodes().kind(decl_node), AstKind::VariableDeclarator(_))
+        && matches!(
+            sem.nodes().parent_kind(decl_node),
+            AstKind::VariableDeclaration(vd) if vd.kind == oxc_ast::ast::VariableDeclarationKind::Const
+        );
+    if !is_const {
+        return false;
+    }
+
+    /// Walks up through parentheses and compile-time TS wrappers.
+    fn climb_wrappers(sem: &Semantic<'_>, mut node: NodeId) -> NodeId {
+        loop {
+            let parent = sem.nodes().parent_id(node);
+            if matches!(
+                sem.nodes().kind(parent),
+                AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::TSTypeAssertion(_)
+            ) {
+                node = parent;
+            } else {
+                return node;
+            }
+        }
+    }
+
+    /// Checks whether a binding `sym` holding an array/primitive entry from
+    /// the table is only used in read-only array/primitive operations.
+    fn entry_binding_readonly(sem: &Semantic<'_>, sym: SymbolId) -> bool {
+        let scoping = sem.scoping();
+        if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+            return false;
+        }
+        scoping
+            .get_resolved_references(sym)
+            .all(|r| !r.is_write() && entry_node_readonly(sem, r.node_id()))
+    }
+
+    /// Checks whether a node evaluating to a table entry (array of primitives
+    /// or primitive) is consumed solely by read-only operations.
+    fn entry_node_readonly(sem: &Semantic<'_>, node: NodeId) -> bool {
+        let mut cur = climb_wrappers(sem, node);
+        // Allow `TABLE[k] ?? []` (empty fallback array).
+        let parent = sem.nodes().parent_id(cur);
+        if let AstKind::LogicalExpression(l) = sem.nodes().kind(parent)
+            && l.operator == oxc_ast::ast::LogicalOperator::Coalesce
+            && l.left.span() == sem.nodes().kind(cur).span()
+            && matches!(
+                l.right.get_inner_expression(),
+                Expression::ArrayExpression(arr) if arr.elements.is_empty()
+            )
+        {
+            cur = climb_wrappers(sem, parent);
+        }
+        let parent = sem.nodes().parent_id(cur);
+        match sem.nodes().kind(parent) {
+            AstKind::VariableDeclarator(vd) => {
+                if vd.init.as_ref().map(|e| e.span()) != Some(sem.nodes().kind(cur).span()) {
+                    return false;
+                }
+                let Some(id) = vd.id.get_binding_identifier() else {
+                    return false;
+                };
+                let Some(sym) = id.symbol_id.get() else {
+                    return false;
+                };
+                entry_binding_readonly(sem, sym)
+            }
+            AstKind::StaticMemberExpression(s)
+                if s.object.span() == sem.nodes().kind(cur).span() =>
+            {
+                let prop = s.property.name.as_str();
+                if prop == "length" {
+                    return true;
+                }
+                if matches!(prop, "includes" | "indexOf") {
+                    let gp = sem.nodes().parent_id(parent);
+                    return matches!(sem.nodes().kind(gp), AstKind::CallExpression(c) if c.callee.span() == s.span);
+                }
+                if matches!(prop, "some" | "every") {
+                    let gp = sem.nodes().parent_id(parent);
+                    if let AstKind::CallExpression(c) = sem.nodes().kind(gp)
+                        && c.callee.span() == s.span
+                        && c.arguments.len() == 1
+                        && let Some(arg) = c.arguments[0].as_expression()
+                    {
+                        // An arrow callback with <= 2 parameters (no rest, no
+                        // `arguments` object) receives only `(element, index)`
+                        // — both primitive strings/numbers — never the 3rd
+                        // `array` parameter; any lexical capture of the table
+                        // or entry binding is checked by the enclosing loops.
+                        return matches!(
+                            arg.get_inner_expression(),
+                            Expression::ArrowFunctionExpression(a)
+                                if a.params.rest.is_none() && a.params.items.len() <= 2
+                        );
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    for r in scoping.get_resolved_references(symbol) {
+        if r.is_write() {
+            return false;
+        }
+        let cur = climb_wrappers(sem, r.node_id());
+        let parent = sem.nodes().parent_id(cur);
+        match sem.nodes().kind(parent) {
+            // Form A: `TABLE[k]` or `TABLE.k`
+            AstKind::ComputedMemberExpression(c)
+                if c.object.span() == sem.nodes().kind(cur).span() =>
+            {
+                if member_written(sem, r.node_id(), 0) || !entry_node_readonly(sem, parent) {
+                    return false;
+                }
+            }
+            AstKind::StaticMemberExpression(s)
+                if s.object.span() == sem.nodes().kind(cur).span() =>
+            {
+                if member_written(sem, r.node_id(), 0) || !entry_node_readonly(sem, parent) {
+                    return false;
+                }
+            }
+            // Form B: `for (const [k, v] of Object.entries(TABLE))` / `keys` / `values`
+            AstKind::CallExpression(c)
+                if c.arguments.len() == 1
+                    && c.arguments[0].as_expression().map(|e| e.span())
+                        == Some(sem.nodes().kind(cur).span()) =>
+            {
+                let Some(Expression::StaticMemberExpression(m)) =
+                    Some(c.callee.get_inner_expression())
+                else {
+                    return false;
+                };
+                let method = m.property.name.as_str();
+                if !matches!(method, "entries" | "keys" | "values") {
+                    return false;
+                }
+                let Expression::Identifier(obj_id) = m.object.get_inner_expression() else {
+                    return false;
+                };
+                if obj_id.name != "Object"
+                    || obj_id
+                        .reference_id
+                        .get()
+                        .and_then(|rid| scoping.get_reference(rid).symbol_id())
+                        .is_some()
+                {
+                    return false;
+                }
+                let call_cur = climb_wrappers(sem, parent);
+                let call_parent = sem.nodes().parent_id(call_cur);
+                let AstKind::ForOfStatement(fo) = sem.nodes().kind(call_parent) else {
+                    return false;
+                };
+                if fo.right.span() != sem.nodes().kind(call_cur).span() {
+                    return false;
+                }
+                if method == "keys" {
+                    continue;
+                }
+                let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &fo.left else {
+                    return false;
+                };
+                let [decl] = vd.declarations.as_slice() else {
+                    return false;
+                };
+                match method {
+                    "values" => {
+                        let Some(id) = decl.id.get_binding_identifier() else {
+                            return false;
+                        };
+                        let Some(sym) = id.symbol_id.get() else {
+                            return false;
+                        };
+                        if !entry_binding_readonly(sem, sym) {
+                            return false;
+                        }
+                    }
+                    "entries" => {
+                        let oxc_ast::ast::BindingPattern::ArrayPattern(arr) = &decl.id else {
+                            return false;
+                        };
+                        if arr.rest.is_some() || arr.elements.len() > 2 {
+                            return false;
+                        }
+                        if let Some(Some(val_pat)) = arr.elements.get(1) {
+                            let Some(id) = val_pat.get_binding_identifier() else {
+                                return false;
+                            };
+                            let Some(sym) = id.symbol_id.get() else {
+                                return false;
+                            };
+                            if !entry_binding_readonly(sem, sym) {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }

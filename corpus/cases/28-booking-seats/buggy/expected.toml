@@ -3,6 +3,7 @@
 # `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
 # step that can leave the rows breaking it.
 
+uncovered = []
 
 [promises.terminal-is-final]
 verdict = "holds"
@@ -28,9 +29,3 @@ Two holds of the same seat both look for an active hold of it, both find none, a
 file = "src/holds/holds.service.ts"
 line = 16
 snippet = "return this.prisma.seatHold.create({ data: { showId: seat.showId, seatId, holder } });"
-
-[[uncovered]]
-file = "src/shows/shows.service.ts"
-line = 15
-snippet = "await this.prisma.seat.create({ data: { showId: show.id, label } });"
-why = "The id of the show just created (`show.id`): the extractor does not follow what a create returns, so the seat's show is any show. Only the model of the promise over two holds reads Seat.showId, and there through the seat a hold reads."

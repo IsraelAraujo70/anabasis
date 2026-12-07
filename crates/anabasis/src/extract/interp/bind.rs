@@ -213,6 +213,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // so is a value that may be a database handle; an input or an
                 // unknown value already stands for any other value.
                 match maybe {
+                    Value::Missing if matches!(taken, Value::Array(_)) => {
+                        Value::OneOf(Rc::new(vec![taken, Value::Missing]))
+                    }
                     Value::Missing => self.merge(taken, Value::Missing),
                     Value::CondObj(_) => self.merge(taken, maybe),
                     // Each `undefined` among several values takes the default.
@@ -284,7 +287,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         symbol: SymbolId,
         value: Value<'a>,
     ) -> Value<'a> {
-        if self.is_mutated(file, symbol) {
+        if self.is_mutated(file, symbol) && !self.is_straight_line_local(file, symbol) {
             self.make_dirty(&value);
             if self.value_reaches_db_in_ctx(&value) || self.assigned_values_reach_db(file, symbol) {
                 return Value::Reaching(Rc::new(vec![value]));
@@ -303,21 +306,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .scoping()
             .symbol_scope_id(symbol)
             == self.p.files[file].semantic.scoping().root_scope_id();
-        let proto_tampered = self.writes.symbol_tampered
-            || self.writes.writes("__proto__")
-            || self.writes.writes("prototype")
-            || self.writes.accessor("__proto__")
-            || self.writes.accessor("prototype")
-            || self.writes.writes("Object");
+        let proto_tampered = self.writes.symbol_tampered || self.writes.writes_builtin("Object");
+        let readonly_const_decl = is_top_level
+            && !proto_tampered
+            && !self.value_reaches_db_in_ctx(&value)
+            && self.is_plain_value(&value)
+            && self.is_readonly_const_decl(file, symbol);
+        let readonly_const_table = readonly_const_decl
+            || (is_top_level
+                && !proto_tampered
+                && matches!(&value, Value::Object(o) if !o.opaque && o.props.iter().all(|(_, v)| {
+                    matches!(v, Value::Str(_))
+                        || matches!(v, Value::Array(items) if items.iter().all(|i| matches!(i, Value::Str(_))))
+                }))
+                && self.is_readonly_const_table(file, symbol));
         let may_alias_external_write = |this: &Self, v: &Value<'a>| -> bool {
-            (is_top_level || proto_tampered) && this.object_may_change(v)
+            !readonly_const_table && (is_top_level || proto_tampered) && this.object_may_change(v)
         };
         let single_use_linear = !is_top_level
             && self.is_plain_value_allow_opaque(&value)
             && nesting(&value) <= 1
             && self.is_single_use_linear(file, symbol);
         let array_safe = matches!(&value, Value::Array(_))
-            || matches!(&value, Value::OneOf(alts) if !alts.is_empty() && alts.iter().all(|a| matches!(a, Value::Array(_))));
+            || matches!(&value, Value::OneOf(alts) if !alts.is_empty()
+                && alts.iter().any(|a| matches!(a, Value::Array(_)))
+                && alts.iter().all(|a| matches!(a, Value::Array(_) | Value::Missing)));
         let push_or_ro_array = array_safe
             && !is_top_level
             && !proto_tampered
@@ -333,16 +346,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }),
             Value::Object(o) => {
                 let safe_methods = self.this_free_object_methods(o);
-                (!single_use_linear
-                    && self.escapes_with_safe_methods(file, symbol, nesting(&value), &safe_methods))
-                    || may_alias_external_write(self, &value)
+                !readonly_const_table
+                    && ((!single_use_linear
+                        && self.escapes_with_safe_methods(
+                            file,
+                            symbol,
+                            nesting(&value),
+                            &safe_methods,
+                        ))
+                        || may_alias_external_write(self, &value))
             }
             Value::CondObj(_) => {
                 (!single_use_linear && self.escapes(file, symbol, nesting(&value)))
                     || may_alias_external_write(self, &value)
             }
             Value::Array(_) => {
-                !single_use_linear
+                !readonly_const_decl
+                    && !single_use_linear
                     && !push_or_ro_array
                     && self.escapes(file, symbol, nesting(&value))
             }
@@ -393,16 +413,61 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return Value::Reaching(Rc::new(vec![value]));
             }
             let id = self.fresh_mutable(file, symbol);
+            if !is_top_level
+                && let Value::Array(ref items) = value
+                && items.len() <= 24
+                && items.iter().all(|it| matches!(it, Value::Object(_)))
+            {
+                let mut dedup: Vec<Value<'a>> = Vec::new();
+                for it in items.iter() {
+                    if !dedup.iter().any(|e| e.same(it)) {
+                        dedup.push(it.clone());
+                    }
+                }
+                self.process_db.pushed_arrays.insert(id, Some(dedup));
+            }
             if self.value_has_sql(&value) {
                 self.process_db.sql_containers.insert(id);
             }
-            if self.value_reaches_db_or_class(&value) {
+            let has_class = self.value_reaches_db_or_class(&value);
+            if has_class {
                 self.taint_class_mutable(id);
             }
-            if self.has_summary_arg(&value) {
+            let has_arg = self.has_summary_arg(&value);
+            if has_arg {
                 self.taint_summary_arg_mutable(id);
             }
             self.link_nested_mutables(id, &value);
+            if !is_top_level
+                && !proto_tampered
+                && !self.writes.builtin_proto_written
+                && !has_class
+                && !has_arg
+                && let Value::Object(ref o) = value
+            {
+                let scalar_props: Vec<(String, Value<'a>)> = o
+                    .props
+                    .iter()
+                    .filter(|(_, v)| is_tracked_scalar(v))
+                    .cloned()
+                    .collect();
+                let closed_keys =
+                    (!o.opaque).then(|| o.props.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+                if !scalar_props.is_empty() || closed_keys.is_some() {
+                    self.process_db.tracked_objs.insert(
+                        id,
+                        Some((
+                            self.current_loop,
+                            Rc::new(Obj {
+                                props: scalar_props,
+                                opaque: true,
+                                absent: Vec::new(),
+                            }),
+                            closed_keys,
+                        )),
+                    );
+                }
+            }
             return Value::Mutable(id);
         }
         match &value {
@@ -448,10 +513,234 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         id
     }
+    pub(crate) fn invalidate_tracked_obj(&mut self, id: u32) {
+        if let Some(slot) = self.process_db.tracked_objs.get_mut(&id) {
+            *slot = None;
+        }
+    }
+    pub(crate) fn invalidate_tracked_objs_in(&mut self, v: &Value<'a>) {
+        if self.process_db.tracked_objs.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut visited = HashSet::new();
+        self.collect_tracked_obj_ids(v, &mut ids, &mut visited);
+        for id in ids {
+            self.invalidate_tracked_obj(id);
+        }
+    }
+    fn collect_tracked_obj_ids(
+        &self,
+        v: &Value<'a>,
+        out: &mut Vec<u32>,
+        visited: &mut HashSet<(u8, usize)>,
+    ) {
+        fn walk_cond<'a>(
+            ex: &Extractor<'_, 'a>,
+            c: &CondObj<'a>,
+            out: &mut Vec<u32>,
+            visited: &mut HashSet<(u8, usize)>,
+        ) {
+            if !visited.insert((1, std::ptr::from_ref(c) as usize)) {
+                return;
+            }
+            match c {
+                CondObj::Leaf(CondLeaf::Obj(o)) => {
+                    if visited.insert((0, Rc::as_ptr(o) as usize)) {
+                        for (_, val) in &o.props {
+                            ex.collect_tracked_obj_ids(val, out, visited);
+                        }
+                    }
+                }
+                CondObj::Leaf(_) => {}
+                CondObj::Branch {
+                    then, otherwise, ..
+                } => {
+                    walk_cond(ex, then, out, visited);
+                    walk_cond(ex, otherwise, out, visited);
+                }
+            }
+        }
+        match v {
+            Value::Mutable(id) => {
+                if self.process_db.tracked_objs.contains_key(id) {
+                    out.push(*id);
+                }
+            }
+            Value::Object(o) => {
+                if visited.insert((0, Rc::as_ptr(o) as usize)) {
+                    for (_, val) in &o.props {
+                        self.collect_tracked_obj_ids(val, out, visited);
+                    }
+                }
+            }
+            Value::CondObj(c) => walk_cond(self, c, out, visited),
+            Value::Array(items) => {
+                if visited.insert((2, Rc::as_ptr(items) as usize)) {
+                    for item in items.iter() {
+                        self.collect_tracked_obj_ids(item, out, visited);
+                    }
+                }
+            }
+            Value::OneOf(items) => {
+                if visited.insert((3, Rc::as_ptr(items) as usize)) {
+                    for item in items.iter() {
+                        self.collect_tracked_obj_ids(item, out, visited);
+                    }
+                }
+            }
+            Value::Reaching(items) => {
+                if visited.insert((4, Rc::as_ptr(items) as usize)) {
+                    for item in items.iter() {
+                        self.collect_tracked_obj_ids(item, out, visited);
+                    }
+                }
+            }
+            Value::Func(f) => {
+                if visited.insert((5, Rc::as_ptr(f) as usize)) {
+                    for b in &f.bound {
+                        self.collect_tracked_obj_ids(b, out, visited);
+                    }
+                    self.collect_tracked_obj_ids(&f.this, out, visited);
+                    if let Some(env) = &f.env {
+                        let referenced = func_referenced_symbols(self.p, f);
+                        for (sym, val) in env.iter() {
+                            if referenced.as_ref().is_none_or(|syms| syms.contains(sym)) {
+                                self.collect_tracked_obj_ids(val, out, visited);
+                            }
+                        }
+                    }
+                }
+            }
+            Value::Instance(inst) => {
+                if visited.insert((6, Rc::as_ptr(inst) as usize))
+                    && let Some(fields) = &inst.fields
+                {
+                    for val in fields.values() {
+                        self.collect_tracked_obj_ids(val, out, visited);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(crate) fn invalidate_pushed_array(&mut self, id: u32) {
+        if let Some(slot) = self.process_db.pushed_arrays.get_mut(&id) {
+            *slot = None;
+        }
+    }
+    pub(crate) fn invalidate_pushed_arrays_in(&mut self, v: &Value<'a>) {
+        if self.process_db.pushed_arrays.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut visited = HashSet::new();
+        self.collect_pushed_array_ids(v, &mut ids, &mut visited);
+        for id in ids {
+            self.invalidate_pushed_array(id);
+        }
+    }
+    fn collect_pushed_array_ids(
+        &self,
+        v: &Value<'a>,
+        out: &mut Vec<u32>,
+        visited: &mut HashSet<(u8, usize)>,
+    ) {
+        fn walk_cond<'a>(
+            ex: &Extractor<'_, 'a>,
+            c: &CondObj<'a>,
+            out: &mut Vec<u32>,
+            visited: &mut HashSet<(u8, usize)>,
+        ) {
+            if !visited.insert((1, std::ptr::from_ref(c) as usize)) {
+                return;
+            }
+            match c {
+                CondObj::Leaf(CondLeaf::Obj(o)) => {
+                    if visited.insert((0, Rc::as_ptr(o) as usize)) {
+                        for (_, val) in &o.props {
+                            ex.collect_pushed_array_ids(val, out, visited);
+                        }
+                    }
+                }
+                CondObj::Leaf(_) => {}
+                CondObj::Branch {
+                    then, otherwise, ..
+                } => {
+                    walk_cond(ex, then, out, visited);
+                    walk_cond(ex, otherwise, out, visited);
+                }
+            }
+        }
+        match v {
+            Value::Mutable(id) => {
+                if self.process_db.pushed_arrays.contains_key(id) {
+                    out.push(*id);
+                }
+            }
+            Value::Object(o) => {
+                if visited.insert((0, Rc::as_ptr(o) as usize)) {
+                    for (_, val) in &o.props {
+                        self.collect_pushed_array_ids(val, out, visited);
+                    }
+                }
+            }
+            Value::CondObj(c) => walk_cond(self, c, out, visited),
+            Value::Array(items) => {
+                if visited.insert((2, Rc::as_ptr(items) as usize)) {
+                    for item in items.iter() {
+                        self.collect_pushed_array_ids(item, out, visited);
+                    }
+                }
+            }
+            Value::OneOf(items) => {
+                if visited.insert((3, Rc::as_ptr(items) as usize)) {
+                    for item in items.iter() {
+                        self.collect_pushed_array_ids(item, out, visited);
+                    }
+                }
+            }
+            Value::Reaching(items) => {
+                if visited.insert((4, Rc::as_ptr(items) as usize)) {
+                    for item in items.iter() {
+                        self.collect_pushed_array_ids(item, out, visited);
+                    }
+                }
+            }
+            Value::Func(f) => {
+                if visited.insert((5, Rc::as_ptr(f) as usize)) {
+                    for b in &f.bound {
+                        self.collect_pushed_array_ids(b, out, visited);
+                    }
+                    self.collect_pushed_array_ids(&f.this, out, visited);
+                    if let Some(env) = &f.env {
+                        let referenced = func_referenced_symbols(self.p, f);
+                        for (sym, val) in env.iter() {
+                            if referenced.as_ref().is_none_or(|syms| syms.contains(sym)) {
+                                self.collect_pushed_array_ids(val, out, visited);
+                            }
+                        }
+                    }
+                }
+            }
+            Value::Instance(inst) => {
+                if visited.insert((6, Rc::as_ptr(inst) as usize))
+                    && let Some(fields) = &inst.fields
+                {
+                    for val in fields.values() {
+                        self.collect_pushed_array_ids(val, out, visited);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     pub(super) fn link_mutable_pair(&mut self, a: u32, b: u32) {
         if a == b {
             return;
         }
+        self.invalidate_pushed_array(a);
+        self.invalidate_pushed_array(b);
         self.process_db
             .container_links
             .entry(a)
@@ -480,6 +769,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
     }
+    fn invalidate_local_mutable(&mut self, id: u32) {
+        self.invalidate_pushed_array(id);
+        self.invalidate_tracked_obj(id);
+    }
     /// Marks `id` and every linked process-local mutable container as holding
     /// a DB-reaching class constructor without touching `shared_db` (#205).
     pub(crate) fn taint_class_mutable(&mut self, id: u32) {
@@ -488,6 +781,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if !self.process_db.class_containers.insert(cur) {
                 continue;
             }
+            self.invalidate_local_mutable(cur);
             if let Some(peers) = self.process_db.container_links.get(&cur) {
                 stack.extend(peers.iter().copied());
             }
@@ -578,6 +872,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .or_default()
                 .push(rhs.clone());
             self.process_db.containers.insert(cur);
+            self.invalidate_pushed_array(cur);
+            self.invalidate_local_mutable(cur);
             if let Some(globals) = self.mutable_globals.get(&cur).cloned() {
                 for (file, sym) in globals {
                     self.shared_db.globals.insert((file, sym));
@@ -606,10 +902,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     match prop {
                         Some(k) => {
                             self.process_db.written_props.insert(k.clone());
+                            self.process_db.written_epoch += 1;
                             self.shared_db.props.insert(k);
                         }
                         None => {
                             self.process_db.written_any_prop = true;
+                            self.process_db.written_epoch += 1;
                             self.shared_db.any_prop = true;
                         }
                     }
@@ -698,40 +996,48 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if (is_object_call || is_reflect_call)
                     && (args.len() >= 2 || (has_spread && !args.is_empty())) =>
             {
-                let key = match args.get(1) {
-                    Some(Value::Str(s)) => Some(s.clone()),
-                    Some(Value::Num(n)) if n.is_finite() => Some(js_num_key(*n)),
-                    _ => None,
-                };
-                let keys_arr;
-                let keys = match key {
-                    Some(k) => {
-                        keys_arr = [k];
-                        Some(keys_arr.as_slice())
-                    }
-                    None => None,
-                };
-                self.taint_builtin_target_arg(arg_nodes, args, 0, keys, db_arg, span);
+                let writes_db =
+                    has_spread || args.get(2).is_some_and(|d| self.value_reaches_db_in_ctx(d));
+                if writes_db {
+                    let key = match args.get(1) {
+                        Some(Value::Str(s)) => Some(s.clone()),
+                        Some(Value::Num(n)) if n.is_finite() => Some(js_num_key(*n)),
+                        _ => None,
+                    };
+                    let keys_arr;
+                    let keys = match key {
+                        Some(k) => {
+                            keys_arr = [k];
+                            Some(keys_arr.as_slice())
+                        }
+                        None => None,
+                    };
+                    self.taint_builtin_target_arg(arg_nodes, args, 0, keys, db_arg, span);
+                }
             }
             Some("set")
                 if is_reflect_call && (args.len() >= 2 || (has_spread && !args.is_empty())) =>
             {
-                let key = match args.get(1) {
-                    Some(Value::Str(s)) => Some(s.clone()),
-                    Some(Value::Num(n)) if n.is_finite() => Some(js_num_key(*n)),
-                    _ => None,
-                };
-                let keys_arr;
-                let keys = match key {
-                    Some(k) => {
-                        keys_arr = [k];
-                        Some(keys_arr.as_slice())
+                let writes_db =
+                    has_spread || args.get(2).is_some_and(|v| self.value_reaches_db_in_ctx(v));
+                if writes_db {
+                    let key = match args.get(1) {
+                        Some(Value::Str(s)) => Some(s.clone()),
+                        Some(Value::Num(n)) if n.is_finite() => Some(js_num_key(*n)),
+                        _ => None,
+                    };
+                    let keys_arr;
+                    let keys = match key {
+                        Some(k) => {
+                            keys_arr = [k];
+                            Some(keys_arr.as_slice())
+                        }
+                        None => None,
+                    };
+                    self.taint_builtin_target_arg(arg_nodes, args, 0, keys, db_arg, span);
+                    if args.len() > 3 || has_spread {
+                        self.taint_builtin_target_arg(arg_nodes, args, 3, keys, db_arg, span);
                     }
-                    None => None,
-                };
-                self.taint_builtin_target_arg(arg_nodes, args, 0, keys, db_arg, span);
-                if args.len() > 3 || has_spread {
-                    self.taint_builtin_target_arg(arg_nodes, args, 3, keys, db_arg, span);
                 }
             }
             Some("defineProperties" | "setPrototypeOf")
@@ -1305,6 +1611,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // touching global `shared_db.any_prop`.
         if args_reach_db {
             self.process_db.written_any_prop = true;
+            self.process_db.written_epoch += 1;
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1405,7 +1712,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         if !self.record_namespace_member_write(file, sym, expr) {
                             self.record_binding_db_write(root_id, db_arg, span);
                         }
-                    } else {
+                    } else if mode.is_builtin() || !self.is_readonly_const_global(file, root_id) {
                         self.record_binding_db_write(root_id, db_arg, span);
                     }
                 } else {
@@ -1985,6 +2292,83 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// Taints an exported symbol reached through a namespace import by export
     /// name (`ns.foo` / `ns['foo']`, #209).
+    /// Whether `id` resolves to a module-level `const` declaration explicitly
+    /// marked immutable (`as const`, `Object.freeze(...)`, or `readonly T[]`
+    /// array literal), which idiomatic TypeScript (H2) does not mutate with DB
+    /// handles via an incidental call argument.
+    fn is_readonly_const_global(
+        &self,
+        file: FileId,
+        id: &'a oxc_ast::ast::IdentifierReference<'a>,
+    ) -> bool {
+        let Some((decl_file, decl_sym)) = self.declaration_through_barrels(file, id) else {
+            return false;
+        };
+        self.is_readonly_const_decl(decl_file, decl_sym)
+    }
+    /// Whether `(decl_file, decl_sym)` is a module-level `const` declaration
+    /// explicitly marked immutable (`as const`, `Object.freeze(...)`, or
+    /// `readonly T[]` array literal).
+    fn is_readonly_const_decl(&self, decl_file: FileId, decl_sym: SymbolId) -> bool {
+        let sem = &self.p.files[decl_file].semantic;
+        if sem.scoping().symbol_scope_id(decl_sym) != sem.scoping().root_scope_id()
+            || sem.scoping().symbol_is_mutated(decl_sym)
+        {
+            return false;
+        }
+        let decl_node = sem.symbol_declaration(decl_sym);
+        let oxc_ast::AstKind::VariableDeclarator(d) = decl_node.kind() else {
+            return false;
+        };
+        if !matches!(
+            sem.nodes().parent_kind(decl_node.id()),
+            oxc_ast::AstKind::VariableDeclaration(vd) if vd.kind.is_const()
+        ) {
+            return false;
+        }
+        let Some(init) = &d.init else {
+            return false;
+        };
+        fn is_as_const_or_freeze(mut e: &Expression<'_>) -> bool {
+            while let Expression::ParenthesizedExpression(p) = e {
+                e = &p.expression;
+            }
+            match e {
+                Expression::TSSatisfiesExpression(s) => is_as_const_or_freeze(&s.expression),
+                Expression::TSAsExpression(a) => {
+                    if let oxc_ast::ast::TSType::TSTypeReference(r) = &a.type_annotation
+                        && let oxc_ast::ast::TSTypeName::IdentifierReference(t) = &r.type_name
+                        && t.name.as_str() == "const"
+                    {
+                        return true;
+                    }
+                    is_as_const_or_freeze(&a.expression)
+                }
+                Expression::CallExpression(c) => {
+                    if let Some(m) = strip_parens(&c.callee).as_member_expression()
+                        && let Some(prop) = super::prop_name(m)
+                        && prop == "freeze"
+                        && m.object().is_specific_id("Object")
+                    {
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        if is_as_const_or_freeze(init) {
+            return true;
+        }
+        if matches!(strip_parens(init), Expression::ArrayExpression(_))
+            && let Some(ty) = &d.type_annotation
+            && let oxc_ast::ast::TSType::TSTypeOperatorType(op) = &ty.type_annotation
+            && op.operator == oxc_ast::ast::TSTypeOperatorOperator::Readonly
+        {
+            return true;
+        }
+        false
+    }
     fn record_namespace_export_by_name(&mut self, file: FileId, sym: SymbolId, name: &str) -> bool {
         let Some(import) = self.p.files[file].imports.get(&sym) else {
             return false;
@@ -2044,6 +2428,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(ks) => {
                         for k in ks {
                             self.process_db.written_props.insert(k.clone());
+                            self.process_db.written_epoch += 1;
                             if promote_shared {
                                 self.shared_db.props.insert(k.clone());
                             }
@@ -2051,6 +2436,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     None => {
                         self.process_db.written_any_prop = true;
+                        self.process_db.written_epoch += 1;
                         if promote_shared {
                             self.shared_db.any_prop = true;
                         }
@@ -2061,6 +2447,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(ks) => {
                     for k in ks {
                         self.process_db.written_props.insert(k.clone());
+                        self.process_db.written_epoch += 1;
                         if !self.summarizing.is_empty() {
                             self.shared_db.props.insert(k.clone());
                         }
@@ -2068,6 +2455,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 None => {
                     self.process_db.written_any_prop = true;
+                    self.process_db.written_epoch += 1;
                     if !self.summarizing.is_empty() {
                         self.shared_db.any_prop = true;
                     }
@@ -2081,11 +2469,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(ks) => {
                     for k in ks {
                         self.process_db.written_props.insert(k.clone());
+                        self.process_db.written_epoch += 1;
                         self.shared_db.props.insert(k.clone());
                     }
                 }
                 None => {
                     self.process_db.written_any_prop = true;
+                    self.process_db.written_epoch += 1;
                     self.shared_db.any_prop = true;
                 }
             },
@@ -2148,8 +2538,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match target {
             SimpleAssignmentTarget::StaticMemberExpression(s) => {
                 let obj = self.eval(&s.object);
-                self.dirty_member_write(&obj);
-                self.maybe_setter_havoc(&obj, Some(s.property.name.as_str()), span);
+                let prop = s.property.name.as_str();
+                self.dirty_member_write(&obj, Some(prop));
+                self.maybe_setter_havoc(&obj, Some(prop), span);
             }
             SimpleAssignmentTarget::ComputedMemberExpression(c) => {
                 let obj = self.eval(&c.object);
@@ -2159,13 +2550,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, prop.as_deref());
                 self.maybe_setter_havoc(&obj, prop.as_deref(), span);
             }
             SimpleAssignmentTarget::PrivateFieldExpression(p) => {
                 let obj = self.eval(&p.object);
                 let key = format!("#{}", p.field.name);
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, Some(&key));
                 self.maybe_setter_havoc(&obj, Some(&key), span);
             }
             SimpleAssignmentTarget::TSAsExpression(t) => {
@@ -2274,6 +2665,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 if self.rhs_reaches_db(rhs) {
                     self.record_binding_db_write(id, rhs, span);
+                } else if let Some(sym) = self.symbol_of(self.file(), id)
+                    && self.is_straight_line_local(self.file(), sym)
+                {
+                    let file = self.file();
+                    let bound = self.binding_value(file, sym, rhs.clone());
+                    for frame in self.frames.iter_mut().rev() {
+                        if frame.file == file && frame.locals.contains_key(&sym) {
+                            frame.locals.insert(sym, bound);
+                            break;
+                        }
+                    }
                 } else {
                     self.record_binding_mutable_write(id, rhs);
                 }
@@ -2281,7 +2683,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             AssignmentTarget::StaticMemberExpression(s) => {
                 let obj = self.eval(&s.object);
                 let prop = s.property.name.as_str();
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, Some(prop));
                 self.maybe_setter_havoc(&obj, Some(prop), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&s.object, &obj, Some(prop), rhs, span);
@@ -2297,7 +2699,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, prop.as_deref());
                 self.maybe_setter_havoc(&obj, prop.as_deref(), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&c.object, &obj, prop.as_deref(), rhs, span);
@@ -2308,7 +2710,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             AssignmentTarget::PrivateFieldExpression(p) => {
                 let obj = self.eval(&p.object);
                 let key = format!("#{}", p.field.name);
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, Some(&key));
                 self.maybe_setter_havoc(&obj, Some(&key), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&p.object, &obj, Some(&key), rhs, span);
@@ -2487,7 +2889,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::StaticMemberExpression(s) => {
                 let obj = self.eval(&s.object);
                 let prop = s.property.name.as_str();
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, Some(prop));
                 self.maybe_setter_havoc(&obj, Some(prop), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&s.object, &obj, Some(prop), rhs, span);
@@ -2503,7 +2905,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, prop.as_deref());
                 self.maybe_setter_havoc(&obj, prop.as_deref(), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&c.object, &obj, prop.as_deref(), rhs, span);
@@ -2514,7 +2916,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::PrivateFieldExpression(p) => {
                 let obj = self.eval(&p.object);
                 let key = format!("#{}", p.field.name);
-                self.dirty_member_write(&obj);
+                self.dirty_member_write(&obj, Some(&key));
                 self.maybe_setter_havoc(&obj, Some(&key), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&p.object, &obj, Some(&key), rhs, span);
@@ -2559,6 +2961,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if let Some(d) = decl {
                     entry.push(d);
                 }
+                self.invalidate_pushed_array(mut_id);
+                self.invalidate_local_mutable(mut_id);
             }
             return;
         }
@@ -2569,6 +2973,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 None
             }
         });
+        self.invalidate_tracked_objs_in(rhs);
         if matches!(existing, Some(Value::Reaching(_))) {
             return;
         }
@@ -2623,6 +3028,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.taint_class_mutable(id);
             }
         }
+        self.invalidate_tracked_objs_in(rhs);
         let ids = collect_mutable_ids_dedup(std::slice::from_ref(rhs));
         if ids.is_empty() {
             return;
@@ -2653,6 +3059,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         prop.map(str::to_owned),
                         false,
                     ));
+                    self.invalidate_local_mutable(id);
                 }
             }
             Value::Class(class) => {
@@ -2662,6 +3069,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         prop.map(str::to_owned),
                         true,
                     ));
+                    self.invalidate_local_mutable(id);
                 }
             }
             _ => {
@@ -2672,6 +3080,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             Some(field.clone()),
                             false,
                         ));
+                        self.invalidate_local_mutable(id);
                     }
                 } else if let Some(root_id) = root_identifier(object_expr)
                     && let Some(sym) = self.symbol_of(self.file(), root_id)
@@ -2694,6 +3103,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             .entry(id)
                             .or_default()
                             .push(prop.map(str::to_owned));
+                        self.invalidate_local_mutable(id);
                     }
                 } else {
                     for id in ids {
@@ -2702,6 +3112,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             .entry(id)
                             .or_default()
                             .push(prop.map(str::to_owned));
+                        self.invalidate_local_mutable(id);
                     }
                 }
             }
@@ -2782,12 +3193,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 match prop {
                     Some(key) => {
                         self.process_db.written_props.insert(key.to_owned());
+                        self.process_db.written_epoch += 1;
                         if promote_shared {
                             self.shared_db.props.insert(key.to_owned());
                         }
                     }
                     None => {
                         self.process_db.written_any_prop = true;
+                        self.process_db.written_epoch += 1;
                         if promote_shared {
                             self.shared_db.any_prop = true;
                         }
@@ -2834,9 +3247,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 match prop {
                     Some(key) => {
                         self.process_db.written_props.insert(key.to_owned());
+                        self.process_db.written_epoch += 1;
                     }
                     None => {
                         self.process_db.written_any_prop = true;
+                        self.process_db.written_epoch += 1;
                     }
                 }
                 if let Some(root_id) = root_identifier(object_expr)
@@ -3101,8 +3516,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// Marks a value dirty when one of its properties is assigned, updated, or
     /// deleted in memory (catching direct, alias, `this`, and container writes).
-    pub(crate) fn dirty_member_write(&mut self, obj: &Value<'a>) {
+    pub(crate) fn dirty_member_write(&mut self, obj: &Value<'a>, prop: Option<&str>) {
         self.make_dirty(obj);
+        self.invalidate_pushed_arrays_in(obj);
+        self.invalidate_tracked_objs_in(obj);
+        if matches!(
+            obj,
+            Value::Unknown
+                | Value::Mutable(_)
+                | Value::Reaching(_)
+                | Value::Name(_)
+                | Value::Row(_)
+                | Value::SummaryArg
+        ) {
+            match prop {
+                Some(k) => {
+                    self.process_db.non_db_written_props.insert(k.to_owned());
+                }
+                None => {
+                    self.process_db.non_db_written_any_prop = true;
+                }
+            }
+            self.process_db.written_epoch += 1;
+        }
     }
     /// Marks rows, times, decimals, and escaping names dirty when stored into
     /// a reassigned local, module global, class field, or mutable container.
@@ -3137,9 +3573,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 oxc_ast_visit::walk::walk_with_statement(self, stmt);
             }
         }
+        fn is_immutable_row_scalar(
+            p: &crate::project::Project<'_>,
+            ents: &[super::super::EntityInfo],
+            binds: &[super::super::BindInfo],
+            n: &Name,
+        ) -> bool {
+            let ops::Root::Bind(bind) = n.root else {
+                return false;
+            };
+            let [field_name] = n.path.as_slice() else {
+                return false;
+            };
+            let Some(entity) = binds.get(bind).and_then(|b| b.entity) else {
+                return false;
+            };
+            p.schema
+                .model(&ents[entity].name)
+                .and_then(|m| m.fields.iter().find(|f| f.name == *field_name))
+                .is_some_and(|f| {
+                    !f.list
+                        && f.relation.is_none()
+                        && (matches!(
+                            f.ty.as_str(),
+                            "String" | "Int" | "BigInt" | "Float" | "Boolean"
+                        ) || p.schema.enum_def(&f.ty).is_some())
+                })
+        }
+        #[allow(clippy::too_many_arguments)]
         fn walk_cond<'a>(
             c: &CondObj<'a>,
             p: &crate::project::Project<'a>,
+            ents: &[super::super::EntityInfo],
+            binds: &[super::super::BindInfo],
             frames: &[super::super::Frame<'a>],
             dirty: &mut HashSet<Name>,
             include_bind_leaf: bool,
@@ -3152,7 +3618,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 CondObj::Leaf(CondLeaf::Obj(o)) => {
                     if seen.insert((0, Rc::as_ptr(o) as usize)) {
                         for (_, v) in &o.props {
-                            walk(v, p, frames, dirty, include_bind_leaf, seen);
+                            walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                         }
                     }
                 }
@@ -3160,14 +3626,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 CondObj::Branch {
                     then, otherwise, ..
                 } => {
-                    walk_cond(then, p, frames, dirty, include_bind_leaf, seen);
-                    walk_cond(otherwise, p, frames, dirty, include_bind_leaf, seen);
+                    walk_cond(then, p, ents, binds, frames, dirty, include_bind_leaf, seen);
+                    walk_cond(
+                        otherwise,
+                        p,
+                        ents,
+                        binds,
+                        frames,
+                        dirty,
+                        include_bind_leaf,
+                        seen,
+                    );
                 }
             }
         }
+        #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
             value: &Value<'a>,
             p: &crate::project::Project<'a>,
+            ents: &[super::super::EntityInfo],
+            binds: &[super::super::BindInfo],
             frames: &[super::super::Frame<'a>],
             dirty: &mut HashSet<Name>,
             include_bind_leaf: bool,
@@ -3178,9 +3656,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     dirty.insert(Name::bind(r.bind));
                 }
                 Value::Name(n) => {
-                    if include_bind_leaf
+                    if (include_bind_leaf
                         || n.path.is_empty()
-                        || matches!(n.root, ops::Root::Param(_))
+                        || matches!(n.root, ops::Root::Param(_)))
+                        && !is_immutable_row_scalar(p, ents, binds, n)
                     {
                         dirty.insert(n.clone());
                     }
@@ -3190,29 +3669,64 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         dirty.insert(n.clone());
                     }
                 }
-                Value::Decimal(inner) => walk(inner, p, frames, dirty, true, seen),
+                Value::Decimal(inner) => walk(inner, p, ents, binds, frames, dirty, true, seen),
+                Value::Guarded {
+                    value, fallback, ..
+                } => {
+                    walk(
+                        value,
+                        p,
+                        ents,
+                        binds,
+                        frames,
+                        dirty,
+                        include_bind_leaf,
+                        seen,
+                    );
+                    walk(
+                        fallback,
+                        p,
+                        ents,
+                        binds,
+                        frames,
+                        dirty,
+                        include_bind_leaf,
+                        seen,
+                    );
+                }
                 Value::Object(o) => {
                     if seen.insert((0, Rc::as_ptr(o) as usize)) {
                         for (_, v) in &o.props {
-                            walk(v, p, frames, dirty, include_bind_leaf, seen);
+                            walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                         }
                     }
                 }
-                Value::CondObj(c) => walk_cond(c, p, frames, dirty, include_bind_leaf, seen),
+                Value::CondObj(c) => {
+                    walk_cond(c, p, ents, binds, frames, dirty, include_bind_leaf, seen)
+                }
                 Value::Array(items) if seen.insert((2, Rc::as_ptr(items) as usize)) => {
                     for v in items.iter() {
-                        walk(v, p, frames, dirty, include_bind_leaf, seen);
+                        walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                     }
                 }
                 Value::OneOf(alts) if seen.insert((3, Rc::as_ptr(alts) as usize)) => {
                     for v in alts.iter() {
-                        walk(v, p, frames, dirty, include_bind_leaf, seen);
+                        walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                     }
                 }
                 Value::Func(f) if seen.insert((4, Rc::as_ptr(f) as usize)) => {
-                    walk(&f.this, p, frames, dirty, include_bind_leaf, seen);
+                    walk(
+                        &f.this,
+                        p,
+                        ents,
+                        binds,
+                        frames,
+                        dirty,
+                        include_bind_leaf,
+                        seen,
+                    );
                     for v in &f.bound {
-                        walk(v, p, frames, dirty, include_bind_leaf, seen);
+                        walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                     }
                     let mut refs = FuncRefs {
                         sem: &p.files[f.file].semantic,
@@ -3234,13 +3748,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if refs.has_eval_or_with {
                         if let Some(env) = &f.env {
                             for v in env.values() {
-                                walk(v, p, frames, dirty, include_bind_leaf, seen);
+                                walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                             }
                         }
                         for frame in frames {
                             if frame.file == f.file {
                                 for v in frame.locals.values() {
-                                    walk(v, p, frames, dirty, include_bind_leaf, seen);
+                                    walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                                 }
                             }
                         }
@@ -3249,13 +3763,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             if let Some(env) = &f.env
                                 && let Some(v) = env.get(sym)
                             {
-                                walk(v, p, frames, dirty, include_bind_leaf, seen);
+                                walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                             }
                             for frame in frames.iter().rev() {
                                 if frame.file == f.file
                                     && let Some(v) = frame.locals.get(sym)
                                 {
-                                    walk(v, p, frames, dirty, include_bind_leaf, seen);
+                                    walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                                     break;
                                 }
                             }
@@ -3265,13 +3779,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Instance(inst) if seen.insert((5, Rc::as_ptr(inst) as usize)) => {
                     if let Some(fields) = &inst.fields {
                         for v in fields.values() {
-                            walk(v, p, frames, dirty, include_bind_leaf, seen);
+                            walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                         }
                     }
                 }
                 Value::Reaching(alts) if seen.insert((6, Rc::as_ptr(alts) as usize)) => {
                     for v in alts.iter() {
-                        walk(v, p, frames, dirty, include_bind_leaf, seen);
+                        walk(v, p, ents, binds, frames, dirty, include_bind_leaf, seen);
                     }
                 }
                 _ => {}
@@ -3280,6 +3794,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         walk(
             value,
             self.p,
+            &self.ents,
+            &self.binds,
             &self.frames,
             &mut self.dirty,
             include_bind_leaf,
@@ -3317,11 +3833,60 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .any(|e| self.assigned_rhs_result_reaches_db(file, e, 0))
     }
 
+    /// Whether `call` is a direct ORM model operation on a `Value::Db` field
+    /// of `this_inst` (`this.<db>.<model>.<op>(...)`), which always returns
+    /// plain database row/count/aggregate data rather than a database handle.
+    fn is_direct_orm_model_call(
+        &mut self,
+        this_inst: &Rc<Instance<'a>>,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> bool {
+        if call.optional || self.writes.builtin_proto_written || self.writes.symbol_tampered {
+            return false;
+        }
+        if self
+            .p
+            .data
+            .model_call_effect(&self.p.schema, call)
+            .is_none()
+        {
+            return false;
+        }
+        let Expression::StaticMemberExpression(op_m) = strip_parens(&call.callee) else {
+            return false;
+        };
+        let op_name = op_m.property.name.as_str();
+        let Expression::StaticMemberExpression(model_m) = strip_parens(&op_m.object) else {
+            return false;
+        };
+        let model_name = model_m.property.name.as_str();
+        if self.prop_db_written(op_name) || self.prop_db_written(model_name) {
+            return false;
+        }
+        let Expression::StaticMemberExpression(db_m) = strip_parens(&model_m.object) else {
+            return false;
+        };
+        if !matches!(strip_parens(&db_m.object), Expression::ThisExpression(_)) {
+            return false;
+        }
+        let db_field = db_m.property.name.as_str();
+        if self.class_field_db_written(this_inst.class, Some(db_field), false)
+            || self.prop_db_written(db_field)
+        {
+            return false;
+        }
+        matches!(
+            self.member(&Value::Instance(this_inst.clone()), db_field),
+            Value::Db(_)
+        )
+    }
+
     /// Whether the *value produced* by `expr` may reach the database (as
     /// opposed to merely touching the database while running). For `await
-    /// this.method(...)` on a concrete private/leaf class method, inspects the
-    /// method's `return` expressions instead of treating DB-writing side
-    /// effects in the body as a DB-reaching return value.
+    /// this.method(...)`, `await this.dep.method(...)`, or direct ORM model
+    /// calls on a concrete leaf class method, inspects the method's `return`
+    /// expressions instead of treating DB-writing side effects in the body as
+    /// a DB-reaching return value.
     fn assigned_rhs_result_reaches_db(
         &mut self,
         file: FileId,
@@ -3337,67 +3902,148 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         if let Expression::CallExpression(call) = inner
             && !call.optional
-            && let Expression::StaticMemberExpression(m) = strip_parens(&call.callee)
-            && matches!(strip_parens(&m.object), Expression::ThisExpression(_))
-            && let Value::Instance(inst) = self.frame().this.clone()
-            && inst.class.file == file
-            && let Some(method_fn) = self.concrete_this_method(inst.class, m.property.name.as_str())
-            && let Some(body) = &method_fn.body
+            && let Value::Instance(cur_inst) = self.frame().this.clone()
         {
-            let mut rets = Vec::new();
-            collect_direct_returns(&body.statements, &mut rets);
-            let mut all_safe = true;
-            for ret in rets {
-                let ret_inner = match strip_parens(ret) {
-                    Expression::AwaitExpression(aw) => strip_parens(&aw.argument),
-                    other => other,
-                };
-                if let Expression::Identifier(id) = ret_inner
-                    && let Some(pidx) = method_fn.params.items.iter().position(|p| {
-                        p.pattern
-                            .get_binding_identifier()
-                            .is_some_and(|bid| bid.name == id.name)
-                    })
-                {
-                    let arg_reaches = call
-                        .arguments
-                        .get(pidx)
-                        .and_then(Argument::as_expression)
-                        .is_some_and(|a| self.assigned_rhs_result_reaches_db(file, a, depth + 1));
-                    if arg_reaches {
-                        all_safe = false;
-                        break;
-                    }
-                    continue;
-                }
-                if let Expression::CallExpression(rc) = ret_inner
-                    && !rc.optional
-                    && let Expression::StaticMemberExpression(rm) = strip_parens(&rc.callee)
-                    && matches!(strip_parens(&rm.object), Expression::ThisExpression(_))
-                {
-                    if self.assigned_rhs_result_reaches_db(file, ret_inner, depth + 1) {
-                        all_safe = false;
-                        break;
-                    }
-                    continue;
-                }
-                // Static mapper call returning a plain object literal (e.g.
-                // `Mapper.toDomain(row)` where `row` comes from an ORM
-                // query) does not return a DB handle.
-                if let Expression::CallExpression(rc) = ret_inner
-                    && !rc.optional
-                    && !self.expr_reaches_db_in_ctx(&rc.callee, false)
-                    && self.call_returns_plain_object_literal(file, rc)
-                {
-                    continue;
-                }
-                if self.expr_reaches_db_in_ctx(ret, false) {
-                    all_safe = false;
-                    break;
-                }
-            }
-            if all_safe {
+            if cur_inst.class.file == file && self.is_direct_orm_model_call(&cur_inst, call) {
                 return false;
+            }
+            if let Expression::StaticMemberExpression(m) = strip_parens(&call.callee) {
+                let method_name = m.property.name.as_str();
+                let target_inst: Option<Rc<Instance<'a>>> = match strip_parens(&m.object) {
+                    Expression::ThisExpression(_) if cur_inst.class.file == file => {
+                        Some(cur_inst.clone())
+                    }
+                    Expression::StaticMemberExpression(fm)
+                        if cur_inst.class.file == file
+                            && matches!(
+                                strip_parens(&fm.object),
+                                Expression::ThisExpression(_)
+                            )
+                            && !self.class_field_db_written(
+                                cur_inst.class,
+                                Some(fm.property.name.as_str()),
+                                false,
+                            )
+                            && !self.prop_db_written(fm.property.name.as_str()) =>
+                    {
+                        match self.member(
+                            &Value::Instance(cur_inst.clone()),
+                            fm.property.name.as_str(),
+                        ) {
+                            Value::Instance(dep) => Some(dep),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(target_inst) = target_inst
+                    && !self.class_field_db_written(target_inst.class, Some(method_name), false)
+                    && !self.prop_db_written(method_name)
+                    && let Some(method_fn) =
+                        self.concrete_this_method(target_inst.class, method_name)
+                    && !method_fn.generator
+                    && let Some(body) = &method_fn.body
+                {
+                    let target_file = target_inst.class.file;
+                    let pushed_frame = !Rc::ptr_eq(&target_inst, &cur_inst);
+                    if pushed_frame {
+                        let exit = self.fresh_id();
+                        self.frames.push(super::super::Frame {
+                            file: target_file,
+                            locals: HashMap::new(),
+                            env: None,
+                            this: Value::Instance(target_inst.clone()),
+                            via: Rc::new(Vec::new()),
+                            exit,
+                            returns: Vec::new(),
+                            func: std::ptr::from_ref(method_fn) as usize,
+                            breakables: Vec::new(),
+                            home: Some(target_inst.class),
+                        });
+                    }
+                    let mut rets = Vec::new();
+                    collect_direct_returns(&body.statements, &mut rets);
+                    let mut all_safe = true;
+                    for ret in rets {
+                        let ret_inner = match strip_parens(ret) {
+                            Expression::AwaitExpression(aw) => strip_parens(&aw.argument),
+                            other => other,
+                        };
+                        if let Expression::Identifier(id) = ret_inner
+                            && let Some(pidx) = method_fn.params.items.iter().position(|p| {
+                                p.pattern
+                                    .get_binding_identifier()
+                                    .is_some_and(|bid| bid.name == id.name)
+                            })
+                        {
+                            let popped = pushed_frame.then(|| self.frames.pop());
+                            let arg_reaches = call
+                                .arguments
+                                .get(pidx)
+                                .and_then(Argument::as_expression)
+                                .is_some_and(|a| {
+                                    self.assigned_rhs_result_reaches_db(file, a, depth + 1)
+                                });
+                            if let Some(Some(frame)) = popped {
+                                self.frames.push(frame);
+                            }
+                            if arg_reaches {
+                                all_safe = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Expression::CallExpression(rc) = ret_inner
+                            && !rc.optional
+                            && self.is_direct_orm_model_call(&target_inst, rc)
+                        {
+                            continue;
+                        }
+                        if let Expression::CallExpression(rc) = ret_inner
+                            && !rc.optional
+                            && let Expression::StaticMemberExpression(rm) = strip_parens(&rc.callee)
+                            && (matches!(strip_parens(&rm.object), Expression::ThisExpression(_))
+                                || matches!(
+                                    strip_parens(&rm.object),
+                                    Expression::StaticMemberExpression(fm)
+                                        if matches!(
+                                            strip_parens(&fm.object),
+                                            Expression::ThisExpression(_)
+                                        )
+                                ))
+                        {
+                            if self.assigned_rhs_result_reaches_db(
+                                target_file,
+                                ret_inner,
+                                depth + 1,
+                            ) {
+                                all_safe = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        // Static mapper call returning a plain object literal (e.g.
+                        // `Mapper.toDomain(row)` where `row` comes from an ORM
+                        // query) does not return a DB handle.
+                        if let Expression::CallExpression(rc) = ret_inner
+                            && !rc.optional
+                            && !self.expr_reaches_db_in_ctx(&rc.callee, false)
+                            && self.call_returns_plain_object_literal(target_file, rc)
+                        {
+                            continue;
+                        }
+                        if self.expr_reaches_db_in_ctx(ret, false) {
+                            all_safe = false;
+                            break;
+                        }
+                    }
+                    if pushed_frame {
+                        self.frames.pop();
+                    }
+                    if all_safe {
+                        return false;
+                    }
+                }
             }
         }
         self.expr_reaches_db_in_ctx(expr, false)
@@ -3416,6 +4062,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(oxc_ast::ast::TSAccessibility::Private)
                 );
                 if is_private {
+                    return Some(&m.value);
+                }
+                if !class.class.r#abstract
+                    && !self.writes.builtin_proto_written
+                    && !self.writes.symbol_tampered
+                    && !self.writes.writes_prop_or_accessor_static(name)
+                    && let Some(sym) = class.class.id.as_ref().and_then(|id| id.symbol_id.get())
+                    && !super::super::escape::class_has_subclass_or_impl(
+                        self.p,
+                        class.file,
+                        sym,
+                        class.class,
+                    )
+                    && !super::super::escape::class_has_di_override(self.p, class.file, sym)
+                {
                     return Some(&m.value);
                 }
             }
@@ -3729,6 +4390,9 @@ pub(super) fn value_contains(v: &Value<'_>, pred: &impl Fn(&Value<'_>) -> bool) 
                 o.props.iter().any(|(_, v)| walk(v, pred, seen))
             }
             Value::CondObj(c) => walk_cond(c, pred, seen),
+            Value::Guarded {
+                value, fallback, ..
+            } => walk(value, pred, seen) || walk(fallback, pred, seen),
             Value::Array(items) => {
                 if !seen.insert((2, Rc::as_ptr(items) as usize)) {
                     return false;
@@ -3793,6 +4457,23 @@ pub(super) fn collect_mutable_ids_dedup(values: &[Value<'_>]) -> Vec<u32> {
     ids
 }
 
+pub(super) fn is_tracked_scalar(v: &Value<'_>) -> bool {
+    match v {
+        Value::Str(_)
+        | Value::Num(_)
+        | Value::Bool(_)
+        | Value::Null
+        | Value::Undefined
+        | Value::DefinedScalar
+        | Value::RandomId
+        | Value::Status(_)
+        | Value::Number(_)
+        | Value::Name(_) => true,
+        Value::Decimal(inner) => is_tracked_scalar(inner),
+        _ => false,
+    }
+}
+
 /// Collects every `Value::Mutable(id)` nested in `v`, including through
 /// captured closure environments and constructed class instances (#73 R1 #14).
 fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited: &mut HashSet<(u8, usize)>) {
@@ -3827,6 +4508,12 @@ fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited: &mut HashSet<
             }
         }
         Value::CondObj(c) => walk_cond(c, out, visited),
+        Value::Guarded {
+            value, fallback, ..
+        } => {
+            collect_mutable_ids(value, out, visited);
+            collect_mutable_ids(fallback, out, visited);
+        }
         Value::Array(items) => {
             if visited.insert((2, Rc::as_ptr(items) as usize)) {
                 for item in items.iter() {
@@ -3872,6 +4559,57 @@ fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited: &mut HashSet<
         }
         _ => {}
     }
+}
+
+/// Collects the symbols lexically referenced inside `f`'s parameters or body,
+/// or `None` when `f`'s file calls direct `eval` (which may read any local).
+fn func_referenced_symbols<'a>(
+    p: &crate::project::Project<'a>,
+    f: &super::super::value::Func<'a>,
+) -> Option<HashSet<SymbolId>> {
+    if super::super::escape::calls_eval(p, f.file) {
+        return None;
+    }
+    let sem = &p.files[f.file].semantic;
+    struct Refs<'s, 'a> {
+        sem: &'s oxc_semantic::Semantic<'a>,
+        syms: HashSet<SymbolId>,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for Refs<'_, 'a> {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if let Some(ref_id) = it.reference_id.get()
+                && let Some(sym) = self.sem.scoping().get_reference(ref_id).symbol_id()
+            {
+                self.syms.insert(sym);
+            }
+        }
+    }
+    let mut refs = Refs {
+        sem,
+        syms: HashSet::new(),
+    };
+    match f.kind {
+        super::super::value::FuncKind::Function(func) => {
+            oxc_ast_visit::walk::walk_formal_parameters(&mut refs, &func.params);
+            if let Some(body) = &func.body {
+                oxc_ast_visit::Visit::visit_function_body(&mut refs, body);
+            }
+        }
+        super::super::value::FuncKind::Arrow(arrow) => {
+            oxc_ast_visit::walk::walk_formal_parameters(&mut refs, &arrow.params);
+            match &arrow.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                    oxc_ast_visit::Visit::visit_function_body(&mut refs, body);
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        oxc_ast_visit::Visit::visit_expression(&mut refs, e);
+                    }
+                }
+            }
+        }
+    }
+    Some(refs.syms)
 }
 
 #[derive(Clone, Copy)]
@@ -4322,6 +5060,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         && !ex.summary_arg_containers.contains(id)
                 }
                 Value::Decimal(inner) => walk(ex, inner, seen),
+                Value::Guarded {
+                    value, fallback, ..
+                } => walk(ex, value, seen) && walk(ex, fallback, seen),
                 Value::Array(items) => {
                     if !seen.insert((0, Rc::as_ptr(items) as usize)) {
                         return true;

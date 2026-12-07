@@ -35,15 +35,15 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, BinaryOperator, ComputedMemberExpression, Expression,
-    ObjectPropertyKind, Statement,
+    ArrayExpressionElement, ArrowFunctionBody, BinaryOperator, CallExpression,
+    ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
 };
 use oxc_semantic::SymbolId;
 
-use super::Extractor;
 use super::interp::strip_parens;
 use super::ops::{BindId, ICond, IOp, Name, Root};
-use super::value::Value;
+use super::value::{FuncKind, Value};
+use super::{Extractor, Frame};
 
 /// What a run is split on: the key's value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -70,6 +70,10 @@ pub(crate) const MAX_UNROLL: usize = 16;
 #[derive(Default)]
 pub(crate) struct Choices {
     pub chosen: HashMap<ChoiceKey, Choice>,
+    /// Input-parameter `ChoiceKey::Name` entries whose value is folded directly
+    /// to `Value::Str(k)` on the matching split branch while not dirtied and at
+    /// the split's loop depth.
+    pub chosen_fold: HashMap<ChoiceKey, (String, u32)>,
     pub depth: u32,
     /// The paths the enclosing tests narrowed, innermost last.
     pub narrowed: Vec<Narrowing>,
@@ -114,7 +118,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let mut lookups = Vec::new();
         self.stmt_lookups(first, &mut lookups);
-        let Some(split) = lookups.into_iter().find_map(|c| self.split_of(c)) else {
+        let split = lookups
+            .into_iter()
+            .find_map(|c| self.split_of(c))
+            .or_else(|| self.stmt_call_split(first));
+        let Some(split) = split else {
             return false;
         };
         let mut alternatives: Vec<Choice> = split.keys.iter().cloned().map(Choice::Key).collect();
@@ -125,24 +133,70 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // Each branch starts from the same locals; a binding that outlives
         // the block (`var`) ends as any of the values the branches left.
         let before = self.frame().locals.clone();
+        let before_dirty = self.dirty.clone();
+        let before_db_props = self.process_db.written_props.clone();
+        let before_db_any = self.process_db.written_any_prop;
+        let before_non_db_props = self.process_db.non_db_written_props.clone();
+        let before_non_db_any = self.process_db.non_db_written_any_prop;
+        let before_epoch = self.process_db.written_epoch;
         let clock = self.clock;
         let mut latest = clock;
+        let mut merged_dirty = before_dirty.clone();
+        let mut merged_db_props = before_db_props.clone();
+        let mut merged_db_any = before_db_any;
+        let mut merged_non_db_props = before_non_db_props.clone();
+        let mut merged_non_db_any = before_non_db_any;
+        let mut max_epoch = before_epoch;
         let mut after: Vec<HashMap<oxc_semantic::SymbolId, Value<'a>>> = Vec::new();
         let branches: Vec<Vec<IOp>> = alternatives
             .into_iter()
             .map(|choice| {
                 // The branches are alternatives: each starts from the same
-                // locals and the same clock.
+                // locals, dirty/write state, and clock.
                 self.frame_mut().locals = before.clone();
+                self.dirty = before_dirty.clone();
+                self.process_db.written_props = before_db_props.clone();
+                self.process_db.written_any_prop = before_db_any;
+                self.process_db.non_db_written_props = before_non_db_props.clone();
+                self.process_db.non_db_written_any_prop = before_non_db_any;
+                self.process_db.written_epoch = before_epoch;
                 self.clock = clock;
+                let fold_inserted = if let (ChoiceKey::Name(n), Choice::Key(k)) =
+                    (&split.key, &choice)
+                    && matches!(n.root, Root::Param(_))
+                    && !self.dirty.contains(n)
+                    && !self.changed(n)
+                {
+                    self.choices
+                        .chosen_fold
+                        .insert(split.key.clone(), (k.clone(), self.loops));
+                    true
+                } else {
+                    false
+                };
                 self.choices.chosen.insert(split.key.clone(), choice);
                 let ops = self.capture(|x| x.exec_seq(stmts));
                 self.choices.chosen.remove(&split.key);
+                if fold_inserted {
+                    self.choices.chosen_fold.remove(&split.key);
+                }
                 after.push(self.frame().locals.clone());
+                merged_dirty.extend(self.dirty.iter().cloned());
+                merged_db_props.extend(self.process_db.written_props.iter().cloned());
+                merged_db_any |= self.process_db.written_any_prop;
+                merged_non_db_props.extend(self.process_db.non_db_written_props.iter().cloned());
+                merged_non_db_any |= self.process_db.non_db_written_any_prop;
+                max_epoch = max_epoch.max(self.process_db.written_epoch);
                 latest = latest.max(self.clock);
                 ops
             })
             .collect();
+        self.dirty = merged_dirty;
+        self.process_db.written_props = merged_db_props;
+        self.process_db.written_any_prop = merged_db_any;
+        self.process_db.non_db_written_props = merged_non_db_props;
+        self.process_db.non_db_written_any_prop = merged_non_db_any;
+        self.process_db.written_epoch = max_epoch;
         let mut merged = after.pop().unwrap_or_default();
         for locals in after {
             let symbols: Vec<_> = merged.keys().chain(locals.keys()).copied().collect();
@@ -172,6 +226,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         self.block.extend(rest);
         true
+    }
+
+    /// If `v` is an un-mutated input `Name` whose run was split on a table key,
+    /// fold it to that chosen string literal on the matching split branch.
+    pub(crate) fn chosen_str(&self, v: Value<'a>) -> Value<'a> {
+        if self.choices.chosen_fold.is_empty() {
+            return v;
+        }
+        if let Value::Name(ref n) = v
+            && matches!(n.root, Root::Param(_))
+            && !self.dirty.contains(n)
+            && !self.changed(n)
+            && let Some((k, loops)) = self.choices.chosen_fold.get(&ChoiceKey::Name(n.clone()))
+            && self.loops == *loops
+        {
+            return Value::Str(k.clone());
+        }
+        v
     }
 
     /// The value of `table[key]` under the current choices, when `key` is a
@@ -307,6 +379,233 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some((symbol, path))
             }
             _ => None,
+        }
+    }
+
+    /// Peeks one call level into small synchronous helper calls in `stmt` to
+    /// find a table lookup `TABLE[param]` whose argument is an unsplit key, so
+    /// the caller block splits on that key before entering the helper.
+    fn stmt_call_split(&mut self, stmt: &'a Statement<'a>) -> Option<Split> {
+        // Keep callee-peek splits shallow (avoid multiplicative nesting across
+        // unrelated helper calls) and only when the return value is used.
+        if self.choices.depth > 0
+            || !matches!(
+                stmt,
+                Statement::VariableDeclaration(_)
+                    | Statement::IfStatement(_)
+                    | Statement::SwitchStatement(_)
+                    | Statement::ReturnStatement(_)
+            )
+        {
+            return None;
+        }
+        let mut calls = Vec::new();
+        self.stmt_calls(stmt, &mut calls);
+        calls.into_iter().find_map(|call| self.call_split_of(call))
+    }
+
+    fn call_split_of(&mut self, call: &'a CallExpression<'a>) -> Option<Split> {
+        if call.arguments.len() < 2 || call.arguments.len() > 6 || !pure_shape(&call.callee) {
+            return None;
+        }
+        let mut arg_exprs = Vec::with_capacity(call.arguments.len());
+        for arg in &call.arguments {
+            let e = arg.as_expression()?;
+            if !pure_shape(e) {
+                return None;
+            }
+            arg_exprs.push(e);
+        }
+        // Only peek into helpers that combine a splittable key with a tracked
+        // row status (e.g. transition classifiers), checking arguments first
+        // under `pure` mode so we never resolve callees for ordinary calls.
+        let args: Vec<Value<'a>> = self.silently(|x| {
+            x.pure += 1;
+            let args = arg_exprs.iter().map(|e| x.eval(e)).collect();
+            x.pure -= 1;
+            args
+        });
+        if !args.iter().any(|a| matches!(a, Value::Status(_)))
+            || !args.iter().any(|a| choice_key(a).is_some())
+        {
+            return None;
+        }
+        let callee = self.silently(|x| {
+            x.pure += 1;
+            let c = x.eval(&call.callee);
+            x.pure -= 1;
+            c
+        });
+        let Value::Func(func) = callee else {
+            return None;
+        };
+        let (params, stmts, arrow_expr) = match func.kind {
+            FuncKind::Function(f) if !f.r#async => {
+                let body = f.body.as_ref()?;
+                if body.statements.len() > 24 {
+                    return None;
+                }
+                (&f.params, body.statements.as_slice(), None)
+            }
+            FuncKind::Arrow(a) if !a.r#async => match &a.body {
+                ArrowFunctionBody::FunctionBody(body) => {
+                    if body.statements.len() > 24 {
+                        return None;
+                    }
+                    (&a.params, body.statements.as_slice(), None)
+                }
+                other => (&a.params, &[][..], other.as_expression()),
+            },
+            _ => return None,
+        };
+        let mut param_syms: Vec<(usize, SymbolId)> = Vec::new();
+        let scoping = self.p.files[func.file].semantic.scoping();
+        for (idx, param) in params.items.iter().enumerate() {
+            if param.initializer.is_some() {
+                continue;
+            }
+            let Some(id) = param.pattern.get_binding_identifier() else {
+                continue;
+            };
+            let Some(sym) = id.symbol_id.get() else {
+                continue;
+            };
+            if scoping.get_resolved_references(sym).any(|r| r.is_write()) {
+                continue;
+            }
+            param_syms.push((idx, sym));
+        }
+        if param_syms.is_empty() {
+            return None;
+        }
+        let exit = self.fresh_id();
+        let via = self.frame().via.clone();
+        self.frames.push(Frame {
+            file: func.file,
+            locals: HashMap::new(),
+            env: func.env.clone(),
+            this: func.this.clone(),
+            via,
+            exit,
+            returns: Vec::new(),
+            func: self.frame().func,
+            breakables: Vec::new(),
+            home: func.home,
+        });
+        let mut lookups = Vec::new();
+        for s in stmts {
+            self.stmt_lookups(s, &mut lookups);
+        }
+        if let Some(expr) = arrow_expr {
+            self.expr_lookups(expr, &mut lookups);
+        }
+        if lookups.is_empty() {
+            self.frames.pop();
+            return None;
+        }
+        let found = lookups.into_iter().find_map(|c| {
+            if !pure_shape(&c.object) {
+                return None;
+            }
+            let Expression::Identifier(id) = strip_parens(&c.expression) else {
+                return None;
+            };
+            let sym = self.symbol_of(func.file, id)?;
+            let (param_idx, _) = param_syms.iter().find(|(_, s)| *s == sym)?;
+            let caller_idx = param_idx.checked_sub(func.bound.len())?;
+            let arg_val = args.get(caller_idx)?;
+            let key = choice_key(arg_val)?;
+            if self.choices.chosen.contains_key(&key) {
+                return None;
+            }
+            let table = self.silently(|x| x.eval(&c.object));
+            let Value::Object(obj) = &table else {
+                return None;
+            };
+            if obj.opaque || obj.props.is_empty() || !obj.props.iter().all(|(_, v)| entry(v)) {
+                return None;
+            }
+            let mut keys: Vec<String> = Vec::new();
+            for (k, _) in &obj.props {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+            if keys.len() > MAX_KEYS {
+                return None;
+            }
+            let miss = !self.key_is_covered(&key, &keys);
+            Some(Split {
+                at: call.span,
+                key,
+                keys,
+                miss,
+            })
+        });
+        self.frames.pop();
+        found
+    }
+
+    fn stmt_calls(&mut self, stmt: &'a Statement<'a>, out: &mut Vec<&'a CallExpression<'a>>) {
+        match stmt {
+            Statement::ExpressionStatement(s) => self.expr_calls(&s.expression, out),
+            Statement::VariableDeclaration(d) => {
+                for decl in &d.declarations {
+                    if let Some(init) = &decl.init {
+                        self.expr_calls(init, out);
+                    }
+                }
+            }
+            Statement::ReturnStatement(s) => {
+                if let Some(e) = &s.argument {
+                    self.expr_calls(e, out);
+                }
+            }
+            Statement::IfStatement(s) => self.expr_calls(&s.test, out),
+            Statement::SwitchStatement(s) => self.expr_calls(&s.discriminant, out),
+            _ => {}
+        }
+    }
+
+    fn expr_calls(&mut self, e: &'a Expression<'a>, out: &mut Vec<&'a CallExpression<'a>>) {
+        match e {
+            Expression::CallExpression(c) => {
+                self.expr_calls(&c.callee, out);
+                for a in &c.arguments {
+                    if let Some(arg) = a.as_expression() {
+                        self.expr_calls(arg, out);
+                    }
+                }
+                out.push(c);
+            }
+            Expression::AwaitExpression(a) => self.expr_calls(&a.argument, out),
+            Expression::ParenthesizedExpression(p) => self.expr_calls(&p.expression, out),
+            Expression::TSAsExpression(t) => self.expr_calls(&t.expression, out),
+            Expression::TSSatisfiesExpression(t) => self.expr_calls(&t.expression, out),
+            Expression::TSNonNullExpression(t) => self.expr_calls(&t.expression, out),
+            Expression::TSTypeAssertion(t) => self.expr_calls(&t.expression, out),
+            Expression::TSInstantiationExpression(t) => self.expr_calls(&t.expression, out),
+            Expression::StaticMemberExpression(s) => self.expr_calls(&s.object, out),
+            Expression::ComputedMemberExpression(c) => {
+                self.expr_calls(&c.object, out);
+                self.expr_calls(&c.expression, out);
+            }
+            Expression::BinaryExpression(b) => {
+                self.expr_calls(&b.left, out);
+                self.expr_calls(&b.right, out);
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_calls(&l.left, out);
+                self.expr_calls(&l.right, out);
+            }
+            Expression::UnaryExpression(u) => self.expr_calls(&u.argument, out),
+            Expression::AssignmentExpression(a) => self.expr_calls(&a.right, out),
+            Expression::ConditionalExpression(c) => {
+                self.expr_calls(&c.test, out);
+                self.expr_calls(&c.consequent, out);
+                self.expr_calls(&c.alternate, out);
+            }
+            _ => {}
         }
     }
 

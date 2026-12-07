@@ -154,9 +154,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 {
                     return true;
                 }
-                if self.value_has_db_class_inner(&f.this, seen, depth + 1) {
-                    return true;
-                }
                 self.scan_func_include_classes(&f, false)
             }
             Value::Object(o) => {
@@ -179,6 +176,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 items
                     .iter()
                     .any(|iv| self.value_has_db_class_inner(iv, seen, depth + 1))
+            }
+            Value::Guarded {
+                value, fallback, ..
+            } => {
+                let value = value.clone();
+                let fallback = fallback.clone();
+                self.value_has_db_class_inner(&value, seen, depth + 1)
+                    || self.value_has_db_class_inner(&fallback, seen, depth + 1)
             }
             Value::OneOf(alts) => {
                 let ptr = Rc::as_ptr(alts) as usize;
@@ -512,6 +517,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::Object(o) => self.value_reaches_db_obj(o),
             Value::CondObj(c) => self.value_reaches_db_cond_obj(c),
+            Value::Guarded {
+                value, fallback, ..
+            } => {
+                let value = value.clone();
+                let fallback = fallback.clone();
+                self.value_reaches_db_inner(&value) || self.value_reaches_db_inner(&fallback)
+            }
             Value::Array(items) => {
                 let ptr = Rc::as_ptr(items) as usize;
                 if self.taint_done_false.contains(&(5, ptr)) {
@@ -711,9 +723,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             && f.home
                 .is_none_or(|c| c.class.r#type != oxc_ast::ast::ClassType::ClassExpression);
         if cacheable {
+            let process_db_clean =
+                !self.process_db.written_any_prop && self.process_db.written_props.is_empty();
             let key = (f.key(), this);
+            let mut prev_clean_false = false;
             match self.fn_taint.get(&key) {
-                Some(TaintEntry::Done(done)) => return *done,
+                Some(TaintEntry::Done(true)) => return true,
+                Some(TaintEntry::Done(false)) if process_db_clean => return false,
+                Some(TaintEntry::Done(false)) => {
+                    prev_clean_false = true;
+                }
                 Some(TaintEntry::Active(d)) => {
                     self.taint_min_cycle = self.taint_min_cycle.min(*d);
                     return false;
@@ -727,8 +746,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let found = self.scan_func(f, false);
             let lowest = self.taint_min_cycle;
             self.taint_active_depth -= 1;
-            if lowest >= d {
+            if lowest >= d && (process_db_clean || !found) {
                 self.fn_taint.insert(key, TaintEntry::Done(found));
+            } else if prev_clean_false {
+                self.fn_taint.insert(key, TaintEntry::Done(false));
             } else {
                 self.fn_taint.remove(&key);
             }
@@ -914,6 +935,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .iter()
                     .for_each(|v| self.mark_value_sites_inner(v, visited));
             }
+            Value::Guarded {
+                value, fallback, ..
+            } => {
+                let value = value.clone();
+                let fallback = fallback.clone();
+                self.mark_value_sites_inner(&value, visited);
+                self.mark_value_sites_inner(&fallback, visited);
+            }
             Value::Reaching(items) => {
                 if !visited.insert((3, Rc::as_ptr(items) as usize)) {
                     return;
@@ -1017,14 +1046,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         container: bool,
         include_classes: bool,
     ) -> bool {
+        let process_db_clean =
+            !self.process_db.written_any_prop && self.process_db.written_props.is_empty();
         let key = (class.key(), into.key() * 2 + usize::from(container));
         let cached = if include_classes {
             self.class_taint_with_classes.get(&key).copied()
         } else {
             self.class_taint.get(&key).copied()
         };
+        let mut prev_clean_false = false;
         match cached {
-            Some(TaintEntry::Done(done)) => return done,
+            Some(TaintEntry::Done(true)) => return true,
+            Some(TaintEntry::Done(false)) if process_db_clean => return false,
+            Some(TaintEntry::Done(false)) => {
+                prev_clean_false = true;
+            }
             Some(TaintEntry::Active(d)) => {
                 self.taint_min_cycle = self.taint_min_cycle.min(d);
                 return false;
@@ -1049,16 +1085,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let found = counted || self.scan_class_mode(class, into, container, include_classes);
         let lowest = self.taint_min_cycle;
         self.taint_active_depth -= 1;
-        let cacheable = class.class.r#type != oxc_ast::ast::ClassType::ClassExpression;
+        let cacheable = class.class.r#type != oxc_ast::ast::ClassType::ClassExpression
+            && (process_db_clean || !found);
         if include_classes {
             if lowest >= d && cacheable {
                 self.class_taint_with_classes
                     .insert(key, TaintEntry::Done(found));
+            } else if prev_clean_false {
+                self.class_taint_with_classes
+                    .insert(key, TaintEntry::Done(false));
             } else {
                 self.class_taint_with_classes.remove(&key);
             }
         } else if lowest >= d && cacheable {
             self.class_taint.insert(key, TaintEntry::Done(found));
+        } else if prev_clean_false {
+            self.class_taint.insert(key, TaintEntry::Done(false));
         } else {
             self.class_taint.remove(&key);
         }
@@ -1074,9 +1116,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// block, or inherited static member of `class` reaches the database
     /// without relying on NestJS DI instance construction (#205).
     fn class_static_reaches_db_inner(&mut self, class: ClassRef<'a>) -> bool {
+        let process_db_clean =
+            !self.process_db.written_any_prop && self.process_db.written_props.is_empty();
         let key = class.key();
+        let mut prev_clean_false = false;
         match self.class_static_taint.get(&key).copied() {
-            Some(TaintEntry::Done(done)) => return done,
+            Some(TaintEntry::Done(true)) => return true,
+            Some(TaintEntry::Done(false)) if process_db_clean => return false,
+            Some(TaintEntry::Done(false)) => {
+                prev_clean_false = true;
+            }
             Some(TaintEntry::Active(d)) => {
                 self.taint_min_cycle = self.taint_min_cycle.min(d);
                 return false;
@@ -1090,9 +1139,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let found = self.scan_class_static(class);
         let lowest = self.taint_min_cycle;
         self.taint_active_depth -= 1;
-        let cacheable = class.class.r#type != oxc_ast::ast::ClassType::ClassExpression;
+        let cacheable = class.class.r#type != oxc_ast::ast::ClassType::ClassExpression
+            && (process_db_clean || !found);
         if lowest >= d && cacheable {
             self.class_static_taint.insert(key, TaintEntry::Done(found));
+        } else if prev_clean_false {
+            self.class_static_taint.insert(key, TaintEntry::Done(false));
         } else {
             self.class_static_taint.remove(&key);
         }
