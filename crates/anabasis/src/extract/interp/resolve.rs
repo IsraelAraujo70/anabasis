@@ -337,8 +337,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(target) => match import_key(&import.name) {
                     Some(name) => self.export_value(target, name, 0),
                     None => {
-                        if !self.summarizing.is_empty()
+                        if (!self.summarizing.is_empty()
                             && self.module_exports_reach_db_in_ctx(
+                                target,
+                                &mut std::collections::HashSet::new(),
+                            ))
+                            || self.module_reexports_secondary_db_driver(
                                 target,
                                 &mut std::collections::HashSet::new(),
                             )
@@ -476,17 +480,65 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 None => self.external_import(&specifier, &name),
             },
             None => {
-                for specifier in self.p.files[file].star_exports.clone() {
-                    if let Some(target) = self.p.resolve(file, &specifier) {
+                let stars = self.p.files[file].star_exports.clone();
+                let mut has_secondary_db = false;
+                for specifier in &stars {
+                    if let Some(target) = self.p.resolve(file, specifier) {
                         let v = self.export_value(target, name, depth + 1);
                         if !matches!(v, Value::Unknown) {
                             return v;
                         }
+                    } else if crate::config::is_secondary_db_driver(specifier) {
+                        has_secondary_db = true;
                     }
                 }
-                Value::Unknown
+                if has_secondary_db {
+                    Value::Reaching(Rc::new(Vec::new()))
+                } else {
+                    Value::Unknown
+                }
             }
         }
+    }
+    fn module_reexports_secondary_db_driver(
+        &self,
+        file: FileId,
+        visited: &mut std::collections::HashSet<FileId>,
+    ) -> bool {
+        if !visited.insert(file) {
+            return false;
+        }
+        for export in self.p.files[file].exports.values() {
+            if let Export::From { specifier, .. } = export {
+                match self.p.resolve(file, specifier) {
+                    Some(target) => {
+                        if self.module_reexports_secondary_db_driver(target, visited) {
+                            return true;
+                        }
+                    }
+                    None => {
+                        if crate::config::is_secondary_db_driver(specifier) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for specifier in &self.p.files[file].star_exports {
+            match self.p.resolve(file, specifier) {
+                Some(target) => {
+                    if self.module_reexports_secondary_db_driver(target, visited) {
+                        return true;
+                    }
+                }
+                None => {
+                    if crate::config::is_secondary_db_driver(specifier) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
     /// What a package import means to the extractor: an id generator of a
     /// known package, else whatever the data-access adapter says (its enums,

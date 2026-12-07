@@ -121,7 +121,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let effective_token = token.clone().or_else(|| match injection {
             Some(Injection::Named(e)) => self.token_of_through_barrels(file, e),
-            _ => None,
+            _ => ty.and_then(|t| self.external_type_package_token(file, t)),
         });
         if let Some((pkg, ty_name)) = trusted {
             let at = self.p.loc(file, ty.expect("trusted implies ty").span.start);
@@ -266,6 +266,79 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .find(|pkg| crate::config::package_matches(&imp.specifier, pkg))?;
                 Some((matched_pkg.clone(), ty_name))
             }
+            _ => None,
+        }
+    }
+
+    /// Derives `Token::Package` for an external type annotation (e.g.
+    /// `private readonly cache: Redis` without `@Inject`), matching the token
+    /// recorded by `{ provide: Redis, ... }` in `@Module` providers.
+    fn external_type_package_token(
+        &self,
+        file: FileId,
+        ty: &'a TSTypeAnnotation<'a>,
+    ) -> Option<Token> {
+        self.ts_type_package_token(file, &ty.type_annotation)
+    }
+
+    fn ts_type_package_token(&self, file: FileId, ty: &'a TSType<'a>) -> Option<Token> {
+        match ty {
+            TSType::TSParenthesizedType(p) => self.ts_type_package_token(file, &p.type_annotation),
+            TSType::TSUnionType(u) => {
+                let mut found: Option<Token> = None;
+                for member in &u.types {
+                    if matches!(
+                        member,
+                        TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)
+                    ) {
+                        continue;
+                    }
+                    let cur = self.ts_type_package_token(file, member)?;
+                    if let Some(prev) = &found {
+                        if prev != &cur {
+                            return None;
+                        }
+                    } else {
+                        found = Some(cur);
+                    }
+                }
+                found
+            }
+            TSType::TSTypeReference(tr) => match &tr.type_name {
+                TSTypeName::IdentifierReference(id) => {
+                    let sym = self.symbol_of(file, id)?;
+                    let imp = self.p.files[file].imports.get(&sym)?;
+                    if self.p.resolve(file, &imp.specifier).is_some() {
+                        return None;
+                    }
+                    let name = match &imp.name {
+                        crate::project::ImportName::Named(n) => n.clone(),
+                        crate::project::ImportName::Default => "default".into(),
+                        crate::project::ImportName::Namespace => return None,
+                    };
+                    Some(Token::Package {
+                        specifier: imp.specifier.clone(),
+                        name,
+                    })
+                }
+                TSTypeName::QualifiedName(qn) => {
+                    let TSTypeName::IdentifierReference(ns) = &qn.left else {
+                        return None;
+                    };
+                    let sym = self.symbol_of(file, ns)?;
+                    let imp = self.p.files[file].imports.get(&sym)?;
+                    if self.p.resolve(file, &imp.specifier).is_some()
+                        || !matches!(imp.name, crate::project::ImportName::Namespace)
+                    {
+                        return None;
+                    }
+                    Some(Token::Package {
+                        specifier: imp.specifier.clone(),
+                        name: qn.right.name.as_str().to_owned(),
+                    })
+                }
+                _ => None,
+            },
             _ => None,
         }
     }

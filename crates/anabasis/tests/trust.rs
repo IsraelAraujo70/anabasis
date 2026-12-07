@@ -474,6 +474,158 @@ fn secondary_db_driver_imports_surface_uncovered_and_havoc() {
 }
 
 #[test]
+fn implicit_type_injection_trust_contradictions_fail_with_config_error() {
+    for (name, provider_entry) in [
+        ("use-class", "{ provide: Redis, useClass: AppRedis }"),
+        ("use-existing", "{ provide: Redis, useExisting: AppRedis }"),
+    ] {
+        let dir = TempDir::new(&format!("trust-implicit-contra-{name}"));
+        let app = dir.0.join("app");
+        copy_project(&base_case(), &app);
+        let cfg = app.join("anabasis.toml");
+        let existing = fs::read_to_string(&cfg).expect("read config");
+        fs::write(
+            &cfg,
+            format!("{existing}\n[trust]\npackages = [\"ioredis\"]\n"),
+        )
+        .expect("write config");
+        fs::create_dir_all(app.join("src/infra")).expect("mkdir infra");
+        fs::write(
+            app.join("src/infra/infra.module.ts"),
+            format!(
+                r#"import {{ Injectable, Module }} from '@nestjs/common';
+import Redis from 'ioredis';
+import {{ PrismaModule }} from '../prisma/prisma.module.js';
+import {{ PrismaService }} from '../prisma/prisma.service.js';
+
+@Injectable()
+export class AppRedis {{
+  constructor(private readonly prisma: PrismaService) {{}}
+  async del(_key: string) {{
+    await this.prisma.order.updateMany({{ where: {{}}, data: {{ status: 'PENDING' }} }});
+  }}
+}}
+
+@Module({{
+  imports: [PrismaModule],
+  providers: [AppRedis, {provider_entry}],
+  exports: [Redis],
+}})
+export class InfraModule {{}}
+"#
+            ),
+        )
+        .expect("write infra module");
+        edit(
+            &app.join("src/orders/orders.module.ts"),
+            "import { OrdersController } from './orders.controller.js';",
+            "import { InfraModule } from '../infra/infra.module.js';\nimport { OrdersController } from './orders.controller.js';",
+        );
+        edit(
+            &app.join("src/orders/orders.module.ts"),
+            "  controllers: [OrdersController],",
+            "  imports: [InfraModule],\n  controllers: [OrdersController],",
+        );
+        edit(
+            &app.join("src/orders/orders.service.ts"),
+            "import { ConflictException, Injectable } from '@nestjs/common';",
+            "import { ConflictException, Injectable } from '@nestjs/common';\nimport Redis from 'ioredis';",
+        );
+        edit(
+            &app.join("src/orders/orders.service.ts"),
+            "constructor(private readonly prisma: PrismaService) {}",
+            "constructor(\n    private readonly prisma: PrismaService,\n    private readonly cache: Redis,\n  ) {}",
+        );
+        edit(
+            &app.join("src/orders/orders.service.ts"),
+            "return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });",
+            "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });\n      await this.cache.del(`order:${id}`);\n      return updated;",
+        );
+
+        let out = Command::new(BIN)
+            .args(["check".as_ref(), app.as_os_str()])
+            .output()
+            .expect("check runs");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "implicit-type contradiction `{name}` must fail with exit 2; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("contradicts DI graph"),
+            "case `{name}` stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn barrel_reexported_secondary_db_drivers_surface_uncovered_and_havoc() {
+    for (name, barrel_src, import_line, call_line) in [
+        (
+            "export-star",
+            "export * from 'pg';\n",
+            "import { Pool } from '../db/index.js';\nconst pool = new Pool();",
+            "await pool.query('UPDATE \"Order\" SET status = $1', ['PENDING']);",
+        ),
+        (
+            "export-named",
+            "export { Pool } from 'pg';\n",
+            "import { Pool } from '../db/index.js';\nconst pool = new Pool();",
+            "await pool.query('UPDATE \"Order\" SET status = $1', ['PENDING']);",
+        ),
+        (
+            "namespace-import-of-star",
+            "export * from 'pg';\n",
+            "import * as db from '../db/index.js';\nconst pool = new db.Pool();",
+            "await pool.query('UPDATE \"Order\" SET status = $1', ['PENDING']);",
+        ),
+    ] {
+        let dir = TempDir::new(&format!("secondary-db-barrel-{name}"));
+        let app = dir.0.join("app");
+        copy_project(&base_case(), &app);
+        fs::create_dir_all(app.join("src/db")).expect("mkdir db");
+        fs::write(app.join("src/db/index.ts"), barrel_src).expect("write barrel");
+        edit(
+            &app.join("src/orders/orders.service.ts"),
+            "import { ConflictException, Injectable } from '@nestjs/common';",
+            &format!(
+                "import {{ ConflictException, Injectable }} from '@nestjs/common';\n{import_line}"
+            ),
+        );
+        edit(
+            &app.join("src/orders/orders.service.ts"),
+            "return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });",
+            &format!(
+                "{call_line}\n      return tx.order.update({{ where: {{ id }}, data: {{ status: OrderStatus.SHIPPED }} }});"
+            ),
+        );
+
+        let out = Command::new(BIN)
+            .args(["extract".as_ref(), app.as_os_str()])
+            .output()
+            .expect("extract runs");
+        assert_eq!(out.status.code(), Some(0));
+        let ir: Value = serde_json::from_slice(&out.stdout).expect("valid ir");
+        let uncov = ir["uncovered"].as_array().expect("uncovered");
+        assert!(
+            uncov.iter().any(|u| {
+                u["why"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("secondary database driver"))
+            }),
+            "barrel case `{name}` must report secondary database driver in uncovered: {uncov:?}"
+        );
+        assert!(
+            has_havoc(&ir, "OrdersController.ship"),
+            "barrel case `{name}` calling secondary DB driver must emit havoc in ship"
+        );
+    }
+}
+
+#[test]
 fn out_of_model_h2_fixture_documents_trusted_reflection_boundary() {
     let out = Command::new(BIN)
         .args(["check".as_ref(), out_of_model_fixture().as_os_str()])

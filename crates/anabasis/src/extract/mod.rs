@@ -2181,6 +2181,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             hits.push((file, call.span, spec.to_owned()));
                         }
                     }
+                    oxc_ast::AstKind::ExportAllDeclaration(exp) if exp.export_kind.is_value() => {
+                        if let Some(spec) = exp.source.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, exp.span, spec.to_owned()));
+                        }
+                    }
+                    oxc_ast::AstKind::ExportFromDeclaration(exp) if exp.export_kind.is_value() => {
+                        if let Some(spec) = exp.source.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, exp.span, spec.to_owned()));
+                        }
+                    }
                     oxc_ast::AstKind::ImportExpression(imp) => {
                         if let oxc_ast::ast::Expression::StringLiteral(s) =
                             interp::strip_parens(&imp.source)

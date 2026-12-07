@@ -323,13 +323,11 @@ pub const SECONDARY_DB_DRIVERS: &[&str] = &[
     "sequelize",
     "slonik",
     "mikro-orm",
-    "@mikro-orm/core",
-    "@mikro-orm/postgresql",
-    "@mikro-orm/mysql",
-    "@mikro-orm/sqlite",
-    "@mikro-orm/mongodb",
+    "objection",
     "mysql",
     "mysql2",
+    "mariadb",
+    "mssql",
     "better-sqlite3",
     "sqlite3",
     "mongodb",
@@ -343,6 +341,9 @@ pub const SECONDARY_DB_DRIVERS: &[&str] = &[
     "@supabase/supabase-js",
 ];
 
+/// Scoped namespaces whose packages are all secondary database drivers.
+const SECONDARY_DB_DRIVER_SCOPES: &[&str] = &["@mikro-orm/", "@databases/"];
+
 /// Whether module specifier `spec` matches package `pkg` (exact or subpath).
 pub fn package_matches(spec: &str, pkg: &str) -> bool {
     spec == pkg
@@ -353,9 +354,12 @@ pub fn package_matches(spec: &str, pkg: &str) -> bool {
 
 /// Whether `spec` imports a known secondary database driver (exact or subpath).
 pub fn is_secondary_db_driver(spec: &str) -> bool {
-    SECONDARY_DB_DRIVERS
+    SECONDARY_DB_DRIVER_SCOPES
         .iter()
-        .any(|&drv| package_matches(spec, drv))
+        .any(|&scope| spec.starts_with(scope))
+        || SECONDARY_DB_DRIVERS
+            .iter()
+            .any(|&drv| package_matches(spec, drv))
 }
 
 fn is_prisma_package(spec: &str) -> bool {
@@ -533,6 +537,11 @@ mod tests {
             ("drizzle-orm/node-postgres", "database driver"),
             ("sequelize", "database driver"),
             ("@mikro-orm/postgresql", "database driver"),
+            ("@mikro-orm/knex", "database driver"),
+            ("@databases/pg", "database driver"),
+            ("mssql", "database driver"),
+            ("mariadb", "database driver"),
+            ("objection", "database driver"),
             ("prisma", "data-access package"),
             ("@prisma/client", "data-access package"),
             ("@prisma/adapter-pg", "data-access package"),
