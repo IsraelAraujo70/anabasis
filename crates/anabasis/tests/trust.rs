@@ -559,6 +559,81 @@ export class InfraModule {{}}
             "case `{name}` stderr={stderr}"
         );
     }
+
+    // Control: a plain field initialized directly (`private cache: Redis = new Redis()`)
+    // without `@Inject()` is NOT resolved by Nest DI, so an unrelated `{ provide: Redis, useClass: AppRedis }`
+    // in the module graph must NOT raise a false DI contradiction.
+    let dir = TempDir::new("trust-non-injected-field");
+    let app = dir.0.join("app");
+    copy_project(&base_case(), &app);
+    let cfg = app.join("anabasis.toml");
+    let existing = fs::read_to_string(&cfg).expect("read config");
+    fs::write(
+        &cfg,
+        format!("{existing}\n[trust]\npackages = [\"ioredis\"]\n"),
+    )
+    .expect("write config");
+    fs::create_dir_all(app.join("src/infra")).expect("mkdir infra");
+    fs::write(
+        app.join("src/infra/infra.module.ts"),
+        r#"import { Injectable, Module } from '@nestjs/common';
+import Redis from 'ioredis';
+import { PrismaModule } from '../prisma/prisma.module.js';
+import { PrismaService } from '../prisma/prisma.service.js';
+
+@Injectable()
+export class AppRedis {
+  constructor(private readonly prisma: PrismaService) {}
+  async del(_key: string) {
+    await this.prisma.order.updateMany({ where: {}, data: { status: 'PENDING' } });
+  }
+}
+
+@Module({
+  imports: [PrismaModule],
+  providers: [AppRedis, { provide: Redis, useClass: AppRedis }],
+  exports: [Redis],
+})
+export class InfraModule {}
+"#,
+    )
+    .expect("write infra module");
+    edit(
+        &app.join("src/orders/orders.module.ts"),
+        "import { OrdersController } from './orders.controller.js';",
+        "import { InfraModule } from '../infra/infra.module.js';\nimport { OrdersController } from './orders.controller.js';",
+    );
+    edit(
+        &app.join("src/orders/orders.module.ts"),
+        "  controllers: [OrdersController],",
+        "  imports: [InfraModule],\n  controllers: [OrdersController],",
+    );
+    edit(
+        &app.join("src/orders/orders.service.ts"),
+        "import { ConflictException, Injectable } from '@nestjs/common';",
+        "import { ConflictException, Injectable } from '@nestjs/common';\nimport Redis from 'ioredis';",
+    );
+    edit(
+        &app.join("src/orders/orders.service.ts"),
+        "constructor(private readonly prisma: PrismaService) {}",
+        "private readonly cache: Redis = new Redis();\n\n  constructor(private readonly prisma: PrismaService) {}",
+    );
+    edit(
+        &app.join("src/orders/orders.service.ts"),
+        "return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });",
+        "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });\n      await this.cache.del(`order:${id}`);\n      return updated;",
+    );
+    let out = Command::new(BIN)
+        .args(["check".as_ref(), app.as_os_str()])
+        .output()
+        .expect("check runs");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "non-injected field `= new Redis()` must not trigger false DI contradiction; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

@@ -121,7 +121,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let effective_token = token.clone().or_else(|| match injection {
             Some(Injection::Named(e)) => self.token_of_through_barrels(file, e),
-            _ => ty.and_then(|t| self.external_type_package_token(file, t)),
+            Some(Injection::ByType) => ty.and_then(|t| self.external_type_package_token(file, t)),
+            None if !field && !unread => ty.and_then(|t| self.external_type_package_token(file, t)),
+            _ => None,
         });
         if let Some((pkg, ty_name)) = trusted {
             let at = self.p.loc(file, ty.expect("trusted implies ty").span.start);
