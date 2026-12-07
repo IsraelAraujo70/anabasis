@@ -7,7 +7,36 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
-### Explicit soundness contract (H1–H3), package-level `[trust]`, `assumptions` reporting, and secondary database driver detection
+## 1.1.0 - 2026-12-07
+
+### Created-row binding, guard/transition precision, and `Decimal`/logical-link promises (#225)
+
+**Added**
+
+- Bound created rows (`Op::Create` `bind`) through extraction, model lowering, and TLA+ generation so downstream writes and related-row creates referencing a newly created row's ID retain exact parent identity.
+- Added support for `Decimal` `.sum()` related-row promises, logical-link string filters on related-row queries, finite status transition table lookup splitting, early-return / `typeof` narrowing guards, and local mutable object / `.sort(...)` precision while failing closed on virtual/overridden dispatch.
+- Added clean-origin integration suite `crates/anabasis/tests/create_bind_and_precision.rs`.
+
+### Release automation: npm OIDC trusted publishing (#224)
+
+**Changed**
+
+- Switched `.github/workflows/release.yml` (`publish-npm`) from static `NPM_TOKEN` authentication to GitHub Actions OIDC trusted publishing (`npm >= 11.5.1`, `--provenance`).
+
+### Extractor data-flow precision, local array builders, and C-style `for` loops (#223)
+
+**Added**
+
+- Modeled local array builders (`arr.push(...)` fed into `createMany`) and C-style `for` loops in the extractor with fail-closed checks on abstract, subclassed, or DI-overridden callees.
+
+### Row-lock casts, ambient helper precision, and Regime 2 alias soundness (#221)
+
+**Added**
+
+- Parsed scalar SQL type casts (`::uuid`, `::text`, `::varchar`) and plain column projections in `SELECT ... FOR UPDATE` queries with unquoted identifier folding and `@map` enum safety checks.
+- Improved helper precision (`||`/`!` simplification, `Number(x)` numeric/Decimal preservation, awaited single-promise catch wrappers, detached `void asyncFn().catch(...)`, outside-tx `AsyncLocalStorage.getStore()`, and Regime 2 alias soundness).
+
+### Explicit soundness contract (H1–H3), package-level `[trust]`, `assumptions` reporting, and secondary database driver detection (#222)
 
 **Added**
 
