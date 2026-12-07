@@ -76,6 +76,17 @@ pub struct ExactRowLock<'a> {
     pub columns: &'a [&'a str],
 }
 
+/// Columns projected by a `SELECT ... FOR UPDATE` row-lock statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectCols {
+    /// `SELECT *` or `SELECT t.*` (every column of the locked table).
+    All,
+    /// Explicit plain column list (e.g. `SELECT "status", "amount"`).
+    Columns(Vec<String>),
+    /// Computed expression, constant (`SELECT 1`), or unrecognized projection.
+    Other,
+}
+
 /// The meaning of one raw statement, which the database adapter reads and
 /// the extractor turns into IR operations.
 #[derive(Debug, PartialEq)]
@@ -89,6 +100,7 @@ pub enum RawStatement {
         table: String,
         column: String,
         param: usize,
+        select: SelectCols,
     },
     /// A lock the model does not follow; the reason goes to `uncovered`.
     OtherLock(&'static str),

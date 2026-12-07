@@ -31,33 +31,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Some(ClientEffect::Transaction) => self.transaction(t, call, h, method),
             Some(ClientEffect::RawTemplate) => {
                 self.visited.insert((self.file(), call.span.start));
+                let is_query = method.contains("query") || method.contains("Query");
                 let args = self.eval_args(&call.arguments);
                 match args.first() {
                     Some(Value::Sql(sql)) if !sql.dynamic => {
                         let sql = sql.clone();
-                        self.raw_sql(call.span, h, &sql.text, &sql.params);
+                        self.raw_sql(call.span, h, &sql.text, &sql.params, is_query)
                     }
-                    _ => self.havoc_all(
-                        call.span,
-                        "raw SQL the extractor cannot read: anything may happen to tracked rows here",
-                    ),
+                    _ => {
+                        self.havoc_all(
+                            call.span,
+                            "raw SQL the extractor cannot read: anything may happen to tracked rows here",
+                        );
+                        Value::Unknown
+                    }
                 }
-                Value::Unknown
             }
             Some(ClientEffect::RawText) => {
                 self.visited.insert((self.file(), call.span.start));
+                let is_query = method.contains("query") || method.contains("Query");
                 let args = self.eval_args(&call.arguments);
                 match args.split_first() {
                     Some((Value::Str(text), params)) => {
                         let text = text.clone();
-                        self.raw_sql(call.span, h, &text, params);
+                        self.raw_sql(call.span, h, &text, params, is_query)
                     }
-                    _ => self.havoc_all(
-                        call.span,
-                        "raw SQL built at run time: anything may happen to tracked rows here",
-                    ),
+                    _ => {
+                        self.havoc_all(
+                            call.span,
+                            "raw SQL built at run time: anything may happen to tracked rows here",
+                        );
+                        Value::Unknown
+                    }
                 }
-                Value::Unknown
             }
             Some(ClientEffect::Extension) => {
                 self.eval_args(&call.arguments);
@@ -2687,23 +2693,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
             && let Some(prop) = crate::extract::interp::prop_name(member)
         {
             if t.client_effect(prop) == Some(ClientEffect::RawTemplate) {
+                let is_query = prop.contains("query") || prop.contains("Query");
                 let object = self.eval(member.object());
-                match object {
-                    Value::Db(_) if dynamic => self.havoc_all(
-                        span,
-                        "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
-                    ),
+                let result = match object {
+                    Value::Db(_) if dynamic => {
+                        self.havoc_all(
+                            span,
+                            "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
+                        );
+                        Value::Unknown
+                    }
                     Value::Db(h) => {
                         let h = self.here(h);
-                        self.raw_sql(span, h, &text, &params)
+                        self.raw_sql(span, h, &text, &params, is_query)
                     }
-                    _ => self.havoc_all(
-                        span,
-                        "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",
-                    ),
-                }
+                    _ => {
+                        self.havoc_all(
+                            span,
+                            "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",
+                        );
+                        Value::Unknown
+                    }
+                };
                 self.visited.insert((self.file(), span.start));
-                return Some(Value::Unknown);
+                return Some(result);
             }
             if fragment_tag(prop) {
                 return Some(Value::Sql(Rc::new(crate::extract::value::Sql {

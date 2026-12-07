@@ -15,7 +15,7 @@
 //! | no level asked for | `read_committed`, the server default |
 //! | `READ UNCOMMITTED` | `read_committed`: Postgres runs it so |
 
-use super::{Database, ExactRowLock, KeyExpr, KeyItem, RawStatement};
+use super::{Database, ExactRowLock, KeyExpr, KeyItem, RawStatement, SelectCols};
 use crate::ir::Isolation;
 
 /// Postgres, as Prisma's `postgresql` provider reaches it.
@@ -407,6 +407,69 @@ fn concat(tokens: &[Token]) -> Option<Vec<KeyItem>> {
     }
 }
 
+fn select_col_name(t: &Token) -> Option<String> {
+    match t {
+        // PostgreSQL folds unquoted identifiers to lowercase in returned row keys;
+        // double-quoted identifiers preserve exact case.
+        Token::Word(w) => Some(w.to_ascii_lowercase()),
+        Token::Quoted(q) => Some(q.clone()),
+        _ => None,
+    }
+}
+
+fn parse_select_cols(tokens: &[Token]) -> SelectCols {
+    if tokens.is_empty() {
+        return SelectCols::Other;
+    }
+    if matches!(
+        tokens,
+        [Token::Punct('*')] | [_, Token::Punct('.'), Token::Punct('*')]
+    ) {
+        return SelectCols::All;
+    }
+    let mut cols = Vec::new();
+    for part in tokens.split(|t| *t == Token::Punct(',')) {
+        match part {
+            [col] => {
+                let Some(name) = select_col_name(col) else {
+                    return SelectCols::Other;
+                };
+                cols.push(name);
+            }
+            [_, Token::Punct('.'), col] => {
+                let Some(name) = select_col_name(col) else {
+                    return SelectCols::Other;
+                };
+                cols.push(name);
+            }
+            _ => return SelectCols::Other,
+        }
+    }
+    if cols.is_empty() {
+        SelectCols::Other
+    } else {
+        SelectCols::Columns(cols)
+    }
+}
+
+/// Strips an optional string/UUID scalar type-cast suffix (`::uuid`, `::text`,
+/// `::varchar`) from a single parameter token slice `[Param(n), ...]` and
+/// returns `Some(n)` if it matches. Integer casts (`::int*`) are excluded
+/// because PostgreSQL rounds non-integer inputs.
+fn param_with_optional_cast(tokens: &[Token]) -> Option<usize> {
+    let is_safe_cast_type = |t: &Token| match t {
+        Token::Word(w) | Token::Quoted(w) => {
+            matches!(w.to_ascii_lowercase().as_str(), "uuid" | "text" | "varchar")
+        }
+        _ => false,
+    };
+    match tokens {
+        [Token::Param(n)] => Some(*n),
+        [Token::Param(n), Token::Cast, ty] if is_safe_cast_type(ty) => Some(*n),
+        _ => None,
+    }
+}
+
 fn row_lock(tokens: &[Token], for_at: usize) -> Option<RawStatement> {
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
     let lock = &tokens[for_at..];
@@ -423,6 +486,7 @@ fn row_lock(tokens: &[Token], for_at: usize) -> Option<RawStatement> {
     if where_at <= from || for_at <= where_at {
         return None;
     }
+    let select = parse_select_cols(&tokens[1..from]);
     let table = match &tokens[from + 1..where_at] {
         [t] | [t, _] => ident(t)?,
         [t, a, _] if word(a, "as") => ident(t)?,
@@ -430,26 +494,33 @@ fn row_lock(tokens: &[Token], for_at: usize) -> Option<RawStatement> {
         [_, Token::Punct('.'), t, a, _] if word(a, "as") => ident(t)?,
         _ => return None,
     };
-    match &tokens[where_at + 1..for_at] {
-        [column, Token::Punct('='), Token::Param(n)]
-        | [Token::Param(n), Token::Punct('='), column] => Some(RawStatement::RowLock {
+    let cond = &tokens[where_at + 1..for_at];
+    let eq = cond.iter().position(|t| *t == Token::Punct('='))?;
+    let (lhs, rhs) = (&cond[..eq], &cond[eq + 1..]);
+    let col_of = |side: &[Token]| -> Option<String> {
+        match side {
+            [column] => ident(column),
+            [_, Token::Punct('.'), column] => ident(column),
+            _ => None,
+        }
+    };
+    if let (Some(column), Some(param)) = (col_of(lhs), param_with_optional_cast(rhs)) {
+        return Some(RawStatement::RowLock {
             table,
-            column: ident(column)?,
-            param: *n,
-        }),
-        [
-            _,
-            Token::Punct('.'),
             column,
-            Token::Punct('='),
-            Token::Param(n),
-        ] => Some(RawStatement::RowLock {
-            table,
-            column: ident(column)?,
-            param: *n,
-        }),
-        _ => None,
+            param,
+            select,
+        });
     }
+    if let (Some(param), Some(column)) = (param_with_optional_cast(lhs), col_of(rhs)) {
+        return Some(RawStatement::RowLock {
+            table,
+            column,
+            param,
+            select,
+        });
+    }
+    None
 }
 
 fn ident(t: &Token) -> Option<String> {
@@ -1034,7 +1105,32 @@ mod tests {
             RawStatement::RowLock {
                 table: "Order".into(),
                 column: "id".into(),
-                param: 1
+                param: 1,
+                select: SelectCols::Columns(vec!["id".into()]),
+            }
+        );
+        assert_eq!(
+            classify(
+                r#"SELECT "status", "amount" FROM "public"."Order" WHERE "id" = $1::uuid FOR UPDATE"#,
+                &tables()
+            ),
+            RawStatement::RowLock {
+                table: "Order".into(),
+                column: "id".into(),
+                param: 1,
+                select: SelectCols::Columns(vec!["status".into(), "amount".into()]),
+            }
+        );
+        assert_eq!(
+            classify(
+                r#"SELECT * FROM "public"."Order" WHERE "id" = $1 FOR UPDATE"#,
+                &tables()
+            ),
+            RawStatement::RowLock {
+                table: "Order".into(),
+                column: "id".into(),
+                param: 1,
+                select: SelectCols::All,
             }
         );
         assert!(matches!(

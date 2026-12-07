@@ -109,6 +109,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.pure > 0 {
             return;
         }
+        // `void fn(...).catch((err) => { logger.error(...); })`: when the
+        // rejection handler does not reach the database, `Promise.prototype.catch`
+        // and `Promise.prototype.then` are untouched, and either no project code
+        // defines `.catch` or `fn` resolves exclusively to untouched `async`
+        // functions (guaranteed to return a native Promise), summarize the inner
+        // detached call directly instead of falling back to havoc.
+        if !self.writes.writes("catch")
+            && !self.writes.accessor("catch")
+            && !self.writes.writes("then")
+            && !self.writes.accessor("then")
+            && !self.writes.writes("Promise")
+            && !self.writes.writes("prototype")
+            && !self.writes.writes("__proto__")
+            && !self.writes.symbol_tampered
+            && let Some(member) = super::interp::strip_parens(&call.callee).as_member_expression()
+            && super::interp::prop_name(member) == Some("catch")
+            && call.arguments.len() <= 1
+            && !call
+                .arguments
+                .iter()
+                .any(|a| matches!(a, oxc_ast::ast::Argument::SpreadElement(_)))
+            && let oxc_ast::ast::Expression::CallExpression(inner) =
+                super::interp::strip_parens(member.object())
+            && (!self.writes.defines_method("catch") || self.call_always_returns_promise(inner))
+            && call
+                .arguments
+                .first()
+                .and_then(|a| a.as_expression())
+                .is_none_or(|cb| !self.expr_reaches_db_in_ctx(cb, true))
+        {
+            self.eval_void_call(inner);
+            return;
+        }
         if !self.txs.is_empty() || self.ambient.is_some() {
             // Started inside a transaction, the work may run in it (an
             // ambient client follows the async context) or after it.
@@ -133,6 +166,50 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(summary) = summary {
             self.emit_summary(&summary, call.span);
         }
+    }
+
+    /// Whether `call` resolves purely to one or more untouched `async` project
+    /// functions (which ECMAScript guarantees return a native `Promise`, never
+    /// a custom `{ catch() {} }` object or synchronous throw).
+    pub(super) fn call_always_returns_promise(
+        &mut self,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> bool {
+        if self.writes.writes_dynamic() || self.writes.symbol_tampered {
+            return false;
+        }
+        let callee_expr = super::interp::strip_parens(&call.callee);
+        if let Some(member) = callee_expr.as_member_expression() {
+            let Some(prop) = super::interp::prop_name(member) else {
+                return false;
+            };
+            if self.writes.writes_prop_or_field_static(prop) || self.writes.accessor(prop) {
+                return false;
+            }
+        } else if let oxc_ast::ast::Expression::Identifier(id) = callee_expr {
+            if let Some(sym) = self.symbol_of(self.file(), id) {
+                let scoping = self.p.files[self.file()].semantic.scoping();
+                if scoping.symbol_is_mutated(sym) || scoping.symbol_redeclarations(sym).len() > 1 {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+        fn is_async_value(v: &Value<'_>) -> bool {
+            match v {
+                Value::Func(f) => match f.kind {
+                    super::value::FuncKind::Function(func) => func.r#async,
+                    super::value::FuncKind::Arrow(arrow) => arrow.r#async,
+                },
+                Value::OneOf(alts) => !alts.is_empty() && alts.iter().all(is_async_value),
+                _ => false,
+            }
+        }
+        self.pure += 1;
+        let callee = self.eval(&call.callee);
+        self.pure -= 1;
+        is_async_value(&callee)
     }
 
     /// The summary of the method a `void` call starts, when it can stand for

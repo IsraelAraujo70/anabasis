@@ -49,6 +49,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let start = self.block.len();
         let prev_ran_async = std::mem::replace(&mut self.ran_async, false);
+        // Single-promise catch wrapper (`await orNull(repo.find(...))`
+        // where `async function wrapper(p) { try { return await p; } catch (e) { ... } }`
+        // awaits its sole parameter directly and the catch handler does not
+        // reach the database): evaluate the inner call as awaited inside a
+        // try-like branch so `detach_unawaited` does not havoc it prematurely.
+        if awaited
+            && call.arguments.len() == 1
+            && let Some(inner_expr) = call.arguments[0].as_expression()
+            && matches!(strip_parens(inner_expr), Expression::CallExpression(_))
+            && let Some(res) = self.try_eval_awaited_promise_wrapper(call, inner_expr)
+        {
+            let call_ran_async = self.ran_async;
+            self.ran_async = prev_ran_async || call_ran_async;
+            return res;
+        }
         let value = self.eval_call_inner(call);
         let call_ran_async = self.ran_async;
         // Propagate `call_ran_async` unconditionally: a real `await` restores
@@ -58,6 +73,142 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ran_async = prev_ran_async || call_ran_async;
         self.detach_unawaited(start, awaited, call_ran_async, call.span);
         value
+    }
+
+    /// Evaluates `await wrapper(innerCall(...))` where `wrapper` is an `async`
+    /// single-parameter function whose entire body is
+    /// `try { return await p; } catch (e) { <non-DB handler> }` (e.g.
+    /// `orNull(repo.findOrThrow(...))`). Evaluates `innerCall` with
+    /// `awaited = true` and routes any throws through `ops::route_to_catch`.
+    fn try_eval_awaited_promise_wrapper(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        inner_expr: &'a Expression<'a>,
+    ) -> Option<Value<'a>> {
+        let Expression::Identifier(_) = strip_parens(&call.callee) else {
+            return None;
+        };
+        let Expression::CallExpression(inner_call) = strip_parens(inner_expr) else {
+            return None;
+        };
+        if !self.call_always_returns_promise(inner_call) {
+            return None;
+        }
+        let Value::Func(func) = self.eval(strip_parens(&call.callee)) else {
+            return None;
+        };
+        if !func.bound.is_empty() {
+            return None;
+        }
+        let FuncKind::Function(f) = func.kind else {
+            return None;
+        };
+        let func_key = std::ptr::from_ref(f) as usize;
+        if self.frames.iter().any(|fr| fr.func == func_key) {
+            return None;
+        }
+        if !f.r#async
+            || f.params.rest.is_some()
+            || f.params.items.len() != 1
+            || f.params.items[0].initializer.is_some()
+        {
+            return None;
+        }
+        let param_sym = f.params.items[0]
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())?;
+        let body = f.body.as_ref()?;
+        let [Statement::TryStatement(ts)] = body.statements.as_slice() else {
+            return None;
+        };
+        if ts.finalizer.is_some() {
+            return None;
+        }
+        let handler = ts.handler.as_ref()?;
+        if handler
+            .param
+            .as_ref()
+            .is_some_and(|p| super::bind::has_default(&p.pattern))
+        {
+            return None;
+        }
+        let [Statement::ReturnStatement(ret)] = ts.block.body.as_slice() else {
+            return None;
+        };
+        let Expression::AwaitExpression(aw) = strip_parens(ret.argument.as_ref()?) else {
+            return None;
+        };
+        let Expression::Identifier(arg_id) = strip_parens(&aw.argument) else {
+            return None;
+        };
+        let arg_sym = arg_id.reference_id.get().and_then(|r| {
+            self.p.files[func.file]
+                .semantic
+                .scoping()
+                .get_reference(r)
+                .symbol_id()
+        })?;
+        if arg_sym != param_sym {
+            return None;
+        }
+        // Inspect the catch handler in `func.file`: reject if it reaches DB.
+        let func_exit = self.fresh_id();
+        self.frames.push(Frame {
+            file: func.file,
+            locals: HashMap::new(),
+            env: func.env.clone(),
+            this: func.this.clone(),
+            via: Rc::new(Vec::new()),
+            exit: func_exit,
+            returns: Vec::new(),
+            func: func_key,
+            breakables: Vec::new(),
+            home: func.home,
+        });
+        let handler_db = handler
+            .body
+            .body
+            .iter()
+            .any(|s| self.stmt_reaches_db_in_ctx(s, false));
+        if handler_db {
+            self.frames.pop();
+            return None;
+        }
+        let caught_raw = self.capture_catch(handler);
+        let catch_returns = self.frames.pop().map(|fr| fr.returns).unwrap_or_default();
+
+        // Now run `inner_call` awaited inside a try frame and route its throws
+        // through the catch handler (with `func_exit` returns turned into normal
+        // handler completion so caller flow resumes cleanly).
+        let nested = self.tries > 0;
+        self.tries += 1;
+        let mut inner_val = Value::Unknown;
+        let body_ops = self.capture(|x| {
+            inner_val = x.eval_call(inner_call, true);
+        });
+        self.tries -= 1;
+        let site = self.site(handler.span);
+        let caught = ops::eliminate_exits(caught_raw, func_exit, &site);
+        let after = self.fresh_id();
+        let catch_id = self.fresh_id();
+        match ops::route_to_catch(body_ops, &caught, &site, after, catch_id, nested) {
+            Some(mut routed) => {
+                self.block.append(&mut routed);
+            }
+            None => {
+                self.havoc_all(
+                    call.span,
+                    "try/catch wrapper around database work that cannot be routed cleanly: anything may happen to tracked rows here",
+                );
+                return Some(Value::Unknown);
+            }
+        }
+        let mut out = inner_val;
+        for cv in catch_returns {
+            out = self.merge(out, cv);
+        }
+        Some(out)
     }
     /// Statements started by a call whose promise is not awaited where it
     /// starts may run after whatever follows: their place in the order is
@@ -140,10 +291,63 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return res;
             }
         }
-        // `String(t)`, `Number(t)` of a time: one the model does not follow.
-        if self.track_times
-            && (self.is_global(callee, "String") || self.is_global(callee, "Number"))
+        // `Number(x)`: preserve tracked numeric/Decimal row fields and numeric
+        // literals (`Number(order.total) < 0`, `Number(order.total) < required`)
+        // when `Number` and object/Decimal prototypes are untouched and the
+        // argument cannot carry DB-reaching coercion hooks (`valueOf`/`toPrimitive`),
+        // while `Number(t)` / `String(t)` of a time becomes an opaque time.
+        if self.is_global(callee, "Number")
+            && !self.writes.writes("Number")
+            && !self.writes.writes("prototype")
+            && !self.writes.writes("__proto__")
+            && !self.writes.symbol_tampered
+            && !self.writes.writes_dynamic()
         {
+            let args = self.eval_args(&call.arguments);
+            if !args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                if self.track_times && args.iter().any(|a| matches!(a, Value::Time(_))) {
+                    return Value::Time(Rc::new(TimeLin::lost()));
+                }
+                if let [arg] = args.as_slice() {
+                    match arg {
+                        Value::Num(_) => return arg.clone(),
+                        Value::Name(n) => {
+                            let is_num_bind = match &n.root {
+                                super::super::ops::Root::Bind(b) => {
+                                    self.binds[*b].entity.is_some_and(|e| {
+                                        n.path.len() == 1
+                                            && self.ents[e].nums.iter().any(|f| f == &n.path[0])
+                                            && self.p.schema.models[self.ents[e].model]
+                                                .field(&n.path[0])
+                                                .is_some_and(|f| {
+                                                    !f.optional
+                                                        && matches!(
+                                                            f.ty.as_str(),
+                                                            "Int" | "Decimal" | "Float" | "BigInt"
+                                                        )
+                                                })
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if is_num_bind {
+                                return arg.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Value::Unknown;
+            }
+            // Fall through to the conservative unknown-call path so DB-reaching
+            // `valueOf` / `[Symbol.toPrimitive]` coercions havoc soundly.
+            self.havoc_all(
+                call.span,
+                "passes database access to `Number`, which may invoke `valueOf` or `toPrimitive`: anything may happen to tracked rows here",
+            );
+            return Value::Unknown;
+        }
+        if self.track_times && self.is_global(callee, "String") {
             let args = self.eval_args(&call.arguments);
             if args.iter().any(|a| matches!(a, Value::Time(_))) {
                 return Value::Time(Rc::new(TimeLin::lost()));
