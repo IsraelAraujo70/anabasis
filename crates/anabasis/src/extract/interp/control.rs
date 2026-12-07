@@ -3,8 +3,9 @@
 use std::rc::Rc;
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, CatchClause, ForOfStatement, ForStatementLeft,
-    Function, Statement, SwitchStatement, TryStatement, VariableDeclaration,
+    ArrowFunctionExpression, AssignmentTarget, BindingPattern, CatchClause, ForOfStatement,
+    ForStatement, ForStatementInit, ForStatementLeft, Function, Statement, SwitchStatement,
+    TryStatement, VariableDeclaration,
 };
 
 use super::super::ops::{self, ICond, IOp, Name};
@@ -22,8 +23,77 @@ impl<'p, 'a> Extractor<'p, 'a> {
             kind: BreakKind::Switch,
             labels,
         });
+        // Constant discriminant fast path: when `disc` and every tested case
+        // before a match are concrete primitives without side effects, execute
+        // only the matching arm (falling through until break/return/throw).
+        let is_const_prim = |v: &Value<'a>| {
+            matches!(
+                v,
+                Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null | Value::Undefined
+            )
+        };
+        if is_const_prim(&disc) {
+            let mut default_idx: Option<usize> = None;
+            let mut matched_idx: Option<usize> = None;
+            let mut all_const = true;
+            for (i, case) in s.cases.iter().enumerate() {
+                let Some(t) = &case.test else {
+                    default_idx = Some(i);
+                    continue;
+                };
+                if super::expr::expr_has_side_effect(t) {
+                    all_const = false;
+                    break;
+                }
+                let tv = self.eval(t);
+                if !is_const_prim(&tv) {
+                    all_const = false;
+                    break;
+                }
+                let eq = match (&disc, &tv) {
+                    (Value::Str(a), Value::Str(b)) => a == b,
+                    (Value::Num(a), Value::Num(b)) => a == b,
+                    (Value::Bool(a), Value::Bool(b)) => a == b,
+                    (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => true,
+                    _ => false,
+                };
+                if eq {
+                    matched_idx = Some(i);
+                    break;
+                }
+            }
+            if all_const {
+                if let Some(start_i) = matched_idx.or(default_idx) {
+                    let body = self.capture(|x| {
+                        for next in &s.cases[start_i..] {
+                            x.exec_block(&next.consequent);
+                            if stmt_ends_case(next.consequent.last()) {
+                                break;
+                            }
+                        }
+                    });
+                    let site = self.site(s.cases[start_i].span);
+                    self.frame_mut().breakables.pop();
+                    self.block.extend(ops::eliminate_exits(body, exit, &site));
+                    return;
+                }
+                self.frame_mut().breakables.pop();
+                return;
+            }
+        }
+        let saved_arrays: Vec<(oxc_semantic::SymbolId, Value<'a>)> = self
+            .frame()
+            .locals
+            .iter()
+            .filter(|(_, v)| super::is_bounded_array_val(v))
+            .map(|(&s, v)| (s, v.clone()))
+            .collect();
+        let mut arm_arrays: Vec<Vec<(oxc_semantic::SymbolId, Value<'a>)>> = Vec::new();
         let mut arms = Vec::new();
         for i in 0..s.cases.len() {
+            for (sym, val) in &saved_arrays {
+                self.frame_mut().locals.insert(*sym, val.clone());
+            }
             let case = &s.cases[i];
             let mut narrowing = None;
             let cond = case.test.as_ref().map(|t| {
@@ -37,25 +107,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // that always leaves: what follows it never runs.
                     for next in &s.cases[i..] {
                         x.exec_block(&next.consequent);
-                        if matches!(
-                            next.consequent.last(),
-                            Some(
-                                Statement::ReturnStatement(_)
-                                    | Statement::ThrowStatement(_)
-                                    | Statement::BreakStatement(_)
-                                    | Statement::ContinueStatement(_)
-                            )
-                        ) {
+                        if stmt_ends_case(next.consequent.last()) {
                             break;
                         }
                     }
                 })
             });
+            if !saved_arrays.is_empty() {
+                let snap: Vec<_> = saved_arrays
+                    .iter()
+                    .filter_map(|(sym, _)| self.frame().locals.get(sym).cloned().map(|v| (*sym, v)))
+                    .collect();
+                arm_arrays.push(snap);
+            }
             let site = self.site(case.span);
             let body = ops::eliminate_exits(body, exit, &site);
             arms.push((cond, site, body));
         }
         self.frame_mut().breakables.pop();
+        if !saved_arrays.is_empty() {
+            let has_default = s.cases.iter().any(|c| c.test.is_none());
+            for (sym, orig) in &saved_arrays {
+                let mut merged: Option<Value<'a>> = if has_default {
+                    None
+                } else {
+                    Some(orig.clone())
+                };
+                for snap in &arm_arrays {
+                    if let Some((_, v)) = snap.iter().find(|(s, _)| s == sym) {
+                        merged = Some(match merged {
+                            None => v.clone(),
+                            Some(prev) => super::merge_array_values(self, prev, v.clone()),
+                        });
+                    }
+                }
+                if let Some(m) = merged {
+                    self.frame_mut().locals.insert(*sym, m);
+                }
+            }
+        }
         let mut chain = arms
             .iter()
             .find(|(cond, _, _)| cond.is_none())
@@ -76,55 +166,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.loops += 1;
         let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
-        // A constant array: one body per element, in order. A `break` or
-        // `continue` ends its iteration, and the iterations after it may run
-        // or not: more runs than the code has, never fewer.
+        // A constant array (or finite `OneOf` of constant arrays): one body per
+        // element, in order. A `break` or `continue` ends its iteration, and the
+        // iterations after it may run or not: more runs than the code has, never
+        // fewer.
+        let unroll_left = match &s.left {
+            ForStatementLeft::VariableDeclaration(d) => d.declarations.first().map(|d| Ok(&d.id)),
+            other => other.as_assignment_target().map(Err),
+        };
         if let Value::Array(items) = &source
             && items.len() <= super::lookup::MAX_UNROLL
-            && let Some(left_decl) = match &s.left {
-                ForStatementLeft::VariableDeclaration(d) => {
-                    d.declarations.first().map(|d| Ok(&d.id))
-                }
-                other => other.as_assignment_target().map(Err),
-            }
+            && let Some(left_decl) = unroll_left
         {
-            let mut iterations = Vec::new();
-            for item in items.iter() {
-                match left_decl {
-                    Ok(pat) => self.bind_pattern(pat, item.clone()),
-                    Err(target) => self.assign_target(target, item, s.span),
+            self.unroll_for_of_items(s, items, left_decl, &labels);
+        } else if let Value::OneOf(alts) = &source
+            && !alts.is_empty()
+            && alts.len() <= 8
+            && alts.iter().all(
+                |a| matches!(a, Value::Array(items) if items.len() <= super::lookup::MAX_UNROLL),
+            )
+            && let Some(left_decl) = unroll_left
+        {
+            let alts = alts.clone();
+            self.alternatives(s.span, &alts, |x, alt| {
+                if let Value::Array(items) = alt {
+                    x.unroll_for_of_items(s, &items, left_decl, &labels);
                 }
-                let exit = self.fresh_id();
-                self.frame_mut().breakables.push(Breakable {
-                    exit,
-                    kind: BreakKind::Loop,
-                    labels: labels.clone(),
-                });
-                // Every iteration is later than what came before it.
-                self.clock += 1;
-                let body = self.capture(|x| x.exec(&s.body));
-                self.frame_mut().breakables.pop();
-                iterations.push((body, exit));
-            }
-            // An iteration that may exit (`break`, or `continue` on the
-            // last element) may end the loop: what follows it is optional.
-            let site = self.site(s.span);
-            let mut rest: Vec<IOp> = Vec::new();
-            for (body, exit) in iterations.into_iter().rev() {
-                if ops::block_may_exit(&body, exit) && !rest.is_empty() {
-                    rest = vec![IOp::If {
-                        cond: ICond::Opaque,
-                        site: site.clone(),
-                        then: rest,
-                        otherwise: Vec::new(),
-                    }];
-                }
-                let mut seq = ops::eliminate_exits(body, exit, &site);
-                seq.extend(rest);
-                rest = seq;
-            }
-            self.clock += 1;
-            self.block.extend(rest);
+                Value::Undefined
+            });
         } else {
             if matches!(source, Value::Array(_)) {
                 self.make_dirty(&source);
@@ -204,6 +273,123 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     body,
                 });
             }
+        }
+        self.loops -= 1;
+    }
+
+    fn unroll_for_of_items(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        items: &[Value<'a>],
+        left_decl: Result<&'a BindingPattern<'a>, &'a AssignmentTarget<'a>>,
+        labels: &[String],
+    ) {
+        let mut iterations = Vec::new();
+        for item in items.iter() {
+            match left_decl {
+                Ok(pat) => self.bind_pattern(pat, item.clone()),
+                Err(target) => self.assign_target(target, item, s.span),
+            }
+            let exit = self.fresh_id();
+            self.frame_mut().breakables.push(Breakable {
+                exit,
+                kind: BreakKind::Loop,
+                labels: labels.to_vec(),
+            });
+            // Every iteration is later than what came before it.
+            self.clock += 1;
+            let body = self.capture(|x| x.exec(&s.body));
+            self.frame_mut().breakables.pop();
+            iterations.push((body, exit));
+        }
+        // An iteration that may exit (`break`, or `continue` on the
+        // last element) may end the loop: what follows it is optional.
+        let site = self.site(s.span);
+        let mut rest: Vec<IOp> = Vec::new();
+        for (body, exit) in iterations.into_iter().rev() {
+            if ops::block_may_exit(&body, exit) && !rest.is_empty() {
+                rest = vec![IOp::If {
+                    cond: ICond::Opaque,
+                    site: site.clone(),
+                    then: rest,
+                    otherwise: Vec::new(),
+                }];
+            }
+            let mut seq = ops::eliminate_exits(body, exit, &site);
+            seq.extend(rest);
+            rest = seq;
+        }
+        self.clock += 1;
+        self.block.extend(rest);
+    }
+
+    /// Models a C-style `for (init; test; update) body` loop as a 0-or-more
+    /// iteration `IOp::ForEach { source: None, ... }`, failing closed if the
+    /// `update` expression itself may reach the database (so `continue` cannot
+    /// skip database work in `update`).
+    pub(super) fn exec_for(&mut self, stmt: &'a Statement<'a>, s: &'a ForStatement<'a>) {
+        if let Some(update) = &s.update
+            && self.expr_reaches_db_in_ctx(update, false)
+        {
+            self.unsupported_stmt(
+                stmt,
+                "a `for` loop whose update expression may reach the database: anything may happen to tracked rows here",
+            );
+            return;
+        }
+        let labels = std::mem::take(&mut self.labels);
+        if let Some(init) = &s.init {
+            match init {
+                ForStatementInit::VariableDeclaration(d) => {
+                    for decl in &d.declarations {
+                        let value = match &decl.init {
+                            Some(e) => self.eval(e),
+                            None => Value::Undefined,
+                        };
+                        self.bind_pattern(&decl.id, value);
+                    }
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        self.eval(e);
+                    }
+                }
+            }
+        }
+        // Evaluate `test` once before the loop so a DB-reaching condition still
+        // runs on the 0-iteration path.
+        if let Some(test) = &s.test {
+            self.eval(test);
+        }
+        self.loops += 1;
+        let bind = self.new_bind(BindKind::Element, None, Some("step".to_owned()), None);
+        let exit = self.fresh_id();
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Loop,
+            labels,
+        });
+        self.clock += 1;
+        let body = self.capture(|x| {
+            x.exec(&s.body);
+            if let Some(update) = &s.update {
+                x.eval(update);
+            }
+            if let Some(test) = &s.test {
+                x.eval(test);
+            }
+        });
+        self.clock += 1;
+        self.frame_mut().breakables.pop();
+        let site = self.site(s.span);
+        let body = ops::eliminate_exits(body, exit, &site);
+        if !body.is_empty() {
+            self.emit(IOp::ForEach {
+                source: None,
+                bind,
+                site,
+                body,
+            });
         }
         self.loops -= 1;
     }
@@ -529,4 +715,17 @@ fn declares_var(stmts: &[Statement<'_>]) -> bool {
         oxc_ast_visit::Visit::visit_statement(&mut v, stmt);
     }
     v.0
+}
+
+fn stmt_ends_case(stmt: Option<&Statement<'_>>) -> bool {
+    match stmt {
+        Some(
+            Statement::ReturnStatement(_)
+            | Statement::ThrowStatement(_)
+            | Statement::BreakStatement(_)
+            | Statement::ContinueStatement(_),
+        ) => true,
+        Some(Statement::BlockStatement(b)) => stmt_ends_case(b.body.last()),
+        _ => false,
+    }
 }

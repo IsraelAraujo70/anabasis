@@ -502,6 +502,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.eval_args(&call.arguments);
                 return Value::Cond(self.num_cmp(&number, CmpOp::Eq, &Value::Num(0.0)));
             }
+            "toFixed" if !self.writes.writes("toFixed") && !self.writes.accessor("toFixed") => {
+                let args = self.eval_args(&call.arguments);
+                if !args.iter().any(|a| self.value_reaches_db_in_ctx(a))
+                    && matches!(
+                        args.as_slice(),
+                        [Value::Num(n)] if n.fract() == 0.0 && *n >= 2.0 && *n <= 20.0
+                    )
+                    && self
+                        .num_val(&Value::Decimal(Rc::new(number.clone())))
+                        .is_some()
+                {
+                    return Value::Decimal(Rc::new(number));
+                }
+                return Value::Unknown;
+            }
+            "toString"
+                if call.arguments.is_empty()
+                    && !self.writes.writes("toString")
+                    && !self.writes.accessor("toString") =>
+            {
+                if self
+                    .num_val(&Value::Decimal(Rc::new(number.clone())))
+                    .is_some()
+                {
+                    return Value::Decimal(Rc::new(number));
+                }
+                return Value::Unknown;
+            }
             _ => None,
         };
         let Some(op) = op else {

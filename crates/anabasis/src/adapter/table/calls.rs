@@ -7,16 +7,20 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use oxc_ast::ast::{Argument, ArrayExpression, ArrayExpressionElement, CallExpression};
+use oxc_ast::ast::{
+    Argument, ArrayExpression, ArrayExpressionElement, CallExpression, Expression,
+    ObjectPropertyKind,
+};
 use oxc_span::Span;
 
 use super::dto::{ExprCtx, PayloadKeys};
 use super::{ClientEffect, Effect, Table};
-use crate::extract::interp::lower_first;
+use crate::extract::interp::{key_name, lower_first, strip_parens};
 use crate::extract::ops::{BindId, Filter, ICond, IOp, IRelated, IRow, IUpdate, IVal, Name};
 use crate::extract::value::{Handle, Obj, RowVal, Value, name_of};
 use crate::extract::{BindKind, Extractor};
 use crate::ir::{CmpOp, CreateStatus, Isolation, OnConflict, OnNoMatch, To, Where};
+use crate::project::FileId;
 
 impl<'p, 'a> Extractor<'p, 'a> {
     /// A method of the client itself: a transaction, raw SQL, and the rest.
@@ -434,28 +438,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Effect::OpaqueRead => Value::Unknown,
             Effect::Create => {
                 let data_expr = self.call_arg_prop_expr(call, &keys.data);
+                let data_val = get(&keys.data);
                 self.create_row(
                     t,
                     entity,
                     model,
-                    &get(&keys.data),
+                    &data_val,
                     data_expr,
                     OnConflict::Throw,
                     m.nested_writes,
                     span,
                     site,
                 );
-                Value::Unknown
+                let has_select = !matches!(get("select"), Value::Undefined);
+                self.created_row_value(model, &data_val, has_select)
             }
             // Rows written out in the call: one create each, in order (the
             // library inserts them in one statement; no other run sees part of it,
             // and a row whose key is taken fails it whole unless skipped).
             Effect::CreateMany => {
-                match (
-                    literal_rows(&get(&keys.data)),
-                    on_conflict(&get(&keys.skip_duplicates)),
-                ) {
-                    (Some(rows), Some(on_conflict)) => {
+                let data_val = get(&keys.data);
+                let conflict = on_conflict(&get(&keys.skip_duplicates));
+                match (&data_val, conflict) {
+                    (_, Some(on_conflict)) if let Some(rows) = literal_rows(&data_val) => {
                         for data in rows {
                             self.create_row(
                                 t,
@@ -469,6 +474,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 site.clone(),
                             );
                         }
+                    }
+                    (Value::OneOf(alts), Some(on_conflict))
+                        if !alts.is_empty()
+                            && alts.len() <= 8
+                            && alts.iter().all(|a| literal_rows(a).is_some()) =>
+                    {
+                        let alts = alts.clone();
+                        self.alternatives(span, &alts, |x, alt| {
+                            if let Some(rows) = literal_rows(&alt) {
+                                for data in rows {
+                                    x.create_row(
+                                        t,
+                                        entity,
+                                        model,
+                                        &data,
+                                        None,
+                                        on_conflict,
+                                        m.nested_writes,
+                                        span,
+                                        site.clone(),
+                                    );
+                                }
+                            }
+                            Value::Unknown
+                        });
                     }
                     _ => self.havoc(
                         entity,
@@ -551,6 +581,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     bind,
                     site,
                 });
+                if m.throws {
+                    let has_select = !matches!(get(&keys.select), Value::Undefined);
+                    let updated = self.updated_row_value(t, model, &w, &data, has_select);
+                    if !matches!(updated, Value::Unknown) {
+                        return updated;
+                    }
+                }
                 Value::WriteResult(bind)
             }
             Effect::Upsert => {
@@ -738,6 +775,397 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// Converts a `Value::Instance` of a verified plain data class into a
+    /// non-opaque `Value::Object` holding its concrete constructor fields.
+    fn instance_as_data_value(&mut self, data: &Value<'a>) -> Option<Value<'a>> {
+        let Value::Instance(inst) = data else {
+            return None;
+        };
+        let fields = inst.fields.as_ref()?;
+        if !self.is_plain_data_class(inst.class) {
+            return None;
+        }
+        let mut props: Vec<(String, Value<'a>)> =
+            fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        props.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(Value::Object(Rc::new(crate::extract::value::Obj {
+            props,
+            opaque: false,
+            absent: Vec::new(),
+        })))
+    }
+
+    /// Returns an opaque object carrying the model's written scalar fields
+    /// (plus provably defined `@id` and enum `@default` fields) when `create`
+    /// has no `select` clause.
+    fn created_row_value(&self, model: usize, data: &Value<'a>, has_select: bool) -> Value<'a> {
+        if has_select {
+            return Value::Unknown;
+        }
+        let mut props = Vec::new();
+        for f in &self.p.schema.models[model].fields {
+            if f.list || f.relation.is_some() {
+                continue;
+            }
+            let raw = match data {
+                Value::Object(obj) => obj.get(&f.name),
+                _ => Value::Unknown,
+            };
+            let val = if let Some(v) = self.scalar_column_value(f, &raw) {
+                Some(v)
+            } else if matches!(raw, Value::Undefined) || (f.id && !f.optional) {
+                if f.id && !f.optional && f.default.is_some() {
+                    Some(Value::DefinedScalar)
+                } else if matches!(raw, Value::Undefined)
+                    && let Some(def) = f.default.as_deref()
+                    && let Some(enum_def) = self.p.schema.enum_def(&f.ty)
+                    && enum_def.values.iter().any(|(v, _)| v == def.trim())
+                {
+                    Some(Value::Str(def.trim().to_owned()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(v) = val {
+                props.push((f.name.clone(), v));
+            }
+        }
+        if props.is_empty() {
+            return Value::Unknown;
+        }
+        Value::Object(Rc::new(crate::extract::value::Obj {
+            props,
+            opaque: true,
+            absent: Vec::new(),
+        }))
+    }
+
+    /// Returns an opaque object carrying scalar fields explicitly set by a
+    /// singular `update` (`m.throws`) when `select` is absent, plus scalar
+    /// `@id` from `where` when not overwritten by `data`.
+    fn updated_row_value(
+        &self,
+        t: &Table,
+        model: usize,
+        where_val: &Value<'a>,
+        data: &Value<'a>,
+        has_select: bool,
+    ) -> Value<'a> {
+        if has_select {
+            return Value::Unknown;
+        }
+        let mut props = Vec::new();
+        for f in &self.p.schema.models[model].fields {
+            if f.list || f.relation.is_some() {
+                continue;
+            }
+            let raw = match data {
+                Value::Object(obj) => match obj.get(&f.name) {
+                    Value::Object(inner)
+                        if !inner.opaque
+                            && inner.props.len() == 1
+                            && inner.props[0].0 == t.write.set =>
+                    {
+                        inner.props[0].1.clone()
+                    }
+                    other => other,
+                },
+                _ => Value::Unknown,
+            };
+            if let Some(v) = self.scalar_column_value(f, &raw) {
+                props.push((f.name.clone(), v));
+            } else if f.id
+                && !f.optional
+                && matches!(raw, Value::Undefined)
+                && let Value::Object(wo) = where_val
+                && let Some(v) = self.scalar_column_value(f, &wo.get(&f.name))
+            {
+                props.push((f.name.clone(), v));
+            }
+        }
+        if props.is_empty() {
+            return Value::Unknown;
+        }
+        Value::Object(Rc::new(crate::extract::value::Obj {
+            props,
+            opaque: true,
+            absent: Vec::new(),
+        }))
+    }
+
+    /// Normalizes a written scalar value for a model column, preserving
+    /// `DefinedScalar` for `RandomId` and wrapping decimal string/numeric
+    /// literals in `Value::Decimal` for `Decimal` columns (matching Prisma's
+    /// returned row representation).
+    fn scalar_column_value(
+        &self,
+        f: &crate::adapter::prisma::schema::FieldDef,
+        v: &Value<'a>,
+    ) -> Option<Value<'a>> {
+        let is_decimal = f.ty == "Decimal";
+        match v {
+            Value::RandomId => Some(Value::DefinedScalar),
+            Value::DefinedScalar => Some(Value::DefinedScalar),
+            Value::Str(s) => {
+                if is_decimal {
+                    Some(Value::Decimal(Rc::new(Value::Str(s.clone()))))
+                } else {
+                    Some(Value::Str(s.clone()))
+                }
+            }
+            Value::Num(n) => {
+                if is_decimal {
+                    Some(Value::Decimal(Rc::new(Value::Num(*n))))
+                } else {
+                    Some(Value::Num(*n))
+                }
+            }
+            Value::Bool(b) => Some(Value::Bool(*b)),
+            Value::Null if f.optional => Some(Value::Null),
+            Value::Decimal(d) => Some(Value::Decimal(d.clone())),
+            Value::Number(n) => {
+                if is_decimal {
+                    Some(Value::Decimal(Rc::new(Value::Number(n.clone()))))
+                } else {
+                    Some(Value::Number(n.clone()))
+                }
+            }
+            Value::Status(b) => Some(Value::Status(*b)),
+            Value::Name(n) if !self.changed(n) && !self.dirty.contains(n) => {
+                if is_decimal {
+                    Some(Value::Decimal(Rc::new(Value::Name(n.clone()))))
+                } else {
+                    Some(Value::Name(n.clone()))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Under contract H3 (honest declared TypeScript types), returns `true`
+    /// when `expr` is an object literal whose properties and typed spreads
+    /// provably omit owning relation `rel_name` while supplying every required
+    /// scalar foreign-key field in `fk_fields` (e.g. `{ ...partyModel, id: uuidv7() }`
+    /// where `partyModel: PartyModel` declares required `orderId: string` and no
+    /// `order` relation or index signature).
+    fn data_expr_has_typed_unchecked_fk(
+        &self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+        rel_name: &str,
+        fk_fields: &[String],
+    ) -> bool {
+        let Expression::ObjectExpression(obj) = strip_parens(expr) else {
+            return false;
+        };
+        let mut supplied_fks: BTreeSet<String> = BTreeSet::new();
+        for prop in &obj.properties {
+            match prop {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let Some(k) = key_name(&p.key) else {
+                        return false;
+                    };
+                    if k == rel_name {
+                        return false;
+                    }
+                    if fk_fields.iter().any(|fk| fk == &k) {
+                        supplied_fks.insert(k);
+                    }
+                }
+                ObjectPropertyKind::SpreadProperty(s) => {
+                    let Expression::Identifier(id) = strip_parens(&s.argument) else {
+                        return false;
+                    };
+                    let Some(fks) = self.typed_flat_model_spread_fks(file, id, rel_name, fk_fields)
+                    else {
+                        return false;
+                    };
+                    supplied_fks.extend(fks);
+                }
+                ObjectPropertyKind::MethodProperty(_) => return false,
+            }
+        }
+        fk_fields.iter().all(|fk| supplied_fks.contains(fk))
+    }
+
+    fn typed_flat_model_spread_fks(
+        &self,
+        file: FileId,
+        id: &'a oxc_ast::ast::IdentifierReference<'a>,
+        rel_name: &str,
+        fk_fields: &[String],
+    ) -> Option<Vec<String>> {
+        let sem = &self.p.files[file].semantic;
+        let sym = sem
+            .scoping()
+            .get_reference(id.reference_id.get()?)
+            .symbol_id()?;
+        let decl_node = sem.scoping().symbol_declaration(sym);
+        let nodes = sem.nodes();
+        let type_ann = match nodes.kind(decl_node) {
+            oxc_ast::AstKind::FormalParameter(p) => p.type_annotation.as_ref(),
+            oxc_ast::AstKind::VariableDeclarator(v) => v.type_annotation.as_ref(),
+            _ => None,
+        }?;
+        let oxc_ast::ast::TSType::TSTypeReference(tr) = &type_ann.type_annotation else {
+            return None;
+        };
+        let oxc_ast::ast::TSTypeName::IdentifierReference(ty_id) = &tr.type_name else {
+            return None;
+        };
+        let ty_sym = sem
+            .scoping()
+            .get_reference(ty_id.reference_id.get()?)
+            .symbol_id()?;
+        let (tf, tsym) = self.resolve_type_decl_through_imports(file, ty_sym, 0)?;
+        let tsem = &self.p.files[tf].semantic;
+        let mut found_fks = Vec::new();
+        match tsem.symbol_declaration(tsym).kind() {
+            oxc_ast::AstKind::Class(c) => {
+                if c.heritage.is_some() {
+                    return None;
+                }
+                for el in &c.body.body {
+                    match el {
+                        oxc_ast::ast::ClassElement::PropertyDefinition(p) if !p.r#static => {
+                            let name = key_name(&p.key)?;
+                            if name == rel_name {
+                                return None;
+                            }
+                            if !p.optional
+                                && fk_fields.iter().any(|fk| fk == &name)
+                                && p.type_annotation.as_ref().is_some_and(|ta| {
+                                    is_required_scalar_ts_type(&ta.type_annotation)
+                                })
+                            {
+                                found_fks.push(name);
+                            }
+                        }
+                        oxc_ast::ast::ClassElement::TSIndexSignature(_) => return None,
+                        _ => {}
+                    }
+                }
+            }
+            oxc_ast::AstKind::TSInterfaceDeclaration(iface) => {
+                if !iface.extends.is_empty() {
+                    return None;
+                }
+                for sig in &iface.body.body {
+                    match sig {
+                        oxc_ast::ast::TSSignature::TSPropertySignature(p) => {
+                            let name = key_name(&p.key)?;
+                            if name == rel_name {
+                                return None;
+                            }
+                            if !p.optional
+                                && fk_fields.iter().any(|fk| fk == &name)
+                                && p.type_annotation.as_ref().is_some_and(|ta| {
+                                    is_required_scalar_ts_type(&ta.type_annotation)
+                                })
+                            {
+                                found_fks.push(name);
+                            }
+                        }
+                        oxc_ast::ast::TSSignature::TSIndexSignature(_) => return None,
+                        _ => {}
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(found_fks)
+    }
+
+    fn resolve_type_decl_through_imports(
+        &self,
+        file: FileId,
+        symbol: oxc_semantic::SymbolId,
+        depth: u32,
+    ) -> Option<(FileId, oxc_semantic::SymbolId)> {
+        if depth > 12 {
+            return None;
+        }
+        if let Some(imp) = self.p.files[file].imports.get(&symbol) {
+            let target = self.p.resolve(file, &imp.specifier)?;
+            let key = match &imp.name {
+                crate::project::ImportName::Named(n) => n.as_str(),
+                crate::project::ImportName::Default => "default",
+                crate::project::ImportName::Namespace => return None,
+            };
+            return self.resolve_export_through_barrels(target, key, depth + 1);
+        }
+        Some((file, symbol))
+    }
+
+    fn resolve_export_through_barrels(
+        &self,
+        file: FileId,
+        key: &str,
+        depth: u32,
+    ) -> Option<(FileId, oxc_semantic::SymbolId)> {
+        if depth > 12 {
+            return None;
+        }
+        if let Some(exp) = self.p.files[file].exports.get(key) {
+            return match exp {
+                crate::project::Export::Local(s) => {
+                    self.resolve_type_decl_through_imports(file, *s, depth + 1)
+                }
+                crate::project::Export::From { specifier, name } => {
+                    let next = self.p.resolve(file, specifier.as_str())?;
+                    let nkey = match name {
+                        crate::project::ImportName::Named(n) => n.as_str(),
+                        crate::project::ImportName::Default => "default",
+                        crate::project::ImportName::Namespace => return None,
+                    };
+                    self.resolve_export_through_barrels(next, nkey, depth + 1)
+                }
+            };
+        }
+        for star in &self.p.files[file].star_exports {
+            if let Some(next) = self.p.resolve(file, star)
+                && let Some(found) = self.resolve_export_through_barrels(next, key, depth + 1)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// True when `v` is provably a defined non-`undefined` scalar value at run
+    /// time (literal, generated ID, or a non-optional scalar column on a
+    /// database row bind).
+    fn definitely_defined_scalar(&self, v: &Value<'a>) -> bool {
+        match v {
+            Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::RandomId
+            | Value::DefinedScalar
+            | Value::Decimal(_)
+            | Value::Number(_) => true,
+            Value::Name(crate::extract::ops::Name {
+                root: crate::extract::ops::Root::Bind(bind),
+                path,
+            }) => {
+                let Some(entity) = self.binds.get(*bind).and_then(|b| b.entity) else {
+                    return false;
+                };
+                let [field_name] = path.as_slice() else {
+                    return false;
+                };
+                self.p
+                    .schema
+                    .model(&self.ents[entity].name)
+                    .and_then(|m| m.fields.iter().find(|f| f.name == *field_name))
+                    .is_some_and(|f| !f.optional && !f.list && f.relation.is_none())
+            }
+            _ => false,
+        }
+    }
+
     /// One row created with `data`, as `create` or an element of `createMany`.
     #[allow(clippy::too_many_arguments)]
     fn create_row(
@@ -752,6 +1180,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         span: Span,
         site: crate::extract::ops::Site,
     ) {
+        let inst_obj = self.instance_as_data_value(data);
+        let data = inst_obj.as_ref().unwrap_or(data);
         self.created_with(entity, data);
         if nested_writes {
             self.nested_writes(t, span, model, data, data_expr);
@@ -1648,6 +2078,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         span: Option<Span>,
         mut seen: Option<&mut BTreeSet<usize>>,
     ) {
+        let inst_obj = data.and_then(|d| self.instance_as_data_value(d));
+        let data = inst_obj.as_ref().or(data);
         if matches!(data, Some(Value::Undefined)) {
             return;
         }
@@ -1958,6 +2390,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         data: &Value<'a>,
         data_expr: Option<ExprCtx<'a>>,
     ) {
+        let inst_obj = self.instance_as_data_value(data);
+        let data = inst_obj.as_ref().unwrap_or(data);
         let mut seen = BTreeSet::new();
         self.nested_writes_in(
             t,
@@ -2005,14 +2439,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let schema = &self.p.schema;
         // Each relation field (excluding the unambiguous inverse back-relation
-        // omitted by the enclosing nested input type), its model, and whether
-        // the foreign key is on this side (`connect` there changes this row,
-        // not the other).
+        // omitted by the enclosing nested input type, and any owning relation
+        // whose scalar foreign-key fields are provably set to defined values
+        // in `data`, which selects Prisma's unchecked input type and forbids
+        // supplying the relation field alongside its scalar FK), its model,
+        // and whether the foreign key is on this side.
+        let scalar_fk_excluded = |f: &crate::adapter::prisma::schema::FieldDef| -> bool {
+            if f.relation_fields.is_empty() {
+                return false;
+            }
+            if let Value::Object(obj) = data
+                && f.relation_fields
+                    .iter()
+                    .all(|fk| self.definitely_defined_scalar(&obj.get(fk)))
+            {
+                return true;
+            }
+            if let Some(ctx) = data_expr.as_ref()
+                && self.data_expr_has_typed_unchecked_fk(
+                    ctx.file,
+                    ctx.expr,
+                    &f.name,
+                    &f.relation_fields,
+                )
+            {
+                return true;
+            }
+            false
+        };
         let relations: Vec<(String, usize, bool)> = schema.models[model]
             .fields
             .iter()
             .enumerate()
-            .filter(|(fi, _)| excluded_field != Some(*fi))
+            .filter(|(fi, f)| excluded_field != Some(*fi) && !scalar_fk_excluded(f))
             .filter_map(|(_, f)| {
                 schema
                     .models
@@ -2878,4 +3337,13 @@ fn on_conflict(skip: &Value<'_>) -> Option<OnConflict> {
         Value::Bool(false) | Value::Undefined => Some(OnConflict::Throw),
         _ => None,
     }
+}
+
+fn is_required_scalar_ts_type(ty: &oxc_ast::ast::TSType<'_>) -> bool {
+    matches!(
+        ty,
+        oxc_ast::ast::TSType::TSStringKeyword(_)
+            | oxc_ast::ast::TSType::TSNumberKeyword(_)
+            | oxc_ast::ast::TSType::TSBigIntKeyword(_)
+    )
 }

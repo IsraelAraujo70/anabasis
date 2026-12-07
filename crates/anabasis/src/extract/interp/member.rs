@@ -344,18 +344,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::AmbientCtx(tx) => self.ambient_member(*tx, key),
             Value::Class(class) => {
                 let v = self.static_member(*class, key);
+                let verified_ambient = self.is_active_ambient_store_class(*class)
+                    || self.is_verified_ambient_store_class_method(*class, key);
                 let named_prop = self.process_db.written_props.contains(key)
                     || self.shared_db.props.contains(key)
                     || self.process_db.written_any_prop;
                 let exact_field = self.class_field_db_written_exact(*class, key, true);
                 let any_field =
                     !exact_field && self.class_field_db_written(*class, Some(key), true);
-                let written_db = exact_field
-                    || (any_field && !matches!(v, Value::Db(_) | Value::Delegate(..)))
-                    || (named_prop && self.field_written(key, *class))
-                    || (self.shared_db.any_prop
-                        && !self.value_reaches_db(&v)
-                        && self.field_written(key, *class));
+                let written_db = !verified_ambient
+                    && (exact_field
+                        || (any_field && !matches!(v, Value::Db(_) | Value::Delegate(..)))
+                        || (named_prop && self.field_written(key, *class))
+                        || (self.shared_db.any_prop
+                            && !self.value_reaches_db(&v)
+                            && self.field_written(key, *class)));
                 if !matches!(v, Value::Reaching(_)) && written_db {
                     Value::Reaching(Rc::new(vec![v]))
                 } else if !self.summarizing.is_empty()
@@ -368,6 +371,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             Value::Mutable(id) => self.mutable_member(*id, Some(key)),
+            Value::Array(items)
+                if key == "length"
+                    && !self.writes.writes("length")
+                    && !self.writes.accessor("length") =>
+            {
+                Value::Num(items.len() as f64)
+            }
             Value::Enum(name) => {
                 let known = self
                     .p
@@ -963,6 +973,38 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                             None => Value::Unknown,
                         };
+                        if prop.readonly
+                            && prop.decorators.is_empty()
+                            && matches!(v, Value::Bool(_) | Value::Num(_) | Value::Str(_))
+                            && !self.writes.writes_prop_or_field_static(key)
+                        {
+                            let mut hierarchy_written = false;
+                            for i in 0..self.writes.this_any.len() {
+                                let m = self.writes.this_any[i];
+                                if self.descends(inst.class, m) || self.descends(m, inst.class) {
+                                    hierarchy_written = true;
+                                    break;
+                                }
+                            }
+                            if !hierarchy_written {
+                                for i in 0..self.writes.this_fields.len() {
+                                    let (m, field) = (
+                                        self.writes.this_fields[i].0,
+                                        self.writes.this_fields[i].1.as_str(),
+                                    );
+                                    if field == key
+                                        && (self.descends(inst.class, m)
+                                            || self.descends(m, inst.class))
+                                    {
+                                        hierarchy_written = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !hierarchy_written {
+                                return v;
+                            }
+                        }
                         return self.unless_assigned(key, v, inst.class);
                     }
                     _ => {}
