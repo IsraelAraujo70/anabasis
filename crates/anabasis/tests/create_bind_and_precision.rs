@@ -284,6 +284,12 @@ export class AppModule {}
             .find(|p| p.promise == name)
             .unwrap_or_else(|| panic!("missing verdict for {name}"));
         assert_eq!(p.verdict, Verdict::Holds, "{name} should hold: {p:?}");
+        if name == "refunds-capped-by-amount" {
+            assert!(
+                p.states > 10,
+                "refunds-capped-by-amount must explore real refund transitions, not hold vacuously: {p:?}"
+            );
+        }
     }
 }
 
@@ -417,7 +423,7 @@ export class RefundsController {
   constructor(private readonly prisma: PrismaService) {}
 
   @Post('orders')
-  async createOrder(@Body() body: { accountId: string; amount: unknown }) {
+  async createOrder(@Body() body: { accountId: string; externalId: string; referenceCode: string; amount: unknown }) {
     const amount = parsePositiveDecimal(body.amount);
     if (!amount) {
       return null;
@@ -425,6 +431,8 @@ export class RefundsController {
     return this.prisma.order.create({
       data: {
         accountId: body.accountId,
+        externalId: body.externalId,
+        referenceCode: body.referenceCode,
         amount,
         status: OrderStatus.APPROVED,
       },
@@ -512,6 +520,12 @@ export class AppModule {}
             .find(|p| p.promise == name)
             .unwrap_or_else(|| panic!("missing verdict for {name}"));
         assert_eq!(p.verdict, Verdict::Holds, "{name} should hold: {p:?}");
+        if name == "refunds-capped-by-amount" {
+            assert!(
+                p.states > 10,
+                "refunds-capped-by-amount must explore real refund transitions, not hold vacuously: {p:?}"
+            );
+        }
     }
 }
 
@@ -766,4 +780,192 @@ export class AppModule {}
         Verdict::Holds,
         "predecessor-guarded transition must satisfy terminal-is-final: {terminal:?}"
     );
+}
+
+/// Regression test: `compute_redundant_fks` and `Lowerer::aggregate` must only
+/// treat `child.fk == root.parent_col` as redundant when `root` is a read or
+/// create bind of the parent entity — NEVER when `root` is a DTO/request input
+/// (either in `create` + `aggregate`, or in `aggregate` alone when `create`
+/// uses a real parent read) nor when `parent.accountId` can be mutated.
+#[test]
+fn redundant_fk_rejects_dto_root_and_mutated_parent_fk() {
+    // Case 1: DTO root (`body.order`) used in both `aggregate` and `create`.
+    // Case 2: Valid parent read in `create`, but DTO root (`body.order`) in `aggregate`.
+    // Case 3: Valid parent reads everywhere, but another endpoint mutates `Order.accountId`.
+    let cases: &[(&str, &str)] = &[
+        (
+            "dto-both",
+            r#"
+  @Post('refund')
+  async refund(@Body() body: { order: { id: string; accountId: string }; amount: unknown }) {
+    const amount = parsePositiveDecimal(body.amount);
+    if (!amount) return null;
+    const order = body.order;
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${order.id}::uuid FOR UPDATE`;
+      const fresh = await tx.order.findUnique({ where: { id: order.id } });
+      if (!fresh || fresh.status !== OrderStatus.APPROVED) return null;
+      const agg = await tx.refund.aggregate({
+        where: { orderId: order.id, accountId: order.accountId },
+        _sum: { amount: true },
+      });
+      const refundedSoFar = agg._sum.amount ?? new Prisma.Decimal(0);
+      if (refundedSoFar.add(amount).gt(fresh.amount)) return null;
+      await tx.refund.create({ data: { orderId: order.id, accountId: order.accountId, amount } });
+      await tx.account.update({ where: { id: order.accountId }, data: { available: { increment: amount } } });
+      return true;
+    });
+  }
+"#,
+        ),
+        (
+            "dto-aggregate-only",
+            r#"
+  @Post('refund')
+  async refund(@Body() body: { order: { id: string; accountId: string }; externalId: string; amount: unknown }) {
+    const amount = parsePositiveDecimal(body.amount);
+    if (!amount) return null;
+    const dto = body.order;
+    await this.prisma.$transaction(async (tx) => {
+      const found = await tx.order.findUnique({ where: { externalId: body.externalId } });
+      if (!found) return null;
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${found.id}::uuid FOR UPDATE`;
+      const fresh = await tx.order.findUnique({ where: { id: found.id } });
+      if (!fresh || fresh.status !== OrderStatus.APPROVED) return null;
+      const agg = await tx.refund.aggregate({
+        where: { orderId: dto.id, accountId: dto.accountId },
+        _sum: { amount: true },
+      });
+      const refundedSoFar = agg._sum.amount ?? new Prisma.Decimal(0);
+      if (refundedSoFar.add(amount).gt(fresh.amount)) return null;
+      await tx.refund.create({ data: { orderId: found.id, accountId: found.accountId, amount } });
+      await tx.account.update({ where: { id: found.accountId }, data: { available: { increment: amount } } });
+      return true;
+    });
+  }
+"#,
+        ),
+        (
+            "mutated-parent-fk",
+            r#"
+  @Post('reassign')
+  async reassign(@Body() body: { orderId: string; accountId: string }) {
+    await this.prisma.order.update({
+      where: { id: body.orderId },
+      data: { accountId: body.accountId },
+    });
+  }
+
+  @Post('refund')
+  async refund(@Body() body: { externalId: string; amount: unknown }) {
+    const amount = parsePositiveDecimal(body.amount);
+    if (!amount) return null;
+    await this.prisma.$transaction(async (tx) => {
+      const found = await tx.order.findUnique({ where: { externalId: body.externalId } });
+      if (!found) return null;
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${found.id}::uuid FOR UPDATE`;
+      const fresh = await tx.order.findUnique({ where: { id: found.id } });
+      if (!fresh || fresh.status !== OrderStatus.APPROVED) return null;
+      const agg = await tx.refund.aggregate({
+        where: { orderId: found.id, accountId: found.accountId },
+        _sum: { amount: true },
+      });
+      const refundedSoFar = agg._sum.amount ?? new Prisma.Decimal(0);
+      if (refundedSoFar.add(amount).gt(fresh.amount)) return null;
+      await tx.refund.create({ data: { orderId: found.id, accountId: found.accountId, amount } });
+      await tx.account.update({ where: { id: found.accountId }, data: { available: { increment: amount } } });
+      return true;
+    });
+  }
+"#,
+        ),
+    ];
+
+    for (label, methods) in cases {
+        let dir = base_project(&format!("pr7-redundant-fk-sound-{label}"));
+        let root = &dir.0;
+
+        write(
+            root,
+            "anabasis.promises.ts",
+            r#"
+import { promise, rows } from 'anabasis';
+import type { Account, Order, Refund } from '@prisma/client';
+
+promise<Account>('available-never-negative', (a) => a.available.gte(0));
+
+promise<Order>('refunds-capped-by-amount', (o) =>
+  rows<Refund>((r) => r.orderId === o.id).sum((r) => r.amount).lte(o.amount),
+);
+"#,
+        );
+
+        write(
+            root,
+            "src/refunds.controller.ts",
+            &format!(
+                r#"
+import {{ Body, Controller, Post }} from '@nestjs/common';
+import {{ OrderStatus, Prisma }} from '@prisma/client';
+import {{ PrismaService }} from './prisma.service.js';
+
+function parsePositiveDecimal(raw: unknown): Prisma.Decimal | null {{
+  if (typeof raw !== 'string' && typeof raw !== 'number') {{
+    return null;
+  }}
+  const value = new Prisma.Decimal(raw);
+  return value.gt(0) ? value : null;
+}}
+
+@Controller('refunds')
+export class RefundsController {{
+  constructor(private readonly prisma: PrismaService) {{}}
+
+  @Post('orders')
+  async createOrder(@Body() body: {{ accountId: string; externalId: string; amount: unknown }}) {{
+    const amount = parsePositiveDecimal(body.amount);
+    if (!amount) return null;
+    return this.prisma.order.create({{
+      data: {{
+        accountId: body.accountId,
+        externalId: body.externalId,
+        amount,
+        status: OrderStatus.APPROVED,
+      }},
+    }});
+  }}
+{methods}
+}}
+"#
+            ),
+        );
+
+        write(
+            root,
+            "src/app.module.ts",
+            r#"
+import { Module } from '@nestjs/common';
+import { PrismaService } from './prisma.service.js';
+import { RefundsController } from './refunds.controller.js';
+
+@Module({
+  controllers: [RefundsController],
+  providers: [PrismaService],
+})
+export class AppModule {}
+"#,
+        );
+
+        let report = anabasis::check_project(root, Checker::everystate(), None).expect("check");
+        let p = report
+            .promises
+            .iter()
+            .find(|p| p.promise == "refunds-capped-by-amount")
+            .expect("refunds-capped-by-amount");
+        assert_eq!(
+            p.verdict,
+            Verdict::Violated,
+            "[{label}] redundant-FK rule must NOT mask DTO/mutated-FK bug: {p:?}"
+        );
+    }
 }

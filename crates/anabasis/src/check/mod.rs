@@ -677,7 +677,34 @@ fn unscoped_slices(
         // A model over the budget keeps every process with a statement on
         // the entity, and reads every entity it could.
         let kept = match &model {
-            Ok(model) => kept(model),
+            Ok(model) => {
+                let mut indices = kept(model);
+                if promise.rewrites_related() {
+                    let children: BTreeSet<&str> = promise
+                        .related()
+                        .into_iter()
+                        .map(|r| r.entity.as_str())
+                        .collect();
+                    let extra = pool.as_processes().iter().enumerate().filter(|(_, p)| {
+                        any_op(&p.body, &|op| match op {
+                            Op::Write {
+                                entity: e,
+                                set,
+                                sets,
+                                ..
+                            } => {
+                                (e == &entity.name || children.contains(e.as_str()))
+                                    && (!set.is_empty() || !sets.is_empty())
+                            }
+                            _ => false,
+                        })
+                    });
+                    for (i, _) in extra {
+                        indices.insert(i);
+                    }
+                }
+                indices
+            }
             Err(_) => pool
                 .as_processes()
                 .iter()

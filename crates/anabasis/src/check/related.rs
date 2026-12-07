@@ -126,6 +126,7 @@ pub(crate) fn lower(
         parent: entity,
         numbers: &numbers,
         redundant_fks: &redundant_fks,
+        parent_binds: BTreeSet::new(),
         related: BTreeSet::new(),
         gone: BTreeSet::new(),
         renamed: BTreeMap::new(),
@@ -135,6 +136,8 @@ pub(crate) fn lower(
         .iter()
         .map(|p| {
             // Bind names are a process's own.
+            l.parent_binds.clear();
+            collect_parent_binds(&p.body, &entity.name, &mut l.parent_binds);
             l.gone.clear();
             l.renamed.clear();
             let mut p = p.clone();
@@ -219,6 +222,8 @@ struct Lowerer<'l, 'r> {
     /// `child_entity` provably satisfies `child.child_fk_field == parent.parent_col`
     /// whenever `child.link == parent.ref_field`.
     redundant_fks: &'l BTreeSet<(String, String, String)>,
+    /// Bind names of `Op::Read` / `Op::Create` on `parent` in the current process.
+    parent_binds: BTreeSet<String>,
     related: BTreeSet<Loc>,
     /// Binds of statements on related rows that left: a test of what they
     /// found is opaque.
@@ -865,7 +870,9 @@ impl Lowerer<'_, '_> {
             .find(|r| r.field == *link)
             .map_or("id", |r| r.references.as_str());
         let parent_root = match &parent {
-            Some(Val::Name(p)) => p.strip_suffix(&format!(".{ref_field}")),
+            Some(Val::Name(p)) => p
+                .strip_suffix(&format!(".{ref_field}"))
+                .filter(|root| self.parent_binds.contains(*root)),
             _ => None,
         };
         // The rest of the filter: status, enum fields, and provably-redundant
@@ -939,13 +946,43 @@ impl Lowerer<'_, '_> {
     }
 }
 
+/// Collects bind names of `Op::Read` and `Op::Create` targeting `parent_name`
+/// within a process body.
+fn collect_parent_binds(ops: &[Op], parent_name: &str, out: &mut BTreeSet<String>) {
+    for op in ops {
+        match op {
+            Op::Read { entity, bind, .. } if entity == parent_name => {
+                out.insert(bind.clone());
+            }
+            Op::Create {
+                entity,
+                bind: Some(bind),
+                ..
+            } if entity == parent_name => {
+                out.insert(bind.clone());
+            }
+            Op::If {
+                then, otherwise, ..
+            } => {
+                collect_parent_binds(then, parent_name, out);
+                collect_parent_binds(otherwise, parent_name, out);
+            }
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+                collect_parent_binds(body, parent_name, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Precomputes `(child_entity, child_fk_field, parent_col)` triples where every
 /// created row of `child_entity` provably satisfies
 /// `child.child_fk_field == parent.parent_col` whenever
 /// `child.link == parent.ref_field`, and neither side is ever mutated or
 /// havocked. Under these conditions an aggregate filter matching both
-/// `child.link == b.ref_field` and `child.child_fk_field == b.parent_col`
-/// selects the exact same rows as `child.link == b.ref_field` alone.
+/// `child.link == b.ref_field` and `child.child_fk_field == b.parent_col` (where
+/// `b` is a read/create bind of `parent`) selects the exact same rows as
+/// `child.link == b.ref_field` alone.
 fn compute_redundant_fks(
     ir: &super::model::IrRef<'_>,
     parent: &Entity,
@@ -960,11 +997,14 @@ fn compute_redundant_fks(
     let mut child_havoc_all: BTreeSet<String> = BTreeSet::new();
     let mut child_havoc_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut child_written_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut child_creates: BTreeMap<String, Vec<BTreeMap<String, Val>>> = BTreeMap::new();
+    type ChildCreates = BTreeMap<String, Vec<(usize, BTreeMap<String, Val>)>>;
+    let mut child_creates: ChildCreates = BTreeMap::new();
+    let mut proc_parent_binds: Vec<BTreeSet<String>> = Vec::with_capacity(ir.processes.len());
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
         ops: &[Op],
+        proc_idx: usize,
         parent_name: &str,
         parent_has_create: &mut bool,
         parent_havoc_all: &mut bool,
@@ -973,7 +1013,7 @@ fn compute_redundant_fks(
         child_havoc_all: &mut BTreeSet<String>,
         child_havoc_fields: &mut BTreeMap<String, BTreeSet<String>>,
         child_written_fields: &mut BTreeMap<String, BTreeSet<String>>,
-        child_creates: &mut BTreeMap<String, Vec<BTreeMap<String, Val>>>,
+        child_creates: &mut ChildCreates,
     ) {
         for op in ops {
             match op {
@@ -984,17 +1024,19 @@ fn compute_redundant_fks(
                         child_creates
                             .entry(entity.clone())
                             .or_default()
-                            .push(set.clone());
+                            .push((proc_idx, set.clone()));
                     }
                 }
-                Op::Write { entity, set, .. } => {
+                Op::Write {
+                    entity, set, sets, ..
+                } => {
                     if entity == parent_name {
                         parent_written_fields.extend(set.keys().cloned());
+                        parent_written_fields.extend(sets.iter().cloned());
                     } else {
-                        child_written_fields
-                            .entry(entity.clone())
-                            .or_default()
-                            .extend(set.keys().cloned());
+                        let written = child_written_fields.entry(entity.clone()).or_default();
+                        written.extend(set.keys().cloned());
+                        written.extend(sets.iter().cloned());
                     }
                 }
                 Op::Havoc { entity, fields, .. } => {
@@ -1022,6 +1064,7 @@ fn compute_redundant_fks(
                 } => {
                     walk(
                         then,
+                        proc_idx,
                         parent_name,
                         parent_has_create,
                         parent_havoc_all,
@@ -1034,6 +1077,7 @@ fn compute_redundant_fks(
                     );
                     walk(
                         otherwise,
+                        proc_idx,
                         parent_name,
                         parent_has_create,
                         parent_havoc_all,
@@ -1049,6 +1093,7 @@ fn compute_redundant_fks(
                 | Op::ForEach { body, .. }
                 | Op::Block { body, .. } => walk(
                     body,
+                    proc_idx,
                     parent_name,
                     parent_has_create,
                     parent_havoc_all,
@@ -1064,9 +1109,13 @@ fn compute_redundant_fks(
         }
     }
 
-    for proc in ir.processes.iter() {
+    for (proc_idx, proc) in ir.processes.iter().enumerate() {
+        let mut pbinds = BTreeSet::new();
+        collect_parent_binds(&proc.body, &parent.name, &mut pbinds);
+        proc_parent_binds.push(pbinds);
         walk(
             &proc.body,
+            proc_idx,
             &parent.name,
             &mut parent_has_create,
             &mut parent_havoc_all,
@@ -1081,6 +1130,11 @@ fn compute_redundant_fks(
     if !parent_has_create || parent_havoc_all {
         return out;
     }
+
+    let parent_tracks = |col: &str| {
+        parent.relations.iter().any(|r| r.field == col)
+            || parent.fields.iter().any(|f| f.name == col)
+    };
 
     let mut seen_children: BTreeSet<(&str, &str)> = BTreeSet::new();
     for n in numbers {
@@ -1110,12 +1164,18 @@ fn compute_redundant_fks(
             .iter()
             .find(|r| r.field == link)
             .map_or("id", |r| r.references.as_str());
+        if parent_havoc_fields.contains(ref_field) || parent_written_fields.contains(ref_field) {
+            continue;
+        }
         let link_suffix = format!(".{ref_field}");
 
         // Candidate child fields: every relation/field set on the first Create
-        // from the same root bind as `link`.
-        let first_root = match creates[0].get(link) {
-            Some(Val::Name(v)) => v.strip_suffix(&link_suffix),
+        // from the same parent read/create bind root as `link`.
+        let (first_proc, first_set) = &creates[0];
+        let first_root = match first_set.get(link) {
+            Some(Val::Name(v)) => v
+                .strip_suffix(&link_suffix)
+                .filter(|root| proc_parent_binds[*first_proc].contains(*root)),
             _ => None,
         };
         let Some(first_root) = first_root else {
@@ -1125,7 +1185,11 @@ fn compute_redundant_fks(
             continue;
         }
         let first_prefix = format!("{first_root}.");
-        let candidates: Vec<(String, String)> = creates[0]
+        let child_tracks = |col: &str| {
+            child.relations.iter().any(|r| r.field == col)
+                || child.fields.iter().any(|f| f.name == col)
+        };
+        let candidates: Vec<(String, String)> = first_set
             .iter()
             .filter(|(k, _)| k.as_str() != link)
             .filter_map(|(k, v)| match v {
@@ -1138,21 +1202,23 @@ fn compute_redundant_fks(
             .collect();
 
         for (child_fk, parent_col) in candidates {
-            if parent_havoc_fields.contains(&parent_col)
+            if !parent_tracks(&parent_col)
+                || !child_tracks(&child_fk)
+                || parent_havoc_fields.contains(&parent_col)
                 || parent_written_fields.contains(&parent_col)
                 || c_havoc.is_some_and(|fs| fs.contains(&child_fk))
                 || c_written.is_some_and(|fs| fs.contains(&child_fk))
             {
                 continue;
             }
-            let all_match = creates.iter().all(|set| {
+            let all_match = creates.iter().all(|(pidx, set)| {
                 let Some(Val::Name(link_val)) = set.get(link) else {
                     return false;
                 };
                 let Some(root) = link_val.strip_suffix(&link_suffix) else {
                     return false;
                 };
-                if root.is_empty() {
+                if root.is_empty() || !proc_parent_binds[*pidx].contains(root) {
                     return false;
                 }
                 matches!(
