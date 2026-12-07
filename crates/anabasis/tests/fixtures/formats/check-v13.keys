@@ -1,3 +1,8 @@
+.assumptions
+.assumptions[].at
+.assumptions[].origin
+.assumptions[].package
+.assumptions[].why
 .baseline
 .baseline.file
 .baseline.known

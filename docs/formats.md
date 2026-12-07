@@ -11,13 +11,13 @@ format; its value is the format's version.
 
 | Format | Printed by | Field | Version |
 |---|---|---|---|
-| IR | `anabasis extract` | `ir` | 18 |
-| check report | `anabasis check --format json` | `check` | 12 |
+| IR | `anabasis extract` | `ir` | 19 |
+| check report | `anabasis check --format json` | `check` | 13 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
 | watch line | `anabasis watch --format json`, one per check | `watch` | 4 |
 | mutate report | `anabasis mutate --format json` | `mutate` | 2 |
 
-The IR's fields and its history (v0 to v18) are in [`ir.md`](ir.md). A
+The IR's fields and its history (v0 to v19) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.
 `tests/formats.rs` (and `tests/mutate_format.rs` for `mutate`) runs the
 binary and checks each field against this table, so a bump that skips the
@@ -111,6 +111,16 @@ accepting one violation would hide deeper or sibling bugs in the same check).
 Closed sets whose values bump `check` when changed:
 
 - `refinements[].findings[].kind`: `"init"`, `"step"`, `"invariant"`, `"property"`.
+
+## Declared trust assumptions (`[trust]`)
+
+When `anabasis.toml` declares `[trust] packages = [...]`, both the IR (`ir` 19)
+and the check report (`check` 13) include a top-level `assumptions` array
+(omitted when empty). Each entry records `origin` (`"anabasis.toml [trust]"`),
+`package`, `at` (`file:line:column`), and `why`. In SARIF, each assumption is
+emitted as a `note` result under rule `assumption` along with a summary
+notification in `toolExecutionNotifications`, and the full `assumptions` array
+rides in `runs[0].properties.report`.
 
 ## The baseline of known findings
 

@@ -140,6 +140,8 @@ pub struct Config {
     pub scope: Option<toml::Value>,
     /// How the entry points are found, as `anabasis` reads it.
     pub entry_points: Option<toml::Value>,
+    /// External packages trusted under contract assumptions H1–H3.
+    pub trust: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]

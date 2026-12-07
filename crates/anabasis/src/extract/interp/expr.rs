@@ -303,6 +303,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if !self.summarizing.is_empty() {
                     self.summary_lost = true;
                 }
+                if let Expression::StringLiteral(s) = strip_parens(&imp.source)
+                    && s.value
+                        .as_str()
+                        .is_some_and(crate::config::is_secondary_db_driver)
+                {
+                    return Value::Reaching(Rc::new(Vec::new()));
+                }
                 Value::Unknown
             }
             _ => Value::Unknown,

@@ -1,0 +1,54 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`ship` and `cancel` read inside READ COMMITTED without a row lock and write by id alone; `events` from trusted package `rxjs` is assumed non-DB under `[trust]`, so the real concurrency race surfaces without opaque DI havoc."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 26
+snippet = "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 39
+snippet = "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });"
+transitions = ["DELIVERED -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+Neither `ship` nor `cancel` guards its update with a `where.status` filter or a row lock."""
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 26
+snippet = "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 39
+snippet = "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+Both `ship` and `cancel` check `order.status` before updating without holding a lock, so a concurrent write can invalidate the tested status before the update lands."""
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 26
+snippet = "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 39
+snippet = "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });"
+transitions = ["SHIPPED -> CANCELLED", "DELIVERED -> CANCELLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

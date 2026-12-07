@@ -1,0 +1,8 @@
+[entities.Order]
+terminal = ["SHIPPED", "CANCELLED"]
+
+[transactions]
+wrappers = ["runTransaction"]
+
+[trust]
+packages = ["ioredis"]

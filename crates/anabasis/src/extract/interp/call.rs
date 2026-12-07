@@ -38,12 +38,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     pub(crate) fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
         if self.pure > 0 {
+            if self.is_secondary_db_require(call) {
+                return Value::Reaching(Rc::new(Vec::new()));
+            }
             if !self.summarizing.is_empty() {
                 let callee_reaches = self.expr_reaches_db_in_ctx(&call.callee, false);
                 let args = self.eval_args(&call.arguments);
                 if callee_reaches || args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
                     return Value::Reaching(Rc::new(Vec::new()));
                 }
+            } else if matches!(self.eval(&call.callee), Value::Reaching(_)) {
+                return Value::Reaching(Rc::new(Vec::new()));
             }
             return Value::Unknown;
         }
@@ -244,7 +249,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
             "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here",
         );
     }
+    fn is_secondary_db_require(&self, call: &'a CallExpression<'a>) -> bool {
+        let callee = strip_parens(&call.callee);
+        self.is_global(callee, "require")
+            && call.arguments.len() == 1
+            && call.arguments[0]
+                .as_expression()
+                .map(strip_parens)
+                .is_some_and(|e| match e {
+                    Expression::StringLiteral(s) => s
+                        .value
+                        .as_str()
+                        .is_some_and(crate::config::is_secondary_db_driver),
+                    _ => false,
+                })
+    }
     pub(crate) fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+        if self.is_secondary_db_require(call) {
+            self.eval_args(&call.arguments);
+            return Value::Reaching(Rc::new(Vec::new()));
+        }
         let callee = strip_parens(&call.callee);
         if let Some(member) = callee.as_member_expression() {
             if let Some(prop) = prop_name(member) {

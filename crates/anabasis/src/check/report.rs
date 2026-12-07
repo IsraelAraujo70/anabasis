@@ -12,7 +12,7 @@ use super::model::{HAVOC_AT, Micro, Model, Outcome, StmtKind};
 use super::run::{Exploration, Found, Over, TraceState};
 use super::tla::EventKind;
 use super::value::Value;
-use crate::ir::{Entity, FoundBy, Loc, Trigger, Uncovered, UserPromise};
+use crate::ir::{Assumption, Entity, FoundBy, Loc, Trigger, Uncovered, UserPromise};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -77,7 +77,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -104,6 +104,10 @@ pub struct Report {
     /// About the run as a whole.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Declared trust assumptions (`[trust]` in `anabasis.toml`) relied upon
+    /// while extracting this project. Verdicts hold conditional on these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<Assumption>,
     /// Every entry point of the project, and what found it.
     pub entry_points: Vec<EntryPoint>,
     pub uncovered: Vec<Uncovered>,
@@ -2203,6 +2207,7 @@ pub fn render(report: &Report) -> String {
             c.one, c.several, c.havoc
         );
     }
+    render_assumptions(&mut out, &report.assumptions);
     render_uncovered(&mut out, &report.uncovered);
     if let Some(b) = &report.baseline {
         let _ = writeln!(
@@ -2218,6 +2223,27 @@ pub fn render(report: &Report) -> String {
         }
     }
     out
+}
+
+/// The `Assumptions` section of a text report, when non-empty.
+pub(crate) fn render_assumptions(out: &mut String, assumptions: &[Assumption]) {
+    if assumptions.is_empty() {
+        return;
+    }
+    let noun = if assumptions.len() == 1 {
+        "declared assumption"
+    } else {
+        "declared assumptions"
+    };
+    let _ = writeln!(
+        out,
+        "Assumptions (verdicts hold under {} {noun}):",
+        assumptions.len()
+    );
+    for a in assumptions {
+        let _ = writeln!(out, "  {}: {} ({})", a.at, a.why, a.origin);
+    }
+    out.push('\n');
 }
 
 /// The `Not covered` section of a text report, when non-empty.
@@ -2471,6 +2497,7 @@ mod tests {
             not_selected: Vec::new(),
             since: None,
             notes: Vec::new(),
+            assumptions: Vec::new(),
             entry_points: Vec::new(),
             uncovered: Vec::new(),
             calls: super::CallCounts::default(),

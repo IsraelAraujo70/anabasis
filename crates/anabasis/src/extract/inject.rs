@@ -114,6 +114,56 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 None => Value::Unknown,
             };
         }
+        let trusted = if !unread && !matches!(injection, Some(Injection::Unknown)) {
+            ty.and_then(|t| self.trusted_external_type_package(file, t))
+        } else {
+            None
+        };
+        let effective_token = token.clone().or_else(|| match injection {
+            Some(Injection::Named(e)) => self.token_of_through_barrels(file, e),
+            Some(Injection::ByType) => ty.and_then(|t| self.external_type_package_token(file, t)),
+            None if !field && !unread => ty.and_then(|t| self.external_type_package_token(file, t)),
+            _ => None,
+        });
+        if let Some((pkg, ty_name)) = trusted {
+            let at = self.p.loc(file, ty.expect("trusted implies ty").span.start);
+            if let Some(tok) = &effective_token {
+                match self.provided(tok, &class_token(into)) {
+                    Provided::Resolved(v) => {
+                        if let Some(reason) = self.value_contradicts_trust(&v) {
+                            self.trust_errors.push(format!(
+                                "{at}: `[trust]` package `{pkg}` (typed `{ty_name}`) contradicts DI graph: {reason}"
+                            ));
+                            return v;
+                        }
+                        self.record_trust_assumption(&pkg, &ty_name, at);
+                        return v;
+                    }
+                    Provided::Opaque(alts) => {
+                        if let Some(reason) = self.trust_contradiction(Some(tok), &alts) {
+                            self.trust_errors.push(format!(
+                                "{at}: `[trust]` package `{pkg}` (typed `{ty_name}`) contradicts DI graph: {reason}"
+                            ));
+                            return self.opaque_injection(file, ty, alts);
+                        }
+                        self.record_trust_assumption(&pkg, &ty_name, at);
+                        return Value::Unknown;
+                    }
+                    Provided::Fallback => {
+                        if let Some(reason) = self.trust_contradiction(Some(tok), &[]) {
+                            self.trust_errors.push(format!(
+                                "{at}: `[trust]` package `{pkg}` (typed `{ty_name}`) contradicts DI graph: {reason}"
+                            ));
+                            return self.opaque_injection(file, ty, Vec::new());
+                        }
+                        self.record_trust_assumption(&pkg, &ty_name, at);
+                        return Value::Unknown;
+                    }
+                }
+            }
+            self.record_trust_assumption(&pkg, &ty_name, at);
+            return Value::Unknown;
+        }
         if let Some(token) = token {
             match self.provided(&token, &class_token(into)) {
                 Provided::Resolved(v) => return v,
@@ -149,6 +199,372 @@ impl<'p, 'a> Extractor<'p, 'a> {
         } else {
             v
         }
+    }
+
+    /// Whether `ty` names a type imported from an external package listed in
+    /// `[trust].packages` in `anabasis.toml`. Returns `(package, type_name)`.
+    fn trusted_external_type_package(
+        &self,
+        file: FileId,
+        ty: &'a TSTypeAnnotation<'a>,
+    ) -> Option<(String, String)> {
+        if self.p.config.trust.packages.is_empty() {
+            return None;
+        }
+        self.ts_type_trusted_package(file, &ty.type_annotation)
+    }
+
+    fn ts_type_trusted_package(
+        &self,
+        file: FileId,
+        ty: &'a TSType<'a>,
+    ) -> Option<(String, String)> {
+        match ty {
+            TSType::TSParenthesizedType(p) => {
+                self.ts_type_trusted_package(file, &p.type_annotation)
+            }
+            TSType::TSUnionType(u) => {
+                let mut found: Option<(String, String)> = None;
+                for member in &u.types {
+                    if matches!(
+                        member,
+                        TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)
+                    ) {
+                        continue;
+                    }
+                    let cur = self.ts_type_trusted_package(file, member)?;
+                    if let Some(prev) = &found {
+                        if prev.0 != cur.0 {
+                            return None;
+                        }
+                    } else {
+                        found = Some(cur);
+                    }
+                }
+                found
+            }
+            TSType::TSTypeReference(tr) => {
+                let (id, ty_name) = match &tr.type_name {
+                    TSTypeName::IdentifierReference(id) => (id, id.name.as_str().to_owned()),
+                    TSTypeName::QualifiedName(qn) => {
+                        let TSTypeName::IdentifierReference(ns) = &qn.left else {
+                            return None;
+                        };
+                        (ns, format!("{}.{}", ns.name, qn.right.name))
+                    }
+                    _ => return None,
+                };
+                let sym = self.symbol_of(file, id)?;
+                let imp = self.p.files[file].imports.get(&sym)?;
+                if self.p.resolve(file, &imp.specifier).is_some() {
+                    return None;
+                }
+                let matched_pkg = self
+                    .p
+                    .config
+                    .trust
+                    .packages
+                    .iter()
+                    .find(|pkg| crate::config::package_matches(&imp.specifier, pkg))?;
+                Some((matched_pkg.clone(), ty_name))
+            }
+            _ => None,
+        }
+    }
+
+    /// Derives `Token::Package` for an external type annotation (e.g.
+    /// `private readonly cache: Redis` without `@Inject`), matching the token
+    /// recorded by `{ provide: Redis, ... }` in `@Module` providers.
+    fn external_type_package_token(
+        &self,
+        file: FileId,
+        ty: &'a TSTypeAnnotation<'a>,
+    ) -> Option<Token> {
+        self.ts_type_package_token(file, &ty.type_annotation)
+    }
+
+    fn ts_type_package_token(&self, file: FileId, ty: &'a TSType<'a>) -> Option<Token> {
+        match ty {
+            TSType::TSParenthesizedType(p) => self.ts_type_package_token(file, &p.type_annotation),
+            TSType::TSUnionType(u) => {
+                let mut found: Option<Token> = None;
+                for member in &u.types {
+                    if matches!(
+                        member,
+                        TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)
+                    ) {
+                        continue;
+                    }
+                    let cur = self.ts_type_package_token(file, member)?;
+                    if let Some(prev) = &found {
+                        if prev != &cur {
+                            return None;
+                        }
+                    } else {
+                        found = Some(cur);
+                    }
+                }
+                found
+            }
+            TSType::TSTypeReference(tr) => match &tr.type_name {
+                TSTypeName::IdentifierReference(id) => {
+                    let sym = self.symbol_of(file, id)?;
+                    let imp = self.p.files[file].imports.get(&sym)?;
+                    if self.p.resolve(file, &imp.specifier).is_some() {
+                        return None;
+                    }
+                    let name = match &imp.name {
+                        crate::project::ImportName::Named(n) => n.clone(),
+                        crate::project::ImportName::Default => "default".into(),
+                        crate::project::ImportName::Namespace => return None,
+                    };
+                    Some(Token::Package {
+                        specifier: imp.specifier.clone(),
+                        name,
+                    })
+                }
+                TSTypeName::QualifiedName(qn) => {
+                    let TSTypeName::IdentifierReference(ns) = &qn.left else {
+                        return None;
+                    };
+                    let sym = self.symbol_of(file, ns)?;
+                    let imp = self.p.files[file].imports.get(&sym)?;
+                    if self.p.resolve(file, &imp.specifier).is_some()
+                        || !matches!(imp.name, crate::project::ImportName::Namespace)
+                    {
+                        return None;
+                    }
+                    Some(Token::Package {
+                        specifier: imp.specifier.clone(),
+                        name: qn.right.name.as_str().to_owned(),
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn record_trust_assumption(&mut self, pkg: &str, ty_name: &str, at: crate::ir::Loc) {
+        self.assumptions.insert(crate::ir::Assumption {
+            origin: "anabasis.toml [trust]".to_owned(),
+            package: pkg.to_owned(),
+            at,
+            why: format!(
+                "injected `{ty_name}` from trusted package `{pkg}` is assumed not to write to tracked tables"
+            ),
+        });
+    }
+
+    /// Resolves `e` to a token, also following barrel `export * from` chains so
+    /// `[trust]` contradiction checks do not miss barrel-re-exported tokens.
+    fn token_of_through_barrels(&mut self, file: FileId, e: &'a Expression<'a>) -> Option<Token> {
+        if let Some(tok) = self.token_of(file, e) {
+            return Some(tok);
+        }
+        let Expression::Identifier(id) = strip_parens(e) else {
+            return None;
+        };
+        let (f, symbol) = self.declaration_through_barrels(file, id)?;
+        match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
+            AstKind::Class(_) => Some(Token::Class { file: f, symbol }),
+            _ => match self.module_value(f, symbol) {
+                super::value::Value::Str(s) => Some(Token::Name(s)),
+                super::value::Value::Class(c) => Some(class_token(c)),
+                _ if self.declares_unique_symbol(f, symbol) => {
+                    Some(Token::Constant { file: f, symbol })
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn value_contradicts_trust(&mut self, v: &Value<'a>) -> Option<String> {
+        match v {
+            Value::Db(_) | Value::Delegate(_, _) | Value::DbDynamic(_, _) => {
+                Some("resolves to a database client".to_owned())
+            }
+            Value::Instance(inst) => {
+                let name = inst
+                    .class
+                    .class
+                    .id
+                    .as_ref()
+                    .map_or("<anonymous>", |id| id.name.as_str());
+                Some(format!("resolves to project class `{name}`"))
+            }
+            Value::Class(c) => {
+                let name = c
+                    .class
+                    .id
+                    .as_ref()
+                    .map_or("<anonymous>", |id| id.name.as_str());
+                Some(format!("resolves to project class `{name}`"))
+            }
+            Value::Func(_) => Some("resolves to a project function".to_owned()),
+            Value::OneOf(vs) => vs.iter().find_map(|x| self.value_contradicts_trust(x)),
+            _ if self.value_reaches_db(v) => {
+                Some("resolves to a value that reaches the database".to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks whether any resolved alternative or visible `@Module` provider
+    /// binds `token` to a project class or database-reaching value.
+    fn trust_contradiction(&mut self, token: Option<&Token>, alts: &[Value<'a>]) -> Option<String> {
+        for alt in alts {
+            if let Some(reason) = self.value_contradicts_trust(alt) {
+                return Some(reason);
+            }
+        }
+        let tok = token?;
+        let graph = self.module_graph();
+        let mut seen = BTreeSet::new();
+        self.trust_token_contradiction(&graph, tok, &mut seen, 0)
+    }
+
+    fn trust_token_contradiction(
+        &mut self,
+        graph: &ModuleGraph<'a>,
+        tok: &Token,
+        seen: &mut BTreeSet<Token>,
+        depth: u32,
+    ) -> Option<String> {
+        if depth > MAX_DI_DEPTH || !seen.insert(tok.clone()) {
+            return None;
+        }
+        for module in &graph.modules {
+            for (ptok, provide) in &module.providers {
+                if ptok != tok {
+                    continue;
+                }
+                match provide {
+                    Provide::Class { file, symbol } => {
+                        let name = self.p.files[*file].semantic.scoping().symbol_name(*symbol);
+                        return Some(format!(
+                            "token is bound to project class `{name}` in module provider"
+                        ));
+                    }
+                    Provide::Existing(target) => {
+                        if let Token::Class { file, symbol } = target {
+                            let name = self.p.files[*file].semantic.scoping().symbol_name(*symbol);
+                            return Some(format!(
+                                "token aliases project class `{name}` via `useExisting`"
+                            ));
+                        }
+                        if let Some(reason) =
+                            self.trust_token_contradiction(graph, target, seen, depth + 1)
+                        {
+                            return Some(reason);
+                        }
+                    }
+                    Provide::Value { file, value } => {
+                        let v = self.eval_pure(*file, value);
+                        if let Some(reason) = self.value_contradicts_trust(&v) {
+                            return Some(format!("`useValue` provider {reason}"));
+                        }
+                        if let Some(reason) = self.expr_contradicts_trust(*file, value) {
+                            return Some(format!("`useValue` provider {reason}"));
+                        }
+                    }
+                    Provide::Factory {
+                        file,
+                        factory,
+                        inject,
+                    } => {
+                        for inj in inject {
+                            if let Token::Class {
+                                file: cf,
+                                symbol: cs,
+                            } = inj
+                                && let Some(cls) = self.class_of(*cf, *cs)
+                                && (self.extends_client(cls)
+                                    || self.class_reaches_db(cls, cls, true))
+                            {
+                                let name = self.p.files[*cf].semantic.scoping().symbol_name(*cs);
+                                return Some(format!(
+                                    "`useFactory` injects database-reaching class `{name}`"
+                                ));
+                            }
+                        }
+                        if let Some(reason) = self.expr_contradicts_trust(*file, factory) {
+                            return Some(format!("`useFactory` provider {reason}"));
+                        }
+                    }
+                    Provide::Unknown => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn expr_contradicts_trust(&mut self, file: FileId, expr: &'a Expression<'a>) -> Option<String> {
+        let frame = super::Frame {
+            file,
+            locals: HashMap::new(),
+            env: None,
+            this: Value::Unknown,
+            via: Rc::new(Vec::new()),
+            exit: 0,
+            returns: Vec::new(),
+            func: 0,
+            breakables: Vec::new(),
+            home: None,
+        };
+        self.frames.push(frame);
+        let reaches_db = self.expr_reaches_db(expr, false);
+        self.frames.pop();
+        if reaches_db {
+            return Some("reaches the database".to_owned());
+        }
+        if let Some(name) = self.expr_constructs_project_class(file, expr) {
+            return Some(format!("constructs project class `{name}`"));
+        }
+        None
+    }
+
+    fn expr_constructs_project_class(
+        &self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+    ) -> Option<String> {
+        struct NewFinder<'e, 'p, 'a> {
+            ex: &'e Extractor<'p, 'a>,
+            file: FileId,
+            found: Option<String>,
+        }
+        impl<'a> oxc_ast_visit::Visit<'a> for NewFinder<'_, '_, 'a> {
+            fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
+                if self.found.is_some() {
+                    return;
+                }
+                if let Expression::Identifier(id) = strip_parens(&it.callee)
+                    && let Some((df, ds)) = self.ex.declaration_through_barrels(self.file, id)
+                    && matches!(
+                        self.ex.p.files[df].semantic.symbol_declaration(ds).kind(),
+                        AstKind::Class(_)
+                    )
+                {
+                    self.found = Some(
+                        self.ex.p.files[df]
+                            .semantic
+                            .scoping()
+                            .symbol_name(ds)
+                            .to_owned(),
+                    );
+                    return;
+                }
+                oxc_ast_visit::walk::walk_new_expression(self, it);
+            }
+        }
+        let mut finder = NewFinder {
+            ex: self,
+            file,
+            found: None,
+        };
+        oxc_ast_visit::Visit::visit_expression(&mut finder, expr);
+        finder.found
     }
 
     /// Sound fallback when an explicit custom token or an opaque/over-budget

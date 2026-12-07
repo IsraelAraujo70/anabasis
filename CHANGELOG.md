@@ -7,6 +7,20 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Explicit soundness contract (H1–H3), package-level `[trust]`, `assumptions` reporting, and secondary database driver detection
+
+**Added**
+
+- Documented explicit soundness assumptions **H1** (single configured data-access client), **H2** (honest developer writing idiomatic TypeScript; out-of-model metaprogramming documented in `crates/anabasis/tests/fixtures/out-of-model-trust`), and **H3** (honest declared types under `[trust]`) in `README.md` and `docs/model.md`.
+- Added `[trust].packages` in `anabasis.toml` (`crates/anabasis/src/config.rs`, `crates/anabasis/src/extract/inject.rs`) to trust injected external-package types (e.g. `ioredis`, `@nestjs/microservices`) when the DI graph does not bind their token to a project class or database-reaching provider. Visible DI contradictions fail with an explicit configuration error (exit 2), callbacks touching the database still emit havoc + `uncovered`, and relied-on assumptions are surfaced in `assumptions` across IR, text/JSON reports, and SARIF (`assumption` rule, `level: "note"`).
+- Added secondary database driver detection (`pg`, `knex`, `typeorm`, `kysely`, `drizzle-orm`, `pg-boss`, `sequelize`, `mikro-orm`, etc.): imports/requires in loaded files emit `uncovered` (and calls through their bindings emit havoc), and listing them in `[trust].packages` is rejected as a configuration error.
+- Added clean-origin corpus case `corpus/cases/222-order-trusted-cache/` and integration tests in `crates/anabasis/tests/trust.rs`.
+
+**Formats**
+
+- `ir`: 18 -> 19 (added optional top-level `assumptions` array).
+- `check`: 12 -> 13 (added optional top-level `assumptions` array).
+
 ### `[project].exclude` monorepo filtering and real-world `no_dynamic_writes` ambient-wrapper support
 
 **Added**

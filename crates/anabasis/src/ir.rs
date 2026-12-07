@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +33,26 @@ pub struct Ir {
     /// Outside systems declared in `anabasis.promises.ts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<Provider>,
+    /// Declared trust assumptions (`[trust]` in `anabasis.toml`) relied upon
+    /// while extracting this IR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<Assumption>,
     pub uncovered: Vec<Uncovered>,
+}
+
+/// One declared assumption (e.g. a `[trust]` package dependency) that
+/// extraction relied on. Verdicts hold conditional on every listed assumption.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assumption {
+    /// Where the assumption came from (e.g. `anabasis.toml [trust]`).
+    pub origin: String,
+    /// The trusted package name (e.g. `ioredis`).
+    pub package: String,
+    /// Where in the project the assumption was applied.
+    pub at: Loc,
+    /// Human-readable description of what was assumed.
+    pub why: String,
 }
 
 /// An outside system (a payment gateway, a carrier, a queue) and what it did

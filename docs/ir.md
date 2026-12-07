@@ -1,4 +1,4 @@
-# IR, version 18
+# IR, version 19
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,17 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v18, and why
+
+Declared trust assumptions from `[trust]` in `anabasis.toml` are recorded
+structurally. This is an addition: every v18 IR is a v19 IR with the version
+changed.
+
+1. **`assumptions`** (array, absent when empty): lists every injected external
+   dependency resolved under `[trust].packages` (`origin`, `package`, `at`,
+   `why`), so downstream tools and reports surface the exact assumptions that
+   verdicts depend on.
 
 ## What changed from v17, and why
 
@@ -1181,7 +1192,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 18,
+  "ir": 19,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -1288,7 +1299,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 18,
+  "ir": 19,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

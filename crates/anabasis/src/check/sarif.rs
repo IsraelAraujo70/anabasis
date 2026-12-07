@@ -29,6 +29,8 @@ const NOT_COVERED: &str = "not-covered";
 /// status field or the promise, so code scanning shows it even when every
 /// promise holds.
 const CAVEAT: &str = "caveat";
+/// A declared `[trust]` assumption relied on while extracting the model.
+const ASSUMPTION: &str = "assumption";
 const HELP: &str =
     "https://github.com/IsraelAraujo70/anabasis/blob/main/corpus/README.md#the-promises";
 
@@ -142,6 +144,12 @@ pub fn render(report: &Report, root: &Root) -> Value {
         "id": CAVEAT,
         "name": CAVEAT,
         "shortDescription": { "text": "A limit on what a verdict covers, such as a row that may start in any state or a value that left the checked range." },
+        "defaultConfiguration": { "level": "note" },
+    }));
+    rules.push(json!({
+        "id": ASSUMPTION,
+        "name": ASSUMPTION,
+        "shortDescription": { "text": "A declared [trust] assumption that verdicts hold conditional on." },
         "defaultConfiguration": { "level": "note" },
     }));
     rules.push(json!({
@@ -392,6 +400,16 @@ pub fn render(report: &Report, root: &Root) -> Value {
         *n += 1;
         results[i]["partialFingerprints"][FINGERPRINT] = json!(format!("{name}:{n}"));
     }
+    for a in &report.assumptions {
+        results.push(json!({
+            "ruleId": ASSUMPTION,
+            "ruleIndex": index(ASSUMPTION),
+            "level": "note",
+            "message": { "text": format!("Assumed under {}: {}", a.origin, a.why) },
+            "locations": [location(root, &a.at, None)],
+            "properties": { "origin": a.origin, "package": a.package },
+        }));
+    }
     for u in &report.uncovered {
         results.push(json!({
             "ruleId": NOT_COVERED,
@@ -482,6 +500,17 @@ pub fn render(report: &Report, root: &Root) -> Value {
         notes.push(format!(
             "Unchanged{since}, not checked: {}",
             report.unchanged.join(", ")
+        ));
+    }
+    if !report.assumptions.is_empty() {
+        let noun = if report.assumptions.len() == 1 {
+            "declared assumption"
+        } else {
+            "declared assumptions"
+        };
+        notes.push(format!(
+            "Verdicts hold under {} {noun} from [trust].",
+            report.assumptions.len()
         ));
     }
     let notifications: Vec<Value> = notes

@@ -154,6 +154,7 @@ pub(crate) fn lower(
             transition_tables: ir.transition_tables.to_vec(),
             promises: vec![lowered_promise.clone()],
             providers: ir.providers.to_vec(),
+            assumptions: Vec::new(),
             uncovered: Vec::new(),
         },
         entity: lowered_entity,

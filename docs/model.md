@@ -8,6 +8,38 @@ module contains and why each rule keeps the contract:
 > The generated model contains every behaviour the code can have. It may
 > contain more, never fewer.
 
+## Assumptions behind the contract
+
+The soundness contract targets **honest developers writing idiomatic
+TypeScript**, explicitly scoped by three named hypotheses:
+
+- **H1 — Single data-access client.** Only the configured data-access client
+  (today: Prisma) writes to tracked database tables. Any loaded file importing
+  a secondary database driver (`pg`, `knex`, `typeorm`, `kysely`, `drizzle-orm`,
+  `pg-boss`, `sequelize`, `mikro-orm`, etc.) is surfaced in `uncovered` (and
+  calls through its imported bindings emit havoc); listing any secondary driver
+  in `[trust].packages` is rejected as a configuration error.
+- **H2 — Honest developer, idiomatic TypeScript.** Project code does not
+  install database-writing behaviour onto third-party library objects through
+  reflection, dynamic property walks, prototype mutation, or runtime shadowing
+  (e.g. `Object.keys`/`Object.values` aliasing into a `Map`, `Proxy` traps on
+  library objects, `accessor` shadowing a declared method, `extends Error`
+  metaprogramming, or prototype pollution). These constructs are explicitly out
+  of model and documented in the sibling fixture
+  `crates/anabasis/tests/fixtures/out-of-model-trust`.
+- **H3 — Honest declared types for `[trust]` packages.** When `anabasis.toml`
+  declares `[trust] packages = [...]`, an injected dependency whose declared
+  TypeScript type comes from a listed package and whose DI token is not bound
+  by the DI graph to any project class or database-reaching provider is trusted
+  not to write to tracked tables (`Value::Unknown`). Visible contradictions
+  (the token is bound to a project class, `useClass`, `useExisting` of a
+  project class, or a database-reaching `useValue`/`useFactory`) fail loudly
+  with a configuration error (exit 2). Callbacks registered on a trusted client
+  that touch the database (e.g. `cache.on('message', () => db.write())`) still
+  trigger havoc + `uncovered` through the standard argument capability rule.
+  Every trusted injection relied on during extraction is recorded in
+  `assumptions` across the IR, text/JSON report, and SARIF log.
+
 The code is in `crates/anabasis/src/check`: `model/` (IR to model: the
 model's types in `mod.rs`, then `compile.rs`, `proc.rs`, `specialize.rs`,
 `graph.rs`, `finish.rs` and `reduce.rs` in the order a process goes through them),

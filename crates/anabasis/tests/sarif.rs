@@ -326,6 +326,14 @@ fn complete(log: &Value, prefix: &str, name: &str) {
         });
         assert_eq!(r["level"], "warning", "{name}");
     }
+    for a in report["assumptions"].as_array().unwrap_or(&vec![]) {
+        let r = find("assumption", &a["at"], &|r| {
+            r["message"]["text"]
+                .as_str()
+                .is_some_and(|m| m.contains(a["why"].as_str().expect("why")))
+        });
+        assert_eq!(r["level"], "note", "{name}");
+    }
     let unexplained: Vec<&Value> = results
         .iter()
         .zip(&explained)

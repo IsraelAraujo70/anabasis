@@ -212,6 +212,12 @@ pub(crate) struct Extractor<'p, 'a> {
     /// For each schema model, its entity index if it is tracked.
     pub model_entity: Vec<Option<usize>>,
     pub uncovered: BTreeSet<Uncovered>,
+    /// Declared trust assumptions (`[trust]` in `anabasis.toml`) relied upon
+    /// during extraction.
+    pub assumptions: BTreeSet<ir::Assumption>,
+    /// Visible contradictions between `[trust]` in `anabasis.toml` and the
+    /// project's DI graph (surfaced as a configuration error, exit 2).
+    pub trust_errors: Vec<String>,
     /// Database call sites the interpreter went through: (file, span start).
     pub visited: HashSet<(FileId, u32)>,
     /// Export wrapper calls cleanly unwrapped by generic mode: (file, span start).
@@ -616,6 +622,15 @@ fn extract_once<'a>(
     ex.unused_deliveries()?;
     ex.untrust_claims(&mut processes);
     ex.report_unreached_sites();
+    ex.report_secondary_db_drivers();
+    if !ex.trust_errors.is_empty() {
+        ex.trust_errors.sort();
+        ex.trust_errors.dedup();
+        return Err(miette::miette!(
+            "contradiction in [trust] configuration:\n  - {}",
+            ex.trust_errors.join("\n  - ")
+        ));
+    }
     // After the processes: which ids no create sets is known only then.
     let entities = ex.entities_ir();
     let ir = Ir {
@@ -625,6 +640,7 @@ fn extract_once<'a>(
         transition_tables,
         promises: promises.promises.clone(),
         providers: promises.providers.clone(),
+        assumptions: ex.assumptions.into_iter().collect(),
         uncovered: ex.uncovered.into_iter().collect(),
     };
     Ok((ir, ex.wanted, ex.shared_db, ex.callees.counts()))
@@ -957,6 +973,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ents,
             model_entity,
             uncovered: BTreeSet::new(),
+            assumptions: BTreeSet::new(),
+            trust_errors: Vec::new(),
             visited: HashSet::new(),
             unwrapped_exports: HashSet::new(),
             unwrapped_export_args: HashSet::new(),
@@ -2120,6 +2138,87 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         if !self.ents.is_empty() {
             self.uncover(span, why);
+        }
+    }
+
+    /// Flags any loaded project file that imports a secondary database driver
+    /// (`pg`, `knex`, `typeorm`, `kysely`, `drizzle-orm`, `pg-boss`, etc.).
+    /// Under soundness assumption H1, writes outside the configured data-access
+    /// adapter are not modeled and must surface as `not covered`.
+    fn report_secondary_db_drivers(&mut self) {
+        let mut hits: Vec<(FileId, Span, String)> = Vec::new();
+        for (file, source) in self.p.files.iter().enumerate() {
+            for node in source.semantic.nodes().iter() {
+                match node.kind() {
+                    oxc_ast::AstKind::ImportDeclaration(imp) if imp.import_kind.is_value() => {
+                        if let Some(spec) = imp.source.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, imp.span, spec.to_owned()));
+                        }
+                    }
+                    oxc_ast::AstKind::TSImportEqualsDeclaration(ie)
+                        if ie.import_kind.is_value() =>
+                    {
+                        if let oxc_ast::ast::TSModuleReference::ExternalModuleReference(ext) =
+                            &ie.module_reference
+                            && let Some(spec) = ext.expression.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, ie.span, spec.to_owned()));
+                        }
+                    }
+                    oxc_ast::AstKind::CallExpression(call) => {
+                        if interp::strip_parens(&call.callee).is_specific_id("require")
+                            && let Some(oxc_ast::ast::Argument::StringLiteral(s)) =
+                                call.arguments.first()
+                            && let Some(spec) = s.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, call.span, spec.to_owned()));
+                        }
+                    }
+                    oxc_ast::AstKind::ExportAllDeclaration(exp) if exp.export_kind.is_value() => {
+                        if let Some(spec) = exp.source.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, exp.span, spec.to_owned()));
+                        }
+                    }
+                    oxc_ast::AstKind::ExportFromDeclaration(exp) if exp.export_kind.is_value() => {
+                        if let Some(spec) = exp.source.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, exp.span, spec.to_owned()));
+                        }
+                    }
+                    oxc_ast::AstKind::ImportExpression(imp) => {
+                        if let oxc_ast::ast::Expression::StringLiteral(s) =
+                            interp::strip_parens(&imp.source)
+                            && let Some(spec) = s.value.as_str()
+                            && self.p.resolve(file, spec).is_none()
+                            && crate::config::is_secondary_db_driver(spec)
+                        {
+                            hits.push((file, imp.span, spec.to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (file, span, spec) in hits {
+            let at = self.p.loc(file, span.start);
+            self.uncovered.insert(Uncovered::new(
+                at,
+                format!(
+                    "imports secondary database driver `{spec}`: writes through clients other than the configured data-access adapter are not modeled"
+                ),
+            ));
         }
     }
 
