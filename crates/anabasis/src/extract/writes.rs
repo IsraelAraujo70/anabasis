@@ -1335,7 +1335,7 @@ impl Finder<'_, '_, '_, '_> {
         if allow_return && is_direct_return_use(self.sem, cur, parent) {
             return true;
         }
-        // Passing an owned object into a `private` method on `this` (`this.recordAction(state, ...)`)
+        // Passing an owned object into a `private` method on `this` (`this.applyUpdate(state, ...)`)
         // keeps `path` owned if that private method's parameter never overwrites/escapes `path`.
         if depth < 6
             && let AstKind::CallExpression(call) = nodes.kind(parent)
@@ -3719,7 +3719,7 @@ fn symbol_global_may_be_tampered(p: &Project<'_>, file_eval: &[bool]) -> bool {
 /// spreads, or computed keys). Such a call cannot define a string property or
 /// install any getter/setter (even if `Object.prototype.get`/`set` were set,
 /// `ToPropertyDescriptor` throws on the conflicting own `value` property).
-fn is_safe_symbol_data_define_property<'a>(
+pub(crate) fn is_safe_symbol_data_define_property<'a>(
     p: &Project<'a>,
     file: FileId,
     sem: &Semantic<'a>,
@@ -3781,6 +3781,18 @@ fn is_symbol_literal_call(sem: &Semantic<'_>, expr: &Expression<'_>) -> bool {
         return c.arguments.len() == 1 && is_str_arg(&c.arguments[0]);
     }
     false
+}
+
+/// Whether `expr` is a proven `Symbol(...)` or `Symbol.for(...)` expression
+/// (directly or through an immutable same-file/imported `const` binding).
+pub(crate) fn is_safe_symbol_key_expr<'a>(
+    p: &Project<'a>,
+    file: FileId,
+    sem: &Semantic<'a>,
+    expr: &Expression<'a>,
+    symbol_tampered: bool,
+) -> bool {
+    !symbol_tampered && is_static_symbol_key(p, file, sem, expr, 0)
 }
 
 fn is_static_symbol_key<'a>(

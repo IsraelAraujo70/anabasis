@@ -7,6 +7,9 @@ use serde::Deserialize;
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Project source loading options (e.g. monorepo path exclusions).
+    #[serde(default)]
+    pub project: ProjectConfig,
     /// Per entity (Prisma model name).
     #[serde(default)]
     pub entities: BTreeMap<String, EntityConfig>,
@@ -243,6 +246,48 @@ pub struct BudgetConfig {
     /// The exit code of `check` when a model is over its budget and no
     /// promise is violated (default 3).
     pub exit: Option<u8>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    /// Glob patterns (relative to the project root, `/` separators, supporting
+    /// `*`, `**`, and `?`) of TypeScript source files to exclude from project
+    /// loading (for example, sibling apps or test helpers in a monorepo).
+    /// Imports from included files into excluded paths are treated as external.
+    #[serde(default, deserialize_with = "deserialize_excludes")]
+    pub exclude: Vec<String>,
+}
+
+fn deserialize_excludes<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    for pat in &raw {
+        if pat.is_empty() {
+            return Err(serde::de::Error::custom(
+                "[project].exclude must not contain an empty pattern",
+            ));
+        }
+        if pat.starts_with('/') || pat.contains('\\') {
+            return Err(serde::de::Error::custom(format!(
+                "[project].exclude pattern \"{pat}\" must be a relative path using '/' separators"
+            )));
+        }
+        if pat.split('/').any(|seg| seg == "..") {
+            return Err(serde::de::Error::custom(format!(
+                "[project].exclude pattern \"{pat}\" must not contain '..' segments"
+            )));
+        }
+        if !seen.insert(pat.as_str()) {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate pattern \"{pat}\" in [project].exclude"
+            )));
+        }
+    }
+    Ok(raw)
 }
 
 #[derive(Debug, Default, Deserialize)]

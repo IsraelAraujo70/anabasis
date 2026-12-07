@@ -83,7 +83,17 @@ fn check_all(
     }
     report.calls = calls;
     functions.annotate(&mut report);
+    add_project_exclude_note(&mut report, &config);
     Ok(report)
+}
+
+fn add_project_exclude_note(report: &mut check::Report, config: &config::Config) {
+    if !config.project.exclude.is_empty() {
+        report.notes.push(format!(
+            "project excludes source paths matching [project].exclude: {} (imports into excluded paths are treated as external)",
+            config.project.exclude.join(", ")
+        ));
+    }
 }
 
 /// Like [`check_project`], then rewrites the project's baseline so that it
@@ -173,6 +183,7 @@ pub fn check_entities(
         .collect();
     report.calls = calls;
     functions.annotate(&mut report);
+    add_project_exclude_note(&mut report, &config);
     if let Some(entries) = known_findings {
         baseline::apply(&mut report, &entries);
     }
@@ -268,6 +279,7 @@ pub fn check_changed(
     report.notes.extend(notes);
     report.calls = calls;
     functions.annotate(&mut report);
+    add_project_exclude_note(&mut report, &config);
     if let Some(entries) = known {
         baseline::apply(&mut report, &entries);
     }

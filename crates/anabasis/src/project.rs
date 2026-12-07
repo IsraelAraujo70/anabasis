@@ -166,16 +166,35 @@ impl<'a> Project<'a> {
             .filter_map(|out| schema_path.parent().map(|p| normalize(&p.join(out))))
             .collect();
         let mut paths = Vec::new();
-        collect_sources(&root, &skipped, &mut paths)?;
+        collect_sources(&root, &root, &skipped, &mut paths)?;
         let promises_path = root.join(crate::promises::FILE);
         // Neither the promises nor the instrumentation is application code.
         let trace_path = root.join(crate::conform::trace::FILE);
-        paths.retain(|p| *p != promises_path && *p != trace_path);
-        paths.sort();
+        paths.retain(|(_, p)| *p != promises_path && *p != trace_path);
+        if !config.project.exclude.is_empty() {
+            for pat in &config.project.exclude {
+                if !paths
+                    .iter()
+                    .any(|(logical_rel, _)| matches_path_glob(pat, logical_rel))
+                {
+                    return Err(miette!(
+                        "anabasis.toml: [project] exclude \"{pat}\" matches no source file"
+                    ));
+                }
+            }
+            paths.retain(|(logical_rel, _)| {
+                !config
+                    .project
+                    .exclude
+                    .iter()
+                    .any(|pat| matches_path_glob(pat, logical_rel))
+            });
+        }
+        paths.sort_by(|a, b| a.1.cmp(&b.1));
 
         let mut files = Vec::new();
         let mut by_path = HashMap::new();
-        for path in paths {
+        for (_, path) in paths {
             let rel = relative(&root, &path);
             let text = match replaced {
                 Some((file, text)) if file == rel => text.to_owned(),
@@ -536,7 +555,12 @@ fn collect_tsconfigs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn collect_sources(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) -> Result<(), Report> {
+fn collect_sources(
+    root: &Path,
+    dir: &Path,
+    skipped: &[PathBuf],
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), Report> {
     let entries = fs::read_dir(dir)
         .into_diagnostic()
         .wrap_err_with(|| format!("cannot list {}", dir.display()))?;
@@ -550,12 +574,62 @@ fn collect_sources(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) -> R
             if SKIPPED_DIRS.contains(&name) || skipped.contains(&normalize(&path)) {
                 continue;
             }
-            collect_sources(&path, skipped, out)?;
+            collect_sources(root, &path, skipped, out)?;
         } else if is_source(name) {
-            out.push(path.canonicalize().into_diagnostic()?);
+            let logical_rel = relative(root, &path);
+            out.push((logical_rel, path.canonicalize().into_diagnostic()?));
         }
     }
     Ok(())
+}
+
+/// Glob matcher for `/` relative paths supporting `*` (within one segment),
+/// `**` (zero or more segments), and `?` (one non-`/` char).
+pub(crate) fn matches_path_glob(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = path.split('/').collect();
+    fn seg_match(pat: &str, text: &str) -> bool {
+        let p: Vec<char> = pat.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star: Option<(usize, usize)> = None;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some((pi, ti));
+                pi += 1;
+            } else if let Some((sp, st)) = star {
+                pi = sp + 1;
+                ti = st + 1;
+                star = Some((sp, ti));
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+    fn rec(pat: &[&str], path: &[&str], memo: &mut HashMap<(usize, usize), bool>) -> bool {
+        let key = (pat.len(), path.len());
+        if let Some(&v) = memo.get(&key) {
+            return v;
+        }
+        let res = match (pat.first(), path.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => {
+                rec(&pat[1..], path, memo) || (!path.is_empty() && rec(pat, &path[1..], memo))
+            }
+            (Some(p), Some(t)) => seg_match(p, t) && rec(&pat[1..], &path[1..], memo),
+            _ => false,
+        };
+        memo.insert(key, res);
+        res
+    }
+    rec(&pat_segs, &path_segs, &mut HashMap::new())
 }
 
 /// The files a load of a project reads, for `watch`.
@@ -585,9 +659,14 @@ impl Inputs {
                 .filter_map(|out| schema_path.parent().map(|p| normalize(&p.join(out))))
                 .collect();
         }
+        let excludes = fs::read_to_string(root.join(CONFIG_PATH))
+            .ok()
+            .and_then(|text| config::parse(&text).ok())
+            .map(|c| c.project.exclude)
+            .unwrap_or_default();
         let mut out = vec![root.join(CONFIG_PATH)];
         collect_prisma_files(&root.join("prisma"), &mut out);
-        collect_inputs(root, &self.skipped, &mut out);
+        collect_inputs(root, root, &self.skipped, &excludes, &mut out);
         // Up to the repository's root, or the file system's when there is
         // none. Entries are told apart by name, so nothing else in those
         // directories is ever `stat`ed.
@@ -618,7 +697,13 @@ impl Inputs {
     }
 }
 
-fn collect_inputs(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) {
+fn collect_inputs(
+    root: &Path,
+    dir: &Path,
+    skipped: &[PathBuf],
+    excludes: &[String],
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -630,9 +715,14 @@ fn collect_inputs(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) {
             .unwrap_or_default();
         if path.is_dir() {
             if !SKIPPED_DIRS.contains(&name) && !skipped.contains(&normalize(&path)) {
-                collect_inputs(&path, skipped, out);
+                collect_inputs(root, &path, skipped, excludes, out);
             }
-        } else if is_source(name) || name.ends_with(".json") {
+        } else if is_source(name) {
+            let rel = relative(root, &path);
+            if !excludes.iter().any(|pat| matches_path_glob(pat, &rel)) {
+                out.push(path);
+            }
+        } else if name.ends_with(".json") {
             out.push(path);
         }
     }
