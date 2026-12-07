@@ -402,26 +402,33 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # Omit `registry-url` so setup-node does not write an `_authToken=${NODE_AUTH_TOKEN}`
+      # entry into `.npmrc`; npm >= 11.5.1 authenticates via GitHub OIDC trusted publishing.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-tarballs
           path: npm-dist
+      - name: Verify npm supports OIDC trusted publishing (>= 11.5.1)
+        run: |
+          npm_ver=$(npm --version)
+          echo "npm $npm_ver"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
+              console.error(`npm ${process.argv[1]} is older than 11.5.1 (required for OIDC trusted publishing)`);
+              process.exit(1);
+            }
+          ' "$npm_ver"
       # The platform packages first: `anabasis` names them, so they must exist
       # when it appears. A version already published is accepted only if it
       # is this tarball (same sha512 integrity), so a rerun after a partial
       # failure finishes the set and a package someone else published under
       # one of these names stops the release.
-      - name: The npm token is valid
+      - name: npm publish (OIDC trusted publishing)
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm whoami >/dev/null || { echo "NPM_TOKEN is not accepted by npm" >&2; exit 1; }
-      - name: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           for name in @israelaraujo70/anabasis-linux-x64 @israelaraujo70/anabasis-linux-arm64 @israelaraujo70/anabasis-darwin-x64 @israelaraujo70/anabasis-darwin-arm64 @israelaraujo70/anabasis-win32-x64 anabasis; do
