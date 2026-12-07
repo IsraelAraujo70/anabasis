@@ -187,10 +187,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             SelectCols::Other => false,
                         }
                     };
-                    let has_status = self.ents[entity]
-                        .status_field
-                        .as_deref()
-                        .is_some_and(&selects_field);
+                    let status_field_name = self.ents[entity].status_field.as_deref();
+                    let status_enum_mapped = status_field_name
+                        .and_then(|sf| model.fields.iter().find(|f| f.name == sf))
+                        .and_then(|f| self.p.schema.enum_def(&f.ty))
+                        .is_some_and(|e| e.has_mapped_values);
+                    let has_status =
+                        !status_enum_mapped && status_field_name.is_some_and(selects_field);
                     let nums: BTreeSet<String> = self.ents[entity]
                         .nums
                         .iter()

@@ -36,6 +36,9 @@ pub struct Schema {
 pub struct EnumDef {
     pub name: String,
     pub values: Vec<(String, Pos)>,
+    /// True if any enum member carries `@map(...)`, changing its raw database
+    /// string representation from its Prisma enum member name.
+    pub has_mapped_values: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +322,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                 "enum" => Block::Enum(EnumDef {
                     name: name.into(),
                     values: Vec::new(),
+                    has_mapped_values: false,
                 }),
                 "model" => Block::Model(ModelDef {
                     name: name.into(),
@@ -349,6 +353,9 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                     continue;
                 }
                 let name = first_word(trimmed);
+                if trimmed[name.len()..].contains("@map") {
+                    e.has_mapped_values = true;
+                }
                 e.values.push((name.into(), pos_of(raw, name, line_no)));
             }
             Block::Model(m) => {

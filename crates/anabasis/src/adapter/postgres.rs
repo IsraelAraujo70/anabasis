@@ -407,6 +407,16 @@ fn concat(tokens: &[Token]) -> Option<Vec<KeyItem>> {
     }
 }
 
+fn select_col_name(t: &Token) -> Option<String> {
+    match t {
+        // PostgreSQL folds unquoted identifiers to lowercase in returned row keys;
+        // double-quoted identifiers preserve exact case.
+        Token::Word(w) => Some(w.to_ascii_lowercase()),
+        Token::Quoted(q) => Some(q.clone()),
+        _ => None,
+    }
+}
+
 fn parse_select_cols(tokens: &[Token]) -> SelectCols {
     if tokens.is_empty() {
         return SelectCols::Other;
@@ -421,13 +431,13 @@ fn parse_select_cols(tokens: &[Token]) -> SelectCols {
     for part in tokens.split(|t| *t == Token::Punct(',')) {
         match part {
             [col] => {
-                let Some(name) = ident(col) else {
+                let Some(name) = select_col_name(col) else {
                     return SelectCols::Other;
                 };
                 cols.push(name);
             }
             [_, Token::Punct('.'), col] => {
-                let Some(name) = ident(col) else {
+                let Some(name) = select_col_name(col) else {
                     return SelectCols::Other;
                 };
                 cols.push(name);
@@ -442,15 +452,15 @@ fn parse_select_cols(tokens: &[Token]) -> SelectCols {
     }
 }
 
-/// Strips an optional scalar type-cast suffix (`::uuid`, `::text`, `::int`,
-/// `::int4`, `::int8`, `::bigint`, `::varchar`) from a single parameter token
-/// slice `[Param(n), ...]` and returns `Some(n)` if it matches.
+/// Strips an optional string/UUID scalar type-cast suffix (`::uuid`, `::text`,
+/// `::varchar`) from a single parameter token slice `[Param(n), ...]` and
+/// returns `Some(n)` if it matches. Integer casts (`::int*`) are excluded
+/// because PostgreSQL rounds non-integer inputs.
 fn param_with_optional_cast(tokens: &[Token]) -> Option<usize> {
     let is_safe_cast_type = |t: &Token| match t {
-        Token::Word(w) | Token::Quoted(w) => matches!(
-            w.to_ascii_lowercase().as_str(),
-            "uuid" | "text" | "varchar" | "int" | "int4" | "int8" | "integer" | "bigint"
-        ),
+        Token::Word(w) | Token::Quoted(w) => {
+            matches!(w.to_ascii_lowercase().as_str(), "uuid" | "text" | "varchar")
+        }
         _ => false,
     };
     match tokens {

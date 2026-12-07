@@ -303,6 +303,85 @@ fn query_raw_for_update_uuid_cast_and_row_binding() {
         !mapped_conds.iter().any(|c| c.contains("total")),
         "@map-renamed raw column must NOT produce a concrete guard on `total`: {mapped_conds:?}"
     );
+
+    // Soundness 5: PostgreSQL folds unquoted column identifiers to lowercase in
+    // returned row keys (`SELECT paidAmount` returns `paidamount`, NOT `paidAmount`).
+    let unquoted_mixed = ir_after("row-lock-unquoted-mixed-case", |root| {
+        enable_regime2(root);
+        edit(
+            &root.join("prisma/schema.prisma"),
+            "  total     Int",
+            "  total      Int\n  paidAmount Int         @default(0)",
+        );
+        edit(
+            &root.join("src/orders/orders.service.ts"),
+            r#"  ship(id: string) {
+    return this.db.runTransaction(async () => {
+      const { count } = await this.orders.markShipped(id);
+      if (count === 0) throw new ConflictException(`order ${id} is not PAID`);
+      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'shipped'));
+    });
+  }"#,
+            r#"  ship(id: string) {
+    return this.db.runTransaction(async (tx) => {
+      const [locked] = await tx.$queryRaw<{ paidAmount: number }[]>`
+        SELECT paidAmount FROM "Order" WHERE "id" = ${id}::uuid FOR UPDATE
+      `;
+      if (locked && Number(locked.paidAmount) <= 0) throw new ConflictException('unpaid');
+      await this.orders.markShipped(id);
+    });
+  }"#,
+        );
+    });
+    let mut mixed_ifs = Vec::new();
+    for op in process_body(&unquoted_mixed, "OrdersController.ship") {
+        collect_ops(op, "if", &mut mixed_ifs);
+    }
+    let mixed_conds: Vec<String> = mixed_ifs.iter().map(|i| i["cond"].to_string()).collect();
+    assert!(
+        !mixed_conds.iter().any(|c| c.contains("paidAmount")),
+        "unquoted mixed-case raw column must NOT bind `paidAmount`: {mixed_conds:?}"
+    );
+
+    // Soundness 6: enum member `@map(...)` changes the raw database string, so
+    // raw `SELECT ... FOR UPDATE` must NOT bind `has_status` when the status
+    // enum has mapped values.
+    let mapped_enum = ir_after("row-lock-mapped-enum-value", |root| {
+        enable_regime2(root);
+        edit(
+            &root.join("prisma/schema.prisma"),
+            "  SHIPPED",
+            "  SHIPPED @map(\"shipped\")",
+        );
+        edit(
+            &root.join("src/orders/orders.service.ts"),
+            r#"  ship(id: string) {
+    return this.db.runTransaction(async () => {
+      const { count } = await this.orders.markShipped(id);
+      if (count === 0) throw new ConflictException(`order ${id} is not PAID`);
+      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'shipped'));
+    });
+  }"#,
+            r#"  ship(id: string) {
+    return this.db.runTransaction(async (tx) => {
+      const [locked] = await tx.$queryRaw<{ status: string }[]>`
+        SELECT status FROM "Order" WHERE "id" = ${id}::uuid FOR UPDATE
+      `;
+      if (locked && locked.status === 'SHIPPED') throw new ConflictException('already shipped');
+      await this.orders.markShipped(id);
+    });
+  }"#,
+        );
+    });
+    let mut enum_ifs = Vec::new();
+    for op in process_body(&mapped_enum, "OrdersController.ship") {
+        collect_ops(op, "if", &mut enum_ifs);
+    }
+    let enum_conds: Vec<String> = enum_ifs.iter().map(|i| i["cond"].to_string()).collect();
+    assert!(
+        !enum_conds.iter().any(|c| c.contains("SHIPPED")),
+        "@map enum value must NOT produce a concrete raw status guard: {enum_conds:?}"
+    );
 }
 
 /// `Number(x)` preserves tracked numeric fields, while passing a DB-reaching

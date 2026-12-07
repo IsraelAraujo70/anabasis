@@ -292,7 +292,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         // `Number(x)`: preserve tracked numeric/Decimal row fields and numeric
-        // literals (`Number(wallet.available) < 0`, `Number(wallet.available) < required`)
+        // literals (`Number(order.total) < 0`, `Number(order.total) < required`)
         // when `Number` and object/Decimal prototypes are untouched and the
         // argument cannot carry DB-reaching coercion hooks (`valueOf`/`toPrimitive`),
         // while `Number(t)` / `String(t)` of a time becomes an opaque time.

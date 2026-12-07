@@ -2539,78 +2539,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                                         }
                                                     }
                                                     Expression::CallExpression(get_req_call) => {
-                                                        // NestJS guard/interceptor pattern:
-                                                        // `const req = context.switchToHttp().getRequest(); req.user = ...`
-                                                        // Safe even under TS type erasure when nothing in the
-                                                        // project defines or writes `switchToHttp`/`getRequest`
-                                                        // and `context` is typed as `@nestjs/common`'s
-                                                        // `ExecutionContext`: `tx`/PrismaClient has no such
-                                                        // method and no project object can forge it.
-                                                        !self.writes.defines_method("switchToHttp")
-                                                            && !self
-                                                                .writes
-                                                                .defines_method("getRequest")
-                                                            && !self
-                                                                .writes
-                                                                .writes_prop_or_accessor_static(
-                                                                    "switchToHttp",
-                                                                )
-                                                            && !self
-                                                                .writes
-                                                                .writes_prop_or_accessor_static(
-                                                                    "getRequest",
-                                                                )
-                                                            && get_req_call.arguments.is_empty()
-                                                            && strip_parens(&get_req_call.callee)
-                                                                .as_member_expression()
-                                                                .is_some_and(|gm| {
-                                                                    gm.static_property_name()
-                                                                        .and_then(|n| n.as_str())
-                                                                        == Some("getRequest")
-                                                                        && matches!(
-                                                                            strip_parens(gm.object()),
-                                                                            Expression::CallExpression(sw_call)
-                                                                                if sw_call.arguments.is_empty()
-                                                                                    && strip_parens(&sw_call.callee)
-                                                                                        .as_member_expression()
-                                                                                        .is_some_and(|sm| {
-                                                                                            sm.static_property_name()
-                                                                                                .and_then(|n| n.as_str())
-                                                                                                == Some("switchToHttp")
-                                                                                                && matches!(
-                                                                                                    strip_parens(sm.object()),
-                                                                                                    Expression::Identifier(ctx_id)
-                                                                                                        if ctx_id
-                                                                                                            .reference_id
-                                                                                                            .get()
-                                                                                                            .and_then(|r| sem.scoping().get_reference(r).symbol_id())
-                                                                                                            .is_some_and(|csym| {
-                                                                                                                !sem.scoping().symbol_is_mutated(csym)
-                                                                                                                    && matches!(
-                                                                                                                        sem.symbol_declaration(csym).kind(),
-                                                                                                                        AstKind::FormalParameter(fp)
-                                                                                                                            if fp.type_annotation.as_deref().is_some_and(|ta| {
-                                                                                                                                matches!(
-                                                                                                                                    &ta.type_annotation,
-                                                                                                                                    TSType::TSTypeReference(tr)
-                                                                                                                                        if matches!(
-                                                                                                                                            &tr.type_name,
-                                                                                                                                            TSTypeName::IdentifierReference(tid)
-                                                                                                                                                if self.symbol_of(file, tid)
-                                                                                                                                                    .and_then(|ts| self.p.files[file].imports.get(&ts))
-                                                                                                                                                    .is_some_and(|imp| {
-                                                                                                                                                        imp.specifier == "@nestjs/common"
-                                                                                                                                                            && matches!(&imp.name, crate::project::ImportName::Named(n) if n == "ExecutionContext")
-                                                                                                                                                    })
-                                                                                                                                        )
-                                                                                                                                )
-                                                                                                                            })
-                                                                                                                    )
-                                                                                                            })
-                                                                                                )
-                                                                                        })
-                                                                        )
-                                                                })
+                                                        self.is_execution_context_get_request(
+                                                            file,
+                                                            get_req_call,
+                                                        )
                                                     }
                                                     _ => false,
                                                 }
@@ -2693,6 +2625,76 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         true
+    }
+
+    /// NestJS guard/interceptor pattern:
+    /// `const req = context.switchToHttp().getRequest(); req.user = ...`
+    /// Safe even under TS type erasure when nothing in the project defines or
+    /// writes `switchToHttp`/`getRequest` and `context` is an unmutated
+    /// parameter typed as `@nestjs/common`'s `ExecutionContext`.
+    fn is_execution_context_get_request(
+        &self,
+        file: FileId,
+        get_req_call: &oxc_ast::ast::CallExpression<'a>,
+    ) -> bool {
+        if self.writes.defines_method("switchToHttp")
+            || self.writes.defines_method("getRequest")
+            || self.writes.writes_prop_or_accessor_static("switchToHttp")
+            || self.writes.writes_prop_or_accessor_static("getRequest")
+            || !get_req_call.arguments.is_empty()
+        {
+            return false;
+        }
+        let Some(gm) = strip_parens(&get_req_call.callee).as_member_expression() else {
+            return false;
+        };
+        if gm.static_property_name().and_then(|n| n.as_str()) != Some("getRequest") {
+            return false;
+        }
+        let Expression::CallExpression(sw_call) = strip_parens(gm.object()) else {
+            return false;
+        };
+        if !sw_call.arguments.is_empty() {
+            return false;
+        }
+        let Some(sm) = strip_parens(&sw_call.callee).as_member_expression() else {
+            return false;
+        };
+        if sm.static_property_name().and_then(|n| n.as_str()) != Some("switchToHttp") {
+            return false;
+        }
+        let Expression::Identifier(ctx_id) = strip_parens(sm.object()) else {
+            return false;
+        };
+        let sem = &self.p.files[file].semantic;
+        let Some(csym) = ctx_id
+            .reference_id
+            .get()
+            .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        if sem.scoping().symbol_is_mutated(csym) {
+            return false;
+        }
+        let AstKind::FormalParameter(fp) = sem.symbol_declaration(csym).kind() else {
+            return false;
+        };
+        let Some(ta) = fp.type_annotation.as_deref() else {
+            return false;
+        };
+        let TSType::TSTypeReference(tr) = &ta.type_annotation else {
+            return false;
+        };
+        let TSTypeName::IdentifierReference(tid) = &tr.type_name else {
+            return false;
+        };
+        self.symbol_of(file, tid)
+            .and_then(|ts| self.p.files[file].imports.get(&ts))
+            .is_some_and(|imp| {
+                imp.specifier == "@nestjs/common"
+                    && matches!(&imp.name, crate::project::ImportName::Named(n) if n == "ExecutionContext")
+            })
     }
 
     fn is_nestjs_core_import(
