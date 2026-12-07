@@ -298,6 +298,10 @@ pub(crate) struct Extractor<'p, 'a> {
     pub ambient_pending: Option<(Rc<value::Func<'a>>, bool)>,
     /// The depth of the frame that runs that wrapper's body.
     pub ambient_body_depth: Option<usize>,
+    /// Nesting depth of active `after_commit_run` executions (allows at most one
+    /// outer after-commit replay of pre-hook stack frames without disabling
+    /// recursion detection on truly recursive `afterCommit` hooks).
+    pub after_commit_depth: u32,
     /// The store of the ambient wrapper whose body is being inlined.
     pub ambient_store: Option<interp::AmbientStore>,
     /// The store of the open ambient transaction, with its id: inside it,
@@ -997,6 +1001,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ambient: None,
             ambient_pending: None,
             ambient_body_depth: None,
+            after_commit_depth: 0,
             ambient_store: None,
             ambient_ctx: None,
             ambient_static_audit_cache: HashMap::new(),
@@ -1669,6 +1674,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ambient = None;
         self.ambient_pending = None;
         self.ambient_body_depth = None;
+        self.after_commit_depth = 0;
         self.ambient_store = None;
         self.ambient_ctx = None;
         self.ambient_opened = None;

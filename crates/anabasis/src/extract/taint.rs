@@ -140,7 +140,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 implementations
                     .into_iter()
-                    .any(|c| self.class_reaches_db_or_class(c, c, false))
+                    .any(|c| self.class_reaches_db_or_class(c, c, true))
             }
             Value::Func(f) => {
                 let ptr = Rc::as_ptr(f) as usize;
@@ -554,7 +554,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         implementations
             .into_iter()
-            .any(|c| self.class_reaches_db(c, c, false))
+            .any(|c| self.class_reaches_db(c, c, true))
     }
 
     /// The database calls of every implementation sit behind the `havoc` of
@@ -1282,7 +1282,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fields: None,
             container,
         }));
-        if let Some(ctor) = super::interp::constructor(class) {
+        if container && let Some(ctor) = super::interp::constructor(class) {
             for param in &ctor.params.items {
                 if param.type_annotation.is_some() || !param.decorators.is_empty() {
                     let v = self.injected(
@@ -1290,7 +1290,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         &param.decorators,
                         param.type_annotation.as_deref(),
                         class,
-                        container.then_some(into),
+                        Some(into),
                         false,
                     );
                     let reaches = if include_classes {
@@ -1307,13 +1307,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for element in &class.class.body.body {
             match element {
                 ClassElement::PropertyDefinition(p) => {
-                    if let Some(ty) = &p.type_annotation {
+                    if container && let Some(ty) = &p.type_annotation {
                         let v = self.injected(
                             class.file,
                             &p.decorators,
                             Some(ty),
                             class,
-                            container.then_some(into),
+                            Some(into),
                             true,
                         );
                         let reaches = if include_classes {
@@ -1934,6 +1934,37 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         }
     }
 
+    fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
+        if self.done() {
+            return;
+        }
+        // Writing `this.<prop> = rhs` on a concrete class instance does not
+        // read `this.<prop>`; only a matching setter or `rhs` can reach the DB.
+        if it.operator == oxc_ast::ast::AssignmentOperator::Assign
+            && let Some(oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(s)) =
+                it.left.as_simple_assignment_target()
+            && matches!(s.object, Expression::ThisExpression(_))
+        {
+            let this = self.ex.frame().this.clone();
+            if matches!(this, Value::Instance(_)) {
+                let prop = s.property.name.as_str();
+                if self.ex.writes.accessor(prop)
+                    && self.ex.class_db_accessor(
+                        &this,
+                        Some(prop),
+                        oxc_ast::ast::MethodDefinitionKind::Set,
+                        self.mark,
+                    )
+                {
+                    self.found = true;
+                }
+                self.visit_expression(&it.right);
+                return;
+            }
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         if self.done() {
             return;
@@ -1957,7 +1988,10 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         }
         if it.property.name.as_str() == "name"
             && !self.ex.writes.accessor("name")
-            && !self.ex.prop_db_written("name")
+            && (!self.ex.prop_db_written("name")
+                || (!self.ex.writes.writes_prop_or_field_static("name")
+                    && !self.ex.writes.writes_dynamic()
+                    && !self.ex.writes.symbol_tampered))
             && let Expression::Identifier(id) = super::interp::strip_parens(&it.object)
             && let Value::Class(class) = self.ex.lookup(id)
             && !self.ex.class_has_static_member(class, "name")

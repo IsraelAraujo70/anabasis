@@ -198,6 +198,59 @@ impl<'p, 'a> Extractor<'p, 'a> {
         })
     }
 
+    /// Whether `class` is a verified `AsyncLocalStorage` ambient store helper
+    /// class whose static method `key` is untouched by static/dynamic writes
+    /// (allowing `TxContext.hasTransaction()` / `getStore()` to resolve
+    /// cleanly even outside an active transaction, e.g. in `afterCommit` hooks).
+    pub(super) fn is_verified_ambient_store_class_method(
+        &mut self,
+        class: ClassRef<'a>,
+        key: &str,
+    ) -> bool {
+        if self.p.config.transactions.ambient.is_empty()
+            || self.ambient_pending.is_some()
+            || self.pure > 0
+            || self.writes.symbol_tampered
+            || self.writes.writes_dynamic()
+            || self.writes.writes_prop_or_field_static(key)
+            || self.writes.accessor(key)
+        {
+            return false;
+        }
+        let Some(class_sym) = class.class.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+            return false;
+        };
+        let Some(field) = self.find_store_field_name(class.file, class.class) else {
+            return false;
+        };
+        let Some(info) = self.classify_store_class(class.file, class_sym, class.class, &field)
+        else {
+            return false;
+        };
+        if matches!(info.helpers.get(key), Some(StoreHelperKind::Run { .. })) {
+            return false;
+        }
+        let owner = (class.file, class_sym);
+        for i in 0..self.classes.all.len() {
+            let c = self.classes.all[i];
+            let name_matches = c.class.id.as_ref().is_some_and(|id| {
+                self.p
+                    .config
+                    .transactions
+                    .ambient
+                    .iter()
+                    .any(|a| a == id.name.as_str())
+            });
+            if name_matches
+                && self.extends_client(c)
+                && self.proxy_store_is_sound(owner, Some(&field), Some(&info), c)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether `class` is the helper class holding the active ambient
     /// transaction's verified `AsyncLocalStorage` store (already audited via
     /// `module_references` as unmutated and unescaped).
@@ -538,8 +591,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Some(Value::Db(Handle::Tx(*tx_id)));
         }
         if self.ambient.is_none()
-            && self.txs.is_empty()
-            && self.summarizing.is_empty()
+            && self.ambient_ctx.is_none()
+            && self.ambient_pending.is_none()
             && self.pure == 0
             && !self.p.config.transactions.ambient.is_empty()
         {
@@ -1518,8 +1571,83 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// What `<store>.getStore()` (or `<TxContext>.getStore()`) returns here:
     /// inside the ambient transaction whose wrapper keeps its context in
     /// `<store>`, that context; `None` elsewhere (an unknown call, as before).
-    pub(super) fn ambient_context(&self, receiver: &Expression<'a>) -> Option<Value<'a>> {
-        let (store, tx) = self.ambient_ctx.as_ref()?;
+    pub(super) fn ambient_context(&mut self, receiver: &Expression<'a>) -> Option<Value<'a>> {
+        let Some((store, tx)) = self.ambient_ctx.clone() else {
+            // Outside every ambient transaction (e.g. direct call, inside an
+            // `afterCommit` hook, or inside a detached `void` summary started
+            // outside any transaction), `getStore()` on a verified
+            // `AsyncLocalStorage` store helper class is guaranteed to return
+            // `undefined` (since `proxy_store_is_sound` proves no `enterWith`
+            // or external `.run`).
+            if self.ambient.is_none()
+                && self.ambient_pending.is_none()
+                && self.pure == 0
+                && !self.p.config.transactions.ambient.is_empty()
+                && !self.writes.symbol_tampered
+                && !self.writes.writes_dynamic()
+                && !self.writes.writes_prop_or_accessor_static("getStore")
+                && !self.writes.writes_prop_or_accessor_static("run")
+                && self.audit_runtime_base_imports()
+            {
+                let (owner, req_field) = match strip_parens(receiver) {
+                    Expression::Identifier(id) => {
+                        (self.declaration_through_barrels(self.file(), id)?, None)
+                    }
+                    Expression::ThisExpression(_) => match &self.frame().this {
+                        Value::Class(c) => ((c.file, c.class.id.as_ref()?.symbol_id.get()?), None),
+                        _ => return None,
+                    },
+                    Expression::StaticMemberExpression(m) => {
+                        let owner = match strip_parens(&m.object) {
+                            Expression::Identifier(id) => {
+                                self.declaration_through_barrels(self.file(), id)?
+                            }
+                            Expression::ThisExpression(_) => match &self.frame().this {
+                                Value::Class(c) => (c.file, c.class.id.as_ref()?.symbol_id.get()?),
+                                _ => return None,
+                            },
+                            _ => return None,
+                        };
+                        (owner, Some(m.property.name.as_str()))
+                    }
+                    _ => return None,
+                };
+                let class_node = class_decl(&self.p.files[owner.0].semantic, owner.1)?;
+                let field = self.find_store_field_name(owner.0, class_node)?;
+                if let Some(rf) = req_field
+                    && rf != field
+                {
+                    return None;
+                }
+                let info = self.classify_store_class(owner.0, owner.1, class_node, &field)?;
+                if req_field.is_none()
+                    && !matches!(
+                        info.helpers.get("getStore"),
+                        Some(StoreHelperKind::GetStore)
+                    )
+                {
+                    return None;
+                }
+                for i in 0..self.classes.all.len() {
+                    let c = self.classes.all[i];
+                    let name_matches = c.class.id.as_ref().is_some_and(|id| {
+                        self.p
+                            .config
+                            .transactions
+                            .ambient
+                            .iter()
+                            .any(|a| a == id.name.as_str())
+                    });
+                    if name_matches
+                        && self.extends_client(c)
+                        && self.proxy_store_is_sound(owner, Some(&field), Some(&info), c)
+                    {
+                        return Some(Value::Undefined);
+                    }
+                }
+            }
+            return None;
+        };
         let matched = match strip_parens(receiver) {
             Expression::Identifier(id) => {
                 let owner = self.declaration_through_barrels(self.file(), id)?;
@@ -1569,8 +1697,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return None;
         }
         Some(match &store.client_key {
-            None => Value::Db(Handle::Tx(*tx)),
-            Some(_) => Value::AmbientCtx(*tx),
+            None => Value::Db(Handle::Tx(tx)),
+            Some(_) => Value::AmbientCtx(tx),
         })
     }
 
@@ -1887,9 +2015,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_body_depth.take(),
             std::mem::take(&mut self.txs),
         );
+        // After-commit hooks execute AFTER the transaction callback (and every
+        // enclosing helper that queued the hook) has returned, so on the
+        // outermost `after_commit_run` (`after_commit_depth == 0`) pre-hook
+        // stack frames are no longer active calls for recursion detection
+        // (while remaining on `self.frames` for lexical closure reads). Nested
+        // `after_commit_run` calls keep `f.func` intact so truly recursive
+        // after-commit hooks (e.g. `ship` queuing `afterCommit(() => this.ship())`)
+        // hit the normal recursion guard instead of overflowing the stack.
+        let saved_funcs: Option<Vec<usize>> = if self.after_commit_depth == 0 {
+            let funcs: Vec<usize> = self.frames.iter().map(|f| f.func).collect();
+            for f in &mut self.frames {
+                f.func = 0;
+            }
+            Some(funcs)
+        } else {
+            None
+        };
+        self.after_commit_depth += 1;
         let ops = self.capture(|x| {
             x.call_func(hook, Vec::new(), span);
         });
+        self.after_commit_depth -= 1;
+        if let Some(funcs) = saved_funcs {
+            for (f, func_id) in self.frames.iter_mut().zip(funcs) {
+                f.func = func_id;
+            }
+        }
         (
             self.ambient,
             self.ambient_ctx,

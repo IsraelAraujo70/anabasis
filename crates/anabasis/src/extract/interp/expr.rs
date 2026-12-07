@@ -197,7 +197,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 match u.operator {
                     UnaryOperator::LogicalNot => match v {
                         Value::Bool(b) => Value::Bool(!b),
-                        Value::AmbientCtx(_) => Value::Bool(false),
+                        Value::Undefined | Value::Null => Value::Bool(true),
+                        Value::AmbientCtx(_) | Value::Db(_) => Value::Bool(false),
                         ref other if self.has_summary_arg(other) => Value::SummaryArg,
                         v => Value::Cond(self.to_cond(&v).not()),
                     },
@@ -1786,6 +1787,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             LogicalOperator::Or => {
                 self.emit_branch(lc.clone().not(), site, ops);
+                match &left {
+                    Value::Undefined | Value::Null | Value::Bool(false) => return right,
+                    Value::Bool(true)
+                    | Value::Array(_)
+                    | Value::Object(_)
+                    | Value::Func(_)
+                    | Value::Class(_)
+                    | Value::Enum(_)
+                    | Value::Db(_)
+                    | Value::Delegate(..) => return left,
+                    Value::Str(s) if !s.is_empty() => return left,
+                    Value::Num(n) if *n != 0.0 && !n.is_nan() => return left,
+                    Value::Instance(i) if i.fields.is_some() || i.container => return left,
+                    Value::CondObj(c) if c.all_objs_present() => return left,
+                    _ => {}
+                }
                 if let Some(chosen) = chosen {
                     return chosen;
                 }

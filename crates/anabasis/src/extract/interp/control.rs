@@ -405,7 +405,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         false
     }
-    fn capture_catch(&mut self, handler: &'a CatchClause<'a>) -> Vec<IOp> {
+    pub(super) fn capture_catch(&mut self, handler: &'a CatchClause<'a>) -> Vec<IOp> {
         self.capture(|x| {
             if let Some(param) = &handler.param {
                 x.bind_pattern(&param.pattern, Value::Unknown);

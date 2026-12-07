@@ -182,6 +182,7 @@ impl<'a> WriteSet<'a> {
                 safe_ident_spans: HashSet::new(),
                 write_lhs_spans: HashSet::new(),
                 read_only_member_spans: HashSet::new(),
+                non_callable_rhs: false,
             };
             finder.visit_program(source.program);
         }
@@ -207,12 +208,10 @@ impl<'a> WriteSet<'a> {
                 || audit.has_non_this_object_assign
                 || set.props.contains("constructor")
                 || set.fields.contains("constructor"));
-        let called_written_method = audit.called_methods.iter().any(|m| {
-            set.props.contains(m)
-                || set.fields.contains(m)
-                || this_field_ptrs.iter().any(|(_, f)| f == m)
-                || method_field_writes.iter().any(|fw| &fw.prop == m)
-        });
+        let called_written_method = audit
+            .called_methods
+            .iter()
+            .any(|m| audit.callable_written_props.contains(m));
         let global_unsafe = audit.global_unsafe
             || h1_invalidated
             || h2_invalidated
@@ -378,9 +377,14 @@ struct OrdinaryThisAudit {
     has_for_in: bool,
     has_non_this_object_assign: bool,
     /// Static method names called as direct callees (`obj.m(...)`); if any of
-    /// these names is also written anywhere, an arbitrary callback could be
-    /// installed and invoked with `this === obj` (#130 R2 F9).
+    /// these names is also written anywhere with a potentially callable value,
+    /// an arbitrary callback could be installed and invoked with `this === obj`
+    /// (#130 R2 F9).
     called_methods: HashSet<String>,
+    /// Property names written on non-fresh objects or `this` whose RHS is not
+    /// provably non-callable (excludes primitive/plain-object/array literals
+    /// like `this.object = 'transaction'`).
+    callable_written_props: HashSet<String>,
 }
 
 /// Provenance of an object being written to.
@@ -465,6 +469,9 @@ struct Finder<'p, 's, 'w, 'a> {
     write_lhs_spans: HashSet<Span>,
     /// Member expressions in the current file used only in read-only tests (`!x`, `typeof x`, `if (x)`, `===`).
     read_only_member_spans: HashSet<Span>,
+    /// True while visiting the LHS of a simple `=` assignment whose RHS is
+    /// provably non-callable (primitive, plain object, or array literal).
+    non_callable_rhs: bool,
 }
 
 impl Finder<'_, '_, '_, '_> {
@@ -499,18 +506,30 @@ impl Finder<'_, '_, '_, '_> {
                     self.audit.global_unsafe = true;
                 }
             } else if let Some(class) = self.this_at {
+                if !self.non_callable_rhs {
+                    self.audit.callable_written_props.insert(prop.clone());
+                }
                 self.class_fields.insert((class, prop));
             } else if let Some((class, ref method_name)) = self.method_this {
+                if !self.non_callable_rhs {
+                    self.audit.callable_written_props.insert(prop.clone());
+                }
                 self.method_field_writes.push(MethodThisFieldWrite {
                     class_ptr: class,
                     method_name: method_name.clone(),
                     prop,
                 });
             } else if self.this_in_class_method {
+                if !self.non_callable_rhs {
+                    self.audit.callable_written_props.insert(prop.clone());
+                }
                 self.set.fields.insert(prop);
             } else {
                 // Standalone function (`function f(this: any) { this.x = 1; }`):
                 // `this` may be any row, input, or instance.
+                if !self.non_callable_rhs {
+                    self.audit.callable_written_props.insert(prop.clone());
+                }
                 self.set.fields.insert(prop.clone());
                 self.set.props.insert(prop);
             }
@@ -532,9 +551,15 @@ impl Finder<'_, '_, '_, '_> {
         match self.classify_target(target, 0) {
             TargetKind::FreshPlain => {}
             TargetKind::FreshClass(class) => {
+                if !self.non_callable_rhs {
+                    self.audit.callable_written_props.insert(prop.clone());
+                }
                 self.class_fields.insert((class, prop));
             }
             TargetKind::Any => {
+                if !self.non_callable_rhs {
+                    self.audit.callable_written_props.insert(prop.clone());
+                }
                 self.set.props.insert(prop);
             }
         }
@@ -2070,7 +2095,17 @@ impl<'a> Visit<'a> for TargetMembers<'_, '_, '_, '_, '_> {
 
 impl<'a> Visit<'a> for Finder<'_, '_, '_, '_> {
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        let non_callable = it.operator == AssignmentOperator::Assign
+            && it.left.as_simple_assignment_target().is_some()
+            && (is_plain_primitive_lit(&it.right)
+                || matches!(
+                    it.right.get_inner_expression(),
+                    Expression::ObjectExpression(_) | Expression::ArrayExpression(_)
+                )
+                || is_unshadowed_global(self.sem, &it.right, "undefined"));
+        let prev_non_callable = std::mem::replace(&mut self.non_callable_rhs, non_callable);
         self.target(&it.left);
+        self.non_callable_rhs = prev_non_callable;
         if matches!(
             it.operator,
             AssignmentOperator::Assign

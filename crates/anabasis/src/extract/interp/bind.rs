@@ -122,6 +122,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::SummaryArg => Value::SummaryArg,
                         reaching @ Value::Reaching(_) => reaching.clone(),
                         Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
+                        Value::OneOf(alts)
+                            if !alts.is_empty()
+                                && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
+                        {
+                            let elems: Vec<Value<'a>> = alts
+                                .iter()
+                                .map(|a| match a {
+                                    Value::Array(items) => {
+                                        items.get(i).cloned().unwrap_or(Value::Undefined)
+                                    }
+                                    _ => unreachable!(),
+                                })
+                                .collect();
+                            super::call::one_of(elems)
+                        }
                         Value::OneOf(alts) => self.unsure(alts),
                         other if self.value_reaches_db_in_ctx(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))
@@ -280,18 +295,37 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         // An object or array (or a `OneOf` holding one) that something may change.
+        // For local / parameter bindings that do not escape and when no
+        // dynamic/prototype/symbol tampering exists, unrelated static property
+        // writes in other files cannot alias or mutate this non-escaping value.
+        let is_top_level = self.p.files[file]
+            .semantic
+            .scoping()
+            .symbol_scope_id(symbol)
+            == self.p.files[file].semantic.scoping().root_scope_id();
+        let proto_or_dynamic = self.writes.writes_dynamic()
+            || self.writes.symbol_tampered
+            || self.writes.writes("__proto__")
+            || self.writes.writes("prototype")
+            || self.writes.accessor("__proto__")
+            || self.writes.accessor("prototype")
+            || self.writes.writes("Object");
+        let may_alias_external_write = |this: &Self, v: &Value<'a>| -> bool {
+            (is_top_level || proto_or_dynamic) && this.object_may_change(v)
+        };
         let unstable = match &value {
             Value::OneOf(alts) => alts.iter().any(|a| {
                 matches!(a, Value::Object(_) | Value::CondObj(_) | Value::Array(_))
-                    && (self.escapes(file, symbol, nesting(a)) || self.object_may_change(a))
+                    && (self.escapes(file, symbol, nesting(a)) || may_alias_external_write(self, a))
             }),
             Value::Object(o) => {
                 let safe_methods = self.this_free_object_methods(o);
                 self.escapes_with_safe_methods(file, symbol, nesting(&value), &safe_methods)
-                    || self.object_may_change(&value)
+                    || may_alias_external_write(self, &value)
             }
             Value::CondObj(_) => {
-                self.escapes(file, symbol, nesting(&value)) || self.object_may_change(&value)
+                self.escapes(file, symbol, nesting(&value))
+                    || may_alias_external_write(self, &value)
             }
             Value::Array(_) => self.escapes(file, symbol, nesting(&value)),
             _ => false,
@@ -2298,6 +2332,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::SummaryArg => Value::SummaryArg,
                         reaching @ Value::Reaching(_) => reaching.clone(),
                         Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
+                        Value::OneOf(alts)
+                            if !alts.is_empty()
+                                && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
+                        {
+                            let elems: Vec<Value<'a>> = alts
+                                .iter()
+                                .map(|a| match a {
+                                    Value::Array(items) => {
+                                        items.get(i).cloned().unwrap_or(Value::Undefined)
+                                    }
+                                    _ => unreachable!(),
+                                })
+                                .collect();
+                            super::call::one_of(elems)
+                        }
                         Value::OneOf(alts) => self.unsure(alts),
                         other if self.value_reaches_db_in_ctx(other) => {
                             Value::Reaching(Rc::new(vec![other.clone()]))

@@ -56,7 +56,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .insert((file, symbol), res);
         res
     }
-    fn declaration_in(
+    pub(crate) fn declaration_in(
         &self,
         file: FileId,
         symbol: SymbolId,

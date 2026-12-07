@@ -26,12 +26,38 @@ use super::{constructor, strip_parens};
 use crate::project::FileId;
 
 impl<'p, 'a> Extractor<'p, 'a> {
+    fn narrow_non_nullish(&mut self, object: Value<'a>, span: Span) -> Value<'a> {
+        if let Value::OneOf(alts) = &object
+            && alts
+                .iter()
+                .any(|a| matches!(a, Value::Null | Value::Undefined))
+        {
+            let non_null: Vec<Value<'a>> = alts
+                .iter()
+                .filter(|a| !matches!(a, Value::Null | Value::Undefined))
+                .cloned()
+                .collect();
+            if self.pure == 0 {
+                let site = self.site(span);
+                self.emit_branch(
+                    ops::ICond::Opaque,
+                    site.clone(),
+                    vec![ops::IOp::Throw { site }],
+                );
+            }
+            if !non_null.is_empty() {
+                return one_of(non_null);
+            }
+        }
+        object
+    }
     pub(super) fn eval_member(&mut self, m: &'a MemberExpression<'a>) -> Value<'a> {
         match m {
             MemberExpression::StaticMemberExpression(s) => {
-                let object = self.eval(&s.object);
+                let mut object = self.eval(&s.object);
                 if !s.optional {
                     self.missing_may_throw(&object, s.span);
+                    object = self.narrow_non_nullish(object, s.span);
                 }
                 let prop = s.property.name.as_str();
                 let res = self.member(&object, prop);
@@ -39,9 +65,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 res
             }
             MemberExpression::ComputedMemberExpression(c) => {
-                let object = self.eval(&c.object);
+                let mut object = self.eval(&c.object);
                 if !c.optional {
                     self.missing_may_throw(&object, c.span);
+                    object = self.narrow_non_nullish(object, c.span);
                 }
                 let key = self.eval(&c.expression);
                 self.eval_computed_member(c, object, key)
@@ -87,6 +114,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     },
                     reaching @ Value::Reaching(_) => reaching.clone(),
                     Value::Mutable(id) => self.mutable_member(*id, key_str.as_deref()),
+                    Value::OneOf(alts)
+                        if n >= 0.0
+                            && n.fract() == 0.0
+                            && !alts.is_empty()
+                            && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
+                    {
+                        let idx = n as usize;
+                        let elems: Vec<Value<'a>> = alts
+                            .iter()
+                            .map(|a| match a {
+                                Value::Array(items) => {
+                                    items.get(idx).cloned().unwrap_or(Value::Undefined)
+                                }
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        one_of(elems)
+                    }
                     Value::OneOf(alts) => self.unsure(alts),
                     _ => self.db_prop_fallback(&object, key_str.as_deref()),
                 };
@@ -1173,7 +1218,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         && m.key.is_specific_static_name(key) =>
                 {
                     let v = class_method(class, &m.value, Value::Class(class), Some(key));
-                    if self.is_active_ambient_store_class(class) {
+                    if self.is_active_ambient_store_class(class)
+                        || self.is_verified_ambient_store_class_method(class, key)
+                    {
                         return v;
                     }
                     return self.unless_assigned(key, v, class);
@@ -1987,42 +2034,53 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if self.writes.writes_prop_or_accessor_static(field_name) {
                     let disjoint_ok = *target != Some(primary_id)
                         && self.holder_class_instances_never_escape(cls_id, tracked)
-                        && self
-                            .all_non_fresh_writes_to_field_are_disjoint_typed(field_name, tracked);
+                        && self.all_non_fresh_writes_to_field_are_disjoint_typed(
+                            field_name, tracked, false, false,
+                        );
                     if !disjoint_ok {
                         return false;
                     }
                 }
             }
         }
-        // Reject any non-fresh static write or accessor anywhere in the project
-        // to any method name of a tracked holder class (catches monkeypatching
-        // `(repo as any).markShipped = ...` or `(s as any).orders.markShipped = ...`).
+        // Reject any non-fresh static write (or dynamic accessor) anywhere in
+        // the project to any method name of a tracked holder class (catches
+        // monkeypatching `(repo as any).markShipped = ...` or
+        // `(s as any).orders.markShipped = ...`). An unrelated non-ancestor
+        // class's static `get foo()` cannot intercept a tracked holder method
+        // because `holder_field_superclass_chain_safe` already verifies the
+        // tracked class and its entire superclass chain have no accessors and
+        // `AmbientMethodWriteAudit` blocks `defineProperty`/`prototype`/`__defineGetter__`.
         for (&cls_id, methods) in &tracked.methods {
             for method_name in methods {
-                if self.writes.accessor(method_name) {
-                    return false;
-                }
-                if self.writes.writes_prop_or_accessor_static(method_name) {
+                if self.writes.writes_prop_or_field_static(method_name) {
                     let disjoint_ok = cls_id != primary_id
                         && self.holder_class_instances_never_escape(cls_id, tracked)
-                        && self
-                            .all_non_fresh_writes_to_field_are_disjoint_typed(method_name, tracked);
+                        && self.all_non_fresh_writes_to_field_are_disjoint_typed(
+                            method_name,
+                            tracked,
+                            false,
+                            false,
+                        );
                     if !disjoint_ok {
                         return false;
                     }
                 }
             }
         }
-        // Reject any non-fresh static write or accessor anywhere in the project
-        // to a tracked entity's Prisma delegate name (e.g. `t.db.order = ...`)
-        // or Prisma query/mutation method name unless every write is on a
-        // disjoint concrete non-tracked class.
+        // Reject any non-fresh static write (or dynamic accessor) anywhere in
+        // the project to a tracked entity's Prisma delegate name (e.g.
+        // `t.db.order = ...`) or Prisma query/mutation method name unless every
+        // write is a direct `this.<prop> = ...` on a disjoint concrete
+        // non-tracked class or fresh literal/constructed local (never trusting
+        // TS type annotations or destructuring/for-in/for-of targets).
         const PRISMA_DELEGATE_METHODS: &[&str] = &[
             "create",
             "createMany",
+            "createManyAndReturn",
             "update",
             "updateMany",
+            "updateManyAndReturn",
             "delete",
             "deleteMany",
             "upsert",
@@ -2042,17 +2100,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
                 None => continue,
             };
-            if self.writes.accessor(&del)
-                || (self.writes.writes_prop_or_accessor_static(&del)
-                    && !self.all_non_fresh_writes_to_field_are_disjoint_typed(&del, tracked))
+            if self.writes.writes_prop_or_field_static(&del)
+                && !self.all_non_fresh_writes_to_field_are_disjoint_typed(&del, tracked, true, true)
             {
                 return false;
             }
         }
         for &pm in PRISMA_DELEGATE_METHODS {
-            if self.writes.accessor(pm)
-                || (self.writes.writes_prop_or_accessor_static(pm)
-                    && !self.all_non_fresh_writes_to_field_are_disjoint_typed(pm, tracked))
+            if self.writes.writes_prop_or_field_static(pm)
+                && !self.all_non_fresh_writes_to_field_are_disjoint_typed(pm, tracked, true, false)
             {
                 return false;
             }
@@ -2343,6 +2399,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         &self,
         field_name: &str,
         tracked: &TrackedHolders<'a>,
+        strict_no_annotated_alias: bool,
+        for_prisma_delegate: bool,
     ) -> bool {
         // Collect all tracked classes AND all their ancestor classes so a write
         // typed as a base class of a tracked holder is also rejected.
@@ -2386,6 +2444,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 match node.kind() {
                     AstKind::AssignmentExpression(a) => {
                         let Some(simple) = a.left.as_simple_assignment_target() else {
+                            if assignment_target_writes_member(&a.left, field_name) {
+                                return false;
+                            }
                             continue;
                         };
                         let Some(m) = simple_target_member(simple) else {
@@ -2395,6 +2456,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             .static_property_name()
                             .and_then(|n| n.as_str())
                             .is_some_and(|s| s == field_name)
+                        {
+                            continue;
+                        }
+                        // For a Prisma delegate name (e.g. `user`), assigning a plain
+                        // data object literal (`request.user = { id, email, status }`)
+                        // with no spreads, no computed keys, no method properties,
+                        // no `__proto__`, and no Prisma delegate method keys can never
+                        // install a working DB delegate on `tx` (any subsequent
+                        // `tx.<delegate>.<op>(...)` would throw `TypeError`).
+                        if for_prisma_delegate
+                            && a.operator == oxc_ast::ast::AssignmentOperator::Assign
+                            && is_non_delegate_plain_object_lit(&a.right)
                         {
                             continue;
                         }
@@ -2427,20 +2500,121 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 }
                                 let ok = match sem.symbol_declaration(sym).kind() {
                                     AstKind::FormalParameter(p) => {
-                                        p.type_annotation.as_deref().is_some_and(|t| {
-                                            is_disjoint_type(file, &t.type_annotation)
-                                        })
+                                        !strict_no_annotated_alias
+                                            && p.type_annotation.as_deref().is_some_and(|t| {
+                                                is_disjoint_type(file, &t.type_annotation)
+                                            })
                                     }
                                     AstKind::VariableDeclarator(vd) => {
-                                        vd.type_annotation.as_deref().is_some_and(|t| {
-                                            is_disjoint_type(file, &t.type_annotation)
-                                        }) || vd.init.as_ref().is_some_and(|init| {
-                                            matches!(
-                                                strip_parens(init),
-                                                Expression::ObjectExpression(_)
-                                                    | Expression::NewExpression(_)
-                                            )
-                                        })
+                                        (!strict_no_annotated_alias
+                                            && vd.type_annotation.as_deref().is_some_and(|t| {
+                                                is_disjoint_type(file, &t.type_annotation)
+                                            }))
+                                            || vd.init.as_ref().is_some_and(|init| {
+                                                match strip_parens(init) {
+                                                    Expression::ObjectExpression(_) => true,
+                                                    Expression::NewExpression(n) => {
+                                                        if !strict_no_annotated_alias {
+                                                            true
+                                                        } else {
+                                                            matches!(
+                                                                strip_parens(&n.callee),
+                                                                Expression::Identifier(cid)
+                                                                    if self
+                                                                        .declaration_through_barrels(
+                                                                            file, cid,
+                                                                        )
+                                                                        .is_some_and(|(df, ds)| {
+                                                                            !forbidden_classes
+                                                                                .contains(&(df, ds))
+                                                                                && matches!(
+                                                                                    self.p.files[df]
+                                                                                        .semantic
+                                                                                        .symbol_declaration(ds)
+                                                                                        .kind(),
+                                                                                    AstKind::Class(_)
+                                                                                )
+                                                                        })
+                                                            )
+                                                        }
+                                                    }
+                                                    Expression::CallExpression(get_req_call) => {
+                                                        // NestJS guard/interceptor pattern:
+                                                        // `const req = context.switchToHttp().getRequest(); req.user = ...`
+                                                        // Safe even under TS type erasure when nothing in the
+                                                        // project defines or writes `switchToHttp`/`getRequest`
+                                                        // and `context` is typed as `@nestjs/common`'s
+                                                        // `ExecutionContext`: `tx`/PrismaClient has no such
+                                                        // method and no project object can forge it.
+                                                        !self.writes.defines_method("switchToHttp")
+                                                            && !self
+                                                                .writes
+                                                                .defines_method("getRequest")
+                                                            && !self
+                                                                .writes
+                                                                .writes_prop_or_accessor_static(
+                                                                    "switchToHttp",
+                                                                )
+                                                            && !self
+                                                                .writes
+                                                                .writes_prop_or_accessor_static(
+                                                                    "getRequest",
+                                                                )
+                                                            && get_req_call.arguments.is_empty()
+                                                            && strip_parens(&get_req_call.callee)
+                                                                .as_member_expression()
+                                                                .is_some_and(|gm| {
+                                                                    gm.static_property_name()
+                                                                        .and_then(|n| n.as_str())
+                                                                        == Some("getRequest")
+                                                                        && matches!(
+                                                                            strip_parens(gm.object()),
+                                                                            Expression::CallExpression(sw_call)
+                                                                                if sw_call.arguments.is_empty()
+                                                                                    && strip_parens(&sw_call.callee)
+                                                                                        .as_member_expression()
+                                                                                        .is_some_and(|sm| {
+                                                                                            sm.static_property_name()
+                                                                                                .and_then(|n| n.as_str())
+                                                                                                == Some("switchToHttp")
+                                                                                                && matches!(
+                                                                                                    strip_parens(sm.object()),
+                                                                                                    Expression::Identifier(ctx_id)
+                                                                                                        if ctx_id
+                                                                                                            .reference_id
+                                                                                                            .get()
+                                                                                                            .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                                                                                                            .is_some_and(|csym| {
+                                                                                                                !sem.scoping().symbol_is_mutated(csym)
+                                                                                                                    && matches!(
+                                                                                                                        sem.symbol_declaration(csym).kind(),
+                                                                                                                        AstKind::FormalParameter(fp)
+                                                                                                                            if fp.type_annotation.as_deref().is_some_and(|ta| {
+                                                                                                                                matches!(
+                                                                                                                                    &ta.type_annotation,
+                                                                                                                                    TSType::TSTypeReference(tr)
+                                                                                                                                        if matches!(
+                                                                                                                                            &tr.type_name,
+                                                                                                                                            TSTypeName::IdentifierReference(tid)
+                                                                                                                                                if self.symbol_of(file, tid)
+                                                                                                                                                    .and_then(|ts| self.p.files[file].imports.get(&ts))
+                                                                                                                                                    .is_some_and(|imp| {
+                                                                                                                                                        imp.specifier == "@nestjs/common"
+                                                                                                                                                            && matches!(&imp.name, crate::project::ImportName::Named(n) if n == "ExecutionContext")
+                                                                                                                                                    })
+                                                                                                                                        )
+                                                                                                                                )
+                                                                                                                            })
+                                                                                                                    )
+                                                                                                            })
+                                                                                                )
+                                                                                        })
+                                                                        )
+                                                                })
+                                                    }
+                                                    _ => false,
+                                                }
+                                            })
                                     }
                                     _ => false,
                                 };
@@ -2449,6 +2623,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 }
                             }
                             _ => return false,
+                        }
+                    }
+                    AstKind::ForInStatement(fi) => {
+                        if let Some(t) = fi.left.as_assignment_target()
+                            && assignment_target_writes_member(t, field_name)
+                        {
+                            return false;
+                        }
+                    }
+                    AstKind::ForOfStatement(fo) => {
+                        if let Some(t) = fo.left.as_assignment_target()
+                            && assignment_target_writes_member(t, field_name)
+                        {
+                            return false;
                         }
                     }
                     AstKind::UpdateExpression(u) => {
@@ -3525,19 +3713,44 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return true;
                 }
                 for (f, target) in fields {
-                    if self.writes.writes_prop_or_accessor_static(f) {
+                    if self.writes.accessor(f)
+                        || (self.writes.writes_prop_or_field_static(f)
+                            && !self.all_non_fresh_writes_to_field_are_disjoint_typed(
+                                f, tracked, true, false,
+                            ))
+                    {
                         return true;
                     }
                     match target {
                         Some(child) if *child != tracked.primary => stack.push(*child),
                         Some(_) => {}
-                        None => return true,
+                        None => match tracked.field_target_sets.get(&(cls, f.clone())) {
+                            Some(Some(children)) => {
+                                for &child in children {
+                                    if child != tracked.primary {
+                                        stack.push(child);
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Genuinely unknown/interface holder field: conservatively
+                                // traverse every non-primary tracked class in the project.
+                                for &other in &tracked.classes {
+                                    if other != tracked.primary {
+                                        stack.push(other);
+                                    }
+                                }
+                            }
+                        },
                     }
                 }
                 if let Some(methods) = tracked.methods.get(&cls)
-                    && methods
-                        .iter()
-                        .any(|m| self.writes.writes_prop_or_accessor_static(m))
+                    && methods.iter().any(|m| {
+                        self.writes.writes_prop_or_field_static(m)
+                            && !self.all_non_fresh_writes_to_field_are_disjoint_typed(
+                                m, tracked, true, false,
+                            )
+                    })
                 {
                     return true;
                 }
@@ -3640,7 +3853,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .as_deref()
             {
                 Some("useExisting") => {
-                    if check_expr(&op.value, true) {
+                    if check_expr(&op.value, strict_external) {
                         return true;
                     }
                 }
@@ -3925,6 +4138,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut classes: HashSet<ClassSym> = HashSet::new();
         let mut class_refs: HashMap<ClassSym, ClassRef<'a>> = HashMap::new();
         let mut fields: HashMap<ClassSym, HolderFields> = HashMap::new();
+        let mut field_target_sets: HashMap<(ClassSym, String), Option<Vec<ClassSym>>> =
+            HashMap::new();
+        let record_target = |sets: &mut HashMap<(ClassSym, String), Option<Vec<ClassSym>>>,
+                             cls_id: ClassSym,
+                             name: &str,
+                             target: Option<ClassSym>| {
+            let key = (cls_id, name.to_owned());
+            match (sets.get_mut(&key), target) {
+                (None, Some(t)) => {
+                    sets.insert(key, Some(vec![t]));
+                }
+                (None, None) => {
+                    sets.insert(key, None);
+                }
+                (Some(Some(vec)), Some(t)) => {
+                    if !vec.contains(&t) {
+                        vec.push(t);
+                    }
+                }
+                (Some(slot), None) => {
+                    *slot = None;
+                }
+                (Some(None), Some(_)) => {}
+            }
+        };
         classes.insert((ambient_class.file, ambient_sym));
         class_refs.insert((ambient_class.file, ambient_sym), ambient_class);
 
@@ -4034,6 +4272,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 class_refs.entry(cls_id).or_insert(c);
                 let entry = fields.entry(cls_id).or_default();
                 for (name, target) in &found_fields {
+                    record_target(&mut field_target_sets, cls_id, name, *target);
                     match entry.get_mut(name) {
                         None => {
                             entry.insert(name.clone(), *target);
@@ -4075,6 +4314,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     class_refs.entry(sub_id).or_insert(sub);
                     let sub_entry = fields.entry(sub_id).or_default();
                     for (name, target) in &found_fields {
+                        record_target(&mut field_target_sets, sub_id, name, *target);
                         match sub_entry.get_mut(name) {
                             None => {
                                 sub_entry.insert(name.clone(), *target);
@@ -4129,6 +4369,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             classes,
             class_refs,
             fields,
+            field_target_sets,
             methods,
         })
     }
@@ -4378,6 +4619,9 @@ struct TrackedHolders<'a> {
     classes: HashSet<ClassSym>,
     class_refs: HashMap<ClassSym, ClassRef<'a>>,
     fields: HashMap<ClassSym, HolderFields>,
+    /// Exact set of concrete target classes per `(holder_class, field_name)`
+    /// (`None` only when a single field declaration matched an unknown/multiple target).
+    field_target_sets: HashMap<(ClassSym, String), Option<Vec<ClassSym>>>,
     methods: HashMap<ClassSym, HashSet<String>>,
 }
 
@@ -12324,6 +12568,96 @@ fn is_safe_holder_iter_sym(sem: &Semantic<'_>, sym: SymbolId) -> bool {
         }
     }
     true
+}
+
+/// Whether `expr` is a plain object literal with only static non-method data
+/// properties, no spreads, no `__proto__`, and no Prisma delegate method keys
+/// (so assigning it to `<target>.<delegate>` cannot forge a Prisma model
+/// delegate).
+fn is_non_delegate_plain_object_lit(expr: &Expression<'_>) -> bool {
+    const DELEGATE_METHODS: [&str; 19] = [
+        "create",
+        "createMany",
+        "createManyAndReturn",
+        "update",
+        "updateMany",
+        "updateManyAndReturn",
+        "delete",
+        "deleteMany",
+        "upsert",
+        "findUnique",
+        "findUniqueOrThrow",
+        "findFirst",
+        "findFirstOrThrow",
+        "findMany",
+        "count",
+        "aggregate",
+        "groupBy",
+        "findRaw",
+        "aggregateRaw",
+    ];
+    let Expression::ObjectExpression(obj) = strip_parens(expr) else {
+        return false;
+    };
+    obj.properties.iter().all(|prop| match prop {
+        ObjectPropertyKind::ObjectProperty(p) => {
+            !matches!(
+                strip_parens(&p.value),
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+            ) && p
+                .key
+                .static_name()
+                .and_then(|n| n.as_str().map(str::to_owned))
+                .is_some_and(|k| k != "__proto__" && !DELEGATE_METHODS.contains(&k.as_str()))
+        }
+        _ => false,
+    })
+}
+
+/// Whether an assignment target (including nested array/object destructuring
+/// patterns) writes to a member property named `field_name`.
+fn assignment_target_writes_member(target: &AssignmentTarget<'_>, field_name: &str) -> bool {
+    match target {
+        AssignmentTarget::ArrayAssignmentTarget(a) => {
+            a.elements.iter().flatten().any(|el| match el {
+                oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                    assignment_target_writes_member(&d.binding, field_name)
+                }
+                other => other
+                    .as_assignment_target()
+                    .is_some_and(|t| assignment_target_writes_member(t, field_name)),
+            }) || a
+                .rest
+                .as_ref()
+                .is_some_and(|r| assignment_target_writes_member(&r.target, field_name))
+        }
+        AssignmentTarget::ObjectAssignmentTarget(o) => {
+            o.properties.iter().any(|prop| match prop {
+                oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                    match &p.binding {
+                        oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                            d,
+                        ) => assignment_target_writes_member(&d.binding, field_name),
+                        other => other
+                            .as_assignment_target()
+                            .is_some_and(|t| assignment_target_writes_member(t, field_name)),
+                    }
+                }
+                oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(_) => {
+                    false
+                }
+            }) || o
+                .rest
+                .as_ref()
+                .is_some_and(|r| assignment_target_writes_member(&r.target, field_name))
+        }
+        other => other
+            .as_simple_assignment_target()
+            .and_then(simple_target_member)
+            .and_then(|m| m.static_property_name())
+            .and_then(|n| n.as_str())
+            .is_some_and(|s| s == field_name),
+    }
 }
 
 /// Whether the result of `call_id` is discarded at statement level (optionally

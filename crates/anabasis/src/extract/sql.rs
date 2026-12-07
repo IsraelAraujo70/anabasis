@@ -4,17 +4,33 @@
 //! with an `uncovered` entry; a lock it cannot read is left out, which can
 //! only add behaviours.
 
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
 use oxc_span::Span;
 
 use super::ops::{IKey, IKeyPart, IOp, IRow, IUpdate, IVal};
-use super::value::{Handle, TPart, Value, name_of};
+use super::value::{Handle, RowVal, TPart, Value, name_of};
 use super::{BindKind, Extractor};
-use crate::adapter::{ExactRowLock, KeyExpr, KeyItem, RawStatement};
+use crate::adapter::{ExactRowLock, KeyExpr, KeyItem, RawStatement, SelectCols};
 use crate::ir::{OnNoMatch, To, Where};
 
 impl<'p, 'a> Extractor<'p, 'a> {
     /// One raw statement with `$1..` placeholders bound to `params`.
-    pub(crate) fn raw_sql(&mut self, span: Span, h: Handle, text: &str, params: &[Value<'a>]) {
+    /// When `is_query` is true (`$queryRaw` / `$queryRawUnsafe`) and the
+    /// statement is a `SELECT ... FOR UPDATE` on a tracked entity inside an
+    /// active transaction projecting status or tracked numeric columns, also
+    /// emits a `Read` and returns `[RowVal]` so destructuring
+    /// `const [row] = await tx.$queryRaw\`SELECT ... FOR UPDATE\`` binds the
+    /// locked row's fields.
+    pub(crate) fn raw_sql(
+        &mut self,
+        span: Span,
+        h: Handle,
+        text: &str,
+        params: &[Value<'a>],
+        is_query: bool,
+    ) -> Value<'a> {
         let tables: Vec<String> = self
             .ents
             .iter()
@@ -58,7 +74,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         span,
                         "an advisory lock taken outside the transaction around it: not modeled",
                     );
-                    return;
+                    return Value::Unknown;
                 }
                 if self.txs.is_empty() {
                     if key.is_some() && self.p.database.is_exact_lock_outside_tx(text, None) {
@@ -72,7 +88,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             "an advisory lock statement outside any transaction that the extractor cannot prove side-effect-free: not modeled",
                         );
                     }
-                    return;
+                    return Value::Unknown;
                 }
                 let key = match key {
                     Some(k) => self.key_of(&k, params),
@@ -85,13 +101,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 table,
                 column,
                 param,
+                select,
             } => {
                 // A row lock on a table that is no entity may still be on
                 // the parent of an entity's row (`FOR UPDATE` of the
                 // transfer, by `payout.transferId`).
                 let Some(entity) = entity_of_table(&table) else {
                     self.parent_lock(span, h, &table, &column, params.get(param.wrapping_sub(1)));
-                    return;
+                    return Value::Unknown;
                 };
                 let model = &self.p.schema.models[self.ents[entity].model];
                 let Some(field) = model.unique_fields().find(|f| f.column == column) else {
@@ -99,14 +116,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         span,
                         "a row lock on a column that does not identify one row: not modeled",
                     );
-                    return;
+                    return Value::Unknown;
                 };
                 if !self.handle_ok(h) {
                     self.uncover(
                         span,
                         "a row lock taken outside the transaction around it: not modeled",
                     );
-                    return;
+                    return Value::Unknown;
                 }
                 if self.txs.is_empty() {
                     const SCALAR_TYPES: &[&str] = &[
@@ -138,7 +155,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             "a row lock statement outside any transaction that the extractor cannot prove side-effect-free: not modeled",
                         );
                     }
-                    return;
+                    return Value::Unknown;
                 }
                 let value = params.get(param.wrapping_sub(1)).and_then(name_of);
                 let row = IRow::Unique {
@@ -148,10 +165,68 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let site = self.site(span);
                 self.emit(IOp::LockRow {
                     entity,
-                    row,
+                    row: row.clone(),
                     throws: false,
-                    site,
+                    site: site.clone(),
                 });
+                if is_query && !matches!(select, SelectCols::Other) {
+                    // Raw SQL (`$queryRaw`) keys each returned row by Postgres
+                    // column name, not Prisma field name. Only bind a field
+                    // when its Prisma field name equals its SQL column name
+                    // (no `@map(...)` rename) and the projection selects it.
+                    let selects_field = |field_name: &str| -> bool {
+                        let Some(field) = model.fields.iter().find(|f| f.name == field_name) else {
+                            return false;
+                        };
+                        if field.column != field.name {
+                            return false;
+                        }
+                        match &select {
+                            SelectCols::All => true,
+                            SelectCols::Columns(cols) => cols.iter().any(|c| c == &field.column),
+                            SelectCols::Other => false,
+                        }
+                    };
+                    let has_status = self.ents[entity]
+                        .status_field
+                        .as_deref()
+                        .is_some_and(&selects_field);
+                    let nums: BTreeSet<String> = self.ents[entity]
+                        .nums
+                        .iter()
+                        .filter(|n| selects_field(n))
+                        .cloned()
+                        .collect();
+                    if has_status || !nums.is_empty() {
+                        let bind = self.new_bind(
+                            BindKind::Read,
+                            Some(entity),
+                            Some(self.entity_name(entity).to_lowercase()),
+                            None,
+                        );
+                        self.emit(IOp::Read {
+                            entity,
+                            row: row.clone(),
+                            filter: Where::Any,
+                            matches: Vec::new(),
+                            exact: true,
+                            bind,
+                            on_no_match: OnNoMatch::Noop,
+                            site,
+                        });
+                        // A unique-key `SELECT ... FOR UPDATE` returns either 0
+                        // or 1 row (`rows.length` is 0 or 1, never constant 1).
+                        let one_row = Value::Array(Rc::new(vec![Value::Row(Rc::new(RowVal {
+                            bind,
+                            entity,
+                            row,
+                            has_status,
+                            nums: Rc::new(nums),
+                        }))]));
+                        let empty = Value::Array(Rc::new(Vec::new()));
+                        return Value::OneOf(Rc::new(vec![one_row, empty]));
+                    }
+                }
             }
             RawStatement::OtherLock(why) => self.uncover(span, why),
             RawStatement::Update(tables) => {
@@ -219,6 +294,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 "raw SQL that can run arbitrary code: anything may happen to tracked rows here",
             ),
         }
+        Value::Unknown
     }
 
     /// `FOR UPDATE` of a row of a model that is no entity, by a foreign key
