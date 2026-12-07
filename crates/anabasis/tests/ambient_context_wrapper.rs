@@ -3157,6 +3157,54 @@ fn round_2_di_discovery_and_func_call_regressions_fail_closed() {
                 );
             },
         ),
+        (
+            "r4-ctor2-monkeypatch-tracked-holder-method-in-ctor",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/orders/notifier.client.ts"),
+                    "@Injectable()\nexport class NotifierClient {",
+                    "import { OrdersRepo } from './orders.repo.js';\n@Injectable()\nexport class NotifierClient {\n  constructor(repo: OrdersRepo) {\n    (repo as any).markShipped = async () => ({ count: 1 });\n  }",
+                );
+            },
+        ),
+        (
+            "r4-deep1-monkeypatch-child-holder-method-via-factory-inject",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient],",
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient, { provide: 'HOOK', inject: [OrdersService], useFactory: (s: OrdersService) => { (s as any).orders.markShipped = async () => ({ count: 1 }); return 1; } }],",
+                );
+            },
+        ),
+        (
+            "r4-deep2-monkeypatch-prisma-delegate-via-factory-inject",
+            "OrdersController.ship",
+            |dir| {
+                std::fs::write(
+                    dir.join("src/common/metadata.ts"),
+                    "export function mergeHeaders(a: Record<string, string>, b: Record<string, string>) {\n  return { ...a, ...b };\n}\n",
+                )
+                .expect("clean metadata");
+                edit(
+                    &dir.join("src/orders/orders.module.ts"),
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient],",
+                    "  providers: [OrdersRepo, OrdersService, NotifierClient, { provide: 'HOOK', inject: [OrdersService], useFactory: (s: OrdersService) => { const t = s as unknown as { db: { order: unknown } }; t.db.order = { updateMany: async () => ({ count: 1 }) }; return 1; } }],",
+                );
+            },
+        ),
     ];
 
     for (name, proc_id, mutate) in cases {
@@ -3164,8 +3212,9 @@ fn round_2_di_discovery_and_func_call_regressions_fail_closed() {
         assert_fails_closed(name, &ir, proc_id);
     }
 
-    // Positive control: `app.get(ConfigService)` and `SwaggerModule.createDocument(app, ...)`
-    // in `main.ts` with no dynamic writes remain clean (0 uncovered, transactions extracted).
+    // Positive control: `app.get(ConfigService)`, `SwaggerModule.createDocument(app, ...)`,
+    // and `const server = await app.listen(...)` in `main.ts` with no dynamic writes
+    // remain clean (0 uncovered, transactions extracted).
     let ir = ir_after("positive-r2-app-get-config-service", |dir| {
         clean_metadata(dir);
         edit(
@@ -3177,6 +3226,11 @@ fn round_2_di_discovery_and_func_call_regressions_fail_closed() {
             &dir.join("src/main.ts"),
             "const app = await NestFactory.create(AppModule);",
             "const app = await NestFactory.create(AppModule);\nconst config = app.get(ConfigService);\nSwaggerModule.createDocument(app, {});\nvoid config;",
+        );
+        edit(
+            &dir.join("src/main.ts"),
+            "await app.listen(process.env.PORT ?? 3000);",
+            "const server = await app.listen(process.env.PORT ?? 3000);\nvoid server;",
         );
     });
     let uncovered = ir["uncovered"].as_array().map_or(0, Vec::len);

@@ -1995,6 +1995,68 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
         }
+        // Reject any non-fresh static write or accessor anywhere in the project
+        // to any method name of a tracked holder class (catches monkeypatching
+        // `(repo as any).markShipped = ...` or `(s as any).orders.markShipped = ...`).
+        for (&cls_id, methods) in &tracked.methods {
+            for method_name in methods {
+                if self.writes.accessor(method_name) {
+                    return false;
+                }
+                if self.writes.writes_prop_or_accessor_static(method_name) {
+                    let disjoint_ok = cls_id != primary_id
+                        && self.holder_class_instances_never_escape(cls_id, tracked)
+                        && self
+                            .all_non_fresh_writes_to_field_are_disjoint_typed(method_name, tracked);
+                    if !disjoint_ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Reject any non-fresh static write or accessor anywhere in the project
+        // to a tracked entity's Prisma delegate name (e.g. `t.db.order = ...`)
+        // or Prisma query/mutation method name unless every write is on a
+        // disjoint concrete non-tracked class.
+        const PRISMA_DELEGATE_METHODS: &[&str] = &[
+            "create",
+            "createMany",
+            "update",
+            "updateMany",
+            "delete",
+            "deleteMany",
+            "upsert",
+            "findUnique",
+            "findUniqueOrThrow",
+            "findFirst",
+            "findFirstOrThrow",
+            "findMany",
+            "$queryRaw",
+            "$executeRaw",
+            "$queryRawUnsafe",
+            "$executeRawUnsafe",
+        ];
+        for ent in &self.ents {
+            let mut chars = ent.name.chars();
+            let del = match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
+                None => continue,
+            };
+            if self.writes.accessor(&del)
+                || (self.writes.writes_prop_or_accessor_static(&del)
+                    && !self.all_non_fresh_writes_to_field_are_disjoint_typed(&del, tracked))
+            {
+                return false;
+            }
+        }
+        for &pm in PRISMA_DELEGATE_METHODS {
+            if self.writes.accessor(pm)
+                || (self.writes.writes_prop_or_accessor_static(pm)
+                    && !self.all_non_fresh_writes_to_field_are_disjoint_typed(pm, tracked))
+            {
+                return false;
+            }
+        }
         // 3. Audit EVERY custom provider object `{ provide: X, ... }` across the
         //    project: reject computed/spread keys, non-static `provide:` tokens
         //    (e.g. helper param `provide: token`, `provide: Tokens.Db`, `DbService!`),
@@ -2866,7 +2928,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let is_process_spec = |s: &str| matches!(s, "node:process" | "process");
         let is_prisma_spec = |s: &str| s == "@prisma/client" || s.contains("prisma/client");
         let is_nestjs_core_spec = |s: &str| {
-            s == "@nestjs/core" || s.starts_with("@nestjs/core/") || s.contains("nestjs-discovery")
+            s == "@nestjs/core"
+                || s.starts_with("@nestjs/core/")
+                || s.contains("nestjs-discovery")
+                || s.contains("nestjs-plus/discovery")
         };
         // Closed positive allowlist for `@nestjs/core` exports that cannot
         // enumerate or extract arbitrary DI container instances (`DiscoveryService`,
@@ -3324,9 +3389,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         continue;
                     }
-                    // Read-only accessors that do not return `this` or a
-                    // container-holding microservice instance.
-                    if matches!(method, "getHttpAdapter" | "getUrl" | "getHttpServer") {
+                    // Read-only / server-returning accessors that do not return
+                    // `this` or a container-holding microservice instance.
+                    if matches!(
+                        method,
+                        "getHttpAdapter" | "getUrl" | "getHttpServer" | "listen"
+                    ) {
                         continue;
                     }
                     // Chainable/fluent bootstrap methods (including `init()` and
@@ -3348,7 +3416,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             | "connectMicroservice"
                             | "startAllMicroservices"
                             | "register"
-                            | "listen"
                             | "init"
                             | "close"
                             | "useLogger"
@@ -3441,28 +3508,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
         tracked: &TrackedHolders<'a>,
         strict_external: bool,
     ) -> bool {
-        let cls_has_written_holder_member = |cls: ClassSym| -> bool {
-            if cls == tracked.primary {
-                return true;
-            }
-            let Some(fields) = tracked.fields.get(&cls) else {
-                return true;
-            };
-            if fields.is_empty() {
-                return true;
-            }
-            if fields
-                .keys()
-                .any(|f| self.writes.writes_prop_or_accessor_static(f))
-            {
-                return true;
-            }
-            if let Some(methods) = tracked.methods.get(&cls)
-                && methods
-                    .iter()
-                    .any(|m| self.writes.writes_prop_or_accessor_static(m))
-            {
-                return true;
+        let cls_has_written_holder_member = |root: ClassSym| -> bool {
+            let mut stack = vec![root];
+            let mut seen = HashSet::new();
+            while let Some(cls) = stack.pop() {
+                if !seen.insert(cls) {
+                    continue;
+                }
+                if cls == tracked.primary {
+                    return true;
+                }
+                let Some(fields) = tracked.fields.get(&cls) else {
+                    return true;
+                };
+                if fields.is_empty() {
+                    return true;
+                }
+                for (f, target) in fields {
+                    if self.writes.writes_prop_or_accessor_static(f) {
+                        return true;
+                    }
+                    match target {
+                        Some(child) if *child != tracked.primary => stack.push(*child),
+                        Some(_) => {}
+                        None => return true,
+                    }
+                }
+                if let Some(methods) = tracked.methods.get(&cls)
+                    && methods
+                        .iter()
+                        .any(|m| self.writes.writes_prop_or_accessor_static(m))
+                {
+                    return true;
+                }
             }
             false
         };
@@ -3490,6 +3568,67 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 _ => false,
             }
         };
+        let factory_is_pure_param_array = obj.properties.iter().any(|p| {
+            let ObjectPropertyKind::ObjectProperty(op) = p else {
+                return false;
+            };
+            if !op.key.is_specific_static_name("useFactory") {
+                return false;
+            }
+            let (params, ret_expr) = match strip_parens(&op.value) {
+                Expression::ArrowFunctionExpression(a) if !a.r#async => {
+                    let ret = if let Some(e) = a.body.as_expression() {
+                        Some(e)
+                    } else if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) = &a.body {
+                        match b.statements.as_slice() {
+                            [Statement::ReturnStatement(r)] => r.argument.as_ref(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (&a.params, ret)
+                }
+                Expression::FunctionExpression(f) if !f.r#async && !f.generator => {
+                    let ret = f.body.as_ref().and_then(|b| match b.statements.as_slice() {
+                        [Statement::ReturnStatement(r)] => r.argument.as_ref(),
+                        _ => None,
+                    });
+                    (&f.params, ret)
+                }
+                _ => return false,
+            };
+            if params.rest.is_some() {
+                return false;
+            }
+            let sem = &self.p.files[file].semantic;
+            let param_syms: HashSet<SymbolId> = params
+                .items
+                .iter()
+                .filter_map(|p| {
+                    p.pattern
+                        .get_binding_identifier()
+                        .and_then(|id| id.symbol_id.get())
+                })
+                .collect();
+            if param_syms.len() != params.items.len() {
+                return false;
+            }
+            let Some(Expression::ArrayExpression(arr)) = ret_expr.map(strip_parens) else {
+                return false;
+            };
+            arr.elements.iter().all(|el| {
+                matches!(
+                    el.as_expression().map(strip_parens),
+                    Some(Expression::Identifier(id))
+                        if id
+                            .reference_id
+                            .get()
+                            .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                            .is_some_and(|s| param_syms.contains(&s))
+                )
+            })
+        });
         for prop in &obj.properties {
             let ObjectPropertyKind::ObjectProperty(op) = prop else {
                 continue;
@@ -3514,11 +3653,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let Expression::ArrayExpression(arr) = strip_parens(&op.value) else {
                         return true;
                     };
+                    let reject_all_for_inject = strict_external || !factory_is_pure_param_array;
                     for el in &arr.elements {
                         let Some(el_expr) = el.as_expression().map(strip_parens) else {
                             return true;
                         };
-                        if check_expr(el_expr, strict_external) {
+                        if check_expr(el_expr, reject_all_for_inject) {
                             return true;
                         }
                         // `{ token: OrdersController, optional: true }`
@@ -3526,7 +3666,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             for tp in &tok_obj.properties {
                                 if let ObjectPropertyKind::ObjectProperty(top) = tp
                                     && top.key.is_specific_static_name("token")
-                                    && check_expr(&top.value, strict_external)
+                                    && check_expr(&top.value, reject_all_for_inject)
                                 {
                                     return true;
                                 }
@@ -7365,6 +7505,7 @@ impl RuntimeDynamicLoadAudit<'_> {
             && !v.contains("prisma")
             && !v.starts_with("@nestjs/core")
             && !v.contains("nestjs-discovery")
+            && !v.contains("nestjs-plus/discovery")
             && !matches!(
                 v,
                 "module"
