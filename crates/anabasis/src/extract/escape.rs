@@ -343,8 +343,8 @@ fn resolve_this_field_method<'a>(
         }
         cur = par;
     };
-    let (target_file, target_class) = match outer.object.get_inner_expression() {
-        Expression::ThisExpression(_) => (file, enclosing_class),
+    let (is_self_call, target_file, target_class) = match outer.object.get_inner_expression() {
+        Expression::ThisExpression(_) => (true, file, enclosing_class),
         Expression::StaticMemberExpression(inner)
             if matches!(
                 inner.object.get_inner_expression(),
@@ -363,19 +363,27 @@ fn resolve_this_field_method<'a>(
                                 .pattern
                                 .get_binding_identifier()
                                 .is_some_and(|id| id.name == field_name)
-                                && let Some(ta) = &param.type_annotation
-                                && let oxc_ast::ast::TSType::TSTypeReference(tr) =
-                                    &ta.type_annotation
-                                && let oxc_ast::ast::TSTypeName::IdentifierReference(id) =
-                                    &tr.type_name
                             {
-                                ty_ident = Some(id);
+                                if !param.decorators.is_empty() {
+                                    return None;
+                                }
+                                if let Some(ta) = &param.type_annotation
+                                    && let oxc_ast::ast::TSType::TSTypeReference(tr) =
+                                        &ta.type_annotation
+                                    && let oxc_ast::ast::TSTypeName::IdentifierReference(id) =
+                                        &tr.type_name
+                                {
+                                    ty_ident = Some(id);
+                                }
                             }
                         }
                     }
                     oxc_ast::ast::ClassElement::PropertyDefinition(prop)
                         if prop.key.is_specific_static_name(field_name) =>
                     {
+                        if !prop.decorators.is_empty() || prop.value.is_some() {
+                            return None;
+                        }
                         if let Some(ta) = &prop.type_annotation
                             && let oxc_ast::ast::TSType::TSTypeReference(tr) = &ta.type_annotation
                             && let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &tr.type_name
@@ -395,7 +403,10 @@ fn resolve_this_field_method<'a>(
             let AstKind::Class(tc) = p.files[tf].semantic.symbol_declaration(tsym).kind() else {
                 return None;
             };
-            (tf, tc)
+            if tc.r#abstract || class_has_subclass(p, tc) || class_has_di_override(p, tc) {
+                return None;
+            }
+            (false, tf, tc)
         }
         _ => return None,
     };
@@ -404,7 +415,21 @@ fn resolve_this_field_method<'a>(
             && !m.r#static
             && m.kind == oxc_ast::ast::MethodDefinitionKind::Method
             && m.key.is_specific_static_name(method_name)
+            && m.value.body.is_some()
         {
+            if is_self_call {
+                let is_private = matches!(
+                    m.accessibility,
+                    Some(oxc_ast::ast::TSAccessibility::Private)
+                );
+                if !is_private
+                    && (target_class.r#abstract
+                        || class_has_subclass(p, target_class)
+                        || class_has_di_override(p, target_class))
+                {
+                    return None;
+                }
+            }
             return Some((target_file, &m.value));
         }
     }
@@ -1687,7 +1712,12 @@ fn this_or_field_callee_of<'a>(
                     m.accessibility,
                     Some(oxc_ast::ast::TSAccessibility::Private)
                 );
-                if !is_private && !in_static && class_has_subclass(p, enclosing_class) {
+                if !is_private
+                    && !in_static
+                    && (enclosing_class.r#abstract
+                        || class_has_subclass(p, enclosing_class)
+                        || class_has_di_override(p, enclosing_class))
+                {
                     return None;
                 }
                 let (uses_this, uses_arguments) = reads_this_or_arguments(&m.value);
@@ -1740,9 +1770,47 @@ fn class_has_subclass(p: &Project<'_>, target: &oxc_ast::ast::Class<'_>) -> bool
                 AstKind::Class(c)
                     if c.heritage.as_ref().is_some_and(|sc| match sc.expression.get_inner_expression() {
                         Expression::Identifier(id) => id.name.as_str() == name,
+                        Expression::StaticMemberExpression(m) => m.property.name.as_str() == name,
                         _ => false,
                     })
             )
+        })
+    })
+}
+
+/// Conservative check for NestJS custom provider overrides
+/// (`{ provide: TargetClass, useClass / useFactory / useValue / useExisting: ... }`).
+fn class_has_di_override(p: &Project<'_>, target: &oxc_ast::ast::Class<'_>) -> bool {
+    let Some(name) = target.id.as_ref().map(|id| id.name.as_str()) else {
+        return false;
+    };
+    p.files.iter().any(|src| {
+        src.semantic.nodes().iter().any(|n| {
+            let AstKind::ObjectExpression(obj) = n.kind() else {
+                return false;
+            };
+            let provides_target = obj.properties.iter().any(|prop| match prop {
+                ObjectPropertyKind::ObjectProperty(p)
+                    if p.key.is_specific_static_name("provide") =>
+                {
+                    match p.value.get_inner_expression() {
+                        Expression::Identifier(id) => id.name.as_str() == name,
+                        Expression::StaticMemberExpression(m) => m.property.name.as_str() == name,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            });
+            provides_target
+                && obj.properties.iter().any(|prop| match prop {
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        p.key.is_specific_static_name("useClass")
+                            || p.key.is_specific_static_name("useFactory")
+                            || p.key.is_specific_static_name("useValue")
+                            || p.key.is_specific_static_name("useExisting")
+                    }
+                    _ => false,
+                })
         })
     })
 }

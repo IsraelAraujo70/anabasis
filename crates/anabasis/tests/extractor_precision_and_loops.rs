@@ -796,3 +796,173 @@ export class AppModule {}
         "reassigned local receiving returned tx must fail closed to havoc"
     );
 }
+
+#[test]
+fn abstract_and_di_overridden_callees_do_not_hide_array_mutations() {
+    let dir = base_project("pr6-abstract-and-di-override-array");
+    let root = &dir.0;
+
+    write(
+        root,
+        "anabasis.promises.ts",
+        r#"
+import { promise } from 'anabasis';
+import type { LedgerLine } from '@prisma/client';
+
+promise<LedgerLine>('lines-are-fees', (l) => l.kind === 'FEE');
+"#,
+    );
+
+    write(
+        root,
+        "src/enricher.ts",
+        r#"
+import { Injectable } from '@nestjs/common';
+import { EntryKind, Prisma } from '@prisma/client';
+
+export abstract class EntryEnricher {
+  abstract enrich(entries: Prisma.LedgerLineCreateManyInput[], orderId: string): void;
+}
+
+@Injectable()
+export class DefaultEntryEnricher extends EntryEnricher {
+  enrich(entries: Prisma.LedgerLineCreateManyInput[], orderId: string) {
+    entries.push({
+      accountId: 'acc',
+      orderId,
+      kind: EntryKind.DEBIT,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 2,
+    });
+  }
+}
+
+@Injectable()
+export class ConcreteEnricher {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], _orderId: string) {
+    return entries.length;
+  }
+}
+
+@Injectable()
+export class MutatingEnricher {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], orderId: string) {
+    entries.push({
+      accountId: 'acc',
+      orderId,
+      kind: EntryKind.DEBIT,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 2,
+    });
+    return entries.length;
+  }
+}
+"#,
+    );
+
+    write(
+        root,
+        "src/orders.controller.ts",
+        r#"
+import { Controller, Param, Post } from '@nestjs/common';
+import { EntryKind, Prisma } from '@prisma/client';
+import { PrismaService } from './prisma.service.js';
+import { ConcreteEnricher, EntryEnricher } from './enricher.js';
+
+@Controller('orders')
+export class OrdersController {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly enricher: EntryEnricher,
+    private readonly concrete: ConcreteEnricher,
+  ) {}
+
+  @Post(':id/fee-abstract')
+  async feeAbstract(@Param('id') id: string) {
+    const entries: Prisma.LedgerLineCreateManyInput[] = [];
+    entries.push({
+      accountId: 'acc',
+      orderId: id,
+      kind: EntryKind.FEE,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 1,
+    });
+    this.enricher.enrich(entries, id);
+    await this.prisma.ledgerLine.createMany({ data: entries });
+  }
+
+  @Post(':id/fee-override')
+  async feeOverride(@Param('id') id: string) {
+    const entries: Prisma.LedgerLineCreateManyInput[] = [];
+    entries.push({
+      accountId: 'acc',
+      orderId: id,
+      kind: EntryKind.FEE,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 1,
+    });
+    this.concrete.inspect(entries, id);
+    await this.prisma.ledgerLine.createMany({ data: entries });
+  }
+}
+"#,
+    );
+
+    write(
+        root,
+        "src/app.module.ts",
+        r#"
+import { Module } from '@nestjs/common';
+import { PrismaService } from './prisma.service.js';
+import {
+  ConcreteEnricher,
+  DefaultEntryEnricher,
+  EntryEnricher,
+  MutatingEnricher,
+} from './enricher.js';
+import { OrdersController } from './orders.controller.js';
+
+@Module({
+  controllers: [OrdersController],
+  providers: [
+    PrismaService,
+    { provide: EntryEnricher, useClass: DefaultEntryEnricher },
+    { provide: ConcreteEnricher, useClass: MutatingEnricher },
+  ],
+})
+export class AppModule {}
+"#,
+    );
+
+    let ir = anabasis::extract(root).expect("extract");
+    let v = serde_json::to_value(&ir).expect("json");
+
+    for proc in [
+        "OrdersController.feeAbstract",
+        "OrdersController.feeOverride",
+    ] {
+        let body = Value::Array(process_body(&v, proc).to_vec());
+        assert!(
+            count_ops(&body, "havoc") > 0,
+            "{proc} must fail closed to havoc when callee is abstract or DI-overridden; body={body:#}"
+        );
+    }
+
+    let report =
+        anabasis::check_project(root, anabasis::check::Checker::everystate(), None).expect("check");
+    let promise = report
+        .promises
+        .iter()
+        .find(|p| p.promise == "lines-are-fees")
+        .expect("lines-are-fees verdict");
+    assert_eq!(
+        promise.verdict,
+        anabasis::check::Verdict::Violated,
+        "promise must be Violated, never Holds; got {:?}",
+        promise.verdict
+    );
+}
