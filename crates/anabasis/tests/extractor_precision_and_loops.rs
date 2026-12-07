@@ -966,3 +966,221 @@ export class AppModule {}
         promise.verdict
     );
 }
+
+#[test]
+fn shadowed_ctor_param_implements_and_aliased_di_override_fail_closed() {
+    let dir = base_project("pr6-r2-shadow-impl-alias-array");
+    let root = &dir.0;
+
+    write(
+        root,
+        "anabasis.promises.ts",
+        r#"
+import { promise } from 'anabasis';
+import type { LedgerLine } from '@prisma/client';
+
+promise<LedgerLine>('lines-are-fees', (l) => l.kind === 'FEE');
+"#,
+    );
+
+    write(
+        root,
+        "src/helpers.ts",
+        r#"
+import { Injectable } from '@nestjs/common';
+import { EntryKind, Prisma } from '@prisma/client';
+
+export class ShadowDecl {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], orderId: string) {
+    entries.push({
+      accountId: 'acc',
+      orderId,
+      kind: EntryKind.DEBIT,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 2,
+    });
+  }
+}
+
+@Injectable()
+export class ShadowParam {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], _orderId: string) {
+    return entries.length;
+  }
+  create(): ShadowDecl {
+    return new ShadowDecl();
+  }
+}
+
+export class ImplTarget {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], _orderId: string) {
+    return entries.length;
+  }
+}
+
+export class ImplMutating implements ImplTarget {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], orderId: string) {
+    entries.push({
+      accountId: 'acc',
+      orderId,
+      kind: EntryKind.DEBIT,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 2,
+    });
+    return entries.length;
+  }
+}
+
+@Injectable()
+export class AliasEnricher {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], _orderId: string) {
+    return entries.length;
+  }
+}
+
+@Injectable()
+export class AliasMutating {
+  inspect(entries: Prisma.LedgerLineCreateManyInput[], orderId: string) {
+    entries.push({
+      accountId: 'acc',
+      orderId,
+      kind: EntryKind.DEBIT,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 2,
+    });
+    return entries.length;
+  }
+}
+"#,
+    );
+
+    write(
+        root,
+        "src/orders.controller.ts",
+        r#"
+import { Controller, Param, Post } from '@nestjs/common';
+import { EntryKind, Prisma } from '@prisma/client';
+import { PrismaService } from './prisma.service.js';
+import {
+  AliasEnricher,
+  ImplMutating,
+  ImplTarget,
+  ShadowDecl,
+  ShadowParam,
+} from './helpers.js';
+
+@Controller('orders')
+export class OrdersController {
+  private readonly shadow: ShadowDecl;
+  private readonly impl: ImplTarget;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    shadow: ShadowParam,
+    private readonly aliased: AliasEnricher,
+  ) {
+    this.shadow = shadow.create();
+    this.impl = new ImplMutating();
+  }
+
+  @Post(':id/shadow')
+  async feeShadow(@Param('id') id: string) {
+    const entries: Prisma.LedgerLineCreateManyInput[] = [];
+    entries.push({
+      accountId: 'acc',
+      orderId: id,
+      kind: EntryKind.FEE,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 1,
+    });
+    this.shadow.inspect(entries, id);
+    await this.prisma.ledgerLine.createMany({ data: entries });
+  }
+
+  @Post(':id/impl')
+  async feeImpl(@Param('id') id: string) {
+    const entries: Prisma.LedgerLineCreateManyInput[] = [];
+    entries.push({
+      accountId: 'acc',
+      orderId: id,
+      kind: EntryKind.FEE,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 1,
+    });
+    this.impl.inspect(entries, id);
+    await this.prisma.ledgerLine.createMany({ data: entries });
+  }
+
+  @Post(':id/alias')
+  async feeAlias(@Param('id') id: string) {
+    const entries: Prisma.LedgerLineCreateManyInput[] = [];
+    entries.push({
+      accountId: 'acc',
+      orderId: id,
+      kind: EntryKind.FEE,
+      direction: 'DEBIT',
+      amount: '1.0000',
+      sequence: 1,
+    });
+    this.aliased.inspect(entries, id);
+    await this.prisma.ledgerLine.createMany({ data: entries });
+  }
+}
+"#,
+    );
+
+    write(
+        root,
+        "src/app.module.ts",
+        r#"
+import { Module } from '@nestjs/common';
+import { PrismaService } from './prisma.service.js';
+import { AliasEnricher as AE, AliasMutating, ShadowParam } from './helpers.js';
+import { OrdersController } from './orders.controller.js';
+
+@Module({
+  controllers: [OrdersController],
+  providers: [
+    PrismaService,
+    ShadowParam,
+    { provide: AE, useClass: AliasMutating },
+  ],
+})
+export class AppModule {}
+"#,
+    );
+
+    let ir = anabasis::extract(root).expect("extract");
+    let v = serde_json::to_value(&ir).expect("json");
+
+    for proc in [
+        "OrdersController.feeShadow",
+        "OrdersController.feeImpl",
+        "OrdersController.feeAlias",
+    ] {
+        let body = Value::Array(process_body(&v, proc).to_vec());
+        assert!(
+            count_ops(&body, "havoc") > 0,
+            "{proc} must fail closed to havoc; body={body:#}"
+        );
+    }
+
+    let report =
+        anabasis::check_project(root, anabasis::check::Checker::everystate(), None).expect("check");
+    let promise = report
+        .promises
+        .iter()
+        .find(|p| p.promise == "lines-are-fees")
+        .expect("lines-are-fees verdict");
+    assert_eq!(
+        promise.verdict,
+        anabasis::check::Verdict::Violated,
+        "promise must be Violated, never Holds; got {:?}",
+        promise.verdict
+    );
+}
