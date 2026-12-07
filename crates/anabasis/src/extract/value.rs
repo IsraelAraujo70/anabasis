@@ -104,6 +104,10 @@ pub enum Value<'a> {
     IdGenerator,
     /// What such a function returned: a value no other run can know.
     RandomId,
+    /// Some defined non-nullish scalar value (e.g. a created row's `@id`
+    /// column): never `undefined` or `null`, and never equal to any other
+    /// value.
+    DefinedScalar,
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),

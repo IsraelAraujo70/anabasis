@@ -434,6 +434,169 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .unwrap_or_default();
                 self.reaching_call_method(call, &alts, Some(prop))
             }
+            Value::OneOf(alts)
+                if prop == "push"
+                    && !self.writes.writes("push")
+                    && !self.writes.accessor("push")
+                    && !alts.is_empty()
+                    && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
+            {
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                let args = self.eval_args(&call.arguments);
+                if let Expression::Identifier(id) = strip_parens(object_expr)
+                    && let Some(sym) = self.symbol_of(self.file(), id)
+                    && self.frame().locals.contains_key(&sym)
+                {
+                    if self.loops == 0
+                        && !has_spread
+                        && alts.len() <= 8
+                        && alts.iter().all(
+                            |a| matches!(a, Value::Array(items) if items.len() + args.len() <= 16),
+                        )
+                    {
+                        let next_alts: Vec<Value<'a>> = alts
+                            .iter()
+                            .map(|a| {
+                                let Value::Array(items) = a else {
+                                    unreachable!();
+                                };
+                                let mut next = items.as_ref().clone();
+                                next.extend(args.iter().cloned());
+                                Value::Array(Rc::new(next))
+                            })
+                            .collect();
+                        self.frame_mut()
+                            .locals
+                            .insert(sym, super::dedup_array_oneof(next_alts));
+                        return Value::Unknown;
+                    }
+                    let mut reaching = Vec::new();
+                    for a in &args {
+                        if self.value_reaches_db_in_ctx(a) {
+                            reaching.push(a.clone());
+                        }
+                    }
+                    let fallback = if reaching.is_empty() {
+                        Value::Unknown
+                    } else {
+                        Value::Reaching(Rc::new(reaching))
+                    };
+                    self.frame_mut().locals.insert(sym, fallback);
+                }
+                Value::Unknown
+            }
+            Value::OneOf(alts)
+                if prop == "filter"
+                    && !self.writes.writes("filter")
+                    && !self.writes.accessor("filter")
+                    && !alts.is_empty()
+                    && alts.len() <= 8
+                    && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
+            {
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                let args = self.eval_args(&call.arguments);
+                if !has_spread
+                    && self.pure == 0
+                    && let [Value::Func(pred)] = args.as_slice()
+                    && self.is_pure_single_expr_callback(pred)
+                {
+                    let mut out_alts = Vec::with_capacity(alts.len());
+                    let mut ok = true;
+                    for alt in alts.iter() {
+                        let Value::Array(items) = alt else {
+                            ok = false;
+                            break;
+                        };
+                        if items.len() > 16 {
+                            ok = false;
+                            break;
+                        }
+                        match self.eval_pure_array_filter(items, pred, call.span) {
+                            Some(filtered) => out_alts.push(Value::Array(Rc::new(filtered))),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return super::dedup_array_oneof(out_alts);
+                    }
+                }
+                if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                    self.call_havoc(call.span);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "passes database access to `{}.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span())
+                        ),
+                    );
+                }
+                Value::Unknown
+            }
+            Value::OneOf(alts)
+                if prop == "sort"
+                    && !self.writes.writes("sort")
+                    && !self.writes.accessor("sort")
+                    && !alts.is_empty()
+                    && alts.len() <= 8
+                    && alts.iter().all(|a| matches!(a, Value::Array(_))) =>
+            {
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                let args = self.eval_args(&call.arguments);
+                let fresh_receiver =
+                    matches!(strip_parens(object_expr), Expression::ArrayExpression(_));
+                if fresh_receiver
+                    && !has_spread
+                    && self.pure == 0
+                    && let [Value::Func(cmp)] = args.as_slice()
+                    && self.is_pure_single_expr_callback(cmp)
+                {
+                    let mut out_alts = Vec::new();
+                    let mut ok = true;
+                    for alt in alts.iter() {
+                        let Value::Array(items) = alt else {
+                            ok = false;
+                            break;
+                        };
+                        if items.len() > 3 {
+                            ok = false;
+                            break;
+                        }
+                        match self.eval_pure_array_sort(items, cmp, call.span) {
+                            Some(sorted) => out_alts.push(sorted),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return super::dedup_array_oneof(out_alts);
+                    }
+                }
+                if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                    self.call_havoc(call.span);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "passes database access to `{}.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span())
+                        ),
+                    );
+                }
+                Value::Unknown
+            }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
                 self.alternatives(call.span, &alts, |x, alt| match alt {
@@ -526,6 +689,143 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }),
                     _ => Value::Cond(ICond::Opaque),
                 }
+            }
+            Value::Array(items)
+                if prop == "push"
+                    && !self.writes.writes("push")
+                    && !self.writes.accessor("push") =>
+            {
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                let args = self.eval_args(&call.arguments);
+                if let Expression::Identifier(id) = strip_parens(object_expr)
+                    && let Some(sym) = self.symbol_of(self.file(), id)
+                    && self.frame().locals.contains_key(&sym)
+                {
+                    if self.loops == 0 && !has_spread && items.len() + args.len() <= 16 {
+                        let mut next = items.as_ref().clone();
+                        next.extend(args);
+                        let len = next.len();
+                        self.frame_mut()
+                            .locals
+                            .insert(sym, Value::Array(Rc::new(next)));
+                        return Value::Num(len as f64);
+                    }
+                    let mut reaching = Vec::new();
+                    for a in &args {
+                        if self.value_reaches_db_in_ctx(a) {
+                            reaching.push(a.clone());
+                        }
+                    }
+                    let fallback = if reaching.is_empty() {
+                        Value::Unknown
+                    } else {
+                        Value::Reaching(Rc::new(reaching))
+                    };
+                    self.frame_mut().locals.insert(sym, fallback);
+                }
+                Value::Unknown
+            }
+            Value::Array(items)
+                if prop == "map"
+                    && items.is_empty()
+                    && !self.writes.writes("map")
+                    && !self.writes.accessor("map") =>
+            {
+                self.eval_args(&call.arguments);
+                Value::Array(Rc::new(Vec::new()))
+            }
+            Value::Array(items)
+                if prop == "filter"
+                    && !self.writes.writes("filter")
+                    && !self.writes.accessor("filter") =>
+            {
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                let args = self.eval_args(&call.arguments);
+                if items.is_empty() {
+                    return Value::Array(Rc::new(Vec::new()));
+                }
+                if !has_spread
+                    && self.pure == 0
+                    && items.len() <= 16
+                    && let [Value::Func(pred)] = args.as_slice()
+                    && self.is_pure_single_expr_callback(pred)
+                    && let Some(filtered) = self.eval_pure_array_filter(items, pred, call.span)
+                {
+                    return Value::Array(Rc::new(filtered));
+                }
+                if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                    self.call_havoc(call.span);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "passes database access to `{}.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span())
+                        ),
+                    );
+                }
+                Value::Unknown
+            }
+            Value::Array(items)
+                if prop == "sort"
+                    && !self.writes.writes("sort")
+                    && !self.writes.accessor("sort") =>
+            {
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
+                let args = self.eval_args(&call.arguments);
+                if items.is_empty() {
+                    return Value::Array(items.clone());
+                }
+                let fresh_receiver =
+                    matches!(strip_parens(object_expr), Expression::ArrayExpression(_));
+                if fresh_receiver
+                    && !has_spread
+                    && self.pure == 0
+                    && items.len() <= 3
+                    && let [Value::Func(cmp)] = args.as_slice()
+                    && self.is_pure_single_expr_callback(cmp)
+                    && let Some(sorted) = self.eval_pure_array_sort(items, cmp, call.span)
+                {
+                    return sorted;
+                }
+                if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                    self.call_havoc(call.span);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "passes database access to `{}.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span())
+                        ),
+                    );
+                }
+                Value::Unknown
+            }
+            Value::Num(_) | Value::Number(_) | Value::Name(_)
+                if prop == "toFixed"
+                    && !self.writes.writes("toFixed")
+                    && !self.writes.accessor("toFixed") =>
+            {
+                let args = self.eval_args(&call.arguments);
+                if !args.iter().any(|a| self.value_reaches_db_in_ctx(a))
+                    && matches!(
+                        args.as_slice(),
+                        [Value::Num(n)] if n.fract() == 0.0 && *n >= 2.0 && *n <= 20.0
+                    )
+                    && self
+                        .num_val(&Value::Decimal(Rc::new(object.clone())))
+                        .is_some()
+                {
+                    return Value::Decimal(Rc::new(object));
+                }
+                Value::Unknown
             }
             Value::Unresolved(dep) => {
                 let dep = dep.clone();
@@ -2320,6 +2620,230 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         walk(self, &v, &mut HashMap::new())
+    }
+
+    /// True when `func` is a non-async, side-effect-free single-expression
+    /// callback (such as `(a, b) => a.seq - b.seq` or `(x) => x.amount > 0`)
+    /// that performs no calls, assignments, or getter reads.
+    fn is_pure_single_expr_callback(&self, func: &Rc<Func<'a>>) -> bool {
+        if !func.bound.is_empty() {
+            return false;
+        }
+        let expr = match func.kind {
+            FuncKind::Arrow(a) => {
+                if a.r#async
+                    || a.params.rest.is_some()
+                    || a.params.items.iter().any(|p| p.initializer.is_some())
+                {
+                    return false;
+                }
+                match &a.body {
+                    ArrowFunctionBody::FunctionBody(body) => match body.statements.as_slice() {
+                        [Statement::ReturnStatement(r)] => match &r.argument {
+                            Some(e) => e,
+                            None => return false,
+                        },
+                        _ => return false,
+                    },
+                    other => match other.as_expression() {
+                        Some(e) => e,
+                        None => return false,
+                    },
+                }
+            }
+            FuncKind::Function(f) => {
+                if f.r#async
+                    || f.generator
+                    || f.params.rest.is_some()
+                    || f.params.items.iter().any(|p| p.initializer.is_some())
+                {
+                    return false;
+                }
+                match f.body.as_ref().map(|b| b.statements.as_slice()) {
+                    Some([Statement::ReturnStatement(r)]) => match &r.argument {
+                        Some(e) => e,
+                        None => return false,
+                    },
+                    _ => return false,
+                }
+            }
+        };
+        self.expr_is_pure_callback_expr(expr)
+    }
+
+    fn expr_is_pure_callback_expr(&self, expr: &'a Expression<'a>) -> bool {
+        match strip_parens(expr) {
+            Expression::Identifier(_)
+            | Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_) => true,
+            Expression::StaticMemberExpression(m) => {
+                !self.writes.accessor(m.property.name.as_str())
+                    && self.expr_is_pure_callback_expr(&m.object)
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                oxc_ast::ast::ChainElement::StaticMemberExpression(m) => {
+                    !self.writes.accessor(m.property.name.as_str())
+                        && self.expr_is_pure_callback_expr(&m.object)
+                }
+                _ => false,
+            },
+            Expression::UnaryExpression(u) => {
+                !matches!(u.operator, oxc_ast::ast::UnaryOperator::Delete)
+                    && self.expr_is_pure_callback_expr(&u.argument)
+            }
+            Expression::BinaryExpression(b) => {
+                self.expr_is_pure_callback_expr(&b.left)
+                    && self.expr_is_pure_callback_expr(&b.right)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_is_pure_callback_expr(&l.left)
+                    && self.expr_is_pure_callback_expr(&l.right)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.expr_is_pure_callback_expr(&c.test)
+                    && self.expr_is_pure_callback_expr(&c.consequent)
+                    && self.expr_is_pure_callback_expr(&c.alternate)
+            }
+            Expression::CallExpression(c) => {
+                !c.optional
+                    && c.arguments.len() == 1
+                    && c.arguments[0]
+                        .as_expression()
+                        .is_some_and(|a| self.expr_is_pure_callback_expr(a))
+                    && (self.is_global(&c.callee, "Boolean") || self.is_global(&c.callee, "Number"))
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_pure_array_filter(
+        &mut self,
+        items: &[Value<'a>],
+        pred: &Rc<Func<'a>>,
+        span: Span,
+    ) -> Option<Vec<Value<'a>>> {
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let uncovered_before = self.uncovered.len();
+            let untracked_before = self.untracked_writes.len();
+            let mut res = Value::Unknown;
+            let ops = self.capture(|x| {
+                res = x.call_func(
+                    pred,
+                    vec![
+                        item.clone(),
+                        Value::Num(idx as f64),
+                        Value::Array(Rc::new(items.to_vec())),
+                    ],
+                    span,
+                );
+            });
+            if !ops.is_empty()
+                || self.uncovered.len() != uncovered_before
+                || self.untracked_writes.len() != untracked_before
+            {
+                return None;
+            }
+            if truthy_concrete(&res)? {
+                out.push(item.clone());
+            }
+        }
+        Some(out)
+    }
+
+    fn eval_pure_array_sort(
+        &mut self,
+        items: &[Value<'a>],
+        cmp: &Rc<Func<'a>>,
+        span: Span,
+    ) -> Option<Value<'a>> {
+        if items.len() <= 1 {
+            return Some(Value::Array(Rc::new(items.to_vec())));
+        }
+        let mut exact_pairs = true;
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        // Probe all unordered pairs to ensure comparator never throws/emits ops
+        // and collect concrete orderings when available.
+        let mut cmp_results: HashMap<(usize, usize), f64> = HashMap::new();
+        for i in 0..items.len() {
+            for j in 0..items.len() {
+                if i == j {
+                    continue;
+                }
+                let uncovered_before = self.uncovered.len();
+                let untracked_before = self.untracked_writes.len();
+                let mut res = Value::Unknown;
+                let ops = self.capture(|x| {
+                    res = x.call_func(cmp, vec![items[i].clone(), items[j].clone()], span);
+                });
+                if !ops.is_empty()
+                    || self.uncovered.len() != uncovered_before
+                    || self.untracked_writes.len() != untracked_before
+                {
+                    return None;
+                }
+                if let Value::Num(n) = res
+                    && n.is_finite()
+                {
+                    cmp_results.insert((i, j), n);
+                } else {
+                    exact_pairs = false;
+                }
+            }
+        }
+        if exact_pairs {
+            order.sort_by(|&a, &b| {
+                if a == b {
+                    std::cmp::Ordering::Equal
+                } else {
+                    cmp_results
+                        .get(&(a, b))
+                        .copied()
+                        .unwrap_or(0.0)
+                        .total_cmp(&0.0)
+                }
+            });
+            let sorted: Vec<Value<'a>> = order.into_iter().map(|i| items[i].clone()).collect();
+            return Some(Value::Array(Rc::new(sorted)));
+        }
+        // Sound over-approximation for small arrays (`len <= 3`): every
+        // permutation of `items` as a `Value::OneOf`.
+        Some(one_of(value_permutations(items)))
+    }
+}
+
+fn truthy_concrete(v: &Value<'_>) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Null | Value::Undefined => Some(false),
+        Value::Num(n) => Some(*n != 0.0 && !n.is_nan()),
+        Value::Str(s) => Some(!s.is_empty()),
+        Value::Object(_) | Value::Array(_) | Value::Instance(_) | Value::Func(_) => Some(true),
+        _ => None,
+    }
+}
+
+fn value_permutations<'a>(items: &[Value<'a>]) -> Vec<Value<'a>> {
+    let arr = |v: Vec<Value<'a>>| Value::Array(Rc::new(v));
+    match items {
+        [] => vec![arr(Vec::new())],
+        [a] => vec![arr(vec![a.clone()])],
+        [a, b] => vec![
+            arr(vec![a.clone(), b.clone()]),
+            arr(vec![b.clone(), a.clone()]),
+        ],
+        [a, b, c] => vec![
+            arr(vec![a.clone(), b.clone(), c.clone()]),
+            arr(vec![a.clone(), c.clone(), b.clone()]),
+            arr(vec![b.clone(), a.clone(), c.clone()]),
+            arr(vec![b.clone(), c.clone(), a.clone()]),
+            arr(vec![c.clone(), a.clone(), b.clone()]),
+            arr(vec![c.clone(), b.clone(), a.clone()]),
+        ],
+        _ => unreachable!("value_permutations called with at most 3 items"),
     }
 }
 

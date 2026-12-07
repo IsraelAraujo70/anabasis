@@ -94,12 +94,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 let cond = self.to_cond(&test);
                 let (on_then, on_else) = self.test_narrowing(&s.test);
+                let saved_arrays: Vec<(oxc_semantic::SymbolId, Value<'a>)> = self
+                    .frame()
+                    .locals
+                    .iter()
+                    .filter(|(_, v)| is_bounded_array_val(v))
+                    .map(|(&sym, v)| (sym, v.clone()))
+                    .collect();
                 let then = self.capture(|x| x.with_narrowing(on_then, |x| x.exec(&s.consequent)));
+                let then_arrays: Vec<(oxc_semantic::SymbolId, Value<'a>)> = saved_arrays
+                    .iter()
+                    .filter_map(|(sym, _)| {
+                        self.frame().locals.get(sym).cloned().map(|v| (*sym, v))
+                    })
+                    .collect();
+                for (sym, orig) in &saved_arrays {
+                    self.frame_mut().locals.insert(*sym, orig.clone());
+                }
                 let otherwise = self.capture(|x| {
                     if let Some(alt) = &s.alternate {
                         x.with_narrowing(on_else, |x| x.exec(alt));
                     }
                 });
+                for (sym, then_v) in then_arrays {
+                    if let Some(else_v) = self.frame().locals.get(&sym).cloned() {
+                        let merged = merge_array_values(self, then_v, else_v);
+                        self.frame_mut().locals.insert(sym, merged);
+                    }
+                }
                 if !then.is_empty() || !otherwise.is_empty() {
                     let site = self.site(s.span);
                     self.emit(IOp::If {
@@ -136,6 +158,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Statement::SwitchStatement(s) => self.exec_switch(s),
             Statement::ForOfStatement(s) => self.exec_for_of(s),
+            Statement::ForStatement(s) => self.exec_for(stmt, s),
             Statement::BreakStatement(b) => {
                 let label = b.label.as_ref().map(|l| l.name.as_str());
                 let target = self
@@ -171,7 +194,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     body = &inner.body;
                 }
                 match body {
-                    Statement::ForOfStatement(_) | Statement::SwitchStatement(_) => {
+                    Statement::ForOfStatement(_)
+                    | Statement::ForStatement(_)
+                    | Statement::SwitchStatement(_) => {
                         self.labels = labels;
                         self.exec(body);
                     }
@@ -200,12 +225,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             | Statement::TSExternalModuleDeclaration(_)
             | Statement::TSGlobalDeclaration(_)
             | Statement::TSImportEqualsDeclaration(_) => {}
-            Statement::ForStatement(_)
-            | Statement::ForInStatement(_)
+            Statement::ForInStatement(_)
             | Statement::WhileStatement(_)
             | Statement::DoWhileStatement(_) => self.unsupported_stmt(
                 stmt,
-                "a loop the extractor does not model (only `for ... of` is): anything may happen to tracked rows here",
+                "a loop the extractor does not model (only `for ... of` and `for` are): anything may happen to tracked rows here",
             ),
             _ => self.unsupported_stmt(
                 stmt,
@@ -361,4 +385,80 @@ pub(crate) fn lower_first(name: &str) -> String {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+pub(super) fn is_bounded_array_val(v: &Value<'_>) -> bool {
+    matches!(v, Value::Array(_))
+        || matches!(v, Value::OneOf(alts) if !alts.is_empty() && alts.len() <= 8 && alts.iter().all(|a| matches!(a, Value::Array(_))))
+}
+
+fn same_plain_value(a: &Value<'_>, b: &Value<'_>) -> bool {
+    match (a, b) {
+        (Value::Unknown, Value::Unknown)
+        | (Value::Undefined, Value::Undefined)
+        | (Value::Null, Value::Null)
+        | (Value::Missing, Value::Missing)
+        | (Value::RandomId, Value::RandomId)
+        | (Value::DefinedScalar, Value::DefinedScalar) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Num(x), Value::Num(y)) => x.to_bits() == y.to_bits(),
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Name(x), Value::Name(y)) => x == y,
+        (Value::Status(x), Value::Status(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::Decimal(x), Value::Decimal(y)) => {
+            std::rc::Rc::ptr_eq(x, y) || same_plain_value(x, y)
+        }
+        (Value::Mutable(x), Value::Mutable(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => {
+            std::rc::Rc::ptr_eq(x, y)
+                || (x.len() == y.len()
+                    && x.iter().zip(y.iter()).all(|(u, v)| same_plain_value(u, v)))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            std::rc::Rc::ptr_eq(x, y)
+                || (x.opaque == y.opaque
+                    && x.absent == y.absent
+                    && x.props.len() == y.props.len()
+                    && x.props.iter().all(|(k, vx)| {
+                        y.props
+                            .iter()
+                            .any(|(ky, vy)| ky == k && same_plain_value(vx, vy))
+                    }))
+        }
+        _ => a.same(b),
+    }
+}
+
+pub(super) fn dedup_array_oneof<'a>(values: Vec<Value<'a>>) -> Value<'a> {
+    let mut flat = Vec::new();
+    for v in values {
+        match v {
+            Value::OneOf(alts) => flat.extend(alts.iter().cloned()),
+            other => flat.push(other),
+        }
+    }
+    let mut distinct: Vec<Value<'a>> = Vec::new();
+    for v in flat {
+        if !distinct.iter().any(|d| same_plain_value(d, &v)) {
+            distinct.push(v);
+        }
+    }
+    match distinct.len() {
+        0 => Value::Unknown,
+        1 => distinct.pop().unwrap_or(Value::Unknown),
+        2..=8 => Value::OneOf(std::rc::Rc::new(distinct)),
+        _ => Value::Unknown,
+    }
+}
+
+pub(super) fn merge_array_values<'a>(
+    ex: &mut Extractor<'_, 'a>,
+    a: Value<'a>,
+    b: Value<'a>,
+) -> Value<'a> {
+    if is_bounded_array_val(&a) && is_bounded_array_val(&b) {
+        return dedup_array_oneof(vec![a, b]);
+    }
+    ex.merge(a, b)
 }

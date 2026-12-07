@@ -303,34 +303,91 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .scoping()
             .symbol_scope_id(symbol)
             == self.p.files[file].semantic.scoping().root_scope_id();
-        let proto_or_dynamic = self.writes.writes_dynamic()
-            || self.writes.symbol_tampered
+        let proto_tampered = self.writes.symbol_tampered
             || self.writes.writes("__proto__")
             || self.writes.writes("prototype")
             || self.writes.accessor("__proto__")
             || self.writes.accessor("prototype")
             || self.writes.writes("Object");
         let may_alias_external_write = |this: &Self, v: &Value<'a>| -> bool {
-            (is_top_level || proto_or_dynamic) && this.object_may_change(v)
+            (is_top_level || proto_tampered) && this.object_may_change(v)
         };
+        let single_use_linear = !is_top_level
+            && self.is_plain_value_allow_opaque(&value)
+            && nesting(&value) <= 1
+            && self.is_single_use_linear(file, symbol);
+        let array_safe = matches!(&value, Value::Array(_))
+            || matches!(&value, Value::OneOf(alts) if !alts.is_empty() && alts.iter().all(|a| matches!(a, Value::Array(_))));
+        let push_or_ro_array = array_safe
+            && !is_top_level
+            && !proto_tampered
+            && self.is_plain_value(&value)
+            && self.is_local_push_or_readonly_array(file, symbol);
         let unstable = match &value {
             Value::OneOf(alts) => alts.iter().any(|a| {
                 matches!(a, Value::Object(_) | Value::CondObj(_) | Value::Array(_))
-                    && (self.escapes(file, symbol, nesting(a)) || may_alias_external_write(self, a))
+                    && ((!single_use_linear
+                        && !push_or_ro_array
+                        && self.escapes(file, symbol, nesting(a)))
+                        || (!push_or_ro_array && may_alias_external_write(self, a)))
             }),
             Value::Object(o) => {
                 let safe_methods = self.this_free_object_methods(o);
-                self.escapes_with_safe_methods(file, symbol, nesting(&value), &safe_methods)
+                (!single_use_linear
+                    && self.escapes_with_safe_methods(file, symbol, nesting(&value), &safe_methods))
                     || may_alias_external_write(self, &value)
             }
             Value::CondObj(_) => {
-                self.escapes(file, symbol, nesting(&value))
+                (!single_use_linear && self.escapes(file, symbol, nesting(&value)))
                     || may_alias_external_write(self, &value)
             }
-            Value::Array(_) => self.escapes(file, symbol, nesting(&value)),
+            Value::Array(_) => {
+                !single_use_linear
+                    && !push_or_ro_array
+                    && self.escapes(file, symbol, nesting(&value))
+            }
             _ => false,
         };
         if unstable {
+            // If an object's own top-level properties do not escape (`nest == 1`),
+            // only its nested sub-containers (`nesting >= 1`) can be mutated:
+            // preserve scalar properties and downgrade only nested sub-containers.
+            if let Value::Object(ref o) = value
+                && !may_alias_external_write(self, &value)
+                && !self.value_reaches_db_in_ctx(&value)
+                && !self.has_summary_arg(&value)
+                && nesting(&value) >= 2
+                && o.props.iter().any(|(_, v)| nesting(v) == 0)
+                && !self.escapes_with_safe_methods(
+                    file,
+                    symbol,
+                    1,
+                    &self.this_free_object_methods(o),
+                )
+            {
+                let mut props = Vec::with_capacity(o.props.len());
+                for (k, v) in &o.props {
+                    if nesting(v) == 0 {
+                        props.push((k.clone(), v.clone()));
+                    } else {
+                        self.make_dirty(v);
+                        let sub_id = self.fresh_mutable(file, symbol);
+                        if self.value_has_sql(v) {
+                            self.process_db.sql_containers.insert(sub_id);
+                        }
+                        if self.value_reaches_db_or_class(v) {
+                            self.taint_class_mutable(sub_id);
+                        }
+                        self.link_nested_mutables(sub_id, v);
+                        props.push((k.clone(), Value::Mutable(sub_id)));
+                    }
+                }
+                return Value::Object(Rc::new(Obj {
+                    props,
+                    opaque: true,
+                    absent: o.absent.clone(),
+                }));
+            }
             self.make_dirty(&value);
             if self.value_reaches_db_in_ctx(&value) {
                 return Value::Reaching(Rc::new(vec![value]));
@@ -352,6 +409,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Name(_) | Value::Row(_) if self.written_through(file, symbol) => {
                 self.make_dirty(&value);
                 Value::Unknown
+            }
+            Value::Instance(inst)
+                if inst.fields.is_some()
+                    && (self.written_through(file, symbol) || self.escapes(file, symbol, 1)) =>
+            {
+                let class = inst.class;
+                let container = inst.container;
+                let fields_plain = inst
+                    .fields
+                    .as_ref()
+                    .is_some_and(|fs| fs.values().all(|fv| self.is_plain_value(fv)));
+                if fields_plain
+                    && self.is_plain_data_class(class)
+                    && !self.is_single_use_linear(file, symbol)
+                {
+                    self.make_dirty(&value);
+                    Value::Instance(Rc::new(Instance {
+                        class,
+                        fields: None,
+                        container,
+                    }))
+                } else {
+                    value
+                }
             }
             _ => value,
         }
@@ -3233,7 +3314,184 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .collect();
         rights
             .into_iter()
-            .any(|e| self.expr_reaches_db_in_ctx(e, false))
+            .any(|e| self.assigned_rhs_result_reaches_db(file, e, 0))
+    }
+
+    /// Whether the *value produced* by `expr` may reach the database (as
+    /// opposed to merely touching the database while running). For `await
+    /// this.method(...)` on a concrete private/leaf class method, inspects the
+    /// method's `return` expressions instead of treating DB-writing side
+    /// effects in the body as a DB-reaching return value.
+    fn assigned_rhs_result_reaches_db(
+        &mut self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+        depth: u32,
+    ) -> bool {
+        if depth > 4 {
+            return self.expr_reaches_db_in_ctx(expr, false);
+        }
+        let inner = match strip_parens(expr) {
+            Expression::AwaitExpression(aw) => strip_parens(&aw.argument),
+            other => other,
+        };
+        if let Expression::CallExpression(call) = inner
+            && !call.optional
+            && let Expression::StaticMemberExpression(m) = strip_parens(&call.callee)
+            && matches!(strip_parens(&m.object), Expression::ThisExpression(_))
+            && let Value::Instance(inst) = self.frame().this.clone()
+            && inst.class.file == file
+            && let Some(method_fn) = self.concrete_this_method(inst.class, m.property.name.as_str())
+            && let Some(body) = &method_fn.body
+        {
+            let mut rets = Vec::new();
+            collect_direct_returns(&body.statements, &mut rets);
+            let mut all_safe = true;
+            for ret in rets {
+                let ret_inner = match strip_parens(ret) {
+                    Expression::AwaitExpression(aw) => strip_parens(&aw.argument),
+                    other => other,
+                };
+                if let Expression::Identifier(id) = ret_inner
+                    && let Some(pidx) = method_fn.params.items.iter().position(|p| {
+                        p.pattern
+                            .get_binding_identifier()
+                            .is_some_and(|bid| bid.name == id.name)
+                    })
+                {
+                    let arg_reaches = call
+                        .arguments
+                        .get(pidx)
+                        .and_then(Argument::as_expression)
+                        .is_some_and(|a| self.assigned_rhs_result_reaches_db(file, a, depth + 1));
+                    if arg_reaches {
+                        all_safe = false;
+                        break;
+                    }
+                    continue;
+                }
+                if let Expression::CallExpression(rc) = ret_inner
+                    && !rc.optional
+                    && let Expression::StaticMemberExpression(rm) = strip_parens(&rc.callee)
+                    && matches!(strip_parens(&rm.object), Expression::ThisExpression(_))
+                {
+                    if self.assigned_rhs_result_reaches_db(file, ret_inner, depth + 1) {
+                        all_safe = false;
+                        break;
+                    }
+                    continue;
+                }
+                // Static mapper call returning a plain object literal (e.g.
+                // `Mapper.toDomain(row)` where `row` comes from an ORM
+                // query) does not return a DB handle.
+                if let Expression::CallExpression(rc) = ret_inner
+                    && !rc.optional
+                    && !self.expr_reaches_db_in_ctx(&rc.callee, false)
+                    && self.call_returns_plain_object_literal(file, rc)
+                {
+                    continue;
+                }
+                if self.expr_reaches_db_in_ctx(ret, false) {
+                    all_safe = false;
+                    break;
+                }
+            }
+            if all_safe {
+                return false;
+            }
+        }
+        self.expr_reaches_db_in_ctx(expr, false)
+    }
+
+    fn concrete_this_method(&self, class: ClassRef<'a>, name: &str) -> Option<&'a Function<'a>> {
+        for el in &class.class.body.body {
+            if let oxc_ast::ast::ClassElement::MethodDefinition(m) = el
+                && !m.r#static
+                && m.kind == oxc_ast::ast::MethodDefinitionKind::Method
+                && m.key.is_specific_static_name(name)
+                && m.value.body.is_some()
+            {
+                let is_private = matches!(
+                    m.accessibility,
+                    Some(oxc_ast::ast::TSAccessibility::Private)
+                );
+                if is_private {
+                    return Some(&m.value);
+                }
+            }
+        }
+        None
+    }
+
+    fn call_returns_plain_object_literal(
+        &mut self,
+        file: FileId,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> bool {
+        let Expression::StaticMemberExpression(m) = strip_parens(&call.callee) else {
+            return false;
+        };
+        let Expression::Identifier(cls_id) = strip_parens(&m.object) else {
+            return false;
+        };
+        let Value::Class(cls) = self.lookup_in(file, cls_id) else {
+            return false;
+        };
+        let Some(f) = cls.class.body.body.iter().find_map(|el| match el {
+            oxc_ast::ast::ClassElement::MethodDefinition(md)
+                if md.r#static
+                    && md.kind == oxc_ast::ast::MethodDefinitionKind::Method
+                    && md.key.is_specific_static_name(m.property.name.as_str()) =>
+            {
+                md.value.body.as_ref().map(|b| (&md.value, b))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let args_non_db = call.arguments.iter().all(|a| {
+            a.as_expression().is_some_and(|ae| {
+                if let Expression::Identifier(id) = strip_parens(ae)
+                    && let Some(sym) = self.symbol_of(file, id)
+                    && let oxc_ast::AstKind::VariableDeclarator(vd) =
+                        self.p.files[file].semantic.nodes().kind(
+                            self.p.files[file]
+                                .semantic
+                                .scoping()
+                                .symbol_declaration(sym),
+                        )
+                    && let Some(init) = &vd.init
+                {
+                    let init_inner = match strip_parens(init) {
+                        Expression::AwaitExpression(aw) => strip_parens(&aw.argument),
+                        other => other,
+                    };
+                    if let Expression::CallExpression(ic) = init_inner
+                        && let Expression::StaticMemberExpression(im) = strip_parens(&ic.callee)
+                        && let Expression::StaticMemberExpression(im2) = strip_parens(&im.object)
+                        && self
+                            .p
+                            .data
+                            .model_accessor(&self.p.schema, im2.property.name.as_str())
+                            .is_some()
+                    {
+                        return true;
+                    }
+                }
+                !self.expr_reaches_db_in_ctx(ae, false)
+            })
+        });
+        let mut rets = Vec::new();
+        collect_direct_returns(&f.1.statements, &mut rets);
+        args_non_db
+            && !rets.is_empty()
+            && rets.iter().all(|r| {
+                matches!(
+                    strip_parens(r),
+                    Expression::ObjectExpression(_) | Expression::NullLiteral(_)
+                )
+            })
+            && !self.class_reaches_db(cls, cls, false)
     }
     pub(super) fn bind_function_decl(&mut self, f: &'a Function<'a>) {
         let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
@@ -3343,12 +3601,7 @@ fn nesting(v: &Value<'_>) -> u32 {
                 memo.insert(key, n);
                 n
             }
-            Value::Row(_)
-            | Value::Rows { .. }
-            | Value::Time(_)
-            | Value::Mutable(_)
-            | Value::Decimal(_)
-            | Value::Instance(_) => 1,
+            Value::Row(_) | Value::Rows { .. } | Value::Time(_) | Value::Instance(_) => 1,
             _ => 0,
         }
     }
@@ -4009,5 +4262,151 @@ pub(super) fn js_num_key(n: f64) -> String {
         format!("{}", n as i64)
     } else {
         n.to_string()
+    }
+}
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// Side-effect-free predicate for values containing only plain data
+    /// (primitives, numbers, decimals, times, rows/names/statuses, non-DB
+    /// mutables, and closed objects/arrays/choices of the same — never DB
+    /// handles, functions, classes, instances, after-commit queues, ambient
+    /// contexts, or unresolved deps).
+    pub(crate) fn is_plain_value(&self, v: &Value<'_>) -> bool {
+        fn walk_cond(
+            ex: &Extractor<'_, '_>,
+            c: &super::super::value::CondObj<'_>,
+            seen: &mut HashSet<(u8, usize)>,
+        ) -> bool {
+            let ptr = std::ptr::from_ref(c) as usize;
+            if !seen.insert((2, ptr)) {
+                return true;
+            }
+            match c {
+                super::super::value::CondObj::Leaf(super::super::value::CondLeaf::Obj(o)) => {
+                    let optr = Rc::as_ptr(o) as usize;
+                    if !seen.insert((1, optr)) {
+                        return true;
+                    }
+                    !o.opaque && o.props.iter().all(|(_, v)| walk(ex, v, seen))
+                }
+                super::super::value::CondObj::Leaf(_) => true,
+                super::super::value::CondObj::Branch {
+                    then, otherwise, ..
+                } => walk_cond(ex, then, seen) && walk_cond(ex, otherwise, seen),
+            }
+        }
+        fn walk(ex: &Extractor<'_, '_>, v: &Value<'_>, seen: &mut HashSet<(u8, usize)>) -> bool {
+            match v {
+                Value::Unknown
+                | Value::Missing
+                | Value::Undefined
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Num(_)
+                | Value::Str(_)
+                | Value::Template(_)
+                | Value::Name(_)
+                | Value::Status(_)
+                | Value::Row(_)
+                | Value::Count(_)
+                | Value::Cond(_)
+                | Value::Enum(_)
+                | Value::Number(_)
+                | Value::Time(_)
+                | Value::RandomId
+                | Value::DefinedScalar => true,
+                Value::Mutable(id) => {
+                    !ex.process_db.containers.contains(id)
+                        && !ex.process_db.class_containers.contains(id)
+                        && !ex.process_db.sql_containers.contains(id)
+                        && !ex.summary_arg_containers.contains(id)
+                }
+                Value::Decimal(inner) => walk(ex, inner, seen),
+                Value::Array(items) => {
+                    if !seen.insert((0, Rc::as_ptr(items) as usize)) {
+                        return true;
+                    }
+                    items.iter().all(|item| walk(ex, item, seen))
+                }
+                Value::Object(o) => {
+                    if !seen.insert((1, Rc::as_ptr(o) as usize)) {
+                        return true;
+                    }
+                    !o.opaque && o.props.iter().all(|(_, v)| walk(ex, v, seen))
+                }
+                Value::OneOf(alts) => {
+                    if !seen.insert((3, Rc::as_ptr(alts) as usize)) {
+                        return true;
+                    }
+                    alts.iter().all(|a| walk(ex, a, seen))
+                }
+                Value::CondObj(c) => walk_cond(ex, c, seen),
+                _ => false,
+            }
+        }
+        walk(self, v, &mut HashSet::new())
+    }
+
+    fn is_plain_value_allow_opaque(&self, v: &Value<'_>) -> bool {
+        match v {
+            Value::Object(o) if o.opaque => o.props.iter().all(|(_, pv)| self.is_plain_value(pv)),
+            other => self.is_plain_value(other),
+        }
+    }
+}
+
+fn collect_direct_returns<'a>(
+    stmts: &'a [oxc_ast::ast::Statement<'a>],
+    out: &mut Vec<&'a Expression<'a>>,
+) {
+    use oxc_ast::ast::Statement;
+    for stmt in stmts {
+        match stmt {
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    out.push(arg);
+                }
+            }
+            Statement::BlockStatement(b) => collect_direct_returns(&b.body, out),
+            Statement::IfStatement(i) => {
+                collect_direct_returns(std::slice::from_ref(&i.consequent), out);
+                if let Some(alt) = &i.alternate {
+                    collect_direct_returns(std::slice::from_ref(alt), out);
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                for c in &s.cases {
+                    collect_direct_returns(&c.consequent, out);
+                }
+            }
+            Statement::TryStatement(t) => {
+                collect_direct_returns(&t.block.body, out);
+                if let Some(h) = &t.handler {
+                    collect_direct_returns(&h.body.body, out);
+                }
+                if let Some(f) = &t.finalizer {
+                    collect_direct_returns(&f.body, out);
+                }
+            }
+            Statement::ForStatement(f) => {
+                collect_direct_returns(std::slice::from_ref(&f.body), out)
+            }
+            Statement::ForInStatement(f) => {
+                collect_direct_returns(std::slice::from_ref(&f.body), out)
+            }
+            Statement::ForOfStatement(f) => {
+                collect_direct_returns(std::slice::from_ref(&f.body), out)
+            }
+            Statement::WhileStatement(w) => {
+                collect_direct_returns(std::slice::from_ref(&w.body), out)
+            }
+            Statement::DoWhileStatement(w) => {
+                collect_direct_returns(std::slice::from_ref(&w.body), out)
+            }
+            Statement::LabeledStatement(l) => {
+                collect_direct_returns(std::slice::from_ref(&l.body), out)
+            }
+            _ => {}
+        }
     }
 }

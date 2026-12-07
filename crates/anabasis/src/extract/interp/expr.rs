@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ChainElement, Class, ClassElement, ConditionalExpression,
-    Expression, LogicalExpression, LogicalOperator, NewExpression, ObjectExpression,
-    ObjectMethodKind, ObjectPropertyKind, PropertyKey, TaggedTemplateExpression, TemplateLiteral,
-    UnaryOperator,
+    Argument, ArrayExpressionElement, AssignmentOperator, AssignmentTarget, ChainElement, Class,
+    ClassElement, ConditionalExpression, Expression, LogicalExpression, LogicalOperator,
+    MethodDefinitionKind, NewExpression, ObjectExpression, ObjectMethodKind, ObjectPropertyKind,
+    PropertyKey, Statement, TaggedTemplateExpression, TemplateLiteral, UnaryOperator,
 };
 
 use super::super::ops::{self, ICond, IOp, Name};
@@ -48,6 +48,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::Identifier(id) => self.lookup(id),
             Expression::ThisExpression(_) => self.frame().this.clone(),
             Expression::ArrayExpression(a) => {
+                if let [ArrayExpressionElement::SpreadElement(s)] = a.elements.as_slice() {
+                    let spread = self.eval(&s.argument);
+                    match &spread {
+                        Value::Array(_) => return spread,
+                        Value::OneOf(alts)
+                            if !alts.is_empty()
+                                && alts.len() <= 8
+                                && alts.iter().all(|x| matches!(x, Value::Array(_))) =>
+                        {
+                            return spread;
+                        }
+                        _ => {
+                            if self.pure == 0 {
+                                self.make_dirty(&spread);
+                            }
+                            if self.value_reaches_db_in_ctx(&spread) {
+                                return Value::Reaching(Rc::new(vec![spread]));
+                            }
+                            if !self.summarizing.is_empty() && self.has_summary_arg(&spread) {
+                                return Value::SummaryArg;
+                            }
+                            return Value::Unknown;
+                        }
+                    }
+                }
                 let mut items = Vec::new();
                 let mut known = true;
                 let mut reaching = Vec::new();
@@ -1993,6 +2018,153 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.detach_unawaited(start, awaited, false, t.span);
         value
     }
+    /// Whether `class` is a self-contained plain data class (no superclass,
+    /// no accessors/computed keys, no dynamic/proto writes, and constructor
+    /// body contains only pure throw guards and static `this.<field> = <expr>`
+    /// assignments).
+    pub(crate) fn is_plain_data_class(&mut self, class: ClassRef<'a>) -> bool {
+        if class.class.heritage.is_some()
+            || class.class.declare
+            || self.class_reaches_db(class, class, false)
+            || self.writes.writes_dynamic()
+            || self.writes.symbol_tampered
+            || self.writes.writes("__proto__")
+            || self.writes.writes("prototype")
+            || self.writes.accessor("__proto__")
+            || self.writes.accessor("prototype")
+            || self.writes.this_any.iter().any(|c| c.key() == class.key())
+            || !class
+                .class
+                .decorators
+                .iter()
+                .all(|d| super::super::writes::is_nestjs_metadata_decorator(self.p, class.file, d))
+        {
+            return false;
+        }
+        for el in &class.class.body.body {
+            match el {
+                ClassElement::PropertyDefinition(p) => {
+                    if !matches!(
+                        p.key,
+                        PropertyKey::StaticIdentifier(_) | PropertyKey::StringLiteral(_)
+                    ) || !p.decorators.iter().all(|d| {
+                        super::super::writes::is_nestjs_metadata_decorator(self.p, class.file, d)
+                    }) {
+                        return false;
+                    }
+                    let Some(name) = super::key_name(&p.key) else {
+                        return false;
+                    };
+                    if matches!(name.as_str(), "__proto__" | "prototype" | "constructor") {
+                        return false;
+                    }
+                    if !p.r#static
+                        && let Some(v) = &p.value
+                        && (expr_has_side_effect(v)
+                            || matches!(
+                                strip_parens(v),
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                                    | Expression::ClassExpression(_)
+                            ))
+                    {
+                        return false;
+                    }
+                }
+                ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Constructor =>
+                {
+                    if !m.decorators.is_empty() || m.value.params.rest.is_some() {
+                        return false;
+                    }
+                    if let Some(body) = &m.value.body {
+                        for stmt in &body.statements {
+                            if !is_plain_data_ctor_stmt(stmt) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Method => {
+                    if !matches!(
+                        m.key,
+                        PropertyKey::StaticIdentifier(_) | PropertyKey::StringLiteral(_)
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn eval_plain_data_class_fields(
+        &mut self,
+        class: ClassRef<'a>,
+        ctor: Option<&'a oxc_ast::ast::Function<'a>>,
+        args: &[Value<'a>],
+        fields: &mut HashMap<String, Value<'a>>,
+    ) {
+        // 1. Evaluate non-static property initializers first (JS initialization order).
+        for el in &class.class.body.body {
+            if let ClassElement::PropertyDefinition(p) = el
+                && !p.r#static
+                && let Some(name) = super::key_name(&p.key)
+                && let Some(init) = &p.value
+            {
+                let v = self.eval_pure_this(class.file, init, Value::Unknown);
+                fields.insert(name, v);
+            }
+        }
+        let Some(ctor) = ctor else {
+            return;
+        };
+        let Some(body) = &ctor.body else {
+            return;
+        };
+        if body.statements.is_empty() {
+            return;
+        }
+        // 2. Bind constructor parameters in a pure frame and evaluate each
+        //    `this.<field> = <expr>` assignment.
+        let frame = super::super::Frame {
+            file: class.file,
+            locals: HashMap::new(),
+            env: None,
+            this: Value::Unknown,
+            via: Rc::new(Vec::new()),
+            exit: 0,
+            returns: Vec::new(),
+            func: 0,
+            breakables: Vec::new(),
+            home: Some(class),
+        };
+        self.frames.push(frame);
+        self.pure += 1;
+        for (i, param) in ctor.params.items.iter().enumerate() {
+            let v = args.get(i).cloned().unwrap_or(Value::Undefined);
+            let v = match &param.initializer {
+                Some(init) if matches!(v, Value::Undefined) => self.eval(init),
+                _ => v,
+            };
+            self.bind_pattern(&param.pattern, v);
+        }
+        for stmt in &body.statements {
+            if let Statement::ExpressionStatement(es) = stmt
+                && let Expression::AssignmentExpression(a) = strip_parens(&es.expression)
+                && a.operator == AssignmentOperator::Assign
+                && let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                && matches!(strip_parens(&m.object), Expression::ThisExpression(_))
+            {
+                let v = self.eval(&a.right);
+                fields.insert(m.property.name.as_str().to_owned(), v);
+            }
+        }
+        self.pure -= 1;
+        self.frames.pop();
+    }
+
     fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
         if self.track_times && self.is_global(&n.callee, "Date") {
             let args = self.eval_args(&n.arguments);
@@ -2098,6 +2270,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 } else if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
                     non_prop_db = true;
+                }
+                if !non_prop_db && self.pure == 0 && self.is_plain_data_class(class) {
+                    let mut data_fields = fields.clone();
+                    self.eval_plain_data_class_fields(
+                        class,
+                        ctor_found.map(|(_, c)| c),
+                        &args,
+                        &mut data_fields,
+                    );
+                    if data_fields.values().all(|v| self.is_plain_value(v)) {
+                        fields = data_fields;
+                    }
                 }
                 let inst = Value::Instance(Rc::new(Instance {
                     class,
@@ -2580,6 +2764,79 @@ fn may_run_code(e: &Expression<'_>) -> bool {
         | Expression::ImportExpression(_)
         | Expression::ChainExpression(_) => true,
         Expression::UnaryExpression(u) => u.operator == oxc_ast::ast::UnaryOperator::Delete,
+        _ => false,
+    }
+}
+
+fn expr_mentions_this_or_mutates(e: &Expression<'_>) -> bool {
+    struct Check {
+        bad: bool,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for Check {
+        fn visit_this_expression(&mut self, _: &oxc_ast::ast::ThisExpression) {
+            self.bad = true;
+        }
+        fn visit_assignment_expression(&mut self, _: &oxc_ast::ast::AssignmentExpression<'a>) {
+            self.bad = true;
+        }
+        fn visit_update_expression(&mut self, _: &oxc_ast::ast::UpdateExpression<'a>) {
+            self.bad = true;
+        }
+        fn visit_unary_expression(&mut self, it: &oxc_ast::ast::UnaryExpression<'a>) {
+            if it.operator == UnaryOperator::Delete {
+                self.bad = true;
+            } else {
+                oxc_ast_visit::walk::walk_unary_expression(self, it);
+            }
+        }
+        fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_semantic::ScopeFlags) {
+            self.bad = true;
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            self.bad = true;
+        }
+    }
+    let mut c = Check { bad: false };
+    oxc_ast_visit::Visit::visit_expression(&mut c, e);
+    c.bad
+}
+
+fn is_plain_data_ctor_stmt(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::IfStatement(i) if i.alternate.is_none() => {
+            if expr_mentions_this_or_mutates(&i.test) || expr_has_side_effect(&i.test) {
+                return false;
+            }
+            let throw_stmt = match &i.consequent {
+                Statement::ThrowStatement(t) => Some(t),
+                Statement::BlockStatement(b) => match b.body.as_slice() {
+                    [Statement::ThrowStatement(t)] => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            };
+            throw_stmt.is_some_and(|t| !expr_mentions_this_or_mutates(&t.argument))
+        }
+        Statement::ExpressionStatement(es) => {
+            let Expression::AssignmentExpression(a) = strip_parens(&es.expression) else {
+                return false;
+            };
+            if a.operator != AssignmentOperator::Assign {
+                return false;
+            }
+            let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+                return false;
+            };
+            if !matches!(strip_parens(&m.object), Expression::ThisExpression(_)) {
+                return false;
+            }
+            let prop = m.property.name.as_str();
+            !matches!(prop, "__proto__" | "prototype" | "constructor")
+                && !expr_mentions_this_or_mutates(&a.right)
+        }
         _ => false,
     }
 }
