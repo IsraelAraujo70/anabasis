@@ -719,3 +719,62 @@ fn out_of_model_h2_fixture_documents_trusted_reflection_boundary() {
     );
     assert!(stdout.contains("ioredis"), "{stdout}");
 }
+
+#[test]
+fn trust_packages_covers_inject_queue_and_new_logger_field() {
+    let dir = TempDir::new("trust-inject-queue-and-logger");
+    let app = dir.0.join("app");
+    copy_project(&base_case(), &app);
+    let cfg = app.join("anabasis.toml");
+    let existing = fs::read_to_string(&cfg).expect("read config");
+    fs::write(
+        &cfg,
+        format!("{existing}\n[trust]\npackages = [\"bullmq\", \"@nestjs/bullmq\", \"@nestjs/common\"]\n"),
+    )
+    .expect("write config");
+    edit(
+        &app.join("src/orders/orders.service.ts"),
+        "import { ConflictException, Injectable } from '@nestjs/common';",
+        "import { ConflictException, Injectable, Logger } from '@nestjs/common';\nimport { InjectQueue } from '@nestjs/bullmq';\nimport type { Queue } from 'bullmq';",
+    );
+    edit(
+        &app.join("src/orders/orders.service.ts"),
+        "constructor(private readonly prisma: PrismaService) {}",
+        "private readonly logger = new Logger(OrdersService.name);\n\n  constructor(\n    private readonly prisma: PrismaService,\n    @InjectQueue('mail') private readonly mailQueue: Queue,\n  ) {}",
+    );
+    edit(
+        &app.join("src/orders/orders.service.ts"),
+        "return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });",
+        "const updated = await tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });\n      await this.mailQueue.add('shipped', { id });\n      this.logger.log(`shipped ${id}`);\n      return updated;",
+    );
+
+    let out = Command::new(BIN)
+        .args(["extract".as_ref(), app.as_os_str()])
+        .output()
+        .expect("extract runs");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "extract failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ir: Value = serde_json::from_slice(&out.stdout).expect("valid ir");
+    assert!(
+        !has_havoc(&ir, "OrdersController.ship"),
+        "trusted @InjectQueue + new Logger must not havoc ship; uncovered={:?}",
+        ir["uncovered"]
+    );
+    let assumptions = ir["assumptions"].as_array().expect("assumptions");
+    assert!(
+        assumptions
+            .iter()
+            .any(|a| a["package"].as_str() == Some("bullmq")),
+        "expected bullmq assumption in {assumptions:?}"
+    );
+    assert!(
+        assumptions
+            .iter()
+            .any(|a| a["package"].as_str() == Some("@nestjs/common")),
+        "expected @nestjs/common assumption in {assumptions:?}"
+    );
+}

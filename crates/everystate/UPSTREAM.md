@@ -36,11 +36,13 @@ Each change is marked with an `anabasis:` comment.
   (`a_run_orders_strings_as_if_it_ran_alone` in anabasis's `check/run.rs`).
 - `src/host.rs`, `src/eval.rs`, `src/value.rs`, `src/checker.rs`,
   `src/model.rs`: `Host::cancelled` stands in for killing the binary at the
-  deadline. `eval::check_stack` asks it every 4096 calls and fails with
-  `host::CANCELLED`; besides the evaluator's own calls, it is now called for
-  every binding of a product of bounds (`for_bindings`) and every comparison of
-  a set's sort (`sort_dedup`), the two steps that build the symmetry set of
-  several interchangeable sets (the product of their factorials, 331,776
+  deadline, gated by `Host::has_cancel` (false for `NativeHost`/`anabasis tla`,
+  so hot evaluation loops pay no cancellation-tick overhead when there is no
+  deadline). When enabled, `eval::check_stack` asks every 4096 calls and fails
+  with `host::CANCELLED`; besides the evaluator's own calls, it is called for
+  bindings of a product of bounds (`for_bindings`) and comparisons of large
+  sets (`sort_dedup` when `len > 256`), the two steps that build the symmetry
+  set of several interchangeable sets (the product of their factorials, 331,776
   functions for four sets of four). Building the model asks at every element
   while it closes the symmetry group; the one-worker search asks every 1024
   expanded states and stops with the status `cancelled`.

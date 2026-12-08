@@ -325,11 +325,11 @@ pub(crate) struct Extractor<'p, 'a> {
     /// The store of the open ambient transaction, with its id: inside it,
     /// `getStore()` on that store is the context the wrapper put there.
     pub ambient_ctx: Option<(interp::AmbientStore, u32)>,
-    /// Cached project-wide static soundness audit result for
-    /// `ambient_wrapper_method_unwritten`, keyed by `(class.key(), key)`.
-    pub ambient_static_audit_cache: HashMap<(usize, String), bool>,
     /// Memoized `declaration_through_barrels` results by `(file, symbol)`.
     pub decl_barrel_cache: std::cell::RefCell<HashMap<DeclKey, Option<DeclKey>>>,
+    /// Memoized `module_references` results by `(file, symbol)`.
+    pub module_refs_cache:
+        std::cell::RefCell<HashMap<DeclKey, Option<Vec<(FileId, oxc_semantic::NodeId)>>>>,
     /// The transaction the last ambient wrapper body opened.
     pub ambient_opened: Option<u32>,
     /// What each hook queued on an ambient transaction's after-commit
@@ -1145,8 +1145,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             after_commit_depth: 0,
             ambient_store: None,
             ambient_ctx: None,
-            ambient_static_audit_cache: HashMap::new(),
             decl_barrel_cache: std::cell::RefCell::new(HashMap::new()),
+            module_refs_cache: std::cell::RefCell::new(HashMap::new()),
             ambient_opened: None,
             after_commit: HashMap::new(),
             lost_queues: HashSet::new(),

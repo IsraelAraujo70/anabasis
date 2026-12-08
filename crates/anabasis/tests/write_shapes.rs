@@ -591,3 +591,65 @@ export class JobsController {
         "expected else branch to emit leasedAt = null, got {writes:?}"
     );
 }
+
+#[test]
+fn object_values_enum_filter_and_some_resolves_concrete_in_guard() {
+    let dir = common::TempDir::new("write-shapes-enum-values-filter");
+    write_project(
+        &dir.0,
+        r#"
+import { Controller, Post } from '@nestjs/common';
+import { PrismaService } from './prisma.service.js';
+
+enum OrderStatusModel {
+  PENDING = 'PENDING',
+  PAID = 'PAID',
+  SHIPPED = 'SHIPPED',
+  CANCELLED = 'CANCELLED',
+}
+
+const TRANSITIONS: readonly (readonly [OrderStatusModel, OrderStatusModel])[] = [
+  [OrderStatusModel.PENDING, OrderStatusModel.CANCELLED],
+  [OrderStatusModel.PAID, OrderStatusModel.CANCELLED],
+];
+
+function statusesInto(target: OrderStatusModel): OrderStatusModel[] {
+  return Object.values(OrderStatusModel).filter((from) =>
+    TRANSITIONS.some(([s, t]) => s === from && t === target),
+  );
+}
+
+@Controller('orders')
+export class OrdersController {
+  constructor(private readonly prisma: PrismaService) {}
+
+  @Post('cancel')
+  async cancel(id: string) {
+    await this.prisma.order.updateMany({
+      where: { id, status: { in: statusesInto(OrderStatusModel.CANCELLED) } },
+      data: { status: OrderStatusModel.CANCELLED },
+    });
+  }
+}
+"#,
+    );
+
+    let ir = anabasis::extract(&dir.0).expect("extract");
+    assert!(
+        ir.uncovered.is_empty(),
+        "unexpected uncovered: {:?}",
+        ir.uncovered
+    );
+    let mut writes = Vec::new();
+    collect_writes(&ir.processes[0].body, &mut writes);
+    assert_eq!(writes.len(), 1, "expected 1 write, got {writes:?}");
+    match writes[0] {
+        Op::Write {
+            filter: anabasis::ir::Where::In(states),
+            ..
+        } => {
+            assert_eq!(states, &["PENDING", "PAID"]);
+        }
+        other => panic!("expected concrete Where::In([PENDING, PAID]), got {other:?}"),
+    }
+}

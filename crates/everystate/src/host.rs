@@ -27,6 +27,12 @@ pub trait Host {
     fn cancelled(&self) -> bool {
         false
     }
+    /// anabasis: whether `cancelled()` can ever become true for this host.
+    /// Hosts without a deadline leave this false so hot evaluation loops skip
+    /// the periodic cancellation tick.
+    fn has_cancel(&self) -> bool {
+        false
+    }
 }
 
 /// anabasis: the error of a run `Host::cancelled` stopped.

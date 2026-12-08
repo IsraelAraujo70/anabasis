@@ -440,3 +440,23 @@ fn a_budget_cannot_exit_0() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("never a pass"), "{err}");
 }
+
+#[test]
+fn huge_model_fails_fast_without_running_checker() {
+    let mut big = ir("fixed");
+    let template = big.processes[0].clone();
+    for i in 0..55 {
+        let mut p = template.clone();
+        p.id = format!("BulkController.op{i}");
+        big.processes.push(p);
+    }
+    let start = std::time::Instant::now();
+    let report = check(&big, Checker::everystate(), Budget::default());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "huge model must fail fast, took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(report.entities[0].runs, 0);
+    assert_too_large(&report, "everystate", "5000000 distinct states");
+}

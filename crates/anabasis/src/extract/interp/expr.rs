@@ -848,6 +848,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             self.apply_closed_spread(&mut obj, closed);
                         }
                     }
+                    SpreadEval::Value(Value::Instance(inst))
+                        if !inst.container
+                            && inst.fields.as_ref().is_some_and(|fs| {
+                                !fs.is_empty() && fs.values().all(|v| self.is_plain_value(v))
+                            })
+                            && self.is_plain_data_class(inst.class) =>
+                    {
+                        let fs = inst.fields.as_ref().expect("checked");
+                        let mut props: Vec<(String, Value<'a>)> = fs
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        props.sort_by(|a, b| a.0.cmp(&b.0));
+                        self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                        if obj.opaque {
+                            for (k, _) in &props {
+                                obj.absent.retain(|a| a != k);
+                            }
+                        }
+                        obj.props.extend(props);
+                    }
                     SpreadEval::Value(Value::Undefined | Value::Null | Value::Bool(false)) => {}
                     SpreadEval::Value(other) => {
                         self.collapse_cond_into_obj(&mut cond_obj, &mut obj);

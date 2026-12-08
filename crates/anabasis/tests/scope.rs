@@ -2049,3 +2049,36 @@ fn set_later_is_dropped_when_setter_follows_throwing_unique_child_create() {
         report.notes
     );
 }
+
+#[test]
+fn text_report_collapses_more_than_five_excluded_processes_into_one_summary_line() {
+    let mut base = ir_of(&case("52-payment-admin-scope", "fixed"));
+    let template = base
+        .processes
+        .iter()
+        .find(|p| p.id == "AdminPaymentsController.overrideStatus")
+        .expect("admin process")
+        .clone();
+    for i in 0..7 {
+        let mut p = template.clone();
+        p.id = format!("AdminPaymentsController.extra{i}");
+        base.processes.push(p);
+    }
+    let report = run(&base, admin_out());
+    let scope = report.entities[0].scope.as_ref().expect("scope");
+    assert_eq!(scope.excluded.len(), 8);
+    let text = check::report::render(&report);
+    assert!(
+        text.contains(
+            "out of scope, touching what this model holds: 8 entry point(s) (8 write, 0 read or lock); run with --format json for the full list"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("AdminPaymentsController.extra0"),
+        "expected collapsed summary, not per-process listing:\n{text}"
+    );
+    // SARIF's `scope_text` still preserves all excluded entries.
+    let full = check::report::scope_text(scope);
+    assert_eq!(full.len(), 9, "{full:?}");
+}

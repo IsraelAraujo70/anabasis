@@ -395,12 +395,22 @@ pub fn set_stack_limit(bytes: usize) {
     STACK_LIMIT.with(|c| c.set(bytes));
 }
 thread_local! {
+    // anabasis: whether this thread's host can cancel (`Host::has_cancel`); false for `anabasis tla`
+    static CANCEL_ENABLED: Cell<bool> = const { Cell::new(false) };
     // anabasis: calls of `check_stack` since the host was last asked whether to stop
     static CANCEL_TICK: Cell<u32> = const { Cell::new(0) };
 }
 #[inline]
-pub fn check_stack() -> R<()> {
-    // anabasis: every 4096 evaluations, `Host::cancelled` (a deadline) stops the run with an error
+pub(crate) fn set_cancel_enabled(on: bool) {
+    CANCEL_ENABLED.with(|c| c.set(on));
+}
+#[inline]
+pub(crate) fn cancel_enabled() -> bool {
+    CANCEL_ENABLED.with(|c| c.get())
+}
+#[cold]
+#[inline(never)]
+fn check_cancelled_slow() -> R<()> {
     let tick = CANCEL_TICK.with(|t| {
         let n = t.get().wrapping_add(1);
         t.set(n);
@@ -409,11 +419,24 @@ pub fn check_stack() -> R<()> {
     if tick & 4095 == 0 && EV.with(|e| e.get()).is_some_and(|ev| ev.host.borrow().cancelled()) {
         return err("cancelled", crate::host::CANCELLED.into());
     }
+    Ok(())
+}
+#[cold]
+#[inline(never)]
+fn stack_overflow_err() -> R<()> {
+    err("stack", "Stack overflow while evaluating the specification (recursion too deep). Re-run with a larger stack.".into())
+}
+#[inline]
+pub fn check_stack() -> R<()> {
+    // anabasis: every 4096 evaluations, `Host::cancelled` (a deadline) stops the run with an error
+    if CANCEL_ENABLED.with(|c| c.get()) {
+        check_cancelled_slow()?;
+    }
     let x = 0u8;
     let here = &x as *const u8 as usize;
     let used = STACK_BASE.with(|c| c.get()).wrapping_sub(here);
     if used > STACK_LIMIT.with(|c| c.get()) {
-        return err("stack", "Stack overflow while evaluating the specification (recursion too deep). Re-run with a larger stack.".into());
+        return stack_overflow_err();
     }
     Ok(())
 }
@@ -490,6 +513,7 @@ pub fn ev() -> &'static Evaluator {
 // anabasis: clear the thread-local evaluator before the per-run arena frees it
 pub(crate) fn clear_ev() {
     EV.with(|e| e.set(None));
+    CANCEL_ENABLED.with(|c| c.set(false));
 }
 
 enum Looked {
@@ -1472,11 +1496,14 @@ impl Evaluator {
                 }
             }
         }
-        fn rec(ev: &Evaluator, flat: &[Flat], i: isize, c: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        let check_cancel = cancel_enabled();
+        fn rec(ev: &Evaluator, flat: &[Flat], i: isize, c: &C, check_cancel: bool, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
             if i < 0 {
                 // anabasis: a product of bounds can bind millions of times (the symmetry group of
                 // several interchangeable sets); `check_stack` lets a deadline stop it
-                check_stack()?;
+                if check_cancel {
+                    check_stack()?;
+                }
                 return f(c);
             }
             let b = &flat[i as usize];
@@ -1485,13 +1512,13 @@ impl Evaluator {
                     Some(t) => ev.bind_tuple(t, v, c)?,
                     None => cons(b.name.unwrap(), v.clone(), c),
                 };
-                if rec(ev, flat, i - 1, &c2, f)? {
+                if rec(ev, flat, i - 1, &c2, check_cancel, f)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        rec(self, &flat, flat.len() as isize - 1, ctx, f)
+        rec(self, &flat, flat.len() as isize - 1, ctx, check_cancel, f)
     }
 
     pub fn bind_let(&self, defs: &'static [LetDef], ctx: &C) -> C {
