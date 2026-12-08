@@ -960,10 +960,14 @@ pub fn sort_dedup(mut a: Vec<Value>) -> R<Vec<Value>> {
     }
     // anabasis: a large set (the symmetry group of several interchangeable sets) takes seconds to
     // sort; `check_stack` lets a deadline stop it (see `Host::cancelled`)
-    try_sort_by(&mut a, |x, y| {
-        crate::eval::check_stack()?;
-        compare(x, y)
-    })?;
+    if a.len() > 256 && crate::eval::cancel_enabled() {
+        try_sort_by(&mut a, |x, y| {
+            crate::eval::check_stack()?;
+            compare(x, y)
+        })?;
+    } else {
+        try_sort_by(&mut a, compare)?;
+    }
     let mut out: Vec<Value> = Vec::with_capacity(a.len());
     for v in a {
         if let Some(last) = out.last() {

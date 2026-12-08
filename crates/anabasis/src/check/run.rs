@@ -469,6 +469,9 @@ impl Host for RunHost {
     fn cancelled(&self) -> bool {
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
+    fn has_cancel(&self) -> bool {
+        self.deadline.is_some()
+    }
 }
 
 /// Runs `f` on a thread of its own, with a host on the files of `dir` that

@@ -3,6 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Derives a TLA+ model from a NestJS + Prisma backend and checks promises against it.
 #[derive(Parser)]
 #[command(version, about)]

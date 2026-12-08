@@ -336,6 +336,8 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     // native overrides for bundled modules
     apply_overrides(&loader);
     let ev = Evaluator::create();
+    // anabasis: enable periodic Host::cancelled checks only when the host has a deadline
+    crate::eval::set_cancel_enabled(host.has_cancel());
     *ev.host.borrow_mut() = host;
     let vars = tlc_variable_order(&root);
     for (i, v) in vars.iter().enumerate() {
