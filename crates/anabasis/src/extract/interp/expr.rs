@@ -856,10 +856,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             && self.is_plain_data_class(inst.class) =>
                     {
                         let fs = inst.fields.as_ref().expect("checked");
-                        let mut props: Vec<(String, Value<'a>)> = fs
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
+                        let mut props: Vec<(String, Value<'a>)> =
+                            fs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                         props.sort_by(|a, b| a.0.cmp(&b.0));
                         self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                         if obj.opaque {
@@ -1854,10 +1852,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let test_has_arg = self.has_summary_arg(&test);
         let cond = self.to_cond(&test);
+        let then_prim_syms = self.typeof_primitive_syms(&c.test, true);
+        let else_prim_syms = self.typeof_primitive_syms(&c.test, false);
         let mut tv = Value::Unknown;
-        let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
+        let then = self.capture(|x| {
+            let saved = x.narrow_primitive_syms(&then_prim_syms);
+            tv = x.eval_forward(&c.consequent, awaited);
+            for (sym, old) in saved {
+                x.frame_mut().locals.insert(sym, old);
+            }
+        });
         let mut ev = Value::Unknown;
-        let otherwise = self.capture(|x| ev = x.eval_forward(&c.alternate, awaited));
+        let otherwise = self.capture(|x| {
+            let saved = x.narrow_primitive_syms(&else_prim_syms);
+            ev = x.eval_forward(&c.alternate, awaited);
+            for (sym, old) in saved {
+                x.frame_mut().locals.insert(sym, old);
+            }
+        });
         if !then.is_empty() || !otherwise.is_empty() {
             let site = self.site(c.span);
             self.emit(IOp::If {
@@ -2066,8 +2078,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             return left;
         }
+        let rhs_prim_syms = match l.operator {
+            LogicalOperator::And => self.typeof_primitive_syms(&l.left, true),
+            LogicalOperator::Or => self.typeof_primitive_syms(&l.left, false),
+            LogicalOperator::Coalesce => Vec::new(),
+        };
         let mut right = Value::Unknown;
-        let ops = self.capture(|x| right = x.eval_forward(&l.right, awaited));
+        let ops = self.capture(|x| {
+            let saved = x.narrow_primitive_syms(&rhs_prim_syms);
+            right = x.eval_forward(&l.right, awaited);
+            for (sym, old) in saved {
+                x.frame_mut().locals.insert(sym, old);
+            }
+        });
         // As a value, `a || b` is one of its operands: exactly which ones
         // when each is code known exactly (`this.override ?? this.bank`, #66).
         let chosen = match l.operator {

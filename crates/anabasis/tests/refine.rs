@@ -762,6 +762,7 @@ fn sarif_baseline_entity_filter_and_mutate_slice_api_work_end_to_end() {
         symmetry: true,
         budget: Budget::HOUR,
         scope: Scope::default(),
+        entity_scopes: Default::default(),
         out: None,
     };
     let s_fixed = refine::slices(&ir_fixed, &fixed_dir, std::slice::from_ref(&cfg), &opts).unwrap();

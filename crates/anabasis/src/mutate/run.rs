@@ -197,7 +197,7 @@ fn run_recording_work_with_data(
         .config
         .refinements
         .iter()
-        .filter(|r| r.target_entity().is_ok_and(&keep))
+        .filter(|r| r.target_entity().is_ok_and(keep))
         .cloned()
         .collect();
 
@@ -489,12 +489,23 @@ fn observe(
         over_budget.is_some_and(|ob| !ob.unbuilt.is_empty()) || !orig_refs.unbuilt.is_empty();
     if orig.scoped
         && !has_unbuilt_selected
-        && !ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, all_refinements, keep)
+        && !ir_diff_may_affect_entities(
+            orig_ir,
+            &loaded.ir,
+            &opts.scope,
+            &opts.entity_scopes,
+            all_refinements,
+            keep,
+        )
     {
-        let unselected_may_read =
-            ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, all_refinements, &|e| {
-                !keep(e)
-            });
+        let unselected_may_read = ir_diff_may_affect_entities(
+            orig_ir,
+            &loaded.ir,
+            &opts.scope,
+            &opts.entity_scopes,
+            all_refinements,
+            &|e| !keep(e),
+        );
         return (
             Observed::Extracted {
                 uncovered: loaded.ir.uncovered,
@@ -526,6 +537,7 @@ fn observe(
                     orig_ir,
                     &loaded.ir,
                     &opts.scope,
+                    &opts.entity_scopes,
                     all_refinements,
                     &|e| !keep(e),
                 )
@@ -791,7 +803,8 @@ fn check_refinements(
     orig_refs: &OriginalRefinements,
     ref_end: Instant,
 ) -> Result<(Checked, MutantWork), String> {
-    opts.scope.validate(&loaded.ir).map_err(|e| e.to_string())?;
+    check::validate_scopes(&loaded.ir, &opts.scope, &opts.entity_scopes)
+        .map_err(|e| e.to_string())?;
     let mut work = MutantWork::default();
     let mut changed_set: BTreeSet<String> = orig_refs.unbuilt.iter().cloned().collect();
     let mut too_large: BTreeSet<String> = BTreeSet::new();
@@ -922,13 +935,14 @@ fn builtin_slices_for_mixed(
         states: opts.budget.states,
         exit: opts.budget.exit,
     };
-    check::slices_budgeted(
+    check::slices_budgeted_with_scopes(
         &builtin_ir,
         opts.instances,
         opts.values,
         opts.rows,
         opts.symmetry,
         &opts.scope,
+        &opts.entity_scopes,
         &build_budget,
     )
     .into_iter()
@@ -1036,22 +1050,43 @@ fn slices_budgeted_of(
     };
     let budget_tuple = (budget.seconds, budget.total, budget.states);
 
-    let scoped_data = (!opts.scope.is_empty()).then(|| opts.scope.apply_shared(ir));
-    let (ir_entities, processes): (&[Entity], check::model::Processes<'_>) = match &scoped_data {
-        Some((entities, shared)) => (entities.as_slice(), check::model::Processes::Shared(shared)),
-        None => (
-            ir.entities.as_slice(),
-            check::model::Processes::Plain(&ir.processes),
-        ),
-    };
+    let default_scoped = (!opts.scope.is_empty()).then(|| opts.scope.apply_shared(ir));
+    let mut per_entity_scoped: BTreeMap<String, (Vec<Entity>, Vec<std::sync::Arc<Process>>)> =
+        BTreeMap::new();
+    for (name, es) in &opts.entity_scopes {
+        if !es.is_empty() {
+            per_entity_scoped.insert(name.clone(), es.apply_shared(ir));
+        }
+    }
 
     let mut out = BTreeMap::new();
     let mut built = Vec::new();
 
-    for entity in ir_entities
+    for raw_entity in ir
+        .entities
         .iter()
         .filter(|e| e.status.is_some() && wanted.contains(&e.name))
     {
+        let eff_scope = opts.scope_for(&raw_entity.name);
+        let (ir_entities, processes): (&[Entity], check::model::Processes<'_>) =
+            if eff_scope.is_empty() {
+                (
+                    ir.entities.as_slice(),
+                    check::model::Processes::Plain(&ir.processes),
+                )
+            } else if let Some((entities, shared)) = per_entity_scoped.get(&raw_entity.name) {
+                (entities.as_slice(), check::model::Processes::Shared(shared))
+            } else if let Some((entities, shared)) = &default_scoped {
+                (entities.as_slice(), check::model::Processes::Shared(shared))
+            } else {
+                (
+                    ir.entities.as_slice(),
+                    check::model::Processes::Plain(&ir.processes),
+                )
+            };
+        let Some(entity) = ir_entities.iter().find(|e| e.name == raw_entity.name) else {
+            continue;
+        };
         built.push(entity.name.clone());
         let ir_ref = check::model::IrRef {
             ir: ir.ir,
@@ -1079,8 +1114,8 @@ fn slices_budgeted_of(
             .map(|(_, p)| p.clone())
             .collect();
         let slice_entities = vec![entity.clone()];
-        let excluded = (!opts.scope.is_empty())
-            .then(|| excluded_for_slice(ir, &slice_entities, None, &opts.scope));
+        let excluded = (!eff_scope.is_empty())
+            .then(|| excluded_for_slice(ir, &slice_entities, None, eff_scope));
         out.insert(
             entity.name.clone(),
             SelectedSlice {
@@ -1116,6 +1151,23 @@ fn slices_budgeted_of(
         if !wanted.contains(&key) {
             continue;
         }
+        let eff_scope = opts.scope_for(&promise.entity);
+        let (ir_entities, processes): (&[Entity], check::model::Processes<'_>) =
+            if eff_scope.is_empty() {
+                (
+                    ir.entities.as_slice(),
+                    check::model::Processes::Plain(&ir.processes),
+                )
+            } else if let Some((entities, shared)) = per_entity_scoped.get(&promise.entity) {
+                (entities.as_slice(), check::model::Processes::Shared(shared))
+            } else if let Some((entities, shared)) = &default_scoped {
+                (entities.as_slice(), check::model::Processes::Shared(shared))
+            } else {
+                (
+                    ir.entities.as_slice(),
+                    check::model::Processes::Plain(&ir.processes),
+                )
+            };
         let Some(entity) = ir_entities.iter().find(|e| e.name == promise.entity) else {
             continue;
         };
@@ -1214,8 +1266,8 @@ fn slices_budgeted_of(
             .filter(|(i, _)| kept.contains(i) || writers.contains(i))
             .map(|(_, p)| p.clone())
             .collect();
-        let excluded = (!opts.scope.is_empty())
-            .then(|| excluded_for_slice(ir, &slice_entities, Some(promise), &opts.scope));
+        let excluded = (!eff_scope.is_empty())
+            .then(|| excluded_for_slice(ir, &slice_entities, Some(promise), eff_scope));
         let rows = match &model {
             Ok(m) => m.rows,
             Err(_) if promise.rows.len() == 2 => opts.rows.max(2),
@@ -1337,6 +1389,7 @@ fn ir_diff_may_affect_entities(
     orig_ir: &Ir,
     mutant_ir: &Ir,
     scope: &check::Scope,
+    entity_scopes: &BTreeMap<String, check::Scope>,
     refinements: &[RefinementConfig],
     target_pred: &dyn Fn(&str) -> bool,
 ) -> bool {
@@ -1571,7 +1624,7 @@ fn ir_diff_may_affect_entities(
     if orig_rel != mut_rel {
         return true;
     }
-    if !scope.is_empty() && scope.validate(mutant_ir).is_err() {
+    if check::validate_scopes(mutant_ir, scope, entity_scopes).is_err() {
         return true;
     }
     false
@@ -3490,6 +3543,7 @@ mod tests {
             .join("tests/fixtures/two-entities");
         let orig = crate::extract(&root).expect("extract two-entities");
         let scope = check::Scope::default();
+        let no_entity_scopes = BTreeMap::new();
         let keep_order = |e: &str| e == "Order";
         let keep_invoice = |e: &str| e == "Invoice";
 
@@ -3498,6 +3552,7 @@ mod tests {
             &orig,
             &orig,
             &scope,
+            &no_entity_scopes,
             &[],
             &keep_order
         ));
@@ -3505,6 +3560,7 @@ mod tests {
             &orig,
             &orig,
             &scope,
+            &no_entity_scopes,
             &[],
             &keep_invoice
         ));
@@ -3521,6 +3577,7 @@ mod tests {
             &orig,
             &mut_inv,
             &scope,
+            &no_entity_scopes,
             &[],
             &keep_order
         ));
@@ -3528,6 +3585,7 @@ mod tests {
             &orig,
             &mut_inv,
             &scope,
+            &no_entity_scopes,
             &[],
             &keep_invoice
         ));
@@ -3555,6 +3613,7 @@ mod tests {
             &orig,
             &mut_const_lock,
             &scope,
+            &no_entity_scopes,
             &[],
             &keep_order
         ));
@@ -3589,6 +3648,7 @@ mod tests {
             &orig,
             &mut_inv_lock,
             &scope,
+            &no_entity_scopes,
             &[],
             &keep_order
         ));
@@ -3596,6 +3656,7 @@ mod tests {
             &orig,
             &mut_inv_lock,
             &scope,
+            &no_entity_scopes,
             &[],
             &keep_invoice
         ));

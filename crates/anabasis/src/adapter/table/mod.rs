@@ -6,6 +6,7 @@
 
 mod calls;
 mod dto;
+mod typed_payload;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;

@@ -1,0 +1,32 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+  CANCELLED
+}
+
+model Order {
+  id         String      @id @default(uuid())
+  customerId String
+  totalCents Int
+  status     OrderStatus @default(PENDING)
+  notes      OrderNote[]
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+}
+
+model OrderNote {
+  id      String @id @default(uuid())
+  orderId String
+  message String
+  order   Order  @relation(fields: [orderId], references: [id])
+}

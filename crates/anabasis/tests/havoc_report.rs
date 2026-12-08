@@ -113,6 +113,7 @@ fn run_with_budget(ir: &Ir, budget: Budget) -> Report {
             symmetry: check::DEFAULT_SYMMETRY,
             budget,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     )

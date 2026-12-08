@@ -124,6 +124,12 @@ impl Scope {
     /// matches none is a typo, and an `include` typo would leave nothing
     /// in scope, so every promise would hold on nothing.
     pub fn validate(&self, ir: &Ir) -> Result<(), String> {
+        self.validate_labeled(ir, "[scope]")
+    }
+
+    /// Like [`Self::validate`], naming `label` (e.g. `"[scope]"` or
+    /// `"[entities.Order] scope"`) in any error message.
+    pub fn validate_labeled(&self, ir: &Ir, label: &str) -> Result<(), String> {
         if self.is_empty() {
             return Ok(());
         }
@@ -132,16 +138,15 @@ impl Scope {
             for pat in patterns {
                 if !ir.processes.iter().any(|p| pat.matches(p)) {
                     return Err(format!(
-                        "anabasis.toml: [scope] {list} {pat} matches no entry point"
+                        "anabasis.toml: {label} {list} {pat} matches no entry point"
                     ));
                 }
             }
         }
         if !ir.processes.iter().any(|p| self.admits(p)) {
-            return Err(
-                "anabasis.toml: [scope] leaves no entry point in scope: every promise would hold on nothing"
-                    .into(),
-            );
+            return Err(format!(
+                "anabasis.toml: {label} leaves no entry point in scope: every promise would hold on nothing"
+            ));
         }
         // A consumer an outbox feeds runs only for the messages the code
         // wrote: leaving out an entry point that creates, writes or may
@@ -156,7 +161,7 @@ impl Scope {
                 .find(|q| !self.admits(q) && modifies(&q.body, &d.entity))
             {
                 return Err(format!(
-                    "anabasis.toml: [scope] keeps {}, which runs only for the {} rows other entry points write, and leaves out {}, which writes them: the consumer could never run; keep {} in scope, or leave {} out too",
+                    "anabasis.toml: {label} keeps {}, which runs only for the {} rows other entry points write, and leaves out {}, which writes them: the consumer could never run; keep {} in scope, or leave {} out too",
                     p.id, d.entity, q.id, q.id, p.id
                 ));
             }
@@ -242,6 +247,20 @@ impl Scope {
             .iter()
             .any(|p| !self.admits(p) && modifies(&p.body, entity))
     }
+}
+
+/// Validates the global `[scope]` and every per-entity `[entities.<Name>] scope`
+/// against `ir` (#230).
+pub fn validate_scopes(
+    ir: &Ir,
+    default: &Scope,
+    entity_scopes: &BTreeMap<String, Scope>,
+) -> Result<(), String> {
+    default.validate_labeled(ir, "[scope]")?;
+    for (entity, scope) in entity_scopes {
+        scope.validate_labeled(ir, &format!("[entities.{entity}] scope"))?;
+    }
+    Ok(())
 }
 
 /// Synthetic state name used when an entity has no status enum (`status: None`).

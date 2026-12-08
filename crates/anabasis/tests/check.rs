@@ -59,6 +59,7 @@ fn run(ir: &Ir, checker: Checker, scope: check::Scope) -> Report {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope,
+            entity_scopes: Default::default(),
             out: None,
         },
     )

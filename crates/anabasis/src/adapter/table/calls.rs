@@ -1084,6 +1084,72 @@ impl<'p, 'a> Extractor<'p, 'a> {
         fk_fields.iter().all(|fk| supplied_fks.contains(fk))
     }
 
+    /// True when `expr` is an object literal that explicitly sets every foreign
+    /// key in `fk_fields` (after any spread, so no later spread can overwrite
+    /// it with `undefined`) to a non-optional scalar expression (literal or a
+    /// binding typed `string`/`number`/`bigint`). In Prisma, supplying a
+    /// defined scalar FK selects the unchecked input type, which forbids
+    /// passing the owning relation field alongside it.
+    fn data_expr_explicitly_sets_defined_fks(
+        &self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+        fk_fields: &[String],
+    ) -> bool {
+        let Expression::ObjectExpression(obj) = strip_parens(expr) else {
+            return false;
+        };
+        let last_spread_idx = obj
+            .properties
+            .iter()
+            .rposition(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)));
+        let mut supplied: BTreeSet<String> = BTreeSet::new();
+        for (idx, prop) in obj.properties.iter().enumerate() {
+            if last_spread_idx.is_some_and(|si| idx < si) {
+                continue;
+            }
+            if let ObjectPropertyKind::ObjectProperty(p) = prop
+                && let Some(k) = key_name(&p.key)
+                && fk_fields.iter().any(|fk| fk == &k)
+                && self.expr_is_required_scalar_ts(file, &p.value)
+            {
+                supplied.insert(k);
+            }
+        }
+        fk_fields.iter().all(|fk| supplied.contains(fk))
+    }
+
+    fn expr_is_required_scalar_ts(&self, file: FileId, expr: &'a Expression<'a>) -> bool {
+        match strip_parens(expr) {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::TemplateLiteral(_) => true,
+            Expression::Identifier(id) => {
+                let sem = &self.p.files[file].semantic;
+                let Some(sym) = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+                else {
+                    return false;
+                };
+                match sem.symbol_declaration(sym).kind() {
+                    oxc_ast::AstKind::FormalParameter(p) if !p.optional => p
+                        .type_annotation
+                        .as_deref()
+                        .is_some_and(|ta| is_required_scalar_ts_type(&ta.type_annotation)),
+                    oxc_ast::AstKind::VariableDeclarator(v) => v
+                        .type_annotation
+                        .as_deref()
+                        .is_some_and(|ta| is_required_scalar_ts_type(&ta.type_annotation)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn typed_flat_model_spread_fks(
         &self,
         file: FileId,
@@ -1172,7 +1238,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Some(found_fks)
     }
 
-    fn resolve_type_decl_through_imports(
+    pub(crate) fn resolve_type_decl_through_imports(
         &self,
         file: FileId,
         symbol: oxc_semantic::SymbolId,
@@ -2598,12 +2664,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return true;
             }
             if let Some(ctx) = data_expr.as_ref()
-                && self.data_expr_has_typed_unchecked_fk(
+                && (self.data_expr_has_typed_unchecked_fk(
                     ctx.file,
                     ctx.expr,
                     &f.name,
                     &f.relation_fields,
-                )
+                ) || self.data_expr_explicitly_sets_defined_fks(
+                    ctx.file,
+                    ctx.expr,
+                    &f.relation_fields,
+                ))
             {
                 return true;
             }
@@ -2626,6 +2696,84 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return;
         }
         if matches!(data, Value::Undefined | Value::Null) {
+            return;
+        }
+        // Unwrap conditional object trees (`{ ...BASE, ...(cond && { k: v }) }`)
+        // when every leaf is statically known non-opaque.
+        if let Value::CondObj(cond) = data {
+            let mut leaves = Vec::new();
+            collect_cond_obj_leaves(cond, &mut leaves);
+            if leaves.iter().all(|l| match l {
+                crate::extract::value::CondLeaf::Obj(o) => !o.opaque,
+                _ => true,
+            }) {
+                for leaf in leaves {
+                    if let crate::extract::value::CondLeaf::Obj(o) = leaf {
+                        self.nested_writes_in(
+                            t,
+                            span,
+                            model,
+                            &Value::Object(o),
+                            None,
+                            allow_array,
+                            wrapper_data_keys,
+                            wrapper_or_whole,
+                            excluded_field,
+                            create_only,
+                            seen,
+                            depth + 1,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        // Unwrap bounded `Value::OneOf` alternatives (e.g. ternary payloads).
+        if let Value::OneOf(alts) = data
+            && !alts.is_empty()
+        {
+            let alts = alts.clone();
+            let cond_arms = data_expr.as_ref().and_then(|ctx| {
+                if let oxc_ast::ast::Expression::ConditionalExpression(c) = strip_parens(ctx.expr) {
+                    Some((
+                        ExprCtx {
+                            file: ctx.file,
+                            frame: ctx.frame,
+                            expr: &c.consequent,
+                            cb_locals: ctx.cb_locals.clone(),
+                        },
+                        ExprCtx {
+                            file: ctx.file,
+                            frame: ctx.frame,
+                            expr: &c.alternate,
+                            cb_locals: ctx.cb_locals.clone(),
+                        },
+                    ))
+                } else {
+                    None
+                }
+            });
+            for (idx, alt) in alts.iter().enumerate() {
+                let arm_expr = match (&cond_arms, alts.len(), idx) {
+                    (Some((c, _)), 2, 0) => Some(c.clone()),
+                    (Some((_, a)), 2, 1) => Some(a.clone()),
+                    _ => None,
+                };
+                self.nested_writes_in(
+                    t,
+                    span,
+                    model,
+                    alt,
+                    arm_expr,
+                    allow_array,
+                    wrapper_data_keys,
+                    wrapper_or_whole,
+                    excluded_field,
+                    create_only,
+                    seen,
+                    depth + 1,
+                );
+            }
             return;
         }
         // Fast path: non-opaque `Value::Object`.
@@ -2656,9 +2804,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
 
         // Opaque payload (e.g. validated DTO parameter/spread, `.map(...)`
-        // projection, or clean internal domain model instance, #57): prove a
-        // finite upper bound on runtime keys before falling back to havoc.
-        if let PayloadKeys::Bounded { explicit, .. } = self.analyze_nested_payload(
+        // projection, clean internal domain model instance #57, or closed
+        // internal TypeScript payload type #228): prove a finite upper bound on
+        // runtime keys before falling back to havoc.
+        let bounded = match self.analyze_nested_payload(
             data,
             data_expr.as_ref(),
             &relations,
@@ -2667,6 +2816,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             wrapper_or_whole,
             span,
         ) {
+            PayloadKeys::Bounded { keys, explicit } => PayloadKeys::Bounded { keys, explicit },
+            PayloadKeys::Unknown => self.typed_payload_keys(
+                data,
+                data_expr.as_ref(),
+                &relations,
+                allow_array,
+                wrapper_data_keys,
+                wrapper_or_whole,
+                span,
+            ),
+        };
+        if let PayloadKeys::Bounded { explicit, .. } = bounded {
             for (field, target, owns_key) in relations {
                 let Some((_, opt_val, opt_expr)) =
                     explicit.iter().rev().find(|(k, ..)| k == &field)
@@ -2748,10 +2909,120 @@ impl<'p, 'a> Extractor<'p, 'a> {
         seen: &mut BTreeSet<usize>,
         depth: u32,
     ) {
+        // Unwrap `Value::OneOf` (e.g. `cond ? { create: ... } : undefined`)
+        // and `Value::CondObj` before failing closed.
+        if let Value::OneOf(alts) = nested_val {
+            if alts.is_empty() {
+                return;
+            }
+            let cond_arms = nested_expr.as_ref().and_then(|ctx| {
+                if let oxc_ast::ast::Expression::ConditionalExpression(c) = strip_parens(ctx.expr) {
+                    Some((
+                        ExprCtx {
+                            file: ctx.file,
+                            frame: ctx.frame,
+                            expr: &c.consequent,
+                            cb_locals: ctx.cb_locals.clone(),
+                        },
+                        ExprCtx {
+                            file: ctx.file,
+                            frame: ctx.frame,
+                            expr: &c.alternate,
+                            cb_locals: ctx.cb_locals.clone(),
+                        },
+                    ))
+                } else {
+                    None
+                }
+            });
+            let non_nullish = alts
+                .iter()
+                .filter(|v| !matches!(v, Value::Undefined | Value::Null))
+                .count();
+            for (idx, alt) in alts.iter().enumerate() {
+                if matches!(alt, Value::Undefined | Value::Null) {
+                    continue;
+                }
+                let arm_expr = match (&cond_arms, alts.len(), idx) {
+                    (Some((c, _)), 2, 0) => Some(c.clone()),
+                    (Some((_, a)), 2, 1) => Some(a.clone()),
+                    (Some((c, a)), _, _) if non_nullish == 1 => {
+                        if is_undefined_or_null_expr(a.expr) {
+                            Some(c.clone())
+                        } else if is_undefined_or_null_expr(c.expr) {
+                            Some(a.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                self.handle_nested_relation_input(
+                    t,
+                    span,
+                    model,
+                    field,
+                    target,
+                    owns_key,
+                    alt.clone(),
+                    arm_expr,
+                    create_only,
+                    seen,
+                    depth,
+                );
+            }
+            return;
+        }
+        if let Value::CondObj(cond) = nested_val {
+            let mut leaves = Vec::new();
+            collect_cond_obj_leaves(&cond, &mut leaves);
+            for leaf in leaves {
+                let leaf_val = match leaf {
+                    crate::extract::value::CondLeaf::Obj(o) => Value::Object(o),
+                    crate::extract::value::CondLeaf::Null => Value::Null,
+                    crate::extract::value::CondLeaf::Undefined => Value::Undefined,
+                    crate::extract::value::CondLeaf::Falsy => Value::Unknown,
+                };
+                self.handle_nested_relation_input(
+                    t,
+                    span,
+                    model,
+                    field,
+                    target,
+                    owns_key,
+                    leaf_val,
+                    None,
+                    create_only,
+                    seen,
+                    depth,
+                );
+            }
+            return;
+        }
         let nested = match nested_val {
             Value::Undefined | Value::Null => return,
             Value::Object(nested) if !nested.opaque => nested,
             _ => {
+                // When the interpreter merged a conditional relation input
+                // (e.g. `cond ? { create: ... } : undefined`) to `Unknown`,
+                // recover the closed literal arms from `nested_expr` before
+                // failing closed (#228).
+                if let Some(ref expr_ctx) = nested_expr
+                    && self.handle_nested_relation_input_from_expr(
+                        t,
+                        span,
+                        model,
+                        field,
+                        target,
+                        owns_key,
+                        expr_ctx,
+                        create_only,
+                        seen,
+                        depth,
+                    )
+                {
+                    return;
+                }
                 // A relation input the extractor cannot see into: fail
                 // closed (it may delete/update `target` or cascade back).
                 self.havoc_target(span, target, field, seen);
@@ -2808,6 +3079,106 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 seen,
                 depth + 1,
             );
+        }
+    }
+
+    /// Recovers a statically-closed relation input object (or conditional
+    /// ternary whose arms are closed relation input objects or `undefined`/
+    /// `null`) from `expr_ctx` when the value interpreter merged it to
+    /// `Value::Unknown` (#228). Returns `true` when every arm was handled
+    /// soundly, `false` to fall back to fail-closed havoc.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_nested_relation_input_from_expr(
+        &mut self,
+        t: &Table,
+        span: Span,
+        model: usize,
+        field: &str,
+        target: usize,
+        owns_key: bool,
+        expr_ctx: &ExprCtx<'a>,
+        create_only: bool,
+        seen: &mut BTreeSet<usize>,
+        depth: u32,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match strip_parens(expr_ctx.expr) {
+            Expression::NullLiteral(_) => true,
+            Expression::Identifier(id) if id.name == "undefined" => true,
+            Expression::ConditionalExpression(c) => {
+                let c_ctx = ExprCtx {
+                    file: expr_ctx.file,
+                    frame: expr_ctx.frame,
+                    expr: &c.consequent,
+                    cb_locals: expr_ctx.cb_locals.clone(),
+                };
+                let a_ctx = ExprCtx {
+                    file: expr_ctx.file,
+                    frame: expr_ctx.frame,
+                    expr: &c.alternate,
+                    cb_locals: expr_ctx.cb_locals.clone(),
+                };
+                // Only commit if both arms are statically closed relation inputs.
+                if !is_closed_relation_input_expr(c_ctx.expr)
+                    || !is_closed_relation_input_expr(a_ctx.expr)
+                {
+                    return false;
+                }
+                self.handle_nested_relation_input_from_expr(
+                    t,
+                    span,
+                    model,
+                    field,
+                    target,
+                    owns_key,
+                    &c_ctx,
+                    create_only,
+                    seen,
+                    depth + 1,
+                ) && self.handle_nested_relation_input_from_expr(
+                    t,
+                    span,
+                    model,
+                    field,
+                    target,
+                    owns_key,
+                    &a_ctx,
+                    create_only,
+                    seen,
+                    depth + 1,
+                )
+            }
+            Expression::ObjectExpression(obj) => {
+                let mut synth = Obj::default();
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            let Some(k) = key_name(&p.key) else {
+                                return false;
+                            };
+                            synth.props.push((k, Value::Unknown));
+                        }
+                        _ => return false,
+                    }
+                }
+                self.handle_nested_relation_input(
+                    t,
+                    span,
+                    model,
+                    field,
+                    target,
+                    owns_key,
+                    Value::Object(std::rc::Rc::new(synth)),
+                    Some(expr_ctx.clone()),
+                    create_only,
+                    seen,
+                    depth + 1,
+                );
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3488,4 +3859,42 @@ fn is_required_scalar_ts_type(ty: &oxc_ast::ast::TSType<'_>) -> bool {
             | oxc_ast::ast::TSType::TSNumberKeyword(_)
             | oxc_ast::ast::TSType::TSBigIntKeyword(_)
     )
+}
+
+fn collect_cond_obj_leaves<'a>(
+    cond: &crate::extract::value::CondObj<'a>,
+    out: &mut Vec<crate::extract::value::CondLeaf<'a>>,
+) {
+    match cond {
+        crate::extract::value::CondObj::Leaf(leaf) => out.push(leaf.clone()),
+        crate::extract::value::CondObj::Branch {
+            then, otherwise, ..
+        } => {
+            collect_cond_obj_leaves(then, out);
+            collect_cond_obj_leaves(otherwise, out);
+        }
+    }
+}
+
+fn is_undefined_or_null_expr(e: &oxc_ast::ast::Expression<'_>) -> bool {
+    match strip_parens(e) {
+        oxc_ast::ast::Expression::NullLiteral(_) => true,
+        oxc_ast::ast::Expression::Identifier(id) => id.name == "undefined",
+        _ => false,
+    }
+}
+
+fn is_closed_relation_input_expr(e: &oxc_ast::ast::Expression<'_>) -> bool {
+    match strip_parens(e) {
+        oxc_ast::ast::Expression::NullLiteral(_) => true,
+        oxc_ast::ast::Expression::Identifier(id) => id.name == "undefined",
+        oxc_ast::ast::Expression::ConditionalExpression(c) => {
+            is_closed_relation_input_expr(&c.consequent)
+                && is_closed_relation_input_expr(&c.alternate)
+        }
+        oxc_ast::ast::Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| {
+            matches!(p, ObjectPropertyKind::ObjectProperty(prop) if key_name(&prop.key).is_some())
+        }),
+        _ => false,
+    }
 }

@@ -482,6 +482,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             None => {
                 let stars = self.p.files[file].star_exports.clone();
                 let mut has_secondary_db = false;
+                let mut external_match: Option<Value<'a>> = None;
                 for specifier in &stars {
                     if let Some(target) = self.p.resolve(file, specifier) {
                         let v = self.export_value(target, name, depth + 1);
@@ -490,12 +491,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                     } else if crate::config::is_secondary_db_driver(specifier) {
                         has_secondary_db = true;
+                    } else if external_match.is_none()
+                        && (specifier == "@prisma/client"
+                            || specifier.starts_with("@prisma/")
+                            || is_id_generator(specifier, name))
+                    {
+                        let ext =
+                            self.external_import(specifier, &ImportName::Named(name.to_owned()));
+                        if matches!(ext, Value::Namespace | Value::IdGenerator) {
+                            external_match = Some(ext);
+                        }
                     }
                 }
                 if has_secondary_db {
                     Value::Reaching(Rc::new(Vec::new()))
                 } else {
-                    Value::Unknown
+                    external_match.unwrap_or(Value::Unknown)
                 }
             }
         }

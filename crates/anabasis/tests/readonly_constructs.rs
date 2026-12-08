@@ -87,6 +87,7 @@ fn check_with(ir: &Ir, checker: Checker) -> Report {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     )

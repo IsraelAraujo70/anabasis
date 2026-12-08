@@ -168,6 +168,7 @@ fn run_check(ir: &Ir, checker: Checker, out: Option<std::path::PathBuf>) -> Repo
             symmetry: check::DEFAULT_SYMMETRY,
             budget: Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out,
         },
     )

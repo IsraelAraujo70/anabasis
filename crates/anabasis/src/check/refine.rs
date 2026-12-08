@@ -1977,13 +1977,8 @@ pub fn slices_of(
     let mut seen_names = BTreeSet::new();
     let mut seen_idents = BTreeSet::new();
     let mut out = Vec::new();
-    let (scoped_entities, shared_procs) = if opts.scope.is_empty() {
-        (None, None)
-    } else {
-        let (e, p) = opts.scope.apply_shared(ir);
-        (Some(e), Some(p))
-    };
-    let ir_entities: &[Entity] = scoped_entities.as_deref().unwrap_or(&ir.entities);
+    let mut default_scoped: Option<(Vec<Entity>, Vec<Arc<Process>>)> = None;
+    let mut entity_scoped: BTreeMap<String, (Vec<Entity>, Vec<Arc<Process>>)> = BTreeMap::new();
 
     for cfg in configs {
         validate_basic_config(cfg, &mut seen_names, &mut seen_idents)?;
@@ -1994,6 +1989,19 @@ pub fn slices_of(
         if !keep(&entity_name) {
             continue;
         }
+        let eff_scope = opts.scope_for(&entity_name);
+        let (ir_entities, shared_procs): (&[Entity], Option<&[Arc<Process>]>) =
+            if eff_scope.is_empty() {
+                (&ir.entities, None)
+            } else if opts.entity_scopes.contains_key(&entity_name) {
+                let (e, p) = entity_scoped
+                    .entry(entity_name.clone())
+                    .or_insert_with(|| eff_scope.apply_shared(ir));
+                (e.as_slice(), Some(p.as_slice()))
+            } else {
+                let (e, p) = default_scoped.get_or_insert_with(|| opts.scope.apply_shared(ir));
+                (e.as_slice(), Some(p.as_slice()))
+            };
         let validated = inspect_spec(cfg, project_root)?;
         let Some(entity) = ir_entities.iter().find(|e| e.name == entity_name) else {
             let known: Vec<&str> = ir_entities.iter().map(|e| e.name.as_str()).collect();
@@ -2057,7 +2065,7 @@ pub fn slices_of(
             states: b.states,
             deadline: end.min(Instant::now() + Duration::from_secs(b.seconds)),
         });
-        let processes_view = match &shared_procs {
+        let processes_view = match shared_procs {
             Some(s) => model::Processes::Shared(s),
             None => model::Processes::Plain(&ir.processes),
         };
@@ -2095,15 +2103,15 @@ pub fn slices_of(
         };
         let processes: Vec<Arc<Process>> = kept_indices
             .into_iter()
-            .map(|i| match &shared_procs {
+            .map(|i| match shared_procs {
                 Some(s) => s[i].clone(),
                 None => Arc::new(ir.processes[i].clone()),
             })
             .collect();
-        let excluded = if opts.scope.is_empty() {
+        let excluded = if eff_scope.is_empty() {
             None
         } else {
-            Some(excluded_for_entity(ir, &entity.name, &opts.scope))
+            Some(excluded_for_entity(ir, &entity.name, eff_scope))
         };
         let providers = super::providers_of(&ir.providers, &entity.name);
 
@@ -2157,7 +2165,8 @@ pub fn check_all(
     if configs.is_empty() {
         return Ok(Vec::new());
     }
-    opts.scope.validate(ir).map_err(|e| miette!("{e}"))?;
+    super::scope::validate_scopes(ir, &opts.scope, &opts.entity_scopes)
+        .map_err(|e| miette!("{e}"))?;
     let dir = super::WorkDir::new(opts.out.as_deref())?;
     let end = Instant::now() + Duration::from_secs(opts.budget.total);
     let all = slices_of(
@@ -2168,7 +2177,6 @@ pub fn check_all(
         &|_| true,
         Some((&opts.budget, end)),
     )?;
-    let in_scope = ir.processes.iter().filter(|p| opts.scope.admits(p)).count();
     let mut reports = Vec::with_capacity(all.len());
     for slice in &all {
         let budget = run::Budget {
@@ -2177,10 +2185,14 @@ pub fn check_all(
         };
         let mut r = check_slice(slice, &opts.checker, &dir.path, budget)?;
         r.slice.left_out = ir.processes.len().saturating_sub(slice.processes.len());
-        r.scope = slice.excluded.as_ref().map(|excluded| report::ScopeReport {
-            in_scope,
-            out_of_scope: ir.processes.len() - in_scope,
-            excluded: excluded.clone(),
+        let eff_scope = opts.scope_for(&slice.entity_name);
+        r.scope = slice.excluded.as_ref().map(|excluded| {
+            let in_scope = ir.processes.iter().filter(|p| eff_scope.admits(p)).count();
+            report::ScopeReport {
+                in_scope,
+                out_of_scope: ir.processes.len() - in_scope,
+                excluded: excluded.clone(),
+            }
         });
         reports.push(r);
     }

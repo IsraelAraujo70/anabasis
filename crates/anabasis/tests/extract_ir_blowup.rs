@@ -533,6 +533,7 @@ fn check_single_instance(dir: &Path, checker: anabasis::check::Checker) -> anaba
             symmetry: anabasis::check::DEFAULT_SYMMETRY,
             budget: anabasis::check::Budget::HOUR,
             scope: anabasis::check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     )

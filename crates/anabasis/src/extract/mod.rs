@@ -328,6 +328,7 @@ pub(crate) struct Extractor<'p, 'a> {
     /// Memoized `declaration_through_barrels` results by `(file, symbol)`.
     pub decl_barrel_cache: std::cell::RefCell<HashMap<DeclKey, Option<DeclKey>>>,
     /// Memoized `module_references` results by `(file, symbol)`.
+    #[allow(clippy::type_complexity)]
     pub module_refs_cache:
         std::cell::RefCell<HashMap<DeclKey, Option<Vec<(FileId, oxc_semantic::NodeId)>>>>,
     /// The transaction the last ambient wrapper body opened.
