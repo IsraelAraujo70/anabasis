@@ -1631,6 +1631,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if let Some(init) = &param.initializer {
                 value = self.with_default(value, init);
             }
+            if let Some(ta) = param.type_annotation.as_deref()
+                && self.is_strict_primitive_ts_type(
+                    func.file,
+                    &ta.type_annotation,
+                    &mut std::collections::HashSet::new(),
+                    0,
+                )
+            {
+                value = self.sanitize_primitive_value(value);
+            }
             if let Some(id) = param.pattern.get_binding_identifier()
                 && let Some(symbol) = id.symbol_id.get()
                 && self.written_through(func.file, symbol)
@@ -1680,7 +1690,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.block.extend(ops::eliminate_exits(ops, exit, &site));
         let mut returns = frame.returns.into_iter();
         let first = returns.next().unwrap_or(Value::Undefined);
-        let value = forget_random(returns.fold(first, |acc, v| self.merge(acc, v)));
+        let mut value = forget_random(returns.fold(first, |acc, v| self.merge(acc, v)));
+        let ret_ty = match func.kind {
+            FuncKind::Function(f) => f.return_type.as_deref(),
+            FuncKind::Arrow(a) => a.return_type.as_deref(),
+        };
+        if let Some(rt) = ret_ty {
+            let is_prim_ret = if is_async {
+                self.is_promise_of_strict_primitive(func.file, &rt.type_annotation)
+            } else {
+                self.is_strict_primitive_ts_type(
+                    func.file,
+                    &rt.type_annotation,
+                    &mut std::collections::HashSet::new(),
+                    0,
+                )
+            };
+            if is_prim_ret {
+                value = self.sanitize_primitive_value(value);
+            }
+        }
         // A cut function returns any value; a database handle it returns is
         // kept, since "any value" is never one.
         if self.is_cut(key) && !self.value_reaches_db(&value) {
@@ -1868,13 +1897,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         let propagates_arg = arg_has_summary_arg && is_value_preserving;
+        let prim_receiver = member.is_some_and(|(obj_expr, prop)| {
+            !self.writes.builtin_proto_written
+                && !self.writes.symbol_tampered
+                && !self.writes.writes(prop)
+                && !self.writes.accessor(prop)
+                && receiver.is_none_or(|r| !self.has_concrete_db_handle(r))
+                && self.expr_is_strict_primitive_ts(obj_expr)
+        });
         let reaches = if self.include_classes_in_ctx() {
             args.iter().any(|a| self.value_reaches_db_or_class(a))
-                || receiver.is_some_and(|r| self.value_reaches_db_or_class(r))
-                || self.expr_reaches_db_or_class(callee_expr, false)
+                || (!prim_receiver
+                    && (receiver.is_some_and(|r| self.value_reaches_db_or_class(r))
+                        || self.expr_reaches_db_or_class(callee_expr, false)))
         } else {
             args.iter().any(|a| self.value_reaches_db(a))
-                || self.expr_reaches_db(callee_expr, false)
+                || (!prim_receiver && self.expr_reaches_db(callee_expr, false))
         };
         for arg in &args {
             self.make_dirty(arg);

@@ -29,7 +29,7 @@ pub use report::{
     Report, UserReport, Verdict,
 };
 pub use run::Checker;
-pub use scope::{Pattern, Scope, TriggerKind};
+pub use scope::{Pattern, Scope, TriggerKind, validate_scopes};
 
 use crate::ir::{
     Entity, Ir, Key, KeyPart, Lock, Op, Process, Provider, Rule, Term, TransitionTable, UserPromise,
@@ -103,9 +103,20 @@ pub struct Options {
     pub budget: Budget,
     /// The entry points the check is about (`[scope]` in `anabasis.toml`).
     pub scope: Scope,
+    /// Optional per-entity scopes (`[entities.<Name>] scope = ...`), each
+    /// overriding `scope` for slices targeting that entity (#230).
+    pub entity_scopes: BTreeMap<String, Scope>,
     /// Where to keep the generated `.tla` and `.cfg`; a temporary directory
     /// that is removed afterwards when `None`.
     pub out: Option<PathBuf>,
+}
+
+impl Options {
+    /// Effective scope for slices targeting `entity`: the per-entity
+    /// `[entities.<Name>] scope` when configured, else the global `[scope]`.
+    pub fn scope_for(&self, entity: &str) -> &Scope {
+        self.entity_scopes.get(entity).unwrap_or(&self.scope)
+    }
 }
 
 impl Checker {
@@ -319,6 +330,27 @@ pub fn slices_with(
     symmetry: bool,
     scope: &Scope,
 ) -> Vec<Slice> {
+    slices_with_scopes(
+        ir,
+        instances,
+        values,
+        rows,
+        symmetry,
+        scope,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`slices_with`] with optional per-entity scope overrides (#230).
+pub fn slices_with_scopes(
+    ir: &Ir,
+    instances: u32,
+    values: (i64, i64),
+    rows: u32,
+    symmetry: bool,
+    scope: &Scope,
+    entity_scopes: &BTreeMap<String, Scope>,
+) -> Vec<Slice> {
     slices_of(
         ir,
         instances,
@@ -326,6 +358,7 @@ pub fn slices_with(
         rows,
         symmetry,
         scope,
+        entity_scopes,
         &|_| true,
         None,
     )
@@ -343,6 +376,30 @@ pub fn slices_budgeted(
     scope: &Scope,
     budget: &Budget,
 ) -> Vec<Slice> {
+    slices_budgeted_with_scopes(
+        ir,
+        instances,
+        values,
+        rows,
+        symmetry,
+        scope,
+        &BTreeMap::new(),
+        budget,
+    )
+}
+
+/// [`slices_budgeted`] with optional per-entity scope overrides (#230).
+#[allow(clippy::too_many_arguments)]
+pub fn slices_budgeted_with_scopes(
+    ir: &Ir,
+    instances: u32,
+    values: (i64, i64),
+    rows: u32,
+    symmetry: bool,
+    scope: &Scope,
+    entity_scopes: &BTreeMap<String, Scope>,
+    budget: &Budget,
+) -> Vec<Slice> {
     let end = Instant::now() + Duration::from_secs(budget.total);
     slices_of(
         ir,
@@ -351,6 +408,7 @@ pub fn slices_budgeted(
         rows,
         symmetry,
         scope,
+        entity_scopes,
         &|_| true,
         Some((budget, end)),
     )
@@ -388,14 +446,34 @@ fn slices_of(
     rows: u32,
     symmetry: bool,
     scope: &Scope,
+    entity_scopes: &BTreeMap<String, Scope>,
     keep: &dyn Fn(&str) -> bool,
     budget: Option<(&Budget, Instant)>,
 ) -> Vec<Slice> {
-    if scope.is_empty() {
-        let mut pool = ProcessPool::from_slice(&ir.processes);
+    if entity_scopes.is_empty() {
+        if scope.is_empty() {
+            let mut pool = ProcessPool::from_slice(&ir.processes);
+            return unscoped_slices(
+                ir.ir,
+                &ir.entities,
+                &mut pool,
+                &ir.transition_tables,
+                &ir.promises,
+                &ir.providers,
+                instances,
+                values,
+                rows,
+                symmetry,
+                keep,
+                true,
+                budget,
+            );
+        }
+        let (entities, shared) = scope.apply_shared(ir);
+        let mut pool = ProcessPool::Shared(shared);
         return unscoped_slices(
             ir.ir,
-            &ir.entities,
+            &entities,
             &mut pool,
             &ir.transition_tables,
             &ir.promises,
@@ -405,31 +483,120 @@ fn slices_of(
             rows,
             symmetry,
             keep,
+            true,
+            budget,
+        )
+        .into_iter()
+        .map(|mut slice| {
+            slice.excluded = Some(excluded(ir, &slice, scope));
+            slice
+        })
+        .collect();
+    }
+
+    // Per-entity scopes (#230): cache each distinct scope's applied entities
+    // and process pool, then build status slices in `ir.entities` order and
+    // user-promise slices in `ir.promises` order.
+    enum ScopedPool<'a> {
+        Unscoped(ProcessPool<'a>),
+        Scoped(Vec<Entity>, ProcessPool<'a>),
+    }
+    impl<'a> ScopedPool<'a> {
+        fn build(ir: &'a Ir, s: &Scope) -> Self {
+            if s.is_empty() {
+                ScopedPool::Unscoped(ProcessPool::from_slice(&ir.processes))
+            } else {
+                let (entities, shared) = s.apply_shared(ir);
+                ScopedPool::Scoped(entities, ProcessPool::Shared(shared))
+            }
+        }
+        fn parts<'b>(
+            &'b mut self,
+            fallback: &'b [Entity],
+        ) -> (&'b [Entity], &'b mut ProcessPool<'a>) {
+            match self {
+                ScopedPool::Unscoped(pool) => (fallback, pool),
+                ScopedPool::Scoped(entities, pool) => (entities.as_slice(), pool),
+            }
+        }
+    }
+
+    let mut default_pool: Option<ScopedPool<'_>> = None;
+    let mut per_entity_pools: BTreeMap<&str, ScopedPool<'_>> = BTreeMap::new();
+    let mut out = Vec::new();
+
+    for entity in ir
+        .entities
+        .iter()
+        .filter(|e| e.status.is_some() && keep(&e.name))
+    {
+        let eff = entity_scopes.get(&entity.name).unwrap_or(scope);
+        let scoped = if let Some(es) = entity_scopes.get(&entity.name) {
+            per_entity_pools
+                .entry(entity.name.as_str())
+                .or_insert_with(|| ScopedPool::build(ir, es))
+        } else {
+            default_pool.get_or_insert_with(|| ScopedPool::build(ir, scope))
+        };
+        let (ir_entities, pool) = scoped.parts(&ir.entities);
+        let mut built = unscoped_slices(
+            ir.ir,
+            ir_entities,
+            pool,
+            &ir.transition_tables,
+            &[],
+            &ir.providers,
+            instances,
+            values,
+            rows,
+            symmetry,
+            &|name| name == entity.name,
+            true,
             budget,
         );
+        if !eff.is_empty() {
+            for slice in &mut built {
+                slice.excluded = Some(excluded(ir, slice, eff));
+            }
+        }
+        out.extend(built);
     }
-    let (entities, shared) = scope.apply_shared(ir);
-    let mut pool = ProcessPool::Shared(shared);
-    unscoped_slices(
-        ir.ir,
-        &entities,
-        &mut pool,
-        &ir.transition_tables,
-        &ir.promises,
-        &ir.providers,
-        instances,
-        values,
-        rows,
-        symmetry,
-        keep,
-        budget,
-    )
-    .into_iter()
-    .map(|mut slice| {
-        slice.excluded = Some(excluded(ir, &slice, scope));
-        slice
-    })
-    .collect()
+
+    for promise in ir.promises.iter().filter(|p| keep(&p.entity)) {
+        let eff = entity_scopes.get(&promise.entity).unwrap_or(scope);
+        let scoped = if let Some(es) = entity_scopes.get(&promise.entity) {
+            per_entity_pools
+                .entry(promise.entity.as_str())
+                .or_insert_with(|| ScopedPool::build(ir, es))
+        } else {
+            default_pool.get_or_insert_with(|| ScopedPool::build(ir, scope))
+        };
+        let (ir_entities, pool) = scoped.parts(&ir.entities);
+        let single_promise = [promise.clone()];
+        let mut built = unscoped_slices(
+            ir.ir,
+            ir_entities,
+            pool,
+            &ir.transition_tables,
+            &single_promise,
+            &ir.providers,
+            instances,
+            values,
+            rows,
+            symmetry,
+            &|name| name == promise.entity,
+            false,
+            budget,
+        );
+        if !eff.is_empty() {
+            for slice in &mut built {
+                slice.excluded = Some(excluded(ir, slice, eff));
+            }
+        }
+        out.extend(built);
+    }
+
+    out
 }
 
 /// Cache of shared `Arc<Process>` handles built on demand while slicing an IR:
@@ -582,6 +749,7 @@ fn unscoped_slices(
     rows: u32,
     symmetry: bool,
     keep: &dyn Fn(&str) -> bool,
+    include_status: bool,
     budget: Option<(&Budget, Instant)>,
 ) -> Vec<Slice> {
     // Each model's own time from when it starts, never past the end.
@@ -594,7 +762,7 @@ fn unscoped_slices(
     let mut out: Vec<Slice> = Vec::new();
     for entity in ir_entities
         .iter()
-        .filter(|e| e.status.is_some() && keep(&e.name))
+        .filter(|e| include_status && e.status.is_some() && keep(&e.name))
     {
         // The model keeps a process for what it does to the row, and
         // also for a lock that may block those who do (a constant
@@ -973,11 +1141,12 @@ pub(crate) fn check_since_of(
     let mut checked = Vec::new();
     let mut differing = Vec::new();
     let mut baseline = Baseline::default();
-    opts.scope.validate(ir).map_err(|e| miette!("{e}"))?;
+    scope::validate_scopes(ir, &opts.scope, &opts.entity_scopes).map_err(|e| miette!("{e}"))?;
     let mut notes = Vec::new();
-    if !opts.scope.is_empty() {
-        for e in &ir.entities {
-            let dropped = opts.scope.dropped_set_later(ir, e);
+    for e in &ir.entities {
+        let eff = opts.scope_for(&e.name);
+        if !eff.is_empty() {
+            let dropped = eff.dropped_set_later(ir, e);
             if !dropped.is_empty() {
                 notes.push(format!(
                     "the scope leaves out entry points that write {}: lookups by {} may find a row before any write in scope set it",
@@ -987,7 +1156,6 @@ pub(crate) fn check_since_of(
             }
         }
     }
-    let in_scope = ir.processes.iter().filter(|p| opts.scope.admits(p)).count();
     let all: Vec<Slice> = slices_of(
         ir,
         opts.instances,
@@ -995,6 +1163,7 @@ pub(crate) fn check_since_of(
         opts.rows,
         opts.symmetry,
         &opts.scope,
+        &opts.entity_scopes,
         keep,
         Some((&opts.budget, end)),
     )
@@ -1021,12 +1190,16 @@ pub(crate) fn check_since_of(
                 fresh.next()
             }
         };
-        // The counts are not part of the slice: the scope over the project
-        // as it is now.
-        let scope = slice.excluded.as_ref().map(|excluded| report::ScopeReport {
-            in_scope,
-            out_of_scope: ir.processes.len() - in_scope,
-            excluded: excluded.clone(),
+        // The counts are not part of the slice: the effective scope over the
+        // project as it is now.
+        let eff_scope = opts.scope_for(&slice.entity().name);
+        let scope = slice.excluded.as_ref().map(|excluded| {
+            let in_scope = ir.processes.iter().filter(|p| eff_scope.admits(p)).count();
+            report::ScopeReport {
+                in_scope,
+                out_of_scope: ir.processes.len() - in_scope,
+                excluded: excluded.clone(),
+            }
         });
         match &report {
             Some(SliceReport::Entity(r)) => {
@@ -1494,6 +1667,7 @@ impl Drop for WorkDir {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use serde_json::json;
@@ -1605,6 +1779,7 @@ mod tests {
             symmetry: DEFAULT_SYMMETRY,
             budget: Budget::HOUR,
             scope: Scope::default(),
+            entity_scopes: BTreeMap::new(),
             out: None,
         };
         let inc = check_since(&ir, &opts, &Baseline::default()).unwrap();
@@ -1627,6 +1802,7 @@ mod tests {
         );
         let scoped_opts = Options {
             scope: scope.clone(),
+            entity_scopes: BTreeMap::new(),
             ..opts
         };
         let scoped_inc = check_since(&ir, &scoped_opts, &Baseline::default()).unwrap();

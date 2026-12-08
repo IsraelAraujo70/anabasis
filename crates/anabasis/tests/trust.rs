@@ -729,7 +729,9 @@ fn trust_packages_covers_inject_queue_and_new_logger_field() {
     let existing = fs::read_to_string(&cfg).expect("read config");
     fs::write(
         &cfg,
-        format!("{existing}\n[trust]\npackages = [\"bullmq\", \"@nestjs/bullmq\", \"@nestjs/common\"]\n"),
+        format!(
+            "{existing}\n[trust]\npackages = [\"bullmq\", \"@nestjs/bullmq\", \"@nestjs/common\"]\n"
+        ),
     )
     .expect("write config");
     edit(

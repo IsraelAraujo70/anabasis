@@ -41,6 +41,7 @@ fn run(ir: &Ir, scope: Scope) -> Report {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope,
+            entity_scopes: Default::default(),
             out: None,
         },
     )
@@ -2081,4 +2082,434 @@ fn text_report_collapses_more_than_five_excluded_processes_into_one_summary_line
     // SARIF's `scope_text` still preserves all excluded entries.
     let full = check::report::scope_text(scope);
     assert_eq!(full.len(), 9, "{full:?}");
+}
+
+/// `[entities.<Name>] scope` isolates one entity's extra entry points from
+/// another entity, reports independent scope counts in text/JSON/SARIF, and
+/// validates each entity scope with its own label (#230).
+#[test]
+fn per_entity_scope_isolates_entities_and_reports_in_text_json_and_sarif() {
+    let dir = TempDir::new("per-entity-scope-iso");
+    fs::create_dir_all(dir.0.join("prisma")).expect("prisma");
+    fs::create_dir_all(dir.0.join("src")).expect("src");
+    fs::write(
+        dir.0.join("prisma/schema.prisma"),
+        r#"
+datasource db {
+  provider = "postgresql"
+}
+
+enum SessionStatus {
+  OPEN
+  DONE
+}
+
+enum ClosingStatus {
+  OPEN
+  PAID
+}
+
+model Session {
+  id     String        @id @default(uuid())
+  status SessionStatus @default(OPEN)
+}
+
+model Closing {
+  id     String        @id @default(uuid())
+  status ClosingStatus @default(OPEN)
+}
+"#,
+    )
+    .expect("schema");
+    fs::write(
+        dir.0.join("anabasis.toml"),
+        r#"
+[entities.Session]
+terminal = ["DONE"]
+scope = { include = [{ class = "SessionController" }, { class = "DeviceController" }] }
+
+[entities.Closing]
+terminal = ["PAID"]
+
+[scope]
+include = [{ class = "ClosingController" }]
+"#,
+    )
+    .expect("toml");
+    fs::write(
+        dir.0.join("src/prisma.service.ts"),
+        r#"
+import { Injectable } from '@nestjs/common';
+import { PrismaClient } from './generated/prisma/client.js';
+@Injectable()
+export class PrismaService extends PrismaClient {}
+"#,
+    )
+    .expect("prisma");
+    fs::write(
+        dir.0.join("src/controllers.ts"),
+        r#"
+import { Controller, Post } from '@nestjs/common';
+import { PrismaService } from './prisma.service.js';
+import { ClosingStatus, SessionStatus } from './generated/prisma/enums.js';
+
+declare function opaqueLiveness(db: unknown): Promise<void>;
+
+@Controller('sessions')
+export class SessionController {
+  constructor(private readonly prisma: PrismaService) {}
+  @Post('create')
+  create() {
+    return this.prisma.session.create({ data: { status: SessionStatus.OPEN } });
+  }
+}
+
+@Controller('device')
+export class DeviceController {
+  constructor(private readonly prisma: PrismaService) {}
+  @Post('complete')
+  async complete(id: string) {
+    // Opaque call that havocs every tracked entity when included in scope.
+    await opaqueLiveness(this.prisma);
+    await this.prisma.session.updateMany({
+      where: { id, status: SessionStatus.OPEN },
+      data: { status: SessionStatus.DONE },
+    });
+  }
+}
+
+@Controller('closings')
+export class ClosingController {
+  constructor(private readonly prisma: PrismaService) {}
+  @Post('pay')
+  async pay(id: string) {
+    await this.prisma.closing.updateMany({
+      where: { id, status: ClosingStatus.OPEN },
+      data: { status: ClosingStatus.PAID },
+    });
+  }
+}
+"#,
+    )
+    .expect("controllers");
+    fs::write(
+        dir.0.join("src/app.module.ts"),
+        r#"
+import { Module } from '@nestjs/common';
+import { ClosingController, DeviceController, SessionController } from './controllers.js';
+import { PrismaService } from './prisma.service.js';
+@Module({
+  controllers: [SessionController, DeviceController, ClosingController],
+  providers: [PrismaService],
+})
+export class AppModule {}
+"#,
+    )
+    .expect("module");
+
+    // Closing uses global `[scope]` (only ClosingController): clean holds!
+    // Session uses `[entities.Session] scope` (SessionController + DeviceController):
+    // DeviceController's havoc hits Session ONLY and never contaminates Closing.
+    let report = anabasis::check_project(&dir.0, Checker::everystate(), None).expect("check");
+    let session = report
+        .entities
+        .iter()
+        .find(|e| e.entity == "Session")
+        .expect("Session report");
+    let closing = report
+        .entities
+        .iter()
+        .find(|e| e.entity == "Closing")
+        .expect("Closing report");
+
+    let s_scope = session.scope.as_ref().expect("Session scope");
+    let c_scope = closing.scope.as_ref().expect("Closing scope");
+    assert_eq!((s_scope.in_scope, s_scope.out_of_scope), (2, 1));
+    assert_eq!((c_scope.in_scope, c_scope.out_of_scope), (1, 2));
+    assert!(
+        c_scope
+            .excluded
+            .iter()
+            .any(|x| x.process == "DeviceController.complete"),
+        "DeviceController.complete must be listed as excluded for Closing: {c_scope:?}"
+    );
+    // Closing must hold every promise (no contamination from DeviceController!).
+    for p in &closing.promises {
+        assert_ne!(
+            p.verdict,
+            Verdict::Violated,
+            "Closing contaminated on {}: {p:?}",
+            p.promise
+        );
+    }
+    // Session sees DeviceController's havoc.
+    assert!(
+        session
+            .promises
+            .iter()
+            .any(|p| p.verdict == Verdict::Violated),
+        "Session must see DeviceController havoc: {:?}",
+        session.promises
+    );
+
+    // Text, JSON, and SARIF all reflect independent per-entity scopes.
+    let text = check::report::render(&report);
+    assert!(
+        text.contains(
+            "scope: the verdicts are for the 2 entry point(s) in scope; 1 are out of scope"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "scope: the verdicts are for the 1 entry point(s) in scope; 2 are out of scope"
+        ),
+        "{text}"
+    );
+    let json_val: Value = serde_json::to_value(&report).expect("json");
+    assert_eq!(json_val["entities"][0]["scope"]["in_scope"], 2);
+    assert_eq!(json_val["entities"][1]["scope"]["in_scope"], 1);
+    let sarif = check::sarif::render(&report, &check::sarif::Root::new(&dir.0, &dir.0, None));
+    let sarif_text = sarif.to_string();
+    assert!(
+        sarif_text.contains("2 entry point(s) in scope; 1 are out of scope"),
+        "{sarif_text}"
+    );
+    assert!(
+        sarif_text.contains("1 entry point(s) in scope; 2 are out of scope"),
+        "{sarif_text}"
+    );
+
+    // Invalid pattern in `[entities.Session] scope` fails with its entity label.
+    fs::write(
+        dir.0.join("anabasis.toml"),
+        r#"
+[entities.Session]
+terminal = ["DONE"]
+scope = { include = [{ class = "NoSuchController" }] }
+
+[entities.Closing]
+terminal = ["PAID"]
+
+[scope]
+include = [{ class = "ClosingController" }]
+"#,
+    )
+    .expect("bad toml");
+    let err = anabasis::check_project(&dir.0, Checker::everystate(), None)
+        .expect_err("invalid entity scope must fail");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("[entities.Session] scope") && msg.contains("matches no entry point"),
+        "unexpected error: {msg}"
+    );
+}
+
+/// Changing `[entities.<Name>] scope` makes `--changed` re-check only that
+/// entity while leaving other entities `unchanged`, and `mutate` honors each
+/// entity's own scope (#230).
+#[test]
+fn per_entity_scope_works_with_changed_and_mutate() {
+    let dir = TempDir::new("per-entity-scope-changed");
+    fs::create_dir_all(dir.0.join("prisma")).expect("prisma");
+    fs::create_dir_all(dir.0.join("src")).expect("src");
+    fs::write(
+        dir.0.join("prisma/schema.prisma"),
+        r#"
+datasource db {
+  provider = "postgresql"
+}
+
+enum SessionStatus {
+  OPEN
+  DONE
+}
+
+enum ClosingStatus {
+  OPEN
+  PAID
+}
+
+model Session {
+  id     String        @id @default(uuid())
+  status SessionStatus @default(OPEN)
+}
+
+model Closing {
+  id     String        @id @default(uuid())
+  status ClosingStatus @default(OPEN)
+}
+"#,
+    )
+    .expect("schema");
+    fs::write(
+        dir.0.join("anabasis.toml"),
+        r#"
+[entities.Session]
+terminal = ["DONE"]
+scope = { include = [{ class = "SessionController" }] }
+
+[entities.Closing]
+terminal = ["PAID"]
+
+[scope]
+include = [{ class = "ClosingController" }]
+"#,
+    )
+    .expect("toml");
+    fs::write(
+        dir.0.join("src/prisma.service.ts"),
+        r#"
+import { Injectable } from '@nestjs/common';
+import { PrismaClient } from './generated/prisma/client.js';
+@Injectable()
+export class PrismaService extends PrismaClient {}
+"#,
+    )
+    .expect("prisma");
+    fs::write(
+        dir.0.join("src/controllers.ts"),
+        r#"
+import { Controller, Post } from '@nestjs/common';
+import { PrismaService } from './prisma.service.js';
+import { ClosingStatus, SessionStatus } from './generated/prisma/enums.js';
+
+@Controller('sessions')
+export class SessionController {
+  constructor(private readonly prisma: PrismaService) {}
+  @Post('create')
+  create() {
+    return this.prisma.session.create({ data: { status: SessionStatus.OPEN } });
+  }
+  @Post('finish')
+  finish(id: string) {
+    return this.prisma.session.updateMany({
+      where: { id, status: SessionStatus.OPEN },
+      data: { status: SessionStatus.DONE },
+    });
+  }
+}
+
+@Controller('extra')
+export class ExtraSessionController {
+  constructor(private readonly prisma: PrismaService) {}
+  @Post('finish2')
+  finish2(id: string) {
+    return this.prisma.session.updateMany({
+      where: { id, status: SessionStatus.OPEN },
+      data: { status: SessionStatus.DONE },
+    });
+  }
+}
+
+@Controller('closings')
+export class ClosingController {
+  constructor(private readonly prisma: PrismaService) {}
+  @Post('create')
+  create() {
+    return this.prisma.closing.create({ data: { status: ClosingStatus.OPEN } });
+  }
+  @Post('pay')
+  pay(id: string) {
+    return this.prisma.closing.updateMany({
+      where: { id, status: ClosingStatus.OPEN },
+      data: { status: ClosingStatus.PAID },
+    });
+  }
+}
+"#,
+    )
+    .expect("controllers");
+    fs::write(
+        dir.0.join("src/app.module.ts"),
+        r#"
+import { Module } from '@nestjs/common';
+import {
+  ClosingController,
+  ExtraSessionController,
+  SessionController,
+} from './controllers.js';
+import { PrismaService } from './prisma.service.js';
+@Module({
+  controllers: [SessionController, ExtraSessionController, ClosingController],
+  providers: [PrismaService],
+})
+export class AppModule {}
+"#,
+    )
+    .expect("module");
+
+    // Initialize a git repo and commit base.
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir.0)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    // Edit ONLY `[entities.Session] scope` to include ExtraSessionController.
+    fs::write(
+        dir.0.join("anabasis.toml"),
+        r#"
+[entities.Session]
+terminal = ["DONE"]
+scope = { include = [{ class = "SessionController" }, { class = "ExtraSessionController" }] }
+
+[entities.Closing]
+terminal = ["PAID"]
+
+[scope]
+include = [{ class = "ClosingController" }]
+"#,
+    )
+    .expect("updated toml");
+
+    let changed = anabasis::check_changed(&dir.0, Checker::everystate(), None, "HEAD")
+        .expect("check --changed");
+    let checked_entities: Vec<&str> = changed.entities.iter().map(|e| e.entity.as_str()).collect();
+    assert_eq!(checked_entities, vec!["Session"]);
+    assert_eq!(changed.unchanged, vec!["Closing"]);
+
+    // `mutate` uses each entity's own scope: both `SessionController` and
+    // `ExtraSessionController` are killed by `Session`'s per-entity scope, and
+    // `ClosingController` is killed by `Closing` under the global `[scope]`.
+    let out = Command::new(BIN)
+        .args(["mutate", ".", "--format", "json"])
+        .current_dir(&dir.0)
+        .output()
+        .expect("mutate");
+    assert!(
+        out.status.success(),
+        "mutate failed: status={:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse mutate json");
+    assert_eq!(report["score"]["killed"], 3, "mutate report: {report}");
+    assert_eq!(report["score"]["survived"], 0, "mutate report: {report}");
+    let killed_fns: Vec<&str> = report["mutants"]
+        .as_array()
+        .expect("mutants array")
+        .iter()
+        .flat_map(|m| m["killed_by"].as_array().into_iter().flatten())
+        .filter_map(|k| k["function"].as_str())
+        .collect();
+    assert!(
+        killed_fns.contains(&"ExtraSessionController.finish2"),
+        "expected per-entity scope to cover ExtraSessionController mutant: {killed_fns:?}"
+    );
+    assert!(
+        killed_fns.contains(&"ClosingController.pay"),
+        "expected global scope to cover ClosingController mutant: {killed_fns:?}"
+    );
 }

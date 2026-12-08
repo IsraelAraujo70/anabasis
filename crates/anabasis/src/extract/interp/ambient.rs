@@ -52,8 +52,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if let Some((store, tx_open)) =
                         self.ambient_shape_ok(&func, func.bound.len() + at)
                     {
-                        return self
-                            .ambient_wrapper_call(call, &func, args, &work, wrapper, store, tx_open);
+                        return self.ambient_wrapper_call(
+                            call, &func, args, &work, wrapper, store, tx_open,
+                        );
                     }
                     if !self.is_forwarding_wrapper(&func) {
                         return self.ambient_shape_havoc(call, &func, &wrapper);
@@ -2039,9 +2040,11 @@ struct WrapperForwardScan<'w> {
 impl<'a> Visit<'a> for WrapperForwardScan<'_> {
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         let name = it.property.name.as_str();
-        if self.wrappers.iter().any(|w| {
-            w == name || w.rsplit_once('.').is_some_and(|(_, m)| m == name)
-        }) {
+        if self
+            .wrappers
+            .iter()
+            .any(|w| w == name || w.rsplit_once('.').is_some_and(|(_, m)| m == name))
+        {
             self.found = true;
         }
         if !self.found {

@@ -397,7 +397,6 @@ fn real_world_proxy_set_guards_mixins_barrels_and_proto_read_extract_cleanly() {
     }
 }
 
-
 // ============================================================================
 // Adversarial fail-closed tests: TxContext & afterCommit
 // ============================================================================
@@ -601,7 +600,6 @@ fn open_transaction_and_wrapper_shape_adversarial_variants_fail_closed() {
         assert_fails_closed(name, &ir, proc_id);
     }
 }
-
 
 fn clean_metadata(dir: &Path) {
     fs::write(
@@ -813,4 +811,3 @@ export class AppModule {}
         );
     }
 }
-

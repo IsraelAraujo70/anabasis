@@ -436,6 +436,10 @@ pub struct EntityConfig {
     /// Statuses no transition may leave.
     #[serde(default)]
     pub terminal: Vec<String>,
+    /// Optional per-entity scope overriding the global `[scope]` for this
+    /// entity's models (#230).
+    #[serde(default)]
+    pub scope: Option<crate::check::Scope>,
 }
 
 #[derive(Debug, Default, Deserialize)]

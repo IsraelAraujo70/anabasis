@@ -49,6 +49,7 @@ fn check(ir: &Ir, checker: Checker, budget: Budget) -> Report {
             symmetry: check::DEFAULT_SYMMETRY,
             budget,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     )
@@ -155,6 +156,7 @@ fn a_model_too_large_is_checked_again_next_time() {
         symmetry: check::DEFAULT_SYMMETRY,
         budget,
         scope: check::Scope::default(),
+        entity_scopes: Default::default(),
         out: None,
     };
     let ir = ir("fixed");
@@ -320,6 +322,7 @@ fn a_model_that_cannot_be_built_is_never_unchanged() {
         symmetry: check::DEFAULT_SYMMETRY,
         budget,
         scope: check::Scope::default(),
+        entity_scopes: Default::default(),
         out: None,
     };
     let again = check::check_since(&ir, &opts, &base).unwrap_or_else(|e| panic!("{e:?}"));

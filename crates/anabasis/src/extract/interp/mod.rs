@@ -12,6 +12,7 @@ mod compare;
 mod control;
 mod expr;
 mod member;
+mod primitive;
 mod resolve;
 
 pub(crate) use ambient::AmbientStore;
@@ -52,7 +53,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // Early-return guard: preserve conditional string returns inside a
             // callee AND narrow `!x` / `x == null` nullable locals (`Guarded`
             // or `OneOf` containing nullish) in the continuation.
-            let (early_narrow_sym, early_prim_names) = if self.loops == 0
+            let (early_narrow_sym, early_prim_names, early_typeof_syms) = if self.loops == 0
                 && i + 1 < stmts.len()
                 && let Statement::IfStatement(s) = &stmts[i]
                 && s.alternate.is_none()
@@ -61,16 +62,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 (
                     self.nullish_guard_sym(&s.test),
                     self.typeof_primitive_guard_names(&s.test),
+                    self.typeof_primitive_syms(&s.test, false),
                 )
             } else {
-                (None, Vec::new())
+                (None, Vec::new(), Vec::new())
             };
             if self.loops == 0
                 && i + 1 < stmts.len()
                 && let Statement::IfStatement(s) = &stmts[i]
                 && s.alternate.is_none()
                 && ((self.frames.len() > 1 && is_single_return_stmt(&s.consequent))
-                    || ((early_narrow_sym.is_some() || !early_prim_names.is_empty())
+                    || ((early_narrow_sym.is_some()
+                        || !early_prim_names.is_empty()
+                        || !early_typeof_syms.is_empty())
                         && is_unconditional_return_or_throw(&s.consequent)))
             {
                 let before_dirty = self.dirty.clone();
@@ -99,6 +103,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.primitive_names = before_prims;
                 for name in early_prim_names {
                     self.primitive_names.insert(name);
+                }
+                if !early_typeof_syms.is_empty() {
+                    self.narrow_primitive_syms(&early_typeof_syms);
                 }
                 if let Some((sym, narrowed, prim)) = early_narrow_sym {
                     self.frame_mut().locals.insert(sym, narrowed);
@@ -536,6 +543,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 let cond = self.to_cond(&test);
                 let (on_then, on_else) = self.test_narrowing(&s.test);
+                let then_prim_syms = self.typeof_primitive_syms(&s.test, true);
+                let else_prim_syms = self.typeof_primitive_syms(&s.test, false);
                 let saved_arrays: Vec<(oxc_semantic::SymbolId, Value<'a>)> = self
                     .frame()
                     .locals
@@ -556,7 +565,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 let before_non_db_any = self.process_db.non_db_written_any_prop;
                 let before_epoch = self.process_db.written_epoch;
-                let then = self.capture(|x| x.with_narrowing(on_then, |x| x.exec(&s.consequent)));
+                let then = self.capture(|x| {
+                    let saved = x.narrow_primitive_syms(&then_prim_syms);
+                    x.with_narrowing(on_then, |x| x.exec(&s.consequent));
+                    for (sym, old) in saved {
+                        x.frame_mut().locals.insert(sym, old);
+                    }
+                });
                 let then_db_props = if self.process_db.written_props.is_empty() {
                     std::collections::HashSet::new()
                 } else {
@@ -581,7 +596,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 let otherwise = self.capture(|x| {
                     if let Some(alt) = &s.alternate {
+                        let saved = x.narrow_primitive_syms(&else_prim_syms);
                         x.with_narrowing(on_else, |x| x.exec(alt));
+                        for (sym, old) in saved {
+                            x.frame_mut().locals.insert(sym, old);
+                        }
                     }
                 });
                 if !then_db_props.is_empty() {

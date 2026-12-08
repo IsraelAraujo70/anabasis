@@ -149,6 +149,7 @@ fn run_check(ir: &Ir, checker: Checker, out: Option<std::path::PathBuf>) -> Repo
             symmetry: check::DEFAULT_SYMMETRY,
             budget: Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out,
         },
     )
@@ -912,6 +913,7 @@ fn catch_project_eight_methods_finishes_with_real_verdicts_on_both_checkers() {
                     symmetry: check::DEFAULT_SYMMETRY,
                     budget: Budget::default(),
                     scope: check::Scope::default(),
+                    entity_scopes: Default::default(),
                     out: None,
                 },
             )

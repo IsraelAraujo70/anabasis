@@ -284,8 +284,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let (id, name) = match super::interp::strip_parens(&new_expr.callee) {
             Expression::Identifier(id) => (id, id.name.as_str().to_owned()),
             Expression::StaticMemberExpression(m) => {
-                let Expression::Identifier(ns) = super::interp::strip_parens(&m.object)
-                else {
+                let Expression::Identifier(ns) = super::interp::strip_parens(&m.object) else {
                     return None;
                 };
                 (ns, format!("{}.{}", ns.name, m.property.name))
@@ -1966,9 +1965,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             let project_import = self.p.files[file]
                                 .imports
                                 .get(&symbol)
-                                .filter(|import| {
-                                    self.p.resolve(file, &import.specifier).is_some()
-                                });
+                                .filter(|import| self.p.resolve(file, &import.specifier).is_some());
                             if let Some(import) = project_import {
                                 let is_namespace =
                                     matches!(import.name, crate::project::ImportName::Namespace);

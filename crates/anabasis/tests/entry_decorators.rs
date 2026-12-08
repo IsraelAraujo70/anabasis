@@ -75,6 +75,7 @@ fn check_ir(ir: &Ir, scope: Scope) -> Report {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope,
+            entity_scopes: Default::default(),
             out: None,
         },
     )

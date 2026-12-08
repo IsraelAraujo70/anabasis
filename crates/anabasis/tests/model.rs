@@ -88,6 +88,7 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     )
@@ -535,6 +536,7 @@ fn havoc_only_processes_do_not_grow_the_model() {
                 symmetry: check::DEFAULT_SYMMETRY,
                 budget: check::Budget::HOUR,
                 scope: check::Scope::default(),
+                entity_scopes: Default::default(),
                 out: Some(dir.clone()),
             },
         )
@@ -644,6 +646,7 @@ fn states_and_havoc_step(ir: &Ir, name: &str) -> (u64, bool) {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: Some(dir.clone()),
         },
     )
@@ -1725,6 +1728,7 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     );
@@ -1993,6 +1997,7 @@ fn a_literal_at_the_edge_of_a_wide_declared_range_is_covered() {
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     )
@@ -4242,6 +4247,7 @@ fn rows_check(ir: &Ir, rows: u32, symmetry: bool) -> (Report, Vec<(String, Verdi
                 symmetry,
                 budget: check::Budget::HOUR,
                 scope: check::Scope::default(),
+                entity_scopes: Default::default(),
                 out: std::env::var_os("ANABASIS_OUT").map(Into::into),
             },
         )
@@ -7379,6 +7385,7 @@ fn a_count_no_term_stands_for_is_any_value_each_time() {
                 symmetry: check::DEFAULT_SYMMETRY,
                 budget: check::Budget::HOUR,
                 scope: check::Scope::default(),
+                entity_scopes: Default::default(),
                 out: None,
             },
         )
@@ -7694,6 +7701,7 @@ fn check_with_opts(ir: &Ir, instances: u32, symmetry: bool) -> Report {
                 symmetry,
                 budget: check::Budget::HOUR,
                 scope: check::Scope::default(),
+                entity_scopes: Default::default(),
                 out: None,
             },
         )
@@ -8309,6 +8317,7 @@ fn multi_row_model_does_not_collapse_stateful_in_tx_havoc() {
             symmetry: true,
             budget: check::Budget::HOUR,
             scope: check::Scope::default(),
+            entity_scopes: Default::default(),
             out: None,
         },
     )

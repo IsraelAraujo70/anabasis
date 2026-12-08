@@ -71,7 +71,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     object = self.narrow_non_nullish(object, s.span);
                 }
                 let prop = s.property.name.as_str();
-                let res = self.member(&object, prop);
+                let mut res = self.member(&object, prop);
+                if Self::value_has_abstract_taint(&res)
+                    && !self.has_concrete_db_handle(&object)
+                    && (self.static_member_is_strict_primitive(s, prop)
+                        || self.expr_is_strict_primitive_ts(&s.object))
+                {
+                    res = self.sanitize_primitive_value(res);
+                }
                 self.maybe_getter_havoc(&object, Some(prop), &res, s.span);
                 res
             }
@@ -218,6 +225,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 (None, v)
             }
         };
+        let mut res = res;
+        if Self::value_has_abstract_taint(&res)
+            && !self.has_concrete_db_handle(&object)
+            && self.expr_element_is_strict_primitive_ts(&c.object)
+        {
+            res = self.sanitize_primitive_value(res);
+        }
         self.maybe_getter_havoc(&object, key_str.as_deref(), &res, c.span);
         res
     }
@@ -630,7 +644,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Unknown
                 }
             }
-            Value::Unknown | Value::SummaryArg | Value::Name(_) | Value::Row(_) => {
+            Value::Row(r) => {
+                if let Some(k) = key
+                    && self.row_field_is_primitive_scalar(r.bind, k)
+                {
+                    return Value::Unknown;
+                }
+                let hit = match key {
+                    Some(k) => self.prop_db_written(k),
+                    None => self.any_prop_db_written(),
+                };
+                if hit {
+                    Value::Reaching(Rc::new(Vec::new()))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Unknown | Value::SummaryArg | Value::Name(_) => {
                 let hit = match key {
                     Some(k) => self.prop_db_written(k),
                     None => self.any_prop_db_written(),
@@ -1848,7 +1878,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
         });
         true
     }
-
 }
 
 fn is_dynamic_property_key(key: &oxc_ast::ast::PropertyKey<'_>) -> bool {

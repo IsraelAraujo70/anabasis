@@ -161,7 +161,7 @@ pub fn check_entities(
         let selected_refs: Vec<config::RefinementConfig> = config
             .refinements
             .iter()
-            .filter(|r| r.target_entity().is_ok_and(&selected))
+            .filter(|r| r.target_entity().is_ok_and(selected))
             .cloned()
             .collect();
         if !selected_refs.is_empty() {
@@ -215,13 +215,14 @@ pub fn check_changed(
         None => load(&base.project).and_then(|Loaded { ir, config, .. }| {
             let base_opts = options(opts.checker.clone(), &config, None)?;
             // The base's budget: a slice under another budget is checked.
-            let slices = check::slices_budgeted(
+            let slices = check::slices_budgeted_with_scopes(
                 &ir,
                 base_opts.instances,
                 base_opts.values,
                 check::DEFAULT_ROWS,
                 check::DEFAULT_SYMMETRY,
                 &base_opts.scope,
+                &base_opts.entity_scopes,
                 &base_opts.budget,
             );
             let ref_slices = if config.refinements.is_empty() {
@@ -385,6 +386,11 @@ fn options(
         symmetry: config.check.symmetry.unwrap_or(check::DEFAULT_SYMMETRY),
         budget: budget(config)?,
         scope: config.scope.clone(),
+        entity_scopes: config
+            .entities
+            .iter()
+            .filter_map(|(name, cfg)| cfg.scope.as_ref().map(|s| (name.clone(), s.clone())))
+            .collect(),
         out,
     })
 }
@@ -673,6 +679,15 @@ fn check_config(project: &project::Project<'_>) -> Result<(), Report> {
             .find(|(m, _)| m.name == *name)
             .map(|(_, states)| *states);
         let Some(states) = states else {
+            // Allow `[entities.<Name>] scope = ...` on any schema model (e.g.
+            // a model with user promises or refinements and no status enum) as
+            // long as it does not declare `terminal` statuses (#230).
+            if entity.terminal.is_empty()
+                && entity.scope.is_some()
+                && project.schema.model(name).is_some()
+            {
+                continue;
+            }
             let names: Vec<&str> = models.iter().map(|(m, _)| m.name.as_str()).collect();
             if names.is_empty() {
                 return Err(miette!(
