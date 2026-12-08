@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/IsraelAraujo70/anabasis"
@@ -13,7 +13,7 @@ rust-version = "1.98"
 clap = { version = "4.6", features = ["derive"] }
 # crates/everystate, at the version of the workspace (npm/scripts/versions.mjs
 # checks it).
-everystate = { package = "anabasis-everystate", path = "crates/everystate", version = "=1.1.0" }
+everystate = { package = "anabasis-everystate", path = "crates/everystate", version = "=1.2.0" }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
 

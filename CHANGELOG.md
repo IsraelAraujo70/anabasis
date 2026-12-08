@@ -7,6 +7,23 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+## 1.2.0 - 2026-12-08
+
+### `anabasis tla` performance parity with upstream `everystate` 0.4.6
+
+**Changed**
+
+- Matched upstream `everystate 0.4.6` release performance in `anabasis tla` by switching `crates/everystate` to mimalloc v2 (`v3` feature disabled), enabling fat LTO (`lto = "fat"`, `codegen-units = 1`) in `[profile.release]`, and replacing per-state atomic cancel loads with a fast-path cancel check in the BFS loop.
+- Verified musl release binary within 0.93x–1.09x of `everystate 0.4.6` across 13 real TLA+ specs with full TLC parity.
+
+### Real-codebase `anabasis check`: declared `[transactions]`/`[trust]`, fail-fast on huge models, and NestJS extraction precision
+
+**Changed**
+
+- Obeyed declared `[transactions].wrappers` and `[trust]` under H2 instead of forcing pessimistic havocs on `runTransaction` wrappers and trusted package calls.
+- Added fail-fast guardrails for oversized model-checking specs so huge models report clearly instead of hanging or exhausting memory, and compacted out-of-scope listings in text reports.
+- Improved NestJS + Prisma extraction precision (barrel/re-export resolution, Swagger decorator metadata, enum mapping, plain-data object spreads, and no-op loop `afterCommit` modeling) to produce clean closed verdicts on real production entity slices.
+
 ## 1.1.0 - 2026-12-07
 
 ### Created-row binding, guard/transition precision, and `Decimal`/logical-link promises (#225)
