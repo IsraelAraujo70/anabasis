@@ -49,13 +49,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some((at, work, arity)) = self.ambient_callback(&args) {
             match arity {
                 CallbackArity::Zero => {
-                    let Some((store, tx_open)) =
+                    if let Some((store, tx_open)) =
                         self.ambient_shape_ok(&func, func.bound.len() + at)
-                    else {
+                    {
+                        return self
+                            .ambient_wrapper_call(call, &func, args, &work, wrapper, store, tx_open);
+                    }
+                    if !self.is_forwarding_wrapper(&func) {
                         return self.ambient_shape_havoc(call, &func, &wrapper);
-                    };
-                    return self
-                        .ambient_wrapper_call(call, &func, args, &work, wrapper, store, tx_open);
+                    }
                 }
                 CallbackArity::One => {
                     if let Some((store, tx_open)) =
@@ -119,9 +121,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             self.mark_sites(init);
         }
+        let def_loc = match func.kind {
+            FuncKind::Function(f) => self.p.loc(func.file, f.span.start),
+            FuncKind::Arrow(a) => self.p.loc(func.file, a.span.start),
+        };
         self.havoc_all(
             call.span,
-            format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return client.<open a transaction>((tx) => store.run(tx, work), options);`, nor that with a context `{{ client: tx, queue }}` and the queue's hooks run after the commit: anything may happen to tracked rows here"),
+            format!("the ambient wrapper `{wrapper}` (defined at {def_loc}) is not `if (store.getStore()) return work(); return client.<open a transaction>((tx) => store.run(tx, work), options);`, nor that with a context `{{ client: tx, queue }}` and the queue's hooks run after the commit: anything may happen to tracked rows here"),
         );
         Value::Unknown
     }
@@ -148,6 +154,43 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return true;
         }
         let mut scan = AmbientHintScan { found: false };
+        match func.kind {
+            FuncKind::Function(f) => {
+                if let Some(b) = &f.body {
+                    for s in &b.statements {
+                        scan.visit_statement(s);
+                    }
+                }
+            }
+            FuncKind::Arrow(a) => match &a.body {
+                ArrowFunctionBody::FunctionBody(b) => {
+                    for s in &b.statements {
+                        scan.visit_statement(s);
+                    }
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        scan.visit_expression(e);
+                    }
+                }
+            },
+        }
+        scan.found
+    }
+
+    /// Whether `func` is a thin non-ambient forwarding method that delegates
+    /// directly to another configured `[transactions].wrappers` method (e.g.
+    /// `IsoCostRepository.runTransaction(fn)` calling
+    /// `this.prismaService.runTransaction(fn)`), rather than an ambient wrapper
+    /// in a broken shape.
+    fn is_forwarding_wrapper(&self, func: &Rc<Func<'a>>) -> bool {
+        if self.is_ambient_wrapper_candidate(func) {
+            return false;
+        }
+        let mut scan = WrapperForwardScan {
+            wrappers: &self.p.config.transactions.wrappers,
+            found: false,
+        };
         match func.kind {
             FuncKind::Function(f) => {
                 if let Some(b) = &f.body {
@@ -210,9 +253,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.p.config.transactions.ambient.is_empty()
             || self.ambient_pending.is_some()
             || self.pure > 0
-            || self.writes.symbol_tampered
-            || self.writes.writes_prop_or_field_static(key)
-            || self.writes.accessor(key)
         {
             return false;
         }
@@ -445,115 +485,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
         true
     }
 
-    fn store_class_client_key(info: &StoreClassInfo) -> Option<String> {
-        for helper in info.helpers.values() {
-            match helper {
-                StoreHelperKind::Run {
-                    keys: Some((ck, _)),
-                    ..
-                } => return Some(ck.clone()),
-                StoreHelperKind::GetClient { client_key } => return Some(client_key.clone()),
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// If `call` inside `client_class`'s constructor proxy is a verified 0-arg
-    /// `getStore()` call on a sound `AsyncLocalStorage` store or helper class,
-    /// returns `Some(expected_client_key)` (`Some(Some(k))` for a context object
-    /// with client property `k`, `Some(None)` for a bare store).
-    pub(super) fn verified_proxy_store_get_call(
-        &self,
-        file: FileId,
-        client_class: ClassRef<'a>,
-        call: &CallExpression<'a>,
-    ) -> Option<Option<String>> {
-        if !call.arguments.is_empty() || call.optional {
-            return None;
-        }
-        let m = unwrap_static_member(&call.callee)?;
-        match strip_parens(&m.object) {
-            Expression::Identifier(id) => {
-                let owner = self.declaration_through_barrels(file, id)?;
-                let method = m.property.name.as_str();
-                if let Some(class) = class_decl(&self.p.files[owner.0].semantic, owner.1) {
-                    let field = self.find_store_field_name(owner.0, class)?;
-                    let info = self.classify_store_class(owner.0, owner.1, class, &field)?;
-                    if info.helpers.get(method) != Some(&StoreHelperKind::GetStore) {
-                        return None;
-                    }
-                    if !self.proxy_store_is_sound(owner, Some(&field), Some(&info), client_class) {
-                        return None;
-                    }
-                    return Some(Self::store_class_client_key(&info));
-                }
-                if method == "getStore"
-                    && self
-                        .store_decl_info(&StoreRef { owner, field: None })
-                        .is_some()
-                    && self.proxy_store_is_sound(owner, None, None, client_class)
-                {
-                    return Some(None);
-                }
-                None
-            }
-            Expression::StaticMemberExpression(f) if m.property.name == "getStore" => {
-                let Expression::Identifier(id) = strip_parens(&f.object) else {
-                    return None;
-                };
-                let owner = self.declaration_through_barrels(file, id)?;
-                let field = f.property.name.as_str();
-                let Some(Some(info)) = self.store_decl_info(&StoreRef {
-                    owner,
-                    field: Some(field.to_owned()),
-                }) else {
-                    return None;
-                };
-                if !self.proxy_store_is_sound(owner, Some(field), Some(&info), client_class) {
-                    return None;
-                }
-                Some(Self::store_class_client_key(&info))
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether `call` inside `client_class`'s constructor proxy is a verified
-    /// 0-arg `hasTransaction()` call on a sound `AsyncLocalStorage` helper class.
-    pub(super) fn verified_proxy_store_has_tx_call(
-        &self,
-        file: FileId,
-        client_class: ClassRef<'a>,
-        call: &CallExpression<'a>,
-    ) -> bool {
-        if !call.arguments.is_empty() || call.optional {
-            return false;
-        }
-        let Some(m) = unwrap_static_member(&call.callee) else {
-            return false;
-        };
-        let Expression::Identifier(id) = strip_parens(&m.object) else {
-            return false;
-        };
-        let Some(owner) = self.declaration_through_barrels(file, id) else {
-            return false;
-        };
-        let Some(class) = class_decl(&self.p.files[owner.0].semantic, owner.1) else {
-            return false;
-        };
-        let Some(field) = self.find_store_field_name(owner.0, class) else {
-            return false;
-        };
-        let Some(info) = self.classify_store_class(owner.0, owner.1, class, &field) else {
-            return false;
-        };
-        matches!(
-            info.helpers.get(m.property.name.as_str()),
-            Some(StoreHelperKind::HasTransaction { .. })
-        ) && self.proxy_store_is_sound(owner, Some(&field), Some(&info), client_class)
-    }
-
     /// Models reading a verified `GetClient` static getter on an
     /// `AsyncLocalStorage` store helper class (e.g. `TxContext.tx`):
     /// - inside the matching active ambient transaction -> `Handle::Tx(tx_id)`
@@ -573,12 +504,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(StoreHelperKind::GetClient { client_key }) = info.helpers.get(key) else {
             return None;
         };
-        let store_unwritten = !self.writes.symbol_tampered
-            && !self.writes.writes_prop_or_accessor_static("getStore")
-            && !self.writes.writes_prop_or_accessor_static("run")
-            && !self.writes.writes_prop_or_field_static(key)
-            && !self.writes.writes_prop_or_field_static(client_key)
-            && self.audit_runtime_base_imports();
+        let store_unwritten = !self.is_mutated(class.file, class_sym);
         if !store_unwritten {
             return Some(Value::Reaching(Rc::new(Vec::new())));
         }
@@ -615,34 +541,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         Some(Value::Reaching(Rc::new(Vec::new())))
-    }
-
-    /// Whether `<id>.<prop>` inside `client_class`'s constructor proxy is a
-    /// verified `GetClient` static getter on a sound `AsyncLocalStorage` helper
-    /// class (e.g. `TxContext.tx`).
-    pub(super) fn verified_proxy_store_client_getter(
-        &self,
-        file: FileId,
-        client_class: ClassRef<'a>,
-        id: &IdentifierReference<'a>,
-        prop: &str,
-    ) -> bool {
-        let Some(owner) = self.declaration_through_barrels(file, id) else {
-            return false;
-        };
-        let Some(class) = class_decl(&self.p.files[owner.0].semantic, owner.1) else {
-            return false;
-        };
-        let Some(field) = self.find_store_field_name(owner.0, class) else {
-            return false;
-        };
-        let Some(info) = self.classify_store_class(owner.0, owner.1, class, &field) else {
-            return false;
-        };
-        matches!(
-            info.helpers.get(prop),
-            Some(StoreHelperKind::GetClient { .. })
-        ) && self.proxy_store_is_sound(owner, Some(&field), Some(&info), client_class)
     }
 
     /// Whether `func` is an ambient wrapper in a shape modeled
@@ -1492,6 +1390,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         file: FileId,
         symbol: SymbolId,
     ) -> Option<Vec<(FileId, oxc_semantic::NodeId)>> {
+        if let Some(cached) = self.module_refs_cache.borrow().get(&(file, symbol)) {
+            return cached.clone();
+        }
+        let result = self.module_references_uncached(file, symbol);
+        self.module_refs_cache
+            .borrow_mut()
+            .insert((file, symbol), result.clone());
+        result
+    }
+
+    fn module_references_uncached(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> Option<Vec<(FileId, oxc_semantic::NodeId)>> {
         let scoping = self.p.files[file].semantic.scoping();
         if scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
             || super::escape::loads_unseen(self.p, file)
@@ -1582,10 +1495,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 && self.ambient_pending.is_none()
                 && self.pure == 0
                 && !self.p.config.transactions.ambient.is_empty()
-                && !self.writes.symbol_tampered
-                && !self.writes.writes_prop_or_accessor_static("getStore")
-                && !self.writes.writes_prop_or_accessor_static("run")
-                && self.audit_runtime_base_imports()
             {
                 let (owner, req_field) = match strip_parens(receiver) {
                     Expression::Identifier(id) => {
@@ -2122,6 +2031,25 @@ enum CallbackArity {
     Other,
 }
 
+struct WrapperForwardScan<'w> {
+    wrappers: &'w [String],
+    found: bool,
+}
+
+impl<'a> Visit<'a> for WrapperForwardScan<'_> {
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        let name = it.property.name.as_str();
+        if self.wrappers.iter().any(|w| {
+            w == name || w.rsplit_once('.').is_some_and(|(_, m)| m == name)
+        }) {
+            self.found = true;
+        }
+        if !self.found {
+            walk::walk_static_member_expression(self, it);
+        }
+    }
+}
+
 struct AmbientHintScan {
     found: bool,
 }
@@ -2136,7 +2064,10 @@ impl<'a> Visit<'a> for AmbientHintScan {
         }
     }
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
-        if it.property.name == "getStore" {
+        if matches!(
+            it.property.name.as_str(),
+            "getStore" | "$transaction" | "run"
+        ) {
             self.found = true;
         }
         if !self.found {

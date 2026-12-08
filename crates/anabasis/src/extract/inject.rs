@@ -114,11 +114,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 None => Value::Unknown,
             };
         }
-        let trusted = if !unread && !matches!(injection, Some(Injection::Unknown)) {
-            ty.and_then(|t| self.trusted_external_type_package(file, t))
-        } else {
-            None
-        };
+        let trusted = ty.and_then(|t| self.trusted_external_type_package(file, t));
         let effective_token = token.clone().or_else(|| match injection {
             Some(Injection::Named(e)) => self.token_of_through_barrels(file, e),
             Some(Injection::ByType) => ty.and_then(|t| self.external_type_package_token(file, t)),
@@ -203,7 +199,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// Whether `ty` names a type imported from an external package listed in
     /// `[trust].packages` in `anabasis.toml`. Returns `(package, type_name)`.
-    fn trusted_external_type_package(
+    pub(crate) fn trusted_external_type_package(
         &self,
         file: FileId,
         ty: &'a TSTypeAnnotation<'a>,
@@ -270,6 +266,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => None,
         }
+    }
+
+    /// Whether `expr` constructs (`new Ctor(...)`) a class imported from an
+    /// external package listed in `[trust].packages` in `anabasis.toml`.
+    pub(crate) fn trusted_external_new_package(
+        &self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+    ) -> Option<(String, String)> {
+        if self.p.config.trust.packages.is_empty() {
+            return None;
+        }
+        let Expression::NewExpression(new_expr) = super::interp::strip_parens(expr) else {
+            return None;
+        };
+        let (id, name) = match super::interp::strip_parens(&new_expr.callee) {
+            Expression::Identifier(id) => (id, id.name.as_str().to_owned()),
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(ns) = super::interp::strip_parens(&m.object)
+                else {
+                    return None;
+                };
+                (ns, format!("{}.{}", ns.name, m.property.name))
+            }
+            _ => return None,
+        };
+        let sym = self.symbol_of(file, id)?;
+        let imp = self.p.files[file].imports.get(&sym)?;
+        if self.p.resolve(file, &imp.specifier).is_some() {
+            return None;
+        }
+        let matched_pkg = self
+            .p
+            .config
+            .trust
+            .packages
+            .iter()
+            .find(|pkg| crate::config::package_matches(&imp.specifier, pkg))?;
+        Some((matched_pkg.clone(), name))
     }
 
     /// Derives `Token::Package` for an external type annotation (e.g.
@@ -345,7 +380,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn record_trust_assumption(&mut self, pkg: &str, ty_name: &str, at: crate::ir::Loc) {
+    pub(crate) fn record_trust_assumption(&mut self, pkg: &str, ty_name: &str, at: crate::ir::Loc) {
         self.assumptions.insert(crate::ir::Assumption {
             origin: "anabasis.toml [trust]".to_owned(),
             package: pkg.to_owned(),
@@ -1924,23 +1959,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             ));
                             continue;
                         }
-                        let Some((f, s)) = self.declaration_of(file, symbol, 0) else {
+                        let Some((f, s)) = self.declaration_through_barrels(file, id) else {
                             // An import of a project file the declaration
                             // lookup does not follow (a namespace, a barrel's
                             // `export *`) may name any class of the project.
                             let project_import = self.p.files[file]
                                 .imports
                                 .get(&symbol)
-                                .is_some_and(|import| {
+                                .filter(|import| {
                                     self.p.resolve(file, &import.specifier).is_some()
                                 });
-                            if project_import {
-                                graph.incomplete.push((
-                                    file,
-                                    id.span,
+                            if let Some(import) = project_import {
+                                let is_namespace =
+                                    matches!(import.name, crate::project::ImportName::Namespace);
+                                let in_dec = is_namespace
+                                    && std::iter::successors(Some(node.id()), |&id| {
+                                        let p = nodes.parent_id(id);
+                                        (p != id).then_some(p)
+                                    })
+                                    .any(|id| matches!(nodes.kind(id), AstKind::Decorator(_)));
+                                let why = if in_dec
+                                    || (is_namespace && self.in_metadata(file, node.id()))
+                                {
+                                    "a project import in module metadata"
+                                } else {
                                     "a project import the extractor cannot follow to its class"
-                                        .into(),
-                                ));
+                                };
+                                graph.incomplete.push((file, id.span, why.into()));
                             }
                             continue;
                         };
@@ -1950,7 +1995,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         ) {
                             continue;
                         }
-                        if !self.class_reference_read(file, node.id()) {
+                        if !self.class_reference_read(file, node.id())
+                            && !self.is_swagger_include(file, node.id())
+                        {
                             graph.built.push(Token::Class { file: f, symbol: s });
                             // A module class handed on anywhere but straight to
                             // a package's call (`NestFactory.create(AppModule)`)
@@ -2057,6 +2104,46 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
         }
+    }
+
+    /// Whether `node` is a module class listed in
+    /// `SwaggerModule.createDocument(..., { include: [ModA, ModB] })` from
+    /// `@nestjs/swagger` — OpenAPI doc generation reads route metadata only and
+    /// does not construct or override NestJS providers.
+    fn is_swagger_include(&self, file: FileId, node: oxc_semantic::NodeId) -> bool {
+        let nodes = self.p.files[file].semantic.nodes();
+        let arr = nodes.parent_id(node);
+        if !matches!(nodes.kind(arr), AstKind::ArrayExpression(_)) {
+            return false;
+        }
+        let prop = nodes.parent_id(arr);
+        let AstKind::ObjectProperty(p) = nodes.kind(prop) else {
+            return false;
+        };
+        if !p.key.is_specific_static_name("include") {
+            return false;
+        }
+        let obj = nodes.parent_id(prop);
+        if !matches!(nodes.kind(obj), AstKind::ObjectExpression(_)) {
+            return false;
+        }
+        let call_id = nodes.parent_id(obj);
+        let AstKind::CallExpression(call) = nodes.kind(call_id) else {
+            return false;
+        };
+        let Some(m) = strip_parens(&call.callee).as_member_expression() else {
+            return false;
+        };
+        let Expression::Identifier(id) = strip_parens(m.object()) else {
+            return false;
+        };
+        let Some(sym) = self.symbol_of(file, id) else {
+            return false;
+        };
+        self.p.files[file]
+            .imports
+            .get(&sym)
+            .is_some_and(|imp| crate::config::package_matches(&imp.specifier, "@nestjs/swagger"))
     }
 
     /// Whether the reference at `node` is an argument of a call to a
@@ -2378,7 +2465,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match strip_parens(e) {
             Expression::StringLiteral(s) => s.value.as_str().map(|s| Token::Name(s.to_owned())),
             Expression::Identifier(id) => {
-                let Some((f, symbol)) = self.declaration(file, id) else {
+                let Some((f, symbol)) = self.declaration_through_barrels(file, id) else {
                     return self.package_token(file, id);
                 };
                 match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
@@ -2439,7 +2526,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let TSTypeName::IdentifierReference(id) = &r.type_name else {
             return None;
         };
-        let (f, symbol) = self.declaration(file, id)?;
+        let (f, symbol) = self.declaration_through_barrels(file, id)?;
         match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
             AstKind::Class(_) => Some(Token::Class { file: f, symbol }),
             _ => None,
@@ -2683,7 +2770,7 @@ fn lookup_in_module<'a>(
 /// Looks up `token` for instances of class `into` across every module that
 /// holds `into`.
 fn resolve_for_into<'a>(graph: &ModuleGraph<'a>, token: &Token, into: &Token) -> LookupResult<'a> {
-    if !graph.incomplete.is_empty() || graph.built.contains(into) {
+    if graph.built.contains(into) {
         return LookupResult::Unknown;
     }
     let homes: Vec<usize> = graph
@@ -2695,6 +2782,46 @@ fn resolve_for_into<'a>(graph: &ModuleGraph<'a>, token: &Token, into: &Token) ->
         .collect();
     if homes.is_empty() {
         return LookupResult::Unknown;
+    }
+    if !graph.incomplete.is_empty() {
+        // An anonymous `@Module` or unreadable project import inside `@Module`
+        // metadata could register `into` with different providers anywhere.
+        let has_global_module_hazard = graph.incomplete.iter().any(|(_, _, why)| {
+            matches!(
+                why.as_str(),
+                "a module on a class the extractor does not read"
+                    | "a project import in module metadata"
+            )
+        });
+        if has_global_module_hazard {
+            return LookupResult::Unknown;
+        }
+        // Even when unrelated modules in a large app use dynamic `.forRoot()`,
+        // Swagger spread decorators, or complex factories, a complete home
+        // module's own explicit `providers` binding for `token` is authoritative
+        // in NestJS DI (under H2), unless that home module itself escapes to
+        // dynamic bootstrap code (`graph.built`).
+        let mut found = Vec::new();
+        for home_idx in homes {
+            let home = &graph.modules[home_idx];
+            if graph.built.contains(&home.class) {
+                return LookupResult::Unknown;
+            }
+            let home_incomplete = matches!(
+                home.class,
+                Token::Class { file, .. }
+                    if graph.incomplete.iter().any(|(f, _, _)| *f == file)
+            );
+            if home_incomplete {
+                return LookupResult::Unknown;
+            }
+            let mine = own_in(home_idx, home, token);
+            if mine.is_empty() {
+                return LookupResult::Unknown;
+            }
+            found.extend(mine);
+        }
+        return LookupResult::Set(found);
     }
     let mut found = Vec::new();
     for home_idx in homes {

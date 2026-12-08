@@ -2310,8 +2310,30 @@ pub fn scope_text(scope: &ScopeReport) -> Vec<String> {
     lines
 }
 
+/// Compact variant of [`scope_text`] for human-readable text output: when more
+/// than 5 out-of-scope entry points touch the model, collapse them into one
+/// summary line with write/read counts instead of flooding stdout.
+fn scope_text_compact(scope: &ScopeReport) -> Vec<String> {
+    const MAX_LISTED_EXCLUDED: usize = 5;
+    if scope.excluded.len() <= MAX_LISTED_EXCLUDED {
+        return scope_text(scope);
+    }
+    let writes = scope.excluded.iter().filter(|x| x.writes).count();
+    let reads = scope.excluded.len() - writes;
+    vec![
+        format!(
+            "scope: the verdicts are for the {} entry point(s) in scope; {} are out of scope",
+            scope.in_scope, scope.out_of_scope
+        ),
+        format!(
+            "out of scope, touching what this model holds: {} entry point(s) ({writes} write, {reads} read or lock); run with --format json for the full list",
+            scope.excluded.len()
+        ),
+    ]
+}
+
 fn scope_lines(out: &mut String, scope: Option<&ScopeReport>) {
-    for line in scope.map(scope_text).unwrap_or_default() {
+    for line in scope.map(scope_text_compact).unwrap_or_default() {
         let _ = writeln!(out, "  {line}");
     }
 }

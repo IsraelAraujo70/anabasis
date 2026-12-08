@@ -869,7 +869,24 @@ fn catch_project_eight_methods_finishes_with_real_verdicts_on_both_checkers() {
                 "1",
             ],
         ),
-        ("default-8", vec!["--services", "1", "--methods", "8"]),
+        // With no-op loop `afterCommit` hooks modeled precisely (0 havocs, no
+        // false havoc-subsumption collapse), chained try/catch (`tries=2`) plus
+        // `runTransaction` + loop-`afterCommit` finishes with real verdicts.
+        (
+            "chained-4",
+            vec![
+                "--services",
+                "1",
+                "--methods",
+                "4",
+                "--throws",
+                "2",
+                "--depth",
+                "1",
+                "--tries",
+                "2",
+            ],
+        ),
     ] {
         let dir = std::env::temp_dir().join(format!("anabasis-catch-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

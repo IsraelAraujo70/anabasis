@@ -288,6 +288,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .next()
                         .unwrap_or(Value::Undefined);
                 }
+                if self.is_global(member.object(), "Object") && prop == "values" {
+                    let has_spread = call
+                        .arguments
+                        .iter()
+                        .any(|a| matches!(a, Argument::SpreadElement(_)));
+                    if !has_spread && call.arguments.len() == 1 {
+                        let args = self.eval_args(&call.arguments);
+                        if let [Value::Object(o)] = args.as_slice()
+                            && !o.opaque
+                            && !self.value_reaches_db_in_ctx(&args[0])
+                        {
+                            return Value::Array(Rc::new(
+                                o.props.iter().map(|(_, v)| v.clone()).collect(),
+                            ));
+                        }
+                        if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                            self.call_havoc(call.span);
+                            self.havoc_all(
+                                call.span,
+                                "passes database access to `Object.values`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            );
+                        }
+                        return Value::Unknown;
+                    }
+                }
                 let object = self.eval(member.object());
                 return self.call_method(call, object, member.object(), prop);
             }
@@ -840,22 +865,43 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::AfterCommit(tx) => {
                 let tx = *tx;
                 let args = self.eval_args(&call.arguments);
-                // A hook queued in a loop the transaction runs closes over
-                // names that mean something only in that loop, and the loop
-                // is gone when the hooks run (review round 2): not modeled.
-                if self.loops > self.ambient_loops {
+                if prop == "push" && args.iter().all(|a| matches!(a, Value::Func(_))) {
+                    let in_loop = self.loops > self.ambient_loops;
+                    let mut loop_has_effect = false;
                     for arg in &args {
-                        self.mark_value_sites(arg);
-                    }
-                    self.lost_queues.insert(tx);
-                } else if prop == "push" && args.iter().all(|a| matches!(a, Value::Func(_))) {
-                    for arg in args {
                         if let Value::Func(hook) = arg {
-                            let ops = self.after_commit_run(&hook, call.span);
-                            self.after_commit.entry(tx).or_default().push(ops);
+                            let saved_uncovered = in_loop.then(|| self.uncovered.clone());
+                            let ops = self.after_commit_run(hook, call.span);
+                            if let Some(saved) = saved_uncovered {
+                                // A hook queued inside a loop closes over loop-local bindings that
+                                // are gone when the hooks run after commit, so any hook that touches
+                                // tracked state or emits a havoc fails closed. Hooks whose entire
+                                // execution leaves tracked state untouched (e.g. publishing an
+                                // untracked outbox event) have no effect regardless of iteration count.
+                                if !ops.is_empty()
+                                    || self.uncovered.len() > saved.len()
+                                    || self.lost_queues.contains(&tx)
+                                {
+                                    loop_has_effect = true;
+                                    self.uncovered = saved;
+                                }
+                            } else {
+                                self.after_commit.entry(tx).or_default().push(ops);
+                            }
                         }
                     }
+                    if loop_has_effect {
+                        for arg in &args {
+                            self.mark_value_sites(arg);
+                        }
+                        self.lost_queues.insert(tx);
+                    }
                 } else {
+                    if self.loops > self.ambient_loops {
+                        for arg in &args {
+                            self.mark_value_sites(arg);
+                        }
+                    }
                     self.lost_queues.insert(tx);
                 }
                 Value::Unknown
@@ -901,14 +947,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     _ => Value::Cond(ICond::Opaque),
                 }
             }
-            Value::Array(items) if items.is_empty() && matches!(prop, "some" | "every") => {
+            Value::Array(items)
+                if matches!(prop, "some" | "every") && !self.writes.writes_builtin(prop) =>
+            {
+                let has_spread = call
+                    .arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)));
                 let args = self.eval_args(&call.arguments);
-                if matches!(args.first(), Some(Value::Func(_))) {
-                    Value::Bool(prop == "every")
+                if items.is_empty() {
+                    if matches!(args.first(), Some(Value::Func(_))) {
+                        return Value::Bool(prop == "every");
+                    }
+                    self.receiver_handed_out(&object, prop);
+                    return Value::Unknown;
+                }
+                if !has_spread
+                    && items.len() <= 32
+                    && let [Value::Func(pred)] = args.as_slice()
+                    && !self.value_reaches_db_in_ctx(&args[0])
+                    && (self.is_pure_single_expr_callback(pred)
+                        || items.iter().all(is_concrete_pure_value))
+                    && let Some(b) =
+                        self.eval_pure_array_quantifier(items, pred, prop == "every", call.span)
+                {
+                    return Value::Bool(b);
+                }
+                if args.iter().any(|a| self.value_reaches_db_in_ctx(a)) {
+                    self.call_havoc(call.span);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "passes database access to `{}.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span())
+                        ),
+                    );
                 } else {
                     self.receiver_handed_out(&object, prop);
-                    Value::Unknown
                 }
+                Value::Unknown
             }
             Value::Array(items) if prop == "push" && !self.writes.writes_builtin("push") => {
                 let has_spread = call
@@ -961,9 +1038,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 if !has_spread
                     && self.pure == 0
-                    && items.len() <= 16
+                    && items.len() <= 32
                     && let [Value::Func(pred)] = args.as_slice()
-                    && self.is_pure_single_expr_callback(pred)
+                    && !self.value_reaches_db_in_ctx(&args[0])
+                    && (self.is_pure_single_expr_callback(pred)
+                        || items.iter().all(is_concrete_pure_value))
                     && let Some(filtered) = self.eval_pure_array_filter(items, pred, call.span)
                 {
                     return Value::Array(Rc::new(filtered));
@@ -3008,6 +3087,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    fn eval_pure_array_quantifier(
+        &mut self,
+        items: &[Value<'a>],
+        pred: &Rc<Func<'a>>,
+        is_every: bool,
+        span: Span,
+    ) -> Option<bool> {
+        for (idx, item) in items.iter().enumerate() {
+            let uncovered_before = self.uncovered.len();
+            let untracked_before = self.untracked_writes.len();
+            let mut res = Value::Unknown;
+            let ops = self.capture(|x| {
+                res = x.call_func(
+                    pred,
+                    vec![
+                        item.clone(),
+                        Value::Num(idx as f64),
+                        Value::Array(Rc::new(items.to_vec())),
+                    ],
+                    span,
+                );
+            });
+            if !ops.is_empty()
+                || self.uncovered.len() != uncovered_before
+                || self.untracked_writes.len() != untracked_before
+            {
+                return None;
+            }
+            let matched = truthy_concrete(&res)?;
+            if is_every && !matched {
+                return Some(false);
+            }
+            if !is_every && matched {
+                return Some(true);
+            }
+        }
+        Some(is_every)
+    }
+
     fn eval_pure_array_filter(
         &mut self,
         items: &[Value<'a>],
@@ -3101,6 +3219,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // Sound over-approximation for small arrays (`len <= 3`): every
         // permutation of `items` as a `Value::OneOf`.
         Some(one_of(value_permutations(items)))
+    }
+}
+
+fn is_concrete_pure_value(v: &Value<'_>) -> bool {
+    match v {
+        Value::Bool(_) | Value::Num(_) | Value::Str(_) | Value::Null | Value::Undefined => true,
+        Value::Array(items) => items.iter().all(is_concrete_pure_value),
+        _ => false,
     }
 }
 

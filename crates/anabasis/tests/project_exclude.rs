@@ -37,17 +37,18 @@ fn project_exclude_ignores_sibling_app_and_test_harnesses_and_notes_in_report() 
     let dir = TempDir::new("project-exclude-clean");
     copy_project(&case_213_fixed(), &dir.0);
 
-    // Add an unrelated sibling app using `node:vm` and a test harness with a
-    // dynamic write that would otherwise poison ambient wrapper auditing.
+    // Add an unrelated sibling app leaking `TxContext.getStore()` and a test
+    // harness that directly constructs `OrdersService` (poisoning DI and
+    // ambient store soundness before exclusion).
     add_file(
         &dir.0,
-        "apps/admin-api/src/vm-tool.ts",
-        "import { runInContext, createContext } from 'node:vm';\nexport function run(code: string) { return runInContext(code, createContext({})); }\n",
+        "apps/admin-api/src/admin-tool.ts",
+        "import { TxContext } from '../../../src/database/tx-context.js';\nexport function leakStore() { return TxContext.getStore(); }\n",
     );
     add_file(
         &dir.0,
         "src/orders/orders.harness.ts",
-        "export function patch(obj: any, k: string, v: any) { obj[k] = v; }\n",
+        "import { OrdersService } from './orders.service.js';\nexport function makeTestService(db: any, orders: any, notifier: any) { return new OrdersService(db, orders, notifier); }\n",
     );
 
     // Without `[project].exclude`, extraction fails closed on `OrdersController.pay`.

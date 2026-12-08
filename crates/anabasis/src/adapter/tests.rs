@@ -593,7 +593,7 @@ export class AppModule {{}}
 }
 
 #[test]
-fn a_module_imported_through_a_barrel_leaves_the_graph_incomplete() {
+fn a_module_imported_through_a_barrel_is_resolved() {
     let orders = r#"import { Module } from '@nestjs/common';
 import { ArchivingRepo, Repo } from '../repos.js';
 
@@ -624,7 +624,10 @@ export class AppModule {{}}
         ],
         "Sweeper.run",
     );
-    assert!(only_havoc(&body), "{body:#}");
+    let json = body.to_string();
+    assert!(!json.contains("\"havoc\""), "{body:#}");
+    assert!(json.contains("\"ARCHIVED\""), "{body:#}");
+    assert!(json.contains("\"CANCELLED\""), "{body:#}");
 }
 
 #[test]

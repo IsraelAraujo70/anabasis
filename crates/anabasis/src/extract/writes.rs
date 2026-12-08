@@ -3838,18 +3838,6 @@ fn is_symbol_literal_call(sem: &Semantic<'_>, expr: &Expression<'_>) -> bool {
     false
 }
 
-/// Whether `expr` is a proven `Symbol(...)` or `Symbol.for(...)` expression
-/// (directly or through an immutable same-file/imported `const` binding).
-pub(crate) fn is_safe_symbol_key_expr<'a>(
-    p: &Project<'a>,
-    file: FileId,
-    sem: &Semantic<'a>,
-    expr: &Expression<'a>,
-    symbol_tampered: bool,
-) -> bool {
-    !symbol_tampered && is_static_symbol_key(p, file, sem, expr, 0)
-}
-
 fn is_static_symbol_key<'a>(
     p: &Project<'a>,
     file: FileId,

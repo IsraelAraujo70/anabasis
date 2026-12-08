@@ -1322,9 +1322,10 @@ class ModelWithRelation {
   sku: string;
   quantity: number;
   inventory?: unknown;
-  constructor(sku: string, quantity: number) {
+  constructor(sku: string, quantity: number, inventory?: unknown) {
     this.sku = sku;
     this.quantity = quantity;
+    this.inventory = inventory;
   }
 }
 
@@ -1429,8 +1430,8 @@ export class OrdersController {
   }
 
   @Post('model-with-relation')
-  modelWithRelation(@Body() body: { customerId: string; totalCents: number }) {
-    const m = new ModelWithRelation('a', 1);
+  modelWithRelation(@Body() body: { customerId: string; totalCents: number; inventory?: unknown }) {
+    const m = new ModelWithRelation('a', 1, body.inventory);
     return this.prisma.order.create({
       data: {
         customerId: body.customerId,

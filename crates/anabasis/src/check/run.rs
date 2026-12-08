@@ -144,6 +144,22 @@ pub fn explore(
     budget: Budget,
     traces: bool,
 ) -> Result<Exploration, RunError> {
+    if Instant::now() >= budget.deadline {
+        return Ok(Exploration {
+            over: Some(Over::Time),
+            ..Exploration::default()
+        });
+    }
+    // Fail fast before formatting/parsing an intractable TLA+ spec (e.g. a
+    // havoc-polluted entity with dozens of processes or thousands of actions
+    // whose symmetry group or AST parse would blow RAM outside the deadline).
+    let total_actions: usize = model.procs.iter().map(|p| p.actions.len()).sum();
+    if total_actions > 2_500 || model.procs.len() > 48 {
+        return Ok(Exploration {
+            over: Some(Over::States(budget.states)),
+            ..Exploration::default()
+        });
+    }
     let name = tla::module_name(model);
     let write = |file: String, text: String| {
         fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))
