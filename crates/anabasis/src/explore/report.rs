@@ -1,0 +1,483 @@
+//! Exploration report schema (`ShrunkRepro`, `ExploreReport`), redaction,
+//! JSON/Markdown rendering, bounded dual-track replay copying, and filesystem helpers.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::formal::FormalStatus;
+use crate::redact;
+use crate::runner::RunResult;
+
+use super::shrink::FailureKind;
+
+/// Maximum file size copied for `replay.html` or `replay.md` (64 MiB).
+const MAX_COPIED_REPLAY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Metadata for one discovered and automatically shrunk failing reproduction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShrunkRepro {
+    pub id: String,
+    pub original_steps: usize,
+    pub shrunk_steps: usize,
+    pub kind: String,
+    pub summary: String,
+    pub yaml_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_name: Option<String>,
+}
+
+impl ShrunkRepro {
+    pub fn redacted(&self) -> Self {
+        Self {
+            id: redact::text(&self.id, &[]),
+            original_steps: self.original_steps,
+            shrunk_steps: self.shrunk_steps,
+            kind: redact::text(&self.kind, &[]),
+            summary: redact::text(&redact::marked(&self.summary, redact::MAX_ONE_LINE), &[]),
+            yaml_path: redact::text(&self.yaml_path, &[]),
+            replay_path: self.replay_path.as_deref().map(|p| redact::text(p, &[])),
+            formal_status: self.formal_status.as_deref().map(|s| redact::text(s, &[])),
+            invariant_name: self.invariant_name.as_deref().map(|s| redact::text(s, &[])),
+        }
+    }
+}
+
+/// Complete redacted report emitted to `explore.json` and stdout by `anabasis explore`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExploreReport {
+    pub spec: String,
+    pub seed: u64,
+    pub iterations: usize,
+    pub unique_states: usize,
+    pub total_actions: usize,
+    pub covered_actions: Vec<String>,
+    pub uncovered_actions: Vec<String>,
+    pub coverage_pct: f64,
+    pub bugs_found: usize,
+    pub inconclusive_runs: usize,
+    pub duration_ms: u64,
+    pub shrunk_repros: Vec<ShrunkRepro>,
+    /// Number of iterations that completed with `Outcome::Pass` (used for exit code).
+    #[serde(skip)]
+    pub(crate) passed_runs: usize,
+    /// Output directory where `explore.json`, `explore.md`, and `repro-*.yaml` were written.
+    #[serde(skip)]
+    pub out_dir: PathBuf,
+}
+
+impl ExploreReport {
+    /// Exit code per the Anabasis v2 contract:
+    /// - `1` if one or more real bugs were discovered (`bugs_found > 0`).
+    /// - `0` if no bugs were found and at least one iteration passed (`passed_runs > 0`).
+    /// - `2` if no iteration passed (all runs were `Inconclusive` / environment errors).
+    pub fn exit_code(&self) -> u8 {
+        if self.bugs_found > 0 {
+            crate::cli::EXIT_FAIL
+        } else if self.passed_runs > 0 {
+            crate::cli::EXIT_OK
+        } else {
+            crate::cli::EXIT_INCONCLUSIVE
+        }
+    }
+
+    /// Returns a copy with all dynamic strings scrubbed through [`crate::redact`].
+    pub fn redacted(&self) -> Self {
+        Self {
+            spec: redact::text(&self.spec, &[]),
+            seed: self.seed,
+            iterations: self.iterations,
+            unique_states: self.unique_states,
+            total_actions: self.total_actions,
+            covered_actions: self
+                .covered_actions
+                .iter()
+                .map(|a| redact::text(a, &[]))
+                .collect(),
+            uncovered_actions: self
+                .uncovered_actions
+                .iter()
+                .map(|a| redact::text(a, &[]))
+                .collect(),
+            coverage_pct: self.coverage_pct,
+            bugs_found: self.bugs_found,
+            inconclusive_runs: self.inconclusive_runs,
+            duration_ms: self.duration_ms,
+            shrunk_repros: self
+                .shrunk_repros
+                .iter()
+                .map(ShrunkRepro::redacted)
+                .collect(),
+            passed_runs: self.passed_runs,
+            out_dir: self.out_dir.clone(),
+        }
+    }
+
+    /// Renders a human-readable Markdown summary (`explore.md`).
+    pub fn render_markdown(&self) -> String {
+        let clean = self.redacted();
+        let mut md = String::new();
+        md.push_str("# Anabasis Explore Report\n\n");
+
+        let verdict = if clean.bugs_found > 0 {
+            format!("FAIL ({} bug(s) discovered)", clean.bugs_found)
+        } else if clean.passed_runs > 0 {
+            "PASS (no bugs discovered)".to_string()
+        } else {
+            "INCONCLUSIVE (no successful iterations)".to_string()
+        };
+
+        md.push_str("| Metric | Value |\n");
+        md.push_str("| --- | --- |\n");
+        md.push_str(&format!("| Verdict | **{verdict}** |\n"));
+        md.push_str(&format!("| TLA+ Spec | `{}` |\n", md_cell(&clean.spec)));
+        md.push_str(&format!("| Seed | `{}` |\n", clean.seed));
+        md.push_str(&format!("| Iterations | {} |\n", clean.iterations));
+        md.push_str(&format!("| Unique States | {} |\n", clean.unique_states));
+        md.push_str(&format!(
+            "| Action Coverage | {}/{} ({:.1}%) |\n",
+            clean.covered_actions.len(),
+            clean.total_actions,
+            clean.coverage_pct
+        ));
+        md.push_str(&format!("| Bugs Found | {} |\n", clean.bugs_found));
+        md.push_str(&format!(
+            "| Inconclusive Runs | {} |\n",
+            clean.inconclusive_runs
+        ));
+        md.push_str(&format!(
+            "| Duration | {} |\n\n",
+            format_duration_ms(clean.duration_ms)
+        ));
+
+        md.push_str("## TLA+ Action Coverage\n\n");
+        if clean.covered_actions.is_empty() {
+            md.push_str("- **Covered:** _none_\n");
+        } else {
+            let list: Vec<String> = clean
+                .covered_actions
+                .iter()
+                .map(|a| format!("`{}`", md_cell(a)))
+                .collect();
+            md.push_str(&format!("- **Covered:** {}\n", list.join(", ")));
+        }
+        if clean.uncovered_actions.is_empty() {
+            md.push_str("- **Uncovered:** _none_\n\n");
+        } else {
+            let list: Vec<String> = clean
+                .uncovered_actions
+                .iter()
+                .map(|a| format!("`{}`", md_cell(a)))
+                .collect();
+            md.push_str(&format!("- **Uncovered:** {}\n\n", list.join(", ")));
+        }
+
+        md.push_str("## Discovered Bugs\n\n");
+        if clean.shrunk_repros.is_empty() {
+            md.push_str("No bugs discovered.\n");
+        } else {
+            md.push_str(
+                "| Bug | Kind | Steps (orig → shrunk) | Formal / Invariant | Repro YAML | Dual-Track Replay | Summary |\n",
+            );
+            md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+            for repro in &clean.shrunk_repros {
+                let formal_cell = match (&repro.formal_status, &repro.invariant_name) {
+                    (Some(st), Some(inv)) => format!("`{}` (`{}`)", md_cell(st), md_cell(inv)),
+                    (Some(st), None) => format!("`{}`", md_cell(st)),
+                    (None, Some(inv)) => format!("`{}`", md_cell(inv)),
+                    (None, None) => "—".to_string(),
+                };
+                let yaml_link = format_md_link(&repro.yaml_path);
+                let replay_link = repro
+                    .replay_path
+                    .as_deref()
+                    .map(format_md_link)
+                    .unwrap_or_else(|| "—".to_string());
+                md.push_str(&format!(
+                    "| `{}` | `{}` | {} → {} | {} | {} | {} | {} |\n",
+                    md_cell(&repro.id),
+                    md_cell(&repro.kind),
+                    repro.original_steps,
+                    repro.shrunk_steps,
+                    formal_cell,
+                    yaml_link,
+                    replay_link,
+                    md_cell(&repro.summary),
+                ));
+            }
+        }
+
+        md
+    }
+}
+
+/// Serializes [`ExploreReport`] to pretty-printed JSON after passing the full
+/// JSON tree through the single-exit [`redact::value`] pipeline.
+pub fn serialize_redacted_json(report: &ExploreReport) -> Result<String> {
+    let clean_report = report.redacted();
+    let raw =
+        serde_json::to_value(&clean_report).context("failed to serialize explore report JSON")?;
+    let clean = redact::value(&raw, &[]);
+    serde_json::to_string_pretty(&clean).context("failed to format explore.json")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_explore_report(
+    spec: String,
+    seed: u64,
+    iterations: usize,
+    unique_states: usize,
+    declared_actions: &[String],
+    covered_set: &BTreeSet<String>,
+    passed_runs: usize,
+    inconclusive_runs: usize,
+    duration: Duration,
+    shrunk_repros: Vec<ShrunkRepro>,
+    out_dir: PathBuf,
+) -> ExploreReport {
+    let covered_actions: Vec<String> = declared_actions
+        .iter()
+        .filter(|a| covered_set.contains(*a))
+        .cloned()
+        .collect();
+    let uncovered_actions: Vec<String> = declared_actions
+        .iter()
+        .filter(|a| !covered_set.contains(*a))
+        .cloned()
+        .collect();
+    let total_actions = declared_actions.len();
+    let coverage_pct = if total_actions == 0 {
+        100.0
+    } else {
+        (((covered_actions.len() as f64) * 100.0 / (total_actions as f64)) * 10.0).round() / 10.0
+    };
+
+    ExploreReport {
+        spec,
+        seed,
+        iterations,
+        unique_states,
+        total_actions,
+        covered_actions,
+        uncovered_actions,
+        coverage_pct,
+        bugs_found: shrunk_repros.len(),
+        inconclusive_runs,
+        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        shrunk_repros,
+        passed_runs,
+        out_dir,
+    }
+    .redacted()
+}
+
+pub(super) fn build_bug_title(root_name: &str, kind: &FailureKind, bug_idx: usize) -> String {
+    match kind {
+        FailureKind::FormalInvariant(Some(inv)) => {
+            format!("Explore bug #{bug_idx}: invariant {inv} violated ({root_name})")
+        }
+        FailureKind::FormalInvariant(None) => {
+            format!("Explore bug #{bug_idx}: formal invariant violated ({root_name})")
+        }
+        FailureKind::FormalMismatch => {
+            format!("Explore bug #{bug_idx}: TLA+ conformance mismatch ({root_name})")
+        }
+        FailureKind::ConcreteProof => {
+            format!("Explore bug #{bug_idx}: concrete proof step failed ({root_name})")
+        }
+    }
+}
+
+pub(super) fn build_bug_summary(result: &RunResult) -> String {
+    let raw = if let Some(report) = &result.formal_report
+        && matches!(
+            report.status,
+            FormalStatus::Invariant | FormalStatus::Mismatch
+        )
+        && !report.message.trim().is_empty()
+    {
+        report.message.as_str()
+    } else {
+        result.summary.as_str()
+    };
+    redact::text(&redact::marked(raw, redact::MAX_ONE_LINE), &[])
+}
+
+pub(super) fn copy_bug_replay(
+    out_dir: &Path,
+    result: &RunResult,
+    bug_idx: usize,
+) -> Option<String> {
+    let src_html = result.replay.as_deref()?;
+    let html_name = format!("repro-{bug_idx}-replay.html");
+    let md_name = format!("repro-{bug_idx}-replay.md");
+
+    let dest_html = out_dir.join(&html_name);
+    if copy_regular_file_bounded(src_html, &dest_html, MAX_COPIED_REPLAY_BYTES).is_err() {
+        return None;
+    }
+
+    let src_md = result.evidence_dir.join(crate::replay::MARKDOWN_FILE);
+    if src_md.is_file() {
+        let dest_md = out_dir.join(&md_name);
+        let _ = copy_regular_file_bounded(&src_md, &dest_md, MAX_COPIED_REPLAY_BYTES);
+    }
+
+    Some(html_name)
+}
+
+pub(super) fn write_explore_outputs(out_dir: &Path, report: &ExploreReport) -> Result<()> {
+    let redacted = report.redacted();
+    let json = serialize_redacted_json(&redacted)?;
+    let md = redacted.render_markdown();
+
+    let json_path = out_dir.join("explore.json");
+    let md_path = out_dir.join("explore.md");
+    ensure_destination_not_symlink(&json_path)?;
+    ensure_destination_not_symlink(&md_path)?;
+
+    write_atomic(&json_path, &format!("{json}\n"))?;
+    write_atomic(&md_path, &md)?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Filesystem & Formatting Helpers
+// -----------------------------------------------------------------------------
+
+fn copy_regular_file_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)
+        .with_context(|| format!("failed to stat '{}'", src.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!("refusing to copy non-regular file '{}'", src.display());
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "refusing to copy oversized file '{}' ({} bytes > {} max)",
+            src.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    ensure_destination_not_symlink(dst)?;
+    let bytes =
+        std::fs::read(src).with_context(|| format!("failed to read '{}'", src.display()))?;
+    write_atomic_bytes(dst, &bytes)
+}
+
+pub(super) fn ensure_destination_not_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write through symlink destination '{}'",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    write_atomic_bytes(path, content.as_bytes())
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut tmp = File::create(&tmp_path)
+        .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
+    tmp.sync_all()
+        .with_context(|| format!("failed to sync temp file '{}'", tmp_path.display()))?;
+    drop(tmp);
+    std::fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "failed to replace '{}' from '{}'",
+            path.display(),
+            tmp_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub(super) fn create_unique_dir(parent: &Path, base_name: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
+    let mut candidate = parent.join(base_name);
+    if !candidate.exists() && std::fs::create_dir(&candidate).is_ok() {
+        return Ok(candidate);
+    }
+    for n in 2..10_000u32 {
+        candidate = parent.join(format!("{base_name}-{n}"));
+        if !candidate.exists() && std::fs::create_dir(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "failed to create unique directory under '{}' with prefix '{base_name}'",
+        parent.display()
+    )
+}
+
+pub(super) fn utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{secs}")
+}
+
+pub(super) fn short_sha(sha: &str) -> &str {
+    let end = sha.len().min(7);
+    if sha.is_char_boundary(end) {
+        &sha[..end]
+    } else {
+        sha
+    }
+}
+
+pub(super) fn formal_status_label(status: FormalStatus) -> &'static str {
+    match status {
+        FormalStatus::Conforms => "conforms",
+        FormalStatus::Mismatch => "mismatch",
+        FormalStatus::Invariant => "invariant",
+        FormalStatus::Limit => "limit",
+        FormalStatus::TraceError => "trace-error",
+        FormalStatus::Assumption => "assumption",
+        FormalStatus::Error => "error",
+    }
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{}.{}s", ms / 1_000, (ms % 1_000) / 100)
+    } else {
+        let total_s = ms / 1_000;
+        let mins = total_s / 60;
+        let secs = total_s % 60;
+        format!("{mins}m {secs}s")
+    }
+}
+
+fn format_md_link(rel: &str) -> String {
+    let clean = redact::text(rel, &[]).replace(['\r', '\n', ')', '(', ']', '[', '`', '|'], "");
+    format!("[`{clean}`]({clean})")
+}
+
+fn md_cell(text: &str) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact::text(&single_line, &[]).replace('|', "\\|")
+}
