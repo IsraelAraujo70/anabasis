@@ -5,6 +5,7 @@
 
 mod conditions;
 mod formal;
+mod sql;
 mod steps;
 mod validate;
 mod validate_steps;
@@ -44,6 +45,7 @@ pub use formal::{
     DynamodbReadAction, FormalMode, FormalProbe, FormalSpec, ObserveDefaults, ObserveSpec,
 };
 pub(crate) use formal::{deep_merge_state_value, is_projection_descriptor};
+pub use sql::count_sql_statements;
 pub use steps::{
     BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
     DynamodbAction, DynamodbStep, ExecExpect, ExecJsonSource, ExecStep, HmacAlgorithm, HmacSpec,

@@ -9,6 +9,7 @@ use crate::config::ProjectConfig;
 use crate::env_guard::{self, EnvOrigin};
 use crate::json_match;
 
+use super::sql::validate_single_sql_statement;
 use super::{
     FormalMode, FormalProbe, FormalSpec, HttpRequest, MAX_EXEC_PROBE_TIMEOUT_S, MAX_FORMAL_HIDDEN,
     MAX_FORMAL_LIMIT, MAX_REGEX_LEN, ORIGIN_IP_HEADERS, ObserveDefaults, ObserveSpec,
@@ -349,9 +350,14 @@ impl ReproductionSpec {
             }
             match probe {
                 FormalProbe::Sql { query } => {
-                    if query.trim().is_empty() {
-                        bail!("formal.probes.{name}: sql query cannot be empty");
-                    }
+                    validate_single_sql_statement(
+                        query,
+                        "sql query cannot be empty",
+                        "sql probe",
+                        "SQL query",
+                        "split into separate sql probes",
+                    )
+                    .with_context(|| format!("formal.probes.{name}"))?;
                 }
                 FormalProbe::Http { service, path, .. } => {
                     if service.trim().is_empty() {

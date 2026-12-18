@@ -316,3 +316,132 @@ fn python_wallet_example_validates_and_passes_suite_with_formal_coverage() {
     assert!(explore_out.join("repro-1.yaml").is_file());
     assert!(explore_out.join("repro-1-replay.html").is_file());
 }
+
+#[test]
+fn cli_validate_rejects_multi_statement_sql_write_and_sleep_role_with_exit_3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_str = tmp.path().to_str().unwrap();
+    let (code, _, _, stderr) = run_bin(&["init", "--dir", dir_str]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let cfg = tmp.path().join("anabasis.yaml");
+
+    // 1. Multi-statement sql_write fails with exit 3 and clear actionable error.
+    let multi_sql_spec = tmp.path().join("specs/multi-sql.yaml");
+    std::fs::write(
+        &multi_sql_spec,
+        r#"id: multi-sql-write
+title: Multi-statement sql_write
+source: test
+steps:
+  - type: sql_write
+    name: seed acquirer and account provider
+    role: setup
+    statement: |
+      INSERT INTO "Acquirer" (id) VALUES ('a1');
+      DELETE FROM "AccountProvider" WHERE id = 'p1';
+      INSERT INTO "AccountProvider" (id) VALUES ('p2');
+  - type: http
+    name: health
+    service: api
+    method: GET
+    path: /health
+    expect:
+      status: 200
+"#,
+    )
+    .unwrap();
+
+    let (code_multi, _, _, stderr_multi) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "validate",
+        multi_sql_spec.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code_multi, 3,
+        "expected exit 3 on multi-statement sql_write, stderr: {stderr_multi}"
+    );
+    assert!(
+        stderr_multi.contains("sql_write")
+            && stderr_multi.contains("found 3")
+            && stderr_multi.contains("separate sql_write steps"),
+        "unexpected stderr: {stderr_multi}"
+    );
+
+    // 2. `role: setup` on `sleep` fails with exit 3 and clear message.
+    let sleep_role_spec = tmp.path().join("specs/sleep-role.yaml");
+    std::fs::write(
+        &sleep_role_spec,
+        r#"id: sleep-role
+title: Sleep step with role
+source: test
+steps:
+  - type: sleep
+    name: pause
+    role: setup
+    seconds: 1
+  - type: http
+    name: health
+    service: api
+    method: GET
+    path: /health
+    expect:
+      status: 200
+"#,
+    )
+    .unwrap();
+
+    let (code_sleep, _, _, stderr_sleep) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "validate",
+        sleep_role_spec.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code_sleep, 3,
+        "expected exit 3 on sleep with role, stderr: {stderr_sleep}"
+    );
+    assert!(
+        stderr_sleep.contains("sleep step does not accept 'role'"),
+        "unexpected stderr: {stderr_sleep}"
+    );
+
+    // 3. Valid spec with multi-statement fixture and single-statement sql_write passes (exit 0).
+    let valid_sql_spec = tmp.path().join("specs/valid-sql.yaml");
+    std::fs::write(
+        &valid_sql_spec,
+        r#"id: valid-sql
+title: Valid fixture and single-statement sql_write
+source: test
+requires:
+  fixtures:
+    - name: multi-statement fixture
+      sql: |
+        INSERT INTO t VALUES (1);
+        DELETE FROM t WHERE id = 1;
+steps:
+  - type: sql_write
+    name: single write with semicolon in string
+    role: setup
+    statement: "INSERT INTO t (label) VALUES ('a;b;c'); -- ok"
+  - type: http
+    name: health
+    service: api
+    method: GET
+    path: /health
+    expect:
+      status: 200
+"#,
+    )
+    .unwrap();
+
+    let (code_ok, _, json_ok, stderr_ok) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "validate",
+        valid_sql_spec.to_str().unwrap(),
+    ]);
+    assert_eq!(code_ok, 0, "expected exit 0, stderr: {stderr_ok}");
+    assert_eq!(json_ok["valid"], true);
+}

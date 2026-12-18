@@ -569,11 +569,68 @@ pub struct LogStep {
     pub observe: Option<ObserveSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SleepStep {
     pub name: String,
     pub seconds: u64,
+}
+
+impl<'de> Deserialize<'de> for SleepStep {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SleepStepVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SleepStepVisitor {
+            type Value = SleepStep;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sleep step mapping with 'name' and 'seconds'")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut name: Option<String> = None;
+                let mut seconds: Option<u64> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "seconds" => {
+                            if seconds.is_some() {
+                                return Err(serde::de::Error::duplicate_field("seconds"));
+                            }
+                            seconds = Some(map.next_value()?);
+                        }
+                        "role" => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            return Err(serde::de::Error::custom(
+                                "sleep step does not accept 'role' (sleep is always a setup step; remove the 'role' field)",
+                            ));
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["name", "seconds"],
+                            ));
+                        }
+                    }
+                }
+                let name = name.ok_or_else(|| serde::de::Error::missing_field("name"))?;
+                let seconds = seconds.ok_or_else(|| serde::de::Error::missing_field("seconds"))?;
+                Ok(SleepStep { name, seconds })
+            }
+        }
+
+        deserializer.deserialize_map(SleepStepVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

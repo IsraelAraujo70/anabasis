@@ -832,3 +832,335 @@ steps:
     );
     assert!(ReproductionSpec::parse_str(&unknown_field).is_err());
 }
+
+#[test]
+fn counts_postgres_sql_statements_across_lexical_edge_cases() {
+    // Empty, whitespace-only, comment-only, and semicolon-only inputs.
+    assert_eq!(count_sql_statements(""), 0);
+    assert_eq!(count_sql_statements("   \n\t  "), 0);
+    assert_eq!(count_sql_statements(";"), 0);
+    assert_eq!(count_sql_statements(" ; ; \n "), 0);
+    assert_eq!(count_sql_statements("-- just a comment"), 0);
+    assert_eq!(count_sql_statements("/* block ; comment */"), 0);
+    assert_eq!(
+        count_sql_statements("/* outer /* inner ; */ still comment */"),
+        0
+    );
+
+    // Single statements (with/without trailing semicolon and trailing comments).
+    assert_eq!(count_sql_statements("SELECT 1"), 1);
+    assert_eq!(count_sql_statements("SELECT 1;"), 1);
+    assert_eq!(
+        count_sql_statements("SELECT 1;   \n -- trailing comment\n /* block */ "),
+        1
+    );
+    assert_eq!(
+        count_sql_statements(
+            "WITH a AS (DELETE FROM t RETURNING *) INSERT INTO u SELECT * FROM a;"
+        ),
+        1
+    );
+
+    // Multiple statements.
+    assert_eq!(count_sql_statements("SELECT 1; SELECT 2"), 2);
+    assert_eq!(count_sql_statements("SELECT 1;SELECT 2;"), 2);
+    assert_eq!(
+        count_sql_statements(
+            r#"
+            INSERT INTO "Acquirer" (id, code) VALUES ('a1', 'SANDBOX');
+            DELETE FROM "AccountProvider" WHERE "accountId" = 'acc1';
+            INSERT INTO "AccountProvider" (id, "accountId") VALUES ('ap1', 'acc1');
+            "#
+        ),
+        3
+    );
+
+    // Semicolons inside single-quoted string literals (including escaped '').
+    assert_eq!(count_sql_statements("SELECT 'a;b;c';"), 1);
+    assert_eq!(count_sql_statements("SELECT 'it''s; still; one';"), 1);
+    assert_eq!(count_sql_statements("SELECT 'a'''; SELECT 2"), 2);
+    // Standard conforming strings: backslash is literal inside plain '...'.
+    assert_eq!(count_sql_statements(r"SELECT 'foo\'; SELECT 2"), 2);
+
+    // C-style escape string literals E'...' and e'...'.
+    assert_eq!(count_sql_statements(r"SELECT E'it\';s still one';"), 1);
+    assert_eq!(count_sql_statements(r"SELECT e'it\';s still one';"), 1);
+    assert_eq!(count_sql_statements(r"SELECT E'it''s; still one';"), 1);
+    assert_eq!(count_sql_statements(r"SELECT E'\\'; SELECT 2"), 2);
+    assert_eq!(count_sql_statements(r"SELECT E'\''; SELECT 2"), 2);
+    assert_eq!(count_sql_statements("SELECT E'\\é;x'"), 1);
+    // Identifier ending in `e` followed by string is NOT an E'...' literal.
+    assert_eq!(count_sql_statements(r"SELECT CASE'foo\'; SELECT 2"), 2);
+    assert_eq!(count_sql_statements(r"SELECT my_e'foo\'; SELECT 2"), 2);
+
+    // Semicolons inside double-quoted identifiers (including escaped "").
+    assert_eq!(count_sql_statements(r#"SELECT "a;b" FROM "tbl;1";"#), 1);
+    assert_eq!(count_sql_statements(r#"SELECT "a""b;c" FROM t;"#), 1);
+    assert_eq!(count_sql_statements(r#"SELECT "a"""; SELECT 2"#), 2);
+
+    // Dollar-quoted strings: $$...$$ and $tag$...$tag$.
+    assert_eq!(count_sql_statements("SELECT $$a;b;c$$;"), 1);
+    assert_eq!(count_sql_statements("SELECT $tag$a;b;$$;c$tag$;"), 1);
+    assert_eq!(count_sql_statements("SELECT $a$ $b$; $a$"), 1);
+    assert_eq!(
+        count_sql_statements(
+            "DO $$ BEGIN INSERT INTO t VALUES (1); DELETE FROM u WHERE id = 1; END $$;"
+        ),
+        1
+    );
+    assert_eq!(count_sql_statements("SELECT $$a$$; SELECT $$b$$"), 2);
+    assert_eq!(count_sql_statements("SELECT $tag$a$tag$; SELECT 2"), 2);
+    // Positional parameters ($1) and identifiers containing `$` are not dollar quotes.
+    assert_eq!(count_sql_statements("SELECT $1; SELECT $2"), 2);
+    assert_eq!(count_sql_statements("SELECT foo$bar$baz; SELECT 2"), 2);
+    assert_eq!(count_sql_statements("SELECT $unterminated; SELECT 2"), 2);
+
+    // Line comments and nested block comments.
+    assert_eq!(count_sql_statements("SELECT 1 -- ; SELECT 2\n;"), 1);
+    assert_eq!(count_sql_statements("SELECT 1; -- trailing ; comment"), 1);
+    assert_eq!(count_sql_statements("SELECT 1 -- comment\n; SELECT 2"), 2);
+    assert_eq!(
+        count_sql_statements("/* ; SELECT 2 */ SELECT 1 /* ; SELECT 3 */;"),
+        1
+    );
+    assert_eq!(
+        count_sql_statements("/* outer /* inner ; */ ; still comment */ SELECT 1"),
+        1
+    );
+    assert_eq!(
+        count_sql_statements("/*/ ; still inside comment */ SELECT 1"),
+        1
+    );
+    assert_eq!(count_sql_statements("SELECT 1/*c*/;SELECT 2"), 2);
+    // Unclosed block comment after a statement does not invent a second statement.
+    assert_eq!(count_sql_statements("SELECT 1; /* unclosed ; SELECT 2"), 1);
+
+    // UTF-8 characters across strings, comments, and identifiers.
+    assert_eq!(
+        count_sql_statements("SELECT 'ação; café' AS \"descrição;1\" -- comentário;\n;"),
+        1
+    );
+}
+
+#[test]
+fn rejects_multi_statement_sql_in_prepared_steps_and_probes_but_allows_fixtures() {
+    // Multi-statement `sql_write` (exact PR #1566 pattern) is rejected.
+    let multi_sql_write = r#"
+id: multi-sql-write
+title: Multi-statement sql_write should be rejected
+source: test
+steps:
+  - type: sql_write
+    name: merchantA with SANDBOX acquirer for PIX_TRANSFER
+    role: setup
+    statement: |
+      INSERT INTO "Acquirer" (id, code) VALUES ('a1', 'SANDBOX');
+      DELETE FROM "AccountProvider" WHERE "accountId" = 'acc1';
+      INSERT INTO "AccountProvider" (id, "accountId") VALUES ('ap1', 'acc1');
+  - type: http
+    name: check
+    service: public-api
+    method: GET
+    path: /health
+    expect: { status: 200 }
+"#;
+    let err = ReproductionSpec::parse_str(multi_sql_write).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sql_write")
+            && msg.contains("prepared statement")
+            && msg.contains("found 3")
+            && msg.contains("separate sql_write steps"),
+        "unexpected error: {msg}"
+    );
+
+    // Comment-only `sql_write` is rejected as empty.
+    let comment_only_write = r#"
+id: comment-only-write
+title: Comment-only sql_write
+source: test
+steps:
+  - type: sql_write
+    name: empty write
+    role: setup
+    statement: "-- only a comment ;"
+  - type: http
+    name: check
+    service: public-api
+    method: GET
+    path: /health
+    expect: { status: 200 }
+"#;
+    let err = ReproductionSpec::parse_str(comment_only_write).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("statement cannot be empty"),
+        "unexpected error: {err:#}"
+    );
+
+    // Multi-statement `sql` step is rejected.
+    let multi_sql = r#"
+id: multi-sql
+title: Multi-statement sql step
+source: test
+steps:
+  - type: sql
+    name: check two tables
+    query: |
+      SELECT 1 AS a;
+      SELECT 2 AS b;
+    expect:
+      - { path: 0.a, equals: 1 }
+"#;
+    let err = ReproductionSpec::parse_str(multi_sql).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sql executes via a prepared statement")
+            && msg.contains("found 2")
+            && msg.contains("separate sql steps"),
+        "unexpected error: {msg}"
+    );
+
+    // Multi-statement `sql` wrapped in `wait_until` is also rejected.
+    let multi_wait_sql = r#"
+id: multi-wait-sql
+title: Multi-statement sql inside wait_until
+source: test
+steps:
+  - type: wait_until
+    name: wait for row
+    timeout_s: 10
+    interval_s: 1
+    step:
+      type: sql
+      name: inner sql
+      query: "SELECT 1; SELECT 2;"
+      expect:
+        - { path: 0.a, equals: 1 }
+"#;
+    let err = ReproductionSpec::parse_str(multi_wait_sql).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("found 2"),
+        "unexpected error: {err:#}"
+    );
+
+    // Multi-statement SQL formal probe is rejected.
+    let multi_probe = r#"
+id: multi-probe-sql
+title: Multi-statement formal sql probe
+source: test
+formal:
+  spec: Spec.tla
+  probes:
+    wallet:
+      type: sql
+      query: |
+        SELECT 1 AS a;
+        SELECT 2 AS b;
+steps:
+  - type: http
+    name: check
+    service: public-api
+    method: GET
+    path: /health
+    expect: { status: 200 }
+"#;
+    let err = ReproductionSpec::parse_str(multi_probe).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("formal.probes.wallet")
+            && msg.contains("sql probe executes via a prepared statement")
+            && msg.contains("found 2")
+            && msg.contains("separate sql probes"),
+        "unexpected error: {msg}"
+    );
+
+    // Valid: multi-statement `requires.fixtures[].sql` (uses batch_execute), plus
+    // single-statement `sql_write` (with trailing `;`, string `;`, and `DO $$ ... $$`),
+    // single-statement `sql`, and single-statement SQL formal probe.
+    let valid_spec = r#"
+id: valid-sql-variants
+title: Valid fixtures and single-statement SQL steps
+source: test
+requires:
+  fixtures:
+    - name: multi-statement fixture
+      sql: |
+        INSERT INTO "Acquirer" (id, code) VALUES ('a1', 'SANDBOX');
+        DELETE FROM "AccountProvider" WHERE "accountId" = 'acc1';
+        INSERT INTO "AccountProvider" (id, "accountId") VALUES ('ap1', 'acc1');
+formal:
+  spec: Spec.tla
+  probes:
+    wallet:
+      type: sql
+      query: |
+        -- single query with semicolon in literal and trailing semicolon
+        SELECT 'a;b' AS tag FROM "AccountWallet" WHERE id = 'w1';
+steps:
+  - type: sql_write
+    name: single write with literal semicolon and trailing comment
+    role: setup
+    statement: |
+      UPDATE "Account" SET label = 'foo; bar' WHERE id = 'a1'; -- ok
+  - type: sql_write
+    name: single DO block
+    role: setup
+    statement: |
+      DO $$
+      BEGIN
+        UPDATE "Account" SET label = 'x' WHERE id = 'a1';
+        UPDATE "Account" SET label = 'y' WHERE id = 'a2';
+      END
+      $$;
+  - type: sql
+    name: single read query
+    query: |
+      /* nested /* comment ; */ still comment */
+      SELECT "col;name" FROM "Account" WHERE label = E'it\';s ok';
+    expect:
+      - { path: "0", exists: true }
+"#;
+    ReproductionSpec::parse_str(valid_spec).unwrap();
+}
+
+#[test]
+fn sleep_step_gives_clear_error_on_role_field() {
+    let sleep_with_role = r#"
+id: sleep-with-role
+title: Sleep with explicit role
+source: test
+steps:
+  - type: sleep
+    name: wait briefly
+    role: setup
+    seconds: 1
+  - type: http
+    name: check
+    service: public-api
+    method: GET
+    path: /health
+    expect: { status: 200 }
+"#;
+    let err = ReproductionSpec::parse_str(sleep_with_role).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sleep step does not accept 'role'"),
+        "expected clear sleep role error, got: {msg}"
+    );
+
+    // Other unknown fields on sleep still report unknown_field accurately.
+    let sleep_with_unknown = sleep_with_role.replace("role: setup", "bogus: 123");
+    let err = ReproductionSpec::parse_str(&sleep_with_unknown).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unknown field `bogus`")
+            && msg.contains("`name`")
+            && msg.contains("`seconds`"),
+        "expected standard unknown_field error, got: {msg}"
+    );
+
+    // Valid sleep step still parses normally.
+    let valid_sleep = sleep_with_role.replace("    role: setup\n", "");
+    let spec = ReproductionSpec::parse_str(&valid_sleep).unwrap();
+    assert_eq!(spec.steps[0].role(), Role::Setup);
+}
