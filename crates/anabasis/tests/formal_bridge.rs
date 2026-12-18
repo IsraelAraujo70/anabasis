@@ -60,6 +60,7 @@ fn wallet_formal_spec(mode: FormalMode) -> FormalSpec {
         constraints: None,
         mode,
         probes: BTreeMap::new(),
+        observe_defaults: None,
         initial: None,
     }
 }
@@ -757,6 +758,7 @@ fn real_moneria_cash_out_conforms_mismatch_and_invariant() {
         constraints: Some(true),
         mode: FormalMode::Strict,
         probes: BTreeMap::new(),
+        observe_defaults: None,
         initial: None,
     };
 
@@ -1008,6 +1010,7 @@ fn real_moneria_capture_session_conforms_mismatch_and_invariant() {
         constraints: Some(true),
         mode: FormalMode::Strict,
         probes: BTreeMap::new(),
+        observe_defaults: None,
         initial: None,
     };
 

@@ -617,12 +617,13 @@ fn run_steps(
         && let Some(formal) = &spec.formal
         && let Some(init_obs) = &formal.initial
     {
+        let resolved_obs = init_obs.resolve_with_defaults(formal.observe_defaults.as_ref());
         let t = Instant::now();
         let cap = capture_observation(
             &mut ctx,
             0,
             "initial",
-            init_obs,
+            &resolved_obs,
             Value::Null,
             &formal.probes,
         );
@@ -636,7 +637,7 @@ fn run_steps(
                         kind: "formal_observe",
                         name: "initial",
                         role: Role::Setup,
-                        sent: json!({ "probes": init_obs.probes }),
+                        sent: json!({ "probes": resolved_obs.probes }),
                         received: json!({ "probe_count": obs.probe_outputs.len() }),
                         duration_ms: t.elapsed().as_millis(),
                         verdict: "match",
@@ -655,7 +656,7 @@ fn run_steps(
                         kind: "formal_observe",
                         name: "initial",
                         role: Role::Setup,
-                        sent: json!({ "probes": init_obs.probes }),
+                        sent: json!({ "probes": resolved_obs.probes }),
                         received: Value::Null,
                         duration_ms: t.elapsed().as_millis(),
                         verdict: "error",
@@ -688,11 +689,13 @@ fn run_steps(
                     && let Some(formal) = &spec.formal
                     && let Some(obs_spec) = step.observe()
                 {
+                    let resolved_obs =
+                        obs_spec.resolve_with_defaults(formal.observe_defaults.as_ref());
                     let cap = capture_observation(
                         &mut ctx,
                         step_num,
                         step.name(),
-                        obs_spec,
+                        &resolved_obs,
                         step_output,
                         &formal.probes,
                     );
@@ -708,7 +711,7 @@ fn run_steps(
                                     kind: "formal_observe",
                                     name: step.name(),
                                     role: Role::Setup,
-                                    sent: json!({ "probes": obs_spec.probes }),
+                                    sent: json!({ "probes": resolved_obs.probes }),
                                     received: Value::Null,
                                     duration_ms: 0,
                                     verdict: "error",
@@ -5842,6 +5845,78 @@ steps:
         assert_eq!(res.observations[1].step_output["id"], "tx-1");
         assert_eq!(res.observations[1].probe_outputs["wallet"]["available"], 4);
         assert_eq!(res.observations[1].vars["tx_id"], "tx-1");
+    }
+
+    #[test]
+    fn captures_formal_observations_using_observe_defaults() {
+        let (port, _) = start_http_sequence(vec![
+            json_http_resp("200 OK", r#"{"available": 5}"#),
+            json_http_resp("201 Created", r#"{"id": "tx-1", "status": "OPEN"}"#),
+            json_http_resp("200 OK", r#"{"available": 4}"#),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Spec.tla"),
+            concat!(
+                "---- MODULE Spec ----\n",
+                "EXTENDS Integers\n",
+                "VARIABLE available\n",
+                "Init == available = 5\n",
+                "Open(t) == t = \"t1\" /\\ available = 5 /\\ available' = 4\n",
+                "Next == Open(\"t1\")\n",
+                "Spec == Init /\\ [][Next]_available\n",
+                "====\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Spec.cfg"), "SPECIFICATION Spec\n").unwrap();
+        let cfg = minimal_config(port);
+        let target = minimal_target(port, dir.path());
+
+        let spec = ReproductionSpec::parse_str(
+            r#"
+id: formal-capture-defaults
+title: Captures initial and post-step formal probes via observe_defaults
+source: unit-test
+formal:
+  spec: Spec.tla
+  probes:
+    wallet:
+      type: http
+      service: api
+      method: GET
+      path: /wallet
+  observe_defaults:
+    probes: [wallet]
+    state:
+      available: { from: probe.wallet.available, as: int }
+  initial: {}
+steps:
+  - type: http
+    name: open tx
+    service: api
+    method: POST
+    path: /tx
+    expect: { status: 201 }
+    save: { tx_id: id }
+    observe:
+      action: Open
+      params: ["t1"]
+"#,
+        )
+        .unwrap();
+
+        let res = execute(&spec, &cfg, &target, &dir.path().join("ev")).unwrap();
+        assert_eq!(res.outcome, Outcome::Pass, "{}", res.summary);
+        assert_eq!(res.observations.len(), 2);
+        assert_eq!(res.observations[0].observe.probes, vec!["wallet"]);
+        assert_eq!(res.observations[0].probe_outputs["wallet"]["available"], 5);
+        assert_eq!(res.observations[1].observe.probes, vec!["wallet"]);
+        assert_eq!(res.observations[1].probe_outputs["wallet"]["available"], 4);
+        assert_eq!(
+            res.formal_report.as_ref().unwrap().status,
+            crate::formal::FormalStatus::Conforms
+        );
     }
 
     #[test]

@@ -12,77 +12,37 @@ formal:
       service: wallet
       method: GET
       path: /state
-  initial:
+  observe_defaults:
     probes: [wallet_state]
     state:
-      available:
-        from: probe.wallet_state.available
-        as: int
-      status:
-        t1:
-          from: probe.wallet_state.status.t1
-        "...": 0
-      debits:
-        t1:
-          from: probe.wallet_state.debits.t1
-          as: int
-        "...": 0
+      available: { from: probe.wallet_state.available, as: int }
+      status: { t1: { from: probe.wallet_state.status.t1 }, "...": 0 }
+      debits: { t1: { from: probe.wallet_state.debits.t1, as: int }, "...": 0 }
+      refunds: { t1: { from: probe.wallet_state.refunds.t1, as: int }, "...": 0 }
+  initial: {}
 steps:
   - type: http
     name: open-t1
     service: wallet
     method: POST
     path: /tx/open
-    body:
-      tx: t1
+    body: { tx: t1 }
     expect:
       status: 200
       body:
-        - path: available
-          equals: 6
-        - path: status.t1
-          equals: PROCESSING
-    observe:
-      action: OpenAndDebit
-      params: [t1]
-      probes: [wallet_state]
-      state:
-        available:
-          from: probe.wallet_state.available
-          as: int
-        status:
-          t1:
-            from: probe.wallet_state.status.t1
-          "...": 0
-        debits:
-          t1:
-            from: probe.wallet_state.debits.t1
-            as: int
-          "...": 0
+        - { path: available, equals: 6 }
+        - { path: status.t1, equals: PROCESSING }
+    observe: { action: OpenAndDebit, params: [t1] }
 
   - type: http
     name: fail-t1
     service: wallet
     method: POST
     path: /tx/fail
-    body:
-      tx: t1
+    body: { tx: t1 }
     expect:
       status: 200
       body:
-        - path: available
-          equals: 10
-        - path: status.t1
-          equals: FAILED
-    observe:
-      action: FailAndReverse
-      params: [t1]
-      probes: [wallet_state]
-      state:
-        available:
-          from: probe.wallet_state.available
-          as: int
-        status:
-          t1:
-            from: probe.wallet_state.status.t1
-          "...": 0
+        - { path: available, equals: 10 }
+        - { path: status.t1, equals: FAILED }
+    observe: { action: FailAndReverse, params: [t1] }

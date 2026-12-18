@@ -39,10 +39,10 @@ use crate::spec::{
     StatusOneOf, Step,
 };
 use crate::synthesize::{
-    ActionMap, ActionTemplate, TraceTransition, build_probe_formal_spec, display_path,
-    expand_transition_steps, format_output_formal_path, hash_state, interpolate_initial_observe,
-    merge_observations, render_and_validate_spec, slugify, state_passes_constraints,
-    state_to_json_map, transition_from_action,
+    ActionMap, ActionTemplate, TraceTransition, build_probe_formal_spec, compact_spec_observations,
+    display_path, expand_transition_steps, format_output_formal_path, hash_state,
+    interpolate_initial_observe, merge_observations, render_and_validate_spec, slugify,
+    state_passes_constraints, state_to_json_map, transition_from_action,
 };
 
 /// Stack size (8 MiB) for the dedicated `everystate` model driver thread.
@@ -1661,6 +1661,14 @@ pub(crate) fn compile_candidate_trace(
         .and_then(|f| f.initial.as_ref())
         .map(|obs| interpolate_initial_observe(obs, &trace.initial_state))
         .transpose()?;
+    let fallback_concurrent_obs = fallback_initial_obs.clone().or_else(|| {
+        action_map
+            .formal
+            .as_ref()
+            .and_then(|f| f.observe_defaults.as_ref())
+            .filter(|d| !d.state.is_empty())
+            .map(|_| ObserveSpec::default())
+    });
 
     for event in &trace.events {
         match event {
@@ -1706,7 +1714,7 @@ pub(crate) fn compile_candidate_trace(
                     transitions,
                     &http_steps,
                     *commuting,
-                    fallback_initial_obs.as_ref(),
+                    fallback_concurrent_obs.as_ref(),
                 );
                 steps.push(Step::HttpConcurrent(concurrent_step));
             }
@@ -1738,7 +1746,7 @@ pub(crate) fn compile_candidate_trace(
             format!("{model_name} / explore")
         });
 
-    let spec = ReproductionSpec {
+    let mut spec = ReproductionSpec {
         id: spec_id.to_string(),
         title: title.to_string(),
         source,
@@ -1747,6 +1755,7 @@ pub(crate) fn compile_candidate_trace(
         formal: Some(formal),
         steps,
     };
+    compact_spec_observations(&mut spec);
 
     let yaml = render_and_validate_spec(&spec)?;
     let validated = ReproductionSpec::parse_str(&yaml)
@@ -1888,6 +1897,7 @@ fn build_explore_formal_spec(
         // Explore always enforces strict formal conformance!
         mode: FormalMode::Strict,
         probes: tpl.probes,
+        observe_defaults: tpl.observe_defaults,
         initial: tpl.initial,
     })
 }
@@ -3311,5 +3321,131 @@ services:
         assert!(FailureKind::FormalMismatch.matches_for_shrink(&inv_a));
         assert!(!FailureKind::FormalMismatch.matches_for_shrink(&FailureKind::ConcreteProof));
         assert!(FailureKind::ConcreteProof.matches_for_shrink(&FailureKind::ConcreteProof));
+    }
+
+    #[test]
+    fn compile_candidate_trace_preserves_observe_defaults_without_duplicating_state() {
+        let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+        let action_map = ActionMap::parse_str(
+            r#"
+id_prefix: wallet-dry-explore
+source: examples/python-wallet/WalletLedger.tla
+requires:
+  services: [wallet]
+formal:
+  probes:
+    wallet_state:
+      type: http
+      service: wallet
+      method: GET
+      path: /state
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      status:
+        t1: { from: probe.wallet_state.status.t1 }
+        t2: { from: probe.wallet_state.status.t2 }
+  initial:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+actions:
+  OpenAndDebit:
+    steps:
+      - type: http
+        name: "open-{{param.0}}"
+        service: wallet
+        method: POST
+        path: /tx/open
+        body: { tx: "{{param.0}}" }
+        expect: { status: 200 }
+        observe:
+          action: "{{action}}"
+          params: ["{{param.0}}"]
+          probes: [wallet_state]
+          state:
+            available: { from: probe.wallet_state.available, as: int }
+  Approve:
+    steps:
+      - type: http
+        name: "approve-{{param.0}}"
+        service: wallet
+        method: POST
+        path: /tx/approve
+        body: { tx: "{{param.0}}" }
+        expect: { status: 200 }
+        observe:
+          action: "{{action}}"
+          params: ["{{param.0}}"]
+"#,
+        )
+        .unwrap();
+
+        let probe_formal = build_probe_formal_spec(&wallet_tla, None, &action_map).unwrap();
+        let search_roots = vec![wallet_tla.parent().unwrap().to_path_buf()];
+        let driver = ModelDriver::spawn(
+            probe_formal,
+            FormalDefaults::default(),
+            search_roots.clone(),
+            &action_map,
+            13,
+        )
+        .unwrap();
+
+        let covered = BTreeSet::new();
+        let mut saw_concurrent = false;
+        for _ in 0..8 {
+            let tr = driver.generate_trace(4, 1.0, &covered).unwrap();
+            let compiled = compile_candidate_trace(
+                &tr,
+                &action_map,
+                "explore-dry-test",
+                "DRY explore candidate",
+                None,
+                &search_roots,
+            )
+            .unwrap();
+            assert!(
+                compiled.yaml.contains("observe_defaults:"),
+                "missing observe_defaults:\n{}",
+                compiled.yaml
+            );
+            assert_eq!(
+                compiled
+                    .yaml
+                    .matches("probe.wallet_state.available")
+                    .count(),
+                1,
+                "available projection duplicated in explore YAML:\n{}",
+                compiled.yaml
+            );
+            let formal = compiled.spec.formal.as_ref().unwrap();
+            assert!(formal.initial.as_ref().unwrap().probes.is_empty());
+            assert!(formal.initial.as_ref().unwrap().state.is_empty());
+            for step in &compiled.spec.steps {
+                if matches!(step, Step::HttpConcurrent(_)) {
+                    saw_concurrent = true;
+                }
+                let obs = step.observe().expect("step observe");
+                assert!(
+                    obs.probes.is_empty(),
+                    "step '{}' duplicated probes",
+                    step.name()
+                );
+                assert!(
+                    obs.state.is_empty(),
+                    "step '{}' duplicated state",
+                    step.name()
+                );
+            }
+            if saw_concurrent {
+                break;
+            }
+        }
+        assert!(
+            saw_concurrent,
+            "expected at least one concurrent burst trace"
+        );
     }
 }

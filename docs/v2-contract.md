@@ -719,8 +719,9 @@ observations to a TLA+ specification checked directly in-process via
 | `limit` | `ConformOptions.limit` (`1..=1_000_000`) — max candidate spec states per observation | `100_000` |
 | `constraints` | `ConformOptions.constraints` — enforce `CONSTRAINT` / `ACTION_CONSTRAINT` from `.cfg` | `true` |
 | `mode` | `strict` (default: mismatch/invariant fails the run) or `advisory` (report only) | `strict` |
-| `probes` | Named reusable read-only probes (`sql` / `http` / `redis`) executed when referenced by `observe` | `{}` |
-| `initial` | Optional `ObserveSpec` captured before step 1 (after fixtures/redis seed) | `None` |
+| `probes` | Named reusable read-only probes (`sql` / `http` / `redis` / `exec` / `dynamodb` / `sqs`) executed when referenced by `observe` | `{}` |
+| `observe_defaults` | Optional default `{ probes, state }` inherited by `formal.initial` and every `steps[*].observe` with field-level merge/override | `None` |
+| `initial` | Optional `ObserveSpec` captured before step 1 (after fixtures/redis seed); may be `{}` when `observe_defaults.state` is non-empty | `None` |
 
 `ConformOptions.behavior` is always enabled (`true`) so every conforming run (or
 invariant counterexample) yields a concrete `Vec<everystate::conform::BehaviorStep>`
@@ -770,6 +771,52 @@ Projection rules:
       device UUID or DB status to a TLA+ model value like `"a"` or `"NONE"`).
     - `divide_by`: `Option<i64>` (optional integer divisor for scaling real cent
       amounts into abstract TLA+ integer units).
+- **Reusable Observation Defaults (`formal.observe_defaults`):** To avoid
+  repeating `probes:` and `state:` on `formal.initial` and every step's
+  `observe:`, declare `observe_defaults: { probes: [...], state: { ... } }` once
+  under `formal:`:
+  ```yaml
+  formal:
+    spec: WalletLedger.tla
+    probes:
+      wallet_state:
+        type: http
+        service: wallet
+        method: GET
+        path: /state
+    observe_defaults:
+      probes: [wallet_state]
+      state:
+        available: { from: probe.wallet_state.available, as: int }
+        status: { t1: { from: probe.wallet_state.status.t1 }, "...": 0 }
+        debits: { t1: { from: probe.wallet_state.debits.t1, as: int }, "...": 0 }
+        refunds: { t1: { from: probe.wallet_state.refunds.t1, as: int }, "...": 0 }
+    initial: {}
+  steps:
+    - type: http
+      name: open-t1
+      ...
+      observe: { action: OpenAndDebit, params: [t1] }
+  ```
+  Resolution rules (`ObserveSpec::resolve_with_defaults`):
+  - **`probes`**: order-preserving deduplicated union (`observe_defaults.probes`
+    followed by any additional probes declared in `observe.probes`).
+  - **`state`**: recursive JSON-object merge — when both default and override
+    entries are plain nested maps (not projection descriptors `{ from: ... }`),
+    they merge key-by-key so a step can override a single nested key (e.g.
+    `status.t1`) while keeping the rest intact; when the override leaf is a
+    projection descriptor (`{ from: ... }`), scalar, or array, it replaces the
+    corresponding leaf from `observe_defaults.state`.
+  - **Validation**: `observe_defaults.probes` are validated against
+    `formal.probes`, and `observe_defaults.state` follows the same rules as
+    `ObserveSpec.state`. `formal.initial: {}` and `observe: {}` are accepted
+    when the resolved `ObserveSpec` has a non-empty `state` (or `action`), and
+    remain rejected when no effective `state` or `action` is present.
+  - **Synthesis & Exploration**: When `action_map.yaml` declares
+    `formal.observe_defaults`, `anabasis synthesize` and `anabasis explore`
+    preserve `observe_defaults` and compact redundant `probes`/`state` entries
+    from `formal.initial` and generated steps while preserving exact resolved
+    semantics.
 - **Real-spec example (`CashOut.tla`):** `Txs = {t1, t2, t3}`, `available`
   projected from `AccountWallet.available`, `status` projected as
   `{"t1": <Transaction.status>, "...": 0}`, `debits` projected as
