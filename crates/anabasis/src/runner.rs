@@ -125,6 +125,9 @@ pub struct RunResult {
     /// Formal conformance summary when `spec.formal` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formal: Option<FormalSummary>,
+    /// Path to generated `replay.html` inside `evidence_dir` (omitted if generation failed or skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PathBuf>,
     /// Full redacted formal conformance report (internal; written to `formal.json`).
     #[serde(skip_serializing)]
     pub formal_report: Option<FormalReport>,
@@ -359,6 +362,7 @@ pub fn execute(
             proofs,
             forged_ip: spec.requires.forge_origin_ip,
             formal: formal_summary,
+            replay: None,
             formal_report,
             observations,
             secrets: secrets.clone(),
@@ -3014,20 +3018,16 @@ pub fn run_level1_with_spec_dir(
     skip_formal: bool,
 ) -> Result<RunResult> {
     let evidence_dir = match out_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => {
-            let millis = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            config_dir
-                .join(&config.workdir)
-                .join("evidence")
-                .join(format!("{}-{millis}-{}", spec.id, std::process::id()))
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create evidence dir {}", dir.display()))?;
+            dir.to_path_buf()
         }
+        None => crate::lifecycle::create_unique_dir(
+            &config_dir.join(&config.workdir).join("evidence"),
+            &format!("run-{}-{}", crate::lifecycle::utc_timestamp(), spec.id),
+        )?,
     };
-    std::fs::create_dir_all(&evidence_dir)
-        .with_context(|| format!("failed to create evidence dir {}", evidence_dir.display()))?;
 
     let required_services = infer_required_services(spec, config);
     let database_url = config
@@ -3269,6 +3269,7 @@ pub(crate) fn early_inconclusive_stage(
         proofs: BTreeMap::new(),
         forged_ip: spec.requires.forge_origin_ip,
         formal: None,
+        replay: None,
         formal_report: None,
         observations: Vec::new(),
         secrets: Vec::new(),

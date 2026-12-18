@@ -156,16 +156,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             out,
             no_formal,
         } => {
-            let config_path = cli.config.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
-            let config = ProjectConfig::load(&config_path)?;
-            let config_dir = config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf();
-
-            let workbench =
-                Workbench::from_config(config, config_dir, cli.workdir, cli.repo, cli.slots)?;
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
 
             if let Some(sha_ref) = &sha
                 && workbench.repo.is_none()
@@ -177,11 +168,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
 
             let spec = ReproductionSpec::load(&spec_path)?;
             spec.validate_against_config(&workbench.config)?;
-
-            let spec_dir = spec_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+            let spec_dir = spec_parent_dir(&spec_path);
 
             let result = workbench.run_once(
                 &spec,
@@ -198,11 +185,71 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             println!("{rendered}");
             Ok(result.outcome.exit_code())
         }
-        Command::Pair { .. } => {
-            bail!("'anabasis pair' is not yet implemented (scheduled for Slice 5)")
+        Command::Pair {
+            spec: spec_path,
+            before,
+            after,
+            source,
+        } => {
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            if workbench.repo.is_none() {
+                bail!("'anabasis pair' requires Level 2 configuration with 'repo' (or --repo)");
+            }
+
+            let spec = ReproductionSpec::load(&spec_path)?;
+            spec.validate_against_config(&workbench.config)?;
+            let spec_dir = spec_parent_dir(&spec_path);
+
+            let output = crate::pair::run_pair(
+                &workbench,
+                &spec,
+                &before,
+                &after,
+                source.as_deref(),
+                Some(spec_dir),
+            )?;
+            let card = crate::pair::render_card(&spec, &output);
+            eprint!("{card}");
+            let rendered = serde_json::to_string_pretty(&output)
+                .context("failed to serialize pair result JSON")?;
+            println!("{rendered}");
+            Ok(output.verdict.exit_code())
         }
-        Command::Mutant { .. } => {
-            bail!("'anabasis mutant' is not yet implemented (scheduled for Slice 5)")
+        Command::Mutant {
+            spec: spec_path,
+            mutant: patch_path,
+            sha,
+        } => {
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            let repo = workbench.repo.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "'anabasis mutant' requires Level 2 configuration with 'repo' (or --repo)"
+                )
+            })?;
+
+            let spec = ReproductionSpec::load(&spec_path)?;
+            spec.validate_against_config(&workbench.config)?;
+            // Strict patch validation runs BEFORE touching any slot or worktree (exit 3 on refusal).
+            let validated_patch = crate::mutant::read_and_validate_patch(
+                &patch_path,
+                &repo,
+                &workbench.config.mutant,
+            )?;
+            let spec_dir = spec_parent_dir(&spec_path);
+
+            let output = crate::mutant::run_mutant(
+                &workbench,
+                &spec,
+                sha.as_deref(),
+                validated_patch,
+                Some(spec_dir),
+            )?;
+            let card = crate::mutant::render_card(&spec, &output);
+            eprint!("{card}");
+            let rendered = serde_json::to_string_pretty(&output)
+                .context("failed to serialize mutant result JSON")?;
+            println!("{rendered}");
+            Ok(output.verdict.exit_code())
         }
         Command::Suite { parallel, .. } => {
             if parallel == 0 {
@@ -210,20 +257,23 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             }
             bail!("'anabasis suite' is not yet implemented (scheduled for Slice 6)")
         }
-        Command::Replay { .. } => {
-            bail!("'anabasis replay' is not yet implemented (scheduled for Slice 6)")
+        Command::Replay { evidence_dir } => {
+            let outputs = crate::replay::regenerate_replay(&evidence_dir)?;
+            let summary = serde_json::json!({
+                "evidence_dir": evidence_dir,
+                "index": outputs.index_path,
+                "html": outputs.html_path,
+                "markdown": outputs.markdown_path,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary)
+                    .context("failed to serialize replay output JSON")?
+            );
+            Ok(EXIT_OK)
         }
         Command::Down { slot } => {
-            let config_path = cli.config.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
-            let config = ProjectConfig::load(&config_path)?;
-            let config_dir = config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf();
-
-            let workbench =
-                Workbench::from_config(config, config_dir, cli.workdir, cli.repo, cli.slots)?;
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
 
             let lines = workbench.down_slots(slot)?;
             if lines.is_empty() {
@@ -236,6 +286,30 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             Ok(EXIT_OK)
         }
     }
+}
+
+fn load_workbench(
+    config_opt: Option<PathBuf>,
+    workdir: Option<PathBuf>,
+    repo: Option<PathBuf>,
+    slots: Option<u8>,
+) -> Result<Workbench> {
+    let config_path = config_opt.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
+    let config = ProjectConfig::load(&config_path)?;
+    let config_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    Workbench::from_config(config, config_dir, workdir, repo, slots)
+}
+
+fn spec_parent_dir(spec_path: &Path) -> &Path {
+    spec_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 #[cfg(test)]
