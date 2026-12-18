@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{DatabaseConfig, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig};
 use crate::env_guard;
+use crate::formal::{self, FormalReport, FormalStatus, ProjectionContext, VerdictEffect};
 use crate::json_match::{
     self, check_with, describe_with, extract_saves, interpolate, interpolate_conditions,
     interpolate_json, lookup,
@@ -35,11 +36,11 @@ use crate::redact::{
 };
 use crate::redis::{self, RedisEndpoint};
 use crate::spec::{
-    BasicAuth, BytesFormat, ComputeStep, Condition, FormalProbe, HmacAlgorithm, HttpConcurrentStep,
-    HttpMethod, HttpRequest, HttpStep, LogStep, MAX_BASE64_DECODED_BYTES, MAX_BODY_TEXT_BYTES,
-    MAX_HMAC_MESSAGE_BYTES, MultipartPart, ObserveSpec, RawExpect, RedisStep, RedisWriteStep,
-    ReproductionSpec, Role, SaveSpec, SleepStep, SqlStep, SqlWriteStep, SriAlgorithm, StatusExpect,
-    Step, WaitUntilStep,
+    BasicAuth, BytesFormat, ComputeStep, Condition, FormalMode, FormalProbe, HmacAlgorithm,
+    HttpConcurrentStep, HttpMethod, HttpRequest, HttpStep, LogStep, MAX_BASE64_DECODED_BYTES,
+    MAX_BODY_TEXT_BYTES, MAX_HMAC_MESSAGE_BYTES, MultipartPart, ObserveSpec, RawExpect, RedisStep,
+    RedisWriteStep, ReproductionSpec, Role, SaveSpec, SleepStep, SqlStep, SqlWriteStep,
+    SriAlgorithm, StatusExpect, Step, WaitUntilStep,
 };
 
 /// Maximum HTTP response payload accepted (20 MiB).
@@ -96,6 +97,18 @@ pub struct CapturedObservation {
     pub vars: BTreeMap<String, String>,
 }
 
+/// Compact formal conformance summary included in `anabasis run` JSON output.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FormalSummary {
+    pub status: FormalStatus,
+    pub mode: FormalMode,
+    pub matched: usize,
+    pub observations: usize,
+    pub covered_actions: usize,
+    pub total_actions: usize,
+    pub report_path: PathBuf,
+}
+
 /// Complete redacted output of one reproduction run.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunResult {
@@ -109,6 +122,12 @@ pub struct RunResult {
     /// Proof steps that matched: step name -> redacted detail.
     pub proofs: BTreeMap<String, String>,
     pub forged_ip: bool,
+    /// Formal conformance summary when `spec.formal` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal: Option<FormalSummary>,
+    /// Full redacted formal conformance report (internal; written to `formal.json`).
+    #[serde(skip_serializing)]
+    pub formal_report: Option<FormalReport>,
     /// Captured formal observations for downstream `formal.rs` checking.
     #[serde(skip_serializing)]
     pub observations: Vec<CapturedObservation>,
@@ -152,6 +171,8 @@ pub struct RunTarget {
     pub root_dir: PathBuf,
     /// Fallback configuration directory for relative files.
     pub config_dir: PathBuf,
+    /// Directory containing the reproduction YAML file (added to formal search roots).
+    pub spec_dir: Option<PathBuf>,
     /// Active services mapped by declared service name.
     pub services: BTreeMap<String, ResolvedService>,
     /// Optional Postgres connection URL / libpq DSN.
@@ -276,24 +297,164 @@ pub fn execute(
         &mut observations,
         &mut secrets,
     )
-    .map(|(outcome, summary)| RunResult {
-        spec_id: spec.id.clone(),
-        outcome,
-        summary: append_forged_ip_notice(spec, summary),
-        evidence_dir: evidence_dir.to_path_buf(),
-        steps_dir: evidence_dir.to_path_buf(),
-        steps_file,
-        duration_ms: started.elapsed().as_millis(),
-        proofs,
-        forged_ip: spec.requires.forge_origin_ip,
-        observations,
-        secrets: secrets.clone(),
+    .and_then(|(mut outcome, mut summary)| {
+        let mut formal_summary = None;
+        let mut formal_report = None;
+
+        if !target.skip_formal
+            && let Some(formal_spec) = &spec.formal
+            && (outcome == Outcome::Pass || !observations.is_empty())
+        {
+            let report = evaluate_formal_observations(formal_spec, config, target, &observations);
+            let formal_path = evidence_dir.join("formal.json");
+            formal::write_formal_report(&formal_path, &report, &secrets)?;
+            let redacted_report = report.redacted(&secrets);
+
+            if outcome == Outcome::Pass {
+                match redacted_report.verdict_effect() {
+                    VerdictEffect::Pass | VerdictEffect::Advisory => {
+                        if summary.is_empty() {
+                            summary = format!("formal: {}", redacted_report.message);
+                        }
+                    }
+                    VerdictEffect::Fail => {
+                        outcome = Outcome::Fail;
+                        summary = format!(
+                            "formal {}: {}",
+                            formal_status_label(redacted_report.status),
+                            redacted_report.message
+                        );
+                    }
+                    VerdictEffect::Inconclusive => {
+                        outcome = Outcome::Inconclusive;
+                        summary = format!(
+                            "formal {}: {}",
+                            formal_status_label(redacted_report.status),
+                            redacted_report.message
+                        );
+                    }
+                }
+            }
+
+            formal_summary = Some(FormalSummary {
+                status: redacted_report.status,
+                mode: redacted_report.mode,
+                matched: redacted_report.matched,
+                observations: redacted_report.observations,
+                covered_actions: redacted_report.covered_actions.len(),
+                total_actions: redacted_report.declared_actions.len(),
+                report_path: formal_path,
+            });
+            formal_report = Some(redacted_report);
+        }
+
+        Ok(RunResult {
+            spec_id: spec.id.clone(),
+            outcome,
+            summary: append_forged_ip_notice(spec, summary),
+            evidence_dir: evidence_dir.to_path_buf(),
+            steps_dir: evidence_dir.to_path_buf(),
+            steps_file,
+            duration_ms: started.elapsed().as_millis(),
+            proofs,
+            forged_ip: spec.requires.forge_origin_ip,
+            formal: formal_summary,
+            formal_report,
+            observations,
+            secrets: secrets.clone(),
+        })
     });
 
     // Always rewrite steps.jsonl atomically with every secret gathered during the run
     // (including error paths), preserving the original error if one occurred.
     let result = writer.finish_with(run_res, &secrets)?;
     Ok(result.finalize_redacted(&secrets))
+}
+
+fn formal_status_label(status: FormalStatus) -> &'static str {
+    match status {
+        FormalStatus::Conforms => "conforms",
+        FormalStatus::Mismatch => "mismatch",
+        FormalStatus::Invariant => "invariant",
+        FormalStatus::Limit => "limit",
+        FormalStatus::TraceError => "trace-error",
+        FormalStatus::Assumption => "assumption",
+        FormalStatus::Error => "error",
+    }
+}
+
+fn build_formal_search_roots(target: &RunTarget) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: &Path| {
+        if !p.as_os_str().is_empty() && !roots.iter().any(|existing| existing == p) {
+            roots.push(p.to_path_buf());
+        }
+    };
+    push_unique(&target.root_dir);
+    push_unique(&target.config_dir);
+    if let Some(spec_dir) = &target.spec_dir {
+        push_unique(spec_dir);
+    }
+    roots
+}
+
+fn evaluate_formal_observations(
+    formal_spec: &crate::spec::FormalSpec,
+    config: &ProjectConfig,
+    target: &RunTarget,
+    observations: &[CapturedObservation],
+) -> FormalReport {
+    let mut projected = Vec::with_capacity(observations.len());
+    for cap in observations {
+        let step_output = if cap.step_index == 0 && cap.step_output.is_null() {
+            None
+        } else {
+            Some(&cap.step_output)
+        };
+        let ctx = ProjectionContext {
+            step_output,
+            probe_outputs: &cap.probe_outputs,
+            vars: &cap.vars,
+            step_index: (cap.step_index > 0).then_some(cap.step_index),
+            step_name: Some(cap.step_name.as_str()),
+        };
+        match formal::project_observation(&cap.observe, &ctx) {
+            Ok(obs) => projected.push(obs),
+            Err(e) => {
+                let status = FormalStatus::TraceError;
+                return FormalReport {
+                    spec_path: formal_spec.spec.clone(),
+                    cfg_path: formal_spec.cfg.clone(),
+                    mode: formal_spec.mode,
+                    status,
+                    verdict_effect: formal::verdict_effect_for(formal_spec.mode, status),
+                    message: format!(
+                        "observation projection failed at step '{}' (#{}): {e:#}",
+                        cap.step_name, cap.step_index
+                    ),
+                    observations: observations.len(),
+                    matched: projected.len(),
+                    candidates: 0,
+                    declared_actions: Vec::new(),
+                    covered_actions: Vec::new(),
+                    behavior: Vec::new(),
+                    diagnostics: None,
+                    trace_jsonl: projected
+                        .iter()
+                        .filter_map(|p| p.to_jsonl_line().ok())
+                        .collect(),
+                };
+            }
+        }
+    }
+
+    let search_roots = build_formal_search_roots(target);
+    match formal::check_formal_trace(formal_spec, &config.formal, &search_roots, &projected) {
+        Ok(report) => report,
+        Err(load_err) => {
+            FormalReport::from_load_error(&formal_spec.spec, formal_spec.mode, &load_err)
+        }
+    }
 }
 
 fn run_steps(
@@ -2840,6 +3001,18 @@ pub fn run_level1(
     out_dir: Option<&Path>,
     skip_formal: bool,
 ) -> Result<RunResult> {
+    run_level1_with_spec_dir(spec, config, config_dir, None, out_dir, skip_formal)
+}
+
+/// Like [`run_level1`], also passing the spec YAML directory for `formal:` search roots.
+pub fn run_level1_with_spec_dir(
+    spec: &ReproductionSpec,
+    config: &ProjectConfig,
+    config_dir: &Path,
+    spec_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    skip_formal: bool,
+) -> Result<RunResult> {
     let evidence_dir = match out_dir {
         Some(dir) => dir.to_path_buf(),
         None => {
@@ -3037,6 +3210,7 @@ pub fn run_level1(
     let target = RunTarget {
         root_dir: config_dir.to_path_buf(),
         config_dir: config_dir.to_path_buf(),
+        spec_dir: spec_dir.map(Path::to_path_buf),
         services: resolved_services,
         database_url,
         redis: redis_endpoint,
@@ -3056,6 +3230,15 @@ pub fn run_level1(
 }
 
 fn early_inconclusive(spec: &ReproductionSpec, evidence_dir: &Path, reason: String) -> RunResult {
+    early_inconclusive_stage(spec, evidence_dir, "level 1 startup", reason)
+}
+
+pub(crate) fn early_inconclusive_stage(
+    spec: &ReproductionSpec,
+    evidence_dir: &Path,
+    stage: &str,
+    reason: String,
+) -> RunResult {
     let steps_file = evidence_dir.join("steps.jsonl");
     if let Ok(mut writer) = EvidenceWriter::create(&steps_file) {
         let _ = write_evidence(
@@ -3063,7 +3246,7 @@ fn early_inconclusive(spec: &ReproductionSpec, evidence_dir: &Path, reason: Stri
             &EvidenceLine {
                 step: 0,
                 kind: "lifecycle",
-                name: "level 1 startup",
+                name: stage,
                 role: Role::Setup,
                 sent: Value::Null,
                 received: Value::Null,
@@ -3085,13 +3268,18 @@ fn early_inconclusive(spec: &ReproductionSpec, evidence_dir: &Path, reason: Stri
         duration_ms: 0,
         proofs: BTreeMap::new(),
         forged_ip: spec.requires.forge_origin_ip,
+        formal: None,
+        formal_report: None,
         observations: Vec::new(),
         secrets: Vec::new(),
     }
     .redacted()
 }
 
-fn infer_required_services(spec: &ReproductionSpec, config: &ProjectConfig) -> Vec<String> {
+pub(crate) fn infer_required_services(
+    spec: &ReproductionSpec,
+    config: &ProjectConfig,
+) -> Vec<String> {
     if !spec.requires.services.is_empty() {
         return spec.requires.services.clone();
     }
@@ -3368,7 +3556,7 @@ fn start_managed_service(
     })
 }
 
-fn wait_for_healthcheck(
+pub(crate) fn wait_for_healthcheck(
     base_url: &str,
     hc: &crate::config::HealthcheckConfig,
     mut child: Option<&mut Child>,
@@ -3424,7 +3612,7 @@ fn wait_for_tcp_port(port: u16, timeout: Duration, child: &mut Child) -> Result<
     }
 }
 
-fn build_shell_command(command: &str, prefer_exec: bool) -> Command {
+pub(crate) fn build_shell_command(command: &str, prefer_exec: bool) -> Command {
     #[cfg(unix)]
     {
         let mut cmd = Command::new("sh");
@@ -3461,7 +3649,7 @@ fn can_prepend_exec(command: &str) -> bool {
         && !trimmed.contains("$(")
 }
 
-fn run_shell_command(
+pub(crate) fn run_shell_command(
     command: &str,
     cwd: &Path,
     extra_env: &BTreeMap<String, String>,
@@ -3564,6 +3752,7 @@ mod tests {
         RunTarget {
             root_dir: root.to_path_buf(),
             config_dir: root.to_path_buf(),
+            spec_dir: None,
             services: BTreeMap::from([(
                 "api".to_string(),
                 ResolvedService {
@@ -3917,6 +4106,7 @@ personas:
         let target = RunTarget {
             root_dir: dir.path().to_path_buf(),
             config_dir: dir.path().to_path_buf(),
+            spec_dir: None,
             services: BTreeMap::from([
                 (
                     "auth".into(),
@@ -4020,6 +4210,21 @@ steps:
             json_http_resp("200 OK", r#"{"available": 4}"#),
         ]);
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Spec.tla"),
+            concat!(
+                "---- MODULE Spec ----\n",
+                "EXTENDS Integers\n",
+                "VARIABLE available\n",
+                "Init == available = 5\n",
+                "Open(t) == t = \"t1\" /\\ available = 5 /\\ available' = 4\n",
+                "Next == Open(\"t1\")\n",
+                "Spec == Init /\\ [][Next]_available\n",
+                "====\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Spec.cfg"), "SPECIFICATION Spec\n").unwrap();
         let cfg = minimal_config(port);
         let target = minimal_target(port, dir.path());
 
