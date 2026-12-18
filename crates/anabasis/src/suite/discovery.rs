@@ -1,0 +1,312 @@
+//! Discovery, tag filtering, listing, and total pre-validation for `anabasis suite`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::ProjectConfig;
+use crate::lifecycle::Workbench;
+use crate::redact;
+use crate::spec::ReproductionSpec;
+
+use super::SuiteOptions;
+use super::report::md_prose;
+
+/// One discovered and pre-validated reproduction spec ready to run in a suite.
+#[derive(Debug, Clone)]
+pub struct LoadedSpec {
+    pub id: String,
+    pub file: PathBuf,
+    pub spec: ReproductionSpec,
+}
+
+/// One valid spec entry emitted by `anabasis suite --list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteListEntry {
+    pub id: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub file: PathBuf,
+    pub has_formal: bool,
+}
+
+/// JSON output emitted by `anabasis suite --list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteListOutput {
+    pub dir: PathBuf,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags_filter: Vec<String>,
+    pub specs: Vec<SuiteListEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_subdirs: Vec<PathBuf>,
+}
+
+impl SuiteListOutput {
+    /// Renders a concise human-readable Markdown table of matched specs.
+    pub fn render_table(&self) -> String {
+        let mut out = String::from("| ID | Title | Tags | Formal |\n| --- | --- | --- | --- |\n");
+        for spec in &self.specs {
+            let tags_cell = if spec.tags.is_empty() {
+                "—".to_string()
+            } else {
+                spec.tags.join(", ")
+            };
+            let formal_cell = if spec.has_formal { "yes" } else { "no" };
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} |\n",
+                spec.id,
+                md_prose(&spec.title, 120),
+                md_prose(&tags_cell, 80),
+                formal_cell,
+            ));
+        }
+        out
+    }
+}
+
+/// Filters pre-validated suite specs by `tags` (OR semantics: matches if spec carries
+/// any requested tag). Rejects invalid tag syntax or empty match set (exit `3`).
+pub fn filter_specs_by_tags(specs: Vec<LoadedSpec>, tags: &[String]) -> Result<Vec<LoadedSpec>> {
+    if tags.is_empty() {
+        return Ok(specs);
+    }
+    for tag in tags {
+        if !crate::spec::is_valid_tag(tag) {
+            bail!("--tag '{tag}': invalid tag (must match ^[a-z0-9][a-z0-9_-]{{0,63}}$)");
+        }
+    }
+    let filtered: Vec<LoadedSpec> = specs
+        .into_iter()
+        .filter(|loaded| loaded.spec.tags.iter().any(|t| tags.contains(t)))
+        .collect();
+    if filtered.is_empty() {
+        bail!(
+            "no reproduction specs matched --tag filter [{}]",
+            tags.join(", ")
+        );
+    }
+    Ok(filtered)
+}
+
+/// Discovers, validates, and optionally tag-filters specs in `dir` without executing anything.
+pub fn list_suite_specs(
+    workbench: &Workbench,
+    dir: &Path,
+    tags: &[String],
+) -> Result<SuiteListOutput> {
+    let (all_specs, skipped_subdirs) = discover_and_validate_specs(dir, &workbench.config)?;
+    let matched = filter_specs_by_tags(all_specs, tags)?;
+    let specs: Vec<SuiteListEntry> = matched
+        .into_iter()
+        .map(|item| SuiteListEntry {
+            id: redact::text(&item.id, &[]),
+            title: redact::text(&item.spec.title, &[]),
+            tags: item.spec.tags,
+            file: item.file,
+            has_formal: item.spec.formal.is_some(),
+        })
+        .collect();
+    Ok(SuiteListOutput {
+        dir: dir.to_path_buf(),
+        total: specs.len(),
+        tags_filter: tags.to_vec(),
+        specs,
+        skipped_subdirs,
+    })
+}
+
+/// Discovers and validates **every** `*.yaml` reproduction spec in `dir` (non-recursive,
+/// sorted alphabetically by filename) before running anything.
+///
+/// Refuses the entire suite if:
+/// - `dir` does not exist or is not a directory;
+/// - `dir` contains no `*.yaml` files;
+/// - any `.yml` file exists in `dir`;
+/// - any broken symlink or symlink pointing outside `dir` exists in `dir`;
+/// - any `*.yaml` entry is not a regular file;
+/// - any spec fails parsing or `validate_against_config`;
+/// - two specs declare the same `id`.
+pub fn discover_and_validate_specs(
+    dir: &Path,
+    config: &ProjectConfig,
+) -> Result<(Vec<LoadedSpec>, Vec<PathBuf>)> {
+    let dir_meta = std::fs::metadata(dir)
+        .with_context(|| format!("suite directory '{}' is not accessible", dir.display()))?;
+    if !dir_meta.is_dir() {
+        bail!("suite path '{}' is not a directory", dir.display());
+    }
+    let dir_canon = dir
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize suite directory '{}'", dir.display()))?;
+
+    let entries = sorted_dir_entries(dir)?;
+    let mut errors = Vec::new();
+    let mut yaml_files = Vec::new();
+    let mut skipped_subdirs = Vec::new();
+
+    for path in entries {
+        let sym_meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}: cannot inspect entry ({e})", path.display()));
+                continue;
+            }
+        };
+
+        if sym_meta.file_type().is_symlink() {
+            match path.canonicalize() {
+                Err(_) => {
+                    errors.push(format!(
+                        "{}: broken symlink in suite directory",
+                        path.display()
+                    ));
+                    continue;
+                }
+                Ok(real) if !real.starts_with(&dir_canon) => {
+                    errors.push(format!(
+                        "{}: symlink points outside suite directory",
+                        path.display()
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
+
+        let ext = path.extension().and_then(|x| x.to_str());
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("yml")) {
+            errors.push(format!(
+                "{}: extension must be .yaml (found .{})",
+                path.display(),
+                ext.unwrap_or("yml")
+            ));
+            continue;
+        }
+
+        if ext == Some("yaml") {
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    errors.push(format!("{}: unreadable spec file ({e})", path.display()));
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                errors.push(format!(
+                    "{}: is not a readable regular file",
+                    path.display()
+                ));
+                continue;
+            }
+            yaml_files.push(path);
+            continue;
+        }
+
+        // Detect direct subdirectories that contain `*.yaml` specs so the report can warn
+        // the reader that they were skipped (suite is non-recursive).
+        if !sym_meta.file_type().is_symlink() && sym_meta.is_dir() {
+            match subdir_has_yaml(&path) {
+                Ok(true) => skipped_subdirs.push(path),
+                Ok(false) => {}
+                Err(e) => {
+                    errors.push(format!(
+                        "{}: failed to inspect subdirectory ({e:#})",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if yaml_files.is_empty() && errors.is_empty() {
+        bail!(
+            "no reproduction specs (*.yaml) found in '{}'",
+            dir.display()
+        );
+    }
+
+    let mut by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut loaded = Vec::with_capacity(yaml_files.len());
+    for file in yaml_files {
+        match ReproductionSpec::load(&file)
+            .and_then(|spec| spec.validate_against_config(config).map(|()| spec))
+        {
+            Ok(spec) => {
+                if let Some(prev) = by_id.insert(spec.id.clone(), file.clone()) {
+                    errors.push(format!(
+                        "duplicate spec id '{}' in {} and {}",
+                        spec.id,
+                        prev.display(),
+                        file.display()
+                    ));
+                } else {
+                    loaded.push(LoadedSpec {
+                        id: spec.id.clone(),
+                        file,
+                        spec,
+                    });
+                }
+            }
+            Err(err) => {
+                errors.push(format!("{}: {err:#}", file.display()));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("suite refused before execution:\n- {}", errors.join("\n- "));
+    }
+
+    Ok((loaded, skipped_subdirs))
+}
+
+fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let ctx = || format!("failed to read directory '{}'", dir.display());
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(ctx)? {
+        paths.push(entry.with_context(ctx)?.path());
+    }
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(paths)
+}
+
+fn subdir_has_yaml(subdir: &Path) -> Result<bool> {
+    for entry in sorted_dir_entries(subdir)? {
+        if entry.extension().is_some_and(|e| e == "yaml") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Validates `--parallel` and `--sha` against the [`Workbench`] configuration before running.
+pub fn validate_suite_params(workbench: &Workbench, opts: &SuiteOptions<'_>) -> Result<()> {
+    if opts.parallel == 0 {
+        bail!("--parallel must be at least 1");
+    }
+    if let Some(sha_ref) = opts.sha
+        && workbench.repo.is_none()
+    {
+        bail!(
+            "'anabasis suite --sha {sha_ref}' requires Level 2 configuration with 'repo' (or --repo)"
+        );
+    }
+    if opts.parallel > 1 && workbench.config.slots.is_none() && workbench.config.lifecycle.is_none()
+    {
+        bail!(
+            "--parallel {} requires Level 2 configuration with 'slots' or 'lifecycle' configured (Level 1 runs sequentially with --parallel 1)",
+            opts.parallel
+        );
+    }
+    if opts.parallel > workbench.slots {
+        bail!(
+            "--parallel ({}) cannot exceed available slots ({}); pass --slots or increase slots.default",
+            opts.parallel,
+            workbench.slots
+        );
+    }
+    Ok(())
+}
