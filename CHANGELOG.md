@@ -7,6 +7,37 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+## 2.0.0 - 2026-12-17
+
+### Anabasis v2: Declarative Black-Box Verification & TLA+ Trace Conformance Harness
+
+> Breaking major release replacing the v1 TypeScript/Prisma static extractor with a language-agnostic declarative E2E and TLA+ trace conformance harness. Anabasis v1.x remains archived at git tag `v1.2.0` and branch `legacy/v1`.
+
+**Added**
+
+- **CLI & Contract (`docs/v2-contract.md`):** Unified `anabasis` v2 CLI (`init`, `validate`, `run`, `pair`, `mutant`, `suite`, `replay`, `down`) with strict `deny_unknown_fields` parsing for `anabasis.yaml` and data-only YAML reproduction specs, plus consistent exit codes (`0` pass/valid, `1` failure, `2` inconclusive/env error, `3` invalid input/config/refused).
+- **Core Verification Engine (`redact`, `json_match`, `env_guard`, `redis`, `provider`, `runner`):**
+  - Declarative step execution across `http`, `http_concurrent` (barrier-synchronized), `sql` (`READ ONLY`), `sql_write`, `redis` (`key`, `keys`, BullMQ `queue`), `redis_write` (`set`, `hset`, `delete`, `delete_pattern`), `compute` (`hmac`, `totp`, `basic`), `log`, `sleep`, and `wait_until`.
+  - Loopback-only fake provider orchestration, persona authentication (`http_login`, `static_header`, `bearer`, `basic`, `script`), `dead_proxy` and `env_guard` isolation, and single-exit secret redaction (`steps.jsonl` final rewrite, JWT scrubbing, `no_truncation_outside_redact` invariant).
+- **Level 1 & Level 2 Lifecycle (`lifecycle`):** Plug-and-play local URL/process execution (`start` + `port` + `healthcheck` + `reset`) alongside full Level 2 git worktrees, `flock`-locked concurrent slots with deterministic port offsets, lifecycle hooks (`prepare`, `build`, `template`, `up`, `down`, `reset`, `teardown`), and Postgres template DB cloning with an unprivileged SQL role (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`).
+- **In-Process TLA+ Conformance & Model Coverage (`formal`, `anabasis-everystate`):**
+  - Direct `everystate::conform` bridge (zero JVM) supporting `.tla`/`.cfg`/inline overrides, read-only `probes` (`sql`/`http`/`redis`), partial JSON state projections (`"..."` / `REST_KEY`), `strict` and `advisory` modes, and concrete `BehaviorStep` witnesses.
+  - Suite-level TLA+ action coverage (`formal_coverage`) reporting `covered_actions`, `uncovered_actions`, and minimal `Init -> ... -> UncoveredAction` witnesses.
+- **Regression & Mutation Proofs (`pair`, `mutant`):**
+  - `anabasis pair`: 2× before / 2× after commit verification with verdict matrix (`Valid`, `DoesNotFailBefore`, `DoesNotPassAfter`, `Flaky`, `Inconclusive`) and `card.md`.
+  - `anabasis mutant`: Strict git diff + `git apply` double-check against `MutantPolicy`, isolated mutant worktree execution (`allow_create: false`), and kills on either concrete assertion failures or formal TLA+ conformance violations.
+- **Parallel Suite & Dual-Track Offline Replays (`suite`, `replay`):**
+  - Folder validation, retry-once policy, parallel multi-slot scheduling, budget timer, `suite.json`, `suite.md`, and failed replay collection.
+  - Self-contained CSP-locked `replay.html` and GitHub-safe `replay.md` (`<= 60,000` chars) displaying synchronized concrete steps and formal TLA+ trace tracks side by side.
+- **Examples, Live Integration CI & GitHub Action:**
+  - Zero-dependency Python 3 stdlib example (`examples/python-wallet/`) with `WalletLedger.tla` and 2 formal-checked specs, plus Level 2 reference template (`examples/moneria-api/anabasis.yaml`).
+  - Real Postgres 18 + Redis 7 integration test (`crates/anabasis/tests/live_pg_redis.rs`) and CI `integration` job.
+  - Rewritten composite GitHub Action (`action.yml`) for `validate`, `run`, and `suite` with automatic `replay.html` / `replays/` artifact upload.
+
+**Changed**
+
+- Bumped workspace, `anabasis-everystate`, `anabasis`, and npm packages to `2.0.0`.
+
 ## 1.2.0 - 2026-12-08
 
 ### `anabasis tla` performance parity with upstream `everystate` 0.4.6

@@ -1,9 +1,5 @@
 name: Action
 
-# Verifies npm packaging from this commit while v2 is under construction.
-# Full GitHub Action end-to-end checks return in Slice 7 when action.yml is
-# updated for the v2 CLI.
-
 on:
   push:
     branches: [main]
@@ -17,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
+  action:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,19 +23,88 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: node npm/scripts/versions.mjs
       - run: cargo build --locked -p anabasis
-      # The release builds a static musl binary; this one is the runner's own
-      # build, put where pack.mjs looks for the linux-x64 binary.
-      - name: Pack and smoke-test the npm package from this build
+      # Pack the locally built binary into npm tarballs so `uses: ./` installs
+      # and tests this exact commit without touching the npm registry.
+      - id: pack
+        name: Pack local npm tarballs
         run: |
           version=$(node npm/scripts/versions.mjs)
           mkdir -p bins/x86_64-unknown-linux-musl
           cp target/debug/anabasis bins/x86_64-unknown-linux-musl/
           (cd bins/x86_64-unknown-linux-musl && sha256sum anabasis > anabasis.sha256)
           node npm/scripts/pack.mjs --binaries bins --out npm-dist --only linux-x64
-          mkdir -p "$RUNNER_TEMP/smoke"
-          cd "$RUNNER_TEMP/smoke"
-          npm init -y >/dev/null
-          npm install --no-audit --no-fund \
-            "$GITHUB_WORKSPACE/npm-dist/anabasis-$version.tgz" \
-            "$GITHUB_WORKSPACE/npm-dist/israelaraujo70-anabasis-linux-x64-$version.tgz"
-          [ "$(npx anabasis --version)" = "anabasis $version" ]
+          pkg="$GITHUB_WORKSPACE/npm-dist/anabasis-$version.tgz $GITHUB_WORKSPACE/npm-dist/israelaraujo70-anabasis-linux-x64-$version.tgz"
+          echo "package=$pkg" >> "$GITHUB_OUTPUT"
+
+      - id: validate
+        name: Action validate on examples/python-wallet
+        uses: ./
+        with:
+          command: validate
+          working-directory: examples/python-wallet
+          target: specs
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'false'
+
+      - name: Assert validate outputs
+        env:
+          EXIT_CODE: ${{ steps.validate.outputs.exit-code }}
+          OUTCOME: ${{ steps.validate.outputs.outcome }}
+          REPORT: ${{ steps.validate.outputs.report }}
+        run: |
+          [ "$EXIT_CODE" = "0" ] || { echo "expected exit-code 0, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "valid" ] || { echo "expected outcome valid, got $OUTCOME" >&2; exit 1; }
+          test -s "$REPORT"
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!r.valid || r.specs.length !== 2 || r.formal_models.length !== 2) process.exit(1);' "$REPORT"
+
+      - id: suite
+        name: Action suite on examples/python-wallet
+        uses: ./
+        with:
+          command: suite
+          working-directory: examples/python-wallet
+          target: specs
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'true'
+          artifact-name: python-wallet-suite-replays
+
+      - name: Assert suite outputs and generated reports
+        env:
+          EXIT_CODE: ${{ steps.suite.outputs.exit-code }}
+          OUTCOME: ${{ steps.suite.outputs.outcome }}
+          REPORT: ${{ steps.suite.outputs.report }}
+          OUT_DIR: ${{ steps.suite.outputs.out-dir }}
+        run: |
+          [ "$EXIT_CODE" = "0" ] || { echo "expected exit-code 0, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "pass" ] || { echo "expected outcome pass, got $OUTCOME" >&2; exit 1; }
+          test -f "$OUT_DIR/suite.json"
+          test -f "$OUT_DIR/suite.md"
+          test -f "$REPORT"
+          node -e '
+            const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            if (s.total !== 2 || s.passed !== 2 || s.failed !== 0) process.exit(1);
+            if (!Array.isArray(s.formal_coverage) || s.formal_coverage.length !== 1) process.exit(1);
+          ' "$OUT_DIR/suite.json"
+
+      - id: single_run
+        name: Action run on examples/python-wallet/specs/happy-path.yaml (tests replay upload)
+        uses: ./
+        with:
+          command: run
+          working-directory: examples/python-wallet
+          target: specs/happy-path.yaml
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'true'
+          artifact-name: python-wallet-single-replay
+
+      - name: Assert single run outputs and replay.html
+        env:
+          EXIT_CODE: ${{ steps.single_run.outputs.exit-code }}
+          OUTCOME: ${{ steps.single_run.outputs.outcome }}
+          OUT_DIR: ${{ steps.single_run.outputs.out-dir }}
+        run: |
+          [ "$EXIT_CODE" = "0" ] || { echo "expected exit-code 0, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "pass" ] || { echo "expected outcome pass, got $OUTCOME" >&2; exit 1; }
+          test -f "$OUT_DIR/replay.html"
+          test -f "$OUT_DIR/replay.md"
+          test -f "$OUT_DIR/formal.json"

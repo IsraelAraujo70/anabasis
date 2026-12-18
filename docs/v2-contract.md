@@ -756,6 +756,8 @@ Projection rules:
 ### 6.2 Subcommands
 
 ```text
+anabasis init [--dir <PATH>] [--level <1|2>] [--force]
+anabasis validate [TARGET] [--no-formal]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>]
@@ -764,6 +766,15 @@ anabasis replay <EVIDENCE_DIR>
 anabasis down [--slot <N>]
 ```
 
+- `init`: Creates a starter `anabasis.yaml` (Level 1 by default, or Level 2
+  skeleton with `--level 2`) and minimal example `specs/health.yaml` in `--dir`
+  (default `.`). Refuses to overwrite existing files without `--force` (exit `3`).
+  Prints a JSON summary to stdout.
+- `validate`: Validates `anabasis.yaml`, plus optional `TARGET` (a single
+  `*.yaml` spec file, or a directory validated with the full `suite` directory
+  rules), and (unless `--no-formal` is set) compiles/validates every referenced
+  `.tla`/`.cfg` model via `everystate` without starting any service. Prints a
+  JSON summary to stdout; exits `0` when valid or `3` when invalid.
 - `run`: Executes one clean run of `<SPEC>`. Prints JSON result (including
   `replay` path and `formal` summary) to stdout.
 - `pair`: Runs `<SPEC>` 2× on `--before` and 2× on `--after` from clean state.
@@ -798,12 +809,12 @@ anabasis down [--slot <N>]
 Every command uses one consistent exit code contract (including `clap` parse
 errors, which are mapped to `3` so they are never confused with `2`):
 
-| Exit Code | Meaning | `run` | `pair` | `mutant` | `suite` | `replay` / `down` |
+| Exit Code | Meaning | `run` | `pair` | `mutant` | `suite` | `init` / `validate` / `replay` / `down` |
 |---|---|---|---|---|---|---|
-| `0` | Success / Proven | `Pass` | `Valid` | `Kills` | All `Pass` | Completed |
+| `0` | Success / Proven | `Pass` | `Valid` | `Kills` | All `Pass` | Valid / Completed |
 | `1` | Behavior Failure | `Fail` | `DoesNotFailBefore`, `DoesNotPassAfter`, `Flaky` | `Survives`, `DoesNotPassClean`, `Flaky` | Any `Fail` or `Flaky` | — |
 | `2` | Inconclusive / Env Error | `Inconclusive` | `Inconclusive` | `Inconclusive` | No `Fail`/`Flaky`, but `Inconclusive` or `NotRun` | — |
-| `3` | Invalid Input / Config / Refused | CLI, config, or spec error | CLI, config, or spec error | CLI, config, spec, or refused patch | CLI, config, or invalid spec in dir | CLI, missing/invalid evidence dir, or config error |
+| `3` | Invalid Input / Config / Refused | CLI, config, or spec error | CLI, config, or spec error | CLI, config, spec, or refused patch | CLI, config, or invalid spec in dir | CLI, existing files without `--force`, invalid config/spec/TLA+ model, or invalid evidence dir |
 
 `--help` and `--version` exit with `0`.
 

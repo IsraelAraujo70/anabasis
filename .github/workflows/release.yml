@@ -278,7 +278,7 @@ jobs:
           cd "$RUNNER_TEMP/clean"
           help=$(npx anabasis --help)
           echo "$help"
-          for cmd in run pair mutant suite replay down; do
+          for cmd in init validate run pair mutant suite replay down; do
             echo "$help" | grep -E "^[[:space:]]+${cmd}([[:space:]]|\$)" >/dev/null || { echo "missing subcommand $cmd" >&2; exit 1; }
           done
           set +e

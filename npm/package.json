@@ -1,7 +1,7 @@
 {
   "name": "anabasis",
-  "version": "1.2.0",
-  "description": "Derives TLA+ models from a NestJS + Prisma backend and model-checks promises about it",
+  "version": "2.0.0",
+  "description": "Declarative black-box verification and TLA+ trace conformance harness for backend services",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -10,7 +10,7 @@
   },
   "homepage": "https://github.com/IsraelAraujo70/anabasis#readme",
   "bugs": "https://github.com/IsraelAraujo70/anabasis/issues",
-  "keywords": ["tla-plus", "model-checking", "formal-verification", "prisma", "nestjs"],
+  "keywords": ["tla-plus", "formal-verification", "conformance", "e2e-testing", "mutation-testing"],
   "type": "module",
   "bin": {
     "anabasis": "bin/anabasis.js"
@@ -20,10 +20,10 @@
     "node": ">=20"
   },
   "optionalDependencies": {
-    "@israelaraujo70/anabasis-darwin-arm64": "1.2.0",
-    "@israelaraujo70/anabasis-darwin-x64": "1.2.0",
-    "@israelaraujo70/anabasis-linux-arm64": "1.2.0",
-    "@israelaraujo70/anabasis-linux-x64": "1.2.0",
-    "@israelaraujo70/anabasis-win32-x64": "1.2.0"
+    "@israelaraujo70/anabasis-darwin-arm64": "2.0.0",
+    "@israelaraujo70/anabasis-darwin-x64": "2.0.0",
+    "@israelaraujo70/anabasis-linux-arm64": "2.0.0",
+    "@israelaraujo70/anabasis-linux-x64": "2.0.0",
+    "@israelaraujo70/anabasis-win32-x64": "2.0.0"
   }
 }

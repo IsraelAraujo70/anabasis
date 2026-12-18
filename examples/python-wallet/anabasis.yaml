@@ -1,0 +1,17 @@
+version: 2
+
+services:
+  wallet:
+    start: "python3 server.py"
+    port: 18090
+    healthcheck:
+      path: /health
+      status: 200
+      timeout_s: 15
+
+reset: "python3 server.py --reset"
+
+formal:
+  default_hidden: 2
+  default_stutter: true
+  default_limit: 50000
