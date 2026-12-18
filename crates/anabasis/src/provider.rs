@@ -1,0 +1,783 @@
+//! Local loopback-only fake provider process manager.
+//!
+//! Resolves provider scripts strictly inside `ProvidersConfig.search_paths`
+//! (rejecting `..`, path escapes, and symlinks pointing outside allowed roots),
+//! allocates deterministic loopback ports from `port_base`, spawns children
+//! with a sanitized environment + dead proxy, waits for TCP readiness on
+//! `127.0.0.1:<port>`, and tears down every child on [`Drop`].
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{EnvGuardConfig, ProvidersConfig};
+use crate::env_guard;
+use crate::spec::FakeProvider;
+
+/// Maximum time to wait for a fake provider to start listening on its port.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Metadata for one running fake provider, persisted to `providers.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderRecord {
+    pub name: String,
+    pub script: String,
+    pub port: u16,
+    pub pid: u32,
+    /// Optional env var injected into services as `http://127.0.0.1:<port>`.
+    pub env_var: Option<String>,
+    pub url: String,
+    /// Listening socket addresses observed when the provider came up.
+    pub listen_addrs: Vec<String>,
+    pub log: PathBuf,
+}
+
+/// Active fake provider processes for one run. Dropping terminates every child
+/// process and removes the PID tracking directory.
+pub struct RunningProviders {
+    pub records: Vec<ProviderRecord>,
+    children: Vec<Child>,
+    pids_dir: PathBuf,
+}
+
+impl RunningProviders {
+    /// Returns the `env_var -> http://127.0.0.1:<port>` bindings to inject
+    /// into target services.
+    pub fn env_vars(&self) -> BTreeMap<String, String> {
+        self.records
+            .iter()
+            .filter_map(|r| Some((r.env_var.clone()?, r.url.clone())))
+            .collect()
+    }
+
+    /// Looks up the loopback base URL of a running provider by name.
+    pub fn url(&self, name: &str) -> Option<&str> {
+        self.records
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| r.url.as_str())
+    }
+}
+
+impl Drop for RunningProviders {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.pids_dir);
+    }
+}
+
+/// Starts all declared fake providers for a run.
+///
+/// - `port_base`: first loopback port for this run/slot (already offset by slot).
+/// - `search_roots`: ordered candidate base directories (e.g. worktree, config dir)
+///   used to resolve `providers_cfg.search_paths`.
+/// - `pids_dir`: state directory where provider PIDs are written for crash cleanup.
+/// - `evidence_dir`: run directory where `provider-<name>.{log.jsonl,out}` and
+///   `providers.json` are written.
+#[allow(clippy::too_many_arguments)]
+pub fn start_providers(
+    providers: &[FakeProvider],
+    providers_cfg: &ProvidersConfig,
+    env_guard_cfg: &EnvGuardConfig,
+    port_base: u16,
+    search_roots: &[&Path],
+    pids_dir: &Path,
+    evidence_dir: &Path,
+) -> Result<RunningProviders> {
+    cleanup_leftovers(pids_dir)?;
+    std::fs::create_dir_all(pids_dir)
+        .with_context(|| format!("failed to create provider pids dir {}", pids_dir.display()))?;
+    std::fs::create_dir_all(evidence_dir)
+        .with_context(|| format!("failed to create evidence dir {}", evidence_dir.display()))?;
+
+    let mut running = RunningProviders {
+        records: Vec::new(),
+        children: Vec::new(),
+        pids_dir: pids_dir.to_path_buf(),
+    };
+
+    if providers.len() > providers_cfg.max_per_run {
+        bail!(
+            "requested {} fake providers, exceeding providers.max_per_run ({})",
+            providers.len(),
+            providers_cfg.max_per_run
+        );
+    }
+
+    for (idx, provider) in providers.iter().enumerate() {
+        let script = resolve_script(&provider.script, &providers_cfg.search_paths, search_roots)
+            .with_context(|| format!("provider '{}'", provider.name))?;
+        let offset = u16::try_from(idx)
+            .map_err(|_| anyhow::anyhow!("provider index {idx} overflows u16"))?;
+        let port = port_base.checked_add(offset).ok_or_else(|| {
+            anyhow::anyhow!(
+                "provider '{}' port {port_base} + {idx} overflows u16",
+                provider.name
+            )
+        })?;
+        if is_port_busy(port) {
+            bail!(
+                "provider '{}' loopback port 127.0.0.1:{port} is already in use",
+                provider.name
+            );
+        }
+
+        let log_path = evidence_dir.join(format!("provider-{}.log.jsonl", provider.name));
+        std::fs::write(&log_path, "")?;
+        let out_path = evidence_dir.join(format!("provider-{}.out", provider.name));
+        let out_file = std::fs::File::create(&out_path)?;
+        let err_file = out_file.try_clone()?;
+
+        let substitute = |val: &str| match val {
+            "{port}" => port.to_string(),
+            "{log}" => log_path.display().to_string(),
+            other => other.to_string(),
+        };
+
+        let mut args = Vec::with_capacity(provider.args.len());
+        for raw_arg in &provider.args {
+            env_guard::validate_provider_arg(raw_arg)
+                .with_context(|| format!("provider '{}'", provider.name))?;
+            args.push(substitute(raw_arg));
+        }
+
+        let mut env_pairs = Vec::with_capacity(provider.env.len());
+        for (k, v) in &provider.env {
+            env_guard::validate_provider_env(k, v, env_guard_cfg)
+                .with_context(|| format!("provider '{}'", provider.name))?;
+            env_pairs.push((k.clone(), substitute(v)));
+        }
+
+        let mut cmd = Command::new(&providers_cfg.runtime);
+        if is_node_runtime(&providers_cfg.runtime) {
+            cmd.arg("--title=anabasis-provider");
+        }
+        cmd.arg(&script)
+            .args(&args)
+            .current_dir(evidence_dir)
+            .env_clear();
+
+        // Minimal execution environment so the configured runtime can launch.
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        #[cfg(unix)]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                cmd.env("HOME", home);
+            }
+            if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+                cmd.env("TMPDIR", tmpdir);
+            }
+        }
+        #[cfg(windows)]
+        {
+            for key in [
+                "SYSTEMROOT",
+                "COMSPEC",
+                "PATHEXT",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+        }
+
+        // Dead proxy defaults block external egress from fake providers.
+        for (k, v) in env_guard::dead_proxy_env(env_guard_cfg) {
+            cmd.env(k, v);
+        }
+        for (k, v) in env_pairs {
+            cmd.env(k, v);
+        }
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
+
+        let child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn provider '{}' with runtime '{}'",
+                provider.name, providers_cfg.runtime
+            )
+        })?;
+        let pid = child.id();
+        running.children.push(child);
+
+        let script_marker = script
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("anabasis-provider");
+        std::fs::write(
+            pids_dir.join(&provider.name),
+            format!("{pid}\n{script_marker}\n"),
+        )?;
+
+        let child_ref = running.children.last_mut().expect("just pushed child");
+        let listen_addrs = wait_for_ready(child_ref, pid, port, &out_path)
+            .with_context(|| format!("provider '{}'", provider.name))?;
+
+        running.records.push(ProviderRecord {
+            name: provider.name.clone(),
+            script: provider.script.clone(),
+            port,
+            pid,
+            env_var: provider.env_var.clone(),
+            url: format!("http://127.0.0.1:{port}"),
+            listen_addrs,
+            log: log_path,
+        });
+    }
+
+    if !running.records.is_empty() {
+        std::fs::write(
+            evidence_dir.join("providers.json"),
+            serde_json::to_string_pretty(&running.records)?,
+        )?;
+    }
+
+    Ok(running)
+}
+
+/// Resolves a provider script path strictly inside `search_paths` rooted at
+/// `search_roots`. Rejects empty paths, absolute paths, `..` segments, and
+/// symlinks escaping the allowed base directory.
+pub fn resolve_script(
+    script: &str,
+    search_paths: &[String],
+    search_roots: &[&Path],
+) -> Result<PathBuf> {
+    if script.trim().is_empty() {
+        bail!("provider script path cannot be empty");
+    }
+    let rel = Path::new(script);
+    if rel.is_absolute()
+        || script.starts_with('/')
+        || script.starts_with('\\')
+        || rel.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!("provider script '{script}' must be a relative path without '..'");
+    }
+
+    let mut checked_bases = Vec::new();
+
+    for entry in search_paths {
+        let (alias, dir_spec) = split_search_path(entry);
+        let dir_path = Path::new(dir_spec);
+        if dir_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!("providers.search_paths entry '{entry}' cannot contain '..'");
+        }
+
+        let stripped_for_alias = match alias {
+            Some(prefix) => {
+                let Some(rest) = script
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('\\')))
+                else {
+                    continue;
+                };
+                Some(rest)
+            }
+            None => None,
+        };
+
+        for root in search_roots {
+            let base_candidate = if dir_path.is_absolute() {
+                dir_path.to_path_buf()
+            } else {
+                root.join(dir_path)
+            };
+            let Ok(base_real) = base_candidate.canonicalize() else {
+                checked_bases.push(base_candidate.display().to_string());
+                continue;
+            };
+
+            let mut script_candidates = Vec::new();
+            if let Some(rest) = stripped_for_alias {
+                script_candidates.push(base_real.join(rest));
+            } else {
+                // Support both `providers/mock.mjs` (prefixed with search_path) and `mock.mjs`.
+                let normalized_dir = dir_spec.trim_end_matches(['/', '\\']);
+                if let Some(after) = script
+                    .strip_prefix(normalized_dir)
+                    .and_then(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('\\')))
+                {
+                    script_candidates.push(base_real.join(after));
+                }
+                script_candidates.push(base_real.join(script));
+            }
+
+            for candidate in script_candidates {
+                if !candidate.exists() && std::fs::symlink_metadata(&candidate).is_err() {
+                    continue;
+                }
+                let real = candidate.canonicalize().with_context(|| {
+                    format!(
+                        "failed to resolve provider script '{}'",
+                        candidate.display()
+                    )
+                })?;
+                if !real.starts_with(&base_real) {
+                    bail!(
+                        "provider script '{script}' resolves outside allowed directory {}",
+                        base_real.display()
+                    );
+                }
+                if !real.is_file() {
+                    bail!("provider script '{script}' is not a regular file");
+                }
+                return Ok(real);
+            }
+        }
+    }
+
+    bail!(
+        "provider script '{script}' not found in configured search_paths ({:?}; checked {:?})",
+        search_paths,
+        checked_bases
+    )
+}
+
+/// Splits `"alias:dir"` into `(Some("alias"), "dir")`, ignoring single-letter
+/// Windows drive prefixes like `"C:\\..."`.
+fn split_search_path(entry: &str) -> (Option<&str>, &str) {
+    if let Some((prefix, rest)) = entry.split_once(':')
+        && prefix.len() > 1
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return (Some(prefix), rest);
+    }
+    (None, entry)
+}
+
+fn is_node_runtime(runtime: &str) -> bool {
+    let base = Path::new(runtime)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(runtime)
+        .to_ascii_lowercase();
+    matches!(base.as_str(), "node" | "node.exe")
+}
+
+/// Returns `true` if `127.0.0.1:<port>` is already accepting TCP connections.
+pub fn is_port_busy(port: u16) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+/// Verifies that every recorded provider is still listening on loopback.
+pub fn verify_providers_alive(records: &[ProviderRecord]) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut out = BTreeMap::new();
+    for rec in records {
+        if let Some(addrs) = listen_addrs_for_pid(rec.pid) {
+            if addrs.is_empty() {
+                bail!(
+                    "fake provider '{}' (pid {}) is no longer listening",
+                    rec.name,
+                    rec.pid
+                );
+            }
+            ensure_loopback_addrs(&rec.name, &addrs)?;
+            out.insert(rec.name.clone(), addrs);
+        } else {
+            if !is_port_busy(rec.port) {
+                bail!(
+                    "fake provider '{}' is no longer accepting connections on 127.0.0.1:{}",
+                    rec.name,
+                    rec.port
+                );
+            }
+            out.insert(rec.name.clone(), vec![format!("127.0.0.1:{}", rec.port)]);
+        }
+    }
+    Ok(out)
+}
+
+fn wait_for_ready(child: &mut Child, pid: u32, port: u16, out_path: &Path) -> Result<Vec<String>> {
+    let start = Instant::now();
+    let suffix = format!(":{port}");
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let output = std::fs::read_to_string(out_path).unwrap_or_default();
+            let trimmed = output.trim();
+            if trimmed.is_empty() {
+                bail!("exited early with status {status} before listening on 127.0.0.1:{port}");
+            }
+            bail!(
+                "exited early with status {status} before listening on 127.0.0.1:{port}: {trimmed}"
+            );
+        }
+
+        if let Some(addrs) = listen_addrs_for_pid(pid) {
+            if addrs.iter().any(|a| a.ends_with(&suffix)) {
+                ensure_loopback_addrs("provider", &addrs)?;
+                return Ok(addrs);
+            }
+        } else if is_port_busy(port) {
+            return Ok(vec![format!("127.0.0.1:{port}")]);
+        }
+
+        if start.elapsed() > STARTUP_TIMEOUT {
+            bail!(
+                "did not start listening on 127.0.0.1:{port} within {}s",
+                STARTUP_TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn ensure_loopback_addrs(label: &str, addrs: &[String]) -> Result<()> {
+    if let Some(non_loopback) = addrs
+        .iter()
+        .find(|a| !a.starts_with("127.0.0.1:") && !a.starts_with("[::1]:"))
+    {
+        bail!("{label} listens on {non_loopback}, outside loopback (127.0.0.1 / [::1])");
+    }
+    Ok(())
+}
+
+/// Queries listening TCP/UDP socket addresses for `pid` using `ss` on Linux.
+/// Returns `None` on non-Linux platforms or when `ss` is unavailable / does not
+/// report process PIDs (e.g. restricted containers).
+pub fn listen_addrs_for_pid(pid: u32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("ss").args(["-lntupH"]).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let needle = format!("pid={pid},");
+        let addrs: Vec<String> = stdout
+            .lines()
+            .filter(|line| line.contains(&needle))
+            .filter_map(|line| line.split_whitespace().nth(4).map(str::to_string))
+            .collect();
+        if addrs.is_empty() && !stdout.contains("pid=") {
+            return None;
+        }
+        Some(addrs)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Terminates leftover fake providers recorded in `pids_dir` from a previous
+/// crashed run. Only removes a PID file once the process has exited.
+pub fn cleanup_leftovers(pids_dir: &Path) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(pids_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let mut lines = text.lines();
+            if let Some(pid) = lines.next().and_then(|l| l.trim().parse::<u32>().ok()) {
+                let marker = lines.next().map(str::trim).filter(|s| !s.is_empty());
+                cleanup_pid_if_provider(pid, marker)?;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = std::fs::remove_dir(pids_dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>) -> Result<()> {
+    if !is_pid_alive(pid) {
+        return Ok(());
+    }
+    let cmdline = read_pid_cmdline(pid);
+    let matches_provider =
+        cmdline.contains("anabasis-provider") || marker.is_some_and(|m| cmdline.contains(m));
+    if !matches_provider {
+        return Ok(());
+    }
+    for sig in ["-TERM", "-KILL"] {
+        let _ = Command::new("kill")
+            .args([sig, &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !is_pid_alive(pid) {
+            return Ok(());
+        }
+    }
+    bail!("leftover fake provider pid {pid} did not exit after SIGKILL")
+}
+
+#[cfg(not(unix))]
+fn cleanup_pid_if_provider(_pid: u32, _marker: Option<&str>) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            let (_, rest) = s.rsplit_once(')')?;
+            rest.split_whitespace()
+                .next()
+                .map(|state| state != "Z" && state != "X")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn read_pid_cmdline(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_pid_cmdline(pid: u32) -> String {
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn pick_free_port() -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn resolves_scripts_inside_search_paths_and_rejects_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("providers")).unwrap();
+        std::fs::create_dir_all(root.join(".skills/verify")).unwrap();
+        std::fs::write(root.join("providers/mock.mjs"), "console.log('hi')").unwrap();
+        std::fs::write(root.join(".skills/verify/hook.mjs"), "console.log('ok')").unwrap();
+        std::fs::write(root.join("outside.mjs"), "nope").unwrap();
+
+        let paths = vec!["providers".to_string(), "verify:.skills/verify".to_string()];
+
+        let p1 = resolve_script("mock.mjs", &paths, &[root]).unwrap();
+        assert!(p1.ends_with("providers/mock.mjs"));
+        let p2 = resolve_script("providers/mock.mjs", &paths, &[root]).unwrap();
+        assert_eq!(p1, p2);
+        let p3 = resolve_script("verify/hook.mjs", &paths, &[root]).unwrap();
+        assert!(p3.ends_with(".skills/verify/hook.mjs"));
+
+        // Reject traversal & absolute paths.
+        assert!(resolve_script("../outside.mjs", &paths, &[root]).is_err());
+        assert!(resolve_script("providers/../outside.mjs", &paths, &[root]).is_err());
+        assert!(resolve_script("/etc/passwd", &paths, &[root]).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("outside.mjs"), root.join("providers/escape.mjs"))
+                .unwrap();
+            let err = resolve_script("escape.mjs", &paths, &[root]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("outside allowed directory"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn spawns_loopback_provider_with_clean_env_and_drops_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("providers")).unwrap();
+        std::fs::write(
+            root.join("providers/echo.mjs"),
+            r#"
+import http from 'node:http';
+import fs from 'node:fs';
+const e = process.env;
+fs.writeFileSync(
+  process.argv[3],
+  JSON.stringify({
+    portArg: process.argv[2],
+    portEnv: e.PORT,
+    mode: e.MOCK_MODE,
+    user: e.MOCK_USER,
+    proxy: e.HTTPS_PROXY,
+    leakedParent: e.ANABASIS_TEST_PARENT_LEAK ?? null,
+  }) + '\n'
+);
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, path: req.url }));
+});
+srv.listen(Number(e.PORT), '127.0.0.1');
+"#,
+        )
+        .unwrap();
+
+        let port = pick_free_port();
+        let provider = FakeProvider {
+            name: "echo".into(),
+            script: "echo.mjs".into(),
+            args: vec!["{port}".into(), "{log}".into()],
+            env: BTreeMap::from([
+                ("PORT".into(), "{port}".into()),
+                ("MOCK_MODE".into(), "fast".into()),
+                ("MOCK_USER".into(), "qa-user".into()),
+            ]),
+            env_var: Some("ECHO_BASE_URL".into()),
+        };
+
+        let cfg = ProvidersConfig {
+            search_paths: vec!["providers".into()],
+            port_base: port,
+            max_per_run: 6,
+            runtime: "node".into(),
+        };
+        let guard = EnvGuardConfig::default();
+        let pids_dir = root.join("pids");
+        let ev_dir = root.join("ev");
+
+        let running =
+            start_providers(&[provider], &cfg, &guard, port, &[root], &pids_dir, &ev_dir).unwrap();
+        assert_eq!(running.records.len(), 1);
+        let rec = &running.records[0];
+        assert_eq!(rec.port, port);
+        assert_eq!(
+            running.env_vars()["ECHO_BASE_URL"],
+            format!("http://127.0.0.1:{port}")
+        );
+        assert!(ev_dir.join("providers.json").exists());
+
+        let log_json: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&rec.log).unwrap().trim()).unwrap();
+        assert_eq!(log_json["portArg"], port.to_string());
+        assert_eq!(log_json["portEnv"], port.to_string());
+        assert_eq!(log_json["mode"], "fast");
+        assert_eq!(log_json["user"], "qa-user");
+        assert_eq!(log_json["proxy"], "http://127.0.0.1:9");
+        assert_eq!(log_json["leakedParent"], serde_json::Value::Null);
+
+        let body: serde_json::Value = ureq::get(&format!("http://127.0.0.1:{port}/ping"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["path"], "/ping");
+
+        verify_providers_alive(&running.records).unwrap();
+        drop(running);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!is_port_busy(port), "provider port stayed open after drop");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refuses_provider_listening_on_non_loopback() {
+        if listen_addrs_for_pid(std::process::id()).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("providers")).unwrap();
+        std::fs::write(
+            root.join("providers/open.mjs"),
+            "import http from 'node:http'; http.createServer((q, r) => r.end('ok')).listen(Number(process.env.PORT), '0.0.0.0');\n",
+        )
+        .unwrap();
+
+        let port = pick_free_port();
+        let provider = FakeProvider {
+            name: "open".into(),
+            script: "open.mjs".into(),
+            args: vec![],
+            env: BTreeMap::from([("PORT".into(), "{port}".into())]),
+            env_var: None,
+        };
+        let cfg = ProvidersConfig::default();
+        let guard = EnvGuardConfig::default();
+
+        let err = start_providers(
+            &[provider],
+            &cfg,
+            &guard,
+            port,
+            &[root],
+            &root.join("pids"),
+            &root.join("ev"),
+        )
+        .err()
+        .expect("should refuse 0.0.0.0 listener");
+        assert!(format!("{err:#}").contains("outside loopback"), "{err:#}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!is_port_busy(port), "refused provider stayed running");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_leftovers_terminates_stale_provider_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids_dir = dir.path().join("pids");
+        std::fs::create_dir_all(&pids_dir).unwrap();
+
+        let mut child = Command::new("bash")
+            .args(["-c", "trap '' TERM; exec -a anabasis-provider sleep 60"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read_pid_cmdline(pid).contains("anabasis-provider") {
+            assert!(Instant::now() < deadline, "child did not reach exec");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        std::fs::write(
+            pids_dir.join("stale"),
+            format!("{pid}\nanabasis-provider\n"),
+        )
+        .unwrap();
+        cleanup_leftovers(&pids_dir).unwrap();
+        let _ = child.wait();
+        assert!(!is_pid_alive(pid), "leftover process survived cleanup");
+        assert!(!pids_dir.join("stale").exists());
+    }
+}
