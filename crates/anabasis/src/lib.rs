@@ -12,5 +12,6 @@ pub mod json_match;
 pub mod provider;
 pub mod redact;
 pub mod redis;
+pub mod replay;
 pub mod runner;
 pub mod spec;

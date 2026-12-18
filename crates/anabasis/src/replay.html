@@ -1,0 +1,1294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="referrer" content="no-referrer">
+<title>__TITLE__</title>
+<style>
+:root {
+  --bg: #f5f6f8; --card: #ffffff; --ink: #151922; --muted: #5d6676; --line: #dde1e8;
+  --ok: #0c7a49; --ok-bg: #e2f5ea; --bad: #b3261e; --bad-bg: #fdebe9; --warn: #8a5a00; --warn-bg: #fff2d1;
+  --none: #8a93a3; --none-bg: #eef0f4; --focus: #2f5bd0; --focus-bg: #e6edff; --code: #f0f2f6;
+  --hidden: #6b3fa0; --hidden-bg: #f3ecfc; --diff-bg: #edf3ff;
+  --key: #7a3e9d; --str: #0b6b4f; --num: #a2470f;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1117; --card: #161a22; --ink: #e8ebf1; --muted: #9aa4b5; --line: #2a303d;
+    --ok: #53d69c; --ok-bg: #11301f; --bad: #ff8f85; --bad-bg: #3b1715; --warn: #ffcf66; --warn-bg: #3a2c0b;
+    --none: #717b8c; --none-bg: #1d222c; --focus: #93b2ff; --focus-bg: #1b2640; --code: #10141b;
+    --hidden: #cfa8ff; --hidden-bg: #261b38; --diff-bg: #182338;
+    --key: #c9a2e6; --str: #7fd9b9; --num: #f0a56c;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1117; --card: #161a22; --ink: #e8ebf1; --muted: #9aa4b5; --line: #2a303d;
+  --ok: #53d69c; --ok-bg: #11301f; --bad: #ff8f85; --bad-bg: #3b1715; --warn: #ffcf66; --warn-bg: #3a2c0b;
+  --none: #717b8c; --none-bg: #1d222c; --focus: #93b2ff; --focus-bg: #1b2640; --code: #10141b;
+  --hidden: #cfa8ff; --hidden-bg: #261b38; --diff-bg: #182338;
+  --key: #c9a2e6; --str: #7fd9b9; --num: #f0a56c;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  display: flex; flex-direction: column;
+}
+code, pre, .mono { font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-size: 12.5px; }
+button, select { font: inherit; color: inherit; }
+
+#top {
+  padding: 12px 20px 10px; background: var(--card); border-bottom: 1px solid var(--line);
+  display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-start; justify-content: space-between;
+}
+#top-info { min-width: 0; flex: 1 1 360px; }
+#top h1 { margin: 0; font-size: 17px; font-weight: 650; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
+#top h1 .mono { font-size: 13.5px; color: var(--muted); font-weight: 500; }
+#top .sub { margin-top: 4px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+#top .notice { margin-top: 6px; margin-right: 6px; color: var(--warn); background: var(--warn-bg); padding: 4px 8px; border-radius: 6px; display: inline-block; font-size: 13px; }
+#top-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: var(--bg); }
+.seg button { border: 0; background: transparent; padding: 4px 10px; cursor: pointer; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.seg button[aria-pressed="true"] { background: var(--card); color: var(--focus); font-weight: 650; box-shadow: inset 0 0 0 1px var(--focus); }
+.btn-ghost { border: 1px solid var(--line); background: var(--card); border-radius: 7px; padding: 4px 10px; cursor: pointer; font-size: 12.5px; }
+.btn-ghost:hover { border-color: var(--focus); }
+
+.badge { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.badge.ok { color: var(--ok); background: var(--ok-bg); }
+.badge.bad { color: var(--bad); background: var(--bad-bg); }
+.badge.warn { color: var(--warn); background: var(--warn-bg); }
+.badge.none { color: var(--none); background: var(--none-bg); }
+.badge.focus { color: var(--focus); background: var(--focus-bg); }
+.badge.hidden-kind { color: var(--hidden); background: var(--hidden-bg); }
+
+#executions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 20px 0; }
+.exec {
+  border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+  display: flex; gap: 8px; align-items: center;
+}
+.exec[aria-pressed="true"] { border-color: var(--focus); box-shadow: 0 0 0 2px var(--focus-bg); }
+.exec .mono { color: var(--muted); }
+#executions label { margin-left: auto; color: var(--muted); display: flex; gap: 6px; align-items: center; font-size: 13px; }
+#executions select { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+#summary { padding: 6px 20px 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+#controls { display: flex; gap: 10px; align-items: center; padding: 10px 20px; }
+#controls button {
+  border: 1px solid var(--line); background: var(--card); border-radius: 7px; min-width: 34px; height: 30px; cursor: pointer;
+}
+#controls button:hover { border-color: var(--focus); }
+#controls #play { min-width: 88px; font-weight: 600; }
+#controls select { background: var(--card); border: 1px solid var(--line); border-radius: 7px; height: 30px; padding: 0 6px; }
+#strip { flex: 1; display: flex; gap: 2px; align-items: center; min-width: 80px; height: 30px; }
+#strip button {
+  flex: 1; min-width: 3px; max-width: 26px; height: 14px; padding: 0; border: 0; border-radius: 3px; cursor: pointer;
+  background: var(--none); opacity: .55;
+}
+#strip button.ok { background: var(--ok); }
+#strip button.bad { background: var(--bad); opacity: 1; }
+#strip button.warn { background: var(--warn); opacity: 1; }
+#strip button.none { background: var(--none); opacity: .3; }
+#strip button.setup { height: 8px; }
+#strip button.current { opacity: 1; height: 26px; outline: 2px solid var(--focus); outline-offset: 1px; }
+#position { color: var(--muted); min-width: 64px; text-align: right; font-variant-numeric: tabular-nums; font-size: 13px; }
+
+main#workspace {
+  flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(240px, 310px) 1fr;
+  gap: 12px; padding: 0 20px 14px;
+}
+main#workspace.dual { grid-template-columns: minmax(220px, 275px) minmax(320px, 1.05fr) minmax(320px, 0.95fr); }
+main#workspace.formal-only { grid-template-columns: minmax(220px, 280px) 1fr; }
+
+#step-list {
+  margin: 0; padding: 4px; list-style: none; overflow: auto;
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+}
+#step-list li {
+  display: grid; grid-template-columns: 24px auto 1fr auto; gap: 6px; padding: 5px 8px;
+  border-radius: 6px; cursor: pointer; align-items: baseline;
+}
+#step-list li:hover { background: var(--code); }
+#step-list li.current { background: var(--focus-bg); }
+#step-list li.setup .name { color: var(--muted); }
+#step-list li.none .name { color: var(--none); }
+#step-list li.diverges .name { font-weight: 650; }
+#step-list .num { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; }
+#step-list .name { overflow-wrap: anywhere; }
+.tla-dot { font-size: 10.5px; font-weight: 700; padding: 0 5px; border-radius: 999px; background: var(--hidden-bg); color: var(--hidden); }
+.tla-dot.fail { background: var(--bad-bg); color: var(--bad); }
+.mark { font-weight: 700; display: inline-block; width: 14px; text-align: center; }
+.mark.ok { color: var(--ok); } .mark.bad { color: var(--bad); } .mark.warn { color: var(--warn); } .mark.none { color: var(--none); }
+
+#stage, #formal-panel {
+  overflow: auto; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
+}
+#stage .head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--muted); font-size: 13px; }
+#stage h2 { margin: 6px 0 12px; font-size: 18px; font-weight: 650; overflow-wrap: anywhere; }
+.diverge-banner { margin: 0 0 12px; padding: 7px 10px; border-radius: 8px; background: var(--focus-bg); color: var(--focus); font-weight: 600; font-size: 13px; }
+.sides { display: grid; gap: 14px; }
+.sides.two { grid-template-columns: 1fr 1fr; }
+.side { min-width: 0; }
+.side > .who { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; font-weight: 600; }
+.side > .who .mono { color: var(--muted); font-weight: 400; }
+
+.check-box { padding: 8px 10px; border-radius: 8px; margin-bottom: 12px; overflow-wrap: anywhere; white-space: pre-wrap; border-left: 4px solid; }
+.check-box.ok { background: var(--ok-bg); border-color: var(--ok); }
+.check-box.bad { background: var(--bad-bg); border-color: var(--bad); }
+.check-box.warn { background: var(--warn-bg); border-color: var(--warn); }
+.check-box.none { background: var(--none-bg); border-color: var(--none); color: var(--muted); }
+.check-box b { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 2px; }
+
+.io { display: grid; gap: 12px; }
+.io.pair { grid-template-columns: 1fr 1fr; }
+.block { min-width: 0; }
+.block.shared { margin-bottom: 14px; }
+.block.shared pre { max-height: 24vh; }
+summary { cursor: pointer; color: var(--muted); font-size: 13px; user-select: none; }
+.block > h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.req { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 4px; }
+.method { font-weight: 700; padding: 1px 7px; border-radius: 5px; background: var(--focus-bg); color: var(--focus); }
+.path { font-size: 14px; overflow-wrap: anywhere; font-weight: 600; }
+.status-code { font-size: 21px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.meta { color: var(--muted); font-size: 13px; margin-bottom: 6px; overflow-wrap: anywhere; }
+.label { color: var(--muted); font-size: 12px; margin: 8px 0 3px; }
+pre { margin: 0; padding: 9px 11px; background: var(--code); border-radius: 8px; overflow: auto; max-height: 48vh; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre .k { color: var(--key); } pre .s { color: var(--str); } pre .v { color: var(--num); }
+.item { border-left: 2px solid var(--line); padding-left: 10px; margin-bottom: 12px; }
+.item > .label { margin-top: 0; font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+.table-wrap { overflow: auto; max-height: 48vh; border: 1px solid var(--line); border-radius: 8px; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+th { position: sticky; top: 0; background: var(--code); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+.empty { color: var(--muted); font-style: italic; }
+
+/* Formal Track (TLA+) */
+.formal-run { margin-bottom: 18px; }
+.formal-run:last-child { margin-bottom: 0; }
+.formal-header { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-bottom: 8px; }
+.formal-header h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.formal-banner { padding: 9px 11px; border-radius: 8px; margin-bottom: 10px; border-left: 4px solid; font-size: 13px; }
+.formal-banner.ok { background: var(--ok-bg); border-color: var(--ok); }
+.formal-banner.bad { background: var(--bad-bg); border-color: var(--bad); }
+.formal-banner.warn { background: var(--warn-bg); border-color: var(--warn); }
+.formal-banner .meta-row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin-bottom: 4px; }
+.formal-diag { border: 1px solid var(--bad); background: var(--bad-bg); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+.formal-diag.warn-diag { border-color: var(--warn); background: var(--warn-bg); }
+.formal-diag h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.formal-diag .diag-sub { margin: 8px 0 4px; font-size: 12px; font-weight: 650; color: var(--ink); }
+.formal-diag .table-wrap { background: var(--card); margin-bottom: 8px; }
+.formal-diag ul { margin: 4px 0 6px; padding-left: 18px; font-size: 13px; }
+.formal-diag details { margin-top: 6px; }
+.formal-diag pre { background: var(--card); border: 1px solid var(--line); }
+
+.tla-timeline { display: flex; flex-direction: column; gap: 8px; }
+.tla-card {
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg);
+  cursor: pointer; transition: border-color .12s ease, box-shadow .12s ease;
+}
+.tla-card:hover { border-color: var(--focus); }
+.tla-card.hidden-step { border-style: dashed; border-color: var(--hidden); background: var(--card); }
+.tla-card.stutter-step { opacity: .88; }
+.tla-card.failure-step { border-color: var(--bad); background: var(--bad-bg); }
+.tla-card.synced { border-color: var(--focus); box-shadow: 0 0 0 2px var(--focus-bg); background: var(--card); }
+.tla-card.selected { outline: 2px solid var(--focus); outline-offset: 1px; }
+.tla-card-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
+.tla-idx { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.tla-act { font-weight: 650; font-size: 13px; overflow-wrap: anywhere; }
+.tla-link { margin-left: auto; font-size: 11.5px; color: var(--focus); background: var(--focus-bg); padding: 1px 7px; border-radius: 999px; white-space: nowrap; }
+.tla-state { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--card); }
+.tla-state table { font-size: 12px; }
+.tla-state tr.changed td { background: var(--diff-bg); }
+.tla-state tr.changed td:first-child { font-weight: 650; color: var(--focus); }
+.tla-card details { margin-top: 6px; }
+.tla-cov { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.tla-cov-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+
+footer { padding: 0 20px 10px; color: var(--muted); font-size: 12px; }
+kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; background: var(--card); font-size: 11px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+@media (max-width: 1150px) {
+  main#workspace.dual { grid-template-columns: minmax(220px, 260px) 1fr; }
+  main#workspace.dual #formal-panel { grid-column: 1 / -1; max-height: 48vh; }
+}
+@media (max-width: 900px) {
+  body { height: auto; }
+  main#workspace, main#workspace.dual, main#workspace.formal-only { grid-template-columns: 1fr; }
+  #step-list { max-height: 34vh; }
+  .sides.two, .io.pair { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<header id="top"></header>
+<nav id="executions" aria-label="Executions"></nav>
+<div id="summary"></div>
+<div id="controls">
+  <button id="first" type="button" title="First step (Home)" aria-label="First step">⏮</button>
+  <button id="prev" type="button" title="Previous step (←)" aria-label="Previous step">◀</button>
+  <button id="play" type="button" title="Play or pause (Space)">▶ Play</button>
+  <button id="next" type="button" title="Next step (→)" aria-label="Next step">▶</button>
+  <button id="last" type="button" title="Last step (End)" aria-label="Last step">⏭</button>
+  <select id="speed" title="Playback speed" aria-label="Playback speed">
+    <option value="1">1×</option><option value="2" selected>2×</option><option value="4">4×</option><option value="8">8×</option>
+  </select>
+  <div id="strip" role="group" aria-label="Step timeline"></div>
+  <span id="position"></span>
+</div>
+<main id="workspace">
+  <ol id="step-list"></ol>
+  <section id="stage" aria-live="polite"></section>
+  <aside id="formal-panel" aria-label="Formal Trace (TLA+)" hidden></aside>
+</main>
+<footer><kbd>←</kbd> <kbd>→</kbd> step · <kbd>Space</kbd> play/pause · <kbd>F</kbd> jump to first failure · <kbd>T</kbd> toggle theme · URL hash preserves active execution and step</footer>
+<script id="replay-data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+window.__anabasisReplay = true;
+const D = JSON.parse(document.getElementById("replay-data").textContent);
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+};
+
+const VERDICT_META = {
+  match: ["ok", "✓", "match"],
+  mismatch: ["bad", "✗", "mismatch"],
+  error: ["warn", "!", "error"],
+  not_run: ["none", "·", "not run"],
+  absent: ["none", "–", "not present"],
+};
+
+const GOOD_OUTCOMES = new Set(["pass", "valid", "kills", "conforms"]);
+const WARN_OUTCOMES = new Set(["inconclusive", "flaky", "limit", "trace-error", "assumption", "error", "not_run"]);
+
+function outcomeClass(raw) {
+  const k = String(raw || "").toLowerCase();
+  if (GOOD_OUTCOMES.has(k)) return "ok";
+  if (WARN_OUTCOMES.has(k)) return "warn";
+  return "bad";
+}
+
+function formalStatusClass(status) {
+  if (status === "conforms") return "ok";
+  if (status === "mismatch" || status === "invariant") return "bad";
+  return "warn";
+}
+
+function fmtDuration(ms) {
+  if (typeof ms !== "number") return "";
+  return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s";
+}
+
+function shortSha(sha) {
+  if (!sha || typeof sha !== "string") return "";
+  return sha.length > 9 && /^[0-9a-fA-F]+$/.test(sha) ? sha.slice(0, 9) : sha;
+}
+
+// Each steps.jsonl line gets a stable composite key "<step>:<occurrence>" so multiple
+// step-0 entries (environment, redis_seed, fixture, formal_observe) stay ordered.
+function rowsForExecution(ex) {
+  const out = [];
+  const counts = new Map();
+  let lastStep = 0;
+  for (const line of ex.steps || []) {
+    const stepNum = typeof line.step === "number" ? line.step : 0;
+    const occ = (counts.get(stepNum) ?? -1) + 1;
+    counts.set(stepNum, occ);
+    if (stepNum > lastStep) lastStep = stepNum;
+    out.push({ key: stepNum + ":" + occ, n: stepNum, j: occ, data: line, verdict: line.verdict });
+  }
+  (D.planned_steps || []).forEach((planned, idx) => {
+    const stepNum = idx + 1;
+    if (stepNum > lastStep) {
+      out.push({ key: stepNum + ":0", n: stepNum, j: 0, data: planned, verdict: "not_run" });
+    }
+  });
+  return out;
+}
+
+const ROWS = (D.executions || []).map(rowsForExecution);
+const state = {
+  a: 0,
+  b: null,
+  p: 0,
+  playing: false,
+  view: "dual", // "dual" | "concrete" | "formal"
+  theme: "auto", // "auto" | "light" | "dark"
+  selectedFormal: null, // { execIdx, trackIdx }
+};
+let keys = [];
+let timer = null;
+
+function mapByKey(execIdx) {
+  return new Map(ROWS[execIdx].map((r) => [r.key, r]));
+}
+
+function activeSides() {
+  return [state.a, state.b]
+    .filter((i) => i !== null && i >= 0 && i < D.executions.length)
+    .map((i) => ({ i, ex: D.executions[i], map: mapByKey(i) }));
+}
+
+function activeHasFormal() {
+  return activeSides().some((s) => Boolean(s.ex.formal));
+}
+
+function rebuildKeys() {
+  const all = new Map();
+  for (const i of [state.a, state.b]) {
+    if (i === null || !ROWS[i]) continue;
+    for (const row of ROWS[i]) {
+      if (!all.has(row.key)) all.set(row.key, row);
+    }
+  }
+  keys = [...all.values()].sort((x, y) => x.n - y.n || x.j - y.j).map((r) => r.key);
+}
+
+function verdictAt(side, key) {
+  const row = side.map.get(key);
+  return row ? row.verdict : "absent";
+}
+
+function worstVerdict(vs) {
+  for (const v of ["mismatch", "error", "match", "not_run"]) {
+    if (vs.includes(v)) return v;
+  }
+  return "absent";
+}
+
+function divergesAt(vs) {
+  return new Set(vs.filter((v) => v !== "not_run" && v !== "absent")).size > 1;
+}
+
+function stepNumberForKey(key) {
+  if (!key) return null;
+  const n = Number(key.split(":")[0]);
+  return Number.isFinite(n) ? n : null;
+}
+
+function keyIndexForStepNumber(stepNum) {
+  if (stepNum === null || stepNum === undefined) return -1;
+  // Prefer a formal_observe line at step 0 if stepNum == 0, else first matching stepNum.
+  if (stepNum === 0) {
+    const sides = activeSides();
+    const obsIdx = keys.findIndex((k) => {
+      if (stepNumberForKey(k) !== 0) return false;
+      return sides.some((s) => {
+        const r = s.map.get(k);
+        return r && r.data && r.data.type === "formal_observe";
+      });
+    });
+    if (obsIdx >= 0) return obsIdx;
+  }
+  return keys.findIndex((k) => stepNumberForKey(k) === stepNum);
+}
+
+function formalLinkInfoForStep(sides, stepNum) {
+  let count = 0;
+  let hasFail = false;
+  for (const s of sides) {
+    const track = s.ex.formal_track;
+    if (!track || !track.entries) continue;
+    for (const entry of track.entries) {
+      if (entry.linked_step_index === stepNum) {
+        count += 1;
+        if (entry.is_failure) hasFail = true;
+      }
+    }
+  }
+  return { count, hasFail };
+}
+
+function firstFailureIndex() {
+  const sides = activeSides();
+  const concreteIdx = keys.findIndex((k) => {
+    const vs = sides.map((s) => verdictAt(s, k));
+    return vs.some((v) => v === "mismatch" || v === "error") || divergesAt(vs);
+  });
+  if (concreteIdx >= 0) return concreteIdx;
+  for (const s of sides) {
+    const failStep = s.ex.formal && s.ex.formal.diagnostics ? s.ex.formal.diagnostics.step_index : null;
+    if (typeof failStep === "number") {
+      const idx = keyIndexForStepNumber(failStep);
+      if (idx >= 0) return idx;
+    }
+  }
+  return 0;
+}
+
+function applyTheme() {
+  const root = document.documentElement;
+  if (state.theme === "auto") delete root.dataset.theme;
+  else root.dataset.theme = state.theme;
+}
+
+function cycleTheme() {
+  const order = ["auto", "dark", "light"];
+  state.theme = order[(order.indexOf(state.theme) + 1) % order.length];
+  applyTheme();
+  renderHeader();
+}
+
+function applyWorkspaceLayout() {
+  const ws = $("workspace");
+  const hasFormal = activeHasFormal();
+  const stage = $("stage");
+  const formalPanel = $("formal-panel");
+  ws.classList.remove("dual", "formal-only");
+  if (!hasFormal || state.view === "concrete") {
+    stage.hidden = false;
+    formalPanel.hidden = true;
+  } else if (state.view === "formal") {
+    ws.classList.add("formal-only");
+    stage.hidden = true;
+    formalPanel.hidden = false;
+  } else {
+    ws.classList.add("dual");
+    stage.hidden = false;
+    formalPanel.hidden = false;
+  }
+}
+
+function renderHeader() {
+  const top = $("top");
+  top.replaceChildren();
+  const info = el("div");
+  info.id = "top-info";
+  const h1 = el("h1");
+  h1.append(
+    el("span", "badge " + outcomeClass(D.verdict), D.verdict),
+    el("span", null, D.title),
+    el("span", "mono", D.id)
+  );
+  info.append(h1);
+  info.append(el("div", "sub", D.command + " · " + D.source));
+  for (const n of D.notices || []) info.append(el("div", "notice", n));
+
+  const actions = el("div");
+  actions.id = "top-actions";
+
+  if (activeHasFormal()) {
+    const seg = el("div", "seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Track layout");
+    for (const [mode, label] of [["dual", "Dual Track"], ["concrete", "Concrete"], ["formal", "Formal (TLA+)"]]) {
+      const btn = el("button", null, label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(state.view === mode));
+      btn.onclick = () => {
+        state.view = mode;
+        applyWorkspaceLayout();
+        renderHeader();
+        renderFormalPanel();
+        saveHash();
+      };
+      seg.append(btn);
+    }
+    actions.append(seg);
+  }
+
+  const themeLabels = { auto: "Theme: Auto", dark: "Theme: Dark", light: "Theme: Light" };
+  const themeBtn = el("button", "btn-ghost", themeLabels[state.theme]);
+  themeBtn.type = "button";
+  themeBtn.title = "Switch light/dark theme (T)";
+  themeBtn.onclick = cycleTheme;
+  actions.append(themeBtn);
+
+  top.append(info, actions);
+}
+
+function renderExecutions() {
+  const nav = $("executions");
+  nav.replaceChildren();
+  (D.executions || []).forEach((ex, i) => {
+    const btn = el("button", "exec");
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(i === state.a));
+    btn.append(
+      el("span", "badge " + outcomeClass(ex.outcome), ex.outcome),
+      el("span", null, ex.label)
+    );
+    const metaParts = [shortSha(ex.sha), fmtDuration(ex.duration_ms)].filter(Boolean);
+    if (metaParts.length) btn.append(el("span", "mono", metaParts.join(" · ")));
+    if (ex.formal) {
+      btn.append(el("span", "badge " + formalStatusClass(ex.formal.status), "TLA+: " + ex.formal.status));
+    }
+    btn.onclick = () => {
+      state.a = i;
+      if (state.b === i) state.b = null;
+      onExecutionChanged();
+    };
+    nav.append(btn);
+  });
+
+  if ((D.executions || []).length > 1) {
+    const lbl = el("label", null, "Compare with");
+    const sel = el("select");
+    sel.append(new Option("none", ""));
+    D.executions.forEach((ex, i) => {
+      if (i !== state.a) sel.append(new Option(ex.label + " (" + ex.outcome + ")", String(i)));
+    });
+    sel.value = state.b === null ? "" : String(state.b);
+    sel.onchange = () => {
+      state.b = sel.value === "" ? null : Number(sel.value);
+      onExecutionChanged();
+    };
+    lbl.append(sel);
+    nav.append(lbl);
+  }
+
+  $("summary").textContent = [state.a, state.b]
+    .filter((i) => i !== null && D.executions[i])
+    .map((i) => D.executions[i])
+    .filter((ex) => ex.summary)
+    .map((ex) => ex.label + ": " + ex.summary)
+    .join("\n");
+}
+
+function renderStepList() {
+  const list = $("step-list");
+  const strip = $("strip");
+  list.replaceChildren();
+  strip.replaceChildren();
+  const sides = activeSides();
+  keys.forEach((key, idx) => {
+    const vs = sides.map((s) => verdictAt(s, key));
+    const row = sides.map((s) => s.map.get(key)).find(Boolean);
+    const role = row.data.role || "proof";
+    const li = el(
+      "li",
+      (role === "setup" ? "setup " : "") +
+        (vs.every((v) => v === "not_run" || v === "absent") ? "none " : "") +
+        (divergesAt(vs) ? "diverges" : "")
+    );
+    li.append(el("span", "num", row.n));
+    const marks = el("span");
+    for (const v of vs) {
+      const m = VERDICT_META[v] || VERDICT_META.absent;
+      marks.append(el("span", "mark " + m[0], m[1]));
+    }
+    li.append(marks, el("span", "name", row.data.name));
+    const linkInfo = formalLinkInfoForStep(sides, row.n);
+    if (linkInfo.count > 0) {
+      li.append(el("span", "tla-dot" + (linkInfo.hasFail ? " fail" : ""), "TLA+"));
+    } else {
+      li.append(el("span"));
+    }
+    li.title = (row.data.type || "step") + " · " + role;
+    li.onclick = () => goTo(idx, true);
+    list.append(li);
+
+    const worst = VERDICT_META[worstVerdict(vs)] || VERDICT_META.absent;
+    const tick = el("button", worst[0] + (role === "setup" ? " setup" : ""));
+    tick.type = "button";
+    tick.title = row.n + ". " + row.data.name;
+    tick.setAttribute("aria-label", tick.title);
+    tick.onclick = () => goTo(idx, true);
+    strip.append(tick);
+  });
+}
+
+function markCurrentStep() {
+  const listItems = $("step-list").children;
+  const ticks = $("strip").children;
+  for (let i = 0; i < listItems.length; i++) {
+    listItems[i].classList.toggle("current", i === state.p);
+    ticks[i].classList.toggle("current", i === state.p);
+  }
+  if (listItems[state.p]) listItems[state.p].scrollIntoView({ block: "nearest" });
+  $("position").textContent = keys.length ? state.p + 1 + " / " + keys.length : "";
+}
+
+// Syntax-colored JSON built strictly with createElement + textContent.
+function renderJson(v) {
+  const pre = el("pre");
+  const raw = JSON.stringify(v, null, 2);
+  if (raw === undefined || raw.length > 250000) {
+    pre.textContent = raw === undefined ? "" : raw;
+    return pre;
+  }
+  const writeVal = (x, indent) => {
+    if (x === null || typeof x !== "object") {
+      pre.append(el("span", typeof x === "string" ? "s" : "v", JSON.stringify(x)));
+      return;
+    }
+    const isArr = Array.isArray(x);
+    const entries = isArr ? x.map((y) => [null, y]) : Object.entries(x);
+    if (!entries.length) {
+      pre.append(isArr ? "[]" : "{}");
+      return;
+    }
+    pre.append(isArr ? "[\n" : "{\n");
+    entries.forEach(([k, y], i) => {
+      pre.append(indent + "  ");
+      if (k !== null) pre.append(el("span", "k", JSON.stringify(k)), ": ");
+      writeVal(y, indent + "  ");
+      pre.append(i < entries.length - 1 ? ",\n" : "\n");
+    });
+    pre.append(indent + (isArr ? "]" : "}"));
+  };
+  writeVal(v, "");
+  return pre;
+}
+
+function isEmptyValue(o) {
+  return o === null || o === undefined || (typeof o === "object" && !Object.keys(o).length);
+}
+
+function appendLabeledJson(box, label, value) {
+  if (isEmptyValue(value)) return;
+  box.append(el("div", "label", label), renderJson(value));
+}
+
+function appendRemainingFields(box, obj, skipKeys) {
+  const rest = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!skipKeys.includes(k) && v !== null && v !== undefined) rest[k] = v;
+  }
+  if (Object.keys(rest).length) box.append(renderJson(rest));
+}
+
+function renderRowsTable(rows) {
+  const cols = [];
+  for (const row of rows.slice(0, 100)) {
+    for (const k of Object.keys(row)) {
+      if (!cols.includes(k)) cols.push(k);
+    }
+  }
+  const wrap = el("div", "table-wrap");
+  const tbl = el("table");
+  const headTr = el("tr");
+  for (const c of cols) headTr.append(el("th", null, c));
+  tbl.append(headTr);
+  for (const row of rows.slice(0, 100)) {
+    const tr = el("tr");
+    for (const c of cols) {
+      const val = row[c];
+      tr.append(
+        el(
+          "td",
+          "mono",
+          val === null || val === undefined ? "null" : typeof val === "object" ? JSON.stringify(val) : val
+        )
+      );
+    }
+    tbl.append(tr);
+  }
+  wrap.append(tbl);
+  return wrap;
+}
+
+function renderValue(v, collapseReq) {
+  const box = el("div");
+  if (v === null || v === undefined) {
+    box.append(el("div", "empty", "none"));
+  } else if (Array.isArray(v) && v.length && v.every((x) => x && typeof x === "object" && !Array.isArray(x))) {
+    v.forEach((x, i) => {
+      const item = el("div", "item");
+      item.append(el("div", "label", "call " + (i + 1)), renderValue(x, false));
+      box.append(item);
+    });
+  } else if (typeof v !== "object" || Array.isArray(v)) {
+    box.append(renderJson(v));
+  } else if (typeof v.method === "string" && typeof v.path === "string") {
+    const req = el("div", "req");
+    req.append(el("span", "method mono", v.method), el("span", "path mono", v.path));
+    box.append(req);
+    const meta = [
+      v.service,
+      v.persona ? "as " + v.persona : "no persona",
+      v.provider ? "provider " + v.provider : null,
+    ].filter(Boolean);
+    box.append(el("div", "meta", meta.join(" · ")));
+    let target = box;
+    if (collapseReq && !(isEmptyValue(v.headers) && (v.body === null || v.body === undefined))) {
+      target = el("details");
+      target.append(el("summary", null, "headers and body"));
+      box.append(target);
+    }
+    appendLabeledJson(target, "Headers", v.headers);
+    if (v.body !== null && v.body !== undefined) {
+      target.append(el("div", "label", "Body"), renderJson(v.body));
+    }
+    appendRemainingFields(target, v, ["method", "path", "service", "persona", "provider", "headers", "body"]);
+  } else if (typeof v.status === "number") {
+    box.append(el("div", "status-code mono", v.status));
+    if (typeof v.received_ms === "number") {
+      box.append(el("div", "meta", "sent at " + v.sent_ms + " ms, received at " + v.received_ms + " ms"));
+    }
+    appendLabeledJson(box, "Headers", v.headers);
+    if (v.body === null || v.body === undefined) box.append(el("div", "empty", "no body"));
+    else box.append(el("div", "label", "Body"), renderJson(v.body));
+    appendRemainingFields(box, v, ["status", "headers", "body", "sent_ms", "received_ms"]);
+  } else {
+    const handled = [];
+    for (const k of ["query", "statement", "sql"]) {
+      if (typeof v[k] === "string") {
+        box.append(el("pre", null, v[k].trim()));
+        handled.push(k);
+      }
+    }
+    if (v.last_sent && typeof v.last_sent === "object") {
+      const rest = Object.assign({}, v);
+      delete rest.last_sent;
+      box.append(renderJson(rest), el("div", "label", "Last attempt"), renderValue(v.last_sent, false));
+      return box;
+    }
+    if (Array.isArray(v.rows) && v.rows.every((x) => x && typeof x === "object" && !Array.isArray(x))) {
+      const n = v.rows.length;
+      box.append(el("div", "label", n === 1 ? "1 row" : n + " rows" + (n > 100 ? " (first 100)" : "")));
+      if (n) box.append(renderRowsTable(v.rows));
+      handled.push("rows");
+    }
+    if (handled.length) appendRemainingFields(box, v, handled);
+    else box.append(renderJson(v));
+  }
+  return box;
+}
+
+function renderSide(side, key, isTwo, skipSent) {
+  const box = el("div", "side");
+  const row = side.map.get(key);
+  const v = row ? row.verdict : "absent";
+  const vm = VERDICT_META[v] || VERDICT_META.absent;
+  if (isTwo) {
+    const who = el("div", "who");
+    who.append(el("span", "badge " + vm[0], vm[2]), el("span", null, side.ex.label));
+    if (side.ex.sha) who.append(el("span", "mono", shortSha(side.ex.sha)));
+    box.append(who);
+  }
+  if (!side.ex.steps || !side.ex.steps.length) {
+    box.append(
+      el(
+        "div",
+        "check-box warn",
+        "No steps ran in this execution: " + (side.ex.summary || "no summary provided")
+      )
+    );
+    return box;
+  }
+  if (!row) {
+    box.append(el("div", "check-box none", "This execution does not contain this step."));
+    return box;
+  }
+  const check = el("div", "check-box " + vm[0]);
+  if (v === "not_run") {
+    check.textContent = "Not run: execution stopped at an earlier step.";
+    box.append(check);
+    return box;
+  }
+  const dur = typeof row.data.duration_ms === "number" ? " · " + fmtDuration(row.data.duration_ms) : "";
+  check.append(el("b", null, vm[2] + dur));
+  check.append(row.data.detail || "no check detail recorded");
+  box.append(check);
+
+  const io = el("div", "io" + (isTwo || activeHasFormal() && state.view === "dual" ? "" : " pair"));
+  for (const [title, field] of [["Sent", "sent"], ["Received", "received"]]) {
+    if (skipSent && field === "sent") continue;
+    const block = el("div", "block");
+    block.append(el("h3", null, title), renderValue(row.data[field], false));
+    io.append(block);
+  }
+  box.append(io);
+  return box;
+}
+
+function renderStage() {
+  const stage = $("stage");
+  stage.replaceChildren();
+  const sides = activeSides();
+  if (!keys.length) {
+    stage.append(el("h2", null, "No steps ran"));
+    for (const s of sides) {
+      stage.append(
+        el("div", "check-box warn", s.ex.label + ": " + (s.ex.summary || "no summary provided"))
+      );
+    }
+    return;
+  }
+  const key = keys[state.p];
+  const row = sides.map((s) => s.map.get(key)).find(Boolean);
+  const head = el("div", "head");
+  head.append(
+    el("span", null, "Step " + row.n),
+    el("span", "badge none", row.data.role || "proof"),
+    el("span", "mono", row.data.type || "step")
+  );
+  stage.append(head, el("h2", null, row.data.name));
+
+  const vs = sides.map((s) => verdictAt(s, key));
+  if (divergesAt(vs)) {
+    const desc = sides.map((s, i) => s.ex.label + ": " + (VERDICT_META[vs[i]] || VERDICT_META.absent)[2]).join(", ");
+    stage.append(el("div", "diverge-banner", "Executions diverge here — " + desc + "."));
+  }
+
+  const ran = sides.map((s) => s.map.get(key)).filter((r) => r && r.verdict !== "not_run");
+  const sameSent =
+    sides.length > 1 &&
+    ran.length === sides.length &&
+    new Set(ran.map((r) => JSON.stringify(r.data.sent))).size === 1;
+  if (sameSent) {
+    const shared = el("div", "block shared");
+    shared.append(el("h3", null, "Sent (identical on both sides)"), renderValue(ran[0].data.sent, true));
+    stage.append(shared);
+  }
+
+  const container = el("div", "sides" + (sides.length > 1 ? " two" : ""));
+  for (const s of sides) container.append(renderSide(s, key, sides.length > 1, sameSent));
+  stage.append(container);
+  stage.scrollTop = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Formal Trace (TLA+) synchronized panel
+// -----------------------------------------------------------------------------
+
+function formatCompactVal(v) {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "string") return JSON.stringify(v);
+  return JSON.stringify(v);
+}
+
+function renderFormalStateTable(stateObj, changedVars) {
+  const keysList = Object.keys(stateObj || {});
+  if (!keysList.length) return null;
+  const changed = new Set(changedVars || []);
+  const wrap = el("div", "tla-state");
+  const tbl = el("table");
+  for (const k of keysList) {
+    const tr = el("tr", changed.has(k) ? "changed" : "");
+    tr.append(el("td", "mono", (changed.has(k) ? "• " : "") + k), el("td", "mono", formatCompactVal(stateObj[k])));
+    tbl.append(tr);
+  }
+  wrap.append(tbl);
+  return wrap;
+}
+
+function renderFormalDiagnostics(formal) {
+  const diag = formal.diagnostics;
+  if (!diag) return null;
+  const isBad = formal.status === "mismatch" || formal.status === "invariant";
+  const box = el("div", "formal-diag" + (isBad ? "" : " warn-diag"));
+  const heading = el("h3");
+  heading.append(el("span", null, "Formal Diagnostics"));
+  if (diag.invariant_name) {
+    heading.append(el("span", "badge bad", "Invariant: " + diag.invariant_name));
+  }
+  if (typeof diag.failed_observation_index === "number") {
+    heading.append(el("span", "mono", "obs #" + diag.failed_observation_index));
+  }
+  if (typeof diag.step_index === "number") {
+    const jumpBtn = el("button", "btn-ghost", "Jump to Step #" + diag.step_index);
+    jumpBtn.type = "button";
+    jumpBtn.onclick = () => {
+      const idx = keyIndexForStepNumber(diag.step_index);
+      if (idx >= 0) goTo(idx, true);
+    };
+    heading.append(jumpBtn);
+  }
+  box.append(heading);
+
+  if (Array.isArray(diag.nearest) && diag.nearest.length) {
+    box.append(el("div", "diag-sub", "Nearest allowed transitions"));
+    const wrap = el("div", "table-wrap");
+    const tbl = el("table");
+    const hr = el("tr");
+    for (const h of ["Action", "Variable", "Observed", "Expected"]) hr.append(el("th", null, h));
+    tbl.append(hr);
+    for (const n of diag.nearest) {
+      const diffs = n.differs && n.differs.length ? n.differs : [{ var: "—", observed: null, expected: null }];
+      diffs.forEach((d, idx) => {
+        const tr = el("tr");
+        tr.append(
+          el("td", "mono", idx === 0 ? (n.action || "(state)") : ""),
+          el("td", "mono", d.var),
+          el("td", "mono", formatCompactVal(d.observed)),
+          el("td", "mono", formatCompactVal(d.expected))
+        );
+        tbl.append(tr);
+      });
+    }
+    wrap.append(tbl);
+    box.append(wrap);
+  }
+
+  if (Array.isArray(diag.enabled) && diag.enabled.length) {
+    const suffix = diag.enabled_more > 0 ? " (+" + diag.enabled_more + " more)" : "";
+    box.append(el("div", "diag-sub", "Enabled actions at frontier" + suffix));
+    const wrap = el("div", "table-wrap");
+    const tbl = el("table");
+    const hr = el("tr");
+    for (const h of ["Action", "State", "Produces"]) hr.append(el("th", null, h));
+    tbl.append(hr);
+    for (const e of diag.enabled) {
+      const tr = el("tr");
+      tr.append(
+        el("td", "mono", e.action),
+        el("td", null, e.matches_state ? "matches" : "differs"),
+        el("td", "mono", formatCompactVal(e.produces))
+      );
+      tbl.append(tr);
+    }
+    wrap.append(tbl);
+    box.append(wrap);
+  }
+
+  if (Array.isArray(diag.hints) && diag.hints.length) {
+    box.append(el("div", "diag-sub", "Hints"));
+    const ul = el("ul");
+    for (const h of diag.hints) ul.append(el("li", null, h));
+    box.append(ul);
+  }
+
+  if (Array.isArray(diag.notes) && diag.notes.length) {
+    box.append(el("div", "diag-sub", "Notes"));
+    const ul = el("ul");
+    for (const n of diag.notes) ul.append(el("li", null, n));
+    box.append(ul);
+  }
+
+  if (diag.failed_observation) {
+    const det = el("details");
+    det.append(el("summary", null, "Failed observation payload"), renderJson(diag.failed_observation));
+    box.append(det);
+  }
+
+  if (Array.isArray(diag.before) && diag.before.length) {
+    const det = el("details");
+    det.append(el("summary", null, "Frontier states before failure (" + diag.before.length + ")"), renderJson(diag.before));
+    box.append(det);
+  }
+
+  return box;
+}
+
+function renderFormalEntryCard(execIdx, entry, currentStepNum, formalStatus) {
+  const classes = ["tla-card"];
+  if (entry.kind === "hidden") classes.push("hidden-step");
+  if (entry.kind === "stutter") classes.push("stutter-step");
+  if (entry.is_failure) classes.push("failure-step");
+  const isSynced = currentStepNum !== null && entry.linked_step_index === currentStepNum;
+  if (isSynced) classes.push("synced");
+  const isSelected =
+    state.selectedFormal &&
+    state.selectedFormal.execIdx === execIdx &&
+    state.selectedFormal.trackIdx === entry.track_index;
+  if (isSelected) classes.push("selected");
+
+  const card = el("div", classes.join(" "));
+  card.dataset.synced = isSynced ? "1" : "0";
+  card.onclick = () => {
+    state.selectedFormal = { execIdx, trackIdx: entry.track_index };
+    if (typeof entry.linked_step_index === "number") {
+      const idx = keyIndexForStepNumber(entry.linked_step_index);
+      if (idx >= 0) {
+        goTo(idx, true);
+        return;
+      }
+    }
+    renderFormalPanel();
+  };
+
+  const head = el("div", "tla-card-head");
+  head.append(el("span", "tla-idx mono", "#" + (entry.track_index + 1)));
+
+  if (entry.kind === "init") {
+    head.append(el("span", "badge focus", "Init"));
+    if (entry.hidden) head.append(el("span", "badge hidden-kind", "inferred"));
+  } else if (entry.kind === "hidden") {
+    head.append(el("span", "badge hidden-kind", "hidden · inferred"));
+    head.append(el("span", "tla-act mono", entry.action_label || entry.action || "step"));
+  } else if (entry.kind === "stutter") {
+    head.append(el("span", "badge none", "stutter · unchanged"));
+  } else if (entry.kind === "failure") {
+    head.append(el("span", "badge bad", formalStatus));
+    if (entry.action_label || entry.action) {
+      head.append(el("span", "tla-act mono", entry.action_label || entry.action));
+    }
+  } else {
+    head.append(el("span", "badge " + (entry.is_failure ? "bad" : "ok"), entry.is_failure ? formalStatus : "action"));
+    head.append(el("span", "tla-act mono", entry.action_label || entry.action || "transition"));
+  }
+
+  if (typeof entry.linked_step_index === "number") {
+    const linkText =
+      entry.hidden
+        ? "→ Step #" + entry.linked_step_index
+        : entry.linked_step_index === 0
+        ? "Initial (Step #0)"
+        : "Step #" + entry.linked_step_index;
+    head.append(el("span", "tla-link mono", linkText));
+  }
+  card.append(head);
+
+  const stateTable = renderFormalStateTable(entry.state, entry.changed_vars);
+  if (stateTable) card.append(stateTable);
+
+  if (entry.observed) {
+    const det = el("details");
+    const obsLabel =
+      typeof entry.observation_index === "number"
+        ? "Projected observation #" + entry.observation_index
+        : "Projected observation";
+    det.append(el("summary", null, obsLabel), renderJson(entry.observed));
+    det.onclick = (e) => e.stopPropagation();
+    card.append(det);
+  }
+
+  return card;
+}
+
+function renderFormalPanel() {
+  const panel = $("formal-panel");
+  if (panel.hidden) return;
+  panel.replaceChildren();
+  const sides = activeSides().filter((s) => Boolean(s.ex.formal));
+  if (!sides.length) {
+    panel.append(el("div", "empty", "No formal TLA+ trace attached to the selected execution."));
+    return;
+  }
+
+  const currentStepNum = keys.length ? stepNumberForKey(keys[state.p]) : null;
+  let firstSyncedCard = null;
+
+  for (const s of sides) {
+    const formal = s.ex.formal;
+    const track = s.ex.formal_track;
+    const runBox = el("div", "formal-run");
+
+    const hdr = el("div", "formal-header");
+    hdr.append(el("h2", null, "Formal Trace (TLA+)" + (sides.length > 1 ? " · " + s.ex.label : "")));
+    hdr.append(el("span", "badge " + formalStatusClass(formal.status), formal.status));
+    hdr.append(el("span", "badge none", formal.mode));
+    runBox.append(hdr);
+
+    const banner = el("div", "formal-banner " + formalStatusClass(formal.status));
+    const metaRow = el("div", "meta-row");
+    metaRow.append(
+      el("span", "mono", formal.spec_path),
+      el("span", "mono", "matched " + formal.matched + "/" + formal.observations),
+      el(
+        "span",
+        "mono",
+        "actions " + (formal.covered_actions || []).length + "/" + (formal.declared_actions || []).length
+      )
+    );
+    banner.append(metaRow);
+    if (formal.message) banner.append(el("div", null, formal.message));
+    runBox.append(banner);
+
+    const diagBox = renderFormalDiagnostics(formal);
+    if (diagBox) runBox.append(diagBox);
+
+    if (track && Array.isArray(track.entries) && track.entries.length) {
+      const timeline = el("div", "tla-timeline");
+      for (const entry of track.entries) {
+        const card = renderFormalEntryCard(s.i, entry, currentStepNum, formal.status);
+        if (!firstSyncedCard && card.dataset.synced === "1") firstSyncedCard = card;
+        timeline.append(card);
+      }
+      runBox.append(timeline);
+    } else {
+      runBox.append(el("div", "empty", "No witness behavior steps recorded."));
+    }
+
+    if (Array.isArray(formal.declared_actions) && formal.declared_actions.length) {
+      const cov = el("div", "tla-cov");
+      cov.append(el("div", "label", "Declared TLA+ actions"));
+      const pills = el("div", "tla-cov-pills");
+      const coveredSet = new Set(formal.covered_actions || []);
+      for (const act of formal.declared_actions) {
+        pills.append(el("span", "badge " + (coveredSet.has(act) ? "ok" : "none"), act));
+      }
+      cov.append(pills);
+      runBox.append(cov);
+    }
+
+    panel.append(runBox);
+  }
+
+  if (firstSyncedCard) {
+    firstSyncedCard.scrollIntoView({ block: "nearest" });
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Navigation, hash persistence, playback
+// -----------------------------------------------------------------------------
+
+function saveHash() {
+  const parts = ["a=" + state.a, "p=" + state.p];
+  if (state.b !== null) parts.push("b=" + state.b);
+  if (activeHasFormal() && state.view !== "dual") parts.push("v=" + state.view);
+  try {
+    history.replaceState(null, "", "#" + parts.join("&"));
+  } catch (e) {
+    /* sandboxed viewer may disallow history.replaceState */
+  }
+}
+
+function readHash() {
+  const out = {};
+  for (const part of location.hash.slice(1).split("&")) {
+    const [k, v] = part.split("=");
+    if (k === "v" && (v === "dual" || v === "concrete" || v === "formal")) {
+      out.v = v;
+    } else if (/^\d+$/.test(v || "")) {
+      out[k] = Number(v);
+    }
+  }
+  return out;
+}
+
+function goTo(idx, manual) {
+  if (manual) stop();
+  state.p = keys.length ? Math.max(0, Math.min(keys.length - 1, idx)) : 0;
+  markCurrentStep();
+  renderStage();
+  renderFormalPanel();
+  saveHash();
+}
+
+function onExecutionChanged() {
+  stop();
+  state.selectedFormal = null;
+  rebuildKeys();
+  applyWorkspaceLayout();
+  renderHeader();
+  renderExecutions();
+  renderStepList();
+  goTo(firstFailureIndex(), false);
+}
+
+function stop() {
+  state.playing = false;
+  clearTimeout(timer);
+  $("play").textContent = "▶ Play";
+}
+
+function tickPlayback() {
+  if (!state.playing) return;
+  if (state.p >= keys.length - 1) return stop();
+  goTo(state.p + 1, false);
+  const sides = activeSides();
+  const curKey = keys[state.p];
+  const curStep = stepNumberForKey(curKey);
+  const hitConcreteFail = sides.some((s) => {
+    const v = verdictAt(s, curKey);
+    return v === "mismatch" || v === "error";
+  });
+  const hitFormalFail = formalLinkInfoForStep(sides, curStep).hasFail;
+  if (hitConcreteFail || hitFormalFail) return stop();
+  timer = setTimeout(tickPlayback, 1400 / Number($("speed").value));
+}
+
+function togglePlay() {
+  if (state.playing) return stop();
+  if (state.p >= keys.length - 1) goTo(0, false);
+  state.playing = true;
+  $("play").textContent = "⏸ Pause";
+  timer = setTimeout(tickPlayback, 1400 / Number($("speed").value));
+}
+
+$("play").onclick = togglePlay;
+$("prev").onclick = () => goTo(state.p - 1, true);
+$("next").onclick = () => goTo(state.p + 1, true);
+$("first").onclick = () => goTo(0, true);
+$("last").onclick = () => goTo(keys.length - 1, true);
+
+document.addEventListener("keydown", (e) => {
+  if (e.target instanceof HTMLSelectElement || e.ctrlKey || e.metaKey || e.altKey) return;
+  const actions = {
+    ArrowRight: () => goTo(state.p + 1, true),
+    ArrowDown: () => goTo(state.p + 1, true),
+    ArrowLeft: () => goTo(state.p - 1, true),
+    ArrowUp: () => goTo(state.p - 1, true),
+    Home: () => goTo(0, true),
+    End: () => goTo(keys.length - 1, true),
+    " ": togglePlay,
+    f: () => goTo(firstFailureIndex(), true),
+    F: () => goTo(firstFailureIndex(), true),
+    t: cycleTheme,
+    T: cycleTheme,
+  };
+  if (actions[e.key]) {
+    e.preventDefault();
+    actions[e.key]();
+  }
+});
+
+function expectedOutcomeFor(command, side) {
+  const s = String(side || "").toLowerCase();
+  if (command !== "run" && (s === "before" || s === "mutant")) return "fail";
+  return "pass";
+}
+
+(function init() {
+  const parsed = readHash();
+  if (parsed.v) state.view = parsed.v;
+  const n = (D.executions || []).length;
+  if (!n) {
+    renderHeader();
+    $("controls").hidden = true;
+    $("step-list").hidden = true;
+    $("workspace").style.gridTemplateColumns = "1fr";
+    $("stage").append(
+      el("h2", null, "No executions recorded"),
+      el("div", "check-box warn", "Nothing ran — inspect the notices at the top of this page.")
+    );
+    return;
+  }
+
+  const isValid = (i) => Number.isInteger(i) && i >= 0 && i < n;
+  if (isValid(parsed.a)) {
+    state.a = parsed.a;
+    state.b = isValid(parsed.b) && parsed.b !== parsed.a ? parsed.b : null;
+  } else {
+    const distinctSides = [...new Set(D.executions.map((ex) => ex.side))];
+    const pickForSide = (side) => {
+      const indices = D.executions
+        .map((ex, i) => i)
+        .filter((i) => D.executions[i].side === side);
+      const expected = expectedOutcomeFor(D.command, side);
+      const outlier = indices.find(
+        (i) => String(D.executions[i].outcome || "").toLowerCase() !== expected
+      );
+      return outlier === undefined ? indices[0] : outlier;
+    };
+    state.a = pickForSide(distinctSides[0]);
+    if (distinctSides.length > 1) {
+      state.b = pickForSide(distinctSides[1]);
+    } else {
+      const other = D.executions.findIndex(
+        (ex, i) =>
+          i !== state.a &&
+          String(ex.outcome || "").toLowerCase() !==
+            String(D.executions[state.a].outcome || "").toLowerCase()
+      );
+      state.b = other >= 0 ? other : null;
+    }
+  }
+
+  rebuildKeys();
+  applyWorkspaceLayout();
+  renderHeader();
+  renderExecutions();
+  renderStepList();
+  goTo(Number.isInteger(parsed.p) ? parsed.p : firstFailureIndex(), false);
+})();
+</script>
+<!-- GitHub's PR Artifacts viewer strips <script> execution until recreated, while allowing inline
+     onerror handlers. This empty data: image fails under CSP and recreates the main script once.
+     When opened locally from disk, window.__anabasisReplay is already true so this is a no-op. -->
+<img src="data:," alt="" hidden onerror="if(!window.__anabasisReplay){document.querySelectorAll('script:not([type])').forEach(function(s){var n=document.createElement('script');n.textContent=s.textContent;s.replaceWith(n)})}">
+</body>
+</html>
