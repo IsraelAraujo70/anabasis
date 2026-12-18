@@ -16,6 +16,7 @@ pub mod lifecycle;
 pub mod mutant;
 pub mod mutant_suite;
 pub mod pair;
+pub mod pr_proof;
 pub mod provider;
 pub mod redact;
 pub mod redis;
