@@ -65,6 +65,25 @@ pub enum Command {
         force: bool,
     },
 
+    /// Auto-detect repository stack and set up anabasis.yaml, specs, agent skills, and optional MCP config.
+    Setup {
+        /// Target repository directory (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Where to install the Anabasis SKILL.md (auto, agents, claude, both, or none).
+        #[arg(long, value_enum, default_value_t = crate::setup::AgentsTarget::Auto)]
+        agents: crate::setup::AgentsTarget,
+        /// Create or merge the native Anabasis MCP server entry into .mcp.json.
+        #[arg(long)]
+        mcp: bool,
+        /// Configuration level: 1 (plug-and-play) or 2 (full worktree/slot isolation).
+        #[arg(long, default_value_t = 1)]
+        level: u8,
+        /// Overwrite existing config, skills, starter spec, or conflicting .mcp.json entry.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Validate anabasis.yaml, optional spec file or directory, and referenced TLA+ models.
     Validate {
         /// Optional path to a single *.yaml spec file or a suite directory.
@@ -258,6 +277,46 @@ pub enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+
+    /// Compile or verify a tamper-evident Proof-Carrying PR Bundle (pr-proof.json + pr-proof.md).
+    PrProof {
+        /// Verify an existing pr-proof.json (or directory containing it) instead of building.
+        #[arg(long)]
+        verify: Option<PathBuf>,
+        /// Path to suite.json evidence.
+        #[arg(long)]
+        suite: Option<PathBuf>,
+        /// Optional baseline suite.json for per-model TLA+ coverage deltas.
+        #[arg(long)]
+        baseline_suite: Option<PathBuf>,
+        /// Path to pair.json evidence (repeatable).
+        #[arg(long = "pair")]
+        pairs: Vec<PathBuf>,
+        /// Path to mutant.json evidence (repeatable).
+        #[arg(long = "mutant")]
+        mutants: Vec<PathBuf>,
+        /// Path to mutant_suite.json evidence (repeatable).
+        #[arg(long = "mutant-suite")]
+        mutant_suites: Vec<PathBuf>,
+        /// Path to explore.json evidence.
+        #[arg(long)]
+        explore: Option<PathBuf>,
+        /// Explicit commit SHA override.
+        #[arg(long)]
+        sha: Option<String>,
+        /// Optional PR or bundle title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Fail the bundle if formal TLA+ coverage regresses relative to --baseline-suite.
+        #[arg(long)]
+        no_formal_regression: bool,
+        /// Output directory for pr-proof.json and pr-proof.md.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Start the native Model Context Protocol (MCP) JSON-RPC 2.0 server on stdio.
+    Mcp,
 }
 
 /// Entrypoint invoked by `main`. Maps `clap` usage errors to exit code `3` so
@@ -291,6 +350,25 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             let summary = init_project(&dir, level, force)?;
             let rendered = serde_json::to_string_pretty(&summary)
                 .context("failed to serialize init summary JSON")?;
+            println!("{rendered}");
+            Ok(EXIT_OK)
+        }
+        Command::Setup {
+            dir,
+            agents,
+            mcp,
+            level,
+            force,
+        } => {
+            let summary = crate::setup::setup_project(&crate::setup::SetupOptions {
+                dir,
+                agents,
+                mcp,
+                level,
+                force,
+            })?;
+            let rendered = serde_json::to_string_pretty(&summary)
+                .context("failed to serialize setup summary JSON")?;
             println!("{rendered}");
             Ok(EXIT_OK)
         }
@@ -536,47 +614,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 None => crate::synthesize::SynthesizeMode::Counterexample,
             };
 
-            let (formal_defaults, search_roots) = if let Some(config_path) = cli.config {
-                let config = ProjectConfig::load(&config_path)?;
-                let raw_config_dir = config_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let config_dir = crate::lifecycle::absolutize_path(raw_config_dir)?;
-                let mut roots = Vec::new();
-                let repo_opt = match cli.repo {
-                    Some(r) => Some(crate::lifecycle::absolutize_path(&r)?),
-                    None => config
-                        .repo
-                        .as_deref()
-                        .map(|r| {
-                            let p = Path::new(r);
-                            let joined = if p.is_absolute() {
-                                p.to_path_buf()
-                            } else {
-                                config_dir.join(p)
-                            };
-                            crate::lifecycle::absolutize_path(&joined)
-                        })
-                        .transpose()?,
-                };
-                if let Some(repo) = repo_opt
-                    && repo.is_dir()
-                {
-                    roots.push(repo);
-                }
-                roots.push(config_dir);
-                (config.formal, roots)
-            } else {
-                let mut roots = Vec::new();
-                if let Some(repo) = cli.repo {
-                    let abs_repo = crate::lifecycle::absolutize_path(&repo)?;
-                    if abs_repo.is_dir() {
-                        roots.push(abs_repo);
-                    }
-                }
-                (crate::config::FormalDefaults::default(), roots)
-            };
+            let (formal_defaults, search_roots) = resolve_synthesize_context(cli.config, cli.repo)?;
 
             let report = crate::synthesize::synthesize(&crate::synthesize::SynthesizeOptions {
                 spec: spec.as_deref(),
@@ -633,10 +671,116 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             println!("{rendered}");
             Ok(report.exit_code())
         }
+        Command::PrProof {
+            verify,
+            suite,
+            baseline_suite,
+            pairs,
+            mutants,
+            mutant_suites,
+            explore,
+            sha,
+            title,
+            no_formal_regression,
+            out,
+        } => {
+            if let Some(verify_path) = verify {
+                if suite.is_some()
+                    || baseline_suite.is_some()
+                    || !pairs.is_empty()
+                    || !mutants.is_empty()
+                    || !mutant_suites.is_empty()
+                    || explore.is_some()
+                    || sha.is_some()
+                    || title.is_some()
+                    || no_formal_regression
+                    || out.is_some()
+                {
+                    bail!("--verify cannot be combined with pr-proof build options");
+                }
+                let verification = crate::pr_proof::verify_pr_proof(&verify_path)?;
+                let rendered = serde_json::to_string_pretty(&verification)
+                    .context("failed to serialize pr-proof verification JSON")?;
+                println!("{rendered}");
+                return Ok(verification.exit_code());
+            }
+
+            let bundle = crate::pr_proof::build_pr_proof(&crate::pr_proof::PrProofOptions {
+                suite,
+                baseline_suite,
+                pairs,
+                mutants,
+                mutant_suites,
+                explore,
+                sha,
+                title,
+                out_dir: out.unwrap_or_else(|| PathBuf::from(".anabasis/pr-proof")),
+                no_formal_regression,
+            })?;
+            let rendered = std::fs::read_to_string(&bundle.json_path).with_context(|| {
+                format!(
+                    "failed to read generated pr-proof JSON at '{}'",
+                    bundle.json_path.display()
+                )
+            })?;
+            print!("{rendered}");
+            Ok(bundle.exit_code())
+        }
+        Command::Mcp => {
+            crate::mcp::run_stdio()?;
+            Ok(EXIT_OK)
+        }
     }
 }
 
-fn load_workbench(
+pub(crate) fn resolve_synthesize_context(
+    config: Option<PathBuf>,
+    repo: Option<PathBuf>,
+) -> Result<(crate::config::FormalDefaults, Vec<PathBuf>)> {
+    if let Some(config_path) = config {
+        let project_cfg = ProjectConfig::load(&config_path)?;
+        let raw_config_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let config_dir = crate::lifecycle::absolutize_path(raw_config_dir)?;
+        let mut roots = Vec::new();
+        let repo_opt = match repo {
+            Some(r) => Some(crate::lifecycle::absolutize_path(&r)?),
+            None => project_cfg
+                .repo
+                .as_deref()
+                .map(|r| {
+                    let p = Path::new(r);
+                    let joined = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        config_dir.join(p)
+                    };
+                    crate::lifecycle::absolutize_path(&joined)
+                })
+                .transpose()?,
+        };
+        if let Some(repo_dir) = repo_opt
+            && repo_dir.is_dir()
+        {
+            roots.push(repo_dir);
+        }
+        roots.push(config_dir);
+        Ok((project_cfg.formal, roots))
+    } else {
+        let mut roots = Vec::new();
+        if let Some(repo_path) = repo {
+            let abs_repo = crate::lifecycle::absolutize_path(&repo_path)?;
+            if abs_repo.is_dir() {
+                roots.push(abs_repo);
+            }
+        }
+        Ok((crate::config::FormalDefaults::default(), roots))
+    }
+}
+
+pub(crate) fn load_workbench(
     config_opt: Option<PathBuf>,
     workdir: Option<PathBuf>,
     repo: Option<PathBuf>,
@@ -659,7 +803,7 @@ fn load_workbench(
     Workbench::from_config(config, config_dir, workdir, repo, slots)
 }
 
-fn spec_parent_dir(spec_path: &Path) -> &Path {
+pub(crate) fn spec_parent_dir(spec_path: &Path) -> &Path {
     spec_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1449,6 +1593,70 @@ mod tests {
 
         let cli = Cli::try_parse_from(["anabasis", "doctor"]).unwrap();
         assert!(matches!(cli.command, Command::Doctor));
+
+        let cli = Cli::try_parse_from([
+            "anabasis", "setup", "--dir", "proj", "--agents", "both", "--mcp", "--level", "2",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Setup {
+                agents: crate::setup::AgentsTarget::Both,
+                mcp: true,
+                level: 2,
+                force: true,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "anabasis",
+            "pr-proof",
+            "--suite",
+            "suite.json",
+            "--baseline-suite",
+            "base.json",
+            "--pair",
+            "p1.json",
+            "--mutant",
+            "m1.json",
+            "--mutant-suite",
+            "ms1.json",
+            "--explore",
+            "exp.json",
+            "--sha",
+            "deadbeef",
+            "--title",
+            "PR #42",
+            "--no-formal-regression",
+            "--out",
+            "bundle",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::PrProof {
+                verify: None,
+                suite: Some(_),
+                baseline_suite: Some(_),
+                no_formal_regression: true,
+                ..
+            }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["anabasis", "pr-proof", "--verify", "pr-proof.json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::PrProof {
+                verify: Some(_),
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["anabasis", "mcp"]).unwrap();
+        assert!(matches!(cli.command, Command::Mcp));
     }
 
     #[test]
