@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::chaos::{self, ChaosProviderConfig};
 use crate::spec::HttpMethod;
 
 pub const CONFIG_VERSION: u32 = 2;
@@ -62,6 +63,10 @@ pub struct ProjectConfig {
     pub http_delay_ms: u64,
     #[serde(default)]
     pub providers: ProvidersConfig,
+    #[serde(default)]
+    pub chaos_providers: Vec<ChaosProviderConfig>,
+    #[serde(default)]
+    pub clock: Option<ClockConfig>,
     #[serde(default)]
     pub formal: FormalDefaults,
 
@@ -474,6 +479,64 @@ fn default_provider_runtime() -> String {
     "node".to_string()
 }
 
+/// Virtual clock backend kind configured under `clock:` in `anabasis.yaml`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockKind {
+    /// Drives a loopback HTTP dev-clock endpoint (e.g. `POST /dev/clock`, `DELETE /dev/clock`).
+    Http,
+    /// Writes `{"now_ms": ..., "offset_s": ...}` atomically to a relative JSON file inside worktree/workdir.
+    File,
+}
+
+/// Optional single authentication/control header sent to an HTTP virtual clock endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClockHeader {
+    pub name: String,
+    pub value: String,
+}
+
+/// Virtual clock control configuration (`clock:` in `anabasis.yaml`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClockConfig {
+    pub kind: ClockKind,
+    /// Declared service name for `kind: http` (mutually exclusive with `url`).
+    #[serde(default)]
+    pub service: Option<String>,
+    /// Explicit loopback base URL for `kind: http` (mutually exclusive with `service`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Endpoint path for `kind: http` (defaults to `"/dev/clock"`), or relative JSON
+    /// file path inside worktree/workdir (required for `kind: file`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// HTTP method used for `advance` and `set` actions (default `POST`, `kind: http` only).
+    #[serde(default = "default_post_method")]
+    pub method: HttpMethod,
+    /// HTTP method used for `reset` action (default `DELETE`, `kind: http` only).
+    #[serde(default = "default_delete_method")]
+    pub reset_method: HttpMethod,
+    /// Optional single control header sent on `kind: http` clock requests.
+    #[serde(default)]
+    pub header: Option<ClockHeader>,
+    /// Optional map of control headers sent on `kind: http` clock requests.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+fn default_delete_method() -> HttpMethod {
+    HttpMethod::Delete
+}
+
+impl ClockConfig {
+    /// Resolved HTTP path (defaults to `"/dev/clock"` when omitted).
+    pub fn http_path(&self) -> &str {
+        self.path.as_deref().unwrap_or("/dev/clock")
+    }
+}
+
 /// Level 2 concurrent slot allocation and port offset rules.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -740,6 +803,8 @@ impl ProjectConfig {
         self.validate_redis()?;
         self.validate_personas()?;
         self.validate_providers()?;
+        self.validate_chaos_providers()?;
+        self.validate_clock()?;
         self.validate_lifecycle()?;
         self.validate_slots_and_ports()?;
         self.validate_mutant()?;
@@ -795,8 +860,14 @@ impl ProjectConfig {
     }
 
     fn validate_services(&self) -> Result<()> {
-        if self.services.is_empty() && self.containers.is_empty() && self.compose.is_none() {
-            bail!("config must declare at least one service, container, or compose setup");
+        if self.services.is_empty()
+            && self.containers.is_empty()
+            && self.compose.is_none()
+            && self.chaos_providers.is_empty()
+        {
+            bail!(
+                "config must declare at least one service, container, compose, or chaos_provider setup"
+            );
         }
         let has_lifecycle_up = self.lifecycle.as_ref().is_some_and(|l| l.up.is_some());
         for (name, svc) in &self.services {
@@ -1149,6 +1220,90 @@ impl ProjectConfig {
         Ok(())
     }
 
+    fn validate_chaos_providers(&self) -> Result<()> {
+        let mut seen_names = std::collections::BTreeSet::new();
+        let mut seen_vars = std::collections::BTreeSet::new();
+        for cp in &self.chaos_providers {
+            chaos::validate_chaos_provider(cp)?;
+            chaos::validate_chaos_provider_env(cp, &self.env_guard)?;
+            if !seen_names.insert(&cp.name) {
+                bail!(
+                    "chaos_providers '{}': duplicate chaos provider name",
+                    cp.name
+                );
+            }
+            if let Some(var) = &cp.env_var
+                && !seen_vars.insert(var)
+            {
+                bail!("chaos_providers '{}': duplicate env_var '{var}'", cp.name);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_clock(&self) -> Result<()> {
+        let Some(clock) = &self.clock else {
+            return Ok(());
+        };
+        match clock.kind {
+            ClockKind::Http => {
+                match (&clock.service, &clock.url) {
+                    (Some(svc), None) => {
+                        if !self.services.contains_key(svc) {
+                            bail!("clock.service references unknown service '{svc}'");
+                        }
+                    }
+                    (None, Some(url)) => {
+                        if url.trim().is_empty() {
+                            bail!("clock.url cannot be empty");
+                        }
+                        if !self.env_guard.allow_non_loopback_services && !is_loopback_url(url) {
+                            bail!(
+                                "clock.url '{url}' must target loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true"
+                            );
+                        }
+                    }
+                    _ => bail!("clock (kind: http) must specify exactly one of service or url"),
+                }
+                let path = clock.http_path();
+                if !path.starts_with('/') || path.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+                    bail!(
+                        "clock.path '{path}' must start with '/' and contain no control characters"
+                    );
+                }
+                if let Some(h) = &clock.header {
+                    crate::env_guard::validate_header(&h.name, &h.value, &self.env_guard)
+                        .context("clock.header")?;
+                }
+                for (k, v) in &clock.headers {
+                    crate::env_guard::validate_header(k, v, &self.env_guard)
+                        .context("clock.headers")?;
+                }
+            }
+            ClockKind::File => {
+                if clock.service.is_some()
+                    || clock.url.is_some()
+                    || clock.header.is_some()
+                    || !clock.headers.is_empty()
+                {
+                    bail!("clock (kind: file) cannot specify service, url, header, or headers");
+                }
+                let Some(path) = clock.path.as_deref() else {
+                    bail!("clock (kind: file) requires a relative 'path'");
+                };
+                if path.trim().is_empty()
+                    || Path::new(path).is_absolute()
+                    || path.starts_with('/')
+                    || path.starts_with('\\')
+                    || path.split(['/', '\\']).any(|seg| seg == "..")
+                {
+                    bail!("clock.path '{path}' must be a non-empty relative path free of '..'");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_lifecycle(&self) -> Result<()> {
         let Some(lc) = &self.lifecycle else {
             return Ok(());
@@ -1208,6 +1363,11 @@ impl ProjectConfig {
             && let Some(port) = redis.port
         {
             register(port, "redis".to_string())?;
+        }
+        for cp in &self.chaos_providers {
+            if let Some(port) = cp.port {
+                register(port, format!("chaos_providers.{}", cp.name))?;
+            }
         }
 
         if let Some(slots) = &self.slots {
@@ -1671,6 +1831,71 @@ mutant:
         assert!(
             ProjectConfig::parse_str(
                 "services:\n  api: { url: http://127.0.0.1:3000 }\nenv_guard:\n  synthetic_literals: [\"bad literal\"]\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_and_validates_chaos_providers_and_clock() {
+        let yaml = r#"
+version: 2
+services:
+  api:
+    url: http://127.0.0.1:3000
+chaos_providers:
+  - name: pix-gateway
+    env_var: PIX_GATEWAY_URL
+    routes:
+      - method: POST
+        path: /v1/transfers/*
+        status: 201
+        body: { ok: true }
+clock:
+  kind: http
+  service: api
+  path: /dev/clock
+  header:
+    name: x-clock-key
+    value: qa-clock-secret
+"#;
+        let cfg = ProjectConfig::parse_str(yaml).unwrap();
+        assert_eq!(cfg.chaos_providers.len(), 1);
+        assert_eq!(cfg.chaos_providers[0].name, "pix-gateway");
+        assert_eq!(cfg.chaos_providers[0].port, None);
+        let clock = cfg.clock.as_ref().unwrap();
+        assert_eq!(clock.kind, ClockKind::Http);
+        assert_eq!(clock.http_path(), "/dev/clock");
+
+        // File clock mode validates relative path and rejects traversal.
+        let file_clock = ProjectConfig::parse_str(
+            r#"
+services:
+  api: { url: http://127.0.0.1:3000 }
+clock:
+  kind: file
+  path: .anabasis/virtual-clock.json
+"#,
+        )
+        .unwrap();
+        assert_eq!(file_clock.clock.as_ref().unwrap().kind, ClockKind::File);
+
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\nclock:\n  kind: file\n  path: ../escape.json\n"
+            )
+            .is_err()
+        );
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\nclock:\n  kind: http\n  url: https://evil.example\n"
+            )
+            .is_err()
+        );
+        // Duplicate explicit port between service and chaos provider rejected.
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { port: 4100, start: \"node a.js\" }\nchaos_providers:\n  - name: gw\n    port: 4100\n"
             )
             .is_err()
         );

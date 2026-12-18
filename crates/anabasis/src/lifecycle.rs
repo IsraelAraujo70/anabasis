@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use crate::aws::ResolvedAwsConfig;
+use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{DatabaseConfig, HookSpec, MAX_SLOTS_LIMIT, ProjectConfig, ServiceConfig};
 use crate::containers::{self, RunningContainers};
 use crate::env_guard::{self, EnvOrigin};
@@ -2085,10 +2086,31 @@ impl Workbench {
             }
         };
 
-        let provider_env = running_providers
+        let merged_chaos = chaos::merge_chaos_configs(
+            &self.config.chaos_providers,
+            &spec.requires.chaos_providers,
+        );
+        let running_chaos: Option<RunningChaosProviders> = if merged_chaos.is_empty() {
+            None
+        } else {
+            match chaos::start_chaos_providers(
+                &merged_chaos,
+                &self.config.env_guard,
+                |base| self.config.slot_port(base, ctx.slot),
+                Some(&evidence_dir),
+            ) {
+                Ok(c) => Some(c),
+                Err(e) => return fail_early(format!("chaos providers: {e:#}")),
+            }
+        };
+
+        let mut provider_env = running_providers
             .as_ref()
             .map(RunningProviders::env_vars)
             .unwrap_or_default();
+        if let Some(chaos) = &running_chaos {
+            provider_env.extend(chaos.env_vars());
+        }
         let provider_records = running_providers
             .as_ref()
             .map(|p| p.records.clone())
@@ -2190,6 +2212,19 @@ impl Workbench {
         };
         let runtime_templates = ctx.runtime_templates(resolved_aws.as_ref());
 
+        if let Some(chaos) = &running_chaos {
+            let svc_urls: BTreeMap<String, String> = resolved_services
+                .iter()
+                .map(|(k, v)| (k.clone(), v.base_url.clone()))
+                .collect();
+            chaos.set_service_urls(&svc_urls);
+        }
+
+        let chaos_handles = running_chaos
+            .as_ref()
+            .map(RunningChaosProviders::handles)
+            .unwrap_or_default();
+
         let target = RunTarget {
             root_dir: ctx.worktree.clone(),
             config_dir: self.config_dir.clone(),
@@ -2200,6 +2235,7 @@ impl Workbench {
             aws: resolved_aws,
             runtime_templates,
             providers: provider_records,
+            chaos_providers: chaos_handles,
             applied_flags: spec.requires.flags.clone(),
             applied_env,
             sha: (!ctx.sha.is_empty()).then(|| ctx.sha.clone()),
@@ -2210,11 +2246,12 @@ impl Workbench {
 
         let result = runner::execute(spec, &self.config, &target, &evidence_dir);
 
-        // Tear down services, containers, and fake providers before returning.
+        // Tear down services, containers, fake providers, and chaos providers before returning.
         stop_managed_children(&mut managed_children);
         drop(_up_guard);
         drop(_running_containers);
         drop(running_providers);
+        drop(running_chaos);
         let _ = std::fs::remove_file(&env_file_path);
 
         result
