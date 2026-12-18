@@ -1,9 +1,11 @@
 # Changelog
 
 What changed in anabasis, newest first, grouped by milestone, with its pull
-request. The
-output formats and their versions are in [`docs/formats.md`](docs/formats.md);
-a change to a format's version is always listed here, under **Formats**.
+request. The Anabasis v2 contract is in
+[`docs/v2-contract.md`](docs/v2-contract.md); historical v0/v1 docs
+(`formats.md`, `ir.md`, `model.md`, etc.) are archived on branch
+[`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
+tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
@@ -615,7 +617,7 @@ this heading down to `0.7.2` is in `1.0.0`.
   `INSTANCE ... WITH`, checking `Init => Abs!Init`, `[][Abs!Next]_absVars`,
   and named invariants/properties with `everystate` == TLC parity and
   concrete TypeScript counterexample traces across text, JSON, and SARIF
-  ([`docs/refinement.md`](docs/refinement.md)).
+  ([`docs/refinement.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/refinement.md)).
 - **Stryker for TLA+ (`anabasis mutate`)**: plants concurrency bugs across
   10 table-driven mutation operators (`drop-status-guard`,
   `relax-conditional-update`, `drop-row-lock`, `unwrap-transaction`,
@@ -625,11 +627,11 @@ this heading down to `0.7.2` is in `1.0.0`.
   user promises, and hand-written `.tla` refinements with `--min-score`,
   opt-in per-mutant `tsc --noEmit` (`--typecheck`), cheap `--entity`
   filtering, over-budget slice skipping, and exact uncovered lock-outside-tx
-  omissions ([`docs/stryker.md`](docs/stryker.md)).
+  omissions ([`docs/stryker.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/stryker.md)).
 
 **Formats**
 
-- Output format versions in `1.0.0` ([`docs/formats.md`](docs/formats.md)):
+- Output format versions in `1.0.0` ([`docs/formats.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/formats.md)):
   `ir` **18**, `check` **12**, `mutate` **2**, `conform` **1**, `watch`
   **4**, `baseline` **1**, and SARIF 2.1.0.
 
@@ -756,7 +758,7 @@ this heading down to `0.7.2` is in `1.0.0`.
   `CONSTANT`, `init`/`next`/`vars` defaults or `spec_op`, optional
   `invariants`/`properties`) to verify that an extracted TypeScript backend
   entity model refines a hand-written `.tla` specification of intent
-  ([`docs/refinement.md`](docs/refinement.md)).
+  ([`docs/refinement.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/refinement.md)).
 - Generated wrapper TLA+ modules (`AnabasisAbs == INSTANCE <AbstractModule> WITH ...`)
   with stable committed-state aliases (`committed`, `cvals`, `row`), checking
   `Init => Abs!Init`, `[][Abs!Next]_absVars`, named invariants, and temporal
@@ -1165,7 +1167,7 @@ this heading down to `0.7.2` is in `1.0.0`.
 **Formats**
 
 - `mutate`: `0` -> `1`. Promoted `anabasis mutate --format json` to a versioned
-  format in [`docs/formats.md`](docs/formats.md#mutate-report) with pinned key
+  format in [`docs/formats.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/formats.md#mutate-report) with pinned key
   paths (`tests/fixtures/mutate-v1.keys`) and optional top-level `threshold`
   (`min_score`, `met`).
 
@@ -1334,7 +1336,7 @@ this heading down to `0.7.2` is in `1.0.0`.
   whose code the extractor does not follow is `not_modeled`, one that does
   not parse is `invalid`, one whose model went over its budget is
   `unknown`: none of the three is ever counted as killed or as survived.
-- [`docs/stryker.md`](docs/stryker.md): the operators, how a mutant maps
+- [`docs/stryker.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/stryker.md): the operators, how a mutant maps
   to the promises that cover it, the statuses, the score, the report, and
   the numbers on the corpus twins.
 
@@ -1369,7 +1371,7 @@ this heading down to `0.7.2` is in `1.0.0`.
   with one `trace`, shown at the first place); for a user promise, a
   finding with `places` and one `trace` in place of `at`. Per place it
   says what v9 said: a reader repeats the transitions for each place
-  ([`docs/formats.md`](docs/formats.md), "Findings of the havoc step"). A
+  ([`docs/formats.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/formats.md), "Findings of the havoc step"). A
   report with no such finding differs from v9 in its version alone.
 - watch line **v4**: its `report` is a check report v10.
 
@@ -1421,7 +1423,7 @@ this heading down to `0.7.2` is in `1.0.0`.
   checker replaces with native code, the 10 compared with TLC run; reaching
   one of the other 38 is refused by name. On tlaplus/Examples, 132 of 149
   models now give TLC's answer (was 101), 17 are refused, none differs
-  ([`docs/tla-parity.md`](docs/tla-parity.md)).
+  ([`docs/tla-parity.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/tla-parity.md)).
 - `ALIAS` runs, as on TLC 1.8.0, when it names a record written in the
   spec.
 - Text after a module's closing `====` is no longer scanned (TLC ignores
@@ -1495,7 +1497,7 @@ count and report is what it was, on everystate and on TLC.
   1.7.4's exit statuses, a drop-in for TLC in CI (README, "Replacing TLC in
   CI"). The same verdict, distinct states and counterexample length as TLC
   on every corpus model and on 101 public specs from tlaplus/Examples
-  ([`docs/tla-parity.md`](docs/tla-parity.md)); what it cannot promise
+  ([`docs/tla-parity.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/tla-parity.md)); what it cannot promise
   that for (CommunityModules, TLAPS, what TLC 1.7.4 does not run such as
   `TLCExt`, `Reals`, Unicode and `ALIAS`, values that change between TLC
   runs, other TLC options) it refuses by name with status 255, never with a
@@ -1646,7 +1648,7 @@ count and report is what it was, on everystate and on TLC.
   slicing. Every verdict says what it covers, and every entry point out of
   scope that touches the rows a model holds is listed, never dropped in
   silence. No scope, or an empty one, changes nothing. See
-  [`model.md`](docs/model.md#declared-scope).
+  [`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#declared-scope).
 - Corpus case `52-payment-admin-scope`: a back-office override that sets
   any status breaks `terminal-is-final` on both twins; with the back office
   out of scope only the webhook's late failure does.
@@ -1675,10 +1677,10 @@ count and report is what it was, on everystate and on TLC.
   (5,000,000) per model, `total` (100) for the whole check, and `exit` (3),
   the exit code when a model is too large and nothing is violated. A model
   over its budget is stopped and reported as too large, not covered, never
-  as a pass. See [`model.md`](docs/model.md#the-budget).
+  as a pass. See [`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#the-budget).
 - The `performance` CI job: `check` on a generated project of 32 entities
   and 224 processes, within 120 s, with the time in the job summary and in
-  [`model.md`](docs/model.md#performance).
+  [`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#performance).
 
 ### v1.x, liveness promises (#26)
 
@@ -1688,7 +1690,7 @@ count and report is what it was, on everystate and on TLC.
   autocommit statements; the scenario kills the run between them on
   Postgres (`Pause.crash()` in the harness) and the provider's redelivery
   cannot repair it. No format changed.
-- Liveness promises answered in [`model.md`](docs/model.md#promises-about-what-happens-later):
+- Liveness promises answered in [`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#promises-about-what-happens-later):
   with runs that may die and nothing that has to start, they are
   `promise`s on the committed row.
 
@@ -1700,7 +1702,7 @@ count and report is what it was, on everystate and on TLC.
   or totals carries `keys` (its unique keys, without those made only of
   generated ids), and a `create` carries `on_conflict: "skip"` for
   `createMany({ skipDuplicates: true })`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v13-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v13-and-why).
 
 **Added**
 
@@ -1732,7 +1734,7 @@ count and report is what it was, on everystate and on TLC.
   (`where`), and a new term totals them, `{"sum": R}`, with `R` =
   `{"entity", "field", "where", "of"}`; and the code's `count` and `aggregate({ _sum })` of a tracked
   model are the new operation `aggregate`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v12-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v12-and-why).
 
 **Added**
 
@@ -1754,14 +1756,14 @@ count and report is what it was, on everystate and on TLC.
   a row it relates to by a foreign key); a `read_many` carries `match` and
   `exact`; a condition may be `{"some": list, "in": [...]}`; a promise's
   field term may carry `via` (a foreign key it reads through); a row `lock`
-  may carry `throws`. See [`ir.md`](docs/ir.md#what-changed-from-v11-and-why).
+  may carry `throws`. See [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v11-and-why).
 
 **Added**
 
 - A write whose `where` filters on a related row (`queue: { status: ACTIVE
   }`) is followed: the model reads that row in a step of its own, at the
   statement's snapshot and without its lock, as Postgres does
-  ([`model.md`](docs/model.md#a-related-row)).
+  ([`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#a-related-row)).
 - A promise may read the status of the row a required relation names:
   `promise<Job & { queue: Queue }>(name, (j) => j.status !== RUNNING ||
   j.queue.status !== PAUSED)`. The model holds that row next to the
@@ -1796,13 +1798,13 @@ count and report is what it was, on everystate and on TLC.
   the committed row), a field term in a step names `"row": "before"` or
   `"after"`, and `holds` gains `{"ever": e}` (the row's past). `fields` also
   holds the `Int` fields a write's filter tests when the write changes what
-  a promise names. See [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
+  a promise names. See [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v9-and-why).
 
 **Added**
 
 - `step<Row>(name, (before, after) => ...)` and `ever(row, (r) => ...)` in
   `anabasis.promises.ts`, checked with one history boolean per `ever`, only
-  in the models that use it ([how](docs/model.md#steps-and-history)).
+  in the models that use it ([how](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#steps-and-history)).
 - Corpus case `35-job-step-history`.
 
 ### v1.x, `Decimal` fields in promises (#38)
@@ -1813,14 +1815,14 @@ count and report is what it was, on everystate and on TLC.
   "type": "decimal", "scale"}`, and a value or a promise term may be a
   decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
   `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v10-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v10-and-why).
 
 **Added**
 
 - `delivers(Consumer.prototype.handle, outbox<Row>(m => ...))`: the consumer
   runs only for a row of the outbox a committed transaction wrote, with
   that row's fields, at least once; a consumer with no `delivers` stays
-  free ([`model.md`](docs/model.md#outbox-causality-and-calls-as-events)).
+  free ([`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#outbox-causality-and-calls-as-events)).
 - `rows<Child>((c) => c.fk === p.id).count()` and `calls(fn, (c) => ...)` in
   promises: counts of related rows (committed with their transaction) and
   of calls to a function that leaves the process (no rollback undoes one).
@@ -1842,7 +1844,7 @@ count and report is what it was, on everystate and on TLC.
   the models a promise's relation points at, and theirs, are entities; a
   `create` and a write set relations in `set`; a `read` carries `match`
   and `exact`; a promise over two rows carries `rows`, and its field terms
-  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v7-and-why).
+  `row`. See [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v7-and-why).
 - Check report **v5** (was 4, from #72): every entity and user promise
   report gains `growth` (row bound, symmetry, local states per run of each
   process). A watch line keeps `watch`: **1**; its report says `check`: **5**.
@@ -1852,7 +1854,7 @@ count and report is what it was, on everystate and on TLC.
 - Promises over two different rows, `promise<SeatHold>(name, (a, b) =>
   ...)`, checked on a model of `[check] rows` rows (2 by default), with
   foreign keys, exact reads and locks on a parent row by id
-  ([`model.md`](docs/model.md#several-rows)).
+  ([`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#several-rows)).
 - Symmetry between the concurrent runs of a process, the rows and the ids,
   on by default (`[check] symmetry`); the corpus case
   `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
@@ -1870,7 +1872,7 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
   the rest of the block on the key, so two lookups by the same key, and a
   later test of what they returned, stay tied. A key the table may lack gets
   its own branch (`undefined`, or an `Object.prototype` member). See
-  [`ir.md`](docs/ir.md#constant-tables). Corpus case `36-workflow-plan`.
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#constant-tables). Corpus case `36-workflow-plan`.
 - Equality of two constants is decided, and `for ... of` over a constant
   array is unrolled.
 
@@ -1893,7 +1895,7 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
   its `where` may be `{"same_as": bind}` (a compare-and-set against the
   status a read saw); a value may be a `{"label": ...}` of an enum field.
   Additions only: no earlier field changed meaning. See
-  [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v6-and-why).
 
 **Added**
 
@@ -1920,9 +1922,9 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
   checked ones; with a baseline, entries about the entities left out are
   not stale. With `--changed`, `--update-baseline` or `--format sarif` it
   is refused.
-- [`docs/field-report.md`](docs/field-report.md): anabasis on four public
+- [`docs/field-report.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/field-report.md): anabasis on four public
   NestJS + Prisma backends, every finding triaged, the false-alarm rate and
-  its target; [`docs/field-test/`](docs/field-test/) reruns it from
+  its target; [`docs/field-test/`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1/docs/field-test/) reruns it from
   scratch, and `examples/check_ir` checks an IR from a file for its
   diagnostic.
 
@@ -1937,7 +1939,7 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
   user promise holds either `holds` or `lease` (`field`, `ms`, `kind`:
   `after_expiry` or `fenced`). `fields` also lists every required integer
   of an entity a lease names. See
-  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v5-and-why).
 
 **Added**
 
@@ -1991,7 +1993,7 @@ command line may still change before 1.0.
   uncommitted value outside the range raised is checked again with
   computed values followed further, at most three times, and the refined
   verdict is kept only from a model that follows every run to its end
-  ([`model.md`](docs/model.md#refinement)). Corpus case
+  ([`model.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#refinement)). Corpus case
   `42-cegar-voucher-top-up` was a false alarm and now passes.
 
 ### v1.x, baseline of known findings (#47)
@@ -2014,7 +2016,7 @@ command line may still change before 1.0.
   while only accepted findings remain and 1 on a new one, and the report
   still lists the known ones. A finding is named by promise, entity, file,
   function and transition, without its line. See
-  [`docs/formats.md`](docs/formats.md#the-baseline-of-known-findings).
+  [`docs/formats.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/formats.md#the-baseline-of-known-findings).
 
 ### v1.x, declared assumptions about providers (#22)
 
@@ -2024,7 +2026,7 @@ command line may still change before 1.0.
   it is honest), `callback` on a process, the `ask` operation, `outcome`
   conditions and provider terms in promises. Additions only: an IR with no
   provider is its v4 form. See
-  [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v4-and-why).
 
 **Added**
 
@@ -2032,7 +2034,7 @@ command line may still change before 1.0.
   ask it about a row (`answers`), the entry points it calls (`callback`)
   and `assume(p, 'honest')`; a promise may read what the provider did. The
   model holds that as phantom state, decided once; nothing declared stays
-  adversarial ([model.md](docs/model.md#providers-and-declared-assumptions)).
+  adversarial ([model.md](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/model.md#providers-and-declared-assumptions)).
 - Corpus case `39-payment-honest-provider`: a charge with no answer taken
   for a decline gives store credit back for a charged card.
 
@@ -2045,7 +2047,7 @@ command line may still change before 1.0.
   `unknown`); the `advisory` lock is `key`; the `kafka`, `bullmq` and
   `event` triggers are `message`, with `transport` and `channel`. Renames
   only: no corpus verdict moved. See
-  [`ir.md`](docs/ir.md#what-changed-from-v3-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v3-and-why).
 
 **Added**
 
@@ -2062,7 +2064,7 @@ command line may still change before 1.0.
 - The conform report (`conform --format json`) carries `conform`: **1**.
 - Each line of `watch --format json` carries `watch`: **1** (its report
   carries `check`).
-- [`docs/formats.md`](docs/formats.md) writes down when a version goes up:
+- [`docs/formats.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/formats.md) writes down when a version goes up:
   any change to a format's shape (a field added, removed, renamed or
   retyped, a value added to a closed set, a changed meaning), not the
   wording of free text.
@@ -2123,7 +2125,7 @@ command line may still change before 1.0.
   expression), entities without a status (a model a promise names), `fields`
   (the `Int` fields a promise names), integer comparisons in conditions
   (`cmp`) and kept filters on tracked fields (`match`). See
-  [`ir.md`](docs/ir.md#what-changed-from-v2-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v2-and-why).
 
 **Added**
 
@@ -2156,7 +2158,7 @@ command line may still change before 1.0.
 
 - IR **v2**: `generated` on every entity, the unique fields drawn at random
   at creation that no create sets. See
-  [`ir.md`](docs/ir.md#what-changed-from-v1-and-why).
+  [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v1-and-why).
 
 **Added**
 
@@ -2178,7 +2180,7 @@ command line may still change before 1.0.
 - IR **v1**: `via` is the call stack everywhere, `wrapper` on transactions,
   no `return` (early returns restructured), rows name their unique field,
   `read` has a `where`, `read_many` is a step, new `havoc` op, `uncovered`
-  is `{ at, why }`. See [`ir.md`](docs/ir.md#what-changed-from-v0-and-why).
+  is `{ at, why }`. See [`ir.md`](https://github.com/IsraelAraujo70/anabasis/blob/legacy/v1/docs/ir.md#what-changed-from-v0-and-why).
 
 **Added**
 
