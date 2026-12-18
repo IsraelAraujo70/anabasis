@@ -247,4 +247,72 @@ fn python_wallet_example_validates_and_passes_suite_with_formal_coverage() {
             formal_json.display()
         );
     }
+
+    // 3. Compile and independently verify a Proof-Carrying PR Bundle from suite.json.
+    let proof_dir = tmp.path().join("proof-out");
+    let (pcode, _pout, pjson, perr) = run_bin(&[
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "pr-proof",
+        "--suite",
+        out_dir.join("suite.json").to_str().unwrap(),
+        "--out",
+        proof_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(pcode, 0, "python-wallet pr-proof failed:\nstderr:\n{perr}");
+    assert_eq!(pjson["overall_status"], "verified");
+    assert!(proof_dir.join("pr-proof.json").is_file());
+    assert!(proof_dir.join("pr-proof.md").is_file());
+
+    let (pvcode, _pvout, pvjson, pverr) = run_bin(&[
+        "pr-proof",
+        "--verify",
+        proof_dir.join("pr-proof.json").to_str().unwrap(),
+    ]);
+    assert_eq!(
+        pvcode, 0,
+        "python-wallet pr-proof --verify failed:\nstderr:\n{pverr}"
+    );
+    assert_eq!(pvjson["valid"], true);
+    assert_eq!(pvjson["bundle_hash_valid"], true);
+    assert_eq!(pvjson["manifest_valid"], true);
+
+    // 4. Killer showcase: `anabasis explore` against `--buggy-race` discovers the
+    //    TOCTOU double-debit race (exit 1), auto-shrinks it, and emits dual-track replay.html.
+    let buggy_cfg = example_dir.join("anabasis-buggy.yaml");
+    let explore_workdir = tmp.path().join("explore-workdir");
+    let explore_out = tmp.path().join("explore-out");
+    let (ecode, _eout, ejson, eerr) = run_bin(&[
+        "--config",
+        buggy_cfg.to_str().unwrap(),
+        "--workdir",
+        explore_workdir.to_str().unwrap(),
+        "explore",
+        "--spec",
+        example_dir.join("WalletLedger.tla").to_str().unwrap(),
+        "--cfg",
+        example_dir.join("WalletLedger.cfg").to_str().unwrap(),
+        "--map",
+        example_dir.join("action-map.yaml").to_str().unwrap(),
+        "--seed",
+        "42",
+        "--iterations",
+        "20",
+        "--concurrency",
+        "0.6",
+        "--out",
+        explore_out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        ecode, 1,
+        "expected explore against --buggy-race to exit 1, got {ecode}\nstderr:\n{eerr}\njson:\n{ejson}"
+    );
+    assert!(
+        ejson["bugs_found"].as_u64().unwrap_or(0) >= 1,
+        "expected at least 1 discovered bug: {ejson}"
+    );
+    assert!(explore_out.join("explore.json").is_file());
+    assert!(explore_out.join("explore.md").is_file());
+    assert!(explore_out.join("repro-1.yaml").is_file());
+    assert!(explore_out.join("repro-1-replay.html").is_file());
 }

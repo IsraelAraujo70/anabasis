@@ -26,12 +26,24 @@ pub struct SlotInstance {
 type SlotSelection = (Vec<Arc<SlotReservation>>, Vec<SlotInstance>);
 
 /// Active slot reservation holding an exclusive OS file lock on `slot-<n>.lock`.
-/// Dropping the reservation automatically releases the OS lock (including on crash).
+/// Dropping the reservation explicitly unlocks and closes the OS lock (and a crash
+/// or `SIGKILL` still releases it when the kernel closes the fd).
 #[derive(Debug)]
 pub struct SlotReservation {
     pub instance: SlotInstance,
     pub context: SlotContext,
     _lock: File,
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        // Explicitly call `unlock()` (`flock(LOCK_UN)`) before closing the fd so the OS
+        // lock on the underlying open file description is released immediately even if a
+        // sibling thread concurrently `fork()`s a child process that briefly inherits the
+        // fd before `exec()` closes `O_CLOEXEC`. On crash/`SIGKILL`, closing all fds to
+        // the open file description still releases the lock.
+        let _ = self._lock.unlock();
+    }
 }
 
 /// Marker stored at `<workdir>/slots/slot-<n>.mutant` while a mutant worktree may

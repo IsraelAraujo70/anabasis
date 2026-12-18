@@ -1,16 +1,20 @@
 # anabasis
 
-Declarative, language-agnostic black-box verification and TLA+ trace conformance
-harness for backend services. Run data-only YAML reproduction specs (`init`,
-`validate`, `run`, `pair`, `mutant`, `suite`, `replay`, `down`), verify observed
-runtime state against TLA+ specs in-process (no JVM), score mutation kills, and
-inspect self-contained dual-track HTML/Markdown replays.
+Declarative, language-agnostic black-box verification, model-guided concurrency
+fuzzing, and TLA+ trace conformance harness for backend services. Run data-only
+YAML reproduction specs (`init`, `setup`, `validate`, `run`, `pair`, `mutant`,
+`mutant-suite`, `suite`, `synthesize`, `explore`, `pr-proof`, `replay`, `doctor`,
+`down`, `mcp`), inject HTTP chaos faults and virtual clock steps, verify
+observed runtime state against TLA+ specs in-process (no JVM), score formal
+mutation kills, compile tamper-evident SHA-256 PR proof bundles, and inspect
+self-contained dual-track HTML/Markdown replays.
 
 ```sh
 npm install -D anabasis
-npx anabasis init
+npx anabasis setup --agents both --mcp   # config + specs + coding-agent skills + .mcp.json
 npx anabasis validate specs/
-npx anabasis suite specs/
+npx anabasis suite specs/ --out .anabasis/suite
+npx anabasis pr-proof --suite .anabasis/suite/suite.json --out .anabasis/proof
 ```
 
 This package holds a launcher. The binary comes in the optional dependency
@@ -21,7 +25,8 @@ built into it: a vendored copy of
 [everystate](https://github.com/mattzcarey/everystate) (MIT, copyright (c)
 2026 Matt Carey; see `NOTICE`).
 
-The contract, examples, GitHub Action, and v1 archive (`v1.2.0` / `legacy/v1`)
-are in the [repository](https://github.com/IsraelAraujo70/anabasis).
+The contract, runnable `examples/python-wallet/` concurrency-race demo, GitHub
+Action, and v1 archive (`v1.2.0` / `legacy/v1`) are in the
+[repository](https://github.com/IsraelAraujo70/anabasis).
 
 MIT licensed.

@@ -1,0 +1,17 @@
+version: 2
+
+services:
+  wallet:
+    start: "python3 server.py --buggy-race --port 18091"
+    port: 18091
+    healthcheck:
+      path: /health
+      status: 200
+      timeout_s: 15
+
+reset: "python3 server.py --reset --port 18091"
+
+formal:
+  default_hidden: 2
+  default_stutter: true
+  default_limit: 50000
