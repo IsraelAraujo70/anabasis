@@ -4,8 +4,10 @@
 //! See `docs/v2-contract.md` for the complete specification of `anabasis.yaml`,
 //! reproduction YAML specs, `formal:` trace projections, and CLI exit codes.
 
+pub mod aws;
 pub mod cli;
 pub mod config;
+pub mod containers;
 pub mod env_guard;
 pub mod formal;
 pub mod json_match;

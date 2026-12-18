@@ -24,6 +24,10 @@ pub const DEFAULT_DEAD_PROXY: &str = "http://127.0.0.1:9";
 
 static SERVICE_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,63}$").unwrap());
+static CONTAINER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]{0,63}$").unwrap());
+static COMPOSE_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,47}$").unwrap());
 static PERSONA_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$").unwrap());
 static PORT_NAME: LazyLock<Regex> =
@@ -36,7 +40,14 @@ static ENV_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]
 pub struct ProjectConfig {
     #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default)]
     pub services: BTreeMap<String, ServiceConfig>,
+    #[serde(default)]
+    pub containers: BTreeMap<String, ContainerConfig>,
+    #[serde(default)]
+    pub compose: Option<ComposeConfig>,
+    #[serde(default)]
+    pub aws: Option<AwsConfig>,
     #[serde(default)]
     pub database: Option<DatabaseConfig>,
     #[serde(default)]
@@ -127,6 +138,106 @@ fn default_health_timeout_s() -> u64 {
 
 fn default_health_interval_ms() -> u64 {
     500
+}
+
+/// Image pull policy passed to `docker run --pull=<policy>`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PullPolicy {
+    #[default]
+    Missing,
+    Never,
+    Always,
+}
+
+impl PullPolicy {
+    pub fn as_docker_arg(self) -> &'static str {
+        match self {
+            PullPolicy::Missing => "missing",
+            PullPolicy::Never => "never",
+            PullPolicy::Always => "always",
+        }
+    }
+}
+
+/// Named port mapping on a managed container (bound strictly to `127.0.0.1`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerPortMap {
+    /// Base loopback host port (shifted by slot offset in Level 2).
+    pub port: u16,
+    /// Target port inside the container (defaults to `port`).
+    #[serde(default)]
+    pub container_port: Option<u16>,
+}
+
+/// Isolated Docker container managed per run/slot (`anabasis.managed=true`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerConfig {
+    pub image: String,
+    /// Base host loopback port (`127.0.0.1:<port>:<container_port>`).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Container port for primary `port` (defaults to `port`).
+    #[serde(default)]
+    pub container_port: Option<u16>,
+    /// Optional additional named loopback port mappings.
+    #[serde(default)]
+    pub ports: BTreeMap<String, ContainerPortMap>,
+    /// Environment variables passed to `docker run` (supports `{{...}}` templates).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Image pull policy (`missing` default, `never` for offline images, or `always`).
+    #[serde(default)]
+    pub pull: PullPolicy,
+    /// Optional loopback HTTP healthcheck before running `setup` or steps.
+    #[serde(default)]
+    pub healthcheck: Option<HealthcheckConfig>,
+    /// Wait for TCP readiness on `127.0.0.1:<port>` when `healthcheck` is omitted (default `true`).
+    #[serde(default = "default_true")]
+    pub tcp_ready: bool,
+    /// Optional setup command executed once the container is ready.
+    #[serde(default)]
+    pub setup: Option<HookSpec>,
+}
+
+/// Managed Docker Compose stack isolated per slot/run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeConfig {
+    pub file: String,
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub project_prefix: Option<String>,
+    #[serde(default = "default_true")]
+    pub down_volumes: bool,
+}
+
+/// AWS/LocalStack configuration for native `dynamodb` and `sqs` steps and formal probes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AwsConfig {
+    /// Endpoint URL (supports `{{containers.<name>.url}}`; loopback-only by default).
+    pub endpoint: String,
+    #[serde(default = "default_aws_region")]
+    pub region: String,
+    #[serde(default = "default_aws_test_cred")]
+    pub access_key_id: String,
+    #[serde(default = "default_aws_test_cred")]
+    pub secret_access_key: String,
+    /// Optional prefix prepended to DynamoDB table names (supports `{{random_uuid}}`, `{{run_id}}`, `{{slot}}`).
+    #[serde(default)]
+    pub table_prefix: Option<String>,
+}
+
+fn default_aws_region() -> String {
+    "us-east-1".to_string()
+}
+
+fn default_aws_test_cred() -> String {
+    "test".to_string()
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -595,6 +706,9 @@ impl ProjectConfig {
 
         self.validate_env_guard()?;
         self.validate_services()?;
+        self.validate_containers()?;
+        self.validate_compose()?;
+        self.validate_aws()?;
         self.validate_database()?;
         self.validate_redis()?;
         self.validate_personas()?;
@@ -642,8 +756,8 @@ impl ProjectConfig {
     }
 
     fn validate_services(&self) -> Result<()> {
-        if self.services.is_empty() {
-            bail!("services must declare at least one service");
+        if self.services.is_empty() && self.containers.is_empty() && self.compose.is_none() {
+            bail!("config must declare at least one service, container, or compose setup");
         }
         let has_lifecycle_up = self.lifecycle.as_ref().is_some_and(|l| l.up.is_some());
         for (name, svc) in &self.services {
@@ -687,19 +801,132 @@ impl ProjectConfig {
                 );
             }
             if let Some(hc) = &svc.healthcheck {
-                if !hc.path.starts_with('/') {
-                    bail!("service '{name}': healthcheck.path must start with '/'");
+                validate_healthcheck(&format!("service '{name}'"), hc)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_containers(&self) -> Result<()> {
+        for (name, c) in &self.containers {
+            if !CONTAINER_NAME.is_match(name) {
+                bail!(
+                    "container '{name}': name must start with lowercase letter and use only [a-z0-9_-]"
+                );
+            }
+            if c.image.trim().is_empty()
+                || c.image.starts_with('-')
+                || c.image
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                bail!("container '{name}': invalid Docker image '{}'", c.image);
+            }
+            if c.port == Some(0) {
+                bail!("container '{name}': port must be between 1 and 65535");
+            }
+            if c.container_port == Some(0) {
+                bail!("container '{name}': container_port must be between 1 and 65535");
+            }
+            if c.container_port.is_some() && c.port.is_none() {
+                bail!("container '{name}': container_port requires port to be set");
+            }
+            for (pname, pmap) in &c.ports {
+                if !PORT_NAME.is_match(pname) {
+                    bail!(
+                        "container '{name}': ports '{pname}' must start with lowercase letter and use only [a-z0-9_-]"
+                    );
                 }
-                if !(100..=599).contains(&hc.status) {
-                    bail!("service '{name}': healthcheck.status must be 100..=599");
+                if pmap.port == 0 {
+                    bail!("container '{name}': ports.{pname}.port must be between 1 and 65535");
                 }
-                if hc.timeout_s == 0 {
-                    bail!("service '{name}': healthcheck.timeout_s must be >= 1");
-                }
-                if hc.interval_ms == 0 {
-                    bail!("service '{name}': healthcheck.interval_ms must be >= 1");
+                if pmap.container_port == Some(0) {
+                    bail!(
+                        "container '{name}': ports.{pname}.container_port must be between 1 and 65535"
+                    );
                 }
             }
+            for env_key in c.env.keys() {
+                if !ENV_NAME.is_match(env_key) {
+                    bail!(
+                        "container '{name}': env key '{env_key}' must use uppercase ASCII letters, digits, and '_'"
+                    );
+                }
+            }
+            if let Some(hc) = &c.healthcheck {
+                if c.port.is_none() {
+                    bail!("container '{name}': healthcheck requires port to be set");
+                }
+                validate_healthcheck(&format!("container '{name}'"), hc)?;
+            }
+            if let Some(setup) = &c.setup {
+                if setup.command().trim().is_empty() {
+                    bail!("container '{name}': setup command cannot be empty");
+                }
+                if let HookSpec::Detailed(d) = setup
+                    && d.timeout_s == Some(0)
+                {
+                    bail!("container '{name}': setup timeout_s must be >= 1");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_compose(&self) -> Result<()> {
+        let Some(compose) = &self.compose else {
+            return Ok(());
+        };
+        if compose.file.trim().is_empty() || compose.file.split(['/', '\\']).any(|s| s == "..") {
+            bail!(
+                "compose.file '{}': must be non-empty and free of '..'",
+                compose.file
+            );
+        }
+        for svc in &compose.services {
+            if svc.trim().is_empty() || svc.starts_with('-') {
+                bail!("compose.services entry '{svc}' is invalid");
+            }
+        }
+        if let Some(prefix) = &compose.project_prefix
+            && !COMPOSE_PREFIX.is_match(prefix)
+        {
+            bail!(
+                "compose.project_prefix '{prefix}': must use lowercase ASCII letters, digits, '-' or '_'"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_aws(&self) -> Result<()> {
+        let Some(aws) = &self.aws else {
+            return Ok(());
+        };
+        if aws.endpoint.trim().is_empty() {
+            bail!("aws.endpoint cannot be empty");
+        }
+        if !self.env_guard.allow_non_loopback_services
+            && !aws.endpoint.contains("{{")
+            && !is_loopback_url(&aws.endpoint)
+        {
+            bail!(
+                "aws.endpoint '{}' must target loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true",
+                aws.endpoint
+            );
+        }
+        if aws.region.trim().is_empty() {
+            bail!("aws.region cannot be empty");
+        }
+        if aws.access_key_id.trim().is_empty() {
+            bail!("aws.access_key_id cannot be empty");
+        }
+        if aws.secret_access_key.trim().is_empty() {
+            bail!("aws.secret_access_key cannot be empty");
+        }
+        if let Some(prefix) = &aws.table_prefix
+            && prefix.trim().is_empty()
+        {
+            bail!("aws.table_prefix cannot be empty when set");
         }
         Ok(())
     }
@@ -808,6 +1035,10 @@ impl ProjectConfig {
                         if !self.services.contains_key(svc) {
                             bail!("persona '{name}': unknown auth service '{svc}'");
                         }
+                    } else if self.services.is_empty() {
+                        bail!(
+                            "persona '{name}': http_login requires at least one service in services"
+                        );
                     } else if self.services.len() > 1 {
                         bail!(
                             "persona '{name}': http_login must specify service when multiple services exist"
@@ -919,6 +1150,14 @@ impl ProjectConfig {
         for (name, svc) in &self.services {
             if let Some(port) = svc.port {
                 register(port, format!("services.{name}"))?;
+            }
+        }
+        for (name, container) in &self.containers {
+            if let Some(port) = container.port {
+                register(port, format!("containers.{name}"))?;
+            }
+            for (pname, pmap) in &container.ports {
+                register(pmap.port, format!("containers.{name}.ports.{pname}"))?;
             }
         }
         if let Some(db) = &self.database
@@ -1046,6 +1285,22 @@ impl ProjectConfig {
         }
         Ok(())
     }
+}
+
+fn validate_healthcheck(owner: &str, hc: &HealthcheckConfig) -> Result<()> {
+    if !hc.path.starts_with('/') {
+        bail!("{owner}: healthcheck.path must start with '/'");
+    }
+    if !(100..=599).contains(&hc.status) {
+        bail!("{owner}: healthcheck.status must be 100..=599");
+    }
+    if hc.timeout_s == 0 {
+        bail!("{owner}: healthcheck.timeout_s must be >= 1");
+    }
+    if hc.interval_ms == 0 {
+        bail!("{owner}: healthcheck.interval_ms must be >= 1");
+    }
+    Ok(())
 }
 
 /// Checks that an HTTP(S) URL strictly targets loopback without userinfo, query, or fragment tricks.

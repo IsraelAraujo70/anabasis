@@ -117,6 +117,18 @@ pub fn check_with(value: &Value, conditions: &[Condition], opaque: bool) -> Resu
                     format!("expected {} {expected} times", snippet(needle))
                 })
             }
+            Operator::Gt(expected) => compare_numeric_condition(found, expected, ">", |o| {
+                o == std::cmp::Ordering::Greater
+            }),
+            Operator::Gte(expected) => compare_numeric_condition(found, expected, ">=", |o| {
+                matches!(o, std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            }),
+            Operator::Lt(expected) => {
+                compare_numeric_condition(found, expected, "<", |o| o == std::cmp::Ordering::Less)
+            }
+            Operator::Lte(expected) => compare_numeric_condition(found, expected, "<=", |o| {
+                matches!(o, std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            }),
         };
 
         if let Some(expected_msg) = mismatch {
@@ -137,6 +149,40 @@ fn value_length(v: &Value) -> Option<usize> {
         Value::String(s) => Some(s.chars().count()),
         _ => None,
     }
+}
+
+fn compare_json_numbers(
+    actual: &serde_json::Number,
+    expected: &serde_json::Number,
+) -> Option<std::cmp::Ordering> {
+    if let (Some(a), Some(b)) = (actual.as_i64(), expected.as_i64()) {
+        return Some(a.cmp(&b));
+    }
+    if let (Some(a), Some(b)) = (actual.as_u64(), expected.as_u64()) {
+        return Some(a.cmp(&b));
+    }
+    match (actual.as_f64(), expected.as_f64()) {
+        (Some(a), Some(b)) => a.partial_cmp(&b),
+        _ => None,
+    }
+}
+
+fn compare_numeric_condition<F>(
+    found: Option<&Value>,
+    expected: &serde_json::Number,
+    op_symbol: &str,
+    predicate: F,
+) -> Option<String>
+where
+    F: FnOnce(std::cmp::Ordering) -> bool,
+{
+    let ok = match found {
+        Some(Value::Number(actual)) => {
+            compare_json_numbers(actual, expected).is_some_and(predicate)
+        }
+        _ => false,
+    };
+    (!ok).then(|| format!("expected {op_symbol} {expected}"))
 }
 
 fn label(path: &str) -> &str {
@@ -195,6 +241,10 @@ pub fn describe_with(cond: &Condition, opaque: bool) -> String {
         Ok(Operator::Occurrences(t, n)) => {
             format!("{lbl} has {} {n} times", visible_snippet(t, secret))
         }
+        Ok(Operator::Gt(n)) => format!("{lbl} > {n}"),
+        Ok(Operator::Gte(n)) => format!("{lbl} >= {n}"),
+        Ok(Operator::Lt(n)) => format!("{lbl} < {n}"),
+        Ok(Operator::Lte(n)) => format!("{lbl} <= {n}"),
         Err(_) => String::new(),
     }
 }
@@ -304,6 +354,10 @@ pub fn interpolate_conditions(
                         })
                     })
                     .transpose()?,
+                gt: c.gt.clone(),
+                gte: c.gte.clone(),
+                lt: c.lt.clone(),
+                lte: c.lte.clone(),
             };
             replaced.operator()?;
             Ok(replaced)
@@ -767,5 +821,58 @@ mod tests {
         ];
         assert_eq!(describe_with(&ok_conds[0], true), "exists = true");
         assert_eq!(describe_with(&ok_conds[1], true), "value = <redacted>");
+    }
+
+    #[test]
+    fn numeric_comparison_operators_gt_gte_lt_lte() {
+        let v = json!({ "passed": 5, "failed": 0, "ratio": 0.75, "neg": -3, "text": "5" });
+        let parse = |yaml: &str| -> Condition { serde_yaml::from_str(yaml).unwrap() };
+        let run = |yaml: &str| eval(&v, &[parse(yaml)]).unwrap();
+
+        assert_eq!(run("{path: passed, gte: 5}"), None);
+        assert_eq!(run("{path: passed, gte: 1}"), None);
+        assert_eq!(
+            run("{path: passed, gte: 6}").unwrap(),
+            "passed: expected >= 6, got 5"
+        );
+
+        assert_eq!(run("{path: passed, gt: 4}"), None);
+        assert_eq!(
+            run("{path: passed, gt: 5}").unwrap(),
+            "passed: expected > 5, got 5"
+        );
+
+        assert_eq!(run("{path: failed, lte: 0}"), None);
+        assert_eq!(
+            run("{path: passed, lte: 4}").unwrap(),
+            "passed: expected <= 4, got 5"
+        );
+
+        assert_eq!(run("{path: neg, lt: 0}"), None);
+        assert_eq!(
+            run("{path: neg, lt: -3}").unwrap(),
+            "neg: expected < -3, got -3"
+        );
+
+        // Floats and non-numbers / missing paths
+        assert_eq!(run("{path: ratio, gt: 0.5}"), None);
+        assert_eq!(run("{path: ratio, lte: 0.75}"), None);
+        assert_eq!(
+            run("{path: text, gte: 1}").unwrap(),
+            "text: expected >= 1, got \"5\""
+        );
+        assert_eq!(
+            run("{path: missing, gte: 0}").unwrap(),
+            "missing: expected >= 0, got (missing)"
+        );
+
+        // Combining operators is rejected
+        assert!(parse("{path: passed, gte: 1, lte: 10}").operator().is_err());
+
+        // Descriptions & interpolation preservation
+        let c = parse("{path: passed, gte: 1}");
+        assert_eq!(describe_out(&c), "passed >= 1");
+        let replaced = interpolate_conditions(&[c], &BTreeMap::new()).unwrap();
+        assert_eq!(replaced[0].gte, Some(serde_json::Number::from(1)));
     }
 }

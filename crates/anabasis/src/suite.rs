@@ -157,6 +157,8 @@ impl FailedStep {
 pub struct SuiteItem {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub file: PathBuf,
     pub status: SuiteStatus,
     pub summary: String,
@@ -205,6 +207,7 @@ impl SuiteItem {
         Self {
             id: redact::text(&self.id, &[]),
             title: redact::text(&self.title, &[]),
+            tags: self.tags.iter().map(|t| redact::text(t, &[])).collect(),
             file: self.file.clone(),
             status: self.status,
             summary: redact::text(&self.summary, &[]),
@@ -564,6 +567,104 @@ pub struct SuiteOptions<'a> {
     pub budget_override: Option<Duration>,
     pub out_dir: Option<&'a Path>,
     pub skip_formal: bool,
+    /// Optional tag filter: specs must contain at least one of these tags.
+    pub tags: &'a [String],
+}
+
+/// One valid spec entry emitted by `anabasis suite --list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteListEntry {
+    pub id: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub file: PathBuf,
+    pub has_formal: bool,
+}
+
+/// JSON output emitted by `anabasis suite --list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteListOutput {
+    pub dir: PathBuf,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags_filter: Vec<String>,
+    pub specs: Vec<SuiteListEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_subdirs: Vec<PathBuf>,
+}
+
+impl SuiteListOutput {
+    /// Renders a concise human-readable Markdown table of matched specs.
+    pub fn render_table(&self) -> String {
+        let mut out = String::from("| ID | Title | Tags | Formal |\n| --- | --- | --- | --- |\n");
+        for spec in &self.specs {
+            let tags_cell = if spec.tags.is_empty() {
+                "—".to_string()
+            } else {
+                spec.tags.join(", ")
+            };
+            let formal_cell = if spec.has_formal { "yes" } else { "no" };
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} |\n",
+                spec.id,
+                md_prose(&spec.title, 120),
+                md_prose(&tags_cell, 80),
+                formal_cell,
+            ));
+        }
+        out
+    }
+}
+
+/// Filters pre-validated suite specs by `tags` (OR semantics: matches if spec carries
+/// any requested tag). Rejects invalid tag syntax or empty match set (exit `3`).
+pub fn filter_specs_by_tags(specs: Vec<LoadedSpec>, tags: &[String]) -> Result<Vec<LoadedSpec>> {
+    if tags.is_empty() {
+        return Ok(specs);
+    }
+    for tag in tags {
+        if !crate::spec::is_valid_tag(tag) {
+            bail!("--tag '{tag}': invalid tag (must match ^[a-z0-9][a-z0-9_-]{{0,63}}$)");
+        }
+    }
+    let filtered: Vec<LoadedSpec> = specs
+        .into_iter()
+        .filter(|loaded| loaded.spec.tags.iter().any(|t| tags.contains(t)))
+        .collect();
+    if filtered.is_empty() {
+        bail!(
+            "no reproduction specs matched --tag filter [{}]",
+            tags.join(", ")
+        );
+    }
+    Ok(filtered)
+}
+
+/// Discovers, validates, and optionally tag-filters specs in `dir` without executing anything.
+pub fn list_suite_specs(
+    workbench: &Workbench,
+    dir: &Path,
+    tags: &[String],
+) -> Result<SuiteListOutput> {
+    let (all_specs, skipped_subdirs) = discover_and_validate_specs(dir, &workbench.config)?;
+    let matched = filter_specs_by_tags(all_specs, tags)?;
+    let specs: Vec<SuiteListEntry> = matched
+        .into_iter()
+        .map(|item| SuiteListEntry {
+            id: redact::text(&item.id, &[]),
+            title: redact::text(&item.spec.title, &[]),
+            tags: item.spec.tags,
+            file: item.file,
+            has_formal: item.spec.formal.is_some(),
+        })
+        .collect();
+    Ok(SuiteListOutput {
+        dir: dir.to_path_buf(),
+        total: specs.len(),
+        tags_filter: tags.to_vec(),
+        specs,
+        skipped_subdirs,
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -914,6 +1015,7 @@ where
                     let item = SuiteItem {
                         id: loaded.id.clone(),
                         title: loaded.spec.title.clone(),
+                        tags: loaded.spec.tags.clone(),
                         file: loaded.file.clone(),
                         status,
                         summary,
@@ -1429,7 +1531,8 @@ fn compute_suite_formal_coverage(
 /// 6. Atomically writes redacted `suite.json` and `suite.md` into `<out>`.
 pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> Result<SuiteOutput> {
     validate_suite_params(workbench, &opts)?;
-    let (specs, skipped_subdirs) = discover_and_validate_specs(dir, &workbench.config)?;
+    let (all_specs, skipped_subdirs) = discover_and_validate_specs(dir, &workbench.config)?;
+    let specs = filter_specs_by_tags(all_specs, opts.tags)?;
 
     let resolved_sha: Option<String> = match opts.sha {
         Some(sha_ref) => Some(workbench.resolve_sha(sha_ref)?),
@@ -2235,6 +2338,7 @@ steps:
             SuiteItem {
                 id: "ok".into(),
                 title: "ok".into(),
+                tags: Vec::new(),
                 file: PathBuf::from("ok.yaml"),
                 status: SuiteStatus::Pass,
                 summary: "ok".into(),
@@ -2254,6 +2358,7 @@ steps:
             SuiteItem {
                 id: "fail".into(),
                 title: "fail".into(),
+                tags: Vec::new(),
                 file: PathBuf::from("fail.yaml"),
                 status: SuiteStatus::Fail,
                 summary: "expected 404".into(),
@@ -2273,6 +2378,7 @@ steps:
             SuiteItem {
                 id: "no-md".into(),
                 title: "no-md".into(),
+                tags: Vec::new(),
                 file: PathBuf::from("no-md.yaml"),
                 status: SuiteStatus::Fail,
                 summary: "missing md".into(),
@@ -2336,6 +2442,7 @@ steps:
         let mut items = vec![SuiteItem {
             id: "sym".into(),
             title: "sym".into(),
+            tags: Vec::new(),
             file: PathBuf::from("sym.yaml"),
             status: SuiteStatus::Fail,
             summary: "boom".into(),
@@ -2366,6 +2473,7 @@ steps:
         let mut items2 = vec![SuiteItem {
             id: "sym2".into(),
             title: "sym2".into(),
+            tags: Vec::new(),
             file: PathBuf::from("sym2.yaml"),
             status: SuiteStatus::Fail,
             summary: "boom".into(),
@@ -2475,6 +2583,7 @@ steps:
         let mut items = vec![SuiteItem {
             id: "dir-escape".into(),
             title: "dir-escape".into(),
+            tags: Vec::new(),
             file: PathBuf::from("dir-escape.yaml"),
             status: SuiteStatus::Fail,
             summary: "boom".into(),
@@ -2507,6 +2616,7 @@ steps:
         let mut items2 = vec![SuiteItem {
             id: "dest-escape".into(),
             title: "dest-escape".into(),
+            tags: Vec::new(),
             file: PathBuf::from("dest-escape.yaml"),
             status: SuiteStatus::Fail,
             summary: "boom".into(),

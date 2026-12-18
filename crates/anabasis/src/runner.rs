@@ -23,24 +23,28 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::aws::{self, ResolvedAwsConfig};
 use crate::config::{DatabaseConfig, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig};
-use crate::env_guard;
+use crate::containers::RunningContainers;
+use crate::env_guard::{self, EnvOrigin};
 use crate::formal::{self, FormalReport, FormalStatus, ProjectionContext, VerdictEffect};
 use crate::json_match::{
     self, check_with, describe_with, extract_saves, interpolate, interpolate_conditions,
     interpolate_json, lookup,
 };
+use crate::lifecycle::{SlotContext, run_command_with_timeout};
 use crate::provider::{self, ProviderRecord, RunningProviders};
 use crate::redact::{
     self, EvidenceWriter, MAX_SHOWN, REDACTED, is_secret_field, marked, redact_value,
 };
 use crate::redis::{self, RedisEndpoint};
 use crate::spec::{
-    BasicAuth, BytesFormat, ComputeStep, Condition, FormalMode, FormalProbe, HmacAlgorithm,
-    HttpConcurrentStep, HttpMethod, HttpRequest, HttpStep, LogStep, MAX_BASE64_DECODED_BYTES,
-    MAX_BODY_TEXT_BYTES, MAX_HMAC_MESSAGE_BYTES, MultipartPart, ObserveSpec, RawExpect, RedisStep,
-    RedisWriteStep, ReproductionSpec, Role, SaveSpec, SleepStep, SqlStep, SqlWriteStep,
-    SriAlgorithm, StatusExpect, Step, WaitUntilStep,
+    BasicAuth, BytesFormat, ComputeStep, Condition, DynamodbStep, ExecJsonSource, ExecStep,
+    FormalMode, FormalProbe, HmacAlgorithm, HttpConcurrentStep, HttpMethod, HttpRequest, HttpStep,
+    LogStep, MAX_BASE64_DECODED_BYTES, MAX_BODY_TEXT_BYTES, MAX_HMAC_MESSAGE_BYTES, MultipartPart,
+    ObserveSpec, RawExpect, RedisStep, RedisWriteStep, ReproductionSpec, Role, SaveSpec, SleepStep,
+    SqlStep, SqlWriteStep, SqsAction, SqsStep, SriAlgorithm, StatusExpect, Step, WaitUntilStep,
+    default_exec_inherit_env,
 };
 
 /// Maximum HTTP response payload accepted (20 MiB).
@@ -58,6 +62,8 @@ pub const FORGED_IP_NOTICE: &str = "Origin IP forged by reproduction (x-forwarde
 
 static FIXTURE_PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{fixtures\.([A-Za-z0-9_.-]+)\}\}").unwrap());
+static RUNTIME_PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{([A-Za-z_][A-Za-z0-9_.-]*)\}\}").unwrap());
 static BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Final verdict of a single reproduction run.
@@ -182,6 +188,11 @@ pub struct RunTarget {
     pub database_url: Option<String>,
     /// Optional loopback Redis endpoint.
     pub redis: Option<RedisEndpoint>,
+    /// Optional resolved AWS/LocalStack configuration (`dynamodb` / `sqs`).
+    pub aws: Option<ResolvedAwsConfig>,
+    /// Per-run template tokens (`slot`, `run_id`, `random_uuid`, `containers.<name>.port`,
+    /// `containers.<name>.url`, etc.) available to `exec`, `dynamodb`, and `sqs` steps.
+    pub runtime_templates: BTreeMap<String, String>,
     /// Running fake providers for this execution.
     pub providers: Vec<ProviderRecord>,
     /// Flags and extra env applied to target services (recorded in Step 0).
@@ -823,6 +834,9 @@ fn execute_step_inner(ctx: &mut ExecCtx<'_>, step: &Step) -> (StepOutcome, Value
         Step::Log(l) => step_log(ctx, l),
         Step::Sleep(s) => step_sleep(s),
         Step::WaitUntil(w) => step_wait_until(ctx, w),
+        Step::Exec(e) => step_exec(ctx, e),
+        Step::Dynamodb(d) => step_dynamodb(ctx, d),
+        Step::Sqs(s) => step_sqs(ctx, s),
     }
 }
 
@@ -838,6 +852,9 @@ fn step_kind(step: &Step) -> &'static str {
         Step::Log(_) => "log",
         Step::Sleep(_) => "sleep",
         Step::WaitUntil(_) => "wait_until",
+        Step::Exec(_) => "exec",
+        Step::Dynamodb(_) => "dynamodb",
+        Step::Sqs(_) => "sqs",
     }
 }
 
@@ -2308,6 +2325,8 @@ fn step_wait_until(ctx: &mut ExecCtx<'_>, w: &WaitUntilStep) -> (StepOutcome, Va
             Step::Sql(s) => step_sql(ctx, s),
             Step::Log(l) => step_log(ctx, l),
             Step::Redis(r) => step_redis(ctx, r),
+            Step::Dynamodb(d) => step_dynamodb(ctx, d),
+            Step::Sqs(s) => step_sqs(ctx, s),
             other => {
                 return (
                     StepOutcome::Error(format!(
@@ -2360,8 +2379,608 @@ fn step_wait_until(ctx: &mut ExecCtx<'_>, w: &WaitUntilStep) -> (StepOutcome, Va
 }
 
 // -----------------------------------------------------------------------------
-// Personas (all 5 variants: http_login, static_header, bearer, basic, script)
+// Runtime template interpolation (`{{var}}` + `{{containers.*}}` + `{{random_uuid}}`)
 // -----------------------------------------------------------------------------
+
+fn interpolate_runtime(
+    input: &str,
+    vars: &BTreeMap<String, String>,
+    templates: &BTreeMap<String, String>,
+) -> Result<String> {
+    if !input.contains("{{") {
+        return Ok(input.to_string());
+    }
+    let stripped = RUNTIME_PLACEHOLDER.replace_all(input, "");
+    if let Some(pos) = stripped.find("{{") {
+        let near = marked(&stripped[pos..], 24);
+        bail!(
+            "malformed placeholder near '{near}': use {{{{name}}}} or {{{{containers.<name>.url}}}}"
+        );
+    }
+    let mut missing = None;
+    let replaced = RUNTIME_PLACEHOLDER.replace_all(input, |caps: &regex::Captures<'_>| {
+        let key = &caps[1];
+        if let Some(v) = vars.get(key) {
+            v.clone()
+        } else if let Some(v) = templates.get(key) {
+            v.clone()
+        } else {
+            missing.get_or_insert_with(|| key.to_string());
+            String::new()
+        }
+    });
+    if let Some(name) = missing {
+        bail!("variable {{{{{name}}}}} used before being saved");
+    }
+    Ok(replaced.into_owned())
+}
+
+fn interpolate_runtime_json(
+    value: &Value,
+    vars: &BTreeMap<String, String>,
+    templates: &BTreeMap<String, String>,
+) -> Result<Value> {
+    Ok(match value {
+        Value::String(s) => Value::String(interpolate_runtime(s, vars, templates)?),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| interpolate_runtime_json(v, vars, templates))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| Ok((k.clone(), interpolate_runtime_json(v, vars, templates)?)))
+                .collect::<Result<_>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+fn interpolate_conditions_runtime(
+    conditions: &[Condition],
+    vars: &BTreeMap<String, String>,
+    templates: &BTreeMap<String, String>,
+) -> Result<Vec<Condition>> {
+    conditions
+        .iter()
+        .map(|c| {
+            let replaced = Condition {
+                path: c.path.clone(),
+                equals: c
+                    .equals
+                    .as_ref()
+                    .map(|v| interpolate_runtime_json(v, vars, templates))
+                    .transpose()?,
+                one_of: c
+                    .one_of
+                    .as_ref()
+                    .map(|list| {
+                        list.iter()
+                            .map(|v| interpolate_runtime_json(v, vars, templates))
+                            .collect::<Result<_>>()
+                    })
+                    .transpose()?,
+                contains: c
+                    .contains
+                    .as_deref()
+                    .map(|t| interpolate_runtime(t, vars, templates))
+                    .transpose()?,
+                not_contains: c
+                    .not_contains
+                    .as_deref()
+                    .map(|t| interpolate_runtime(t, vars, templates))
+                    .transpose()?,
+                exists: c.exists,
+                length: c.length,
+                occurrences: c
+                    .occurrences
+                    .as_ref()
+                    .map(|o| {
+                        Ok::<_, anyhow::Error>(crate::spec::Occurrences {
+                            needle: interpolate_runtime(&o.needle, vars, templates)?,
+                            count: o.count,
+                        })
+                    })
+                    .transpose()?,
+                gt: c.gt.clone(),
+                gte: c.gte.clone(),
+                lt: c.lt.clone(),
+                lte: c.lte.clone(),
+            };
+            replaced.operator()?;
+            Ok(replaced)
+        })
+        .collect()
+}
+
+// -----------------------------------------------------------------------------
+// Exec step (isolated env_clear + dead_proxy + optional JSON parsing)
+// -----------------------------------------------------------------------------
+
+fn build_isolated_exec_command(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    inherit_env: &[String],
+    extra_env: &BTreeMap<String, String>,
+    env_guard_cfg: &crate::config::EnvGuardConfig,
+) -> Command {
+    let mut cmd = if args.is_empty() {
+        build_shell_command(command, false)
+    } else {
+        let mut c = Command::new(command);
+        c.args(args);
+        c
+    };
+    cmd.current_dir(cwd).env_clear();
+
+    for key in inherit_env {
+        let lower = key.to_ascii_lowercase();
+        if lower.ends_with("_proxy") || lower == "proxy" {
+            continue;
+        }
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+
+    #[cfg(windows)]
+    if args.is_empty() {
+        for win_key in ["SystemRoot", "COMSPEC"] {
+            if let Ok(val) = std::env::var(win_key) {
+                cmd.env(win_key, val);
+            }
+        }
+    }
+
+    cmd.envs(extra_env);
+    // Dead proxy always takes highest precedence.
+    let dead_proxy = env_guard::dead_proxy_env(env_guard_cfg);
+    cmd.envs(&dead_proxy);
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn step_exec(ctx: &mut ExecCtx<'_>, e: &ExecStep) -> (StepOutcome, Value, Value, Value) {
+    let err = |msg: String, sent: Value| (StepOutcome::Error(msg), sent, Value::Null, Value::Null);
+
+    let command = match interpolate_runtime(&e.command, &ctx.vars, &ctx.target.runtime_templates) {
+        Ok(c) if !c.trim().is_empty() => c,
+        Ok(_) => {
+            return err(
+                "exec command is empty after interpolation".into(),
+                Value::Null,
+            );
+        }
+        Err(ex) => return err(format!("{ex:#}"), Value::Null),
+    };
+
+    let mut args = Vec::with_capacity(e.args.len());
+    for raw_arg in &e.args {
+        match interpolate_runtime(raw_arg, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(a) => args.push(a),
+            Err(ex) => return err(format!("exec arg: {ex:#}"), Value::Null),
+        }
+    }
+
+    let cwd = match &e.cwd {
+        Some(raw) => match interpolate_runtime(raw, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(rendered) => resolve_under(&ctx.target.root_dir, &rendered),
+            Err(ex) => return err(format!("exec cwd: {ex:#}"), Value::Null),
+        },
+        None => ctx.target.root_dir.clone(),
+    };
+
+    let mut rendered_env = BTreeMap::new();
+    let mut masked_env = BTreeMap::new();
+    for (k, raw_v) in &e.env {
+        let val = match interpolate_runtime(raw_v, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(v) => v,
+            Err(ex) => return err(format!("exec env '{k}': {ex:#}"), Value::Null),
+        };
+        if let Err(ex) = env_guard::validate_env(EnvOrigin::Env, k, &val, &ctx.config.env_guard) {
+            return err(format!("exec env '{k}': {ex:#}"), Value::Null);
+        }
+        if env_guard::is_credential_env(k) {
+            ctx.record_secret(val.clone());
+        }
+        masked_env.insert(k.clone(), env_guard::display_env_value(k, &val));
+        rendered_env.insert(k.clone(), val);
+    }
+
+    let sent = json!({
+        "command": command,
+        "args": args,
+        "cwd": cwd,
+        "env": masked_env,
+        "inherit_env": e.inherit_env,
+        "timeout_s": e.timeout_s,
+        "parse_json": e.parse_json,
+    });
+
+    let mut stdout_contains = Vec::with_capacity(e.expect.stdout_contains.len());
+    for raw in &e.expect.stdout_contains {
+        match interpolate_runtime(raw, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(s) if !s.is_empty() => stdout_contains.push(s),
+            Ok(_) => {
+                return err(
+                    "exec expect.stdout_contains needle is empty after interpolation".into(),
+                    sent,
+                );
+            }
+            Err(ex) => return err(format!("exec expect.stdout_contains: {ex:#}"), sent),
+        }
+    }
+    let mut stdout_not_contains = Vec::with_capacity(e.expect.stdout_not_contains.len());
+    for raw in &e.expect.stdout_not_contains {
+        match interpolate_runtime(raw, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(s) if !s.is_empty() => stdout_not_contains.push(s),
+            Ok(_) => {
+                return err(
+                    "exec expect.stdout_not_contains needle is empty after interpolation".into(),
+                    sent,
+                );
+            }
+            Err(ex) => return err(format!("exec expect.stdout_not_contains: {ex:#}"), sent),
+        }
+    }
+    let json_conds = match interpolate_conditions_runtime(
+        &e.expect.json,
+        &ctx.vars,
+        &ctx.target.runtime_templates,
+    ) {
+        Ok(c) => c,
+        Err(ex) => return err(format!("exec expect.json: {ex:#}"), sent),
+    };
+
+    let cmd = build_isolated_exec_command(
+        &command,
+        &args,
+        &cwd,
+        &e.inherit_env,
+        &rendered_env,
+        &ctx.config.env_guard,
+    );
+    let output = match run_command_with_timeout(cmd, Some(Duration::from_secs(e.timeout_s))) {
+        Ok(o) => o,
+        Err(ex) => return err(format!("exec failed: {ex:#}"), sent),
+    };
+
+    let exit_code = output.status.code();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    let parsed_json_res: Option<Result<Value>> = match &e.parse_json {
+        ExecJsonSource::None => None,
+        ExecJsonSource::Stdout => Some(
+            serde_json::from_str::<Value>(stdout.trim()).context("exec stdout is not valid JSON"),
+        ),
+        ExecJsonSource::File(raw_path) => Some((|| -> Result<Value> {
+            let rel = interpolate_runtime(raw_path, &ctx.vars, &ctx.target.runtime_templates)?;
+            if Path::new(&rel).is_absolute() || rel.split(['/', '\\']).any(|seg| seg == "..") {
+                bail!("parse_json.file '{rel}' must be a relative path free of '..'");
+            }
+            let full = resolve_under(&ctx.target.root_dir, &rel);
+            let meta = std::fs::metadata(&full)
+                .with_context(|| format!("failed to stat parse_json file {}", full.display()))?;
+            if meta.len() > MAX_RESPONSE_BYTES {
+                bail!(
+                    "parse_json file {} exceeds {MAX_RESPONSE_BYTES} byte cap",
+                    full.display()
+                );
+            }
+            let raw = std::fs::read_to_string(&full)
+                .with_context(|| format!("failed to read parse_json file {}", full.display()))?;
+            serde_json::from_str::<Value>(&raw)
+                .with_context(|| format!("invalid JSON in {}", full.display()))
+        })()),
+    };
+
+    let parsed_json_opt = parsed_json_res
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .cloned();
+
+    let mut received = json!({
+        "exit_code": exit_code,
+        "stdout_bytes": output.stdout.len(),
+        "stderr_bytes": output.stderr.len(),
+        "stdout": marked(&stdout, 2_000),
+        "stderr": marked(&stderr, 1_000),
+    });
+    if let Some(parsed) = &parsed_json_opt {
+        received["json"] = parsed.clone();
+    }
+
+    let raw_output = parsed_json_opt.clone().unwrap_or_else(|| {
+        json!({
+            "exit_code": exit_code,
+            "stdout": stdout,
+        })
+    });
+
+    if let Some(expected_code) = e.expect.exit_code
+        && exit_code != Some(expected_code)
+    {
+        return (
+            StepOutcome::Mismatch(format!(
+                "expected exit_code {expected_code}, got {} (stderr: {})",
+                exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string()),
+                marked(stderr.trim(), MAX_SHOWN)
+            )),
+            sent,
+            received,
+            raw_output,
+        );
+    }
+
+    for needle in &stdout_contains {
+        if !stdout.contains(needle.as_str()) {
+            return (
+                StepOutcome::Mismatch(format!(
+                    "stdout expected to contain {}, got {}",
+                    marked(&format!("{needle:?}"), MAX_SHOWN),
+                    marked(stdout.trim(), MAX_SHOWN)
+                )),
+                sent,
+                received,
+                raw_output,
+            );
+        }
+    }
+
+    for needle in &stdout_not_contains {
+        if stdout.contains(needle.as_str()) {
+            return (
+                StepOutcome::Mismatch(format!(
+                    "stdout expected not to contain {}",
+                    marked(&format!("{needle:?}"), MAX_SHOWN)
+                )),
+                sent,
+                received,
+                raw_output,
+            );
+        }
+    }
+
+    if let Some(Err(parse_err)) = parsed_json_res {
+        return (
+            StepOutcome::Mismatch(format!("{parse_err:#}")),
+            sent,
+            received,
+            raw_output,
+        );
+    }
+
+    if let Some(parsed) = &parsed_json_opt {
+        match check_with(parsed, &json_conds, false) {
+            Err(ex) => {
+                return (
+                    StepOutcome::Error(format!("{ex:#}")),
+                    sent,
+                    received,
+                    raw_output,
+                );
+            }
+            Ok(Some(mismatch)) => {
+                return (StepOutcome::Mismatch(mismatch), sent, received, raw_output);
+            }
+            Ok(None) => {}
+        }
+    }
+
+    if !e.save.is_empty() {
+        let save_source = parsed_json_opt
+            .clone()
+            .unwrap_or_else(|| Value::String(stdout.clone()));
+        match extract_saves(&save_source, &e.save, &mut ctx.vars) {
+            Ok(extracted) => {
+                for secret in extracted.secrets {
+                    ctx.record_secret(secret);
+                }
+            }
+            Err(ex) => {
+                return (
+                    StepOutcome::Mismatch(format!("{ex:#}")),
+                    sent,
+                    received,
+                    raw_output,
+                );
+            }
+        }
+    }
+
+    let mut summary_parts = Vec::new();
+    if let Some(code) = exit_code {
+        summary_parts.push(format!("exit {code}"));
+    }
+    let cond_summary = describe_ok(None, &json_conds, false);
+    if !cond_summary.is_empty() {
+        summary_parts.push(cond_summary);
+    }
+    if !e.save.is_empty() {
+        let names: Vec<&str> = e.save.keys().map(String::as_str).collect();
+        summary_parts.push(format!("saved {}", names.join(", ")));
+    }
+    (
+        StepOutcome::Match(summary_parts.join(", ")),
+        sent,
+        received,
+        raw_output,
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Native AWS steps (`dynamodb` and `sqs`)
+// -----------------------------------------------------------------------------
+
+fn step_dynamodb(ctx: &mut ExecCtx<'_>, d: &DynamodbStep) -> (StepOutcome, Value, Value, Value) {
+    let err = |msg: String, sent: Value| (StepOutcome::Error(msg), sent, Value::Null, Value::Null);
+    let Some(aws_cfg) = &ctx.target.aws else {
+        return err(
+            "dynamodb step requires 'aws' configuration in anabasis.yaml".into(),
+            Value::Null,
+        );
+    };
+
+    let table = match interpolate_runtime(&d.table, &ctx.vars, &ctx.target.runtime_templates) {
+        Ok(t) => t,
+        Err(ex) => return err(format!("dynamodb table: {ex:#}"), Value::Null),
+    };
+    let payload =
+        match interpolate_runtime_json(&d.payload, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(p) => p,
+            Err(ex) => return err(format!("dynamodb payload: {ex:#}"), Value::Null),
+        };
+    let conds =
+        match interpolate_conditions_runtime(&d.expect, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(c) => c,
+            Err(ex) => return err(format!("dynamodb expect: {ex:#}"), Value::Null),
+        };
+
+    let (sent, resp) = match aws::call_dynamodb(
+        &ctx.agent,
+        aws_cfg,
+        &ctx.config.env_guard,
+        d.action,
+        &table,
+        d.no_prefix,
+        d.consistent_read,
+        d.unmarshal,
+        &payload,
+    ) {
+        Ok(pair) => pair,
+        Err(ex) => {
+            return err(
+                format!("{ex:#}"),
+                json!({ "action": d.action, "table": table }),
+            );
+        }
+    };
+
+    match check_with(&resp, &conds, false) {
+        Err(ex) => (
+            StepOutcome::Error(format!("{ex:#}")),
+            sent,
+            resp.clone(),
+            resp,
+        ),
+        Ok(Some(mismatch)) => (StepOutcome::Mismatch(mismatch), sent, resp.clone(), resp),
+        Ok(None) => match extract_saves(&resp, &d.save, &mut ctx.vars) {
+            Ok(extracted) => {
+                for secret in extracted.secrets {
+                    ctx.record_secret(secret);
+                }
+                let detail = describe_ok(None, &conds, false);
+                let detail = if detail.is_empty() {
+                    format!("{} ok", aws::dynamodb_target(d.action))
+                } else {
+                    detail
+                };
+                (StepOutcome::Match(detail), sent, resp.clone(), resp)
+            }
+            Err(ex) => (
+                StepOutcome::Mismatch(format!("{ex:#}")),
+                sent,
+                resp.clone(),
+                resp,
+            ),
+        },
+    }
+}
+
+fn step_sqs(ctx: &mut ExecCtx<'_>, s: &SqsStep) -> (StepOutcome, Value, Value, Value) {
+    let err = |msg: String, sent: Value| (StepOutcome::Error(msg), sent, Value::Null, Value::Null);
+    let Some(aws_cfg) = &ctx.target.aws else {
+        return err(
+            "sqs step requires 'aws' configuration in anabasis.yaml".into(),
+            Value::Null,
+        );
+    };
+
+    let queue = match s
+        .queue
+        .as_deref()
+        .map(|q| interpolate_runtime(q, &ctx.vars, &ctx.target.runtime_templates))
+        .transpose()
+    {
+        Ok(q) => q,
+        Err(ex) => return err(format!("sqs queue: {ex:#}"), Value::Null),
+    };
+    let queue_url = match s
+        .queue_url
+        .as_deref()
+        .map(|u| interpolate_runtime(u, &ctx.vars, &ctx.target.runtime_templates))
+        .transpose()
+    {
+        Ok(u) => u,
+        Err(ex) => return err(format!("sqs queue_url: {ex:#}"), Value::Null),
+    };
+    let payload =
+        match interpolate_runtime_json(&s.payload, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(p) => p,
+            Err(ex) => return err(format!("sqs payload: {ex:#}"), Value::Null),
+        };
+    let conds =
+        match interpolate_conditions_runtime(&s.expect, &ctx.vars, &ctx.target.runtime_templates) {
+            Ok(c) => c,
+            Err(ex) => return err(format!("sqs expect: {ex:#}"), Value::Null),
+        };
+
+    let (sent, resp) = match aws::call_sqs(
+        &ctx.agent,
+        aws_cfg,
+        &ctx.config.env_guard,
+        s.action,
+        queue.as_deref(),
+        queue_url.as_deref(),
+        &payload,
+    ) {
+        Ok(pair) => pair,
+        Err(ex) => {
+            return err(
+                format!("{ex:#}"),
+                json!({ "action": s.action, "queue": queue, "queue_url": queue_url }),
+            );
+        }
+    };
+
+    match check_with(&resp, &conds, false) {
+        Err(ex) => (
+            StepOutcome::Error(format!("{ex:#}")),
+            sent,
+            resp.clone(),
+            resp,
+        ),
+        Ok(Some(mismatch)) => (StepOutcome::Mismatch(mismatch), sent, resp.clone(), resp),
+        Ok(None) => match extract_saves(&resp, &s.save, &mut ctx.vars) {
+            Ok(extracted) => {
+                for secret in extracted.secrets {
+                    ctx.record_secret(secret);
+                }
+                let detail = describe_ok(None, &conds, false);
+                let detail = if detail.is_empty() {
+                    format!("{} ok", aws::sqs_target(s.action))
+                } else {
+                    detail
+                };
+                (StepOutcome::Match(detail), sent, resp.clone(), resp)
+            }
+            Err(ex) => (
+                StepOutcome::Mismatch(format!("{ex:#}")),
+                sent,
+                resp.clone(),
+                resp,
+            ),
+        },
+    }
+}
 
 fn resolve_persona_headers(ctx: &mut ExecCtx<'_>, name: &str) -> Result<Vec<(String, String)>> {
     if let Some(cached) = ctx.persona_headers.get(name) {
@@ -2700,6 +3319,113 @@ fn execute_probe(ctx: &mut ExecCtx<'_>, probe: &FormalProbe) -> Result<Value> {
                 bail!("redis probe must specify key, keys, or queue")
             }
         }
+        FormalProbe::Exec {
+            command,
+            args,
+            cwd,
+            timeout_s,
+        } => {
+            let rendered_cmd =
+                interpolate_runtime(command, &ctx.vars, &ctx.target.runtime_templates)?;
+            let mut rendered_args = Vec::with_capacity(args.len());
+            for raw in args {
+                rendered_args.push(interpolate_runtime(
+                    raw,
+                    &ctx.vars,
+                    &ctx.target.runtime_templates,
+                )?);
+            }
+            let effective_cwd = match cwd {
+                Some(raw) => resolve_under(
+                    &ctx.target.root_dir,
+                    &interpolate_runtime(raw, &ctx.vars, &ctx.target.runtime_templates)?,
+                ),
+                None => ctx.target.root_dir.clone(),
+            };
+            let inherit = default_exec_inherit_env();
+            let cmd = build_isolated_exec_command(
+                &rendered_cmd,
+                &rendered_args,
+                &effective_cwd,
+                &inherit,
+                &BTreeMap::new(),
+                &ctx.config.env_guard,
+            );
+            let output = run_command_with_timeout(cmd, Some(Duration::from_secs(*timeout_s)))
+                .context("exec formal probe failed")?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "exec probe exited with {}: {}",
+                    output.status,
+                    redact::text(&marked(stderr.trim(), MAX_SHOWN), &[])
+                );
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            serde_json::from_str::<Value>(stdout.trim())
+                .context("exec formal probe stdout must be valid JSON")
+        }
+        FormalProbe::Dynamodb {
+            action,
+            table,
+            no_prefix,
+            consistent_read,
+            unmarshal,
+            payload,
+        } => {
+            let aws_cfg = ctx
+                .target
+                .aws
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("dynamodb probe requires aws configuration"))?;
+            let resolved_table =
+                interpolate_runtime(table, &ctx.vars, &ctx.target.runtime_templates)?;
+            let resolved_payload =
+                interpolate_runtime_json(payload, &ctx.vars, &ctx.target.runtime_templates)?;
+            let (_, resp) = aws::call_dynamodb(
+                &ctx.agent,
+                aws_cfg,
+                &ctx.config.env_guard,
+                aws::dynamodb_read_to_action(*action),
+                &resolved_table,
+                *no_prefix,
+                *consistent_read,
+                *unmarshal,
+                &resolved_payload,
+            )?;
+            Ok(resp)
+        }
+        FormalProbe::Sqs {
+            queue,
+            queue_url,
+            payload,
+        } => {
+            let aws_cfg = ctx
+                .target
+                .aws
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("sqs probe requires aws configuration"))?;
+            let resolved_queue = queue
+                .as_deref()
+                .map(|q| interpolate_runtime(q, &ctx.vars, &ctx.target.runtime_templates))
+                .transpose()?;
+            let resolved_url = queue_url
+                .as_deref()
+                .map(|u| interpolate_runtime(u, &ctx.vars, &ctx.target.runtime_templates))
+                .transpose()?;
+            let resolved_payload =
+                interpolate_runtime_json(payload, &ctx.vars, &ctx.target.runtime_templates)?;
+            let (_, resp) = aws::call_sqs(
+                &ctx.agent,
+                aws_cfg,
+                &ctx.config.env_guard,
+                SqsAction::GetQueueAttributes,
+                resolved_queue.as_deref(),
+                resolved_url.as_deref(),
+                &resolved_payload,
+            )?;
+            Ok(resp)
+        }
     }
 }
 
@@ -3030,6 +3756,41 @@ pub fn run_level1_with_spec_dir(
     };
 
     let required_services = infer_required_services(spec, config);
+    let slot_ctx = SlotContext::new(
+        config,
+        0,
+        "",
+        config_dir.join(&config.workdir),
+        config_dir.to_path_buf(),
+    )?;
+
+    // 0. Start managed isolated containers / compose (if configured).
+    let running_containers = match RunningContainers::start_all(config, &slot_ctx, config_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(early_inconclusive(
+                spec,
+                &evidence_dir,
+                format!("containers startup: {e:#}"),
+            ));
+        }
+    };
+
+    let resolved_aws = match &config.aws {
+        Some(aws_cfg) => match ResolvedAwsConfig::resolve(aws_cfg, &slot_ctx, &config.env_guard) {
+            Ok(resolved) => Some(resolved),
+            Err(e) => {
+                return Ok(early_inconclusive(
+                    spec,
+                    &evidence_dir,
+                    format!("aws config: {e:#}"),
+                ));
+            }
+        },
+        None => None,
+    };
+    let runtime_templates = slot_ctx.runtime_templates(resolved_aws.as_ref());
+
     let database_url = config
         .database
         .as_ref()
@@ -3214,6 +3975,8 @@ pub fn run_level1_with_spec_dir(
         services: resolved_services,
         database_url,
         redis: redis_endpoint,
+        aws: resolved_aws,
+        runtime_templates,
         providers: provider_records,
         applied_flags: spec.requires.flags.clone(),
         applied_env,
@@ -3225,6 +3988,7 @@ pub fn run_level1_with_spec_dir(
 
     let result = execute(spec, config, &target, &evidence_dir);
     drop(managed);
+    drop(running_containers);
     drop(running_providers);
     result
 }
@@ -3766,6 +4530,8 @@ mod tests {
             )]),
             database_url: None,
             redis: None,
+            aws: None,
+            runtime_templates: BTreeMap::new(),
             providers: Vec::new(),
             applied_flags: BTreeMap::new(),
             applied_env: BTreeMap::new(),
@@ -4132,6 +4898,8 @@ personas:
             ]),
             database_url: None,
             redis: None,
+            aws: None,
+            runtime_templates: BTreeMap::new(),
             providers: Vec::new(),
             applied_flags: BTreeMap::new(),
             applied_env: BTreeMap::new(),
