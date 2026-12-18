@@ -274,13 +274,13 @@ fn is_false(b: &bool) -> bool {
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct TraceTransition {
-    action: String,
-    action_label: Option<String>,
-    params: Vec<Value>,
-    named_params: BTreeMap<String, Value>,
-    prev_state: BTreeMap<String, Value>,
-    state: BTreeMap<String, Value>,
+pub(crate) struct TraceTransition {
+    pub(crate) action: String,
+    pub(crate) action_label: Option<String>,
+    pub(crate) params: Vec<Value>,
+    pub(crate) named_params: BTreeMap<String, Value>,
+    pub(crate) prev_state: BTreeMap<String, Value>,
+    pub(crate) state: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -998,7 +998,7 @@ fn reconstruct_bfs_trace(
     }
 }
 
-fn state_passes_constraints(
+pub(crate) fn state_passes_constraints(
     ck: &Checker<'_>,
     model: &Model,
     prev: Option<&StateRef>,
@@ -1019,7 +1019,7 @@ fn state_passes_constraints(
     Ok(true)
 }
 
-fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
+pub(crate) fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
     let mut h = Hasher::new();
     for i in 0..nvars {
         h.value(&state.get(i))?;
@@ -1481,7 +1481,7 @@ fn compile_trace_to_spec(
     })
 }
 
-fn expand_transition_steps(
+pub(crate) fn expand_transition_steps(
     step_index: usize,
     tr: &TraceTransition,
     tpl: &ActionTemplate,
@@ -1674,7 +1674,9 @@ fn merge_http_steps_into_concurrent(
     }
 }
 
-fn merge_observations<'a>(obs_iter: impl Iterator<Item = &'a ObserveSpec>) -> Option<ObserveSpec> {
+pub(crate) fn merge_observations<'a>(
+    obs_iter: impl Iterator<Item = &'a ObserveSpec>,
+) -> Option<ObserveSpec> {
     let list: Vec<&ObserveSpec> = obs_iter.collect();
     if list.is_empty() {
         return None;
@@ -2024,7 +2026,7 @@ fn resolve_synth_expr(
     Ok(None)
 }
 
-fn interpolate_initial_observe(
+pub(crate) fn interpolate_initial_observe(
     obs: &ObserveSpec,
     initial_state: &BTreeMap<String, Value>,
 ) -> Result<ObserveSpec> {
@@ -2062,7 +2064,7 @@ fn json_to_yaml(v: &Value) -> Result<serde_yaml::Value> {
 /// Serializes `spec` to clean, idiomatic YAML (pruning `null` optional fields
 /// and empty default structural collections while preserving user payloads)
 /// and validates the result with [`ReproductionSpec::parse_str`].
-fn render_and_validate_spec(spec: &ReproductionSpec) -> Result<String> {
+pub(crate) fn render_and_validate_spec(spec: &ReproductionSpec) -> Result<String> {
     let mut root = serde_yaml::to_value(spec).context("failed to serialize ReproductionSpec")?;
     prune_spec_defaults(&mut root);
     let yaml = serde_yaml::to_string(&root).context("failed to render ReproductionSpec YAML")?;
@@ -2217,7 +2219,7 @@ fn yaml_key(s: &str) -> serde_yaml::Value {
 // FormalSpec / metadata helpers
 // -----------------------------------------------------------------------------
 
-fn build_probe_formal_spec(
+pub(crate) fn build_probe_formal_spec(
     spec_path: &Path,
     cfg_path: Option<&Path>,
     action_map: &ActionMap,
@@ -2311,7 +2313,7 @@ fn normalize_formal_ref(raw: &str) -> String {
 /// `..` segments. Prefers a relative path under a known search root or output
 /// directory, falling back to a canonical absolute path so `anabasis run` from
 /// any directory always locates the model.
-fn format_output_formal_path(
+pub(crate) fn format_output_formal_path(
     path: &Path,
     out_hint: Option<&Path>,
     search_roots: &[PathBuf],
@@ -2485,7 +2487,7 @@ fn write_yaml_file(path: &Path, yaml: &str) -> Result<()> {
 // Everystate conversion & action_label parameter parsing
 // -----------------------------------------------------------------------------
 
-fn transition_from_action(
+pub(crate) fn transition_from_action(
     act: &Action,
     prev_state: BTreeMap<String, Value>,
     state: BTreeMap<String, Value>,
@@ -2618,7 +2620,7 @@ fn parse_tla_param_token(token: &str) -> Value {
     Value::String(token.to_string())
 }
 
-fn state_to_json_map(model: &Model, state: &StateRef) -> BTreeMap<String, Value> {
+pub(crate) fn state_to_json_map(model: &Model, state: &StateRef) -> BTreeMap<String, Value> {
     model
         .vars
         .iter()
@@ -2655,7 +2657,7 @@ fn everystate_json_to_serde(j: &EverystateJson) -> Value {
     }
 }
 
-fn slugify(raw: &str) -> String {
+pub(crate) fn slugify(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = true;
     for ch in raw.chars() {
@@ -2697,7 +2699,7 @@ fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
-fn display_path(path: &Path) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     let rendered = path.to_string_lossy();
     if cfg!(windows) {
         rendered.replace('\\', "/")
@@ -2706,7 +2708,7 @@ fn display_path(path: &Path) -> String {
     }
 }
 
-fn run_in_everystate_thread<T, F>(f: F) -> Result<T>
+pub(crate) fn run_in_everystate_thread<T, F>(f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
