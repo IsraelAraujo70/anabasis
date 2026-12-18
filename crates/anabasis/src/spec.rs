@@ -12,6 +12,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProjectConfig;
+use crate::env_guard::{self, EnvOrigin};
+use crate::json_match;
 
 pub const MAX_CONCURRENT_REQUESTS: usize = 10;
 pub const MAX_BODY_TEXT_BYTES: usize = 64 * 1024;
@@ -24,7 +26,7 @@ pub const MAX_HMAC_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_FORMAL_HIDDEN: u32 = 64;
 pub const MAX_FORMAL_LIMIT: usize = 1_000_000;
 
-pub const ORIGIN_IP_HEADERS: [&str; 2] = ["x-forwarded-for", "x-real-ip"];
+pub use crate::env_guard::ORIGIN_IP_HEADERS;
 
 static VAR_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
@@ -881,18 +883,44 @@ impl ReproductionSpec {
                 config.providers.max_per_run
             );
         }
+        for (k, v) in &self.requires.flags {
+            env_guard::validate_env(EnvOrigin::Flag, k, v, &config.env_guard)
+                .context("requires.flags")?;
+        }
+        for (k, v) in &self.requires.env {
+            env_guard::validate_env(EnvOrigin::Env, k, v, &config.env_guard)
+                .context("requires.env")?;
+        }
+        for p in &self.requires.providers {
+            for (k, v) in &p.env {
+                env_guard::validate_provider_env(k, v, &config.env_guard)
+                    .with_context(|| format!("requires.providers '{}': env", p.name))?;
+            }
+            if let Some(var) = &p.env_var {
+                env_guard::validate_env(
+                    EnvOrigin::Env,
+                    var,
+                    "http://127.0.0.1:1",
+                    &config.env_guard,
+                )
+                .with_context(|| format!("requires.providers '{}': env_var", p.name))?;
+            }
+        }
         for svc in &self.requires.services {
             if !config.services.contains_key(svc) {
                 bail!("requires.services references unknown service '{svc}'");
             }
         }
         for step in &self.steps {
-            validate_step_against_config(step, config)?;
+            validate_step_against_config(step, config, self.requires.forge_origin_ip)?;
         }
         if let Some(formal) = &self.formal {
             for (name, probe) in &formal.probes {
                 if let FormalProbe::Http {
-                    service, persona, ..
+                    service,
+                    persona,
+                    headers,
+                    ..
                 } = probe
                 {
                     if !config.services.contains_key(service) {
@@ -902,6 +930,10 @@ impl ReproductionSpec {
                         && !config.personas.contains_key(p)
                     {
                         bail!("formal.probes.{name}: unknown persona '{p}'");
+                    }
+                    for (hk, hv) in headers {
+                        env_guard::validate_header(hk, hv, &config.env_guard)
+                            .with_context(|| format!("formal.probes.{name}"))?;
                     }
                 }
             }
@@ -938,6 +970,10 @@ impl ReproductionSpec {
                     p.name
                 );
             }
+            for arg in &p.args {
+                env_guard::validate_provider_arg(arg)
+                    .with_context(|| format!("requires.providers '{}'", p.name))?;
+            }
             if let Some(var) = &p.env_var {
                 if !prov_vars.insert(var) {
                     bail!("requires.providers '{}': duplicate env_var '{var}'", p.name);
@@ -953,9 +989,9 @@ impl ReproductionSpec {
 
         let mut redis_keys = BTreeSet::new();
         for r in &self.requires.redis {
-            if r.key.is_empty() || r.key.len() > 200 {
-                bail!("requires.redis '{}': key must be 1..=200 chars", r.key);
-            }
+            let text = env_guard::redis_value_text(&r.value);
+            env_guard::validate_redis_entry(&r.key, &text)
+                .with_context(|| format!("requires.redis '{}'", r.key))?;
             if r.ttl_s == Some(0) {
                 bail!("requires.redis '{}': ttl_s must be >= 1", r.key);
             }
@@ -1029,6 +1065,21 @@ impl ReproductionSpec {
                         bail!(
                             "formal.probes.{name}: redis probe must specify exactly one of key, keys, or queue"
                         );
+                    }
+                    if let Some(k) = key
+                        && !env_guard::is_valid_redis_key(&json_match::strip_vars(k), false)
+                    {
+                        bail!("formal.probes.{name}: invalid redis key '{k}'");
+                    }
+                    if let Some(p) = keys
+                        && !env_guard::is_valid_redis_key(&json_match::strip_vars(p), true)
+                    {
+                        bail!("formal.probes.{name}: invalid redis keys pattern '{p}'");
+                    }
+                    if let Some(q) = queue
+                        && !QUEUE_NAME.is_match(q)
+                    {
+                        bail!("formal.probes.{name}: invalid redis queue '{q}'");
                     }
                 }
             }
@@ -1184,6 +1235,16 @@ impl ReproductionSpec {
                         ctx()
                     );
                 }
+                if let Some(k) = &r.key
+                    && !env_guard::is_valid_redis_key(&json_match::strip_vars(k), false)
+                {
+                    bail!("{}: invalid redis key '{k}'", ctx());
+                }
+                if let Some(p) = &r.keys
+                    && !env_guard::is_valid_redis_key(&json_match::strip_vars(p), true)
+                {
+                    bail!("{}: invalid redis keys pattern '{p}'", ctx());
+                }
                 if let Some(q) = &r.queue
                     && !QUEUE_NAME.is_match(q)
                 {
@@ -1218,26 +1279,54 @@ impl ReproductionSpec {
                         ctx()
                     );
                 }
-                if let Some(keys) = &e.delete
-                    && (keys.is_empty() || keys.len() > MAX_REDIS_DELETE_KEYS)
-                {
-                    bail!(
-                        "{}: delete requires 1..={MAX_REDIS_DELETE_KEYS} keys",
-                        ctx()
-                    );
+                if let Some(keys) = &e.delete {
+                    if keys.is_empty() || keys.len() > MAX_REDIS_DELETE_KEYS {
+                        bail!(
+                            "{}: delete requires 1..={MAX_REDIS_DELETE_KEYS} keys",
+                            ctx()
+                        );
+                    }
+                    if let Some(bad) = keys
+                        .iter()
+                        .find(|k| !env_guard::is_valid_redis_key(&json_match::strip_vars(k), false))
+                    {
+                        bail!("{}: invalid redis delete key '{bad}'", ctx());
+                    }
                 }
                 if let Some(pat) = &e.delete_pattern
-                    && pat.find('*').is_none_or(|idx| idx == 0)
+                    && !env_guard::is_valid_delete_pattern(&json_match::strip_vars(pat))
                 {
                     bail!(
                         "{}: delete_pattern '{pat}' must contain '*' with a non-empty prefix before it",
                         ctx()
                     );
                 }
-                if let Some(set) = &e.set
-                    && set.ttl_ms == Some(0)
-                {
-                    bail!("{}: set.ttl_ms must be >= 1", ctx());
+                if let Some(set) = &e.set {
+                    if !env_guard::is_valid_redis_key(&json_match::strip_vars(&set.key), false) {
+                        bail!("{}: invalid redis set key '{}'", ctx(), set.key);
+                    }
+                    env_guard::validate_redis_value(&env_guard::redis_value_text(&set.value))
+                        .with_context(|| format!("{}: set '{}'", ctx(), set.key))?;
+                    if set.ttl_ms == Some(0) {
+                        bail!("{}: set.ttl_ms must be >= 1", ctx());
+                    }
+                }
+                if let Some(hset) = &e.hset {
+                    if !env_guard::is_valid_redis_key(&json_match::strip_vars(&hset.key), false)
+                        || !env_guard::is_valid_redis_key(
+                            &json_match::strip_vars(&hset.field),
+                            false,
+                        )
+                    {
+                        bail!(
+                            "{}: invalid redis hset key '{}' or field '{}'",
+                            ctx(),
+                            hset.key,
+                            hset.field
+                        );
+                    }
+                    env_guard::validate_redis_value(&env_guard::redis_value_text(&hset.value))
+                        .with_context(|| format!("{}: hset '{}'", ctx(), hset.key))?;
                 }
                 if e.deleted.is_some() && e.delete.is_none() && e.delete_pattern.is_none() {
                     bail!(
@@ -1267,6 +1356,11 @@ impl ReproductionSpec {
                         "{}: hmac.message must be 1..={MAX_HMAC_MESSAGE_BYTES} bytes",
                         ctx()
                     );
+                }
+                if let Some(t) = &c.totp
+                    && !env_guard::is_single_var(&t.secret)
+                {
+                    bail!("{}: totp.secret must be a single {{{{var}}}}", ctx());
                 }
                 if let Some(b) = &c.basic
                     && (b.username.is_empty() || b.password.is_empty())
@@ -1336,12 +1430,13 @@ impl ReproductionSpec {
             }
             _ => bail!("declare exactly one of service or provider"),
         }
-        for name in r.headers.keys() {
-            if !HEADER_NAME.is_match(name) {
-                bail!("header '{name}': name must use lowercase ASCII, digits, and '-'");
-            }
-            if !self.requires.forge_origin_ip && ORIGIN_IP_HEADERS.contains(&name.as_str()) {
+        for (name, value) in &r.headers {
+            if self.requires.forge_origin_ip && ORIGIN_IP_HEADERS.contains(&name.as_str()) {
+                env_guard::validate_origin_ip_header(name, value)?;
+            } else if !self.requires.forge_origin_ip && ORIGIN_IP_HEADERS.contains(&name.as_str()) {
                 bail!("header '{name}' requires requires.forge_origin_ip: true");
+            } else {
+                env_guard::validate_header_structure(name, value)?;
             }
         }
         let body_kinds = usize::from(r.body.is_some())
@@ -1409,12 +1504,8 @@ impl ReproductionSpec {
     }
 }
 
-fn is_single_var(s: &str) -> bool {
-    s.len() > 4 && s.starts_with("{{") && s.ends_with("}}") && VAR_NAME.is_match(&s[2..s.len() - 2])
-}
-
 fn is_valid_integrity_or_var(s: &str) -> bool {
-    if is_single_var(s) {
+    if env_guard::is_single_var(s) {
         return true;
     }
     let Some((alg, b64)) = s.split_once('-') else {
@@ -1513,7 +1604,11 @@ fn collect_step_services(step: &Step, out: &mut Vec<String>) {
     }
 }
 
-fn validate_step_against_config(step: &Step, config: &ProjectConfig) -> Result<()> {
+fn validate_step_against_config(
+    step: &Step,
+    config: &ProjectConfig,
+    forge_origin_ip: bool,
+) -> Result<()> {
     let check_req = |r: &HttpRequest, name: &str| -> Result<()> {
         if let Some(svc) = &r.service
             && !config.services.contains_key(svc)
@@ -1532,6 +1627,20 @@ fn validate_step_against_config(step: &Step, config: &ProjectConfig) -> Result<(
                 );
             }
         }
+        for (hk, hv) in &r.headers {
+            if !(forge_origin_ip && ORIGIN_IP_HEADERS.contains(&hk.as_str())) {
+                env_guard::validate_header(hk, hv, &config.env_guard)
+                    .with_context(|| format!("step '{name}'"))?;
+            }
+        }
+        if let Some(basic) = &r.basic
+            && (!env_guard::is_synthetic_or_var(&basic.username, &config.env_guard)
+                || !env_guard::is_synthetic_or_var(&basic.password, &config.env_guard))
+        {
+            bail!(
+                "step '{name}': basic username and password must use a synthetic prefix or single {{{{var}}}}"
+            );
+        }
         Ok(())
     };
 
@@ -1540,6 +1649,26 @@ fn validate_step_against_config(step: &Step, config: &ProjectConfig) -> Result<(
         Step::HttpConcurrent(s) => {
             for r in &s.requests {
                 check_req(r, &s.name)?;
+            }
+            Ok(())
+        }
+        Step::Compute(c) => {
+            if let Some(hmac) = &c.hmac
+                && !env_guard::is_synthetic_or_var(&hmac.secret, &config.env_guard)
+            {
+                bail!(
+                    "step '{}': hmac.secret must use a synthetic prefix or single {{{{var}}}}",
+                    c.name
+                );
+            }
+            if let Some(basic) = &c.basic
+                && (!env_guard::is_synthetic_or_var(&basic.username, &config.env_guard)
+                    || !env_guard::is_synthetic_or_var(&basic.password, &config.env_guard))
+            {
+                bail!(
+                    "step '{}': basic username and password must use a synthetic prefix or single {{{{var}}}}",
+                    c.name
+                );
             }
             Ok(())
         }
@@ -1556,7 +1685,7 @@ fn validate_step_against_config(step: &Step, config: &ProjectConfig) -> Result<(
             }
             Ok(())
         }
-        Step::WaitUntil(w) => validate_step_against_config(&w.step, config),
+        Step::WaitUntil(w) => validate_step_against_config(&w.step, config, forge_origin_ip),
         _ => Ok(()),
     }
 }
@@ -1777,5 +1906,77 @@ steps:
         - { status: 500, body: [{ path: err, exists: true }], count: 1 }
 "#;
         assert!(ReproductionSpec::parse_str(bad_group_status).is_err());
+    }
+
+    #[test]
+    fn enforces_env_guard_headers_forged_ip_redis_and_secrets_in_spec() {
+        let cfg = ProjectConfig::parse_str(
+            r#"
+services:
+  public-api: { url: http://127.0.0.1:18080 }
+env_guard:
+  flag_prefix: VERIFY_
+  synthetic_prefixes: [qa-, verify-]
+"#,
+        )
+        .unwrap();
+
+        // Valid forged IP (RFC 5737) + valid flag + valid secret header passes.
+        let good = r#"
+id: valid-forged-ip
+title: Valid forged IP and headers
+source: test
+requires:
+  forge_origin_ip: true
+  flags: { VERIFY_MODE: "true" }
+  env: { PAYMENT_TOKEN: "qa-tok" }
+  redis:
+    - { key: "cache:1", value: { ok: true }, ttl_s: 30 }
+steps:
+  - type: http
+    name: send
+    service: public-api
+    method: GET
+    path: /ping
+    headers:
+      x-forwarded-for: "192.0.2.1, 2001:db8::1"
+      x-api-key: "verify-key"
+    expect: { status: 200 }
+"#;
+        let spec = ReproductionSpec::parse_str(good).unwrap();
+        spec.validate_against_config(&cfg).unwrap();
+
+        // Public IP in x-forwarded-for is rejected even with forge_origin_ip: true.
+        let bad_ip = good.replace("192.0.2.1, 2001:db8::1", "8.8.8.8");
+        assert!(ReproductionSpec::parse_str(&bad_ip).is_err());
+
+        // Forbidden proxy header (x-forwarded-host) is rejected unconditionally.
+        let bad_hdr = good.replace(
+            "x-api-key: \"verify-key\"",
+            "x-forwarded-host: \"evil.test\"",
+        );
+        assert!(ReproductionSpec::parse_str(&bad_hdr).is_err());
+
+        // URL inside requires.redis value is rejected.
+        let bad_redis = good.replace("{ ok: true }", "{ url: \"http://127.0.0.1:9\" }");
+        assert!(ReproductionSpec::parse_str(&bad_redis).is_err());
+
+        // Non-synthetic secret header fails validate_against_config.
+        let bad_secret_hdr = good.replace("verify-key", "real-secret-key");
+        let spec_bad_hdr = ReproductionSpec::parse_str(&bad_secret_hdr).unwrap();
+        assert!(spec_bad_hdr.validate_against_config(&cfg).is_err());
+
+        // Protected env var (DATABASE_URL) fails validate_against_config.
+        let bad_env = good.replace(
+            "PAYMENT_TOKEN: \"qa-tok\"",
+            "DATABASE_URL: \"http://127.0.0.1:1\"",
+        );
+        let spec_bad_env = ReproductionSpec::parse_str(&bad_env).unwrap();
+        assert!(spec_bad_env.validate_against_config(&cfg).is_err());
+
+        // Flag missing flag_prefix fails validate_against_config.
+        let bad_flag = good.replace("VERIFY_MODE: \"true\"", "PLAIN_MODE: \"true\"");
+        let spec_bad_flag = ReproductionSpec::parse_str(&bad_flag).unwrap();
+        assert!(spec_bad_flag.validate_against_config(&cfg).is_err());
     }
 }
