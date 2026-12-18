@@ -1,562 +1,1362 @@
-//! `anabasis.toml`: what the schema and the code do not say on their own.
+//! Project configuration (`anabasis.yaml`) schema, loader, and strict validator.
+//!
+//! Supports two tiers:
+//! - **Level 1 (plug-and-play):** `services`, optional `database`/`redis`/`reset`,
+//!   `personas`, `env_guard`.
+//! - **Level 2 (full):** `repo`, `workdir`, `slots`, `lifecycle` hooks, `mutant` policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::LazyLock;
 
-use serde::Deserialize;
+use anyhow::{Context, Result, bail};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// Project source loading options (e.g. monorepo path exclusions).
-    #[serde(default)]
-    pub project: ProjectConfig,
-    /// Per entity (Prisma model name).
-    #[serde(default)]
-    pub entities: BTreeMap<String, EntityConfig>,
-    #[serde(default)]
-    pub transactions: TransactionConfig,
-    #[serde(default)]
-    pub check: CheckConfig,
-    /// The entry points the check is about.
-    #[serde(default)]
-    pub scope: crate::check::Scope,
-    /// How the entry points are found.
-    #[serde(default)]
-    pub entry_points: EntryPointsConfig,
-    /// Options for `anabasis mutate`.
-    #[serde(default)]
-    pub mutate: MutateConfig,
-    /// Hand-written TLA+ specifications that extracted entity models must
-    /// refine (`docs/refinement.md`, #25).
-    #[serde(default)]
-    pub refinements: Vec<RefinementConfig>,
-    /// External packages whose injected dependencies are trusted not to write
-    /// to tracked database tables under contract assumptions H1–H3.
-    #[serde(default)]
-    pub trust: TrustConfig,
-}
+use crate::spec::HttpMethod;
 
-/// One `[[refinements]]` entry in `anabasis.toml` linking an extracted entity
-/// model to a hand-written `.tla` specification of intent (#25).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RefinementConfig {
-    /// Unique name for this refinement check.
-    pub name: String,
-    /// Path to the hand-written `.tla` specification, relative to the project root.
-    pub spec: String,
-    /// Entity (Prisma model name) to extract and check against `spec`.
-    #[serde(default)]
-    pub entity: Option<String>,
-    /// Alternative list spelling (`entities = ["Order"]`). Must name exactly
-    /// one entity; multi-entity joint concrete models are not yet supported.
-    #[serde(default)]
-    pub entities: Vec<String>,
-    /// Optional numeric (`Int`, `Decimal`) or non-status `enum` fields of the
-    /// entity to extract and track in addition to any fields referenced via
-    /// `row.<f>`, `cvals.<f>`, or `vals.<f>` in `mapping`.
-    #[serde(default)]
-    pub fields: Vec<String>,
-    /// Exact mapping from every abstract `VARIABLE` of `spec` to a state-level
-    /// concrete TLA+ expression over the extracted model.
-    #[serde(default)]
-    pub mapping: BTreeMap<String, String>,
-    /// Substitutions for every abstract `CONSTANT` of `spec`.
-    #[serde(default)]
-    pub constants: BTreeMap<String, String>,
-    /// Abstract initial-state operator name (default `"Init"` when `spec_op` is unset).
-    #[serde(default)]
-    pub init: Option<String>,
-    /// Abstract next-state action name (default `"Next"` when `spec_op` is unset).
-    #[serde(default)]
-    pub next: Option<String>,
-    /// Abstract variables tuple operator name (default `"vars"` when defined in
-    /// `spec`, else the tuple of all mapped abstract variables).
-    #[serde(default)]
-    pub vars: Option<String>,
-    /// Abstract temporal specification operator name (e.g. `"Spec"`), mutually
-    /// exclusive with `init`, `next`, and `vars`.
-    #[serde(default)]
-    pub spec_op: Option<String>,
-    /// Named abstract state invariants checked on every reachable state.
-    #[serde(default)]
-    pub invariants: Vec<String>,
-    /// Named abstract action or temporal properties checked via `PROPERTY`.
-    #[serde(default)]
-    pub properties: Vec<String>,
-}
+pub const CONFIG_VERSION: u32 = 2;
+pub const MAX_SLOTS_LIMIT: u8 = 16;
+pub const MAX_PROVIDERS_LIMIT: usize = 16;
+pub const MAX_PATCH_BYTES_DEFAULT: usize = 256 * 1024;
+pub const MAX_PATCH_BYTES_LIMIT: usize = 1024 * 1024;
+pub const DEFAULT_DEAD_PROXY: &str = "http://127.0.0.1:9";
 
-impl RefinementConfig {
-    /// Returns the single target entity configured by `entity` or `entities`,
-    /// failing closed when neither is given, both are given, or more than one
-    /// entity is listed.
-    pub fn target_entity(&self) -> Result<&str, String> {
-        match (&self.entity, self.entities.as_slice()) {
-            (Some(e), []) => {
-                let e = e.trim();
-                if e.is_empty() {
-                    Err("`entity` must not be empty".into())
-                } else {
-                    Ok(e)
-                }
-            }
-            (None, [e]) => {
-                let e = e.trim();
-                if e.is_empty() {
-                    Err("`entities` must not contain an empty entity name".into())
-                } else {
-                    Ok(e)
-                }
-            }
-            (Some(_), [..]) => Err("set either `entity` or `entities`, not both".into()),
-            (None, []) => Err("missing `entity` (the Prisma model to check)".into()),
-            (None, many) => Err(format!(
-                "`entities` lists {} entities ({}): joint multi-entity refinement models are not yet supported; specify one entity per `[[refinements]]` entry",
-                many.len(),
-                many.join(", ")
-            )),
-        }
-    }
-}
+static SERVICE_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,63}$").unwrap());
+static PERSONA_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$").unwrap());
+static PORT_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]{0,63}$").unwrap());
+static ENV_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,63}$").unwrap());
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MutateConfig {
-    /// Minimum overall mutation score percentage (`0` to `100`) required to
-    /// pass. When omitted, every mutant must be killed (current default).
-    pub min_score: Option<f64>,
-    /// Whether to run the project's `tsc --noEmit` on each mutant (`off`,
-    /// `auto`, or `on`). Defaults to `off`.
-    pub typecheck: Option<TypecheckMode>,
-}
-
-/// Whether `anabasis mutate` typechecks each mutant with the project's `tsc`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TypecheckMode {
-    /// Do not run `tsc` (default).
-    #[default]
-    Off,
-    /// Run `tsc` when `tsconfig.json` and `tsc` are available and the
-    /// unmutated project typechecks; otherwise skip with a note.
-    Auto,
-    /// Require `tsc` and a clean unmutated `tsconfig.json`; fail with exit 2
-    /// if unavailable or if the unmutated project has type errors.
-    On,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EntryPointsConfig {
-    #[serde(default)]
-    pub mode: EntryPointMode,
-    /// Extra named-imported method decorators (e.g. `"StripeWebhookHandler"`,
-    /// `"OnEvent"`, `"Interval"`) whose decorated methods are extracted as
-    /// concurrent `message` entry points in addition to the framework's
-    /// built-in ones (#59).
-    #[serde(default, deserialize_with = "deserialize_decorators")]
-    pub decorators: Vec<String>,
-}
-
-fn deserialize_decorators<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Vec::<String>::deserialize(deserializer)?;
-    let mut seen = BTreeSet::new();
-    for name in &raw {
-        validate_decorator_name(name).map_err(serde::de::Error::custom)?;
-        if !seen.insert(name.as_str()) {
-            return Err(serde::de::Error::custom(format!(
-                "duplicate decorator \"{name}\" in [entry_points].decorators"
-            )));
-        }
-    }
-    Ok(raw)
-}
-
-fn validate_decorator_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("[entry_points].decorators must not contain an empty decorator name".into());
-    }
-    if let Some(stripped) = name.strip_prefix('@') {
-        return if stripped.is_empty() {
-            Err("[entry_points].decorators entry \"@\" is not a valid decorator identifier".into())
-        } else {
-            Err(format!(
-                "[entry_points].decorators entry \"{name}\" must not start with '@'; write \"{stripped}\" without '@'"
-            ))
-        };
-    }
-    if name.chars().any(char::is_whitespace) {
-        return Err(format!(
-            "[entry_points].decorators entry \"{name}\" must not contain whitespace"
-        ));
-    }
-    let mut chars = name.chars();
-    let valid_start = chars
-        .next()
-        .is_some_and(|c| c == '_' || c == '$' || c.is_alphabetic());
-    let valid_rest = chars.all(|c| c == '_' || c == '$' || c.is_alphanumeric());
-    if !valid_start || !valid_rest {
-        return Err(format!(
-            "[entry_points].decorators entry \"{name}\" must be a plain decorator identifier (no '@', parentheses, or member access)"
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EntryPointMode {
-    /// The framework adapter (NestJS) decides.
-    #[default]
-    Framework,
-    /// Every exported function or method of an exported class that reaches
-    /// the database, besides what the framework layer recognizes
-    /// (`crate::adapter::Framework`).
-    Generic,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckConfig {
-    /// Concurrent runs of each process in the model (default 2).
-    pub instances: Option<u32>,
-    /// The range of integers user promises' models use, both ends included
-    /// (default `[-2, 2]`).
-    pub values: Option<[i64; 2]>,
-    /// Rows of the entity in the model of a promise over two rows
-    /// (default 2).
-    pub rows: Option<u32>,
-    /// Let the checker treat the runs of a process, and the rows of a
-    /// model, as interchangeable (default true).
-    pub symmetry: Option<bool>,
-    /// How far each model may go before it is stopped and reported as too
-    /// large.
-    #[serde(default)]
-    pub budget: BudgetConfig,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BudgetConfig {
-    /// Wall time of one model, all its checker runs together, in seconds.
-    pub seconds: Option<u64>,
-    /// Wall time of the whole check, in seconds.
-    pub total: Option<u64>,
-    /// Distinct states of one checker run.
-    pub states: Option<u64>,
-    /// The exit code of `check` when a model is over its budget and no
-    /// promise is violated (default 3).
-    pub exit: Option<u8>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
+/// Root configuration loaded from `anabasis.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
-    /// Glob patterns (relative to the project root, `/` separators, supporting
-    /// `*`, `**`, and `?`) of TypeScript source files to exclude from project
-    /// loading (for example, sibling apps or test helpers in a monorepo).
-    /// Imports from included files into excluded paths are treated as external.
-    #[serde(default, deserialize_with = "deserialize_excludes")]
-    pub exclude: Vec<String>,
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub services: BTreeMap<String, ServiceConfig>,
+    #[serde(default)]
+    pub database: Option<DatabaseConfig>,
+    #[serde(default)]
+    pub redis: Option<RedisConfig>,
+    #[serde(default)]
+    pub reset: Option<String>,
+    #[serde(default)]
+    pub personas: BTreeMap<String, PersonaConfig>,
+    #[serde(default)]
+    pub env_guard: EnvGuardConfig,
+    #[serde(default)]
+    pub http_delay_ms: u64,
+    #[serde(default)]
+    pub providers: ProvidersConfig,
+    #[serde(default)]
+    pub formal: FormalDefaults,
+
+    // Level 2 fields
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default = "default_workdir")]
+    pub workdir: String,
+    #[serde(default)]
+    pub slots: Option<SlotsConfig>,
+    #[serde(default)]
+    pub lifecycle: Option<LifecycleConfig>,
+    #[serde(default)]
+    pub mutant: MutantPolicy,
 }
 
-fn deserialize_excludes<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Vec::<String>::deserialize(deserializer)?;
-    let mut seen = BTreeSet::new();
-    for pat in &raw {
-        if pat.is_empty() {
-            return Err(serde::de::Error::custom(
-                "[project].exclude must not contain an empty pattern",
-            ));
-        }
-        if pat.starts_with('/') || pat.contains('\\') {
-            return Err(serde::de::Error::custom(format!(
-                "[project].exclude pattern \"{pat}\" must be a relative path using '/' separators"
-            )));
-        }
-        if pat.split('/').any(|seg| seg == "..") {
-            return Err(serde::de::Error::custom(format!(
-                "[project].exclude pattern \"{pat}\" must not contain '..' segments"
-            )));
-        }
-        if !seen.insert(pat.as_str()) {
-            return Err(serde::de::Error::custom(format!(
-                "duplicate pattern \"{pat}\" in [project].exclude"
-            )));
-        }
-    }
-    Ok(raw)
+fn default_version() -> u32 {
+    CONFIG_VERSION
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+fn default_workdir() -> String {
+    ".anabasis".to_string()
+}
+
+/// Configuration for one backend service target.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct TrustConfig {
-    /// External npm packages (e.g. `"ioredis"`, `"@nestjs/microservices"`)
-    /// whose injected types are trusted not to write to tracked database tables
-    /// when the DI graph does not bind their token to a project class or
-    /// database-reaching provider.
-    #[serde(default, deserialize_with = "deserialize_trust_packages")]
-    pub packages: Vec<String>,
+pub struct ServiceConfig {
+    /// Already-running service URL (Level 1), e.g. `http://127.0.0.1:3000`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Command to start the service (Level 1 managed process).
+    #[serde(default)]
+    pub start: Option<String>,
+    /// Optional stop command; otherwise signals the managed process group.
+    #[serde(default)]
+    pub stop: Option<String>,
+    /// Base loopback TCP port (shifted by slot offset in Level 2).
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub healthcheck: Option<HealthcheckConfig>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Path template read by `log` steps.
+    #[serde(default)]
+    pub log_file: Option<String>,
+    /// Path template to PID file used for process env / dead-proxy checks.
+    #[serde(default)]
+    pub pid_file: Option<String>,
 }
 
-/// Secondary database drivers and query builders whose imports bypass the
-/// configured data-access adapter (contract assumption H1). Importing any of
-/// these in a loaded file emits `not covered`, and listing them in
-/// `[trust].packages` is rejected as a configuration error.
-pub const SECONDARY_DB_DRIVERS: &[&str] = &[
-    "pg",
-    "pg-native",
-    "pg-pool",
-    "pg-promise",
-    "postgres",
-    "knex",
-    "typeorm",
-    "kysely",
-    "drizzle-orm",
-    "pg-boss",
-    "sequelize",
-    "slonik",
-    "mikro-orm",
-    "objection",
-    "mysql",
-    "mysql2",
-    "mariadb",
-    "mssql",
-    "better-sqlite3",
-    "sqlite3",
-    "mongodb",
-    "mongoose",
-    "tedious",
-    "oracledb",
-    "@neondatabase/serverless",
-    "@vercel/postgres",
-    "@planetscale/database",
-    "@libsql/client",
-    "@supabase/supabase-js",
-];
-
-/// Scoped namespaces whose packages are all secondary database drivers.
-const SECONDARY_DB_DRIVER_SCOPES: &[&str] = &["@mikro-orm/", "@databases/"];
-
-/// Whether module specifier `spec` matches package `pkg` (exact or subpath).
-pub fn package_matches(spec: &str, pkg: &str) -> bool {
-    spec == pkg
-        || spec
-            .strip_prefix(pkg)
-            .is_some_and(|rest| rest.starts_with('/'))
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HealthcheckConfig {
+    pub path: String,
+    #[serde(default = "default_health_status")]
+    pub status: u16,
+    #[serde(default = "default_health_timeout_s")]
+    pub timeout_s: u64,
+    #[serde(default = "default_health_interval_ms")]
+    pub interval_ms: u64,
 }
 
-/// Whether `spec` imports a known secondary database driver (exact or subpath).
-pub fn is_secondary_db_driver(spec: &str) -> bool {
-    SECONDARY_DB_DRIVER_SCOPES
-        .iter()
-        .any(|&scope| spec.starts_with(scope))
-        || SECONDARY_DB_DRIVERS
-            .iter()
-            .any(|&drv| package_matches(spec, drv))
+fn default_health_status() -> u16 {
+    200
 }
 
-fn is_prisma_package(spec: &str) -> bool {
-    package_matches(spec, "prisma") || spec.starts_with("@prisma/")
+fn default_health_timeout_s() -> u64 {
+    30
 }
 
-fn deserialize_trust_packages<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Vec::<String>::deserialize(deserializer)?;
-    let mut seen = BTreeSet::new();
-    for pkg in &raw {
-        validate_trust_package(pkg).map_err(serde::de::Error::custom)?;
-        if !seen.insert(pkg.as_str()) {
-            return Err(serde::de::Error::custom(format!(
-                "duplicate package \"{pkg}\" in [trust].packages"
-            )));
+fn default_health_interval_ms() -> u64 {
+    500
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseKind {
+    #[default]
+    Postgres,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseConfig {
+    #[serde(default)]
+    pub kind: DatabaseKind,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub admin_url: Option<String>,
+    #[serde(default = "default_loopback_host")]
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub database: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub role: Option<DatabaseRole>,
+    #[serde(default = "default_schema")]
+    pub schema: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseRole {
+    pub name: String,
+    pub password: String,
+}
+
+fn default_loopback_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_schema() -> String {
+    "public".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisConfig {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_loopback_host")]
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default = "default_true")]
+    pub flush_on_reset: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PersonaConfig {
+    /// Optional service affinity for validation and login dispatch.
+    #[serde(default)]
+    pub service: Option<String>,
+    pub auth: PersonaAuth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersonaAuth {
+    HttpLogin {
+        #[serde(default)]
+        service: Option<String>,
+        #[serde(default = "default_post_method")]
+        method: HttpMethod,
+        path: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        body: Option<serde_json::Value>,
+        #[serde(default)]
+        credentials_file: Option<String>,
+        token_path: String,
+        #[serde(default = "default_auth_header")]
+        header: String,
+        #[serde(default = "default_bearer_prefix")]
+        prefix: String,
+        #[serde(default = "default_health_status")]
+        expect_status: u16,
+    },
+    StaticHeader {
+        #[serde(default = "default_auth_header")]
+        header: String,
+        value: String,
+    },
+    Bearer {
+        token: String,
+    },
+    Basic {
+        username: String,
+        password: String,
+    },
+    Script {
+        command: String,
+        #[serde(default = "default_auth_header")]
+        header: String,
+        #[serde(default = "default_bearer_prefix")]
+        prefix: String,
+    },
+}
+
+fn default_post_method() -> HttpMethod {
+    HttpMethod::Post
+}
+
+fn default_auth_header() -> String {
+    "authorization".to_string()
+}
+
+fn default_bearer_prefix() -> String {
+    "Bearer ".to_string()
+}
+
+/// Environment & network safety policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvGuardConfig {
+    #[serde(default = "default_dead_proxy")]
+    pub dead_proxy: Option<String>,
+    #[serde(default = "default_synthetic_prefixes")]
+    pub synthetic_prefixes: Vec<String>,
+    #[serde(default)]
+    pub flag_prefix: Option<String>,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+    #[serde(default)]
+    pub allow_non_loopback_services: bool,
+}
+
+impl Default for EnvGuardConfig {
+    fn default() -> Self {
+        Self {
+            dead_proxy: default_dead_proxy(),
+            synthetic_prefixes: default_synthetic_prefixes(),
+            flag_prefix: None,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            allow_non_loopback_services: false,
         }
     }
-    Ok(raw)
 }
 
-fn validate_trust_package(pkg: &str) -> Result<(), String> {
-    if pkg.is_empty() {
-        return Err("[trust].packages must not contain an empty package name".into());
+fn default_dead_proxy() -> Option<String> {
+    Some(DEFAULT_DEAD_PROXY.to_string())
+}
+
+fn default_synthetic_prefixes() -> Vec<String> {
+    vec![
+        "qa-".to_string(),
+        "verify-".to_string(),
+        "test-".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidersConfig {
+    #[serde(default = "default_provider_search_paths")]
+    pub search_paths: Vec<String>,
+    #[serde(default = "default_provider_port_base")]
+    pub port_base: u16,
+    #[serde(default = "default_provider_max")]
+    pub max_per_run: usize,
+    #[serde(default = "default_provider_runtime")]
+    pub runtime: String,
+}
+
+impl Default for ProvidersConfig {
+    fn default() -> Self {
+        Self {
+            search_paths: default_provider_search_paths(),
+            port_base: default_provider_port_base(),
+            max_per_run: default_provider_max(),
+            runtime: default_provider_runtime(),
+        }
     }
-    if pkg.chars().any(char::is_whitespace) {
-        return Err(format!(
-            "[trust].packages entry \"{pkg}\" must not contain whitespace"
-        ));
+}
+
+fn default_provider_search_paths() -> Vec<String> {
+    vec!["providers".to_string()]
+}
+
+fn default_provider_port_base() -> u16 {
+    59993
+}
+
+fn default_provider_max() -> usize {
+    6
+}
+
+fn default_provider_runtime() -> String {
+    "node".to_string()
+}
+
+/// Level 2 concurrent slot allocation and port offset rules.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SlotsConfig {
+    #[serde(default = "default_slots_count")]
+    pub default: u8,
+    #[serde(default = "default_slots_max")]
+    pub max: u8,
+    #[serde(default)]
+    pub port_offset: PortOffset,
+    #[serde(default)]
+    pub ports: BTreeMap<String, u16>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+fn default_slots_count() -> u8 {
+    1
+}
+
+fn default_slots_max() -> u8 {
+    8
+}
+
+/// Formula for slot port shifting: slot 0 -> 0; slot n >= 1 -> `base + step * n`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PortOffset {
+    #[serde(default = "default_offset_base")]
+    pub base: u16,
+    #[serde(default = "default_offset_step")]
+    pub step: u16,
+}
+
+impl Default for PortOffset {
+    fn default() -> Self {
+        Self {
+            base: default_offset_base(),
+            step: default_offset_step(),
+        }
     }
-    if pkg.starts_with('.') || pkg.starts_with('/') || pkg.contains('\\') || pkg.ends_with('/') {
-        return Err(format!(
-            "[trust].packages entry \"{pkg}\" must be an external package name, not a path"
-        ));
+}
+
+fn default_offset_base() -> u16 {
+    2000
+}
+
+fn default_offset_step() -> u16 {
+    100
+}
+
+impl PortOffset {
+    /// Computes the additive offset for `slot`, returning an error on `u16` overflow.
+    pub fn offset(self, slot: u8) -> Result<u16> {
+        if slot == 0 {
+            return Ok(0);
+        }
+        let scaled = self
+            .step
+            .checked_mul(u16::from(slot))
+            .ok_or_else(|| anyhow::anyhow!("slot {slot} port offset overflows u16"))?;
+        self.base
+            .checked_add(scaled)
+            .ok_or_else(|| anyhow::anyhow!("slot {slot} port offset overflows u16"))
     }
-    if pkg.contains('*')
-        || pkg.contains(':')
-        || pkg
-            .split('/')
-            .any(|s| s.is_empty() || s == ".." || s == ".")
+}
+
+/// Level 2 parameterized lifecycle hooks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleConfig {
+    #[serde(default)]
+    pub prepare: Option<HookSpec>,
+    #[serde(default)]
+    pub build: Option<HookSpec>,
+    #[serde(default)]
+    pub template: Option<HookSpec>,
+    #[serde(default)]
+    pub up: Option<HookSpec>,
+    #[serde(default)]
+    pub down: Option<HookSpec>,
+    #[serde(default)]
+    pub reset: Option<HookSpec>,
+    #[serde(default)]
+    pub teardown: Option<HookSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum HookSpec {
+    Command(String),
+    Detailed(HookDetail),
+}
+
+impl HookSpec {
+    pub fn command(&self) -> &str {
+        match self {
+            HookSpec::Command(cmd) => cmd,
+            HookSpec::Detailed(d) => &d.command,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HookDetail {
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Policy governing mutant diff validation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MutantPolicy {
+    #[serde(default)]
+    pub allow_paths: Vec<String>,
+    #[serde(default)]
+    pub deny_paths: Vec<String>,
+    #[serde(default = "default_forbidden_added_patterns")]
+    pub forbidden_added_patterns: Vec<String>,
+    #[serde(default = "default_max_patch_bytes")]
+    pub max_patch_bytes: usize,
+    #[serde(default = "default_true")]
+    pub verify_clean_worktree: bool,
+}
+
+impl Default for MutantPolicy {
+    fn default() -> Self {
+        Self {
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            forbidden_added_patterns: default_forbidden_added_patterns(),
+            max_patch_bytes: default_max_patch_bytes(),
+            verify_clean_worktree: true,
+        }
+    }
+}
+
+fn default_forbidden_added_patterns() -> Vec<String> {
+    [
+        r"\bimport\b",
+        r"\brequire\s*\(",
+        r"process\.env",
+        r"://",
+        r"child_process",
+        r"\beval\s*\(",
+        r"\bFunction\s*\(",
+        r"\bmacro\b",
+        r"\bBun\.",
+        r"\bDeno\.",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_max_patch_bytes() -> usize {
+    MAX_PATCH_BYTES_DEFAULT
+}
+
+/// Project-level defaults for TLA+ formal conformance checking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FormalDefaults {
+    #[serde(default)]
+    pub library_paths: Vec<String>,
+    #[serde(default = "default_formal_hidden")]
+    pub default_hidden: u32,
+    #[serde(default = "default_true")]
+    pub default_stutter: bool,
+    #[serde(default = "default_formal_limit")]
+    pub default_limit: usize,
+}
+
+impl Default for FormalDefaults {
+    fn default() -> Self {
+        Self {
+            library_paths: Vec::new(),
+            default_hidden: default_formal_hidden(),
+            default_stutter: true,
+            default_limit: default_formal_limit(),
+        }
+    }
+}
+
+fn default_formal_hidden() -> u32 {
+    4
+}
+
+fn default_formal_limit() -> usize {
+    100_000
+}
+
+impl ProjectConfig {
+    /// Reads and validates an `anabasis.yaml` file from disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config {}", path.display()))?;
+        Self::parse_str(&text).with_context(|| format!("invalid config in {}", path.display()))
+    }
+
+    /// Parses and validates an `anabasis.yaml` document from a string.
+    pub fn parse_str(yaml: &str) -> Result<Self> {
+        let cfg: Self = serde_yaml::from_str(yaml).context("failed to parse anabasis.yaml")?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Returns `true` when Level 2 features (repo, slots, or lifecycle hooks) are configured.
+    pub fn is_level2(&self) -> bool {
+        self.repo.is_some() || self.slots.is_some() || self.lifecycle.is_some()
+    }
+
+    /// Computes the resolved port for `base_port` in `slot`.
+    pub fn slot_port(&self, base_port: u16, slot: u8) -> Result<u16> {
+        let offset = match &self.slots {
+            Some(s) => s.port_offset.offset(slot)?,
+            None if slot == 0 => 0,
+            None => PortOffset::default().offset(slot)?,
+        };
+        base_port
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("port {base_port} + offset {offset} overflows u16"))
+    }
+
+    /// Strict structural and coherence validation of the configuration.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != CONFIG_VERSION {
+            bail!(
+                "unsupported config version {} (expected {CONFIG_VERSION})",
+                self.version
+            );
+        }
+        if self.workdir.trim().is_empty() {
+            bail!("workdir cannot be empty");
+        }
+        if let Some(repo) = &self.repo
+            && repo.trim().is_empty()
+        {
+            bail!("repo cannot be empty");
+        }
+        if let Some(reset) = &self.reset
+            && reset.trim().is_empty()
+        {
+            bail!("reset command cannot be empty");
+        }
+
+        self.validate_env_guard()?;
+        self.validate_services()?;
+        self.validate_database()?;
+        self.validate_redis()?;
+        self.validate_personas()?;
+        self.validate_providers()?;
+        self.validate_lifecycle()?;
+        self.validate_slots_and_ports()?;
+        self.validate_mutant()?;
+        self.validate_formal()?;
+        Ok(())
+    }
+
+    fn validate_env_guard(&self) -> Result<()> {
+        if let Some(proxy) = &self.env_guard.dead_proxy
+            && !proxy.is_empty()
+            && !is_loopback_url(proxy)
+        {
+            bail!("env_guard.dead_proxy '{proxy}' must be a loopback http(s) URL");
+        }
+        if self.env_guard.synthetic_prefixes.is_empty() {
+            bail!("env_guard.synthetic_prefixes must contain at least one prefix");
+        }
+        for prefix in &self.env_guard.synthetic_prefixes {
+            if prefix.is_empty()
+                || !prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                bail!(
+                    "env_guard.synthetic_prefixes entry '{prefix}': only ASCII letters, digits, '-' and '_'"
+                );
+            }
+        }
+        if let Some(fp) = &self.env_guard.flag_prefix
+            && !ENV_NAME.is_match(fp)
+        {
+            bail!("env_guard.flag_prefix '{fp}': must be uppercase ASCII letters, digits, and '_'");
+        }
+        if self.env_guard.allow.iter().any(|s| s.trim().is_empty()) {
+            bail!("env_guard.allow cannot contain empty entries");
+        }
+        if self.env_guard.deny.iter().any(|s| s.trim().is_empty()) {
+            bail!("env_guard.deny cannot contain empty entries");
+        }
+        Ok(())
+    }
+
+    fn validate_services(&self) -> Result<()> {
+        if self.services.is_empty() {
+            bail!("services must declare at least one service");
+        }
+        let has_lifecycle_up = self.lifecycle.as_ref().is_some_and(|l| l.up.is_some());
+        for (name, svc) in &self.services {
+            if !SERVICE_NAME.is_match(name) {
+                bail!(
+                    "service '{name}': name must start with lowercase letter and use only [a-z0-9-]"
+                );
+            }
+            if let Some(url) = &svc.url {
+                if url.trim().is_empty() {
+                    bail!("service '{name}': url cannot be empty");
+                }
+                if !self.env_guard.allow_non_loopback_services && !is_loopback_url(url) {
+                    bail!(
+                        "service '{name}': url '{url}' must target loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true"
+                    );
+                }
+            }
+            if let Some(start) = &svc.start {
+                if start.trim().is_empty() {
+                    bail!("service '{name}': start command cannot be empty");
+                }
+                if svc.port.is_none() && svc.url.is_none() {
+                    bail!("service '{name}': start requires port (or url)");
+                }
+            }
+            if let Some(stop) = &svc.stop
+                && stop.trim().is_empty()
+            {
+                bail!("service '{name}': stop command cannot be empty");
+            }
+            if let Some(port) = svc.port
+                && port == 0
+            {
+                bail!("service '{name}': port must be between 1 and 65535");
+            }
+            if svc.url.is_none() && svc.start.is_none() && !(has_lifecycle_up && svc.port.is_some())
+            {
+                bail!(
+                    "service '{name}': must set url, start+port, or port with lifecycle.up configured"
+                );
+            }
+            if let Some(hc) = &svc.healthcheck {
+                if !hc.path.starts_with('/') {
+                    bail!("service '{name}': healthcheck.path must start with '/'");
+                }
+                if !(100..=599).contains(&hc.status) {
+                    bail!("service '{name}': healthcheck.status must be 100..=599");
+                }
+                if hc.timeout_s == 0 {
+                    bail!("service '{name}': healthcheck.timeout_s must be >= 1");
+                }
+                if hc.interval_ms == 0 {
+                    bail!("service '{name}': healthcheck.interval_ms must be >= 1");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_database(&self) -> Result<()> {
+        let Some(db) = &self.database else {
+            return Ok(());
+        };
+        if db.host.trim().is_empty() {
+            bail!("database.host cannot be empty");
+        }
+        if !self.env_guard.allow_non_loopback_services && !is_loopback_host(&db.host) {
+            bail!(
+                "database.host '{}' must be loopback (127.0.0.1, localhost, or ::1) unless env_guard.allow_non_loopback_services is true",
+                db.host
+            );
+        }
+        if db.schema.trim().is_empty() {
+            bail!("database.schema cannot be empty");
+        }
+        if let Some(port) = db.port
+            && port == 0
+        {
+            bail!("database.port must be between 1 and 65535");
+        }
+        if let Some(url) = &db.url {
+            if url.trim().is_empty() {
+                bail!("database.url cannot be empty");
+            }
+            if !self.env_guard.allow_non_loopback_services
+                && !url.contains("{{")
+                && !is_loopback_dsn(url)
+            {
+                bail!(
+                    "database.url must target loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true"
+                );
+            }
+        } else if db.port.is_none() || db.database.as_deref().is_none_or(|d| d.trim().is_empty()) {
+            bail!("database must specify either url or port + database name");
+        }
+        if let Some(role) = &db.role
+            && (role.name.trim().is_empty() || role.password.trim().is_empty())
+        {
+            bail!("database.role requires non-empty name and password");
+        }
+        Ok(())
+    }
+
+    fn validate_redis(&self) -> Result<()> {
+        let Some(redis) = &self.redis else {
+            return Ok(());
+        };
+        if redis.host.trim().is_empty() {
+            bail!("redis.host cannot be empty");
+        }
+        if !self.env_guard.allow_non_loopback_services && !is_loopback_host(&redis.host) {
+            bail!(
+                "redis.host '{}' must be loopback (127.0.0.1, localhost, or ::1) unless env_guard.allow_non_loopback_services is true",
+                redis.host
+            );
+        }
+        if let Some(port) = redis.port
+            && port == 0
+        {
+            bail!("redis.port must be between 1 and 65535");
+        }
+        if let Some(url) = &redis.url {
+            if url.trim().is_empty() {
+                bail!("redis.url cannot be empty");
+            }
+            if !self.env_guard.allow_non_loopback_services
+                && !url.contains("{{")
+                && !is_loopback_dsn(url)
+            {
+                bail!(
+                    "redis.url must target loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true"
+                );
+            }
+        } else if redis.port.is_none() {
+            bail!("redis must specify either url or port");
+        }
+        Ok(())
+    }
+
+    fn validate_personas(&self) -> Result<()> {
+        for (name, persona) in &self.personas {
+            if !PERSONA_NAME.is_match(name) {
+                bail!("persona '{name}': name must start with a letter and use only [A-Za-z0-9_-]");
+            }
+            if let Some(svc) = &persona.service
+                && !self.services.contains_key(svc)
+            {
+                bail!("persona '{name}': unknown service '{svc}'");
+            }
+            match &persona.auth {
+                PersonaAuth::HttpLogin {
+                    service,
+                    path,
+                    token_path,
+                    header,
+                    expect_status,
+                    ..
+                } => {
+                    let target = service.as_ref().or(persona.service.as_ref());
+                    if let Some(svc) = target {
+                        if !self.services.contains_key(svc) {
+                            bail!("persona '{name}': unknown auth service '{svc}'");
+                        }
+                    } else if self.services.len() > 1 {
+                        bail!(
+                            "persona '{name}': http_login must specify service when multiple services exist"
+                        );
+                    }
+                    if !path.starts_with('/') {
+                        bail!("persona '{name}': http_login.path must start with '/'");
+                    }
+                    if token_path.trim().is_empty() {
+                        bail!("persona '{name}': http_login.token_path cannot be empty");
+                    }
+                    if header.trim().is_empty() {
+                        bail!("persona '{name}': http_login.header cannot be empty");
+                    }
+                    if !(100..=599).contains(expect_status) {
+                        bail!("persona '{name}': http_login.expect_status must be 100..=599");
+                    }
+                }
+                PersonaAuth::StaticHeader { header, value } => {
+                    if header.trim().is_empty() || value.trim().is_empty() {
+                        bail!(
+                            "persona '{name}': static_header requires non-empty header and value"
+                        );
+                    }
+                }
+                PersonaAuth::Bearer { token } => {
+                    if token.trim().is_empty() {
+                        bail!("persona '{name}': bearer.token cannot be empty");
+                    }
+                }
+                PersonaAuth::Basic { username, password } => {
+                    if username.is_empty() || username.contains(':') || password.is_empty() {
+                        bail!(
+                            "persona '{name}': basic requires non-empty username (without ':') and password"
+                        );
+                    }
+                }
+                PersonaAuth::Script {
+                    command, header, ..
+                } => {
+                    if command.trim().is_empty() || header.trim().is_empty() {
+                        bail!("persona '{name}': script requires non-empty command and header");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_providers(&self) -> Result<()> {
+        if !(1..=MAX_PROVIDERS_LIMIT).contains(&self.providers.max_per_run) {
+            bail!(
+                "providers.max_per_run must be between 1 and {MAX_PROVIDERS_LIMIT}, got {}",
+                self.providers.max_per_run
+            );
+        }
+        if self.providers.port_base == 0 {
+            bail!("providers.port_base must be >= 1");
+        }
+        if self.providers.runtime.trim().is_empty() {
+            bail!("providers.runtime cannot be empty");
+        }
+        for p in &self.providers.search_paths {
+            let raw = p.split_once(':').map_or(p.as_str(), |(_, rest)| rest);
+            if raw.trim().is_empty() || raw.split('/').any(|seg| seg == "..") {
+                bail!("providers.search_paths '{p}': must be non-empty and free of '..'");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_lifecycle(&self) -> Result<()> {
+        let Some(lc) = &self.lifecycle else {
+            return Ok(());
+        };
+        let hooks = [
+            ("prepare", &lc.prepare),
+            ("build", &lc.build),
+            ("template", &lc.template),
+            ("up", &lc.up),
+            ("down", &lc.down),
+            ("reset", &lc.reset),
+            ("teardown", &lc.teardown),
+        ];
+        for (name, hook) in hooks {
+            if let Some(h) = hook {
+                if h.command().trim().is_empty() {
+                    bail!("lifecycle.{name}: command cannot be empty");
+                }
+                if let HookSpec::Detailed(d) = h
+                    && d.timeout_s == Some(0)
+                {
+                    bail!("lifecycle.{name}: timeout_s must be >= 1");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_slots_and_ports(&self) -> Result<()> {
+        let mut seen: HashMap<u16, String> = HashMap::new();
+        let mut register = |port: u16, owner: String| -> Result<()> {
+            if let Some(prev) = seen.insert(port, owner.clone()) {
+                bail!("duplicate base port {port}: used by both {prev} and {owner}");
+            }
+            Ok(())
+        };
+
+        for (name, svc) in &self.services {
+            if let Some(port) = svc.port {
+                register(port, format!("services.{name}"))?;
+            }
+        }
+        if let Some(db) = &self.database
+            && let Some(port) = db.port
+        {
+            register(port, "database".to_string())?;
+        }
+        if let Some(redis) = &self.redis
+            && let Some(port) = redis.port
+        {
+            register(port, "redis".to_string())?;
+        }
+
+        if let Some(slots) = &self.slots {
+            if slots.max == 0 || slots.max > MAX_SLOTS_LIMIT {
+                bail!(
+                    "slots.max must be between 1 and {MAX_SLOTS_LIMIT}, got {}",
+                    slots.max
+                );
+            }
+            if slots.default == 0 || slots.default > slots.max {
+                bail!(
+                    "slots.default ({}) must be between 1 and slots.max ({})",
+                    slots.default,
+                    slots.max
+                );
+            }
+            for (name, &port) in &slots.ports {
+                if !PORT_NAME.is_match(name) {
+                    bail!(
+                        "slots.ports '{name}': name must start with lowercase letter and use only [a-z0-9_-]"
+                    );
+                }
+                if port == 0 {
+                    bail!("slots.ports.{name}: port must be between 1 and 65535");
+                }
+                register(port, format!("slots.ports.{name}"))?;
+            }
+            for k in slots.env.keys() {
+                if !ENV_NAME.is_match(k) {
+                    bail!("slots.env '{k}': env name must use uppercase ASCII, digits, and '_'");
+                }
+            }
+
+            // Ensure no declared port or provider port overflows u16 at max slot.
+            let max_offset = slots.port_offset.offset(slots.max)?;
+            for (&port, owner) in &seen {
+                if port.checked_add(max_offset).is_none() {
+                    bail!(
+                        "port {port} ({owner}) + max slot offset {max_offset} (slot {}) exceeds 65535",
+                        slots.max
+                    );
+                }
+            }
+            let max_provider_port = self
+                .providers
+                .port_base
+                .checked_add((self.providers.max_per_run - 1) as u16)
+                .ok_or_else(|| anyhow::anyhow!("providers port range overflows u16"))?;
+            if max_provider_port.checked_add(max_offset).is_none() {
+                bail!(
+                    "providers port range ending at {max_provider_port} + max slot offset {max_offset} exceeds 65535"
+                );
+            }
+        }
+        // Check provider port range against all declared base ports (both Level 1 and Level 2).
+        let max_provider_port = self
+            .providers
+            .port_base
+            .checked_add((self.providers.max_per_run - 1) as u16)
+            .ok_or_else(|| anyhow::anyhow!("providers port range overflows u16"))?;
+        for p in self.providers.port_base..=max_provider_port {
+            if let Some(owner) = seen.get(&p) {
+                bail!("provider port {p} collides with {owner}");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_mutant(&self) -> Result<()> {
+        if self.mutant.max_patch_bytes == 0 || self.mutant.max_patch_bytes > MAX_PATCH_BYTES_LIMIT {
+            bail!(
+                "mutant.max_patch_bytes must be between 1 and {MAX_PATCH_BYTES_LIMIT}, got {}",
+                self.mutant.max_patch_bytes
+            );
+        }
+        for (label, list) in [
+            ("mutant.allow_paths", &self.mutant.allow_paths),
+            ("mutant.deny_paths", &self.mutant.deny_paths),
+        ] {
+            for p in list {
+                if p.trim().is_empty() || p.starts_with('/') || p.split('/').any(|s| s == "..") {
+                    bail!("{label} '{p}': must be a relative path without '..'");
+                }
+            }
+        }
+        for pat in &self.mutant.forbidden_added_patterns {
+            if pat.is_empty() {
+                bail!("mutant.forbidden_added_patterns cannot contain an empty pattern");
+            }
+            Regex::new(pat).with_context(|| {
+                format!("mutant.forbidden_added_patterns invalid regex '{pat}'")
+            })?;
+        }
+        Ok(())
+    }
+
+    fn validate_formal(&self) -> Result<()> {
+        if self.formal.default_hidden > 64 {
+            bail!(
+                "formal.default_hidden must be <= 64, got {}",
+                self.formal.default_hidden
+            );
+        }
+        if self.formal.default_limit == 0 || self.formal.default_limit > 1_000_000 {
+            bail!(
+                "formal.default_limit must be between 1 and 1000000, got {}",
+                self.formal.default_limit
+            );
+        }
+        for p in &self.formal.library_paths {
+            if p.trim().is_empty() || p.split('/').any(|s| s == "..") {
+                bail!("formal.library_paths '{p}': must be non-empty and free of '..'");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks that an HTTP(S) URL strictly targets loopback without userinfo, query, or fragment tricks.
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = match url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
     {
-        return Err(format!(
-            "[trust].packages entry \"{pkg}\" is not a valid package name"
-        ));
+        Some(r) => r,
+        None => return false,
+    };
+    if rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return false;
     }
-    if let Some(rest) = pkg.strip_prefix('@') {
-        let mut parts = rest.split('/');
-        let scope = parts.next().unwrap_or("");
-        let name = parts.next().unwrap_or("");
-        if scope.is_empty() || name.is_empty() {
-            return Err(format!(
-                "[trust].packages scoped entry \"{pkg}\" must be in `@scope/name` form"
-            ));
-        }
-    }
-    if is_secondary_db_driver(pkg) {
-        return Err(format!(
-            "[trust].packages must not trust database driver \"{pkg}\" (violates soundness assumption H1)"
-        ));
-    }
-    if is_prisma_package(pkg) {
-        return Err(format!(
-            "[trust].packages must not trust data-access package \"{pkg}\""
-        ));
-    }
-    Ok(())
+    let authority = rest.split('/').next().unwrap_or("");
+    is_loopback_authority(authority)
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EntityConfig {
-    /// Statuses no transition may leave.
-    #[serde(default)]
-    pub terminal: Vec<String>,
+/// Checks that a database/redis URL (e.g. `postgres://user:pass@127.0.0.1:5432/db`,
+/// `redis://:pass@localhost:6379`) targets loopback.
+pub fn is_loopback_dsn(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority_and_userinfo = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = match authority_and_userinfo.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority_and_userinfo,
+    };
+    is_loopback_authority(authority)
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TransactionConfig {
-    /// Functions that run their callback inside `prisma.$transaction`, by
-    /// name (`runTransaction`) or as `Class.method`.
-    #[serde(default)]
-    pub wrappers: Vec<String>,
-    /// Injected clients, by type name (`Db`), that send each call to the
-    /// transaction a wrapper keeps in async-local storage, and to the plain
-    /// client outside one. A wrapper whose callback takes no client is
-    /// ambient: calls through these clients inside it join its transaction.
-    #[serde(default)]
-    pub ambient: Vec<String>,
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
-pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
-    toml::from_str(text)
+fn is_loopback_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(after) = authority.strip_prefix("[::1]") {
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const LEVEL1_YAML: &str = r#"
+version: 2
+services:
+  api:
+    url: http://127.0.0.1:3000
+    healthcheck:
+      path: /health
+database:
+  kind: postgres
+  url: postgres://app:app@127.0.0.1:5432/app_test
+redis:
+  url: redis://127.0.0.1:6379
+reset: "psql $DATABASE_URL -c 'TRUNCATE orders CASCADE'"
+personas:
+  alice:
+    service: api
+    auth:
+      type: http_login
+      path: /auth/login
+      body: { email: "alice@example.test", password: "qa-password" }
+      token_path: token
+"#;
+
+    const LEVEL2_MONERIA_YAML: &str = r#"
+version: 2
+repo: ../moneria-api
+workdir: .anabasis
+http_delay_ms: 400
+services:
+  public-api:
+    port: 18080
+    log_file: .verify/logs/public-api.log
+    pid_file: .verify/public-api.pid
+    healthcheck: { path: /health, status: 200, timeout_s: 60 }
+  backoffice-api:
+    port: 18081
+    log_file: .verify/logs/backoffice-api.log
+    pid_file: .verify/backoffice-api.pid
+    healthcheck: { path: /health, status: 200, timeout_s: 60 }
+database:
+  kind: postgres
+  port: 55432
+  database: moneria_verify
+  template: moneria_qa_clean
+  admin_url: "host=127.0.0.1 port={{database.port}} user=postgres password=postgres dbname=postgres"
+  role:
+    name: moneria_qa_repro
+    password: moneria-qa-repro
+redis:
+  port: 56379
+  password: verify
+  flush_on_reset: true
+personas:
+  merchantA:
+    service: public-api
+    auth:
+      type: http_login
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json
+      body: { email: "{{fixtures.lojistaA.email}}", password: "{{fixtures.lojistaA.password}}" }
+      token_path: accessToken
+  admin:
+    service: backoffice-api
+    auth:
+      type: http_login
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json
+      body: { email: "{{fixtures.admin.email}}", password: "{{fixtures.admin.password}}" }
+      token_path: accessToken
+env_guard:
+  dead_proxy: http://127.0.0.1:9
+  flag_prefix: VERIFY_
+  synthetic_prefixes: [verify-, qa-]
+providers:
+  search_paths: [providers, "verify:.claude/skills/verify"]
+  port_base: 59993
+  max_per_run: 6
+slots:
+  default: 4
+  max: 8
+  port_offset: { base: 2000, step: 100 }
+  ports:
+    kafka: 59092
+    kyc: 59981
+    pinbank: 59990
+    fiserv: 59991
+    fiserv_onboarding: 59992
+  env:
+    VERIFY_ROOT: "{{worktree}}"
+    COMPOSE_PROJECT_NAME: "moneria-qa-v{{slot}}"
+    VERIFY_PUBLIC_PORT: "{{services.public-api.port}}"
+lifecycle:
+  prepare: "bun install --frozen-lockfile && bunx prisma generate"
+  up: "bash .claude/skills/verify/scripts/up.sh {{services}}"
+  down: "bash .claude/skills/verify/scripts/down.sh"
+  reset: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} rm -s -f -v kafka zookeeper"
+  teardown: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} down -v --remove-orphans"
+mutant:
+  allow_paths: ["apps/", "libs/"]
+  deny_paths: ["libs/verify-cli/"]
+formal:
+  library_paths: ["formal"]
+  default_hidden: 4
+  default_stutter: true
+  default_limit: 100000
+"#;
+
     #[test]
-    fn entry_points_decorators_validates_entries() {
-        let empty = parse("[entry_points]\ndecorators = []\n").expect("empty list ok");
-        assert!(empty.entry_points.decorators.is_empty());
-
-        let valid = parse(
-            "[entry_points]\ndecorators = [\"StripeWebhookHandler\", \"OnEvent\", \"$Custom_1\"]\n",
-        )
-        .expect("valid names ok");
+    fn parses_level1_plug_and_play_config() {
+        let cfg = ProjectConfig::parse_str(LEVEL1_YAML).unwrap();
+        assert!(!cfg.is_level2());
+        assert_eq!(cfg.services.len(), 1);
         assert_eq!(
-            valid.entry_points.decorators,
-            vec!["StripeWebhookHandler", "OnEvent", "$Custom_1"]
+            cfg.env_guard.dead_proxy.as_deref(),
+            Some("http://127.0.0.1:9")
         );
+        assert!(cfg.personas.contains_key("alice"));
+    }
 
-        for (bad, expected_substr) in [
-            ("", "empty decorator name"),
-            ("@", "not a valid decorator identifier"),
-            ("@OnEvent", "must not start with '@'"),
-            ("On Event", "must not contain whitespace"),
-            (" OnEvent", "must not contain whitespace"),
-            ("OnEvent\t", "must not contain whitespace"),
-            ("123Handler", "plain decorator identifier"),
-            ("Stripe.WebhookHandler", "plain decorator identifier"),
-            ("OnEvent()", "plain decorator identifier"),
-            ("my-decorator", "plain decorator identifier"),
+    #[test]
+    fn parses_level2_moneria_api_config() {
+        let cfg = ProjectConfig::parse_str(LEVEL2_MONERIA_YAML).unwrap();
+        assert!(cfg.is_level2());
+        assert_eq!(cfg.services.len(), 2);
+        assert_eq!(cfg.http_delay_ms, 400);
+        assert_eq!(cfg.slot_port(18080, 0).unwrap(), 18080);
+        assert_eq!(cfg.slot_port(18080, 1).unwrap(), 20180);
+        assert_eq!(cfg.slot_port(55432, 4).unwrap(), 57832);
+        assert_eq!(cfg.slot_port(59993, 8).unwrap(), 62793);
+    }
+
+    #[test]
+    fn rejects_duplicate_ports_across_services_db_and_slots() {
+        let yaml = r#"
+services:
+  api-a: { port: 8080, start: "node a.js" }
+  api-b: { port: 8080, start: "node b.js" }
+"#;
+        let err = ProjectConfig::parse_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("duplicate base port 8080"), "{err}");
+
+        let yaml_db_collision = r#"
+services:
+  api: { port: 5432, start: "node a.js" }
+database:
+  port: 5432
+  database: test_db
+"#;
+        let err = ProjectConfig::parse_str(yaml_db_collision)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate base port 5432"), "{err}");
+    }
+
+    #[test]
+    fn rejects_non_loopback_urls_by_default() {
+        for bad_url in [
+            "https://prod.example.com",
+            "http://127.0.0.1.nip.io:3000",
+            "http://127.0.0.1@evil.example:3000",
+            "http://10.0.0.5:3000",
         ] {
-            let toml = format!("[entry_points]\ndecorators = [\"{bad}\"]\n");
-            let err = parse(&toml).expect_err(&format!("must reject {bad:?}"));
+            let yaml = format!("services:\n  api: {{ url: \"{bad_url}\" }}\n");
             assert!(
-                err.message().contains(expected_substr),
-                "bad={bad:?}: expected `{expected_substr}` in `{}`",
-                err.message()
+                ProjectConfig::parse_str(&yaml).is_err(),
+                "should reject {bad_url}"
             );
         }
+    }
 
-        let dup = parse("[entry_points]\ndecorators = [\"OnEvent\", \"OnEvent\"]\n")
-            .expect_err("duplicate must fail");
+    #[test]
+    fn rejects_empty_commands_unknown_fields_and_incoherent_slots() {
+        assert!(ProjectConfig::parse_str("services: {}").is_err());
         assert!(
-            dup.message().contains("duplicate decorator \"OnEvent\""),
-            "{}",
-            dup.message()
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\nunknown_key: 1\n"
+            )
+            .is_err()
         );
-
-        let unknown = parse("[entry_points]\ndecorator = [\"OnEvent\"]\n")
-            .expect_err("unknown field must fail");
         assert!(
-            unknown.message().contains("unknown field"),
-            "{}",
-            unknown.message()
+            ProjectConfig::parse_str("services:\n  api: { start: \"   \", port: 3000 }\n").is_err()
+        );
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\nslots: { default: 5, max: 4 }\n"
+            )
+            .is_err()
+        );
+        // Port overflow at max slot
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { port: 64000, start: \"node a.js\" }\nslots: { default: 1, max: 4, port_offset: { base: 2000, step: 100 } }\n"
+            )
+            .is_err()
+        );
+        // Persona referencing unknown service
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\npersonas:\n  bob:\n    service: missing\n    auth: { type: bearer, token: qa-1 }\n"
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn trust_packages_validates_entries_and_rejects_db_drivers() {
-        let ok = parse("[trust]\npackages = [\"ioredis\", \"@nestjs/microservices\"]\n")
-            .expect("valid trust config");
-        assert_eq!(ok.trust.packages, vec!["ioredis", "@nestjs/microservices"]);
+    fn rejects_invalid_mutant_regex_and_traversal() {
+        let bad_regex = r#"
+services:
+  api: { url: http://127.0.0.1:3000 }
+mutant:
+  forbidden_added_patterns: ["[unclosed"]
+"#;
+        assert!(ProjectConfig::parse_str(bad_regex).is_err());
 
-        for (bad, needle) in [
-            ("", "empty package name"),
-            ("ioredis extra", "whitespace"),
-            ("./local", "not a path"),
-            ("../local", "not a path"),
-            ("/abs/pkg", "not a path"),
-            ("ioredis/*", "not a valid package name"),
-            ("node:fs", "not a valid package name"),
-            ("@scope", "@scope/name"),
-            ("pg", "database driver"),
-            ("pg-boss", "database driver"),
-            ("knex", "database driver"),
-            ("typeorm", "database driver"),
-            ("kysely", "database driver"),
-            ("drizzle-orm", "database driver"),
-            ("drizzle-orm/node-postgres", "database driver"),
-            ("sequelize", "database driver"),
-            ("@mikro-orm/postgresql", "database driver"),
-            ("@mikro-orm/knex", "database driver"),
-            ("@databases/pg", "database driver"),
-            ("mssql", "database driver"),
-            ("mariadb", "database driver"),
-            ("objection", "database driver"),
-            ("prisma", "data-access package"),
-            ("@prisma/client", "data-access package"),
-            ("@prisma/adapter-pg", "data-access package"),
-        ] {
-            let toml = format!("[trust]\npackages = [\"{bad}\"]\n");
-            let err = parse(&toml).expect_err(&format!("must reject {bad:?}"));
-            assert!(
-                err.message().contains(needle),
-                "bad={bad:?}: expected `{needle}` in `{}`",
-                err.message()
-            );
-        }
+        let bad_path = r#"
+services:
+  api: { url: http://127.0.0.1:3000 }
+mutant:
+  allow_paths: ["../outside"]
+"#;
+        assert!(ProjectConfig::parse_str(bad_path).is_err());
+    }
 
-        let dup = parse("[trust]\npackages = [\"ioredis\", \"ioredis\"]\n")
-            .expect_err("duplicate must fail");
-        assert!(dup.message().contains("duplicate package \"ioredis\""));
+    #[test]
+    fn supports_explicitly_disabling_dead_proxy_and_rejects_remote_db_host() {
+        let disabled_null = ProjectConfig::parse_str(
+            "services:\n  api: { url: http://127.0.0.1:3000 }\nenv_guard:\n  dead_proxy: null\n",
+        )
+        .unwrap();
+        assert_eq!(disabled_null.env_guard.dead_proxy, None);
+
+        let disabled_empty = ProjectConfig::parse_str(
+            "services:\n  api: { url: http://127.0.0.1:3000 }\nenv_guard:\n  dead_proxy: \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(disabled_empty.env_guard.dead_proxy.as_deref(), Some(""));
+
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\nenv_guard:\n  dead_proxy: http://evil.example:8080\n"
+            )
+            .is_err()
+        );
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\ndatabase:\n  host: prod.db.internal\n  port: 5432\n  database: prod\n"
+            )
+            .is_err()
+        );
     }
 }

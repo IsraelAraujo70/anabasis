@@ -1,2 +1,0 @@
-[entities.Booking]
-terminal = ["DONE", "CANCELLED"]

@@ -87,12 +87,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
-      - name: Install musl C toolchain for mimalloc
-        if: endsWith(matrix.target, '-linux-musl')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo build --release --locked --target "$TARGET" -p anabasis
       # Every target is built on a runner of its own architecture, so each
       # binary runs here before it is packed.
@@ -258,12 +252,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
-      CASE: corpus/cases/02-order-ship-cancel
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: corpus/cases/02-order-ship-cancel
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -284,20 +273,19 @@ jobs:
             "$RUNNER_TEMP/tarballs/anabasis-$VERSION.tgz" \
             "$RUNNER_TEMP/tarballs/israelaraujo70-anabasis-$PLATFORM-$VERSION.tgz"
           [ "$(npx anabasis --version)" = "anabasis $VERSION" ]
-      - name: npx anabasis check finds the planted bug
+      - name: npx anabasis CLI exposes v2 subcommands and maps bad args to exit 3
         run: |
           cd "$RUNNER_TEMP/clean"
+          help=$(npx anabasis --help)
+          echo "$help"
+          for cmd in run pair mutant suite replay down; do
+            echo "$help" | grep -E "^[[:space:]]+${cmd}([[:space:]]|\$)" >/dev/null || { echo "missing subcommand $cmd" >&2; exit 1; }
+          done
           set +e
-          npx anabasis check "$GITHUB_WORKSPACE/$CASE/buggy" > out.txt
+          npx anabasis --not-a-flag 2>/dev/null
           code=$?
           set -e
-          cat out.txt
-          [ "$code" = 1 ] || { echo "expected exit 1, got $code" >&2; exit 1; }
-          grep -E '^  terminal-is-final +violated' out.txt
-      - name: npx anabasis check passes the fixed twin
-        run: |
-          cd "$RUNNER_TEMP/clean"
-          npx anabasis check "$GITHUB_WORKSPACE/$CASE/fixed"
+          [ "$code" = 3 ] || { echo "expected exit 3 on bad flag, got $code" >&2; exit 1; }
       # The model checker is in the binary: the package installs no everystate.
       - name: No everystate is installed
         run: |

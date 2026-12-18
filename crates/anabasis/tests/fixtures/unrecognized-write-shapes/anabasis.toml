@@ -1,5 +1,0 @@
-[entities.Account]
-terminal = ["CLOSED"]
-
-[entities.Order]
-terminal = ["SHIPPED", "CANCELLED"]

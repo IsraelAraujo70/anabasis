@@ -1,5 +1,0 @@
-[entities.Payment]
-terminal = ["REFUNDED"]
-
-[entry_points]
-decorators = ["WebhookHandler"]

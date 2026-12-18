@@ -1,6 +1,6 @@
 [package]
 name = "anabasis"
-description = "Derives TLA+ models from a NestJS + Prisma backend and model-checks promises about it"
+description = "Declarative black-box verification and TLA+ trace conformance harness for backend services"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,35 +9,18 @@ rust-version.workspace = true
 readme = "README.md"
 homepage = "https://github.com/IsraelAraujo70/anabasis"
 documentation = "https://github.com/IsraelAraujo70/anabasis#readme"
-keywords = ["tla-plus", "model-checking", "formal-verification", "prisma", "nestjs"]
+keywords = ["tla-plus", "formal-verification", "conformance", "testing", "mutation-testing"]
 categories = ["command-line-utilities", "development-tools"]
-# Only what the binary needs: the tests read the corpus and stored traces,
-# which stay in the repository.
-include = ["src/**/*.rs", "src/**/*.toml", "assets/anabasis.trace.ts", "README.md", "LICENSE"]
+include = ["src/**/*.rs", "README.md", "LICENSE"]
 
 [dependencies]
+anyhow.workspace = true
 clap.workspace = true
 everystate.workspace = true
-miette = { version = "7.6", features = ["fancy"] }
-mimalloc = { version = "0.1", features = ["v2"] }
-oxc_allocator = "0.161"
-oxc_ast = "0.161"
-oxc_ast_visit = "0.161"
-oxc_diagnostics = "0.161"
-oxc_parser = "0.161"
-oxc_resolver = "11.24"
-oxc_semantic = "0.161"
-oxc_span = "0.161"
+regex.workspace = true
 serde.workspace = true
-serde_json = "1.0"
-toml.workspace = true
-
-[dev-dependencies]
-anabasis-corpus = { path = "../corpus" }
-# Validates `check --format sarif` against the official SARIF 2.1.0 schema
-# (draft-04) in tests/sarif.rs; no network, no file resolution.
-jsonschema = { version = "0.63", default-features = false }
-similar = "3.2"
+serde_json.workspace = true
+serde_yaml.workspace = true
 
 [lints]
 workspace = true

@@ -1,4 +1,0 @@
-{
-  "extends": "../../../tsconfig.json",
-  "include": ["src", "prisma.config.ts", "anabasis.promises.ts", "anabasis.d.ts"]
-}

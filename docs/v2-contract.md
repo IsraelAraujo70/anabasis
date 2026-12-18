@@ -1,0 +1,829 @@
+# Anabasis v2 Contract
+
+> Single source of truth for `anabasis` v2 (Slices 0–7). Everything in the CLI,
+> `anabasis.yaml`, and reproduction YAML specs is English-only with no aliases
+> and strict field validation (`deny_unknown_fields`).
+>
+> Anabasis v1 (TypeScript/Prisma static extractor) is archived at git tag
+> `v1.2.0` and branch `origin/legacy/v1`.
+
+---
+
+## 1. Purpose & Execution Model
+
+Anabasis v2 is a declarative black-box verification and formal trace-conformance
+harness for backend services. Given a project config (`anabasis.yaml`) and one
+or more data-only reproduction specs (`*.yaml`), it executes reproducible HTTP,
+SQL, Redis, log, and cryptographic scenarios against isolated local instances,
+optionally checks observed system states against a TLA+ specification via the
+embedded `anabasis-everystate` (`everystate::conform`) engine, and produces
+redacted evidence (`steps.jsonl`, `formal.json`), short cards (`card.md`), and
+self-contained offline replays (`replay.html`, `replay.md`).
+
+Two configuration levels are supported by the same binary:
+
+- **Level 1 (Plug-and-Play):** Target already-running local services (`url`) or
+  auto-started processes (`start` + `port` + `healthcheck`), optional Postgres
+  and Redis, optional `reset` command, configurable `personas`, and `env_guard`.
+  Supports `run`, `suite`, `replay`, and `down`.
+- **Level 2 (Full Isolation):** Adds a git `repo` clone, worktree management,
+  concurrent `slots` with `flock` locking and deterministic port offsets,
+  lifecycle hooks (`prepare`, `build`, `template`, `up`, `down`, `reset`,
+  `teardown`), database template cloning with an unprivileged SQL role, and
+  `mutant` patch policies. Unlocks `--sha`, `pair`, `mutant`, and parallel
+  multi-slot `suite`.
+
+---
+
+## 2. Workspace & Module Architecture
+
+Workspace members:
+
+- `crates/everystate` (`anabasis-everystate`, library name `everystate`) —
+  vendored TLA+ model checker and trace conformance engine (`everystate::conform`),
+  preserved intact.
+- `crates/anabasis` (`anabasis`) — CLI binary and library.
+
+### Module Layout (`crates/anabasis/src/`)
+
+Modules are partitioned to prevent hot-file conflicts across parallel or
+sequential implementation slices:
+
+| Module | Responsibility | Owner Slice |
+|---|---|---|
+| `lib.rs` | Public module exports only | Slice 0 (re-exports added per slice) |
+| `main.rs` | Entrypoint calling `cli::run()` and mapping exit codes (`0`/`1`/`2`/`3`) | Slice 0 |
+| `cli.rs` | `clap` CLI definition, global flags, subcommands, dispatch | Slice 0 (wired per slice) |
+| `config.rs` | `anabasis.yaml` schema, loader, Level 1 / Level 2 validation, port/slot resolution | Slice 0 |
+| `spec.rs` | Reproduction YAML & `formal:` schema, loader, structural validation | Slice 0 (refined in Slice 1) |
+| `redact.rs` | Single-exit redaction (`<redacted>`), JWT scrubbing, runtime secret masking, truncation | Slice 1 |
+| `json_match.rs` | Dotted JSON path lookup, condition matcher, `{{var}}` interpolation, `save` extraction | Slice 1 |
+| `env_guard.rs` | Env/flag/header/forged-IP/Redis-value validation, dead-proxy checks | Slice 1 |
+| `redis.rs` | Minimal RESP client (string/hash/list/set/zset, `KEYS`, `SET`, `HSET`, `DEL`, `FLUSHALL`, BullMQ queues) | Slice 2 |
+| `provider.rs` | Fake provider process spawn (loopback-only), port readiness, teardown, leftover cleanup | Slice 2 |
+| `runner.rs` | Step executor (`http`, `http_concurrent`, `sql`, `sql_write`, `redis`, `redis_write`, `compute`, `log`, `sleep`, `wait_until`), persona auth, `steps.jsonl` writer, formal probe capture | Slice 2 |
+| `lifecycle.rs` | Level 1 service startup/reset & Level 2 worktrees, `slots` flock allocator, port templating, Postgres template DB + unprivileged role, hook runner | Slice 3 |
+| `formal.rs` | `everystate::conform` bridge: `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 |
+| `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
+| `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` | Slice 5 |
+| `suite.rs` | Folder runner (`*.yaml`, non-recursive), retry-once policy, parallel slots, budget timer, formal action coverage & witnesses, `suite.json`, `suite.md` | Slice 6 |
+| `replay.rs` | Offline single-file `replay.html` (CSP-locked, dual-track concrete + formal, side-by-side diff), `replay.md` (≤ 60,000 chars), `replay.json`, `anabasis replay <dir>` | Slice 6 |
+
+Workspace lints remain enforced on `crates/anabasis`:
+`unsafe_code = "forbid"` and `clippy::all = "warn"` (CI runs `-D warnings`).
+
+---
+
+## 3. Project Configuration (`anabasis.yaml`)
+
+Unknown fields are rejected (`deny_unknown_fields`). `anabasis` searches for
+`anabasis.yaml` in the current working directory unless `--config <PATH>` or
+`ANABASIS_CONFIG` is given.
+
+### 3.1 Top-Level Fields
+
+```yaml
+version: 2                    # optional, defaults to 2; any value != 2 is rejected
+services: { ... }             # map<service_name, ServiceConfig> (at least 1 service)
+database: { ... }             # optional DatabaseConfig
+redis: { ... }                # optional RedisConfig
+reset: "..."                  # optional Level 1 reset command between runs
+personas: { ... }             # optional map<persona_name, PersonaConfig>
+env_guard: { ... }            # optional EnvGuardConfig (safe defaults apply when omitted)
+http_delay_ms: 0              # optional delay (ms) before each sequential HTTP request (default 0)
+providers: { ... }            # optional ProvidersConfig
+formal: { ... }               # optional FormalDefaults
+# Level 2 fields (all optional for Level 1):
+repo: "../my-api"             # optional path to git repository/clone for worktrees
+workdir: ".anabasis"          # optional working directory (default ".anabasis")
+slots: { ... }                # optional SlotsConfig
+lifecycle: { ... }            # optional LifecycleConfig
+mutant: { ... }               # optional MutantPolicy
+```
+
+### 3.2 `services`
+
+Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
+
+| Field | Type | Description |
+|---|---|---|
+| `url` | `Option<String>` | Base URL of an already-running service (e.g. `http://127.0.0.1:3000`). Must target loopback (`127.0.0.1`, `localhost`, `[::1]`) unless `env_guard.allow_non_loopback_services: true`. |
+| `start` | `Option<String>` | Shell command to start the service (Level 1 managed process). Requires `port` (or `url` with explicit port). |
+| `stop` | `Option<String>` | Optional shell command to stop the service; otherwise Anabasis signals the process group. |
+| `port` | `Option<u16>` | Base loopback TCP port (`1..=65535`). In Level 2, shifted by `slots.port_offset` per slot. |
+| `healthcheck` | `Option<HealthcheckConfig>` | `{ path: String, status?: u16 (default 200), timeout_s?: u64 (default 30), interval_ms?: u64 (default 500) }`. `path` must start with `/`. |
+| `cwd` | `Option<String>` | Working directory for `start`/`stop`. |
+| `env` | `BTreeMap<String, String>` | Static or templated env vars passed to `start`. |
+| `log_file` | `Option<String>` | Path template (relative to worktree/cwd) read by `log` steps. |
+| `pid_file` | `Option<String>` | Path template to PID file used for process env / dead-proxy checks. |
+
+Validation rules:
+- At least one service must be declared.
+- Every service must declare either `url`, (`start` + `port`), or `port` when
+  `lifecycle.up` is configured (Level 2).
+- `start` cannot be empty/whitespace.
+- Resolved base ports across all services, `database.port`, `redis.port`, and
+  `slots.ports` must be unique (no duplicates).
+
+### 3.3 `database` (Optional)
+
+| Field | Type | Description |
+|---|---|---|
+| `kind` | `DatabaseKind` | Currently `postgres` (default). |
+| `url` | `Option<String>` | Connection URL for Level 1 (supports templates). |
+| `admin_url` | `Option<String>` | Admin connection URL for Level 2 DB drop/create/template operations. |
+| `host` | `String` | Default `"127.0.0.1"`. |
+| `port` | `Option<u16>` | Base port (shifted by slot offset in Level 2). |
+| `database` | `Option<String>` | Target database name (e.g. `moneria_verify`). |
+| `template` | `Option<String>` | Clean template database name (Level 2, e.g. `moneria_qa_clean`). |
+| `role` | `Option<DatabaseRole>` | Unprivileged SQL role `{ name, password }` used for reproduction `fixtures`, `sql`, and `sql_write` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`). |
+| `schema` | `String` | Schema granted to `role` (default `"public"`). |
+
+Validation: must provide either `url` or (`port` + `database`).
+
+### 3.4 `redis` (Optional)
+
+| Field | Type | Description |
+|---|---|---|
+| `url` | `Option<String>` | Redis URL (Level 1, loopback-only by default). |
+| `host` | `String` | Default `"127.0.0.1"`. |
+| `port` | `Option<u16>` | Base port (shifted by slot offset in Level 2). |
+| `password` | `Option<String>` | Optional `AUTH` password. |
+| `flush_on_reset` | `bool` | Run `FLUSHALL` on clean reset (default `true`). |
+
+Validation: must provide either `url` or `port`.
+
+### 3.5 `personas` (Optional)
+
+Map of persona name (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`) to `PersonaConfig`:
+
+```yaml
+personas:
+  merchantA:
+    service: public-api              # optional affinity; validated against step service & requires.services
+    auth:
+      type: http_login               # http_login | static_header | bearer | basic | script
+      method: POST                   # default POST
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json   # optional JSON file loaded from worktree/cwd
+      body:
+        email: "{{fixtures.merchants.a.email}}"
+        password: "{{fixtures.merchants.a.password}}"
+      token_path: accessToken        # dotted JSON path in login response
+      header: authorization          # default "authorization"
+      prefix: "Bearer "              # default "Bearer "
+```
+
+Supported `auth` variants (tagged by `type`):
+- `http_login`: `{ service?, method (default POST), path (must start with /), headers?, body?, credentials_file?, token_path, header (default "authorization"), prefix (default "Bearer "), expect_status (default 200) }`
+- `static_header`: `{ header, value }` (sent verbatim; redacted in evidence)
+- `bearer`: `{ token }` (sets `authorization: Bearer <token>`)
+- `basic`: `{ username, password }` (sets `authorization: Basic <base64>`)
+- `script`: `{ command, header (default "authorization"), prefix (default "Bearer ") }` (executes local command; stdout trimmed becomes token/header value, or JSON `{"headers": {...}}`)
+
+Validation: if `service` (or `auth.service`) is set, it must reference a declared
+service in `services`. All persona tokens/secrets are automatically added to the
+run's runtime redaction set.
+
+### 3.6 `env_guard` (Optional)
+
+Controls what reproductions may inject via `requires.env`, `requires.flags`,
+provider env, and HTTP headers. Safe defaults are always active unless
+explicitly relaxed:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `dead_proxy` | `Option<String>` | `Some("http://127.0.0.1:9")` | Exported to `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (both cases) with `NO_PROXY=127.0.0.1,localhost`. Set `dead_proxy: ""` or `dead_proxy: null` only if explicitly disabled. |
+| `synthetic_prefixes` | `Vec<String>` | `["qa-", "verify-", "test-"]` | Required prefixes for credential-like env vars, headers, `basic`, and `hmac` secrets. |
+| `flag_prefix` | `Option<String>` | `None` | If set (e.g. `"VERIFY_"`), `requires.flags` must start with this prefix and `requires.env` must not. |
+| `allow` | `Vec<String>` | `[]` | Additional explicitly allowed env var names/prefixes. |
+| `deny` | `Vec<String>` | `[]` | Additional denied env var names/prefixes, merged with built-in protected defaults. |
+| `allow_non_loopback_services` | `bool` | `false` | When `false`, service/DB/Redis URLs must resolve to loopback (`127.0.0.1`, `localhost`, `::1`). |
+
+**Built-in protected defaults (always denied in `requires.env` / `requires.flags`):**
+- Exact: `DATABASE_URL`, `USE_SSL`, `NODE_ENV`, `NODE_OPTIONS`,
+  `NODE_TLS_REJECT_UNAUTHORIZED`, `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
+  `PORT`, `TZ`, `LANG`, `TMPDIR`, `TERM`, `ENCRYPTION_KEY`,
+  `CARD_VAULT_KMS_KEY`, `COMPOSE_PROJECT_NAME`.
+- Prefixes: `REDIS_`, `KAFKA_`, `JWT_`, `VAULT_`, `AWS_`, `LD_`, `BUN_`,
+  `NODE_`, `LC_`, `S3_`, `DOCS_`, `DATABASE_`, `POSTGRES`, `PG`, `SMTP_`.
+- Substrings/suffixes: `*PROXY*`, `*ENVIRONMENT*`, `*_PORT`.
+- Address-like names (`*_HOST`, `*_HOSTNAME`, `*_URL`, `*_URI`, `*_ENDPOINT`,
+  `*_ADDR`, `*_ADDRESS`, `*_SERVER`, `*_BROKER`, `*_BROKERS`, `*_DSN`,
+  `*_DOMAIN`, `*_URL_*`, `*_HOST_*`): value must be `127.0.0.1`, `localhost`, or
+  `http(s)://(127.0.0.1|localhost)[:port][/path]` with no `@`, `?`, or `#`.
+- Credential-like names (`*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `*_PASS`,
+  `*_USER`, `*_USERNAME`, `*_CLIENT_ID`, `*_CERT`, `*_P12`, `*_PFX`, `*_PEM`,
+  `*_BASE64`, `*SECRET*`, `*PASSWORD*`, `*PRIVATE*`, `*CREDENTIAL*`,
+  `*API_KEY*`): value must match one of `synthetic_prefixes`.
+- Other values: `true`/`false`, integer of 1–7 digits or 11–20 digits that
+  cannot parse as a 32-bit decimal or octal IPv4 (`inet_aton`), single-label
+  identifier (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`), or local loopback URL.
+
+### 3.7 `providers` (Optional)
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `search_paths` | `Vec<String>` | `["providers"]` | Allowed root directories (or named prefixes like `verify:.claude/skills/verify`) for fake provider scripts. No `..`. |
+| `port_base` | `u16` | `59993` | First loopback port reserved for fake providers (shifted by slot offset in Level 2). |
+| `max_per_run` | `usize` | `6` | Maximum fake providers allowed in one reproduction (`1..=16`). |
+| `runtime` | `String` | `"node"` | Default interpreter for fake provider scripts (e.g. `node`, `bun`, `python3`). |
+
+### 3.8 Level 2: `slots`, `lifecycle`, `mutant`, `formal`
+
+#### `slots`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `default` | `u8` | `1` | Default slot count when `--slots` is not passed (`1..=max`). |
+| `max` | `u8` | `8` | Hard upper bound on slots (`1..=16`). |
+| `port_offset` | `PortOffset` | `{ base: 2000, step: 100 }` | Slot `0` uses offset `0`; slot `n >= 1` uses `base + step * n`. Validated so highest port + max offset `<= 65535`. |
+| `ports` | `BTreeMap<String, u16>` | `{}` | Named auxiliary ports (e.g. `kafka`, `kyc`, `pinbank`) shifted by slot offset and exposed as `{{ports.<name>}}`. |
+| `env` | `BTreeMap<String, String>` | `{}` | Per-slot environment templates exported to lifecycle hooks. Supports `{{slot}}`, `{{sha}}`, `{{workdir}}`, `{{worktree}}`, `{{ports.<name>}}`, `{{services.<name>.port}}`, `{{database.port}}`, `{{redis.port}}`, `{{random_hex_32}}`. |
+
+#### `lifecycle`
+
+Each hook accepts either a shell command string or `{ command: String, cwd?: String, timeout_s?: u64, env?: BTreeMap<String, String> }`:
+
+- `prepare`: One-time worktree setup for a SHA (e.g. install dependencies, generate ORM client, reflink build cache).
+- `build`: Build step for services (re-run on mutant worktrees).
+- `template`: Optional custom DB template builder; if omitted and `database.template` is set, Anabasis creates the clean template automatically via Postgres `CREATE DATABASE <template> TEMPLATE <db>` with SHA comment verification and unprivileged role grants.
+- `up`: Starts the requested services (`{{services}}` space-separated, `{{env_file}}` path to generated shell/dotenv file with validated `requires.env` + fake provider URLs).
+- `down`: Stops running services for the slot.
+- `reset`: Resets ephemeral infra between runs (e.g. recreate Kafka/Zookeeper containers, wipe service logs).
+- `teardown`: Tears down all slot infra and volumes (invoked by `anabasis down` or when rebuilding a stale template).
+
+#### `mutant`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `allow_paths` | `Vec<String>` | `[]` | Allowed path prefixes (e.g. `["apps/", "libs/"]`). Empty means any non-hidden, non-denied path. |
+| `deny_paths` | `Vec<String>` | Built-in lockfiles, manifests, `.env`, hidden paths | Path prefixes or exact filenames forbidden in mutant diffs (merged with built-in hidden-file & lockfile rules). |
+| `forbidden_added_patterns` | `Vec<String>` | Built-in safe regexes | Regexes rejected on any `+` line added by the diff. |
+| `max_patch_bytes` | `usize` | `262144` (256 KiB) | Maximum patch size in bytes (`1..=1048576`). |
+| `verify_clean_worktree` | `bool` | `true` | Assert `git status --porcelain --untracked-files=all` is empty on the clean worktree before and after mutant runs. |
+
+Built-in default `forbidden_added_patterns`:
+`\bimport\b`, `\brequire\s*\(`, `process\.env`, `://`, `child_process`,
+`\beval\s*\(`, `\bFunction\s*\(`, `\bmacro\b`, `\bBun\.`, `\bDeno\.`.
+
+Built-in default `deny_paths` filenames (always enforced):
+`package.json`, `project.json`, `bun.lock`, `bun.lockb`, `package-lock.json`,
+`npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `anabasis.yaml`,
+any hidden path segment (`.*`), and any `*.env` file.
+
+#### `formal` (Project Defaults)
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `library_paths` | `Vec<String>` | `[]` | Extra TLA+ module search directories passed to `everystate`. |
+| `default_hidden` | `u32` | `4` | Default unobserved TLA+ steps allowed before each observation (`0..=64`). |
+| `default_stutter` | `bool` | `true` | Default `ConformOptions.stutter`. |
+| `default_limit` | `usize` | `100000` | Default `ConformOptions.limit`. |
+
+### 3.9 Example: Level 1 (Minimal Plug-and-Play)
+
+```yaml
+version: 2
+
+services:
+  api:
+    url: http://127.0.0.1:3000
+
+database:
+  kind: postgres
+  url: postgres://app:app@127.0.0.1:5432/app_test
+
+redis:
+  url: redis://127.0.0.1:6379
+
+reset: "psql $DATABASE_URL -c 'TRUNCATE orders RESTART IDENTITY CASCADE'"
+
+personas:
+  alice:
+    service: api
+    auth:
+      type: http_login
+      path: /auth/login
+      body: { email: "alice@example.test", password: "qa-password" }
+      token_path: token
+```
+
+### 3.10 Example: Level 2 (Full `moneria-api` Configuration)
+
+```yaml
+version: 2
+
+repo: ../moneria-api
+workdir: .anabasis
+http_delay_ms: 400
+
+services:
+  public-api:
+    port: 18080
+    log_file: .verify/logs/public-api.log
+    pid_file: .verify/public-api.pid
+    healthcheck: { path: /health, status: 200, timeout_s: 60 }
+  backoffice-api:
+    port: 18081
+    log_file: .verify/logs/backoffice-api.log
+    pid_file: .verify/backoffice-api.pid
+    healthcheck: { path: /health, status: 200, timeout_s: 60 }
+
+database:
+  kind: postgres
+  port: 55432
+  database: moneria_verify
+  template: moneria_qa_clean
+  admin_url: "host=127.0.0.1 port={{database.port}} user=postgres password=postgres dbname=postgres connect_timeout=5"
+  role:
+    name: moneria_qa_repro
+    password: moneria-qa-repro
+
+redis:
+  port: 56379
+  password: verify
+  flush_on_reset: true
+
+personas:
+  merchantA:
+    service: public-api
+    auth:
+      type: http_login
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json
+      body: { email: "{{fixtures.lojistaA.email}}", password: "{{fixtures.lojistaA.password}}" }
+      token_path: accessToken
+  merchantB:
+    service: public-api
+    auth:
+      type: http_login
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json
+      body: { email: "{{fixtures.lojistaB.email}}", password: "{{fixtures.lojistaB.password}}" }
+      token_path: accessToken
+  admin:
+    service: backoffice-api
+    auth:
+      type: http_login
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json
+      body: { email: "{{fixtures.admin.email}}", password: "{{fixtures.admin.password}}" }
+      token_path: accessToken
+  approver:
+    service: backoffice-api
+    auth:
+      type: http_login
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json
+      body: { email: "{{fixtures.aprovador.email}}", password: "{{fixtures.aprovador.password}}" }
+      token_path: accessToken
+  noPermission:
+    service: backoffice-api
+    auth:
+      type: http_login
+      path: /v1/auth/login
+      credentials_file: prisma/seeds/e2e/fixtures.json
+      body: { email: "{{fixtures.semPermissao.email}}", password: "{{fixtures.semPermissao.password}}" }
+      token_path: accessToken
+
+env_guard:
+  dead_proxy: http://127.0.0.1:9
+  flag_prefix: VERIFY_
+  synthetic_prefixes: [verify-, qa-]
+
+providers:
+  search_paths: [providers, "verify:.claude/skills/verify"]
+  port_base: 59993
+  max_per_run: 6
+
+slots:
+  default: 4
+  max: 8
+  port_offset: { base: 2000, step: 100 }
+  ports:
+    kafka: 59092
+    kyc: 59981
+    pinbank: 59990
+    fiserv: 59991
+    fiserv_onboarding: 59992
+  env:
+    VERIFY_ROOT: "{{worktree}}"
+    COMPOSE_PROJECT_NAME: "moneria-qa-v{{slot}}"
+    VERIFY_ENCRYPTION_KEY: "{{random_hex_32}}"
+    VERIFY_PUBLIC_PORT: "{{services.public-api.port}}"
+    VERIFY_BACKOFFICE_PORT: "{{services.backoffice-api.port}}"
+    VERIFY_PG_PORT: "{{database.port}}"
+    VERIFY_REDIS_PORT: "{{redis.port}}"
+    VERIFY_KAFKA_PORT: "{{ports.kafka}}"
+    VERIFY_KYC_PORT: "{{ports.kyc}}"
+    VERIFY_PINBANK_JWKS_PORT: "{{ports.pinbank}}"
+    VERIFY_FISERV_PORT: "{{ports.fiserv}}"
+    VERIFY_FISERV_ONBOARDING_PORT: "{{ports.fiserv_onboarding}}"
+
+lifecycle:
+  prepare: "bun install --frozen-lockfile && bunx prisma generate"
+  up: "bash .claude/skills/verify/scripts/up.sh {{services}}"
+  down: "bash .claude/skills/verify/scripts/down.sh"
+  reset: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} rm -s -f -v kafka zookeeper"
+  teardown: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} down -v --remove-orphans"
+
+mutant:
+  allow_paths: ["apps/", "libs/"]
+  deny_paths: ["libs/verify-cli/"]
+
+formal:
+  library_paths: ["formal"]
+  default_hidden: 4
+  default_stutter: true
+  default_limit: 100000
+```
+
+---
+
+## 4. Reproduction YAML Schema
+
+A reproduction file is pure YAML data (`deny_unknown_fields`). Unknown keys,
+invalid types, or violated constraints fail validation before any service is
+touched (exit code `3`).
+
+### 4.1 Top-Level Structure
+
+```yaml
+id: duplicate-reservation-race     # ^[A-Za-z0-9._-]+$, not "." or ".."
+title: Concurrent reservations for the same item keep only one active
+source: PR #412 / CashOut.tla DebitAtMostOnce
+requires:                          # optional
+  services: [public-api]
+  flags: { ... }
+  env: { ... }
+  providers: [ ... ]
+  redis: [ ... ]
+  fixtures: [ ... ]
+  forge_origin_ip: false
+formal:                            # optional (Section 5)
+  spec: formal/cash-out/CashOut.tla
+  ...
+steps:                             # non-empty; at least one proof step (or strict formal spec)
+  - type: http
+    ...
+```
+
+### 4.2 `requires`
+
+- `services`: `Vec<String>` — services to start and monitor. When empty, inferred
+  from steps and personas (falling back to all configured services if none are
+  referenced). If specified, any step referencing a service outside this list is
+  rejected.
+- `flags`: `BTreeMap<String, String>` — validated by `env_guard` (respecting
+  `flag_prefix` if configured).
+- `env`: `BTreeMap<String, String>` — validated by `env_guard`, injected into
+  service processes on top of base env.
+- `providers`: `Vec<FakeProvider>` (up to `providers.max_per_run`, default 6):
+  - `name`: `^[a-z0-9-]+$` (unique)
+  - `script`: relative path within `providers.search_paths` (no `..`)
+  - `args`: `Vec<String>` — `{port}`, `{log}`, or simple literal (`^[A-Za-z0-9_.-]+$`)
+  - `env`: `BTreeMap<String, String>` — starts from clean env; `PORT`/`*_PORT` only accept `{port}`
+  - `env_var`: `Option<String>` — unique env var name (not duplicating `requires.env`) injected into services as `http://127.0.0.1:<port>`
+- `redis`: `Vec<RedisSeed>` (`SET [EX]` before step 1):
+  - `key`: `^[A-Za-z0-9:_.{}-]{1,200}$` (unique)
+  - `value`: JSON/YAML value (strings verbatim, others serialized as JSON; ≤ 1 MiB; no URLs of any kind, no `\u` escapes)
+  - `ttl_s`: `Option<u64>` (must be `>= 1` if present)
+- `fixtures`: `Vec<SqlFixture>` (`{ name, sql }`): each runs in its own
+  transaction under the unprivileged database role after Redis seeding.
+- `forge_origin_ip`: `bool` (default `false`):
+  - When `true`, allows `x-forwarded-for` (up to 5 comma-separated literal IPs)
+    and `x-real-ip` (1 literal IP) in HTTP step headers, restricted strictly to
+    RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), RFC 3849
+    (`2001:db8::/32`), or loopback (`127.0.0.0/8`, `::1`). No `{{var}}`, CIDR,
+    port, zone ID, or IPv4-mapped IPv6 (`::ffff:…`).
+  - Declaring `forge_origin_ip: true` when no step sends `x-forwarded-for` or
+    `x-real-ip` is rejected.
+  - Other proxy/forwarding headers (`forwarded`, `via`, `x-forwarded-host`,
+    `x-forwarded-proto`, `proxy-*`) remain unconditionally rejected.
+  - Evidence summaries, cards (`card.md`), and `suite.json` (`forged_ip`)
+    explicitly flag any reproduction that sets `forge_origin_ip: true`.
+
+### 4.3 Step Roles & Run Outcomes
+
+Every step with assertions has `role`:
+- `proof` (default): assertion mismatch → run outcome `Fail` (exit `1`).
+- `setup`: assertion mismatch → run outcome `Inconclusive` (exit `2`).
+
+Execution stops at the first step that does not match. Runtime/environment
+errors (network error, SQL syntax error, undefined `{{var}}`, provider crash)
+always yield `Inconclusive` (never `Pass` or `Fail`).
+
+### 4.4 Conditions (`Condition`)
+
+Used in `expect.body`, `expect.headers`, `sql.expect`, `redis.expect`,
+`redis.filter`, and `http_concurrent.expect.body` / `responses[].body`.
+Each condition specifies `path` (dotted path with 0-based array indices; `""`
+targets the whole value) and **exactly one** operator:
+
+| Operator | Value Type | Semantics |
+|---|---|---|
+| `equals` | any JSON (including `null`) | Exact JSON equality. `equals: null` requires key present and `null` (absent fails). |
+| `one_of` | non-empty `Vec<Value>` | Value equals at least one element. |
+| `contains` | non-empty `String` | Literal substring in value's text (string verbatim, non-string as compact JSON). |
+| `not_contains` | non-empty `String` | Literal substring absent; missing path still fails (use `exists: false`). |
+| `exists` | `bool` | `true` iff path exists (even if `null`); `false` iff path is absent. |
+| `length` | `usize` | Exact array length or string character count; fails on other JSON types. |
+| `occurrences` | `{ needle: String, count: usize }` | Exact non-overlapping count of `needle` (non-empty) in value text. |
+
+`{{variable}}` interpolation is supported in `equals`, `one_of`, `contains`,
+`not_contains`, and `occurrences.needle`. Substituted values are strings;
+re-validation runs after interpolation (empty interpolated `contains` →
+`Inconclusive`).
+
+### 4.5 `save` Specifications
+
+Map of variable name (`^[A-Za-z_][A-Za-z0-9_]*$`) to one of:
+- `"a.b.0.c"` — dotted JSON path.
+- `{ path: "...", regex: "..." }` — regex (≤ 200 chars) with **exact** 1 capture
+  group applied to the value's text.
+- `{ integrity: "sha256" | "sha384" | "sha512" }` — **`http` step only**; stores
+  the SRI hash (`<alg>-<base64>`) of the raw response bytes.
+
+Values saved from secret-named fields (`token`, `secret`, `password`,
+`manualCode`, `qrCode`, `clientSecret`, etc.), from any `redis` step, or from
+`compute` are automatically added to the run's redaction set and scrubbed from
+all evidence (including prior lines via final rewrite).
+
+### 4.6 Step Types (`type`)
+
+1. **`http`**:
+   - Target: **exactly one** of `service: <name>` or `provider: <name>` (provider
+     calls cannot carry `persona`).
+   - `method`: `GET | POST | PUT | PATCH | DELETE | OPTIONS`.
+   - `path`: starts with `/` (supports `{{var}}`). Redirects (`3xx`) are never followed.
+   - Auth (mutually exclusive): `persona`, `basic: { username, password }`
+     (synthetic or single `{{var}}`), or `headers.authorization`.
+   - Body (at most one):
+     - `body`: JSON value (serialized deterministically).
+     - `body_text`: exact raw bytes (1..=65,536 bytes, supports `{{var}}`, default `content-type: application/json`).
+     - `multipart`: non-empty `Vec<MultipartPart>` (forbids `content-type` header).
+       Each part has `field` (`^[A-Za-z0-9_.\[\]-]{1,128}$`) and **exactly one** of:
+       - `value`: text form field (supports `{{var}}`)
+       - `content`: inline text file (supports `{{var}}`)
+       - `content_base64`: standard RFC 4648 base64 (≤ 1 MiB decoded, validated at load time, no `{{var}}`)
+       - `file`: git-tracked relative path inside worktree (≤ 10 MiB, no `..`, no hidden components, no symlinks)
+       Optional `filename` and `content_type` (only valid on file parts).
+   - `expect`:
+     - `status`: `u16` (`100..=599`) or `{ one_of: [u16, ...] }` (non-empty)
+     - `headers`: `Vec<Condition>` (lowercase header names)
+     - `raw`: `Option<{ min_bytes?: u64, starts_with?: String (1..=64 printable ASCII), integrity?: String (SRI or single {{var}}) }>` (at least one field)
+     - `body`: `Vec<Condition>`
+     - Evaluation order: `status` → `headers` → `raw` → `body`.
+   - `save`: `BTreeMap<String, SaveSpec>` (supports `integrity`).
+   - `observe`: `Option<ObserveSpec>` (Section 5).
+
+2. **`http_concurrent`**:
+   - `requests`: 2..=10 `HttpRequest` items (same request fields as `http`,
+     without `name`, `role`, `expect`, `save`, `observe`). All logins complete
+     before a barrier releases every request simultaneously.
+   - `expect`:
+     - `status`: `StatusExpect` (applies to every response)
+     - `counts`: `BTreeMap<u16, usize>` (every status accepted by `expect.status`; sum ≤ `requests.len()`)
+     - `body`: `Vec<Condition>` (applies to every response)
+     - `responses`: `Vec<ResponseGroup>` — `{ status?, body (non-empty), count (1..=requests.len()), save (only when count == 1, no integrity) }`.
+       Variables saved in an earlier group are available to subsequent groups in
+       the same step and later steps.
+   - `observe`: `Option<ObserveSpec>`.
+
+3. **`sql`**:
+   - `query`: read-only SQL executed in a `READ ONLY` transaction under the
+     unprivileged role. Result rows serialize as a JSON array (`0.col`).
+   - `expect`: `Vec<Condition>`, `save`: `BTreeMap<String, SaveSpec>` (no `integrity`), `observe`: `Option<ObserveSpec>`.
+
+4. **`sql_write`**:
+   - `role`: must be `setup`.
+   - `statement`: SQL command executed in a transaction under the unprivileged role.
+   - `rows`: `Option<u64>` (exact expected affected row count).
+   - `observe`: `Option<ObserveSpec>`.
+
+5. **`redis`**:
+   - Exactly one of:
+     - `key`: returns `{ exists, kind, ttl_ms, value, length }`
+     - `keys`: glob pattern (`*`) returning `{ count, keys }` (sorted)
+     - `queue`: BullMQ queue (`^[a-z0-9-]{1,64}$`) returning `{ count, jobs: [{ id, name, data, attempts, failed_reason }] }` newest first
+   - `filter`: `Vec<Condition>` (only valid with `queue`).
+   - At least one of `expect` or `save` must be non-empty.
+   - Values read are never written raw to evidence (shape only); every saved value
+     becomes a runtime secret.
+   - `observe`: `Option<ObserveSpec>`.
+
+6. **`redis_write`**:
+   - `role`: must be `setup`.
+   - Exactly one of:
+     - `delete`: 1..=20 keys (`DEL`)
+     - `delete_pattern`: pattern containing `*` with a non-empty fixed prefix before the first `*` (checked before and after `{{var}}` interpolation)
+     - `set`: `{ key, value, ttl_ms?: u64 (>= 1) }` (`SET [PX]`; URL-free value rule)
+     - `hset`: `{ key, field, value }` (`HSET`; URL-free value rule)
+   - `deleted`: `Option<u64>` (only valid with `delete` or `delete_pattern`).
+   - `observe`: `Option<ObserveSpec>`.
+
+7. **`compute`**:
+   - Always `setup` (no `role` field). Computes a value into `save` (variable name).
+     Both the result and any secret input become runtime secrets.
+   - Exactly one calculation:
+     - `hmac`: `{ algorithm: sha1|sha256|sha512, secret (synthetic or single {{var}}), message (1..=65536 bytes), format: hex|base64|base64url (default hex) }`
+     - `totp`: `{ secret (single {{var}} base32) }` — RFC 6238 (HMAC-SHA-1, 30 s step, 6 digits; waits past boundary if < 5 s remain)
+     - `basic`: `{ username, password }` (each synthetic or single `{{var}}`) — computes `Basic <base64(username:password)>`
+
+8. **`log`**:
+   - `service`: declared service name (must have `log_file` configured).
+   - Exactly one of `contains` or `not_contains` (non-empty string, supports `{{var}}`).
+   - `observe`: `Option<ObserveSpec>`.
+
+9. **`sleep`**:
+   - Always `setup` (no `role` field). `seconds`: `1..=70`. Cannot be nested inside `wait_until`.
+
+10. **`wait_until`**:
+    - `timeout_s`: `1..=1200`, `interval_s`: `1..=timeout_s` (default `10`).
+    - `step`: nested `http`, `sql`, `log`, or `redis` step (inherits outer `role`).
+    - Retries until the inner step matches or `timeout_s` elapses; final attempt
+      determines outcome.
+    - `observe`: `Option<ObserveSpec>`.
+
+---
+
+## 5. Formal Verification Contract (`formal:` & `everystate::conform`)
+
+The optional `formal:` block in a reproduction YAML binds real runtime
+observations to a TLA+ specification checked directly in-process via
+`everystate::conform::check_trace`.
+
+### 5.1 Alignment with `everystate::conform`
+
+| `formal:` field | `everystate::conform` equivalent | Default |
+|---|---|---|
+| `spec` | Root `.tla` module path (resolved relative to worktree/repo, then config dir) | required |
+| `cfg` | Configuration `.cfg` path (optional if `specification`/`init`+`next` or default `<stem>.cfg` is used) | `<stem>.cfg` if exists |
+| `specification` | Inline `SPECIFICATION` override | from `.cfg` |
+| `init` / `next` | Inline `INIT` / `NEXT` overrides (mutually exclusive with `specification`) | from `.cfg` |
+| `constants` | Inline `CONSTANTS` map (`BTreeMap<String, Value>`), merged on top of `.cfg` | `{}` |
+| `invariants` | Additional `INVARIANT` names checked on every matched frontier state | from `.cfg` |
+| `hidden` | `ConformOptions.hidden` (`0..=64`) — max unobserved TLA+ steps before each observation | `4` |
+| `stutter` | `ConformOptions.stutter` — action-less observations may match unchanged state | `true` |
+| `limit` | `ConformOptions.limit` (`1..=1_000_000`) — max candidate spec states per observation | `100_000` |
+| `constraints` | `ConformOptions.constraints` — enforce `CONSTRAINT` / `ACTION_CONSTRAINT` from `.cfg` | `true` |
+| `mode` | `strict` (default: mismatch/invariant fails the run) or `advisory` (report only) | `strict` |
+| `probes` | Named reusable read-only probes (`sql` / `http` / `redis`) executed when referenced by `observe` | `{}` |
+| `initial` | Optional `ObserveSpec` captured before step 1 (after fixtures/redis seed) | `None` |
+
+`ConformOptions.behavior` is always enabled (`true`) so every conforming run (or
+invariant counterexample) yields a concrete `Vec<everystate::conform::BehaviorStep>`
+witness for replay and suite action coverage.
+
+### 5.2 Probes & State Projection
+
+A probe in `formal.probes` is a read-only data source:
+- `sql`: `{ query: String }` (runs in `READ ONLY` transaction; result is row array `0.col`)
+- `http`: `{ service: String, method: GET, path: String, persona?: String, headers?: ... }`
+- `redis`: `{ key?: String, keys?: String, queue?: String }`
+
+An `ObserveSpec` (used in `formal.initial` or on any step's `observe:`) emits
+one JSON observation line for `everystate::conform::read_observations`:
+
+```yaml
+observe:
+  action: OpenAndDebit               # optional TLA+ action name
+  params: ["t1"]                     # optional array or { param_name: value }
+  probes: [wallet, tx]               # optional probe names to execute immediately after this step
+  state:                             # TLA+ variable name -> projected JSON value
+    available:
+      from: probe.wallet.0.available # reads from probe.<name>.<path>, step.<path>, or var.<name>
+      as: int                        # raw (default) | int | bool | string | set | list
+    status:
+      t1:
+        from: probe.tx.0.status
+        default: "NONE"              # substitutes when SQL/JSON value is null or missing
+      "...": 0                       # everystate::conform::REST_KEY — other keys (t2, t3) unconstrained
+```
+
+Projection rules:
+- **Partial records & functions (`REST_KEY`):** Any JSON object in `state` may
+  include `"..."` (matching `everystate::conform::REST_KEY`), telling `everystate`
+  that unspecified record fields or function domain keys are unconstrained.
+- **Typed value expressions:** Each leaf in `state` can be:
+  - A direct JSON/YAML literal (int, bool, string, array, object) with `{{var}}`
+    interpolation in strings; OR
+  - A projection descriptor object `{ from, as?, default?, omit_if_null?, map?, divide_by? }`:
+    - `from`: `probe.<name>.<path>`, `step.<path>` (current step's response/rows), or `var.<name>`.
+    - `as`: `raw` (default), `int`, `bool`, `string`, `set`, `list`.
+    - `default`: fallback JSON value when `from` resolves to `null` or missing
+      (critical because `everystate::conform::matches` never matches JSON `null`).
+    - `omit_if_null`: `bool` (default `false`); if `true` and resolved value is
+      `null`/missing, omits this variable/key from the observation (leaving it unconstrained).
+    - `map`: `BTreeMap<String, Value>` value translation table (e.g. mapping a
+      device UUID or DB status to a TLA+ model value like `"a"` or `"NONE"`).
+    - `divide_by`: `Option<i64>` (optional integer divisor for scaling real cent
+      amounts into abstract TLA+ integer units).
+- **Real-spec example (`CashOut.tla`):** `Txs = {t1, t2, t3}`, `available`
+  projected from `AccountWallet.available`, `status` projected as
+  `{"t1": <Transaction.status>, "...": 0}`, `debits` projected as
+  `{"t1": <count>, "...": 0}`.
+- **Real-spec example (`CaptureSession.tla`):** `status` projected as string,
+  `required` as JSON array of capability strings (matches TLA+ set), `boundTo`
+  mapped from `deviceId` (with `default: "NONE"`), `uploads` as
+  `{"PERSONAL_DOCUMENT": <count>, "...": 0}`, `emitted` / `emittedExpired` as
+  outbox event counts.
+
+### 5.3 Formal Semantics Across Commands
+
+| Command | Formal Behavior |
+|---|---|
+| `run` | Runs `everystate::conform::check_trace` over the collected observations and writes `formal.json` (status, matched/total observations, `Report` diagnostics, witness `BehaviorStep` list, raw observed JSONL). In `strict` mode: `conforms` → ok; `mismatch` or `invariant` → `Fail` (exit `1`); `limit`, `trace-error`, `assumption`, or `error` → `Inconclusive` (exit `2`). |
+| `pair` | Formal conformance participates in every run's `Pass`/`Fail`/`Inconclusive` verdict. A bug that breaks a TLA+ transition or invariant fails on `before` and passes on `after` → `Valid` (exit `0`). |
+| `mutant` | **A mutant is killed (`Fail`) if it breaks EITHER a concrete step assertion OR formal conformance (`mismatch` / `invariant`).** Formal `limit`/`error`/`trace-error` yields `Inconclusive`, never `Kills`. |
+| `suite` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`, derived from `BehaviorStep.action` across all conforming runs) in `suite.json` and `suite.md`. |
+| `replay` | Renders **two synchronized tracks** in `replay.html` and `replay.md`: (1) concrete execution steps (`steps.jsonl`) and (2) formal conformance trace (`formal.json`, showing matched observations, inferred hidden/stuttering steps, and full mismatch/invariant diagnostics `before`/`nearest`/`enabled`/`hints`). |
+
+---
+
+## 6. CLI Surface & Exit Codes
+
+### 6.1 Global Flags
+
+| Flag | Env Var | Default | Description |
+|---|---|---|---|
+| `--config <PATH>` | `ANABASIS_CONFIG` | `./anabasis.yaml` | Path to project configuration file. |
+| `--workdir <PATH>` | `ANABASIS_WORKDIR` | from config (`.anabasis`) | Working directory for worktrees, slot locks, and evidence. |
+| `--repo <PATH>` | `ANABASIS_REPO` | from config | Git repository/clone path (Level 2). |
+| `--slots <N>` | `ANABASIS_SLOTS` | from config (`1`) | Maximum concurrent slots (`1..=slots.max`). |
+
+### 6.2 Subcommands
+
+```text
+anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
+anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
+anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>]
+anabasis suite <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal]
+anabasis replay <EVIDENCE_DIR>
+anabasis down [--slot <N>]
+```
+
+- `run`: Executes one clean run of `<SPEC>`. Prints JSON result (including
+  `replay` path and `formal` summary) to stdout.
+- `pair`: Runs `<SPEC>` 2× on `--before` and 2× on `--after` from clean state.
+  Verdicts: `Valid` (2× Fail before + 2× Pass after), `DoesNotFailBefore`,
+  `DoesNotPassAfter`, `Flaky`, `Inconclusive`. Prints `pair.json` to stdout and
+  `card.md` to stderr.
+- `mutant`: Validates `<PATCH>` strictly before touching any slot/worktree, runs
+  2× on clean commit (`--sha`, default `HEAD`), and if both pass, runs 2× with
+  the patch applied in an isolated mutant worktree on the same slot. Verdicts:
+  `Kills` (2× Pass clean + 2× Fail mutant), `Survives`, `DoesNotPassClean`,
+  `Flaky`, `Inconclusive`. Prints `mutant.json` to stdout and `card.md` to stderr.
+- `suite`: Validates **all** `*.yaml` files in `<DIR>` (non-recursive; duplicate
+  `id`, `.yml` files, broken symlinks, or parse errors refuse the entire suite
+  with exit `3` before running anything). Passes on first run are not retried;
+  failures/inconclusives retry once:
+  - `Fail + Fail` → `Fail`
+  - `Fail + Pass` → `Flaky`
+  - `Inconclusive + Inconclusive` or `Fail + Inconclusive` → `Inconclusive`
+  - `Inconclusive + Pass` → `Pass` (with warning in summary)
+  - Unstarted after `--budget-min` → `NotRun`
+  Writes `suite.json`, `suite.md`, and copies replays of non-passing specs into
+  `<out>/replays/<id>.{html,md}`.
+- `replay`: Regenerates `replay.html` and `replay.md` from `replay.json`,
+  `steps.jsonl`, and optional `formal.json` in `<EVIDENCE_DIR>` without running
+  services (no `anabasis.yaml` required). Rejects path traversal / symlinks
+  outside `<EVIDENCE_DIR>`.
+- `down`: Stops running services and fake providers and tears down idle slot
+  infrastructure (or a single `--slot N`).
+
+### 6.3 Exit Codes
+
+Every command uses one consistent exit code contract (including `clap` parse
+errors, which are mapped to `3` so they are never confused with `2`):
+
+| Exit Code | Meaning | `run` | `pair` | `mutant` | `suite` | `replay` / `down` |
+|---|---|---|---|---|---|---|
+| `0` | Success / Proven | `Pass` | `Valid` | `Kills` | All `Pass` | Completed |
+| `1` | Behavior Failure | `Fail` | `DoesNotFailBefore`, `DoesNotPassAfter`, `Flaky` | `Survives`, `DoesNotPassClean`, `Flaky` | Any `Fail` or `Flaky` | — |
+| `2` | Inconclusive / Env Error | `Inconclusive` | `Inconclusive` | `Inconclusive` | No `Fail`/`Flaky`, but `Inconclusive` or `NotRun` | — |
+| `3` | Invalid Input / Config / Refused | CLI, config, or spec error | CLI, config, or spec error | CLI, config, spec, or refused patch | CLI, config, or invalid spec in dir | CLI, missing/invalid evidence dir, or config error |
+
+`--help` and `--version` exit with `0`.
+
+---
+
+## 7. Evidence, Redaction & Replay Guarantees
+
+1. **Single-Exit Redaction (`redact.rs`):** Every line of `steps.jsonl`,
+   `formal.json`, summaries, `card.md`, `replay.json`, `replay.html`, and
+   `replay.md` passes through a single redaction pipeline that:
+   - Redacts secret-named JSON keys and credential headers to `<redacted>`.
+   - Scrubs JWT-shaped tokens (`eyJ…`) in free text.
+   - Masks all runtime secrets (tokens, Redis reads, `compute` outputs/secrets,
+     saved secret fields; length ≥ 4, including JSON-escaped forms) across the
+     entire `steps.jsonl` via final rewrite.
+   - Truncates long values only *after* redaction and masking.
+2. **Offline, Safe Replay (`replay.rs`):**
+   - `replay.html` is a single self-contained HTML file with strict CSP
+     (`default-src 'none'`), embedded JSON escaped against `</script>` / `<>&`,
+     and DOM rendering via text nodes only.
+   - `replay.md` stays within 60,000 characters (GitHub comment safe) and
+     neutralizes `@mentions`, `#issue` refs, auto-links, HTML, and triple-backtick
+     fences in response payloads.
