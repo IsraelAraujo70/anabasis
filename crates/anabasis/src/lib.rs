@@ -13,6 +13,7 @@ pub mod formal;
 pub mod json_match;
 pub mod lifecycle;
 pub mod mutant;
+pub mod mutant_suite;
 pub mod pair;
 pub mod provider;
 pub mod redact;

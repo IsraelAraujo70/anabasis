@@ -116,6 +116,31 @@ pub enum Command {
         sha: Option<String>,
     },
 
+    /// Evaluate a directory of mutant diffs (*.diff) against a spec (or spec directory),
+    /// computing concrete, formal (TLA+), and combined mutation scores.
+    MutantSuite {
+        /// Path to a reproduction YAML file or a directory of *.yaml specs.
+        spec: PathBuf,
+        /// Directory containing *.diff mutant patches (non-recursive, sorted alphabetically).
+        #[arg(long)]
+        mutants: PathBuf,
+        /// Git commit/ref to test (defaults to HEAD).
+        #[arg(long)]
+        sha: Option<String>,
+        /// Output directory for mutant_suite.json, mutant_suite.md, and run evidence.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Minimum required formal (TLA+) mutation score percentage (0.0..=100.0).
+        #[arg(long, allow_hyphen_values = true)]
+        min_formal_score: Option<f64>,
+        /// Minimum required combined mutation score percentage (0.0..=100.0).
+        #[arg(long, allow_hyphen_values = true)]
+        min_score: Option<f64>,
+        /// Time budget in minutes; no new mutant starts after this deadline.
+        #[arg(long)]
+        budget_min: Option<u64>,
+    },
+
     /// Run all reproduction specs (*.yaml, non-recursive) in a directory.
     Suite {
         /// Directory containing *.yaml reproduction specs.
@@ -340,6 +365,35 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 .context("failed to serialize mutant result JSON")?;
             println!("{rendered}");
             Ok(output.verdict.exit_code())
+        }
+        Command::MutantSuite {
+            spec: spec_path,
+            mutants: mutants_dir,
+            sha,
+            out,
+            min_formal_score,
+            min_score,
+            budget_min,
+        } => {
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            let output = crate::mutant_suite::run_mutant_suite(
+                &workbench,
+                &spec_path,
+                &mutants_dir,
+                crate::mutant_suite::MutantSuiteOptions {
+                    sha: sha.as_deref(),
+                    out_dir: out.as_deref(),
+                    min_score,
+                    min_formal_score,
+                    budget_min,
+                    budget_override: None,
+                },
+            )?;
+            let md = output.render_markdown();
+            eprint!("{md}");
+            let rendered = crate::mutant_suite::serialize_redacted_json(&output)?;
+            println!("{rendered}");
+            Ok(output.exit_code())
         }
         Command::Suite {
             dir,
