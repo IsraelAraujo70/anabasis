@@ -1050,59 +1050,17 @@ impl ProjectConfig {
 
 /// Checks that an HTTP(S) URL strictly targets loopback without userinfo, query, or fragment tricks.
 pub fn is_loopback_url(url: &str) -> bool {
-    let rest = match url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-    {
-        Some(r) => r,
-        None => return false,
-    };
-    if rest.contains('@') || rest.contains('?') || rest.contains('#') {
-        return false;
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    is_loopback_authority(authority)
+    crate::env_guard::is_loopback_url(url)
 }
 
 /// Checks that a database/redis URL (e.g. `postgres://user:pass@127.0.0.1:5432/db`,
 /// `redis://:pass@localhost:6379`) targets loopback.
 pub fn is_loopback_dsn(url: &str) -> bool {
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority_and_userinfo = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = match authority_and_userinfo.rsplit_once('@') {
-        Some((_, host_port)) => host_port,
-        None => authority_and_userinfo,
-    };
-    is_loopback_authority(authority)
+    crate::env_guard::is_loopback_dsn(url)
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
-}
-
-fn is_loopback_authority(authority: &str) -> bool {
-    if authority.is_empty() {
-        return false;
-    }
-    if let Some(after) = authority.strip_prefix("[::1]") {
-        return after.is_empty()
-            || after
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0));
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    if !matches!(host, "127.0.0.1" | "localhost") {
-        return false;
-    }
-    match port {
-        None => true,
-        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0),
-    }
+    crate::env_guard::is_loopback_host(host)
 }
 
 #[cfg(test)]
