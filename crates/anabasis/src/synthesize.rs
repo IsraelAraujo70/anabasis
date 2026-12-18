@@ -1180,6 +1180,18 @@ fn synthesize_suite_uncovered(
                 continue;
             };
 
+            if let Some(unmapped) = trace
+                .transitions
+                .iter()
+                .find(|tr| !action_map.actions.contains_key(&tr.action))
+            {
+                skipped.push(SkippedSynthesis {
+                    action: uncovered.action.clone(),
+                    reason: format!("unmapped action '{}' in witness", unmapped.action),
+                });
+                continue;
+            }
+
             let compiled = compile_trace_to_spec(
                 &trace,
                 action_map,
@@ -3353,5 +3365,103 @@ actions:
         let b = json!({"from": "probe.b.y", "omit_if_null": true});
         deep_merge_json(&mut a, &b);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn suite_uncovered_skips_unmapped_action_witness_and_synthesizes_mappable_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let suite_json_path = root.join("suite.json");
+        std::fs::write(
+            &suite_json_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "formal_coverage": [
+                    {
+                        "spec": "WalletLedger.tla",
+                        "uncovered_actions": [
+                            {
+                                "action": "Refund",
+                                "witness": [
+                                    { "action": null, "action_label": null, "state": { "available": 10 } },
+                                    { "action": "OpenAndDebit", "action_label": "OpenAndDebit(\"t1\")", "state": { "available": 6 } },
+                                    { "action": "ProviderSettle", "action_label": "ProviderSettle(\"t1\")", "state": { "available": 6 } },
+                                    { "action": "Refund", "action_label": "Refund(\"t1\")", "state": { "available": 10 } }
+                                ]
+                            },
+                            {
+                                "action": "OpenAndDebit",
+                                "witness": [
+                                    { "action": null, "action_label": null, "state": { "available": 10 } },
+                                    { "action": "OpenAndDebit", "action_label": "OpenAndDebit(\"t1\")", "state": { "available": 6 } }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let map_path = root.join("action_map.yaml");
+        std::fs::write(
+            &map_path,
+            r#"
+id_prefix: synth
+formal:
+  spec: WalletLedger.tla
+actions:
+  OpenAndDebit:
+    steps:
+      - type: http
+        service: api
+        method: POST
+        path: "/tx/{{param.0}}/debit"
+        expect:
+          status: 200
+  Refund:
+    steps:
+      - type: http
+        service: api
+        method: POST
+        path: "/tx/{{param.0}}/refund"
+        expect:
+          status: 200
+"#,
+        )
+        .unwrap();
+
+        let out_dir = root.join("synthesized");
+        let report = synthesize(&SynthesizeOptions {
+            spec: None,
+            cfg: None,
+            map: &map_path,
+            out: Some(&out_dir),
+            mode: SynthesizeMode::SuiteUncovered,
+            target_action: None,
+            suite: Some(&suite_json_path),
+            max_states: DEFAULT_SYNTH_MAX_STATES,
+            max_depth: DEFAULT_SYNTH_MAX_DEPTH,
+            concurrent: false,
+            formal_defaults: &FormalDefaults::default(),
+            search_roots: &[root.to_path_buf()],
+        })
+        .unwrap();
+
+        assert_eq!(report.status, SynthesizeStatus::Synthesized);
+        assert_eq!(report.specs.len(), 1, "{report:?}");
+        assert_eq!(report.specs[0].target, "OpenAndDebit");
+        assert!(report.specs[0].out_file.as_ref().unwrap().is_file());
+
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].action, "Refund");
+        assert!(
+            report.skipped[0]
+                .reason
+                .contains("unmapped action 'ProviderSettle' in witness"),
+            "unexpected skip reason: {}",
+            report.skipped[0].reason
+        );
     }
 }

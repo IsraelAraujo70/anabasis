@@ -171,6 +171,18 @@ pub struct ContainerPortMap {
     pub container_port: Option<u16>,
 }
 
+/// Lifetime scope of a managed container.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerScope {
+    /// Start a fresh container for every spec run and remove it when the run ends (default).
+    #[default]
+    Run,
+    /// Start once per suite worker/slot, reuse across specs in the suite (re-running `setup`
+    /// with each spec's fresh `{{random_uuid}}`), and remove via `Drop` when the worker exits.
+    Suite,
+}
+
 /// Isolated Docker container managed per run/slot (`anabasis.managed=true`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +203,9 @@ pub struct ContainerConfig {
     /// Image pull policy (`missing` default, `never` for offline images, or `always`).
     #[serde(default)]
     pub pull: PullPolicy,
+    /// Container lifetime scope (`run` default, or `suite` reused per worker/slot).
+    #[serde(default)]
+    pub scope: ContainerScope,
     /// Optional loopback HTTP healthcheck before running `setup` or steps.
     #[serde(default)]
     pub healthcheck: Option<HealthcheckConfig>,
@@ -377,6 +392,8 @@ pub struct EnvGuardConfig {
     pub dead_proxy: Option<String>,
     #[serde(default = "default_synthetic_prefixes")]
     pub synthetic_prefixes: Vec<String>,
+    #[serde(default = "default_synthetic_literals")]
+    pub synthetic_literals: Vec<String>,
     #[serde(default)]
     pub flag_prefix: Option<String>,
     #[serde(default)]
@@ -392,6 +409,7 @@ impl Default for EnvGuardConfig {
         Self {
             dead_proxy: default_dead_proxy(),
             synthetic_prefixes: default_synthetic_prefixes(),
+            synthetic_literals: default_synthetic_literals(),
             flag_prefix: None,
             allow: Vec::new(),
             deny: Vec::new(),
@@ -410,6 +428,10 @@ fn default_synthetic_prefixes() -> Vec<String> {
         "verify-".to_string(),
         "test-".to_string(),
     ]
+}
+
+fn default_synthetic_literals() -> Vec<String> {
+    vec!["local".to_string(), "test".to_string()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -581,6 +603,10 @@ pub struct MutantPolicy {
     pub max_patch_bytes: usize,
     #[serde(default = "default_true")]
     pub verify_clean_worktree: bool,
+    /// Relative paths (e.g. `node_modules`, `dist`) copied from the clean worktree into the
+    /// mutant worktree using CoW reflinks when present and not touched by the mutant patch.
+    #[serde(default)]
+    pub copy_from_clean: Vec<String>,
 }
 
 impl Default for MutantPolicy {
@@ -591,6 +617,7 @@ impl Default for MutantPolicy {
             forbidden_added_patterns: default_forbidden_added_patterns(),
             max_patch_bytes: default_max_patch_bytes(),
             verify_clean_worktree: true,
+            copy_from_clean: Vec::new(),
         }
     }
 }
@@ -738,6 +765,18 @@ impl ProjectConfig {
             {
                 bail!(
                     "env_guard.synthetic_prefixes entry '{prefix}': only ASCII letters, digits, '-' and '_'"
+                );
+            }
+        }
+        for literal in &self.env_guard.synthetic_literals {
+            if literal.is_empty()
+                || literal.len() > 64
+                || !literal
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                bail!(
+                    "env_guard.synthetic_literals entry '{literal}': must be 1..=64 ASCII letters, digits, '-' or '_'"
                 );
             }
         }
@@ -1254,6 +1293,21 @@ impl ProjectConfig {
                 }
             }
         }
+        for p in &self.mutant.copy_from_clean {
+            let trimmed = p.trim_end_matches('/');
+            if trimmed.is_empty()
+                || p.trim() != p
+                || p.starts_with('/')
+                || p.contains('\\')
+                || p.chars().any(char::is_control)
+                || Path::new(p).is_absolute()
+                || trimmed
+                    .split('/')
+                    .any(|s| s.is_empty() || s == "." || s == "..")
+            {
+                bail!("mutant.copy_from_clean '{p}': must be a relative path without '..'");
+            }
+        }
         for pat in &self.mutant.forbidden_added_patterns {
             if pat.is_empty() {
                 bail!("mutant.forbidden_added_patterns cannot contain an empty pattern");
@@ -1568,6 +1622,55 @@ mutant:
         assert!(
             ProjectConfig::parse_str(
                 "services:\n  api: { url: http://127.0.0.1:3000 }\ndatabase:\n  host: prod.db.internal\n  port: 5432\n  database: prod\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_mutant_copy_from_clean_and_synthetic_literals() {
+        let valid = ProjectConfig::parse_str(
+            r#"
+services:
+  api: { url: http://127.0.0.1:3000 }
+mutant:
+  copy_from_clean: ["node_modules", "dist/", "apps/api/dist"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            valid.mutant.copy_from_clean,
+            vec!["node_modules", "dist/", "apps/api/dist"]
+        );
+        assert_eq!(valid.env_guard.synthetic_literals, vec!["local", "test"]);
+
+        for bad in [
+            "../escape",
+            "/abs/path",
+            "",
+            "a/./b",
+            r"a\b",
+            "  node_modules",
+        ] {
+            let yaml = format!(
+                "services:\n  api: {{ url: http://127.0.0.1:3000 }}\nmutant:\n  copy_from_clean: ['{bad}']\n"
+            );
+            assert!(
+                ProjectConfig::parse_str(&yaml).is_err(),
+                "should reject copy_from_clean '{bad}'"
+            );
+        }
+
+        // Empty synthetic_literals is allowed (disables literal bypasses); invalid chars rejected.
+        let empty_lits = ProjectConfig::parse_str(
+            "services:\n  api: { url: http://127.0.0.1:3000 }\nenv_guard:\n  synthetic_literals: []\n",
+        )
+        .unwrap();
+        assert!(empty_lits.env_guard.synthetic_literals.is_empty());
+
+        assert!(
+            ProjectConfig::parse_str(
+                "services:\n  api: { url: http://127.0.0.1:3000 }\nenv_guard:\n  synthetic_literals: [\"bad literal\"]\n"
             )
             .is_err()
         );

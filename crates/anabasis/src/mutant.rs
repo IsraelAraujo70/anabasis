@@ -587,6 +587,12 @@ pub fn run_mutant(
     let prepared_mutant = workbench
         .prepare_mutant_worktree(&sha, &patch.hash, &patch.bytes, &patch.files)
         .and_then(|mutant_wt| {
+            copy_from_clean_worktree(
+                &clean_res.instance.worktree,
+                &mutant_wt,
+                &workbench.config.mutant.copy_from_clean,
+                &patch.files,
+            )?;
             let pids_dir = workbench.provider_pids_dir(clean_res.instance.slot, &mutant_wt)?;
             provider::cleanup_leftovers(&pids_dir)?;
             if let Some(down_hook) = workbench
@@ -755,6 +761,160 @@ pub fn run_mutant(
         .with_context(|| format!("failed to write {}", json_path.display()))?;
 
     Ok(output)
+}
+
+/// Copies configured `mutant.copy_from_clean` entries (e.g. `node_modules`, `dist`)
+/// from `clean_wt` into `mutant_wt` when they exist in `clean_wt` and do not overlap
+/// any file modified by `patch_files`.
+///
+/// Uses `cp -a --reflink=auto` on Linux for fast copy-on-write cloning and falls back
+/// to a pure-Rust recursive copy on other platforms (or if `cp --reflink=auto` fails).
+/// Never mutates `clean_wt`.
+pub fn copy_from_clean_worktree(
+    clean_wt: &Path,
+    mutant_wt: &Path,
+    paths: &[String],
+    patch_files: &[String],
+) -> Result<()> {
+    for raw_entry in paths {
+        let entry = raw_entry.trim_end_matches('/');
+        if entry.is_empty()
+            || raw_entry.starts_with('/')
+            || raw_entry.contains('\\')
+            || raw_entry.chars().any(char::is_control)
+            || Path::new(raw_entry).is_absolute()
+            || entry
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            bail!("mutant.copy_from_clean '{raw_entry}': must be a relative path without '..'");
+        }
+        if path_overlaps_patch(entry, patch_files) {
+            continue;
+        }
+        let src = clean_wt.join(entry);
+        if std::fs::symlink_metadata(&src).is_err() {
+            continue;
+        }
+        let dst = mutant_wt.join(entry);
+        remove_path_if_exists(&dst)?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        copy_entry(&src, &dst).with_context(|| {
+            format!(
+                "failed to copy mutant.copy_from_clean '{}' from clean worktree",
+                entry
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn path_overlaps_patch(entry: &str, patch_files: &[String]) -> bool {
+    let norm = entry.trim_end_matches('/');
+    patch_files.iter().any(|pf| {
+        let pf_norm = pf.trim_end_matches('/');
+        pf_norm == norm
+            || pf_norm.starts_with(&format!("{norm}/"))
+            || norm.starts_with(&format!("{pf_norm}/"))
+    })
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                if std::fs::remove_file(path).is_err() {
+                    std::fs::remove_dir(path)?;
+                }
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_entry(src: &Path, dst: &Path) -> Result<()> {
+    let status = std::process::Command::new("cp")
+        .args(["-a", "--reflink=auto"])
+        .arg(src)
+        .arg(dst)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    remove_path_if_exists(dst)?;
+    copy_recursive(src, dst)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_entry(src: &Path, dst: &Path) -> Result<()> {
+    copy_recursive(src, dst)
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)
+        .with_context(|| format!("failed to inspect {}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        let link_target = std::fs::read_link(src)
+            .with_context(|| format!("failed to read symlink {}", src.display()))?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&link_target, dst)
+                .with_context(|| format!("failed to create symlink {}", dst.display()))?;
+        }
+        #[cfg(windows)]
+        {
+            let is_dir_target = std::fs::metadata(src).is_ok_and(|m| m.is_dir());
+            let link_res = if is_dir_target {
+                std::os::windows::fs::symlink_dir(&link_target, dst)
+            } else {
+                std::os::windows::fs::symlink_file(&link_target, dst)
+            };
+            if link_res.is_err() {
+                // Unprivileged Windows fallback: copy target contents if resolvable.
+                if let Ok(target_meta) = std::fs::metadata(src) {
+                    if target_meta.is_dir() {
+                        std::fs::create_dir_all(dst)?;
+                        for child in std::fs::read_dir(src)? {
+                            let child = child?;
+                            copy_recursive(&child.path(), &dst.join(child.file_name()))?;
+                        }
+                    } else {
+                        std::fs::copy(src, dst)?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)
+            .with_context(|| format!("failed to create dir {}", dst.display()))?;
+        for entry in std::fs::read_dir(src)
+            .with_context(|| format!("failed to read dir {}", src.display()))?
+        {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        let _ = std::fs::set_permissions(dst, meta.permissions());
+        return Ok(());
+    }
+    std::fs::copy(src, dst)
+        .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
+    let _ = std::fs::set_permissions(dst, meta.permissions());
+    Ok(())
 }
 
 /// Renders a concise redacted Markdown card (`card.md`, printed to stderr) summarizing
@@ -1381,6 +1541,87 @@ steps:
         assert!(
             !tpl_marker.exists(),
             "template hook must never run on mutant side"
+        );
+    }
+
+    #[test]
+    fn copy_from_clean_copies_directories_skips_patched_and_leaves_clean_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean_wt = dir.path().join("clean");
+        let mutant_wt = dir.path().join("mutant");
+        std::fs::create_dir_all(clean_wt.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(clean_wt.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(clean_wt.join("dist")).unwrap();
+        std::fs::create_dir_all(clean_wt.join("src")).unwrap();
+        std::fs::create_dir_all(mutant_wt.join("dist")).unwrap();
+        std::fs::create_dir_all(mutant_wt.join("src")).unwrap();
+
+        std::fs::write(
+            clean_wt.join("node_modules/pkg/index.js"),
+            "module.exports = 42;\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../pkg/index.js", clean_wt.join("node_modules/.bin/tool"))
+            .unwrap();
+        std::fs::write(clean_wt.join("dist/app.js"), "console.log('clean-dist');\n").unwrap();
+        std::fs::write(
+            clean_wt.join("src/patched.ts"),
+            "export const v = 'clean';\n",
+        )
+        .unwrap();
+
+        // Mutant worktree has a stale dist file and a patched source file.
+        std::fs::write(mutant_wt.join("dist/stale.js"), "stale").unwrap();
+        std::fs::write(
+            mutant_wt.join("src/patched.ts"),
+            "export const v = 'mutated';\n",
+        )
+        .unwrap();
+
+        let paths = vec![
+            "node_modules".to_string(),
+            "dist".to_string(),
+            "src/patched.ts".to_string(),
+            "does_not_exist".to_string(),
+        ];
+        let patch_files = vec!["src/patched.ts".to_string()];
+
+        copy_from_clean_worktree(&clean_wt, &mutant_wt, &paths, &patch_files).unwrap();
+
+        // node_modules and dist copied cleanly (stale file replaced).
+        assert_eq!(
+            std::fs::read_to_string(mutant_wt.join("node_modules/pkg/index.js")).unwrap(),
+            "module.exports = 42;\n"
+        );
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(mutant_wt.join("node_modules/.bin/tool"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(mutant_wt.join("dist/app.js")).unwrap(),
+            "console.log('clean-dist');\n"
+        );
+        assert!(!mutant_wt.join("dist/stale.js").exists());
+
+        // Patched file was NOT overwritten by copy_from_clean.
+        assert_eq!(
+            std::fs::read_to_string(mutant_wt.join("src/patched.ts")).unwrap(),
+            "export const v = 'mutated';\n"
+        );
+
+        // Mutating the copied file inside mutant_wt leaves clean_wt completely untouched (CoW / copy).
+        std::fs::write(
+            mutant_wt.join("node_modules/pkg/index.js"),
+            "mutated-copy\n",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(clean_wt.join("node_modules/pkg/index.js")).unwrap(),
+            "module.exports = 42;\n"
         );
     }
 }

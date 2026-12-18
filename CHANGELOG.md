@@ -7,6 +7,36 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+## 2.1.0 - 2026-12-18
+
+### Anabasis v2.1: TLA+ Synthesis, Isolated Containers, Exec/DynamoDB/SQS, Tags, Doctor & Real-World Hardening
+
+**Added**
+
+- **TLA+ YAML Spec Synthesizer (`anabasis synthesize`, `synthesize.rs`, #242):**
+  - Synthesizes validated reproduction YAML specs directly from TLA+ models via `action_map.yaml` across three modes: `--mode counterexample` (via `everystate::checker::Checker`), `--mode action --target-action <ACTION>` (bounded BFS witness), and `--mode suite-uncovered --suite <suite.json>` (coverage gap synthesis).
+  - Supports `--concurrent` / `concurrency.same_action_groups` merging into `http_concurrent`, `{{param.N}}` / `{{state.<var>}}` interpolation, and `suite-uncovered` resilience (skipping uncovered witnesses containing unmapped actions into `skipped` with a clear reason while synthesizing remaining mappable actions).
+- **Isolated Docker Containers, Compose & Native AWS/LocalStack (`containers.rs`, `aws.rs`, #241):**
+  - Declarative `containers:` (strict `127.0.0.1` port binding, `anabasis.managed=true` labels, `pull: missing | never | always`, HTTP/TCP readiness, `setup` hook, RAII `Drop` cleanup) and `compose:` isolated per slot/run.
+  - Container `scope: run | suite`: `scope: suite` starts managed containers once per suite worker/slot, verifies health and re-runs `setup` with a fresh `{{random_uuid}}` per spec, and removes them via `Drop` when the worker finishes.
+  - Native SigV4 HTTP JSON-RPC `aws:` config plus `dynamodb` and `sqs` steps and read-only `FormalProbe::Dynamodb` / `FormalProbe::Sqs` probes (zero extra crates).
+- **Local `exec` Step, Spec Tags & `doctor` (`spec.rs`, `runner.rs`, `suite.rs`, `cli.rs`, #241):**
+  - `type: exec` step and `FormalProbe::Exec` with `env_clear()`, minimal inherited env, `dead_proxy`, timeout enforcement, `parse_json: stdout | { file: ... }`, and numeric condition operators (`gt`, `gte`, `lt`, `lte`).
+  - Spec `tags:` with `anabasis suite --tag <TAG>` filtering and `anabasis suite --list`.
+  - Read-only `anabasis doctor` diagnostics checking config, git repo, Docker daemon/images/compose, loopback ports, and service health.
+- **Fast Mutant Preparation (`mutant.copy_from_clean`):**
+  - Copies configured build/dependency paths (e.g. `node_modules`, `dist`) from the clean worktree into the mutant worktree via CoW reflink (`cp -a --reflink=auto` on Linux, cross-platform recursive fallback elsewhere), skipping any path touched by the mutant patch and leaving the clean worktree untouched.
+- **Exact Synthetic Credential Literals (`env_guard.synthetic_literals`):**
+  - Added `env_guard.synthetic_literals` (default `["local", "test"]`) so synthetic local credentials like `"test"` (the `aws.access_key_id` default) and `"local"` pass credential and secret-header checks alongside `synthetic_prefixes`.
+
+**Fixed**
+
+- **Absolute Path Normalization (`cli.rs`, `lifecycle.rs`, `runner.rs`):** Canonicalized/absolutized `config_dir`, `workdir`, `repo`, and `worktree` across both Level 1 and Level 2 so `{{workdir}}` and `{{worktree}}` never expand to `"."` or `"./.anabasis/..."`.
+- **Container Setup Env Isolation (`containers.rs`):** `containers.<name>.setup` now uses `env_clear()` + minimal OS env (`PATH`, `HOME`, `TMPDIR`, `USER`) + declared `container.env`/`setup.env` + `dead_proxy`, preventing parent `AWS_PROFILE`/`AWS_SESSION_TOKEN` leakage.
+- **Cold-Cache `lifecycle.prepare` (`lifecycle.rs`):** `lifecycle.prepare` no longer receives `dead_proxy` by default so dependency installation works on cold caches, while `build`/`up`/`reset`/`exec`/services/providers continue enforcing `dead_proxy`.
+- **Flexible `http_concurrent.expect.counts` Keys (`spec.rs`):** Accepts both integer (`201: 1`) and numeric string (`"201": 1`) status keys in YAML while rejecting non-numeric, out-of-range (`100..=599`), or duplicate keys.
+- **Dependencies & Examples:** Updated `serde` in `Cargo.lock` off yanked release, synced `examples/moneria-api/anabasis.yaml` with verified `/account/connect` & `/collaborator/connect` (`expect_status: 201`), `fixtures.publicApi.*`/`fixtures.backoffice.*`, and `mutant.copy_from_clean`, and bumped workspace/npm packages to `2.1.0`.
+
 ## 2.0.0 - 2026-12-17
 
 ### Anabasis v2: Declarative Black-Box Verification & TLA+ Trace Conformance Harness

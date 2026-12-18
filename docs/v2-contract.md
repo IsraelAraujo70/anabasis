@@ -1,6 +1,6 @@
 # Anabasis v2 Contract
 
-> Single source of truth for `anabasis` v2 (Slices 0–7). Everything in the CLI,
+> Single source of truth for `anabasis` v2 (v2.0–v2.1). Everything in the CLI,
 > `anabasis.yaml`, and reproduction YAML specs is English-only with no aliases
 > and strict field validation (`deny_unknown_fields`).
 >
@@ -66,8 +66,11 @@ sequential implementation slices:
 | `formal.rs` | `everystate::conform` bridge: `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 |
 | `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
 | `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` | Slice 5 |
-| `suite.rs` | Folder runner (`*.yaml`, non-recursive), retry-once policy, parallel slots, budget timer, formal action coverage & witnesses, `suite.json`, `suite.md` | Slice 6 |
+| `suite.rs` | Folder runner (`*.yaml`, non-recursive), `--tag` / `--list`, retry-once policy, parallel slots, `scope: suite` container lifecycle, budget timer, formal action coverage & witnesses, `suite.json`, `suite.md` | Slice 6 / 8B / 10 |
 | `replay.rs` | Offline single-file `replay.html` (CSP-locked, dual-track concrete + formal, side-by-side diff), `replay.md` (≤ 60,000 chars), `replay.json`, `anabasis replay <dir>` | Slice 6 |
+| `containers.rs` | Isolated per-run / per-suite-worker Docker containers (`anabasis.managed=true`, `127.0.0.1` ports, `scope: run \| suite`, `env_clear()` setup hooks) and Compose stacks with RAII `Drop` cleanup | Slice 8B / 10 |
+| `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) | Slice 8B |
+| `synthesize.rs` | TLA+ counterexample, action witness, and `suite-uncovered` reproduction YAML synthesizer via `action_map.yaml` | Slice 8A / 10 |
 
 Workspace lints remain enforced on `crates/anabasis`:
 `unsafe_code = "forbid"` and `clippy::all = "warn"` (CI runs `-D warnings`).
@@ -84,7 +87,10 @@ Unknown fields are rejected (`deny_unknown_fields`). `anabasis` searches for
 
 ```yaml
 version: 2                    # optional, defaults to 2; any value != 2 is rejected
-services: { ... }             # map<service_name, ServiceConfig> (at least 1 service)
+services: { ... }             # map<service_name, ServiceConfig> (optional if containers or compose is set)
+containers: { ... }           # optional map<container_name, ContainerConfig> (isolated Docker containers)
+compose: { ... }              # optional ComposeConfig (isolated Docker Compose stack)
+aws: { ... }                  # optional AwsConfig (loopback LocalStack/DynamoDB/SQS endpoint + SigV4)
 database: { ... }             # optional DatabaseConfig
 redis: { ... }                # optional RedisConfig
 reset: "..."                  # optional Level 1 reset command between runs
@@ -100,6 +106,11 @@ slots: { ... }                # optional SlotsConfig
 lifecycle: { ... }            # optional LifecycleConfig
 mutant: { ... }               # optional MutantPolicy
 ```
+
+All resolved paths (`config_dir`, `workdir`, `repo`, and `{{worktree}}`) are
+canonicalized when present on disk or cleanly absolutized when not yet created,
+so `{{workdir}}` and `{{worktree}}` always expand to absolute paths in both
+Level 1 and Level 2.
 
 ### 3.2 `services`
 
@@ -118,12 +129,36 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 | `pid_file` | `Option<String>` | Path template to PID file used for process env / dead-proxy checks. |
 
 Validation rules:
-- At least one service must be declared.
+- At least one of `services`, `containers`, or `compose` must be declared.
 - Every service must declare either `url`, (`start` + `port`), or `port` when
   `lifecycle.up` is configured (Level 2).
 - `start` cannot be empty/whitespace.
-- Resolved base ports across all services, `database.port`, `redis.port`, and
-  `slots.ports` must be unique (no duplicates).
+- Resolved base ports across all services, `containers`, `database.port`,
+  `redis.port`, and `slots.ports` must be unique (no duplicates).
+
+### 3.2b `containers`, `compose`, and `aws` (Optional, v2.1)
+
+- **`containers`**: map of container name (`^[a-z][a-z0-9_-]{0,63}$`) to
+  `ContainerConfig`:
+  - `image`: Docker image reference (non-empty, no leading `-`, no whitespace).
+  - `port` / `container_port` / `ports`: loopback ports strictly bound as
+    `127.0.0.1:<shifted_host_port>:<container_port>`.
+  - `env`: templated env vars passed to `docker run` (`{{random_uuid}}`,
+    `{{run_id}}`, `{{slot}}`, etc.).
+  - `pull`: `missing` (default) | `never` | `always`.
+  - `scope`: `run` (default: fresh container per spec run) | `suite` (started
+    once per suite worker/slot, health-checked and `setup` re-run with a fresh
+    `{{random_uuid}}` per spec, and removed via `Drop` when the worker exits).
+  - `healthcheck`: optional loopback HTTP `HealthcheckConfig`; otherwise waits
+    for loopback TCP readiness when `tcp_ready: true` (default).
+  - `setup`: optional `HookSpec` executed after readiness using `env_clear()` +
+    minimal OS env (`PATH`, `HOME`, `TMPDIR`, `USER`) + `container.env` +
+    `setup.env` + `ANABASIS_SLOT`/`ANABASIS_RUN_ID`/`ANABASIS_RANDOM_UUID` +
+    `dead_proxy` (never leaking parent `AWS_PROFILE`/`AWS_SESSION_TOKEN`).
+- **`compose`**: `{ file, services?, project_prefix?, down_volumes (default true) }`
+  isolated per slot/run with automatic `docker compose down` on `Drop`.
+- **`aws`**: `{ endpoint, region (default "us-east-1"), access_key_id (default "test"), secret_access_key (default "test"), table_prefix? }`
+  for native SigV4 `dynamodb` and `sqs` steps/probes against loopback endpoints.
 
 ### 3.3 `database` (Optional)
 
@@ -193,8 +228,9 @@ explicitly relaxed:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `dead_proxy` | `Option<String>` | `Some("http://127.0.0.1:9")` | Exported to `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (both cases) with `NO_PROXY=127.0.0.1,localhost`. Set `dead_proxy: ""` or `dead_proxy: null` only if explicitly disabled. |
+| `dead_proxy` | `Option<String>` | `Some("http://127.0.0.1:9")` | Exported to `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (both cases) with `NO_PROXY=127.0.0.1,localhost` on services, providers, `exec`, container `setup`, and lifecycle hooks **except `lifecycle.prepare`** (so cold-cache dependency installs work). Set `dead_proxy: ""` or `dead_proxy: null` only if explicitly disabled. |
 | `synthetic_prefixes` | `Vec<String>` | `["qa-", "verify-", "test-"]` | Required prefixes for credential-like env vars, headers, `basic`, and `hmac` secrets. |
+| `synthetic_literals` | `Vec<String>` | `["local", "test"]` | Exact synthetic credential literals accepted alongside `synthetic_prefixes` (e.g. LocalStack's default `"test"`/`"local"` credentials). |
 | `flag_prefix` | `Option<String>` | `None` | If set (e.g. `"VERIFY_"`), `requires.flags` must start with this prefix and `requires.env` must not. |
 | `allow` | `Vec<String>` | `[]` | Additional explicitly allowed env var names/prefixes. |
 | `deny` | `Vec<String>` | `[]` | Additional denied env var names/prefixes, merged with built-in protected defaults. |
@@ -245,7 +281,7 @@ explicitly relaxed:
 
 Each hook accepts either a shell command string or `{ command: String, cwd?: String, timeout_s?: u64, env?: BTreeMap<String, String> }`:
 
-- `prepare`: One-time worktree setup for a SHA (e.g. install dependencies, generate ORM client, reflink build cache).
+- `prepare`: One-time worktree setup for a SHA (e.g. install dependencies, generate ORM client, reflink build cache). Runs **without** `dead_proxy` by default so cold-cache installs succeed.
 - `build`: Build step for services (re-run on mutant worktrees).
 - `template`: Optional custom DB template builder; if omitted and `database.template` is set, Anabasis creates the clean template automatically via Postgres `CREATE DATABASE <template> TEMPLATE <db>` with SHA comment verification and unprivileged role grants.
 - `up`: Starts the requested services (`{{services}}` space-separated, `{{env_file}}` path to generated shell/dotenv file with validated `requires.env` + fake provider URLs).
@@ -262,6 +298,7 @@ Each hook accepts either a shell command string or `{ command: String, cwd?: Str
 | `forbidden_added_patterns` | `Vec<String>` | Built-in safe regexes | Regexes rejected on any `+` line added by the diff. |
 | `max_patch_bytes` | `usize` | `262144` (256 KiB) | Maximum patch size in bytes (`1..=1048576`). |
 | `verify_clean_worktree` | `bool` | `true` | Assert `git status --porcelain --untracked-files=all` is empty on the clean worktree before and after mutant runs. |
+| `copy_from_clean` | `Vec<String>` | `[]` | Clean relative paths (no `..`, no leading `/`, e.g. `["node_modules", "dist"]`) copied from the clean worktree into the mutant worktree via CoW reflink (`cp -a --reflink=auto` on Linux, cross-platform recursive fallback elsewhere) when present and not touched by the patch. |
 
 Built-in default `forbidden_added_patterns`:
 `\bimport\b`, `\brequire\s*\(`, `process\.env`, `://`, `child_process`,
@@ -350,41 +387,46 @@ personas:
     service: public-api
     auth:
       type: http_login
-      path: /v1/auth/login
+      path: /account/connect
+      expect_status: 201
       credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.lojistaA.email}}", password: "{{fixtures.lojistaA.password}}" }
+      body: { identifier: "{{fixtures.publicApi.lojistaA.email}}", password: "{{fixtures.publicApi.lojistaA.password}}" }
       token_path: accessToken
   merchantB:
     service: public-api
     auth:
       type: http_login
-      path: /v1/auth/login
+      path: /account/connect
+      expect_status: 201
       credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.lojistaB.email}}", password: "{{fixtures.lojistaB.password}}" }
+      body: { identifier: "{{fixtures.publicApi.lojistaB.email}}", password: "{{fixtures.publicApi.lojistaB.password}}" }
       token_path: accessToken
   admin:
     service: backoffice-api
     auth:
       type: http_login
-      path: /v1/auth/login
+      path: /collaborator/connect
+      expect_status: 201
       credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.admin.email}}", password: "{{fixtures.admin.password}}" }
+      body: { email: "{{fixtures.backoffice.admin.email}}", password: "{{fixtures.backoffice.admin.password}}" }
       token_path: accessToken
   approver:
     service: backoffice-api
     auth:
       type: http_login
-      path: /v1/auth/login
+      path: /collaborator/connect
+      expect_status: 201
       credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.aprovador.email}}", password: "{{fixtures.aprovador.password}}" }
+      body: { email: "{{fixtures.backoffice.aprovador.email}}", password: "{{fixtures.backoffice.aprovador.password}}" }
       token_path: accessToken
   noPermission:
     service: backoffice-api
     auth:
       type: http_login
-      path: /v1/auth/login
+      path: /collaborator/connect
+      expect_status: 201
       credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.semPermissao.email}}", password: "{{fixtures.semPermissao.password}}" }
+      body: { email: "{{fixtures.backoffice.semPermissao.email}}", password: "{{fixtures.backoffice.semPermissao.password}}" }
       token_path: accessToken
 
 env_guard:
@@ -431,6 +473,7 @@ lifecycle:
 mutant:
   allow_paths: ["apps/", "libs/"]
   deny_paths: ["libs/verify-cli/"]
+  copy_from_clean: ["node_modules", "dist"]
 
 formal:
   library_paths: ["formal"]
@@ -584,7 +627,7 @@ all evidence (including prior lines via final rewrite).
      before a barrier releases every request simultaneously.
    - `expect`:
      - `status`: `StatusExpect` (applies to every response)
-     - `counts`: `BTreeMap<u16, usize>` (every status accepted by `expect.status`; sum ≤ `requests.len()`)
+     - `counts`: `BTreeMap<u16, usize>` (accepts integer keys `201: 1` or numeric string keys `"201": 1` in `100..=599`; every status accepted by `expect.status`; sum ≤ `requests.len()`)
      - `body`: `Vec<Condition>` (applies to every response)
      - `responses`: `Vec<ResponseGroup>` — `{ status?, body (non-empty), count (1..=requests.len()), save (only when count == 1, no integrity) }`.
        Variables saved in an earlier group are available to subsequent groups in
@@ -641,10 +684,17 @@ all evidence (including prior lines via final rewrite).
 
 10. **`wait_until`**:
     - `timeout_s`: `1..=1200`, `interval_s`: `1..=timeout_s` (default `10`).
-    - `step`: nested `http`, `sql`, `log`, or `redis` step (inherits outer `role`).
+    - `step`: nested `http`, `sql`, `log`, `redis`, `dynamodb`, or `sqs` step (inherits outer `role`).
     - Retries until the inner step matches or `timeout_s` elapses; final attempt
       determines outcome.
     - `observe`: `Option<ObserveSpec>`.
+
+11. **`exec`** (v2.1):
+    - Executes a local command (`command` + optional `args`, `cwd`, `env`, `inherit_env`, `timeout_s`) with `env_clear()` and `dead_proxy`.
+    - Optional `parse_json: stdout | { file: <path> }` with `expect` (`exit_code`, `stdout_contains`, `stdout_not_contains`, `json` conditions including `gt`/`gte`/`lt`/`lte`), `save`, and `observe`.
+
+12. **`dynamodb` & `sqs`** (v2.1):
+    - Native SigV4 HTTP JSON-RPC calls against `aws.endpoint` (loopback-only by default) with automatic `aws.table_prefix` application, DynamoDB AttributeValue unmarshaling, `expect`, `save`, and `observe`.
 
 ---
 
@@ -761,9 +811,11 @@ anabasis validate [TARGET] [--no-formal]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>]
-anabasis suite <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal]
+anabasis suite <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
 anabasis replay <EVIDENCE_DIR>
 anabasis down [--slot <N>]
+anabasis doctor
+anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 ```
 
 - `init`: Creates a starter `anabasis.yaml` (Level 1 by default, or Level 2
@@ -802,7 +854,9 @@ anabasis down [--slot <N>]
   services (no `anabasis.yaml` required). Rejects path traversal / symlinks
   outside `<EVIDENCE_DIR>`.
 - `down`: Stops running services and fake providers and tears down idle slot
-  infrastructure (or a single `--slot N`).
+  infrastructure (or a single `--slot N`) plus managed Docker containers (`anabasis.managed=true`).
+- `doctor`: Read-only environment health check (config, git repo, Docker daemon/images/compose, loopback ports, services) emitting structured JSON (`0` healthy, `1` unhealthy, `3` invalid config).
+- `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using `action_map.yaml`. In `suite-uncovered` mode, uncovered witnesses containing actions absent from `action_map.actions` are recorded in `skipped` while remaining mappable actions continue synthesizing.
 
 ### 6.3 Exit Codes
 

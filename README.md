@@ -10,8 +10,9 @@ Given a project config (`anabasis.yaml`) and data-only YAML reproduction specs, 
 
 ## What v2 does
 
-- **Language-agnostic declarative E2E (`run`, `suite`):** Works against any backend (Python, Go, Rust, Node, Java, etc.) using pure YAML specs (`http`, `http_concurrent`, `sql`, `sql_write`, `redis`, `redis_write`, `compute`, `log`, `sleep`, `wait_until`) with strict `deny_unknown_fields` validation and single-exit secret redaction.
-- **TLA+ trace validation & model coverage (`formal:`):** Projects concrete HTTP, SQL, or Redis state into TLA+ observations (`"..."` partial records/functions supported), checks conformance directly in-process via `everystate::conform` (zero JVM), and aggregates **TLA+ action coverage** with minimal `Init -> ... -> UncoveredAction` witnesses across suites.
+- **Language-agnostic declarative E2E (`run`, `suite`):** Works against any backend (Python, Go, Rust, Node, Java, etc.) using pure YAML specs (`http`, `http_concurrent`, `sql`, `sql_write`, `redis`, `redis_write`, `exec`, `dynamodb`, `sqs`, `compute`, `log`, `sleep`, `wait_until`) with spec `tags`, `--tag` / `--list` filtering, strict `deny_unknown_fields` validation, and single-exit secret redaction.
+- **Isolated containers & LocalStack/AWS (`containers`, `compose`, `aws`):** Per-run or per-suite-worker (`scope: run | suite`) loopback-bound Docker containers and isolated Compose stacks with RAII `Drop` cleanup, plus zero-dependency native AWS SigV4 DynamoDB and SQS steps/probes.
+- **TLA+ trace validation, model coverage & synthesis (`formal:`, `synthesize`):** Projects concrete HTTP, SQL, Redis, Exec, DynamoDB, or SQS state into TLA+ observations (`"..."` partial records/functions supported), checks conformance directly in-process via `everystate::conform` (zero JVM), aggregates **TLA+ action coverage** with minimal `Init -> ... -> UncoveredAction` witnesses across suites, and synthesizes runnable YAML specs from counterexamples, target actions, or `suite.json` coverage gaps.
 - **Before/after regression proofs (`pair`):** Runs a spec 2× on `--before` and 2× on `--after` in isolated git worktrees to prove a bug fails before and passes after (`Valid`).
 - **Mutation testing with formal kills (`mutant`):** Validates a unified diff against strict `mutant` policies and runs 2× clean + 2× mutated — killing a mutant if it breaks **either** a concrete assertion **or** TLA+ conformance.
 - **Dual-track offline replay (`replay.html`, `replay.md`):** Generates a single CSP-locked HTML file showing synchronized concrete steps and formal TLA+ transitions (including inferred hidden steps and mismatch/invariant diagnostics), plus GitHub-safe Markdown (`<= 60,000` chars).
@@ -58,9 +59,11 @@ anabasis validate [TARGET] [--no-formal]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>]
-anabasis suite <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal]
+anabasis suite <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
 anabasis replay <EVIDENCE_DIR>
 anabasis down [--slot <N>]
+anabasis doctor
+anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 ```
 
 Global flags: `--config <PATH>` (`ANABASIS_CONFIG`), `--workdir <PATH>` (`ANABASIS_WORKDIR`), `--repo <PATH>` (`ANABASIS_REPO`), `--slots <N>` (`ANABASIS_SLOTS`).
@@ -76,7 +79,7 @@ Global flags: `--config <PATH>` (`ANABASIS_CONFIG`), `--workdir <PATH>` (`ANABAS
 
 ## GitHub Action
 
-Use `IsraelAraujo70/anabasis@v2.0.0` in CI to validate configs/models or run suites and automatically upload `replay.html` artifacts on failure:
+Use `IsraelAraujo70/anabasis@v2.1.0` in CI to validate configs/models or run suites and automatically upload `replay.html` artifacts on failure:
 
 ```yaml
 on: [pull_request, push]
@@ -88,12 +91,12 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: IsraelAraujo70/anabasis@v2.0.0
+      - uses: IsraelAraujo70/anabasis@v2.1.0
         with:
           command: validate
           working-directory: examples/python-wallet
           target: specs
-      - uses: IsraelAraujo70/anabasis@v2.0.0
+      - uses: IsraelAraujo70/anabasis@v2.1.0
         with:
           command: suite
           working-directory: examples/python-wallet
@@ -108,7 +111,7 @@ Outputs: `exit-code`, `outcome`, `report`, `out-dir`.
 ## Repository Layout
 
 ```text
-crates/anabasis        v2 CLI and library (config, spec, runner, lifecycle, formal, pair, mutant, suite, replay)
+crates/anabasis        v2 CLI and library (config, spec, runner, lifecycle, containers, aws, formal, synthesize, pair, mutant, suite, replay)
 crates/everystate      vendored TLA+ model checker & trace conformance engine (`anabasis-everystate`)
 examples/python-wallet runnable Level 1 Python 3 stdlib API + WalletLedger.tla + specs
 examples/moneria-api   Level 2 reference anabasis.yaml template

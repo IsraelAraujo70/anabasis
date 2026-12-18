@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,11 +20,14 @@ use serde_json::Value;
 
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::config::ProjectConfig;
+use crate::containers::{self, RunningContainers};
 use crate::formal::{
     self, FormalReport, FormalStatus, ModelCoverageReport, SuiteFormalRun, WitnessBudget,
     WitnessStatus,
 };
-use crate::lifecycle::{RunOnceOptions, Workbench, create_unique_dir, utc_timestamp};
+use crate::lifecycle::{
+    RunOnceOptions, SlotContext, SlotReservation, Workbench, create_unique_dir, utc_timestamp,
+};
 use crate::redact;
 use crate::replay;
 use crate::runner::{FORGED_IP_NOTICE, FormalSummary, Outcome, RunResult};
@@ -974,6 +977,28 @@ pub fn execute_queue<F>(
 where
     F: Fn(&LoadedSpec) -> Attempt + Sync,
 {
+    execute_queue_with_state(
+        specs,
+        parallel,
+        budget,
+        || (),
+        |_, loaded| run_attempt(loaded),
+    )
+}
+
+/// Like [`execute_queue`], giving each worker thread its own RAII state created once
+/// via `init_worker` and dropped when the worker exits (used for `scope: suite` containers).
+pub fn execute_queue_with_state<S, Init, F>(
+    specs: &[LoadedSpec],
+    parallel: usize,
+    budget: Option<Duration>,
+    init_worker: Init,
+    run_attempt: F,
+) -> Vec<SuiteItem>
+where
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &LoadedSpec) -> Attempt + Sync,
+{
     let suite_start = Instant::now();
     let queue: Mutex<VecDeque<usize>> = Mutex::new((0..specs.len()).collect());
     let results: Mutex<Vec<Option<SuiteItem>>> = Mutex::new(vec![None; specs.len()]);
@@ -982,6 +1007,7 @@ where
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let mut worker_state = init_worker();
                 loop {
                     let next_idx = {
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -995,9 +1021,9 @@ where
                     let t0 = Instant::now();
                     let mut attempts = Vec::new();
                     if budget.is_none_or(|limit| suite_start.elapsed() < limit) {
-                        attempts.push(run_attempt(loaded));
+                        attempts.push(run_attempt(&mut worker_state, loaded));
                         if attempts[0].outcome != Outcome::Pass {
-                            attempts.push(run_attempt(loaded));
+                            attempts.push(run_attempt(&mut worker_state, loaded));
                         }
                     }
 
@@ -1567,41 +1593,125 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
     let started = Instant::now();
     let sha_ref = resolved_sha.as_deref();
     let skip_formal = opts.skip_formal;
+    let use_suite_containers = containers::has_suite_scoped_containers(&workbench.config);
 
-    let mut items = execute_queue(&specs, usize::from(opts.parallel), budget, |loaded| {
-        let attempt_dir = match create_unique_dir(
-            &workbench.evidence_root(),
-            &format!("run-{}-{}", utc_timestamp(), loaded.id),
-        ) {
-            Ok(d) => d,
-            Err(err) => {
-                return Attempt::inconclusive(format!(
-                    "failed to create attempt evidence dir: {err:#}"
-                ));
+    // Per-worker RAII state for `scope: suite` containers.
+    // Field declaration order guarantees `suite_containers` drops (removing Docker containers)
+    // BEFORE `reservation` drops (releasing the slot lock).
+    struct SuiteWorkerState {
+        initialized: bool,
+        suite_containers: Option<RunningContainers>,
+        startup_err: Option<String>,
+        reservation: Option<Arc<SlotReservation>>,
+    }
+
+    impl SuiteWorkerState {
+        fn ensure_started(&mut self, workbench: &Workbench, sha_ref: Option<&str>) {
+            if self.initialized {
+                return;
             }
-        };
-
-        let spec_dir = loaded
-            .file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(dir);
-
-        match workbench.run_once(
-            &loaded.spec,
-            RunOnceOptions {
-                sha: sha_ref,
-                out_dir: Some(&attempt_dir),
-                spec_dir: Some(spec_dir),
-                skip_formal,
-                generate_replay: true,
-                ..RunOnceOptions::default()
-            },
-        ) {
-            Ok(result) => Attempt::from_run_result(result),
-            Err(err) => Attempt::inconclusive(format!("run failed to start: {err:#}")),
+            self.initialized = true;
+            if workbench.config.is_level2() || sha_ref.is_some() {
+                let sha = sha_ref.unwrap_or("");
+                match workbench.reserve_slots(&[sha]) {
+                    Ok(mut reserved) => {
+                        if let Some(res) = reserved.pop() {
+                            match RunningContainers::start_suite_containers(
+                                &workbench.config,
+                                &res.context,
+                            ) {
+                                Ok(running) => {
+                                    self.suite_containers = Some(running);
+                                    self.reservation = Some(res);
+                                }
+                                Err(err) => {
+                                    self.startup_err = Some(format!("{err:#}"));
+                                }
+                            }
+                        } else {
+                            self.startup_err =
+                                Some("failed to reserve slot for suite containers".to_string());
+                        }
+                    }
+                    Err(err) => {
+                        self.startup_err = Some(format!("{err:#}"));
+                    }
+                }
+            } else {
+                match SlotContext::new(
+                    &workbench.config,
+                    0,
+                    "",
+                    workbench.workdir.clone(),
+                    workbench.config_dir.clone(),
+                )
+                .and_then(|ctx| RunningContainers::start_suite_containers(&workbench.config, &ctx))
+                {
+                    Ok(running) => {
+                        self.suite_containers = Some(running);
+                    }
+                    Err(err) => {
+                        self.startup_err = Some(format!("{err:#}"));
+                    }
+                }
+            }
         }
-    });
+    }
+
+    let mut items = execute_queue_with_state(
+        &specs,
+        usize::from(opts.parallel),
+        budget,
+        || SuiteWorkerState {
+            initialized: false,
+            suite_containers: None,
+            startup_err: None,
+            reservation: None,
+        },
+        |state, loaded| {
+            if use_suite_containers {
+                state.ensure_started(workbench, sha_ref);
+                if let Some(err) = &state.startup_err {
+                    return Attempt::inconclusive(format!("suite containers startup: {err}"));
+                }
+            }
+
+            let attempt_dir = match create_unique_dir(
+                &workbench.evidence_root(),
+                &format!("run-{}-{}", utc_timestamp(), loaded.id),
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    return Attempt::inconclusive(format!(
+                        "failed to create attempt evidence dir: {err:#}"
+                    ));
+                }
+            };
+
+            let spec_dir = loaded
+                .file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(dir);
+
+            match workbench.run_once(
+                &loaded.spec,
+                RunOnceOptions {
+                    sha: sha_ref,
+                    reservation: state.reservation.as_deref(),
+                    reused_containers: state.suite_containers.as_ref(),
+                    out_dir: Some(&attempt_dir),
+                    spec_dir: Some(spec_dir),
+                    skip_formal,
+                    generate_replay: true,
+                    ..RunOnceOptions::default()
+                },
+            ) {
+                Ok(result) => Attempt::from_run_result(result),
+                Err(err) => Attempt::inconclusive(format!("run failed to start: {err:#}")),
+            }
+        },
+    );
 
     collect_failed_replays(&out_dir, &mut items);
 
@@ -2636,5 +2746,86 @@ steps:
         collect_failed_replays(out2.path(), &mut items2);
         assert_eq!(items2[0].replay, None);
         assert!(!dest_escape.path().join("dest-escape.html").exists());
+    }
+
+    #[test]
+    fn execute_queue_with_state_initializes_reuses_and_drops_per_worker_state() {
+        let created = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let reused_runs = Arc::new(AtomicUsize::new(0));
+
+        struct WorkerGuard {
+            runs: usize,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let specs: Vec<LoadedSpec> = (1..=3)
+            .map(|i| {
+                let id = format!("spec-{i}");
+                let spec = ReproductionSpec::parse_str(&format!(
+                    r#"
+id: {id}
+title: Spec {i}
+source: test
+steps:
+  - type: http
+    name: check
+    service: api
+    method: GET
+    path: /ok
+    expect:
+      status: 200
+"#
+                ))
+                .unwrap();
+                LoadedSpec {
+                    id,
+                    file: PathBuf::from(format!("spec-{i}.yaml")),
+                    spec,
+                }
+            })
+            .collect();
+
+        let created_ref = Arc::clone(&created);
+        let dropped_ref = Arc::clone(&dropped);
+        let reused_ref = Arc::clone(&reused_runs);
+        let items = execute_queue_with_state(
+            &specs,
+            1,
+            None,
+            || {
+                created_ref.fetch_add(1, Ordering::SeqCst);
+                WorkerGuard {
+                    runs: 0,
+                    dropped: Arc::clone(&dropped_ref),
+                }
+            },
+            |state, loaded| {
+                state.runs += 1;
+                if state.runs > 1 {
+                    reused_ref.fetch_add(1, Ordering::SeqCst);
+                }
+                Attempt {
+                    outcome: Outcome::Pass,
+                    summary: format!("ok {}", loaded.id),
+                    evidence_dir: None,
+                    steps_file: None,
+                    replay_html: None,
+                    formal: None,
+                    formal_report: None,
+                }
+            },
+        );
+
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| i.status == SuiteStatus::Pass));
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(reused_runs.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 }

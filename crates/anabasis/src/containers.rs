@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::Digest;
 
-use crate::config::{ComposeConfig, ContainerConfig, HookSpec, ProjectConfig};
+use crate::config::{ComposeConfig, ContainerConfig, ContainerScope, HookSpec, ProjectConfig};
 use crate::env_guard;
 use crate::lifecycle::{SlotContext, run_command_with_timeout};
 use crate::provider;
@@ -246,6 +246,7 @@ fn sanitize_container_name(raw: &str) -> String {
         .collect()
 }
 
+#[derive(Debug)]
 struct ActiveCompose {
     compose: ComposeConfig,
     file_path: PathBuf,
@@ -253,26 +254,73 @@ struct ActiveCompose {
     cwd: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+struct StartedContainer {
+    name: String,
+    id: String,
+    primary_port: Option<u16>,
+}
+
+/// Returns `true` if any configured container uses `scope: suite`.
+pub fn has_suite_scoped_containers(config: &ProjectConfig) -> bool {
+    config
+        .containers
+        .values()
+        .any(|c| c.scope == ContainerScope::Suite)
+}
+
 /// RAII guard owning only the Docker containers and/or isolated Compose project started
-/// by a single execution.
+/// by a single execution (or suite worker).
 ///
-/// Dropping this guard force-removes only `container_ids` created in this run (and tears
+/// Dropping this guard force-removes only `containers` created in this run/worker (and tears
 /// down only this run's isolated Compose project), never touching any external container.
+#[derive(Debug)]
 pub struct RunningContainers {
-    container_ids: Vec<String>,
+    containers: Vec<StartedContainer>,
     compose: Option<ActiveCompose>,
 }
 
 impl RunningContainers {
     pub fn empty() -> Self {
         Self {
-            container_ids: Vec::new(),
+            containers: Vec::new(),
             compose: None,
         }
     }
 
-    pub fn container_ids(&self) -> &[String] {
-        &self.container_ids
+    pub fn container_ids(&self) -> Vec<String> {
+        self.containers.iter().map(|c| c.id.clone()).collect()
+    }
+
+    /// Returns the running container ID for `name` if owned by this guard.
+    pub fn container_id(&self, name: &str) -> Option<&str> {
+        self.containers
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.id.as_str())
+    }
+
+    /// Starts only `scope: suite` containers once per suite worker/slot, waiting for
+    /// readiness (HTTP healthcheck or loopback TCP) without running per-spec `setup`
+    /// hooks yet. Each spec execution subsequently verifies health and runs `setup`
+    /// with its own fresh `{{random_uuid}}` via [`Self::start_for_run`].
+    pub fn start_suite_containers(config: &ProjectConfig, ctx: &SlotContext) -> Result<Self> {
+        let mut guard = Self::empty();
+        if !has_suite_scoped_containers(config) {
+            return Ok(guard);
+        }
+
+        let empty = BTreeMap::new();
+        for (name, ccfg) in &config.containers {
+            if ccfg.scope != ContainerScope::Suite {
+                continue;
+            }
+            let rendered_env = render_container_env(name, ccfg, ctx, &empty)?;
+            let started = launch_and_wait_container(name, ccfg, ctx, &rendered_env)?;
+            guard.containers.push(started);
+        }
+
+        Ok(guard)
     }
 
     /// Starts configured `compose` (if any) and every declared container in `config.containers`,
@@ -280,6 +328,18 @@ impl RunningContainers {
     /// hooks. Any failure mid-startup drops the partially populated guard and cleans up all
     /// containers already started.
     pub fn start_all(config: &ProjectConfig, ctx: &SlotContext, config_dir: &Path) -> Result<Self> {
+        Self::start_for_run(config, ctx, config_dir, None)
+    }
+
+    /// Starts per-run containers (and `compose`), reusing any already-started `scope: suite`
+    /// containers provided in `reused_suite`. Reused containers are health-checked and their
+    /// `setup` hooks are re-executed with this run's fresh `SlotContext` (`{{random_uuid}}`).
+    pub fn start_for_run(
+        config: &ProjectConfig,
+        ctx: &SlotContext,
+        config_dir: &Path,
+        reused_suite: Option<&RunningContainers>,
+    ) -> Result<Self> {
         let mut guard = Self::empty();
         if config.compose.is_none() && config.containers.is_empty() {
             return Ok(guard);
@@ -331,80 +391,25 @@ impl RunningContainers {
             }
         }
 
-        // 2. Managed per-container `docker run` instances.
+        // 2. Managed per-container `docker run` instances (or reused `scope: suite` instances).
         let empty = BTreeMap::new();
         for (name, ccfg) in &config.containers {
-            let mut rendered_env = BTreeMap::new();
-            for (ek, ev) in &ccfg.env {
-                let rendered = ctx
-                    .render_template(ev, "", &empty)
-                    .with_context(|| format!("containers.{name}.env.{ek}"))?;
-                rendered_env.insert(ek.clone(), rendered);
-            }
+            let rendered_env = render_container_env(name, ccfg, ctx, &empty)?;
 
-            let plan = build_docker_run_args(
-                name,
-                ccfg,
-                ctx.slot,
-                &ctx.run_id,
-                ctx.offset,
-                &rendered_env,
-            )?;
-
-            if let Some(p) = plan.primary_port
-                && provider::is_port_busy(p)
+            if ccfg.scope == ContainerScope::Suite
+                && let Some(reused) = reused_suite
+                && let Some(existing) = reused.containers.iter().find(|c| c.name == *name)
             {
-                bail!(
-                    "container '{name}' loopback port 127.0.0.1:{p} is already in use before start"
-                );
-            }
-            for (pname, &p) in &plan.extra_ports {
-                if provider::is_port_busy(p) {
-                    bail!(
-                        "container '{name}' loopback port '{pname}' (127.0.0.1:{p}) is already in use before start"
-                    );
+                verify_reused_container_healthy(existing, ccfg)?;
+                if let Some(setup_hook) = &ccfg.setup {
+                    run_container_setup(name, setup_hook, config, ctx, base_dir, &rendered_env)?;
                 }
+                continue;
             }
 
-            let out = Command::new("docker")
-                .args(&plan.args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .with_context(|| {
-                    format!("failed to execute 'docker run' for container '{name}' (is Docker installed?)")
-                })?;
-
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                bail!(
-                    "container '{name}' docker run failed ({}): {}",
-                    out.status,
-                    redact::text(&redact::marked(stderr.trim(), SETUP_OUTPUT_CAP), &[])
-                );
-            }
-
-            let container_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if container_id.is_empty() {
-                bail!("container '{name}': docker run succeeded but returned empty container ID");
-            }
-            // Record immediately so Drop always removes this container if readiness/setup fails.
-            guard.container_ids.push(container_id);
-
-            if let Some(hc) = &ccfg.healthcheck {
-                let port = plan.primary_port.ok_or_else(|| {
-                    anyhow!("container '{name}': healthcheck requires port to be configured")
-                })?;
-                let base_url = format!("http://127.0.0.1:{port}");
-                runner::wait_for_healthcheck(&base_url, hc, None)
-                    .with_context(|| format!("container '{name}' healthcheck"))?;
-            } else if ccfg.tcp_ready
-                && let Some(port) = plan.primary_port
-            {
-                wait_for_loopback_tcp(port, DEFAULT_CONTAINER_TCP_TIMEOUT)
-                    .with_context(|| format!("container '{name}' TCP readiness"))?;
-            }
+            let started = launch_and_wait_container(name, ccfg, ctx, &rendered_env)?;
+            // Record immediately so Drop always removes this container if setup fails.
+            guard.containers.push(started);
 
             if let Some(setup_hook) = &ccfg.setup {
                 run_container_setup(name, setup_hook, config, ctx, base_dir, &rendered_env)?;
@@ -415,9 +420,143 @@ impl RunningContainers {
     }
 }
 
+fn render_container_env(
+    name: &str,
+    ccfg: &ContainerConfig,
+    ctx: &SlotContext,
+    empty: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut rendered_env = BTreeMap::new();
+    for (ek, ev) in &ccfg.env {
+        let rendered = ctx
+            .render_template(ev, "", empty)
+            .with_context(|| format!("containers.{name}.env.{ek}"))?;
+        rendered_env.insert(ek.clone(), rendered);
+    }
+    Ok(rendered_env)
+}
+
+fn launch_and_wait_container(
+    name: &str,
+    ccfg: &ContainerConfig,
+    ctx: &SlotContext,
+    rendered_env: &BTreeMap<String, String>,
+) -> Result<StartedContainer> {
+    let plan = build_docker_run_args(name, ccfg, ctx.slot, &ctx.run_id, ctx.offset, rendered_env)?;
+
+    if let Some(p) = plan.primary_port
+        && provider::is_port_busy(p)
+    {
+        bail!("container '{name}' loopback port 127.0.0.1:{p} is already in use before start");
+    }
+    for (pname, &p) in &plan.extra_ports {
+        if provider::is_port_busy(p) {
+            bail!(
+                "container '{name}' loopback port '{pname}' (127.0.0.1:{p}) is already in use before start"
+            );
+        }
+    }
+
+    let out = Command::new("docker")
+        .args(&plan.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| {
+            format!("failed to execute 'docker run' for container '{name}' (is Docker installed?)")
+        })?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "container '{name}' docker run failed ({}): {}",
+            out.status,
+            redact::text(&redact::marked(stderr.trim(), SETUP_OUTPUT_CAP), &[])
+        );
+    }
+
+    let container_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if container_id.is_empty() {
+        bail!("container '{name}': docker run succeeded but returned empty container ID");
+    }
+
+    let started = StartedContainer {
+        name: name.to_string(),
+        id: container_id.clone(),
+        primary_port: plan.primary_port,
+    };
+
+    // Ensure container is cleaned up immediately if readiness wait fails before ownership transfers.
+    let wait_res = wait_container_ready(name, ccfg, plan.primary_port);
+    if let Err(err) = wait_res {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &container_id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return Err(err);
+    }
+
+    Ok(started)
+}
+
+fn wait_container_ready(
+    name: &str,
+    ccfg: &ContainerConfig,
+    primary_port: Option<u16>,
+) -> Result<()> {
+    if let Some(hc) = &ccfg.healthcheck {
+        let port = primary_port.ok_or_else(|| {
+            anyhow!("container '{name}': healthcheck requires port to be configured")
+        })?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        runner::wait_for_healthcheck(&base_url, hc, None)
+            .with_context(|| format!("container '{name}' healthcheck"))?;
+    } else if ccfg.tcp_ready
+        && let Some(port) = primary_port
+    {
+        wait_for_loopback_tcp(port, DEFAULT_CONTAINER_TCP_TIMEOUT)
+            .with_context(|| format!("container '{name}' TCP readiness"))?;
+    }
+    Ok(())
+}
+
+fn verify_reused_container_healthy(
+    started: &StartedContainer,
+    ccfg: &ContainerConfig,
+) -> Result<()> {
+    if ccfg.healthcheck.is_some() || (ccfg.tcp_ready && started.primary_port.is_some()) {
+        return wait_container_ready(&started.name, ccfg, started.primary_port)
+            .with_context(|| format!("reused suite container '{}' is unhealthy", started.name));
+    }
+    let out = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", &started.id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to inspect reused suite container '{}'",
+                started.name
+            )
+        })?;
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
+        bail!(
+            "reused suite container '{}' ({}) is not running",
+            started.name,
+            started.id
+        );
+    }
+    Ok(())
+}
+
 impl Drop for RunningContainers {
     fn drop(&mut self) {
-        for id in self.container_ids.iter().rev() {
+        for container in self.containers.iter().rev() {
+            let id = &container.id;
             let status = Command::new("docker")
                 .args(["rm", "-f", id])
                 .stdin(Stdio::null())
@@ -434,7 +573,7 @@ impl Drop for RunningContainers {
                 );
             }
         }
-        self.container_ids.clear();
+        self.containers.clear();
 
         if let Some(active) = self.compose.take() {
             let down_args =
@@ -448,6 +587,44 @@ impl Drop for RunningContainers {
                 .status();
         }
     }
+}
+
+fn build_container_setup_command(
+    command_str: &str,
+    cwd: &Path,
+    config: &ProjectConfig,
+    ctx: &SlotContext,
+    container_env: &BTreeMap<String, String>,
+    hook_env: &BTreeMap<String, String>,
+) -> Command {
+    let dead_proxy = env_guard::dead_proxy_env(&config.env_guard);
+    let mut cmd = runner::build_shell_command(command_str, true);
+    cmd.current_dir(cwd).env_clear();
+
+    // Inherit only minimal OS environment (same baseline as `Step::Exec`) so parent
+    // credentials such as `AWS_PROFILE` / `AWS_SESSION_TOKEN` never leak into setup hooks.
+    for key in crate::spec::default_exec_inherit_env() {
+        if let Ok(val) = std::env::var(&key) {
+            cmd.env(key, val);
+        }
+    }
+    #[cfg(windows)]
+    for win_key in ["SystemRoot", "COMSPEC"] {
+        if let Ok(val) = std::env::var(win_key) {
+            cmd.env(win_key, val);
+        }
+    }
+
+    cmd.envs(container_env)
+        .env("ANABASIS_SLOT", ctx.slot.to_string())
+        .env("ANABASIS_RUN_ID", &ctx.run_id)
+        .env("ANABASIS_RANDOM_UUID", &ctx.random_uuid)
+        .envs(hook_env)
+        .envs(&dead_proxy)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
 }
 
 fn run_container_setup(
@@ -491,24 +668,8 @@ fn run_container_setup(
         }
     };
 
-    let dead_proxy = env_guard::dead_proxy_env(&config.env_guard);
-    let mut cmd = runner::build_shell_command(&command_str, true);
-    cmd.current_dir(&cwd);
-    for (k, _) in std::env::vars() {
-        let lower = k.to_ascii_lowercase();
-        if lower.ends_with("_proxy") || lower == "proxy" {
-            cmd.env_remove(&k);
-        }
-    }
-    cmd.envs(container_env)
-        .env("ANABASIS_SLOT", ctx.slot.to_string())
-        .env("ANABASIS_RUN_ID", &ctx.run_id)
-        .env("ANABASIS_RANDOM_UUID", &ctx.random_uuid)
-        .envs(&hook_env)
-        .envs(&dead_proxy)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let cmd =
+        build_container_setup_command(&command_str, &cwd, config, ctx, container_env, &hook_env);
 
     let output = run_command_with_timeout(cmd, timeout)
         .with_context(|| format!("failed to run containers.{name}.setup"))?;
@@ -705,6 +866,7 @@ mod tests {
             ports: extra,
             env: BTreeMap::new(),
             pull: PullPolicy::Never,
+            scope: ContainerScope::Run,
             healthcheck: None,
             tcp_ready: true,
             setup: None,
@@ -883,5 +1045,143 @@ slots:
                 "-v"
             ]
         );
+    }
+
+    #[test]
+    fn parses_container_scope_default_run_and_suite_and_rejects_invalid() {
+        let cfg = ProjectConfig::parse_str(
+            r#"
+version: 2
+containers:
+  ephemeral:
+    image: localstack/localstack:3.8.1
+    port: 4566
+  shared:
+    image: localstack/localstack:3.8.1
+    port: 4567
+    scope: suite
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.containers["ephemeral"].scope, ContainerScope::Run);
+        assert_eq!(cfg.containers["shared"].scope, ContainerScope::Suite);
+        assert!(has_suite_scoped_containers(&cfg));
+
+        let run_only = ProjectConfig::parse_str(
+            r#"
+version: 2
+containers:
+  ephemeral:
+    image: localstack/localstack:3.8.1
+    port: 4566
+"#,
+        )
+        .unwrap();
+        assert!(!has_suite_scoped_containers(&run_only));
+
+        assert!(
+            ProjectConfig::parse_str(
+                r#"
+version: 2
+containers:
+  bad:
+    image: localstack/localstack:3.8.1
+    scope: global
+"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn container_setup_uses_env_clear_and_blocks_parent_env_leakage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cfg = ProjectConfig::parse_str(
+            r#"
+version: 2
+containers:
+  localstack:
+    image: localstack/localstack:3.8.1
+    port: 4566
+    env:
+      CONTAINER_ONLY: "from-container"
+env_guard:
+  dead_proxy: http://127.0.0.1:9
+"#,
+        )
+        .unwrap();
+        let ctx = SlotContext::new(&cfg, 0, "", root.join(".anabasis"), root.clone()).unwrap();
+        let container_env = BTreeMap::from([("CONTAINER_ONLY".into(), "from-container".into())]);
+        let hook_env = BTreeMap::from([("SETUP_ONLY".into(), "from-setup".into())]);
+
+        let cmd =
+            build_container_setup_command("echo ok", &root, &cfg, &ctx, &container_env, &hook_env);
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        // Cargo always sets CARGO_PKG_NAME in test processes; env_clear() must not inherit it.
+        assert!(std::env::var("CARGO_PKG_NAME").is_ok());
+        assert!(!envs.contains_key("CARGO_PKG_NAME"));
+        assert!(!envs.contains_key("AWS_PROFILE"));
+        assert!(!envs.contains_key("AWS_SESSION_TOKEN"));
+
+        // Minimal inherited env + container.env + setup.env + slot metadata + dead_proxy exist.
+        assert!(envs.contains_key("PATH"));
+        assert_eq!(
+            envs.get("CONTAINER_ONLY").and_then(|v| v.as_deref()),
+            Some("from-container")
+        );
+        assert_eq!(
+            envs.get("SETUP_ONLY").and_then(|v| v.as_deref()),
+            Some("from-setup")
+        );
+        assert_eq!(
+            envs.get("ANABASIS_RANDOM_UUID").and_then(|v| v.as_deref()),
+            Some(ctx.random_uuid.as_str())
+        );
+        assert_eq!(
+            envs.get("HTTP_PROXY").and_then(|v| v.as_deref()),
+            Some("http://127.0.0.1:9")
+        );
+
+        // Also execute a real setup hook and verify the child process does not see CARGO_PKG_NAME.
+        let dump_file = root.join("setup-env.txt");
+        let dump_path = dump_file.to_string_lossy().replace('\\', "/");
+        #[cfg(unix)]
+        let script = format!(
+            "printf 'CARGO=%s|CONT=%s|SETUP=%s|UUID=%s|PROXY=%s\\n' \"${{CARGO_PKG_NAME:-}}\" \"$CONTAINER_ONLY\" \"$SETUP_ONLY\" \"$ANABASIS_RANDOM_UUID\" \"$HTTP_PROXY\" > \"{dump_path}\""
+        );
+        #[cfg(windows)]
+        let script = format!(
+            "echo CARGO=%CARGO_PKG_NAME%^|CONT=%CONTAINER_ONLY%^|SETUP=%SETUP_ONLY%^|UUID=%ANABASIS_RANDOM_UUID%^|PROXY=%HTTP_PROXY%> \"{dump_path}\""
+        );
+        let hook = HookSpec::Detailed(crate::config::HookDetail {
+            command: script,
+            cwd: None,
+            timeout_s: Some(15),
+            env: hook_env,
+        });
+        run_container_setup("localstack", &hook, &cfg, &ctx, &root, &container_env).unwrap();
+
+        let dumped = std::fs::read_to_string(&dump_file).unwrap();
+        assert!(
+            dumped.contains("CARGO=|"),
+            "parent CARGO_PKG_NAME leaked into setup hook: {dumped}"
+        );
+        assert!(dumped.contains("CONT=from-container"), "{dumped}");
+        assert!(dumped.contains("SETUP=from-setup"), "{dumped}");
+        assert!(
+            dumped.contains(&format!("UUID={}", ctx.random_uuid)),
+            "{dumped}"
+        );
+        assert!(dumped.contains("PROXY=http://127.0.0.1:9"), "{dumped}");
     }
 }
