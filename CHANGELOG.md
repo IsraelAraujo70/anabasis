@@ -9,6 +9,42 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+## 2.2.0 - 2026-12-18
+
+### Anabasis v2.2: Chaos Proxy & Virtual Clock, Model-Guided Concurrency Fuzzer (`explore`), Formal Mutation Score (`mutant-suite`), Proof-Carrying PR Bundles (`pr-proof`), Native MCP Server & Agent Onboarding (`setup`), and `observe_defaults`
+
+**Added**
+
+- **Built-in HTTP Chaos Proxy & Virtual Clock (`chaos/`, `runner/chaos_clock.rs`, #245):**
+  - Loopback-only (`127.0.0.1`) HTTP/1.1 chaos/mock providers (`chaos_providers:` in `anabasis.yaml` and `requires.chaos_providers`) with zero external scripts, RAII `Drop` cleanup, programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), loopback webhook callbacks (`{{request.body.<path>}}`, `{{call_index}}`), and `type: chaos` steps (`set_fault`, `reset`, `deliver`, `flush`, `inspect`).
+  - Deterministic virtual clock support (`clock:` config for `http` or atomic `file` targets) and `type: clock` steps (`advance`, `set`, `reset`).
+- **Model-Guided Concurrency Fuzzer with Auto-Shrinking (`anabasis explore`, `explore/`, #248):**
+  - Drives coverage-guided sequential and concurrent (`http_concurrent`, commuting & competing bursts) traces directly from TLA+ `.tla`/`.cfg` models via `everystate` using a deterministic SplitMix64 PRNG (`--seed`, `--iterations`, `--max-depth`, `--concurrency`, `--max-bugs`, `--shrink-budget`).
+  - Automatically shrinks any real failure (`FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure) via model-grounded delta debugging down to minimal `repro-<n>.yaml` specs plus dual-track `repro-<n>-replay.{html,md}`, `explore.json`, and `explore.md`.
+- **Formal Mutation Score (`anabasis mutant-suite`, `mutant_suite/`, #244):**
+  - Evaluates a directory of `*.diff` mutant patches against a spec or spec directory (preserving U1–U5 safety guarantees and total pre-validation before touching any slot), separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`, `Flaky`, `Inconclusive`, `NotRun`).
+  - Computes `combined_score_pct`, `concrete_score_pct`, and `formal_score_pct`, enforces `--min-formal-score` / `--min-score` gates, and writes redacted `mutant_suite.json` and `mutant_suite.md`.
+- **Tamper-Evident Proof-Carrying PR Bundles (`anabasis pr-proof`, `pr_proof/`, #246, #249):**
+  - Compiles `suite.json` (plus optional `--baseline-suite` per-model TLA+ coverage deltas and `--no-formal-regression` gate), `pair.json`, `mutant.json`, `mutant_suite.json`, and `explore.json` into SHA-256 signed `pr-proof.json` (with `manifest` and canonical `bundle_sha256`) and GitHub-safe `pr-proof.md` (`<= 60,000` chars).
+  - Runs an automatic secret-leak redaction audit (JWTs, PEM private keys, Authorization Bearer tokens) and supports independent verification via `anabasis pr-proof --verify <PATH>`.
+- **Native MCP Server & Instant Agent Onboarding (`anabasis mcp`, `anabasis setup`, `mcp.rs`, `setup.rs`, #249):**
+  - Pure-Rust stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) supporting newline-delimited and LSP `Content-Length` framing and exposing 12 in-process redacted `anabasis_*` tools (`anabasis_doctor`, `anabasis_validate`, `anabasis_setup`, `anabasis_run`, `anabasis_suite`, `anabasis_pair`, `anabasis_mutant`, `anabasis_mutant_suite`, `anabasis_synthesize`, `anabasis_explore`, `anabasis_pr_proof`, `anabasis_down`).
+  - `anabasis setup [--agents auto|agents|claude|both|none] [--mcp]` auto-detects project stacks, generates tailored `anabasis.yaml` + starter spec, updates `.gitignore`, installs the embedded `SKILL.md` into `.agents/skills/anabasis/` and/or `.claude/skills/anabasis/`, and merges `.mcp.json`.
+- **Reusable `formal.observe_defaults` State Projection (`spec/formal.rs`, `formal/`, `synthesize/`, `explore/`, #250):**
+  - Eliminates repetitive `probes:` and `state:` boilerplate across `formal.initial` and `steps[*].observe` via recursive field-level merging and compaction in `synthesize` and `explore`.
+- **`examples/python-wallet/` Concurrency-Race Showcase & GitHub Action v2.2:**
+  - Added opt-in `--buggy-race` (`WALLET_BUGGY_RACE=1`) TOCTOU double-debit race mode to `examples/python-wallet/server.py`, plus `action-map.yaml` (using `formal.observe_defaults`) and `anabasis-buggy.yaml` so `anabasis explore` discovers and auto-shrinks the concurrency violation in seconds.
+  - Extended `action.yml`, `.github/workflows/action.yml`, and `.github/workflows/ci.yml` to support and verify `pr-proof`, `explore`, `mutant-suite`, and `doctor` (writing Markdown summaries to `$GITHUB_STEP_SUMMARY` and uploading proof/explore artifacts).
+
+**Changed**
+
+- **Module Architecture Refactoring (#251, #252):** Split the 10 largest modules (`spec`, `runner`, `lifecycle`, `formal`, `chaos`, `suite`, `synthesize`, `explore`, `mutant_suite`, `pr_proof`) into focused, cohesive submodules with zero behavioral regressions.
+- **Documentation & Cleanup (#247):** Removed legacy v0/v1 docs from `docs/` (archived on `legacy/v1` / `v1.2.0`), updated `docs/v2-contract.md`, `README.md`, `crates/anabasis/README.md`, and `npm/README.md` for v2.2, and bumped workspace/crate/npm packages to `2.2.0`.
+
+**Fixed**
+
+- **Test Stability (`mutant_suite_e2e`):** Hardened `down.mjs` / `up.mjs` hooks to wait for full server PID termination before reusing ports, increased healthcheck timeout margin, and moved test ports outside Linux's ephemeral port range (`24100` / `24600`) to eliminate transient timing flakes under parallel test load.
+
 ## 2.1.0 - 2026-12-18
 
 ### Anabasis v2.1: TLA+ Synthesis, Isolated Containers, Exec/DynamoDB/SQS, Tags, Doctor & Real-World Hardening

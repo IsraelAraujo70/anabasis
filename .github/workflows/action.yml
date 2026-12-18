@@ -108,3 +108,95 @@ jobs:
           test -f "$OUT_DIR/replay.html"
           test -f "$OUT_DIR/replay.md"
           test -f "$OUT_DIR/formal.json"
+
+      - id: doctor
+        name: Action doctor on examples/python-wallet
+        uses: ./
+        with:
+          command: doctor
+          working-directory: examples/python-wallet
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'false'
+
+      - name: Assert doctor outputs
+        env:
+          EXIT_CODE: ${{ steps.doctor.outputs.exit-code }}
+          OUTCOME: ${{ steps.doctor.outputs.outcome }}
+          REPORT: ${{ steps.doctor.outputs.report }}
+        run: |
+          [ "$EXIT_CODE" = "0" ] || { echo "expected exit-code 0, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "healthy" ] || { echo "expected outcome healthy, got $OUTCOME" >&2; exit 1; }
+          test -s "$REPORT"
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!r.healthy) process.exit(1);' "$REPORT"
+
+      - id: pr_proof
+        name: Action pr-proof build on suite.json
+        uses: ./
+        with:
+          command: pr-proof
+          working-directory: examples/python-wallet
+          args: --suite ${{ steps.suite.outputs.out-dir }}/suite.json
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'true'
+          artifact-name: python-wallet-pr-proof
+
+      - name: Assert pr-proof outputs
+        env:
+          EXIT_CODE: ${{ steps.pr_proof.outputs.exit-code }}
+          OUTCOME: ${{ steps.pr_proof.outputs.outcome }}
+          REPORT: ${{ steps.pr_proof.outputs.report }}
+          OUT_DIR: ${{ steps.pr_proof.outputs.out-dir }}
+        run: |
+          [ "$EXIT_CODE" = "0" ] || { echo "expected exit-code 0, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "verified" ] || { echo "expected outcome verified, got $OUTCOME" >&2; exit 1; }
+          test -f "$OUT_DIR/pr-proof.json"
+          test -f "$OUT_DIR/pr-proof.md"
+          test -f "$REPORT"
+          node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (p.overall_status !== "verified" || !p.bundle_sha256) process.exit(1);' "$OUT_DIR/pr-proof.json"
+
+      - id: pr_proof_verify
+        name: Action pr-proof --verify
+        uses: ./
+        with:
+          command: pr-proof
+          working-directory: examples/python-wallet
+          args: --verify ${{ steps.pr_proof.outputs.out-dir }}/pr-proof.json
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'false'
+
+      - name: Assert pr-proof verify outputs
+        env:
+          EXIT_CODE: ${{ steps.pr_proof_verify.outputs.exit-code }}
+          OUTCOME: ${{ steps.pr_proof_verify.outputs.outcome }}
+          REPORT: ${{ steps.pr_proof_verify.outputs.report }}
+        run: |
+          [ "$EXIT_CODE" = "0" ] || { echo "expected exit-code 0, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "verified" ] || { echo "expected outcome verified, got $OUTCOME" >&2; exit 1; }
+          node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!v.valid || !v.bundle_hash_valid || !v.manifest_valid) process.exit(1);' "$REPORT"
+
+      - id: explore_buggy
+        name: Action explore on examples/python-wallet (--buggy-race)
+        continue-on-error: true
+        uses: ./
+        with:
+          command: explore
+          working-directory: examples/python-wallet
+          config: anabasis-buggy.yaml
+          args: --spec WalletLedger.tla --cfg WalletLedger.cfg --map action-map.yaml --seed 42 --iterations 20 --concurrency 0.6
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'true'
+          artifact-name: python-wallet-explore-buggy
+
+      - name: Assert explore discovered the concurrency race and shrunk it
+        env:
+          EXIT_CODE: ${{ steps.explore_buggy.outputs.exit-code }}
+          OUTCOME: ${{ steps.explore_buggy.outputs.outcome }}
+          OUT_DIR: ${{ steps.explore_buggy.outputs.out-dir }}
+        run: |
+          [ "$EXIT_CODE" = "1" ] || { echo "expected exit-code 1, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "fail" ] || { echo "expected outcome fail, got $OUTCOME" >&2; exit 1; }
+          test -f "$OUT_DIR/explore.json"
+          test -f "$OUT_DIR/explore.md"
+          test -f "$OUT_DIR/repro-1.yaml"
+          test -f "$OUT_DIR/repro-1-replay.html"
+          node -e 'const e = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (e.bugs_found < 1 || !e.shrunk_repros.length) process.exit(1);' "$OUT_DIR/explore.json"

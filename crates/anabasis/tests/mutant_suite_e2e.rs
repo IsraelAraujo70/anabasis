@@ -106,6 +106,31 @@ import {{ spawn }} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const sleepMs = (ms) => {{
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}};
+const isAlive = (pid) => {{
+  try {{ process.kill(pid, 0); return true; }} catch (_) {{ return false; }}
+}};
+const stopPid = (pid) => {{
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {{ process.kill(pid, 'SIGTERM'); }} catch (_) {{ return; }}
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && isAlive(pid)) sleepMs(15);
+  if (isAlive(pid)) {{
+    try {{ process.kill(pid, 'SIGKILL'); }} catch (_) {{}}
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline && isAlive(pid)) sleepMs(15);
+  }}
+}};
+
+const pidFile = process.env.API_PID_FILE;
+if (pidFile && fs.existsSync(pidFile)) {{
+  const prevPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+  stopPid(prevPid);
+  try {{ fs.unlinkSync(pidFile); }} catch (_) {{}}
+}}
+
 const script = path.join(process.env.ANABASIS_WORKTREE, '{server_rel_path}');
 const child = spawn(process.execPath, [script], {{
   cwd: process.env.ANABASIS_WORKTREE,
@@ -114,7 +139,6 @@ const child = spawn(process.execPath, [script], {{
   stdio: 'ignore',
 }});
 child.unref();
-const pidFile = process.env.API_PID_FILE;
 fs.mkdirSync(path.dirname(pidFile), {{ recursive: true }});
 fs.writeFileSync(pidFile, String(child.pid));
 "#
@@ -127,11 +151,29 @@ fs.writeFileSync(pidFile, String(child.pid));
         r#"
 import fs from 'node:fs';
 
+const sleepMs = (ms) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+const isAlive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch (_) { return false; }
+};
+
 const pidFile = process.env.API_PID_FILE;
 if (pidFile && fs.existsSync(pidFile)) {
   const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
   if (Number.isInteger(pid) && pid > 0) {
     try { process.kill(pid, 'SIGTERM'); } catch (_) {}
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && isAlive(pid)) {
+      sleepMs(15);
+    }
+    if (isAlive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch (_) {}
+      const killDeadline = Date.now() + 2000;
+      while (Date.now() < killDeadline && isAlive(pid)) {
+        sleepMs(15);
+      }
+    }
   }
   try { fs.unlinkSync(pidFile); } catch (_) {}
 }
@@ -271,7 +313,7 @@ services:
     healthcheck:
       path: /health
       status: 200
-      timeout_s: 15
+      timeout_s: 30
       interval_ms: 80
 providers:
   port_base: {prov_port}
@@ -416,7 +458,7 @@ steps:
 
 #[test]
 fn e2e_mutant_suite_classifies_four_mutants_and_enforces_formal_score_gates() {
-    let h = setup_wallet_harness(41000);
+    let h = setup_wallet_harness(24100);
     let out_pass = h.root.join("out-pass");
 
     // 1. Run with thresholds that match exact scores (formal 50%, combined 75%) -> exit 0!
@@ -600,7 +642,7 @@ fn e2e_mutant_suite_classifies_four_mutants_and_enforces_formal_score_gates() {
 
 #[test]
 fn e2e_mutant_suite_prevalidation_refusal_clean_failure_and_budget_expiry() {
-    let h = setup_wallet_harness(43000);
+    let h = setup_wallet_harness(24600);
 
     // 1. Out-of-range --min-formal-score -> exit 3 BEFORE creating slots/workdir.
     let (code, _, _, stderr) = run_cli(

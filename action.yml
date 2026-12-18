@@ -8,13 +8,15 @@ branding:
 inputs:
   command:
     description: >-
-      Anabasis v2 subcommand to run: `suite` (default), `run`, or `validate`.
+      Anabasis v2 subcommand to run: `suite` (default), `run`, `validate`,
+      `pr-proof`, `explore`, `mutant-suite`, or `doctor`.
     default: suite
   target:
     description: >-
-      Path to a reproduction specs directory (for `suite` or `validate`) or a
-      single `*.yaml` spec file (for `run` or `validate`), relative to
-      `working-directory`. Optional for `validate`.
+      Path to a reproduction specs directory (for `suite`, `validate`, or
+      `mutant-suite`) or a single `*.yaml` spec file (for `run`, `validate`, or
+      `mutant-suite`), relative to `working-directory`. Optional for `validate`;
+      omitted for `pr-proof`, `explore`, and `doctor`.
     default: ''
   config:
     description: Path to `anabasis.yaml`, relative to `working-directory`.
@@ -33,8 +35,9 @@ inputs:
     default: ''
   upload-replays:
     description: >-
-      Upload generated `replay.html` / `replays/` outputs as a GitHub Actions
-      artifact (`true` or `false`).
+      Upload generated `replay.html` / `replays/`, `pr-proof.{json,md}`,
+      `explore.{json,md}` / `repro-*`, and `mutant_suite.{json,md}` outputs as a
+      GitHub Actions artifact (`true` or `false`).
     default: 'true'
   artifact-name:
     description: Name of the uploaded GitHub Actions artifact when `upload-replays` is `true`.
@@ -46,13 +49,13 @@ outputs:
     value: ${{ steps.run.outputs.exit-code || steps.plan.outputs.exit-code }}
   outcome:
     description: >-
-      Human-readable outcome (`pass` / `valid`, `fail`, `inconclusive`, or `invalid`).
+      Human-readable outcome (`pass` / `valid` / `verified` / `healthy`, `fail`, `inconclusive`, or `invalid`).
     value: ${{ steps.run.outputs.outcome || steps.plan.outputs.outcome }}
   report:
-    description: Path to the JSON report written by the command (`suite.json` or stdout JSON).
+    description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant_suite.json`, or stdout JSON).
     value: ${{ steps.run.outputs.report }}
   out-dir:
-    description: Path to the output directory containing evidence, `suite.json`, `suite.md`, and replays.
+    description: Path to the output directory containing evidence, reports, proof bundles, and replays.
     value: ${{ steps.run.outputs.out-dir }}
 
 runs:
@@ -66,20 +69,24 @@ runs:
         UPLOAD_REPLAYS: ${{ inputs.upload-replays }}
       run: |
         case "$COMMAND" in
-          suite|run|validate) ;;
+          suite|run|validate|pr-proof|explore|mutant-suite|doctor) ;;
           *)
             echo "exit-code=3" >> "$GITHUB_OUTPUT"
             echo "outcome=invalid" >> "$GITHUB_OUTPUT"
-            echo "::error title=anabasis::command must be suite, run, or validate, not '$COMMAND'"
+            echo "::error title=anabasis::command must be suite, run, validate, pr-proof, explore, mutant-suite, or doctor, not '$COMMAND'"
             exit 3
             ;;
         esac
-        if [ "$COMMAND" != validate ] && [ -z "$TARGET" ]; then
-          echo "exit-code=3" >> "$GITHUB_OUTPUT"
-          echo "outcome=invalid" >> "$GITHUB_OUTPUT"
-          echo "::error title=anabasis::target is required for command '$COMMAND'"
-          exit 3
-        fi
+        case "$COMMAND" in
+          suite|run|mutant-suite)
+            if [ -z "$TARGET" ]; then
+              echo "exit-code=3" >> "$GITHUB_OUTPUT"
+              echo "outcome=invalid" >> "$GITHUB_OUTPUT"
+              echo "::error title=anabasis::target is required for command '$COMMAND'"
+              exit 3
+            fi
+            ;;
+        esac
         case "$UPLOAD_REPLAYS" in
           true|false) ;;
           *)
@@ -132,9 +139,14 @@ runs:
         if [ -n "$TARGET" ]; then
           cmd+=("$TARGET")
         fi
-        if [ "$COMMAND" = suite ] || [ "$COMMAND" = run ]; then
+        if [ "$COMMAND" = suite ] || [ "$COMMAND" = run ] || [ "$COMMAND" = explore ] || [ "$COMMAND" = mutant-suite ]; then
           case " $EXTRA_ARGS " in
             *" --out "*|*" --out="*) ;;
+            *) cmd+=(--out "$OUT_DIR") ;;
+          esac
+        elif [ "$COMMAND" = pr-proof ]; then
+          case " $EXTRA_ARGS " in
+            *" --verify "*|*" --verify="*|*" --out "*|*" --out="*) ;;
             *) cmd+=(--out "$OUT_DIR") ;;
           esac
         fi
@@ -162,11 +174,22 @@ runs:
         report="$stdout_file"
         if [ "$COMMAND" = suite ] && [ -f "$OUT_DIR/suite.json" ]; then
           report="$OUT_DIR/suite.json"
+        elif [ "$COMMAND" = pr-proof ] && [ -f "$OUT_DIR/pr-proof.json" ]; then
+          report="$OUT_DIR/pr-proof.json"
+        elif [ "$COMMAND" = explore ] && [ -f "$OUT_DIR/explore.json" ]; then
+          report="$OUT_DIR/explore.json"
+        elif [ "$COMMAND" = mutant-suite ] && [ -f "$OUT_DIR/mutant_suite.json" ]; then
+          report="$OUT_DIR/mutant_suite.json"
         fi
 
         case "$code" in
           0)
-            if [ "$COMMAND" = validate ]; then outcome=valid; else outcome=pass; fi
+            case "$COMMAND" in
+              validate) outcome=valid ;;
+              pr-proof) outcome=verified ;;
+              doctor) outcome=healthy ;;
+              *) outcome=pass ;;
+            esac
             ;;
           1) outcome=fail ;;
           2) outcome=inconclusive ;;
@@ -174,7 +197,15 @@ runs:
         esac
 
         has_replays=false
-        if [ -f "$OUT_DIR/replay.html" ]; then
+        if [ -f "$OUT_DIR/replay.html" ] \
+          || [ -f "$OUT_DIR/pr-proof.json" ] \
+          || [ -f "$OUT_DIR/pr-proof.md" ] \
+          || [ -f "$OUT_DIR/explore.json" ] \
+          || [ -f "$OUT_DIR/explore.md" ] \
+          || [ -f "$OUT_DIR/mutant_suite.json" ] \
+          || [ -f "$OUT_DIR/mutant_suite.md" ] \
+          || compgen -G "$OUT_DIR/repro-*.yaml" >/dev/null \
+          || compgen -G "$OUT_DIR/repro-*-replay.html" >/dev/null; then
           has_replays=true
         elif [ -d "$OUT_DIR/replays" ] && [ -n "$(ls -A "$OUT_DIR/replays" 2>/dev/null)" ]; then
           has_replays=true
@@ -191,6 +222,12 @@ runs:
           echo
           if [ "$COMMAND" = suite ] && [ -f "$OUT_DIR/suite.md" ]; then
             head -c 60000 "$OUT_DIR/suite.md"
+          elif [ "$COMMAND" = pr-proof ] && [ -f "$OUT_DIR/pr-proof.md" ]; then
+            head -c 60000 "$OUT_DIR/pr-proof.md"
+          elif [ "$COMMAND" = explore ] && [ -f "$OUT_DIR/explore.md" ]; then
+            head -c 60000 "$OUT_DIR/explore.md"
+          elif [ "$COMMAND" = mutant-suite ] && [ -f "$OUT_DIR/mutant_suite.md" ]; then
+            head -c 60000 "$OUT_DIR/mutant_suite.md"
           elif [ -s "$stdout_file" ]; then
             echo '```json'
             head -c 60000 "$stdout_file"
@@ -213,6 +250,15 @@ runs:
           ${{ steps.run.outputs.out-dir }}/replay.html
           ${{ steps.run.outputs.out-dir }}/replay.md
           ${{ steps.run.outputs.out-dir }}/replays
+          ${{ steps.run.outputs.out-dir }}/pr-proof.json
+          ${{ steps.run.outputs.out-dir }}/pr-proof.md
+          ${{ steps.run.outputs.out-dir }}/explore.json
+          ${{ steps.run.outputs.out-dir }}/explore.md
+          ${{ steps.run.outputs.out-dir }}/repro-*.yaml
+          ${{ steps.run.outputs.out-dir }}/repro-*-replay.html
+          ${{ steps.run.outputs.out-dir }}/repro-*-replay.md
+          ${{ steps.run.outputs.out-dir }}/mutant_suite.json
+          ${{ steps.run.outputs.out-dir }}/mutant_suite.md
         if-no-files-found: ignore
 
     - id: finalize

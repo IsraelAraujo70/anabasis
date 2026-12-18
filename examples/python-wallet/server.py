@@ -12,6 +12,7 @@ import os
 import signal
 import sys
 import threading
+import time
 import urllib.request
 
 INITIAL_BALANCE = 10
@@ -22,8 +23,9 @@ TXS = ("t1", "t2")
 
 
 class WalletStore:
-    def __init__(self) -> None:
+    def __init__(self, buggy_race: bool = False) -> None:
         self._lock = threading.Lock()
+        self.buggy_race = buggy_race
         self.reset()
 
     def reset(self) -> dict:
@@ -47,6 +49,27 @@ class WalletStore:
         }
 
     def open_tx(self, tx: str) -> tuple[int, dict]:
+        if self.buggy_race:
+            # Opt-in TOCTOU race (--buggy-race / WALLET_BUGGY_RACE=1):
+            # read status & balance outside the lock, yield briefly, then debit
+            # without re-validating under the lock so concurrent requests for the
+            # same tx double-debit and violate WalletLedger.tla.
+            with self._lock:
+                if tx not in self.status:
+                    return 400, {"error": "unknown transaction id", "tx": tx}
+                cur_status = self.status[tx]
+                cur_available = self.available
+            if cur_status != "NONE":
+                return 409, {"error": "transaction already opened", "tx": tx}
+            if cur_available < REQUIRED:
+                return 409, {"error": "insufficient balance", "available": cur_available}
+            time.sleep(0.02)
+            with self._lock:
+                self.available -= REQUIRED
+                self.status[tx] = "PROCESSING"
+                self.debits[tx] += 1
+                return 200, {"tx": tx, **self._snapshot()}
+
         with self._lock:
             if tx not in self.status:
                 return 400, {"error": "unknown transaction id", "tx": tx}
@@ -169,11 +192,27 @@ def trigger_reset(port: int) -> None:
         resp.read()
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_port(argv: list[str]) -> int:
+    for idx, arg in enumerate(argv):
+        if arg == "--port" and idx + 1 < len(argv):
+            return int(argv[idx + 1])
+        if arg.startswith("--port="):
+            return int(arg.split("=", 1)[1])
+    return int(os.environ.get("PORT", "18090"))
+
+
 def main() -> None:
-    port = int(os.environ.get("PORT", "18090"))
-    if "--reset" in sys.argv[1:]:
+    argv = sys.argv[1:]
+    port = _parse_port(argv)
+    if "--reset" in argv:
         trigger_reset(port)
         return
+
+    STORE.buggy_race = ("--buggy-race" in argv) or _env_flag("WALLET_BUGGY_RACE")
 
     server = ReusableThreadingHTTPServer(("127.0.0.1", port), WalletHandler)
 
