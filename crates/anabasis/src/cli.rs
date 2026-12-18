@@ -217,6 +217,47 @@ pub enum Command {
         #[arg(long)]
         concurrent: bool,
     },
+
+    /// Run model-guided concurrency fuzzing against a live API with automatic YAML shrinking.
+    Explore {
+        /// Path to the TLA+ specification (.tla).
+        #[arg(long)]
+        spec: PathBuf,
+        /// Optional TLA+ configuration file (.cfg).
+        #[arg(long)]
+        cfg: Option<PathBuf>,
+        /// Path to the action_map.yaml mapping TLA+ actions to YAML step templates.
+        #[arg(long)]
+        map: PathBuf,
+        /// Git commit/ref to test (Level 2).
+        #[arg(long)]
+        sha: Option<String>,
+        /// Maximum exploration iterations to execute.
+        #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_ITERATIONS)]
+        iterations: usize,
+        /// Maximum trace depth per iteration.
+        #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_MAX_DEPTH)]
+        max_depth: usize,
+        /// Deterministic PRNG seed for reproducible exploration runs.
+        #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_SEED)]
+        seed: u64,
+        /// Probability (0.0..=1.0) of injecting a concurrent `http_concurrent` burst per step.
+        #[arg(
+            long,
+            default_value_t = crate::explore::DEFAULT_EXPLORE_CONCURRENCY,
+            allow_hyphen_values = true
+        )]
+        concurrency: f64,
+        /// Maximum distinct real bugs to discover before stopping.
+        #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_MAX_BUGS)]
+        max_bugs: usize,
+        /// Maximum live shrinking attempts per discovered bug.
+        #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_SHRINK_BUDGET)]
+        shrink_budget: usize,
+        /// Output directory for explore.json, explore.md, repro-<n>.yaml, and dual-track replays.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 /// Entrypoint invoked by `main`. Maps `clap` usage errors to exit code `3` so
@@ -555,6 +596,42 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 .context("failed to serialize synthesize report JSON")?;
             println!("{rendered}");
             Ok(EXIT_OK)
+        }
+        Command::Explore {
+            spec,
+            cfg,
+            map,
+            sha,
+            iterations,
+            max_depth,
+            seed,
+            concurrency,
+            max_bugs,
+            shrink_budget,
+            out,
+        } => {
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            let report = crate::explore::run_explore(
+                &workbench,
+                crate::explore::ExploreOptions {
+                    spec: &spec,
+                    cfg: cfg.as_deref(),
+                    map: &map,
+                    sha: sha.as_deref(),
+                    iterations,
+                    max_depth,
+                    seed,
+                    concurrency,
+                    max_bugs,
+                    shrink_budget,
+                    out_dir: out.as_deref(),
+                },
+            )?;
+            let md = report.render_markdown();
+            eprint!("{md}");
+            let rendered = crate::explore::serialize_redacted_json(&report)?;
+            println!("{rendered}");
+            Ok(report.exit_code())
         }
     }
 }
