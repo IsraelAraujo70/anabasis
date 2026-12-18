@@ -9,6 +9,18 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+## 2.2.2 - 2026-12-18
+
+### Static Validation for Multi-Statement SQL & `sleep` Step `role`
+
+**Fixed**
+
+- **Multi-Statement SQL Rejection in `anabasis validate` (`spec/sql.rs`, `spec/validate_steps.rs`, `spec/validate.rs`, #255):**
+  - Added a PostgreSQL-aware SQL statement counter (`count_sql_statements`) handling single-quoted strings, `E'...'` escape strings, double-quoted identifiers, dollar-quoted blocks (`$$...$$` / `$tag$...$tag$`), line comments, nested block comments, and trailing semicolons.
+  - `anabasis validate` now rejects empty/comment-only or multi-statement SQL in `Step::SqlWrite`, `Step::Sql` (including inside `wait_until`), and `FormalProbe::Sql` with exit code `3` and an actionable message to split into separate steps/probes, while keeping `requires.fixtures[].sql` multi-statement support untouched.
+- **Explicit `sleep` `role` Diagnostic (`spec/steps.rs`, #255):**
+  - Rejecting `role` on a `sleep` step now emits a clear message explaining that `sleep` is always a `setup` step and `role` should be removed, instead of a generic unknown-field serde error.
+
 ## 2.2.1 - 2026-12-18
 
 ### Repository-Aware `anabasis setup` Skill Generation

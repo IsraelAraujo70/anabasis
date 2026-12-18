@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "anabasis"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "anabasis-everystate",
  "anyhow",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "anabasis-everystate"
-version = "2.2.1"
+version = "2.2.2"
 
 [[package]]
 name = "anstream"

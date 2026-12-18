@@ -111,7 +111,7 @@ Global flags: `--config <PATH>` (`ANABASIS_CONFIG`), `--workdir <PATH>` (`ANABAS
 
 ## GitHub Action
 
-Use `IsraelAraujo70/anabasis@v2.2.1` in CI to validate configs/models, run suites, compile & verify Proof-Carrying PR Bundles, run `explore` / `mutant-suite` / `doctor`, write Markdown summaries to `$GITHUB_STEP_SUMMARY`, and automatically upload replays and proof artifacts:
+Use `IsraelAraujo70/anabasis@v2.2.2` in CI to validate configs/models, run suites, compile & verify Proof-Carrying PR Bundles, run `explore` / `mutant-suite` / `doctor`, write Markdown summaries to `$GITHUB_STEP_SUMMARY`, and automatically upload replays and proof artifacts:
 
 ```yaml
 on: [pull_request, push]
@@ -123,20 +123,20 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: IsraelAraujo70/anabasis@v2.2.1
+      - uses: IsraelAraujo70/anabasis@v2.2.2
         with:
           command: validate
           working-directory: examples/python-wallet
           target: specs
       - id: suite
-        uses: IsraelAraujo70/anabasis@v2.2.1
+        uses: IsraelAraujo70/anabasis@v2.2.2
         with:
           command: suite
           working-directory: examples/python-wallet
           target: specs
           upload-replays: 'true'
           artifact-name: anabasis-replays
-      - uses: IsraelAraujo70/anabasis@v2.2.1
+      - uses: IsraelAraujo70/anabasis@v2.2.2
         with:
           command: pr-proof
           working-directory: examples/python-wallet
