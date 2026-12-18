@@ -11,6 +11,10 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::chaos::{
+    self, ChaosCallback, ChaosFault, ChaosProviderConfig, MAX_CHAOS_DELAY_MS, MAX_DUPLICATE_TIMES,
+    MIN_DUPLICATE_TIMES,
+};
 use crate::config::ProjectConfig;
 use crate::env_guard::{self, EnvOrigin};
 use crate::json_match;
@@ -75,6 +79,8 @@ pub struct Requires {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub providers: Vec<FakeProvider>,
+    #[serde(default)]
+    pub chaos_providers: Vec<ChaosProviderConfig>,
     #[serde(default)]
     pub redis: Vec<RedisSeed>,
     #[serde(default)]
@@ -313,6 +319,8 @@ pub enum Step {
     Exec(ExecStep),
     Dynamodb(DynamodbStep),
     Sqs(SqsStep),
+    Chaos(ChaosStep),
+    Clock(ClockStep),
 }
 
 impl Step {
@@ -331,6 +339,8 @@ impl Step {
             Step::Exec(s) => &s.name,
             Step::Dynamodb(s) => &s.name,
             Step::Sqs(s) => &s.name,
+            Step::Chaos(s) => &s.name,
+            Step::Clock(s) => &s.name,
         }
     }
 
@@ -349,6 +359,8 @@ impl Step {
             Step::Exec(s) => s.role,
             Step::Dynamodb(s) => s.role,
             Step::Sqs(s) => s.role,
+            Step::Chaos(s) => s.effective_role(),
+            Step::Clock(s) => s.role,
         }
     }
 
@@ -365,6 +377,8 @@ impl Step {
             Step::Exec(s) => s.observe.as_ref(),
             Step::Dynamodb(s) => s.observe.as_ref(),
             Step::Sqs(s) => s.observe.as_ref(),
+            Step::Chaos(s) => s.observe.as_ref(),
+            Step::Clock(s) => s.observe.as_ref(),
             Step::Compute(_) | Step::Sleep(_) => None,
         }
     }
@@ -983,6 +997,99 @@ pub struct SqsStep {
     pub observe: Option<ObserveSpec>,
 }
 
+/// Control action executed by a `type: chaos` step against a built-in chaos provider.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChaosAction {
+    SetFault,
+    Reset,
+    Flush,
+    Deliver,
+    Inspect,
+}
+
+/// Declarative chaos fault-injection, callback-delivery, or call-inspection step (`type: chaos`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChaosStep {
+    pub name: String,
+    /// Optional explicit step role. When omitted, defaults to `setup` for
+    /// `set_fault`/`reset`/`flush`/`deliver` without `expect`, and `proof` for
+    /// `inspect` or whenever `expect` is non-empty.
+    #[serde(default)]
+    pub role: Option<Role>,
+    pub provider: String,
+    pub action: ChaosAction,
+    #[serde(default)]
+    pub fault: Option<ChaosFault>,
+    #[serde(default)]
+    pub route_path: Option<String>,
+    #[serde(default)]
+    pub skip_calls: usize,
+    #[serde(default)]
+    pub for_calls: Option<usize>,
+    #[serde(default)]
+    pub clear_calls: bool,
+    #[serde(default)]
+    pub callback: Option<ChaosCallback>,
+    #[serde(default)]
+    pub callbacks: Vec<ChaosCallback>,
+    #[serde(default)]
+    pub duplicate: Option<usize>,
+    #[serde(default)]
+    pub delay_between_ms: Option<u64>,
+    #[serde(default)]
+    pub reorder: bool,
+    #[serde(default)]
+    pub order: Option<Vec<usize>>,
+    #[serde(default)]
+    pub expect: Vec<Condition>,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+impl ChaosStep {
+    /// Returns the effective role: explicit `role` if set; otherwise `Proof` when
+    /// `expect` is non-empty or `action == Inspect`, else `Setup`.
+    pub fn effective_role(&self) -> Role {
+        if let Some(r) = self.role {
+            return r;
+        }
+        if !self.expect.is_empty() || self.action == ChaosAction::Inspect {
+            Role::Proof
+        } else {
+            Role::Setup
+        }
+    }
+}
+
+/// Deterministic virtual clock mutation (`type: clock`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClockAction {
+    Advance { seconds: i64 },
+    Set { epoch_ms: i64 },
+    Reset,
+}
+
+/// Virtual clock control step (`type: clock`). Defaults to `role: setup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClockStep {
+    pub name: String,
+    #[serde(default = "default_setup_role")]
+    pub role: Role,
+    pub action: ClockAction,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+fn default_setup_role() -> Role {
+    Role::Setup
+}
+
 // -----------------------------------------------------------------------------
 // Conditions & Save specs
 // -----------------------------------------------------------------------------
@@ -1267,13 +1374,44 @@ impl ReproductionSpec {
                 .with_context(|| format!("requires.providers '{}': env_var", p.name))?;
             }
         }
+        let mut active_chaos_vars: BTreeMap<String, String> = BTreeMap::new();
+        for cp in &config.chaos_providers {
+            if let Some(var) = &cp.env_var {
+                active_chaos_vars.insert(cp.name.clone(), var.clone());
+            }
+        }
+        for cp in &self.requires.chaos_providers {
+            chaos::validate_chaos_provider_env(cp, &config.env_guard)?;
+            if let Some(var) = &cp.env_var {
+                active_chaos_vars.insert(cp.name.clone(), var.clone());
+            } else {
+                active_chaos_vars.remove(&cp.name);
+            }
+        }
+        let mut seen_merged_vars = BTreeSet::new();
+        for (name, var) in &active_chaos_vars {
+            if !seen_merged_vars.insert(var.as_str()) {
+                bail!("chaos provider '{name}': duplicate env_var '{var}' across config and spec");
+            }
+            if self.requires.env.contains_key(var) {
+                bail!("chaos provider '{name}': env_var '{var}' is also set in requires.env");
+            }
+            if self
+                .requires
+                .providers
+                .iter()
+                .any(|p| p.env_var.as_deref() == Some(var.as_str()))
+            {
+                bail!("chaos provider '{name}': env_var '{var}' collides with requires.providers");
+            }
+        }
         for svc in &self.requires.services {
             if !config.services.contains_key(svc) {
                 bail!("requires.services references unknown service '{svc}'");
             }
         }
         for step in &self.steps {
-            validate_step_against_config(step, config, self.requires.forge_origin_ip)?;
+            validate_step_against_config(step, self, config, self.requires.forge_origin_ip)?;
         }
         if let Some(formal) = &self.formal {
             for (name, probe) in &formal.probes {
@@ -1352,6 +1490,37 @@ impl ReproductionSpec {
                     bail!(
                         "requires.providers '{}': env_var '{var}' is also set in requires.env",
                         p.name
+                    );
+                }
+            }
+        }
+
+        let mut chaos_names = BTreeSet::new();
+        for cp in &self.requires.chaos_providers {
+            chaos::validate_chaos_provider(cp)?;
+            if !chaos_names.insert(&cp.name) {
+                bail!(
+                    "requires.chaos_providers '{}': duplicate chaos provider name",
+                    cp.name
+                );
+            }
+            if prov_names.contains(&cp.name) {
+                bail!(
+                    "requires.chaos_providers '{}': collides with requires.providers name",
+                    cp.name
+                );
+            }
+            if let Some(var) = &cp.env_var {
+                if !prov_vars.insert(var) {
+                    bail!(
+                        "requires.chaos_providers '{}': duplicate env_var '{var}'",
+                        cp.name
+                    );
+                }
+                if self.requires.env.contains_key(var) {
+                    bail!(
+                        "requires.chaos_providers '{}': env_var '{var}' is also set in requires.env",
+                        cp.name
                     );
                 }
             }
@@ -1825,11 +1994,12 @@ impl ReproductionSpec {
                             | SqsAction::GetQueueAttributes
                             | SqsAction::ReceiveMessage
                     ),
+                    Step::Chaos(c) => c.action == ChaosAction::Inspect,
                     _ => false,
                 };
                 if !allowed_inner {
                     bail!(
-                        "{}: wait_until only wraps http, sql, log, redis, or read-only dynamodb/sqs steps",
+                        "{}: wait_until only wraps http, sql, log, redis, chaos inspect, or read-only dynamodb/sqs steps",
                         ctx()
                     );
                 }
@@ -1943,6 +2113,153 @@ impl ReproductionSpec {
                 validate_saves(&s.save, false).with_context(ctx)?;
                 &s.expect
             }
+            Step::Chaos(c) => {
+                if !chaos::is_valid_chaos_name(&c.provider) {
+                    bail!(
+                        "{}: chaos provider '{}' must match ^[a-z0-9][a-z0-9-]{{0,63}}$",
+                        ctx(),
+                        c.provider
+                    );
+                }
+                let has_deliver_opts = c.callback.is_some()
+                    || !c.callbacks.is_empty()
+                    || c.duplicate.is_some()
+                    || c.delay_between_ms.is_some()
+                    || c.reorder
+                    || c.order.is_some();
+                let has_fault_opts = c.fault.is_some()
+                    || c.route_path.is_some()
+                    || c.skip_calls > 0
+                    || c.for_calls.is_some();
+
+                match c.action {
+                    ChaosAction::SetFault => {
+                        let Some(fault) = &c.fault else {
+                            bail!("{}: chaos action 'set_fault' requires 'fault'", ctx());
+                        };
+                        chaos::validate_chaos_fault(fault).with_context(ctx)?;
+                        if let Some(rp) = &c.route_path {
+                            chaos::validate_route_pattern(rp).with_context(ctx)?;
+                        }
+                        if c.for_calls == Some(0) {
+                            bail!("{}: for_calls must be >= 1 when set", ctx());
+                        }
+                        if c.clear_calls
+                            || has_deliver_opts
+                            || !c.expect.is_empty()
+                            || !c.save.is_empty()
+                        {
+                            bail!(
+                                "{}: chaos action 'set_fault' does not accept clear_calls, deliver options, expect, or save",
+                                ctx()
+                            );
+                        }
+                    }
+                    ChaosAction::Reset => {
+                        if has_fault_opts
+                            || has_deliver_opts
+                            || !c.expect.is_empty()
+                            || !c.save.is_empty()
+                        {
+                            bail!("{}: chaos action 'reset' only accepts clear_calls", ctx());
+                        }
+                    }
+                    ChaosAction::Flush => {
+                        if has_fault_opts || c.clear_calls || has_deliver_opts {
+                            bail!(
+                                "{}: chaos action 'flush' only accepts expect, save, and observe",
+                                ctx()
+                            );
+                        }
+                        validate_saves(&c.save, false).with_context(ctx)?;
+                    }
+                    ChaosAction::Deliver => {
+                        if has_fault_opts || c.clear_calls {
+                            bail!(
+                                "{}: chaos action 'deliver' does not accept set_fault/reset fields",
+                                ctx()
+                            );
+                        }
+                        match (&c.callback, c.callbacks.is_empty()) {
+                            (Some(cb), true) => {
+                                chaos::validate_chaos_callback(cb).with_context(ctx)?;
+                                if c.reorder || c.order.is_some() {
+                                    bail!(
+                                        "{}: reorder/order on deliver requires 'callbacks' list (>= 2 items)",
+                                        ctx()
+                                    );
+                                }
+                            }
+                            (None, false) => {
+                                for (i, cb) in c.callbacks.iter().enumerate() {
+                                    chaos::validate_chaos_callback(cb)
+                                        .with_context(|| format!("{}: callbacks[{i}]", ctx()))?;
+                                }
+                                if c.reorder && c.order.is_some() {
+                                    bail!("{}: reorder and order are mutually exclusive", ctx());
+                                }
+                                if c.reorder && c.callbacks.len() < 2 {
+                                    bail!("{}: reorder requires at least 2 callbacks", ctx());
+                                }
+                                if let Some(ord) = &c.order {
+                                    if c.callbacks.len() < 2 {
+                                        bail!("{}: order requires at least 2 callbacks", ctx());
+                                    }
+                                    chaos::validate_reorder_permutation(ord, c.callbacks.len())
+                                        .with_context(ctx)?;
+                                }
+                            }
+                            _ => bail!(
+                                "{}: chaos action 'deliver' requires exactly one of 'callback' or non-empty 'callbacks'",
+                                ctx()
+                            ),
+                        }
+                        if let Some(times) = c.duplicate
+                            && !(MIN_DUPLICATE_TIMES..=MAX_DUPLICATE_TIMES).contains(&times)
+                        {
+                            bail!(
+                                "{}: duplicate must be {MIN_DUPLICATE_TIMES}..={MAX_DUPLICATE_TIMES}, got {times}",
+                                ctx()
+                            );
+                        }
+                        if let Some(ms) = c.delay_between_ms
+                            && ms > MAX_CHAOS_DELAY_MS
+                        {
+                            bail!(
+                                "{}: delay_between_ms must be 0..={MAX_CHAOS_DELAY_MS}, got {ms}",
+                                ctx()
+                            );
+                        }
+                        validate_saves(&c.save, false).with_context(ctx)?;
+                    }
+                    ChaosAction::Inspect => {
+                        if has_fault_opts || c.clear_calls || has_deliver_opts {
+                            bail!(
+                                "{}: chaos action 'inspect' only accepts expect, save, and observe",
+                                ctx()
+                            );
+                        }
+                        validate_saves(&c.save, false).with_context(ctx)?;
+                    }
+                }
+                &c.expect
+            }
+            Step::Clock(c) => {
+                match c.action {
+                    ClockAction::Advance { seconds } => {
+                        if seconds.checked_mul(1000).is_none() {
+                            bail!("{}: clock advance seconds overflows milliseconds", ctx());
+                        }
+                    }
+                    ClockAction::Set { epoch_ms } => {
+                        if epoch_ms < 0 {
+                            bail!("{}: clock set epoch_ms must be >= 0", ctx());
+                        }
+                    }
+                    ClockAction::Reset => {}
+                }
+                &[]
+            }
         };
 
         for c in conditions {
@@ -1958,8 +2275,8 @@ impl ReproductionSpec {
         match (&r.service, &r.provider) {
             (Some(svc), None) if !svc.trim().is_empty() => {}
             (None, Some(prov)) => {
-                if !self.requires.providers.iter().any(|p| &p.name == prov) {
-                    bail!("provider '{prov}' is not declared in requires.providers");
+                if !PROVIDER_NAME.is_match(prov) {
+                    bail!("provider '{prov}': name must match ^[a-z0-9][a-z0-9-]{{0,63}}$");
                 }
                 if r.persona.is_some() {
                     bail!("provider requests cannot specify persona");
@@ -2136,6 +2453,17 @@ fn collect_step_services(step: &Step, out: &mut Vec<String>) {
             }
         }
         Step::Log(l) => out.push(l.service.clone()),
+        Step::Chaos(c) => {
+            if let Some(f) = &c.fault {
+                f.collect_callback_services(out);
+            }
+            if let Some(cb) = &c.callback {
+                out.push(cb.service.clone());
+            }
+            for cb in &c.callbacks {
+                out.push(cb.service.clone());
+            }
+        }
         Step::WaitUntil(w) => collect_step_services(&w.step, out),
         _ => {}
     }
@@ -2143,14 +2471,31 @@ fn collect_step_services(step: &Step, out: &mut Vec<String>) {
 
 fn validate_step_against_config(
     step: &Step,
+    spec: &ReproductionSpec,
     config: &ProjectConfig,
     forge_origin_ip: bool,
 ) -> Result<()> {
+    let has_provider = |prov: &str| {
+        spec.requires.providers.iter().any(|p| p.name == prov)
+            || spec.requires.chaos_providers.iter().any(|p| p.name == prov)
+            || config.chaos_providers.iter().any(|p| p.name == prov)
+    };
+    let has_chaos_provider = |prov: &str| {
+        spec.requires.chaos_providers.iter().any(|p| p.name == prov)
+            || config.chaos_providers.iter().any(|p| p.name == prov)
+    };
     let check_req = |r: &HttpRequest, name: &str| -> Result<()> {
         if let Some(svc) = &r.service
             && !config.services.contains_key(svc)
         {
             bail!("step '{name}': unknown service '{svc}'");
+        }
+        if let Some(prov) = &r.provider
+            && !has_provider(prov)
+        {
+            bail!(
+                "step '{name}': provider '{prov}' is not declared in requires.providers, requires.chaos_providers, or config chaos_providers"
+            );
         }
         if let Some(persona) = &r.persona {
             let Some(pcfg) = config.personas.get(persona) else {
@@ -2222,7 +2567,7 @@ fn validate_step_against_config(
             }
             Ok(())
         }
-        Step::WaitUntil(w) => validate_step_against_config(&w.step, config, forge_origin_ip),
+        Step::WaitUntil(w) => validate_step_against_config(&w.step, spec, config, forge_origin_ip),
         Step::Exec(e) => {
             for (k, raw_v) in &e.env {
                 // Static env_guard check: substitute `{{...}}` placeholders with safe probes;
@@ -2263,6 +2608,65 @@ fn validate_step_against_config(
                 bail!(
                     "step '{}': sqs step requires 'aws' configuration in anabasis.yaml",
                     s.name
+                );
+            }
+            Ok(())
+        }
+        Step::Chaos(c) => {
+            if !has_chaos_provider(&c.provider) {
+                bail!(
+                    "step '{}': chaos provider '{}' is not declared in requires.chaos_providers or config chaos_providers",
+                    c.name,
+                    c.provider
+                );
+            }
+            let mut callbacks: Vec<&ChaosCallback> = Vec::new();
+            if let Some(f) = &c.fault {
+                f.collect_callbacks(&mut callbacks);
+            }
+            if let Some(cb) = &c.callback {
+                callbacks.push(cb);
+            }
+            for cb in &c.callbacks {
+                callbacks.push(cb);
+            }
+            for cb in callbacks {
+                if !config.services.contains_key(&cb.service) {
+                    bail!(
+                        "step '{}': chaos callback references unknown service '{}'",
+                        c.name,
+                        cb.service
+                    );
+                }
+                for (hk, hv) in &cb.headers {
+                    // Allow runtime `{{request.body.*}}` / `{{call_index}}` templates in non-secret
+                    // headers; validate via env_guard with a safe placeholder probe when templated.
+                    let probe = if hv.contains("{{") && !env_guard::is_single_var(hv) {
+                        if env_guard::is_secret_header(hk) {
+                            let prefix = config
+                                .env_guard
+                                .synthetic_prefixes
+                                .first()
+                                .map(String::as_str)
+                                .unwrap_or("test-");
+                            format!("{prefix}placeholder")
+                        } else {
+                            "placeholder".to_string()
+                        }
+                    } else {
+                        hv.clone()
+                    };
+                    env_guard::validate_header(hk, &probe, &config.env_guard)
+                        .with_context(|| format!("step '{}': chaos callback header", c.name))?;
+                }
+            }
+            Ok(())
+        }
+        Step::Clock(c) => {
+            if config.clock.is_none() {
+                bail!(
+                    "step '{}': clock step requires 'clock' configuration in anabasis.yaml",
+                    c.name
                 );
             }
             Ok(())
@@ -2757,5 +3161,107 @@ steps:
                 "should reject counts:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn parses_and_validates_chaos_and_clock_steps() {
+        let cfg = ProjectConfig::parse_str(
+            r#"
+version: 2
+services:
+  app:
+    url: http://127.0.0.1:3100
+chaos_providers:
+  - name: gateway
+    env_var: GATEWAY_URL
+    routes:
+      - method: POST
+        path: /pay
+        status: 200
+        body: { ok: true }
+clock:
+  kind: file
+  path: clock.json
+"#,
+        )
+        .unwrap();
+
+        let yaml = r#"
+id: chaos-and-clock-unit
+title: Validate chaos and clock schema and default roles
+source: unit-test
+steps:
+  - type: chaos
+    name: set 429 fault
+    provider: gateway
+    action: set_fault
+    fault:
+      type: status
+      status: 429
+      body: { error: rate_limited }
+    for_calls: 1
+  - type: clock
+    name: advance 5 minutes
+    action:
+      advance:
+        seconds: 300
+  - type: clock
+    name: reset clock
+    action: reset
+  - type: http
+    name: call gateway directly
+    provider: gateway
+    method: POST
+    path: /pay
+    expect:
+      status: 429
+  - type: chaos
+    name: inspect gateway calls
+    provider: gateway
+    action: inspect
+    expect:
+      - { path: count, equals: 1 }
+  - type: chaos
+    name: deliver duplicate webhook
+    provider: gateway
+    action: deliver
+    callback:
+      service: app
+      path: /webhooks/pay
+      body: { ok: true }
+    duplicate: 2
+    expect:
+      - { path: delivered, equals: 2 }
+  - type: chaos
+    name: reset gateway
+    provider: gateway
+    action: reset
+    clear_calls: true
+"#;
+        let spec = ReproductionSpec::parse_str(yaml).unwrap();
+        spec.validate_against_config(&cfg).unwrap();
+
+        // Verify role defaults: set_fault/reset/clock -> Setup; inspect & deliver with expect -> Proof.
+        assert_eq!(spec.steps[0].role(), Role::Setup);
+        assert_eq!(spec.steps[1].role(), Role::Setup);
+        assert_eq!(spec.steps[2].role(), Role::Setup);
+        assert_eq!(spec.steps[3].role(), Role::Proof);
+        assert_eq!(spec.steps[4].role(), Role::Proof);
+        assert_eq!(spec.steps[5].role(), Role::Proof);
+        assert_eq!(spec.steps[6].role(), Role::Setup);
+
+        // Missing clock config fails validate_against_config.
+        let no_clock_cfg = ProjectConfig::parse_str(
+            "services:\n  app: { url: http://127.0.0.1:3100 }\nchaos_providers:\n  - name: gateway\n",
+        )
+        .unwrap();
+        assert!(spec.validate_against_config(&no_clock_cfg).is_err());
+
+        // Unknown chaos provider fails validate_against_config.
+        let no_gw_cfg = ProjectConfig::parse_str(
+            "services:\n  app: { url: http://127.0.0.1:3100 }\nclock:\n  kind: file\n  path: clock.json\n",
+        )
+        .unwrap();
+        assert!(spec.validate_against_config(&no_gw_cfg).is_err());
     }
 }

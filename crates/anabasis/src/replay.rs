@@ -91,6 +91,8 @@ pub const KNOWN_STEP_TYPES: &[&str] = &[
     "exec",
     "dynamodb",
     "sqs",
+    "chaos",
+    "clock",
 ];
 
 // -----------------------------------------------------------------------------
@@ -276,6 +278,8 @@ pub fn step_kind(step: &Step) -> &'static str {
         Step::Exec(_) => "exec",
         Step::Dynamodb(_) => "dynamodb",
         Step::Sqs(_) => "sqs",
+        Step::Chaos(_) => "chaos",
+        Step::Clock(_) => "clock",
     }
 }
 
@@ -1036,6 +1040,25 @@ fn step_summary_cell(line: &Value) -> String {
             Some(s) => format!("sleep {s}s"),
             None => "sleep".to_string(),
         },
+        "chaos" => {
+            let provider = sent["provider"].as_str().unwrap_or("?");
+            let action = sent["action"].as_str().unwrap_or("?");
+            let label = format!("{provider}.{action}");
+            md_inline_code(&label, 60)
+        }
+        "clock" => {
+            let kind = sent["kind"].as_str().unwrap_or("clock");
+            let act = if let Some(s) = sent["action"]["advance"]["seconds"].as_i64() {
+                format!("advance {s}s")
+            } else if let Some(ms) = sent["action"]["set"]["epoch_ms"].as_i64() {
+                format!("set {ms}")
+            } else if sent["action"].as_str() == Some("reset") {
+                "reset".to_string()
+            } else {
+                "clock".to_string()
+            };
+            md_inline_code(&format!("clock ({kind}): {act}"), 60)
+        }
         other => md_prose(&other.replace('_', " "), 40),
     }
 }
