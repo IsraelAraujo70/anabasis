@@ -8,6 +8,8 @@ pub mod cli;
 pub mod config;
 pub mod env_guard;
 pub mod json_match;
+pub mod provider;
 pub mod redact;
 pub mod redis;
+pub mod runner;
 pub mod spec;

@@ -6,10 +6,14 @@
 //! - `2`: inconclusive / environment error
 //! - `3`: invalid input / CLI error / config error / refused mutant
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+
+use crate::config::ProjectConfig;
+use crate::runner;
+use crate::spec::ReproductionSpec;
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAIL: u8 = 1;
@@ -146,8 +150,35 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         bail!("--slots must be at least 1");
     }
     match cli.command {
-        Command::Run { .. } => {
-            bail!("'anabasis run' is not yet implemented (scheduled for Slice 2)")
+        Command::Run {
+            spec: spec_path,
+            sha,
+            out,
+            no_formal,
+        } => {
+            if let Some(sha_ref) = sha {
+                bail!(
+                    "'anabasis run --sha {sha_ref}' requires Level 2 worktree lifecycle (scheduled for Slice 3)"
+                );
+            }
+            let config_path = cli.config.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
+            let mut config = ProjectConfig::load(&config_path)?;
+            if let Some(workdir) = cli.workdir {
+                config.workdir = workdir.to_string_lossy().into_owned();
+            }
+            let spec = ReproductionSpec::load(&spec_path)?;
+            spec.validate_against_config(&config)?;
+
+            let config_dir = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+
+            let result = runner::run_level1(&spec, &config, config_dir, out.as_deref(), no_formal)?;
+            let rendered = serde_json::to_string_pretty(&result)
+                .context("failed to serialize run result JSON")?;
+            println!("{rendered}");
+            Ok(result.outcome.exit_code())
         }
         Command::Pair { .. } => {
             bail!("'anabasis pair' is not yet implemented (scheduled for Slice 5)")
