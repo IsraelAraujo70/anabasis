@@ -6,15 +6,19 @@
 //! - `2`: inconclusive / environment error
 //! - `3`: invalid input / CLI error / config error / refused mutant
 
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-use crate::config::ProjectConfig;
+use crate::config::{ProjectConfig, PullPolicy};
+use crate::containers;
 use crate::formal::{self, ModelSummary};
-use crate::lifecycle::{RunOnceOptions, Workbench};
+use crate::lifecycle::{RunOnceOptions, Workbench, git};
+use crate::provider;
 use crate::spec::ReproductionSpec;
 
 pub const EXIT_OK: u8 = 0;
@@ -131,6 +135,12 @@ pub enum Command {
         /// Skip formal TLA+ conformance checking across the suite.
         #[arg(long)]
         no_formal: bool,
+        /// Filter specs to those matching any of the given tags (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// List matching valid specs (ID, title, tags) without running anything.
+        #[arg(long)]
+        list: bool,
     },
 
     /// Regenerate replay.html and replay.md from an existing evidence directory.
@@ -145,6 +155,9 @@ pub enum Command {
         #[arg(long)]
         slot: Option<u8>,
     },
+
+    /// Diagnose environment health without mutating state (config, git, Docker, ports, services).
+    Doctor,
 }
 
 /// Entrypoint invoked by `main`. Maps `clap` usage errors to exit code `3` so
@@ -301,11 +314,21 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             budget_min,
             out,
             no_formal,
+            tags,
+            list,
         } => {
             if parallel == 0 {
                 bail!("--parallel must be at least 1");
             }
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            if list {
+                let listed = crate::suite::list_suite_specs(&workbench, &dir, &tags)?;
+                eprint!("{}", listed.render_table());
+                let rendered = serde_json::to_string_pretty(&listed)
+                    .context("failed to serialize suite list JSON")?;
+                println!("{rendered}");
+                return Ok(EXIT_OK);
+            }
             let output = crate::suite::run_suite(
                 &workbench,
                 &dir,
@@ -316,6 +339,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     budget_override: None,
                     out_dir: out.as_deref(),
                     skip_formal: no_formal,
+                    tags: &tags,
                 },
             )?;
             let md = output.render_markdown();
@@ -351,6 +375,18 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 }
             }
             Ok(EXIT_OK)
+        }
+        Command::Doctor => {
+            let config_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            let report = run_doctor(&workbench, &config_path);
+            let rendered = serde_json::to_string_pretty(&report)
+                .context("failed to serialize doctor report JSON")?;
+            println!("{rendered}");
+            Ok(if report.healthy { EXIT_OK } else { EXIT_FAIL })
         }
     }
 }
@@ -392,9 +428,28 @@ pub struct InitSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidatedSpecSummary {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub file: PathBuf,
     pub steps: usize,
     pub has_formal: bool,
+}
+
+/// One diagnostic check emitted by `anabasis doctor`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: &'static str,
+    pub detail: String,
+}
+
+/// Structured JSON report emitted by `anabasis doctor`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub config: PathBuf,
+    pub level: u8,
+    pub checks: Vec<DoctorCheck>,
 }
 
 /// Per-spec TLA+ model summary included in `anabasis validate` output.
@@ -650,6 +705,7 @@ pub fn validate_target(
         .into_iter()
         .map(|(file, spec)| ValidatedSpecSummary {
             id: spec.id,
+            tags: spec.tags,
             file,
             steps: spec.steps.len(),
             has_formal: spec.formal.is_some(),
@@ -684,6 +740,346 @@ fn build_validate_formal_search_roots(workbench: &Workbench, spec_dir: &Path) ->
     push_unique(workbench.config_dir.clone());
     push_unique(spec_dir.to_path_buf());
     roots
+}
+
+/// Runs read-only environment diagnostics for `anabasis doctor`.
+///
+/// Checks config validity, git repository/HEAD (Level 2), Docker daemon and configured
+/// container images / compose files, loopback port availability or live service health
+/// (Level 1), AWS endpoint reachability (when not container-managed), and referenced CLI
+/// binaries. Never mutates state.
+pub fn run_doctor(workbench: &Workbench, config_path: &Path) -> DoctorReport {
+    let mut checks = Vec::new();
+    let cfg = &workbench.config;
+    let level = if cfg.is_level2() { 2 } else { 1 };
+
+    checks.push(DoctorCheck {
+        name: "config".to_string(),
+        status: "ok",
+        detail: format!(
+            "valid v{} Level {level} config ({} services, {} containers)",
+            cfg.version,
+            cfg.services.len(),
+            cfg.containers.len()
+        ),
+    });
+
+    // 1. Git repository & HEAD check (Level 2).
+    if let Some(repo) = &workbench.repo {
+        if !repo.is_dir() {
+            checks.push(DoctorCheck {
+                name: "git_repo".to_string(),
+                status: "fail",
+                detail: format!("repo directory '{}' does not exist", repo.display()),
+            });
+        } else {
+            match git(repo, &["rev-parse", "HEAD"]) {
+                Ok(head) => checks.push(DoctorCheck {
+                    name: "git_repo".to_string(),
+                    status: "ok",
+                    detail: format!("git repo ready at HEAD {}", &head[..head.len().min(12)]),
+                }),
+                Err(e) => checks.push(DoctorCheck {
+                    name: "git_repo".to_string(),
+                    status: "fail",
+                    detail: format!("{e:#}"),
+                }),
+            }
+        }
+    }
+
+    // 2. Docker daemon, container images, compose, and container ports.
+    if !cfg.containers.is_empty() || cfg.compose.is_some() {
+        let docker_ok = match containers::check_docker_daemon() {
+            Ok(ver) => {
+                checks.push(DoctorCheck {
+                    name: "docker_daemon".to_string(),
+                    status: "ok",
+                    detail: format!("Docker daemon reachable (server {ver})"),
+                });
+                true
+            }
+            Err(e) => {
+                checks.push(DoctorCheck {
+                    name: "docker_daemon".to_string(),
+                    status: "fail",
+                    detail: format!("{e:#}"),
+                });
+                false
+            }
+        };
+
+        for (name, c) in &cfg.containers {
+            if docker_ok {
+                match containers::check_docker_image_present(&c.image) {
+                    Ok(true) => checks.push(DoctorCheck {
+                        name: format!("container_image:{name}"),
+                        status: "ok",
+                        detail: format!("image '{}' present locally", c.image),
+                    }),
+                    Ok(false) if c.pull == PullPolicy::Never => checks.push(DoctorCheck {
+                        name: format!("container_image:{name}"),
+                        status: "fail",
+                        detail: format!("image '{}' missing locally and pull=never", c.image),
+                    }),
+                    Ok(false) => checks.push(DoctorCheck {
+                        name: format!("container_image:{name}"),
+                        status: "warn",
+                        detail: format!(
+                            "image '{}' not present locally (pull={})",
+                            c.image,
+                            c.pull.as_docker_arg()
+                        ),
+                    }),
+                    Err(e) => checks.push(DoctorCheck {
+                        name: format!("container_image:{name}"),
+                        status: "fail",
+                        detail: format!("{e:#}"),
+                    }),
+                }
+            }
+
+            if let Some(port) = c.port {
+                let busy = provider::is_port_busy(port);
+                checks.push(DoctorCheck {
+                    name: format!("container_port:{name}"),
+                    status: if busy { "fail" } else { "ok" },
+                    detail: if busy {
+                        format!("loopback port 127.0.0.1:{port} is already in use")
+                    } else {
+                        format!("loopback port 127.0.0.1:{port} is free")
+                    },
+                });
+            }
+            for (pname, pmap) in &c.ports {
+                let busy = provider::is_port_busy(pmap.port);
+                checks.push(DoctorCheck {
+                    name: format!("container_port:{name}.{pname}"),
+                    status: if busy { "fail" } else { "ok" },
+                    detail: if busy {
+                        format!("loopback port 127.0.0.1:{} is already in use", pmap.port)
+                    } else {
+                        format!("loopback port 127.0.0.1:{} is free", pmap.port)
+                    },
+                });
+            }
+        }
+
+        if let Some(compose) = &cfg.compose {
+            let file_path = {
+                let p = Path::new(&compose.file);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    workbench.config_dir.join(p)
+                }
+            };
+            if file_path.is_file() {
+                checks.push(DoctorCheck {
+                    name: "compose_file".to_string(),
+                    status: "ok",
+                    detail: format!("compose file '{}' found", file_path.display()),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "compose_file".to_string(),
+                    status: "fail",
+                    detail: format!("compose file '{}' not found", file_path.display()),
+                });
+            }
+            if docker_ok {
+                match containers::check_docker_compose() {
+                    Ok(ver) => checks.push(DoctorCheck {
+                        name: "docker_compose".to_string(),
+                        status: "ok",
+                        detail: format!("docker compose available ({ver})"),
+                    }),
+                    Err(e) => checks.push(DoctorCheck {
+                        name: "docker_compose".to_string(),
+                        status: "fail",
+                        detail: format!("{e:#}"),
+                    }),
+                }
+            }
+        }
+    }
+
+    // 3. Services: live health/TCP for `url`, or port-free + binary check for `start`.
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(3))
+        .redirects(0)
+        .build();
+    for (name, svc) in &cfg.services {
+        if let Some(start_cmd) = &svc.start {
+            if let Some(port) = svc.port {
+                let busy = provider::is_port_busy(port);
+                checks.push(DoctorCheck {
+                    name: format!("service_port:{name}"),
+                    status: if busy { "fail" } else { "ok" },
+                    detail: if busy {
+                        format!("managed service port 127.0.0.1:{port} is already in use")
+                    } else {
+                        format!("managed service port 127.0.0.1:{port} is free")
+                    },
+                });
+            }
+            if let Some(bin) = extract_plain_command_binary(start_cmd) {
+                let found = is_executable_in_path(&bin, &workbench.config_dir);
+                checks.push(DoctorCheck {
+                    name: format!("service_tool:{name}"),
+                    status: if found { "ok" } else { "fail" },
+                    detail: if found {
+                        format!("command '{bin}' found")
+                    } else {
+                        format!("command '{bin}' not found in PATH")
+                    },
+                });
+            }
+        } else if let Some(url) = &svc.url {
+            if url.contains("{{") {
+                checks.push(DoctorCheck {
+                    name: format!("service:{name}"),
+                    status: "ok",
+                    detail: format!("templated url '{url}' (resolved at runtime)"),
+                });
+            } else if let Some(hc) = &svc.healthcheck {
+                let full_url = format!("{}{}", url.trim_end_matches('/'), hc.path);
+                let result = match agent.get(&full_url).call() {
+                    Ok(resp) => Ok(resp.status()),
+                    Err(ureq::Error::Status(code, _)) => Ok(code),
+                    Err(e) => Err(e.to_string()),
+                };
+                match result {
+                    Ok(code) if code == hc.status => checks.push(DoctorCheck {
+                        name: format!("service:{name}"),
+                        status: "ok",
+                        detail: format!("GET {full_url} returned {code}"),
+                    }),
+                    Ok(code) => checks.push(DoctorCheck {
+                        name: format!("service:{name}"),
+                        status: "fail",
+                        detail: format!("GET {full_url} returned {code}, expected {}", hc.status),
+                    }),
+                    Err(e) => checks.push(DoctorCheck {
+                        name: format!("service:{name}"),
+                        status: "fail",
+                        detail: format!("GET {full_url} failed: {e}"),
+                    }),
+                }
+            } else {
+                match check_http_url_tcp(url) {
+                    Ok(addr) => checks.push(DoctorCheck {
+                        name: format!("service:{name}"),
+                        status: "ok",
+                        detail: format!("service reachable at {addr}"),
+                    }),
+                    Err(e) => checks.push(DoctorCheck {
+                        name: format!("service:{name}"),
+                        status: "fail",
+                        detail: format!("service '{url}' unreachable: {e}"),
+                    }),
+                }
+            }
+        } else if let Some(port) = svc.port {
+            checks.push(DoctorCheck {
+                name: format!("service:{name}"),
+                status: "ok",
+                detail: format!("Level 2 managed service (base port {port})"),
+            });
+        }
+    }
+
+    // 4. AWS endpoint reachability when configured without container templating.
+    if let Some(aws) = &cfg.aws {
+        if aws.endpoint.contains("{{") {
+            checks.push(DoctorCheck {
+                name: "aws_endpoint".to_string(),
+                status: "ok",
+                detail: format!("templated endpoint '{}' (managed at runtime)", aws.endpoint),
+            });
+        } else {
+            match check_http_url_tcp(&aws.endpoint) {
+                Ok(addr) => checks.push(DoctorCheck {
+                    name: "aws_endpoint".to_string(),
+                    status: "ok",
+                    detail: format!("AWS endpoint reachable at {addr}"),
+                }),
+                Err(e) => checks.push(DoctorCheck {
+                    name: "aws_endpoint".to_string(),
+                    status: "fail",
+                    detail: format!("AWS endpoint '{}' unreachable: {e}", aws.endpoint),
+                }),
+            }
+        }
+    }
+
+    let healthy = checks.iter().all(|c| c.status != "fail");
+    DoctorReport {
+        healthy,
+        config: config_path.to_path_buf(),
+        level,
+        checks,
+    }
+}
+
+fn check_http_url_tcp(url: &str) -> Result<String> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(|| anyhow::anyhow!("unsupported URL scheme in '{url}'"))?;
+    let default_port: u16 = if url.starts_with("https://") { 443 } else { 80 };
+    let authority = rest.split('/').next().unwrap_or("");
+    let addr = if authority.contains(':') && !authority.ends_with(']') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    };
+    let sock_addrs: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&addr)
+        .with_context(|| format!("failed to resolve '{addr}'"))?
+        .collect();
+    for sa in &sock_addrs {
+        if TcpStream::connect_timeout(sa, Duration::from_secs(2)).is_ok() {
+            return Ok(addr);
+        }
+    }
+    bail!("TCP connection refused or timed out on {addr}")
+}
+
+fn extract_plain_command_binary(command: &str) -> Option<String> {
+    let first = command.split_whitespace().next()?;
+    if first.is_empty()
+        || first.contains('=')
+        || first.contains("{{")
+        || matches!(first, "sh" | "bash" | "exec" | "cd" | "env")
+    {
+        return None;
+    }
+    Some(first.to_string())
+}
+
+fn is_executable_in_path(bin: &str, base_dir: &Path) -> bool {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return p.is_file() || base_dir.join(p).is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{bin}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -776,6 +1172,11 @@ mod tests {
             "4",
             "--budget-min",
             "30",
+            "--tag",
+            "auctions",
+            "--tag",
+            "smoke",
+            "--list",
         ])
         .unwrap();
         assert!(matches!(
@@ -783,8 +1184,10 @@ mod tests {
             Command::Suite {
                 parallel: 4,
                 budget_min: Some(30),
+                list: true,
+                ref tags,
                 ..
-            }
+            } if tags == &vec!["auctions".to_string(), "smoke".to_string()]
         ));
 
         let cli = Cli::try_parse_from(["anabasis", "replay", ".anabasis/evidence/x"]).unwrap();
@@ -792,6 +1195,9 @@ mod tests {
 
         let cli = Cli::try_parse_from(["anabasis", "down", "--slot", "2"]).unwrap();
         assert!(matches!(cli.command, Command::Down { slot: Some(2) }));
+
+        let cli = Cli::try_parse_from(["anabasis", "doctor"]).unwrap();
+        assert!(matches!(cli.command, Command::Doctor));
     }
 
     #[test]

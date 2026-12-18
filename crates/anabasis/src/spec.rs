@@ -25,6 +25,10 @@ pub const MAX_REDIS_DELETE_KEYS: usize = 20;
 pub const MAX_HMAC_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_FORMAL_HIDDEN: u32 = 64;
 pub const MAX_FORMAL_LIMIT: usize = 1_000_000;
+pub const DEFAULT_EXEC_TIMEOUT_S: u64 = 180;
+pub const MAX_EXEC_TIMEOUT_S: u64 = 1_800;
+pub const DEFAULT_EXEC_PROBE_TIMEOUT_S: u64 = 30;
+pub const MAX_EXEC_PROBE_TIMEOUT_S: u64 = 300;
 
 pub use crate::env_guard::ORIGIN_IP_HEADERS;
 
@@ -35,6 +39,13 @@ static PROVIDER_NAME: LazyLock<Regex> =
 static HEADER_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,63}$").unwrap());
 static QUEUE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9-]{1,64}$").unwrap());
+static TAG_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").unwrap());
+
+/// Returns `true` when `tag` matches `^[a-z0-9][a-z0-9_-]{0,63}$`.
+pub fn is_valid_tag(tag: &str) -> bool {
+    TAG_NAME.is_match(tag)
+}
 
 /// Root reproduction specification loaded from a `*.yaml` file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -43,6 +54,8 @@ pub struct ReproductionSpec {
     pub id: String,
     pub title: String,
     pub source: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub requires: Requires,
     #[serde(default)]
@@ -159,6 +172,15 @@ pub struct FormalSpec {
     pub initial: Option<ObserveSpec>,
 }
 
+/// Read-only DynamoDB actions allowed in formal probes and `wait_until`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamodbReadAction {
+    GetItem,
+    Query,
+    Scan,
+}
+
 /// Read-only data source used to project live backend state into TLA+ variables.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -184,10 +206,51 @@ pub enum FormalProbe {
         #[serde(default)]
         queue: Option<String>,
     },
+    Exec {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default = "default_exec_probe_timeout_s")]
+        timeout_s: u64,
+    },
+    Dynamodb {
+        action: DynamodbReadAction,
+        table: String,
+        #[serde(default)]
+        no_prefix: bool,
+        #[serde(default = "default_true_spec")]
+        consistent_read: bool,
+        #[serde(default = "default_true_spec")]
+        unmarshal: bool,
+        #[serde(default = "default_empty_object")]
+        payload: serde_json::Value,
+    },
+    Sqs {
+        #[serde(default)]
+        queue: Option<String>,
+        #[serde(default)]
+        queue_url: Option<String>,
+        #[serde(default = "default_empty_object")]
+        payload: serde_json::Value,
+    },
 }
 
 fn default_get_method() -> HttpMethod {
     HttpMethod::Get
+}
+
+fn default_true_spec() -> bool {
+    true
+}
+
+fn default_empty_object() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
+fn default_exec_probe_timeout_s() -> u64 {
+    DEFAULT_EXEC_PROBE_TIMEOUT_S
 }
 
 /// One formal observation attached to `formal.initial` or a step's `observe:`.
@@ -247,6 +310,9 @@ pub enum Step {
     Log(LogStep),
     Sleep(SleepStep),
     WaitUntil(WaitUntilStep),
+    Exec(ExecStep),
+    Dynamodb(DynamodbStep),
+    Sqs(SqsStep),
 }
 
 impl Step {
@@ -262,6 +328,9 @@ impl Step {
             Step::Log(s) => &s.name,
             Step::Sleep(s) => &s.name,
             Step::WaitUntil(s) => &s.name,
+            Step::Exec(s) => &s.name,
+            Step::Dynamodb(s) => &s.name,
+            Step::Sqs(s) => &s.name,
         }
     }
 
@@ -277,6 +346,9 @@ impl Step {
             Step::Log(s) => s.role,
             Step::Sleep(_) => Role::Setup,
             Step::WaitUntil(s) => s.role,
+            Step::Exec(s) => s.role,
+            Step::Dynamodb(s) => s.role,
+            Step::Sqs(s) => s.role,
         }
     }
 
@@ -290,6 +362,9 @@ impl Step {
             Step::RedisWrite(s) => s.observe.as_ref(),
             Step::Log(s) => s.observe.as_ref(),
             Step::WaitUntil(s) => s.observe.as_ref(),
+            Step::Exec(s) => s.observe.as_ref(),
+            Step::Dynamodb(s) => s.observe.as_ref(),
+            Step::Sqs(s) => s.observe.as_ref(),
             Step::Compute(_) | Step::Sleep(_) => None,
         }
     }
@@ -655,6 +730,158 @@ fn default_wait_interval_s() -> u64 {
     10
 }
 
+/// Source for structured JSON parsed by a `type: exec` step.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecJsonSource {
+    #[default]
+    None,
+    Stdout,
+    File(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExecExpect {
+    #[serde(default = "default_exec_exit_code")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub stdout_contains: Vec<String>,
+    #[serde(default)]
+    pub stdout_not_contains: Vec<String>,
+    #[serde(default)]
+    pub json: Vec<Condition>,
+}
+
+impl Default for ExecExpect {
+    fn default() -> Self {
+        Self {
+            exit_code: default_exec_exit_code(),
+            stdout_contains: Vec::new(),
+            stdout_not_contains: Vec::new(),
+            json: Vec::new(),
+        }
+    }
+}
+
+fn default_exec_exit_code() -> Option<i32> {
+    Some(0)
+}
+
+fn default_exec_timeout_s() -> u64 {
+    DEFAULT_EXEC_TIMEOUT_S
+}
+
+pub fn default_exec_inherit_env() -> Vec<String> {
+    vec![
+        "PATH".to_string(),
+        "HOME".to_string(),
+        "TMPDIR".to_string(),
+        "USER".to_string(),
+    ]
+}
+
+/// Local command execution step with cleared environment, dead-proxy enforcement,
+/// timeout, and optional JSON report parsing.
+///
+/// When `args` is non-empty, executes `Command::new(command).args(args)` directly
+/// without a shell. When `args` is empty, executes `command` via `sh -c` on Unix
+/// or `cmd /C` on Windows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExecStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_exec_inherit_env")]
+    pub inherit_env: Vec<String>,
+    #[serde(default = "default_exec_timeout_s")]
+    pub timeout_s: u64,
+    #[serde(default)]
+    pub parse_json: ExecJsonSource,
+    #[serde(default)]
+    pub expect: ExecExpect,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+/// DynamoDB JSON-RPC actions supported by `type: dynamodb` steps.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamodbAction {
+    GetItem,
+    Query,
+    Scan,
+    PutItem,
+    UpdateItem,
+    DeleteItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DynamodbStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub action: DynamodbAction,
+    pub table: String,
+    #[serde(default)]
+    pub no_prefix: bool,
+    #[serde(default = "default_true_spec")]
+    pub consistent_read: bool,
+    #[serde(default = "default_true_spec")]
+    pub unmarshal: bool,
+    #[serde(default = "default_empty_object")]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub expect: Vec<Condition>,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+/// SQS JSON-RPC actions supported by `type: sqs` steps.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SqsAction {
+    GetQueueUrl,
+    GetQueueAttributes,
+    SendMessage,
+    ReceiveMessage,
+    PurgeQueue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqsStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub action: SqsAction,
+    #[serde(default)]
+    pub queue: Option<String>,
+    #[serde(default)]
+    pub queue_url: Option<String>,
+    #[serde(default = "default_empty_object")]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub expect: Vec<Condition>,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
 // -----------------------------------------------------------------------------
 // Conditions & Save specs
 // -----------------------------------------------------------------------------
@@ -683,6 +910,14 @@ pub struct Condition {
     pub length: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrences: Option<Occurrences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gt: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gte: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lt: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lte: Option<serde_json::Number>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -710,6 +945,10 @@ pub enum Operator<'a> {
     Exists(bool),
     Length(usize),
     Occurrences(&'a str, usize),
+    Gt(&'a serde_json::Number),
+    Gte(&'a serde_json::Number),
+    Lt(&'a serde_json::Number),
+    Lte(&'a serde_json::Number),
 }
 
 impl Condition {
@@ -739,6 +978,18 @@ impl Condition {
         if let Some(o) = &self.occurrences {
             ops.push(Operator::Occurrences(&o.needle, o.count));
         }
+        if let Some(n) = &self.gt {
+            ops.push(Operator::Gt(n));
+        }
+        if let Some(n) = &self.gte {
+            ops.push(Operator::Gte(n));
+        }
+        if let Some(n) = &self.lt {
+            ops.push(Operator::Lt(n));
+        }
+        if let Some(n) = &self.lte {
+            ops.push(Operator::Lte(n));
+        }
         if matches!(
             ops.as_slice(),
             [Operator::Contains("") | Operator::NotContains("") | Operator::Occurrences("", _)]
@@ -751,7 +1002,7 @@ impl Condition {
         match ops.len() {
             1 => Ok(ops.remove(0)),
             0 => bail!(
-                "condition at '{}' must declare an operator (equals, one_of, contains, not_contains, exists, length, occurrences)",
+                "condition at '{}' must declare an operator (equals, one_of, contains, not_contains, exists, length, occurrences, gt, gte, lt, lte)",
                 self.path
             ),
             _ => bail!(
@@ -831,6 +1082,15 @@ impl ReproductionSpec {
         }
         if self.source.trim().is_empty() {
             bail!("source cannot be empty");
+        }
+        let mut seen_tags = BTreeSet::new();
+        for tag in &self.tags {
+            if !is_valid_tag(tag) {
+                bail!("tag '{tag}': must match ^[a-z0-9][a-z0-9_-]{{0,63}}$");
+            }
+            if !seen_tags.insert(tag.as_str()) {
+                bail!("tags: duplicate tag '{tag}'");
+            }
         }
         if self.steps.is_empty() {
             bail!("reproduction '{}' must contain at least one step", self.id);
@@ -916,25 +1176,34 @@ impl ReproductionSpec {
         }
         if let Some(formal) = &self.formal {
             for (name, probe) in &formal.probes {
-                if let FormalProbe::Http {
-                    service,
-                    persona,
-                    headers,
-                    ..
-                } = probe
-                {
-                    if !config.services.contains_key(service) {
-                        bail!("formal.probes.{name}: unknown service '{service}'");
+                match probe {
+                    FormalProbe::Http {
+                        service,
+                        persona,
+                        headers,
+                        ..
+                    } => {
+                        if !config.services.contains_key(service) {
+                            bail!("formal.probes.{name}: unknown service '{service}'");
+                        }
+                        if let Some(p) = persona
+                            && !config.personas.contains_key(p)
+                        {
+                            bail!("formal.probes.{name}: unknown persona '{p}'");
+                        }
+                        for (hk, hv) in headers {
+                            env_guard::validate_header(hk, hv, &config.env_guard)
+                                .with_context(|| format!("formal.probes.{name}"))?;
+                        }
                     }
-                    if let Some(p) = persona
-                        && !config.personas.contains_key(p)
+                    FormalProbe::Dynamodb { .. } | FormalProbe::Sqs { .. }
+                        if config.aws.is_none() =>
                     {
-                        bail!("formal.probes.{name}: unknown persona '{p}'");
+                        bail!(
+                            "formal.probes.{name}: requires 'aws' configuration in anabasis.yaml"
+                        );
                     }
-                    for (hk, hv) in headers {
-                        env_guard::validate_header(hk, hv, &config.env_guard)
-                            .with_context(|| format!("formal.probes.{name}"))?;
-                    }
+                    _ => {}
                 }
             }
         }
@@ -1080,6 +1349,54 @@ impl ReproductionSpec {
                         && !QUEUE_NAME.is_match(q)
                     {
                         bail!("formal.probes.{name}: invalid redis queue '{q}'");
+                    }
+                }
+                FormalProbe::Exec {
+                    command,
+                    cwd,
+                    timeout_s,
+                    ..
+                } => {
+                    if command.trim().is_empty() {
+                        bail!("formal.probes.{name}: exec command cannot be empty");
+                    }
+                    if let Some(c) = cwd
+                        && c.trim().is_empty()
+                    {
+                        bail!("formal.probes.{name}: exec cwd cannot be empty");
+                    }
+                    if !(1..=MAX_EXEC_PROBE_TIMEOUT_S).contains(timeout_s) {
+                        bail!(
+                            "formal.probes.{name}: exec timeout_s must be 1..={MAX_EXEC_PROBE_TIMEOUT_S}"
+                        );
+                    }
+                }
+                FormalProbe::Dynamodb { table, payload, .. } => {
+                    if table.trim().is_empty() {
+                        bail!("formal.probes.{name}: dynamodb table cannot be empty");
+                    }
+                    if !payload.is_object() {
+                        bail!("formal.probes.{name}: dynamodb payload must be a JSON object");
+                    }
+                }
+                FormalProbe::Sqs {
+                    queue,
+                    queue_url,
+                    payload,
+                } => {
+                    if !payload.is_object() {
+                        bail!("formal.probes.{name}: sqs payload must be a JSON object");
+                    }
+                    if queue.is_some() && queue_url.is_some() {
+                        bail!(
+                            "formal.probes.{name}: sqs probe cannot set both queue and queue_url"
+                        );
+                    }
+                    let has_url_in_payload = payload.get("QueueUrl").is_some();
+                    if queue.is_none() && queue_url.is_none() && !has_url_in_payload {
+                        bail!(
+                            "formal.probes.{name}: sqs probe must specify queue, queue_url, or payload.QueueUrl"
+                        );
                     }
                 }
             }
@@ -1395,16 +1712,135 @@ impl ReproductionSpec {
                 if w.interval_s == 0 || w.interval_s > w.timeout_s {
                     bail!("{}: interval_s must be 1..=timeout_s", ctx());
                 }
-                if !matches!(
-                    *w.step,
-                    Step::Http(_) | Step::Sql(_) | Step::Log(_) | Step::Redis(_)
-                ) {
+                let allowed_inner = match w.step.as_ref() {
+                    Step::Http(_) | Step::Sql(_) | Step::Log(_) | Step::Redis(_) => true,
+                    Step::Dynamodb(d) => matches!(
+                        d.action,
+                        DynamodbAction::GetItem | DynamodbAction::Query | DynamodbAction::Scan
+                    ),
+                    Step::Sqs(s) => matches!(
+                        s.action,
+                        SqsAction::GetQueueUrl
+                            | SqsAction::GetQueueAttributes
+                            | SqsAction::ReceiveMessage
+                    ),
+                    _ => false,
+                };
+                if !allowed_inner {
                     bail!(
-                        "{}: wait_until only wraps http, sql, log, or redis steps",
+                        "{}: wait_until only wraps http, sql, log, redis, or read-only dynamodb/sqs steps",
                         ctx()
                     );
                 }
                 return self.validate_step(&w.step).with_context(ctx);
+            }
+            Step::Exec(e) => {
+                if e.command.trim().is_empty() {
+                    bail!("{}: exec command cannot be empty", ctx());
+                }
+                if let Some(cwd) = &e.cwd
+                    && cwd.trim().is_empty()
+                {
+                    bail!("{}: exec cwd cannot be empty", ctx());
+                }
+                if !(1..=MAX_EXEC_TIMEOUT_S).contains(&e.timeout_s) {
+                    bail!("{}: exec timeout_s must be 1..={MAX_EXEC_TIMEOUT_S}", ctx());
+                }
+                for key in &e.inherit_env {
+                    let lower = key.to_ascii_lowercase();
+                    if key.trim().is_empty()
+                        || key.contains('=')
+                        || key.chars().any(char::is_whitespace)
+                    {
+                        bail!("{}: invalid inherit_env entry '{key}'", ctx());
+                    }
+                    if lower.ends_with("_proxy") || lower == "proxy" {
+                        bail!(
+                            "{}: inherit_env cannot include proxy variable '{key}'",
+                            ctx()
+                        );
+                    }
+                }
+                if let ExecJsonSource::File(path) = &e.parse_json
+                    && (path.trim().is_empty()
+                        || Path::new(path).is_absolute()
+                        || path.split(['/', '\\']).any(|seg| seg == ".."))
+                {
+                    bail!(
+                        "{}: parse_json.file '{path}' must be a non-empty relative path free of '..'",
+                        ctx()
+                    );
+                }
+                if e.parse_json == ExecJsonSource::None && !e.expect.json.is_empty() {
+                    bail!(
+                        "{}: expect.json requires parse_json: stdout or parse_json: {{ file: ... }}",
+                        ctx()
+                    );
+                }
+                for needle in e
+                    .expect
+                    .stdout_contains
+                    .iter()
+                    .chain(&e.expect.stdout_not_contains)
+                {
+                    if needle.is_empty() {
+                        bail!(
+                            "{}: stdout_contains/stdout_not_contains cannot contain empty string",
+                            ctx()
+                        );
+                    }
+                }
+                validate_saves(&e.save, false).with_context(ctx)?;
+                &e.expect.json
+            }
+            Step::Dynamodb(d) => {
+                if d.table.trim().is_empty() {
+                    bail!("{}: dynamodb table cannot be empty", ctx());
+                }
+                if !d.payload.is_object() {
+                    bail!("{}: dynamodb payload must be a JSON object", ctx());
+                }
+                validate_saves(&d.save, false).with_context(ctx)?;
+                &d.expect
+            }
+            Step::Sqs(s) => {
+                if !s.payload.is_object() {
+                    bail!("{}: sqs payload must be a JSON object", ctx());
+                }
+                if s.queue.is_some() && s.queue_url.is_some() {
+                    bail!(
+                        "{}: sqs step cannot specify both queue and queue_url",
+                        ctx()
+                    );
+                }
+                match s.action {
+                    SqsAction::GetQueueUrl => {
+                        let has_name = s.queue.as_deref().is_some_and(|q| !q.trim().is_empty())
+                            || s.payload.get("QueueName").is_some();
+                        if !has_name {
+                            bail!(
+                                "{}: sqs get_queue_url requires queue or payload.QueueName",
+                                ctx()
+                            );
+                        }
+                    }
+                    SqsAction::GetQueueAttributes
+                    | SqsAction::SendMessage
+                    | SqsAction::ReceiveMessage
+                    | SqsAction::PurgeQueue => {
+                        let has_target = s.queue.as_deref().is_some_and(|q| !q.trim().is_empty())
+                            || s.queue_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                            || s.payload.get("QueueUrl").is_some();
+                        if !has_target {
+                            bail!(
+                                "{}: sqs step requires queue, queue_url, or payload.QueueUrl",
+                                ctx()
+                            );
+                        }
+                    }
+                }
+                validate_saves(&s.save, false).with_context(ctx)?;
+                &s.expect
             }
         };
 
@@ -1686,6 +2122,50 @@ fn validate_step_against_config(
             Ok(())
         }
         Step::WaitUntil(w) => validate_step_against_config(&w.step, config, forge_origin_ip),
+        Step::Exec(e) => {
+            for (k, raw_v) in &e.env {
+                // Static env_guard check: substitute `{{...}}` placeholders with safe probes;
+                // runtime re-validates the fully interpolated value before spawning.
+                let probe_v = if raw_v.contains("{{") {
+                    if env_guard::is_address_env(k) {
+                        "http://127.0.0.1:1".to_string()
+                    } else if env_guard::is_credential_env(k) {
+                        let prefix = config
+                            .env_guard
+                            .synthetic_prefixes
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("test-");
+                        format!("{prefix}placeholder")
+                    } else {
+                        "placeholder".to_string()
+                    }
+                } else {
+                    raw_v.clone()
+                };
+                env_guard::validate_env(EnvOrigin::Env, k, &probe_v, &config.env_guard)
+                    .with_context(|| format!("step '{}': exec.env", e.name))?;
+            }
+            Ok(())
+        }
+        Step::Dynamodb(d) => {
+            if config.aws.is_none() {
+                bail!(
+                    "step '{}': dynamodb step requires 'aws' configuration in anabasis.yaml",
+                    d.name
+                );
+            }
+            Ok(())
+        }
+        Step::Sqs(s) => {
+            if config.aws.is_none() {
+                bail!(
+                    "step '{}': sqs step requires 'aws' configuration in anabasis.yaml",
+                    s.name
+                );
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1978,5 +2458,132 @@ steps:
         let bad_flag = good.replace("VERIFY_MODE: \"true\"", "PLAIN_MODE: \"true\"");
         let spec_bad_flag = ReproductionSpec::parse_str(&bad_flag).unwrap();
         assert!(spec_bad_flag.validate_against_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_tags_exec_dynamodb_sqs_and_new_probes() {
+        let cfg = ProjectConfig::parse_str(
+            r#"
+version: 2
+containers:
+  localstack:
+    image: localstack/localstack:3.8.1
+    port: 4566
+    pull: never
+aws:
+  endpoint: "{{containers.localstack.url}}"
+  region: us-east-1
+"#,
+        )
+        .unwrap();
+
+        let yaml = r#"
+id: aws-exec-flow
+title: Exec plus DynamoDB and SQS steps with tags and probes
+source: v2.1-test
+tags: [auctions, smoke_1]
+formal:
+  spec: WalletLedger.tla
+  probes:
+    ddb_wallet:
+      type: dynamodb
+      action: get_item
+      table: wallets
+      payload:
+        Key: { id: { S: "w1" } }
+    sqs_depth:
+      type: sqs
+      queue: auctions.fifo
+    cli_state:
+      type: exec
+      command: node
+      args: ["-e", "console.log('{}')"]
+steps:
+  - type: exec
+    name: run vitest suite
+    command: node
+    args: ["-e", "console.log(JSON.stringify({numPassedTests:2,numFailedTests:0}))"]
+    env:
+      APP_MODE: test
+      LOCAL_ENDPOINT: "{{containers.localstack.url}}"
+    parse_json: stdout
+    expect:
+      exit_code: 0
+      json:
+        - { path: numPassedTests, gte: 1 }
+        - { path: numFailedTests, equals: 0 }
+  - type: exec
+    name: parse json report file
+    command: "echo ok"
+    parse_json: { file: "reports/vitest.json" }
+    expect:
+      json:
+        - { path: total, gt: 0 }
+  - type: dynamodb
+    name: read wallet item
+    action: get_item
+    table: wallets
+    payload:
+      Key: { id: { S: "w1" } }
+    expect:
+      - { path: Item.available, gte: 0 }
+  - type: sqs
+    name: send fifo event
+    action: send_message
+    queue: auctions.fifo
+    payload:
+      MessageBody: '{"event":"bid"}'
+      MessageGroupId: auction-1
+      MessageDeduplicationId: dedup-1
+    expect:
+      - { path: MessageId, exists: true }
+"#;
+        let spec = ReproductionSpec::parse_str(yaml).unwrap();
+        spec.validate_against_config(&cfg).unwrap();
+        assert_eq!(spec.tags, vec!["auctions", "smoke_1"]);
+        assert_eq!(spec.steps.len(), 4);
+
+        // Invalid tag (uppercase) rejected.
+        let bad_tag = yaml.replace("auctions", "BadTag");
+        assert!(ReproductionSpec::parse_str(&bad_tag).is_err());
+
+        // Duplicate tag rejected.
+        let dup_tag = yaml.replace("smoke_1", "auctions");
+        assert!(ReproductionSpec::parse_str(&dup_tag).is_err());
+
+        // expect.json without parse_json rejected.
+        let bad_exec_json = r#"
+id: bad-exec
+title: Bad exec json
+source: test
+steps:
+  - type: exec
+    name: check
+    command: echo hi
+    expect:
+      json:
+        - { path: ok, equals: true }
+"#;
+        assert!(ReproductionSpec::parse_str(bad_exec_json).is_err());
+
+        // Proxy var in inherit_env rejected.
+        let bad_inherit = r#"
+id: bad-inherit
+title: Proxy inherit rejected
+source: test
+steps:
+  - type: exec
+    name: check
+    command: echo hi
+    inherit_env: [PATH, HTTPS_PROXY]
+"#;
+        assert!(ReproductionSpec::parse_str(bad_inherit).is_err());
+
+        // DynamoDB step fails validate_against_config when config.aws is absent.
+        let no_aws_cfg = ProjectConfig::parse_str(
+            "version: 2\nservices:\n  api: { url: http://127.0.0.1:3000 }\n",
+        )
+        .unwrap();
+        assert!(spec.validate_against_config(&no_aws_cfg).is_err());
     }
 }

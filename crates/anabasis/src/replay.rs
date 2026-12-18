@@ -88,6 +88,9 @@ pub const KNOWN_STEP_TYPES: &[&str] = &[
     "log",
     "sleep",
     "wait_until",
+    "exec",
+    "dynamodb",
+    "sqs",
 ];
 
 // -----------------------------------------------------------------------------
@@ -270,6 +273,9 @@ pub fn step_kind(step: &Step) -> &'static str {
         Step::Log(_) => "log",
         Step::Sleep(_) => "sleep",
         Step::WaitUntil(_) => "wait_until",
+        Step::Exec(_) => "exec",
+        Step::Dynamodb(_) => "dynamodb",
+        Step::Sqs(_) => "sqs",
     }
 }
 

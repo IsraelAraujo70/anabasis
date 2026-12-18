@@ -46,6 +46,10 @@ static INTEGER_RE: LazyLock<Regex> =
 /// domain name or URL.
 static IDENTIFIER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$").unwrap());
+static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        .unwrap()
+});
 static HEADER_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,63}$").unwrap());
 static PROVIDER_ARG_LITERAL_RE: LazyLock<Regex> =
@@ -301,13 +305,16 @@ pub fn validate_env(
         return Ok(());
     }
 
-    if matches!(value, "true" | "false") || is_safe_integer(value) || IDENTIFIER_RE.is_match(value)
+    if matches!(value, "true" | "false")
+        || is_safe_integer(value)
+        || IDENTIFIER_RE.is_match(value)
+        || UUID_RE.is_match(value)
     {
         return Ok(());
     }
 
     bail!(
-        "{name}={value}: value must be boolean, safe integer (1-7 or 11-20 non-IPv4 digits), single-label identifier, or loopback URL"
+        "{name}={value}: value must be boolean, safe integer (1-7 or 11-20 non-IPv4 digits), single-label identifier, UUID, or loopback URL"
     );
 }
 

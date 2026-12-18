@@ -36,7 +36,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+use crate::aws::ResolvedAwsConfig;
 use crate::config::{DatabaseConfig, HookSpec, MAX_SLOTS_LIMIT, ProjectConfig, ServiceConfig};
+use crate::containers::{self, RunningContainers};
 use crate::env_guard::{self, EnvOrigin};
 use crate::provider::{self, RunningProviders};
 use crate::redact;
@@ -70,11 +72,15 @@ static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub struct SlotContext {
     pub slot: u8,
     pub sha: String,
+    pub run_id: String,
+    pub random_uuid: String,
     pub workdir: PathBuf,
     pub worktree: PathBuf,
     pub offset: u16,
     pub service_ports: BTreeMap<String, u16>,
     pub service_urls: BTreeMap<String, String>,
+    pub container_ports: BTreeMap<String, u16>,
+    pub container_extra_ports: BTreeMap<String, BTreeMap<String, u16>>,
     pub database_port: Option<u16>,
     pub redis_port: Option<u16>,
     pub provider_port_base: u16,
@@ -83,7 +89,7 @@ pub struct SlotContext {
 
 impl SlotContext {
     /// Builds a [`SlotContext`] for `slot` by applying `PortOffset` to all declared
-    /// service, database, Redis, provider, and `slots.ports` base ports.
+    /// service, container, database, Redis, provider, and `slots.ports` base ports.
     pub fn new(
         config: &ProjectConfig,
         slot: u8,
@@ -92,6 +98,8 @@ impl SlotContext {
         worktree: PathBuf,
     ) -> Result<Self> {
         let sha = sha.into();
+        let random_uuid = containers::random_uuid_v4();
+        let run_id = containers::generate_run_id();
         let port_offset = config
             .slots
             .as_ref()
@@ -114,6 +122,23 @@ impl SlotContext {
                 service_urls.insert(name.clone(), format!("http://127.0.0.1:{shifted}"));
             } else if let Some(url) = &svc.url {
                 service_urls.insert(name.clone(), url.trim_end_matches('/').to_string());
+            }
+        }
+
+        let mut container_ports = BTreeMap::new();
+        let mut container_extra_ports = BTreeMap::new();
+        for (name, container) in &config.containers {
+            if let Some(base) = container.port {
+                let shifted = shift(base, &format!("containers.{name}"))?;
+                container_ports.insert(name.clone(), shifted);
+            }
+            if !container.ports.is_empty() {
+                let mut extras = BTreeMap::new();
+                for (pname, pmap) in &container.ports {
+                    let shifted = shift(pmap.port, &format!("containers.{name}.ports.{pname}"))?;
+                    extras.insert(pname.clone(), shifted);
+                }
+                container_extra_ports.insert(name.clone(), extras);
             }
         }
 
@@ -140,11 +165,15 @@ impl SlotContext {
         let mut ctx = Self {
             slot,
             sha,
+            run_id,
+            random_uuid,
             workdir,
             worktree,
             offset,
             service_ports,
             service_urls,
+            container_ports,
+            container_extra_ports,
             database_port,
             redis_port,
             provider_port_base,
@@ -240,6 +269,8 @@ impl SlotContext {
             "slot" => Ok(self.slot.to_string()),
             "sha" => Ok(self.sha.clone()),
             "sha7" => Ok(short_sha(&self.sha).to_string()),
+            "run_id" => Ok(self.run_id.clone()),
+            "random_uuid" => Ok(self.random_uuid.clone()),
             "workdir" => Ok(self.workdir.display().to_string()),
             "worktree" => Ok(self.worktree.display().to_string()),
             "database.port" => self
@@ -282,9 +313,96 @@ impl SlotContext {
                             )
                         });
                 }
+                if let Some(rest) = key.strip_prefix("containers.") {
+                    if let Some(name) = rest.strip_suffix(".port") {
+                        return self
+                            .container_ports
+                            .get(name)
+                            .map(|p| p.to_string())
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "template '{{{{containers.{name}.port}}}}': container '{name}' has no primary port configured"
+                                )
+                            });
+                    }
+                    if let Some(name) = rest.strip_suffix(".url") {
+                        return self
+                            .container_ports
+                            .get(name)
+                            .map(|p| format!("http://127.0.0.1:{p}"))
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "template '{{{{containers.{name}.url}}}}': container '{name}' has no primary port configured"
+                                )
+                            });
+                    }
+                    if let Some((name, pname)) = rest.split_once(".ports.") {
+                        return self
+                            .container_extra_ports
+                            .get(name)
+                            .and_then(|m| m.get(pname))
+                            .map(|p| p.to_string())
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "template '{{{{containers.{name}.ports.{pname}}}}}': unknown container port"
+                                )
+                            });
+                    }
+                }
                 bail!("unknown template placeholder '{{{{{key}}}}}'")
             }
         }
+    }
+
+    /// Exports all slot/container/run template tokens as a flat lookup table for step
+    /// runtime interpolation (`{{slot}}`, `{{run_id}}`, `{{random_uuid}}`,
+    /// `{{containers.<name>.port}}`, `{{containers.<name>.url}}`, etc.).
+    pub fn runtime_templates(&self, aws: Option<&ResolvedAwsConfig>) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        map.insert("slot".to_string(), self.slot.to_string());
+        map.insert("run_id".to_string(), self.run_id.clone());
+        map.insert("random_uuid".to_string(), self.random_uuid.clone());
+        map.insert("workdir".to_string(), self.workdir.display().to_string());
+        map.insert("worktree".to_string(), self.worktree.display().to_string());
+        if !self.sha.is_empty() {
+            map.insert("sha".to_string(), self.sha.clone());
+            map.insert("sha7".to_string(), short_sha(&self.sha).to_string());
+        }
+        for (name, port) in &self.service_ports {
+            map.insert(format!("services.{name}.port"), port.to_string());
+        }
+        for (name, url) in &self.service_urls {
+            map.insert(format!("services.{name}.url"), url.clone());
+        }
+        for (name, port) in &self.container_ports {
+            map.insert(format!("containers.{name}.port"), port.to_string());
+            map.insert(
+                format!("containers.{name}.url"),
+                format!("http://127.0.0.1:{port}"),
+            );
+        }
+        for (name, extras) in &self.container_extra_ports {
+            for (pname, port) in extras {
+                map.insert(format!("containers.{name}.ports.{pname}"), port.to_string());
+            }
+        }
+        if let Some(p) = self.database_port {
+            map.insert("database.port".to_string(), p.to_string());
+        }
+        if let Some(p) = self.redis_port {
+            map.insert("redis.port".to_string(), p.to_string());
+        }
+        for (name, port) in &self.aux_ports {
+            map.insert(format!("ports.{name}"), port.to_string());
+        }
+        if let Some(aws_cfg) = aws {
+            map.insert("aws.endpoint".to_string(), aws_cfg.endpoint.clone());
+            map.insert("aws.region".to_string(), aws_cfg.region.clone());
+            if let Some(prefix) = &aws_cfg.table_prefix {
+                map.insert("aws.table_prefix".to_string(), prefix.clone());
+            }
+        }
+        map
     }
 
     /// Renders `config.slots.env` for this slot. A single `{{random_hex_32}}` value is
@@ -1834,6 +1952,13 @@ impl Workbench {
             return fail_early(format!("clear service logs: {e:#}"));
         }
 
+        // 1b. Start managed isolated containers / compose (if configured).
+        let _running_containers =
+            match RunningContainers::start_all(&self.config, ctx, &self.config_dir) {
+                Ok(c) => c,
+                Err(e) => return fail_early(format!("containers startup: {e:#}")),
+            };
+
         // 2. Ensure Postgres template DB exists and matches this SHA.
         if let Err(e) = self.ensure_template(ctx, &required_services, opts.allow_template_create) {
             return fail_early(format!("database template: {e:#}"));
@@ -2020,6 +2145,19 @@ impl Workbench {
             }
         };
 
+        let resolved_aws = match &self.config.aws {
+            Some(aws_cfg) => match ResolvedAwsConfig::resolve(aws_cfg, ctx, &self.config.env_guard)
+            {
+                Ok(resolved) => Some(resolved),
+                Err(e) => {
+                    stop_managed_children(&mut managed_children);
+                    return fail_early(format!("aws config: {e:#}"));
+                }
+            },
+            None => None,
+        };
+        let runtime_templates = ctx.runtime_templates(resolved_aws.as_ref());
+
         let target = RunTarget {
             root_dir: ctx.worktree.clone(),
             config_dir: self.config_dir.clone(),
@@ -2027,6 +2165,8 @@ impl Workbench {
             services: resolved_services,
             database_url,
             redis: redis_endpoint,
+            aws: resolved_aws,
+            runtime_templates,
             providers: provider_records,
             applied_flags: spec.requires.flags.clone(),
             applied_env,
@@ -2038,9 +2178,10 @@ impl Workbench {
 
         let result = runner::execute(spec, &self.config, &target, &evidence_dir);
 
-        // Tear down services and fake providers before returning.
+        // Tear down services, containers, and fake providers before returning.
         stop_managed_children(&mut managed_children);
         drop(_up_guard);
+        drop(_running_containers);
         drop(running_providers);
         let _ = std::fs::remove_file(&env_file_path);
 
@@ -2294,6 +2435,13 @@ impl Workbench {
             }
         }
 
+        if !self.config.containers.is_empty() || self.config.compose.is_some() {
+            let removed = containers::remove_managed_containers(target_slot)?;
+            for id in removed {
+                lines.push(format!("managed container '{id}' removed"));
+            }
+        }
+
         Ok(lines)
     }
 
@@ -2379,6 +2527,12 @@ impl Workbench {
             }
             if stopped {
                 lines.push(format!("service '{name}' stopped"));
+            }
+        }
+        if !self.config.containers.is_empty() || self.config.compose.is_some() {
+            let removed = containers::remove_managed_containers(Some(0))?;
+            for id in removed {
+                lines.push(format!("managed container '{id}' removed"));
             }
         }
         Ok(lines)
@@ -2574,7 +2728,10 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA {schema}
         .with_context(|| format!("failed to grant schema '{schema}' permissions to role '{name}'"))
 }
 
-fn run_command_with_timeout(mut cmd: Command, timeout: Option<Duration>) -> Result<Output> {
+pub(crate) fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Option<Duration>,
+) -> Result<Output> {
     let mut child = cmd.spawn()?;
     let mut stdout_pipe = child.stdout.take().expect("piped stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
