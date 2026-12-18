@@ -9,6 +9,17 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+## 2.2.1 - 2026-12-18
+
+### Repository-Aware `anabasis setup` Skill Generation
+
+**Added**
+
+- **Detected Repository Layout in `anabasis setup` (`setup.rs`, #254):**
+  - Added `DetectedLayout` with symlink-safe probing restricted to the repository root to detect existing `anabasis.yaml` / `anabasis.yml`, specs directories (`qa/anabasis/specs`, `anabasis/formal`, `anabasis/specs`, `specs`), action maps (`qa/anabasis/action-maps`, `anabasis/action-maps`, `action-maps`, `action-map.yaml`, `action_map.yaml`), mutants directories (`qa/anabasis/mutants`, `anabasis/mutants`, `mutants`), and TLA+ models under `formal/` (recursive up to depth 2, sorted lexicographically).
+  - Tailored generated `.agents/skills/anabasis/SKILL.md` and `.claude/skills/anabasis/SKILL.md` via `render_skill_md(&DetectedLayout)` to reference real detected repository paths (falling back to clean defaults `specs/health.yaml`, `action-map.yaml`, `mutants/`, `formal/Model.tla` for new repos), while preserving YAML frontmatter and v2.2 guidance (`formal.observe_defaults`, `explore`, `pr-proof`, `mutant-suite`, `mcp`).
+  - Exposed `detected_layout` in `SetupSummary` JSON output and preserved existing `anabasis.yaml` and real specs when running `anabasis setup --agents <target>` (or `--mcp`) in already-configured repositories without `--force`.
+
 ## 2.2.0 - 2026-12-18
 
 ### Anabasis v2.2: Chaos Proxy & Virtual Clock, Model-Guided Concurrency Fuzzer (`explore`), Formal Mutation Score (`mutant-suite`), Proof-Carrying PR Bundles (`pr-proof`), Native MCP Server & Agent Onboarding (`setup`), and `observe_defaults`

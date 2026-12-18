@@ -252,6 +252,159 @@ fn cli_setup_agents_auto_and_mcp_conflict_refusal() {
     assert!(!conflict.path().join("anabasis.yaml").exists());
 }
 
+#[test]
+fn cli_setup_detects_moneria_insiderxl_and_empty_repo_layouts_without_clobbering_config() {
+    // 1. moneria-api style repo with existing anabasis.yaml: `--agents claude` preserves config
+    //    and writes SKILL.md pointing to real detected paths.
+    let moneria = tempfile::tempdir().unwrap();
+    let mroot = moneria.path();
+    let existing_cfg = "version: 2\nservices:\n  public-api:\n    url: http://127.0.0.1:18080\n";
+    std::fs::write(mroot.join("anabasis.yaml"), existing_cfg).unwrap();
+    std::fs::create_dir_all(mroot.join("qa/anabasis/specs")).unwrap();
+    std::fs::write(
+        mroot.join("qa/anabasis/specs/formal-cash-out.yaml"),
+        "id: formal-cash-out\ntitle: Cash out\nsteps: []\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(mroot.join("qa/anabasis/action-maps")).unwrap();
+    std::fs::write(
+        mroot.join("qa/anabasis/action-maps/cash-out.yaml"),
+        "spec: formal/cash-out/CashOut.tla\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(mroot.join("formal/cash-out")).unwrap();
+    std::fs::write(
+        mroot.join("formal/cash-out/CashOut.tla"),
+        "---- MODULE CashOut ----\n====\n",
+    )
+    .unwrap();
+
+    let (mcode, _, mjson, merr) = run_bin(&[
+        "setup",
+        "--dir",
+        mroot.to_str().unwrap(),
+        "--agents",
+        "claude",
+    ]);
+    assert_eq!(mcode, 0, "moneria setup failed:\nstderr: {merr}");
+    assert_eq!(
+        std::fs::read_to_string(mroot.join("anabasis.yaml")).unwrap(),
+        existing_cfg
+    );
+    assert!(!mroot.join("specs/health.yaml").exists());
+    assert_eq!(mjson["detected_layout"]["specs_dir"], "qa/anabasis/specs");
+    assert_eq!(
+        mjson["detected_layout"]["example_spec"],
+        "qa/anabasis/specs/formal-cash-out.yaml"
+    );
+    assert_eq!(
+        mjson["detected_layout"]["action_maps_dir"],
+        "qa/anabasis/action-maps"
+    );
+    assert_eq!(
+        mjson["detected_layout"]["example_action_map"],
+        "qa/anabasis/action-maps/cash-out.yaml"
+    );
+    assert_eq!(
+        mjson["detected_layout"]["example_tla"],
+        "formal/cash-out/CashOut.tla"
+    );
+
+    let mskill = std::fs::read_to_string(mroot.join(".claude/skills/anabasis/SKILL.md")).unwrap();
+    assert!(mskill.starts_with("---\nname: anabasis\n"));
+    assert!(mskill.contains("qa/anabasis/specs/formal-cash-out.yaml"));
+    assert!(mskill.contains("qa/anabasis/action-maps/cash-out.yaml"));
+    assert!(mskill.contains("formal/cash-out/CashOut.tla"));
+    assert!(mskill.contains("formal.observe_defaults"));
+    assert!(!mskill.contains("action_map.yaml"));
+    assert!(!mskill.contains("specs/spec.yaml"));
+
+    // Running again without --force refuses to overwrite existing SKILL.md (exit 3).
+    let (mcode2, _, _, merr2) = run_bin(&[
+        "setup",
+        "--dir",
+        mroot.to_str().unwrap(),
+        "--agents",
+        "claude",
+    ]);
+    assert_eq!(mcode2, 3, "expected exit 3 on second run: {merr2}");
+    assert!(merr2.contains("--force"), "{merr2}");
+
+    // 2. InsiderXL style repo: anabasis/formal + anabasis/action-maps + formal/AuctionProxy.tla.
+    let insider = tempfile::tempdir().unwrap();
+    let iroot = insider.path();
+    std::fs::create_dir_all(iroot.join("anabasis/formal")).unwrap();
+    std::fs::write(
+        iroot.join("anabasis/formal/auction-proxy-formal.yaml"),
+        "id: auction-proxy-formal\ntitle: Auction proxy\nsteps: []\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(iroot.join("anabasis/action-maps")).unwrap();
+    std::fs::write(
+        iroot.join("anabasis/action-maps/auction-proxy.yaml"),
+        "spec: formal/AuctionProxy.tla\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(iroot.join("formal")).unwrap();
+    std::fs::write(
+        iroot.join("formal/AuctionProxy.tla"),
+        "---- MODULE AuctionProxy ----\n====\n",
+    )
+    .unwrap();
+
+    let (icode, _, ijson, ierr) = run_bin(&[
+        "setup",
+        "--dir",
+        iroot.to_str().unwrap(),
+        "--agents",
+        "both",
+    ]);
+    assert_eq!(icode, 0, "insiderxl setup failed:\nstderr: {ierr}");
+    assert_eq!(ijson["detected_layout"]["specs_dir"], "anabasis/formal");
+    assert_eq!(
+        ijson["detected_layout"]["example_spec"],
+        "anabasis/formal/auction-proxy-formal.yaml"
+    );
+    assert_eq!(
+        ijson["detected_layout"]["example_action_map"],
+        "anabasis/action-maps/auction-proxy.yaml"
+    );
+    assert_eq!(
+        ijson["detected_layout"]["example_tla"],
+        "formal/AuctionProxy.tla"
+    );
+    let iskill = std::fs::read_to_string(iroot.join(".agents/skills/anabasis/SKILL.md")).unwrap();
+    assert!(iskill.contains("anabasis/formal/auction-proxy-formal.yaml"));
+    assert!(iskill.contains("anabasis/action-maps/auction-proxy.yaml"));
+    assert!(iskill.contains("formal/AuctionProxy.tla"));
+    assert!(!iskill.contains("action_map.yaml"));
+    assert!(!iskill.contains("specs/spec.yaml"));
+
+    // 3. Empty/new repo: clean defaults.
+    let fresh = tempfile::tempdir().unwrap();
+    let froot = fresh.path();
+    let (fcode, _, fjson, ferr) = run_bin(&["setup", "--dir", froot.to_str().unwrap()]);
+    assert_eq!(fcode, 0, "fresh setup failed:\nstderr: {ferr}");
+    assert_eq!(fjson["detected_layout"]["specs_dir"], "specs");
+    assert_eq!(
+        fjson["detected_layout"]["example_spec"],
+        "specs/health.yaml"
+    );
+    assert_eq!(
+        fjson["detected_layout"]["example_action_map"],
+        "action-map.yaml"
+    );
+    assert_eq!(fjson["detected_layout"]["mutants_dir"], "mutants");
+    assert_eq!(fjson["detected_layout"]["example_tla"], "formal/Model.tla");
+    let fskill = std::fs::read_to_string(froot.join(".agents/skills/anabasis/SKILL.md")).unwrap();
+    assert!(fskill.contains("specs/health.yaml"));
+    assert!(fskill.contains("action-map.yaml"));
+    assert!(fskill.contains("mutants/"));
+    assert!(fskill.contains("formal/Model.tla"));
+    assert!(!fskill.contains("action_map.yaml"));
+    assert!(!fskill.contains("specs/spec.yaml"));
+}
+
 // =============================================================================
 // 2. `anabasis pr-proof` CLI E2E
 // =============================================================================
