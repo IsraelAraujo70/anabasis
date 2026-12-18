@@ -158,6 +158,40 @@ pub enum Command {
 
     /// Diagnose environment health without mutating state (config, git, Docker, ports, services).
     Doctor,
+
+    /// Synthesize runnable reproduction YAML specs from TLA+ counterexamples, witnesses, or suite.json gaps.
+    Synthesize {
+        /// Path to the TLA+ specification (.tla). Required in counterexample and action modes.
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Optional TLA+ configuration file (.cfg).
+        #[arg(long)]
+        cfg: Option<PathBuf>,
+        /// Path to the action_map.yaml mapping TLA+ actions to YAML step templates.
+        #[arg(long)]
+        map: PathBuf,
+        /// Output YAML file path (or output directory in suite-uncovered mode).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Synthesis mode: counterexample, action, or suite-uncovered.
+        #[arg(long, value_enum)]
+        mode: Option<crate::synthesize::SynthesizeMode>,
+        /// Target TLA+ action name for `--mode action`.
+        #[arg(long)]
+        target_action: Option<String>,
+        /// Path to suite.json for `--mode suite-uncovered`.
+        #[arg(long)]
+        suite: Option<PathBuf>,
+        /// Maximum distinct states explored during search.
+        #[arg(long, default_value_t = crate::synthesize::DEFAULT_SYNTH_MAX_STATES)]
+        max_states: usize,
+        /// Maximum transition depth from Init during search.
+        #[arg(long, default_value_t = crate::synthesize::DEFAULT_SYNTH_MAX_DEPTH)]
+        max_depth: usize,
+        /// Enable grouping consecutive HTTP actions into `http_concurrent` steps.
+        #[arg(long)]
+        concurrent: bool,
+    },
 }
 
 /// Entrypoint invoked by `main`. Maps `clap` usage errors to exit code `3` so
@@ -387,6 +421,79 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 .context("failed to serialize doctor report JSON")?;
             println!("{rendered}");
             Ok(if report.healthy { EXIT_OK } else { EXIT_FAIL })
+        }
+        Command::Synthesize {
+            spec,
+            cfg,
+            map,
+            out,
+            mode,
+            target_action,
+            suite,
+            max_states,
+            max_depth,
+            concurrent,
+        } => {
+            let resolved_mode = match mode {
+                Some(m) => m,
+                None if suite.is_some() => crate::synthesize::SynthesizeMode::SuiteUncovered,
+                None if target_action.is_some() => crate::synthesize::SynthesizeMode::Action,
+                None => crate::synthesize::SynthesizeMode::Counterexample,
+            };
+
+            let (formal_defaults, search_roots) = if let Some(config_path) = cli.config {
+                let config = ProjectConfig::load(&config_path)?;
+                let config_dir = config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let mut roots = Vec::new();
+                let repo_opt = cli.repo.or_else(|| {
+                    config.repo.as_deref().map(|r| {
+                        let p = Path::new(r);
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            config_dir.join(p)
+                        }
+                    })
+                });
+                if let Some(repo) = repo_opt
+                    && repo.is_dir()
+                {
+                    roots.push(repo);
+                }
+                roots.push(config_dir);
+                (config.formal, roots)
+            } else {
+                let mut roots = Vec::new();
+                if let Some(repo) = cli.repo
+                    && repo.is_dir()
+                {
+                    roots.push(repo);
+                }
+                (crate::config::FormalDefaults::default(), roots)
+            };
+
+            let report = crate::synthesize::synthesize(&crate::synthesize::SynthesizeOptions {
+                spec: spec.as_deref(),
+                cfg: cfg.as_deref(),
+                map: &map,
+                out: out.as_deref(),
+                mode: resolved_mode,
+                target_action: target_action.as_deref(),
+                suite: suite.as_deref(),
+                max_states,
+                max_depth,
+                concurrent,
+                formal_defaults: &formal_defaults,
+                search_roots: &search_roots,
+            })?;
+            let rendered = serde_json::to_string_pretty(&report)
+                .context("failed to serialize synthesize report JSON")?;
+            println!("{rendered}");
+            Ok(EXIT_OK)
         }
     }
 }
