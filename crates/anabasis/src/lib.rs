@@ -7,6 +7,7 @@
 pub mod cli;
 pub mod config;
 pub mod env_guard;
+pub mod formal;
 pub mod json_match;
 pub mod redact;
 pub mod redis;
