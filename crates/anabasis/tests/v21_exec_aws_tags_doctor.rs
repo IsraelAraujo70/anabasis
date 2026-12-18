@@ -933,3 +933,153 @@ steps:
     assert_eq!(parsed["outcome"], "pass");
     assert_eq!(parsed["formal"]["status"], "conforms");
 }
+
+#[cfg(unix)]
+#[test]
+fn e2e_suite_scoped_container_reuses_container_reruns_setup_with_fresh_uuid_and_drops() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let bin_dir = root.join("fake-bin");
+    let specs_dir = root.join("specs");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&specs_dir).unwrap();
+
+    let docker_log = root.join("docker.log");
+    let setup_log = root.join("setup.log");
+    let fake_docker = bin_dir.join("docker");
+    std::fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cmd="${{1:-}}"
+printf '%s\n' "$*" >> "{}"
+case "$cmd" in
+  run)
+    echo "fake-suite-container-1234"
+    ;;
+  inspect)
+    echo "true"
+    ;;
+  rm)
+    ;;
+  *)
+    ;;
+esac
+"#,
+            docker_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_docker).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_docker, perms).unwrap();
+
+    let srv = LoopbackHttpServer::start(|_, _, _, _| (200, json!({ "ok": true }).to_string()));
+    let config_path = root.join("anabasis.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"version: 2
+services:
+  api:
+    url: http://127.0.0.1:{}
+containers:
+  mockstack:
+    image: fake/mockstack:1
+    scope: suite
+    tcp_ready: false
+    setup: 'printf "%s\n" "$ANABASIS_RANDOM_UUID" >> "{}"'
+"#,
+            srv.port,
+            setup_log.display()
+        ),
+    )
+    .unwrap();
+
+    for idx in [1, 2] {
+        std::fs::write(
+            specs_dir.join(format!("0{idx}-check.yaml")),
+            format!(
+                r#"id: suite-scope-{idx}
+title: Suite scope check {idx}
+source: v2.1-test
+steps:
+  - type: http
+    name: ping
+    service: api
+    method: GET
+    path: /ok
+    expect:
+      status: 200
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", bin_dir.display());
+    let out_dir = root.join("suite-out");
+    let (code, stdout, parsed, stderr) = run_cli(
+        &config_path,
+        &[
+            "suite",
+            specs_dir.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+        ],
+        &[("PATH", &custom_path)],
+    );
+
+    assert_eq!(code, 0, "suite failed:\n{stdout}\n{stderr}");
+    assert_eq!(parsed["passed"], 2);
+    assert_eq!(parsed["total"], 2);
+
+    let docker_lines: Vec<String> = std::fs::read_to_string(&docker_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let run_count = docker_lines
+        .iter()
+        .filter(|l| l.starts_with("run "))
+        .count();
+    let rm_count = docker_lines
+        .iter()
+        .filter(|l| l == &"rm -f fake-suite-container-1234")
+        .count();
+    let inspect_count = docker_lines
+        .iter()
+        .filter(|l| l.starts_with("inspect "))
+        .count();
+    assert_eq!(
+        run_count, 1,
+        "scope: suite must start container once per worker: {docker_lines:?}"
+    );
+    assert_eq!(
+        inspect_count, 2,
+        "each spec run must check reused suite container health: {docker_lines:?}"
+    );
+    assert_eq!(
+        rm_count, 1,
+        "Drop must remove suite container once on worker exit: {docker_lines:?}"
+    );
+
+    let uuids: Vec<String> = std::fs::read_to_string(&setup_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        uuids.len(),
+        2,
+        "setup must run once per spec with fresh random_uuid: {uuids:?}"
+    );
+    assert_ne!(
+        uuids[0], uuids[1],
+        "each spec must receive a distinct ANABASIS_RANDOM_UUID: {uuids:?}"
+    );
+}

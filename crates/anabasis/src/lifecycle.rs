@@ -98,6 +98,8 @@ impl SlotContext {
         worktree: PathBuf,
     ) -> Result<Self> {
         let sha = sha.into();
+        let workdir = absolutize_path(&workdir)?;
+        let worktree = absolutize_path(&worktree)?;
         let random_uuid = containers::random_uuid_v4();
         let run_id = containers::generate_run_id();
         let port_offset = config
@@ -194,6 +196,15 @@ impl SlotContext {
         }
 
         Ok(ctx)
+    }
+
+    /// Returns a clone of this [`SlotContext`] with a fresh `run_id` and `random_uuid`
+    /// while preserving the slot number, SHA, workdir, worktree, and shifted ports.
+    pub fn fresh_run(&self) -> Self {
+        let mut next = self.clone();
+        next.random_uuid = containers::random_uuid_v4();
+        next.run_id = containers::generate_run_id();
+        next
     }
 
     /// Returns the loopback port for the `index`-th fake provider in this slot.
@@ -685,6 +696,8 @@ pub struct RunOnceOptions<'a> {
     pub sha: Option<&'a str>,
     /// Pre-reserved slot to reuse (used by `pair`, `mutant`, `suite`).
     pub reservation: Option<&'a SlotReservation>,
+    /// Optional suite-scoped running containers to reuse across specs on the same worker/slot.
+    pub reused_containers: Option<&'a RunningContainers>,
     /// Optional worktree override (used by `mutant` to run inside a mutant worktree on
     /// an already-reserved clean slot).
     pub worktree_override: Option<&'a Path>,
@@ -710,6 +723,7 @@ impl Default for RunOnceOptions<'_> {
         Self {
             sha: None,
             reservation: None,
+            reused_containers: None,
             worktree_override: None,
             allow_template_create: true,
             out_dir: None,
@@ -740,16 +754,18 @@ impl Workbench {
         repo_override: Option<PathBuf>,
         slots_override: Option<u8>,
     ) -> Result<Self> {
+        let config_dir = absolutize_path(&config_dir)?;
         let workdir = match workdir_override {
-            Some(w) => w,
-            None => resolve_under(&config_dir, &config.workdir),
+            Some(w) => absolutize_path(&w)?,
+            None => absolutize_path(&resolve_under(&config_dir, &config.workdir))?,
         };
         let repo = match repo_override {
-            Some(r) => Some(r),
+            Some(r) => Some(absolutize_path(&r)?),
             None => config
                 .repo
                 .as_deref()
-                .map(|r| resolve_under(&config_dir, r)),
+                .map(|r| absolutize_path(&resolve_under(&config_dir, r)))
+                .transpose()?,
         };
 
         let max_slots = config
@@ -1446,17 +1462,24 @@ impl Workbench {
         };
 
         let slot_env = self.render_slot_env_with_key(ctx, &random_hex)?;
-        let dead_proxy = env_guard::dead_proxy_env(&self.config.env_guard);
+        // `lifecycle.prepare` installs dependencies (e.g. cold cache) so it does not receive
+        // `dead_proxy` by default; all other hooks (`build`, `up`, `reset`, etc.) enforce it.
+        let apply_dead_proxy = hook_name != "prepare";
+        let dead_proxy = if apply_dead_proxy {
+            env_guard::dead_proxy_env(&self.config.env_guard)
+        } else {
+            BTreeMap::new()
+        };
 
         let mut cmd = runner::build_shell_command(&command_str, true);
         cmd.current_dir(&cwd).env_clear();
 
-        // Inherit caller environment stripped of proxy variables and configured flag prefix
-        // so caller shell overrides never leak into isolated runs.
+        // Inherit caller environment stripped of proxy variables (when dead_proxy applies)
+        // and configured flag prefix so caller shell overrides never leak into isolated runs.
         let flag_prefix = self.config.env_guard.flag_prefix.as_deref();
         for (k, v) in std::env::vars() {
             let lower = k.to_ascii_lowercase();
-            if lower.ends_with("_proxy") || lower == "proxy" {
+            if apply_dead_proxy && (lower.ends_with("_proxy") || lower == "proxy") {
                 continue;
             }
             if let Some(fp) = flag_prefix
@@ -1472,7 +1495,7 @@ impl Workbench {
         // 2. Anabasis slot metadata convenience vars
         // 3. Rendered `slots.env` (always overrides conflicting reproduction flags/env)
         // 4. Hook-specific `env`
-        // 5. Dead proxy (highest precedence: never bypassed)
+        // 5. Dead proxy (highest precedence when active: never bypassed)
         cmd.envs(flags);
         cmd.envs(extra_env);
         cmd.env("ANABASIS_SLOT", ctx.slot.to_string());
@@ -1487,7 +1510,9 @@ impl Workbench {
         }
         cmd.envs(&slot_env);
         cmd.envs(&hook_env);
-        cmd.envs(&dead_proxy);
+        if apply_dead_proxy {
+            cmd.envs(&dead_proxy);
+        }
 
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1848,13 +1873,15 @@ impl Workbench {
         }
 
         if !self.config.is_level2() && opts.sha.is_none() && opts.reservation.is_none() {
-            let mut result = runner::run_level1_with_spec_dir(
+            let mut result = runner::run_level1_full(
                 spec,
                 &self.config,
                 &self.config_dir,
+                &self.workdir,
                 opts.spec_dir,
                 opts.out_dir,
                 opts.skip_formal,
+                opts.reused_containers,
             )?;
             if opts.generate_replay {
                 attach_run_replay(spec, &mut result, None);
@@ -1890,7 +1917,7 @@ impl Workbench {
                 self.workdir.clone(),
                 wt.to_path_buf(),
             )?,
-            None => reservation.context.clone(),
+            None => reservation.context.fresh_run(),
         };
 
         let mut result = self.run_once_in_context(spec, &ctx, &opts)?;
@@ -1952,12 +1979,17 @@ impl Workbench {
             return fail_early(format!("clear service logs: {e:#}"));
         }
 
-        // 1b. Start managed isolated containers / compose (if configured).
-        let _running_containers =
-            match RunningContainers::start_all(&self.config, ctx, &self.config_dir) {
-                Ok(c) => c,
-                Err(e) => return fail_early(format!("containers startup: {e:#}")),
-            };
+        // 1b. Start managed isolated containers / compose (if configured), reusing any
+        // suite-scoped containers already owned by the caller's worker/slot.
+        let _running_containers = match RunningContainers::start_for_run(
+            &self.config,
+            ctx,
+            &self.config_dir,
+            opts.reused_containers,
+        ) {
+            Ok(c) => c,
+            Err(e) => return fail_early(format!("containers startup: {e:#}")),
+        };
 
         // 2. Ensure Postgres template DB exists and matches this SHA.
         if let Err(e) = self.ensure_template(ctx, &required_services, opts.allow_template_create) {
@@ -3018,6 +3050,63 @@ fn now_nanos() -> u128 {
         .as_nanos()
 }
 
+/// Converts `path` into a clean absolute [`PathBuf`]:
+/// - When `path` already exists on disk, canonicalizes it (stripping Windows `\\?\`
+///   verbatim prefixes so shell scripts and git worktrees receive standard paths).
+/// - When `path` does not yet exist, joins it with `std::env::current_dir()` if
+///   relative and lexically normalizes `.` and `..` components without touching disk.
+pub fn absolutize_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("failed to determine current working directory")?
+            .join(path)
+    };
+    if let Ok(canonical) = std::fs::canonicalize(&abs) {
+        return Ok(strip_windows_verbatim_prefix(canonical));
+    }
+    Ok(normalize_lexical(&abs))
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(comp),
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 fn resolve_under(base: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -3178,8 +3267,8 @@ lifecycle:
     #[test]
     fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
         let cfg = level2_config();
-        let workdir = PathBuf::from("/tmp/wd");
-        let worktree = PathBuf::from("/tmp/wt");
+        let workdir = std::env::temp_dir().join("anabasis-test-wd");
+        let worktree = std::env::temp_dir().join("anabasis-test-wt");
         let sha = fake_sha('a');
 
         let ctx0 = SlotContext::new(&cfg, 0, &sha, workdir.clone(), worktree.clone()).unwrap();
@@ -3699,5 +3788,162 @@ lifecycle:
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("slot 0") && lines[0].contains("torn down"));
         assert!(wb.list_slot_instances().unwrap().is_empty());
+    }
+
+    #[test]
+    fn absolutizes_workdir_and_worktree_in_level1_and_level2() {
+        // Level 1 with relative config_dir (`.`) and relative workdir (`.anabasis`)
+        let l1_cfg = ProjectConfig::parse_str(
+            r#"
+version: 2
+workdir: ./.anabasis-l1-test
+services:
+  api:
+    url: http://127.0.0.1:3000
+"#,
+        )
+        .unwrap();
+        let l1_wb =
+            Workbench::from_config(l1_cfg.clone(), PathBuf::from("."), None, None, None).unwrap();
+        assert!(l1_wb.config_dir.is_absolute(), "{:?}", l1_wb.config_dir);
+        assert!(l1_wb.workdir.is_absolute(), "{:?}", l1_wb.workdir);
+        assert_ne!(l1_wb.config_dir, Path::new("."));
+
+        let l1_ctx = SlotContext::new(
+            &l1_cfg,
+            0,
+            "",
+            PathBuf::from("./.anabasis-l1-test"),
+            PathBuf::from("."),
+        )
+        .unwrap();
+        let empty = BTreeMap::new();
+        let l1_wd = l1_ctx.render_template("{{workdir}}", "", &empty).unwrap();
+        let l1_wt = l1_ctx.render_template("{{worktree}}", "", &empty).unwrap();
+        assert!(Path::new(&l1_wd).is_absolute(), "L1 workdir={l1_wd}");
+        assert!(Path::new(&l1_wt).is_absolute(), "L1 worktree={l1_wt}");
+        assert_ne!(l1_wt, ".");
+        assert!(!l1_wd.starts_with("./"), "L1 workdir={l1_wd}");
+
+        // Level 2 with relative config_dir, workdir, repo, and not-yet-created worktree path
+        let l2_cfg = ProjectConfig::parse_str(
+            r#"
+version: 2
+repo: .
+workdir: ./.anabasis-l2-test
+services:
+  api:
+    port: 18080
+slots:
+  default: 1
+  max: 2
+  env:
+    ROOT_PATH: "{{worktree}}"
+    WORK_PATH: "{{workdir}}"
+lifecycle:
+  up: "echo up"
+"#,
+        )
+        .unwrap();
+        let l2_wb = Workbench::from_config(
+            l2_cfg.clone(),
+            PathBuf::from("."),
+            Some(PathBuf::from("./.anabasis-override")),
+            Some(PathBuf::from(".")),
+            Some(1),
+        )
+        .unwrap();
+        assert!(l2_wb.config_dir.is_absolute());
+        assert!(l2_wb.workdir.is_absolute());
+        assert!(l2_wb.repo.as_ref().unwrap().is_absolute());
+        assert!(!l2_wb.workdir.to_string_lossy().contains("/./"));
+
+        let l2_ctx = SlotContext::new(
+            &l2_cfg,
+            0,
+            fake_sha('d'),
+            PathBuf::from("./.anabasis-override"),
+            PathBuf::from("./.anabasis-override/worktrees/ddddddd"),
+        )
+        .unwrap();
+        let rendered = l2_ctx.render_slot_env(&l2_cfg).unwrap();
+        assert!(
+            Path::new(&rendered["WORK_PATH"]).is_absolute(),
+            "L2 workdir={}",
+            rendered["WORK_PATH"]
+        );
+        assert!(
+            Path::new(&rendered["ROOT_PATH"]).is_absolute(),
+            "L2 worktree={}",
+            rendered["ROOT_PATH"]
+        );
+        assert!(
+            !rendered["ROOT_PATH"].starts_with("./"),
+            "L2 worktree={}",
+            rendered["ROOT_PATH"]
+        );
+    }
+
+    #[test]
+    fn prepare_hook_omits_dead_proxy_while_build_and_up_enforce_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cfg = ProjectConfig::parse_str(
+            r#"
+version: 2
+services:
+  api:
+    port: 18080
+env_guard:
+  dead_proxy: http://127.0.0.1:9
+lifecycle:
+  up: "echo up"
+"#,
+        )
+        .unwrap();
+        let wb = Workbench::from_config(cfg, root.clone(), None, None, Some(1)).unwrap();
+        let ctx = SlotContext::new(&wb.config, 0, fake_sha('e'), wb.workdir.clone(), root).unwrap();
+
+        #[cfg(unix)]
+        let print_proxy = HookSpec::Command(
+            "printf 'HTTP=%s|HTTPS=%s' \"${HTTP_PROXY:-}\" \"${HTTPS_PROXY:-}\"".to_string(),
+        );
+        #[cfg(windows)]
+        let print_proxy =
+            HookSpec::Command("echo HTTP=%HTTP_PROXY%^|HTTPS=%HTTPS_PROXY%".to_string());
+
+        let prep_out = wb
+            .run_hook(
+                "prepare",
+                &print_proxy,
+                &ctx,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+            )
+            .unwrap();
+        assert!(
+            !prep_out.contains("http://127.0.0.1:9"),
+            "lifecycle.prepare must not receive dead_proxy: {prep_out}"
+        );
+
+        for hook_name in ["build", "up", "reset"] {
+            let out = wb
+                .run_hook(
+                    hook_name,
+                    &print_proxy,
+                    &ctx,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &[],
+                )
+                .unwrap();
+            assert!(
+                out.contains("HTTP=http://127.0.0.1:9") && out.contains("HTTPS=http://127.0.0.1:9"),
+                "lifecycle.{hook_name} must enforce dead_proxy: {out}"
+            );
+        }
     }
 }

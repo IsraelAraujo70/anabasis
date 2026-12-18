@@ -443,22 +443,28 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
 
             let (formal_defaults, search_roots) = if let Some(config_path) = cli.config {
                 let config = ProjectConfig::load(&config_path)?;
-                let config_dir = config_path
+                let raw_config_dir = config_path
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf();
+                    .unwrap_or_else(|| Path::new("."));
+                let config_dir = crate::lifecycle::absolutize_path(raw_config_dir)?;
                 let mut roots = Vec::new();
-                let repo_opt = cli.repo.or_else(|| {
-                    config.repo.as_deref().map(|r| {
-                        let p = Path::new(r);
-                        if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            config_dir.join(p)
-                        }
-                    })
-                });
+                let repo_opt = match cli.repo {
+                    Some(r) => Some(crate::lifecycle::absolutize_path(&r)?),
+                    None => config
+                        .repo
+                        .as_deref()
+                        .map(|r| {
+                            let p = Path::new(r);
+                            let joined = if p.is_absolute() {
+                                p.to_path_buf()
+                            } else {
+                                config_dir.join(p)
+                            };
+                            crate::lifecycle::absolutize_path(&joined)
+                        })
+                        .transpose()?,
+                };
                 if let Some(repo) = repo_opt
                     && repo.is_dir()
                 {
@@ -468,10 +474,11 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 (config.formal, roots)
             } else {
                 let mut roots = Vec::new();
-                if let Some(repo) = cli.repo
-                    && repo.is_dir()
-                {
-                    roots.push(repo);
+                if let Some(repo) = cli.repo {
+                    let abs_repo = crate::lifecycle::absolutize_path(&repo)?;
+                    if abs_repo.is_dir() {
+                        roots.push(abs_repo);
+                    }
                 }
                 (crate::config::FormalDefaults::default(), roots)
             };
@@ -506,11 +513,17 @@ fn load_workbench(
 ) -> Result<Workbench> {
     let config_path = config_opt.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
     let config = ProjectConfig::load(&config_path)?;
-    let config_dir = config_path
+    let raw_config_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+        .unwrap_or_else(|| Path::new("."));
+    let config_dir = crate::lifecycle::absolutize_path(raw_config_dir)?;
+    let workdir = workdir
+        .map(|w| crate::lifecycle::absolutize_path(&w))
+        .transpose()?;
+    let repo = repo
+        .map(|r| crate::lifecycle::absolutize_path(&r))
+        .transpose()?;
 
     Workbench::from_config(config, config_dir, workdir, repo, slots)
 }

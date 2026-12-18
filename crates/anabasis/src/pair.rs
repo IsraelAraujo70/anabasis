@@ -303,6 +303,7 @@ pub(crate) fn execute_side_run(
         RunOnceOptions {
             sha: Some(reservation.instance.sha.as_str()),
             reservation: Some(reservation),
+            reused_containers: None,
             worktree_override,
             allow_template_create,
             out_dir: Some(&sub_dir),

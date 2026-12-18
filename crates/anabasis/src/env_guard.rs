@@ -199,9 +199,17 @@ pub fn is_credential_env(name: &str) -> bool {
     SUFFIXES.iter().any(|s| name.ends_with(s)) || SUBSTRINGS.iter().any(|m| name.contains(m))
 }
 
-/// Returns `true` if `value` is a synthetic credential starting with one of
-/// `config.synthetic_prefixes` followed by 1..=64 `[A-Za-z0-9_-]` characters.
+/// Returns `true` if `value` is a synthetic credential matching either an exact
+/// entry in `config.synthetic_literals` (defaults: `"local"`, `"test"`) or one
+/// of `config.synthetic_prefixes` followed by 1..=64 `[A-Za-z0-9_-]` characters.
 pub fn is_synthetic_credential(value: &str, config: &EnvGuardConfig) -> bool {
+    if config
+        .synthetic_literals
+        .iter()
+        .any(|lit| !lit.is_empty() && value == lit)
+    {
+        return true;
+    }
     config.synthetic_prefixes.iter().any(|prefix| {
         !prefix.is_empty()
             && value.strip_prefix(prefix.as_str()).is_some_and(|rest| {
@@ -290,8 +298,16 @@ pub fn validate_env(
 
     if is_credential_env(name) {
         if !is_synthetic_credential(value, config) {
+            let literals = if config.synthetic_literals.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " or synthetic literal ({})",
+                    config.synthetic_literals.join(", ")
+                )
+            };
             bail!(
-                "{name}: credential variables must use a synthetic prefix ({})",
+                "{name}: credential variables must use a synthetic prefix ({}){literals}",
                 config.synthetic_prefixes.join(", ")
             );
         }
@@ -386,8 +402,16 @@ pub fn validate_header_structure(name: &str, value: &str) -> Result<()> {
 pub fn validate_header(name: &str, value: &str, config: &EnvGuardConfig) -> Result<()> {
     validate_header_structure(name, value)?;
     if is_secret_header(name) && !is_valid_secret_header_value(value, config) {
+        let literals = if config.synthetic_literals.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", synthetic literal ({})",
+                config.synthetic_literals.join(", ")
+            )
+        };
         bail!(
-            "header '{name}': secret header must use a synthetic prefix ({}) or single {{{{var}}}}",
+            "header '{name}': secret header must use a synthetic prefix ({}){literals}, or single {{{{var}}}}",
             config.synthetic_prefixes.join(", ")
         );
     }
@@ -1250,5 +1274,43 @@ mod tests {
     fn reads_current_process_env_on_linux() {
         let env = read_process_env(std::process::id()).unwrap().unwrap();
         assert!(!env.is_empty());
+    }
+
+    #[test]
+    fn accepts_default_and_custom_synthetic_literals_in_credentials_and_headers() {
+        let cfg = default_cfg();
+        assert_eq!(cfg.synthetic_literals, vec!["local", "test"]);
+
+        // Exact matches for default literals pass credentials and secret headers.
+        assert!(is_synthetic_credential("test", &cfg));
+        assert!(is_synthetic_credential("local", &cfg));
+        validate_env(EnvOrigin::Env, "PAYMENT_API_KEY", "test", &cfg).unwrap();
+        validate_env(EnvOrigin::Env, "PAYMENT_SECRET", "local", &cfg).unwrap();
+        validate_header("x-api-key", "test", &cfg).unwrap();
+        validate_header("authorization", "Bearer local", &cfg).unwrap();
+
+        // Non-matching strings (including substring/prefix-without-hyphen) still fail.
+        assert!(!is_synthetic_credential("test123", &cfg));
+        assert!(!is_synthetic_credential("localprod", &cfg));
+        assert!(validate_env(EnvOrigin::Env, "PAYMENT_API_KEY", "prod-secret", &cfg).is_err());
+
+        // Custom synthetic_literals override the defaults.
+        let custom = EnvGuardConfig {
+            synthetic_literals: vec!["dummy".into()],
+            ..default_cfg()
+        };
+        assert!(is_synthetic_credential("dummy", &custom));
+        assert!(!is_synthetic_credential("test", &custom));
+        assert!(!is_synthetic_credential("local", &custom));
+        validate_env(EnvOrigin::Env, "PAYMENT_API_KEY", "dummy", &custom).unwrap();
+        assert!(validate_env(EnvOrigin::Env, "PAYMENT_API_KEY", "test", &custom).is_err());
+
+        // Empty synthetic_literals disables exact literals while preserving synthetic prefixes.
+        let strict = EnvGuardConfig {
+            synthetic_literals: Vec::new(),
+            ..default_cfg()
+        };
+        assert!(!is_synthetic_credential("test", &strict));
+        assert!(is_synthetic_credential("test-123", &strict));
     }
 }

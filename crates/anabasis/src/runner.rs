@@ -3743,6 +3743,38 @@ pub fn run_level1_with_spec_dir(
     out_dir: Option<&Path>,
     skip_formal: bool,
 ) -> Result<RunResult> {
+    let abs_config_dir = crate::lifecycle::absolutize_path(config_dir)?;
+    let workdir =
+        crate::lifecycle::absolutize_path(&resolve_under(&abs_config_dir, &config.workdir))?;
+    run_level1_full(
+        spec,
+        config,
+        &abs_config_dir,
+        &workdir,
+        spec_dir,
+        out_dir,
+        skip_formal,
+        None,
+    )
+}
+
+/// Full Level 1 entrypoint accepting an explicit workdir and optional suite-scoped
+/// containers to reuse across specs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_level1_full(
+    spec: &ReproductionSpec,
+    config: &ProjectConfig,
+    config_dir: &Path,
+    workdir: &Path,
+    spec_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    skip_formal: bool,
+    reused_containers: Option<&RunningContainers>,
+) -> Result<RunResult> {
+    let config_dir_buf = crate::lifecycle::absolutize_path(config_dir)?;
+    let config_dir = config_dir_buf.as_path();
+    let workdir = crate::lifecycle::absolutize_path(workdir)?;
+
     let evidence_dir = match out_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)
@@ -3750,31 +3782,27 @@ pub fn run_level1_with_spec_dir(
             dir.to_path_buf()
         }
         None => crate::lifecycle::create_unique_dir(
-            &config_dir.join(&config.workdir).join("evidence"),
+            &workdir.join("evidence"),
             &format!("run-{}-{}", crate::lifecycle::utc_timestamp(), spec.id),
         )?,
     };
 
     let required_services = infer_required_services(spec, config);
-    let slot_ctx = SlotContext::new(
-        config,
-        0,
-        "",
-        config_dir.join(&config.workdir),
-        config_dir.to_path_buf(),
-    )?;
+    let slot_ctx = SlotContext::new(config, 0, "", workdir.clone(), config_dir.to_path_buf())?;
 
-    // 0. Start managed isolated containers / compose (if configured).
-    let running_containers = match RunningContainers::start_all(config, &slot_ctx, config_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(early_inconclusive(
-                spec,
-                &evidence_dir,
-                format!("containers startup: {e:#}"),
-            ));
-        }
-    };
+    // 0. Start managed isolated containers / compose (if configured), reusing any
+    // suite-scoped containers owned by the caller's worker.
+    let running_containers =
+        match RunningContainers::start_for_run(config, &slot_ctx, config_dir, reused_containers) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(early_inconclusive(
+                    spec,
+                    &evidence_dir,
+                    format!("containers startup: {e:#}"),
+                ));
+            }
+        };
 
     let resolved_aws = match &config.aws {
         Some(aws_cfg) => match ResolvedAwsConfig::resolve(aws_cfg, &slot_ctx, &config.env_guard) {
@@ -3803,7 +3831,7 @@ pub fn run_level1_with_spec_dir(
         .transpose()?;
 
     // 1. Start fake providers (if any).
-    let pids_dir = config_dir.join(&config.workdir).join("pids/providers");
+    let pids_dir = workdir.join("pids/providers");
     let running_providers: Option<RunningProviders> = if spec.requires.providers.is_empty() {
         None
     } else {

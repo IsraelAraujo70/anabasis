@@ -538,12 +538,113 @@ pub struct HttpConcurrentStep {
 #[serde(deny_unknown_fields)]
 pub struct HttpConcurrentExpect {
     pub status: StatusExpect,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_status_counts")]
     pub counts: BTreeMap<u16, usize>,
     #[serde(default)]
     pub body: Vec<Condition>,
     #[serde(default)]
     pub responses: Vec<ResponseGroup>,
+}
+
+struct StatusCodeKey(u16);
+
+impl<'de> Deserialize<'de> for StatusCodeKey {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StatusCodeVisitor;
+
+        impl serde::de::Visitor<'_> for StatusCodeVisitor {
+            type Value = StatusCodeKey;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an HTTP status code integer or numeric string in 100..=599")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                let code = u16::try_from(v)
+                    .map_err(|_| E::custom(format!("status code {v} must be in 100..=599")))?;
+                if !(100..=599).contains(&code) {
+                    return Err(E::custom(format!(
+                        "status code {code} must be in 100..=599"
+                    )));
+                }
+                Ok(StatusCodeKey(code))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                let code = u16::try_from(v)
+                    .map_err(|_| E::custom(format!("status code {v} must be in 100..=599")))?;
+                if !(100..=599).contains(&code) {
+                    return Err(E::custom(format!(
+                        "status code {code} must be in 100..=599"
+                    )));
+                }
+                Ok(StatusCodeKey(code))
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                s: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(E::custom(format!(
+                        "status code key '{s}' must be an integer or numeric string in 100..=599"
+                    )));
+                }
+                let code = s.parse::<u16>().map_err(|_| {
+                    E::custom(format!("status code key '{s}' must be in 100..=599"))
+                })?;
+                if !(100..=599).contains(&code) {
+                    return Err(E::custom(format!(
+                        "status code key '{s}' must be in 100..=599"
+                    )));
+                }
+                Ok(StatusCodeKey(code))
+            }
+        }
+
+        deserializer.deserialize_any(StatusCodeVisitor)
+    }
+}
+
+fn deserialize_status_counts<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<u16, usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StatusCountsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StatusCountsVisitor {
+        type Value = BTreeMap<u16, usize>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(
+                "a map from HTTP status code (integer or numeric string 100..=599) to count",
+            )
+        }
+
+        fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((StatusCodeKey(code), count)) =
+                access.next_entry::<StatusCodeKey, usize>()?
+            {
+                if map.insert(code, count).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate status code '{code}' in expect.counts"
+                    )));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(StatusCountsVisitor)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2585,5 +2686,76 @@ steps:
         )
         .unwrap();
         assert!(spec.validate_against_config(&no_aws_cfg).is_err());
+    }
+
+    #[test]
+    fn http_concurrent_counts_accepts_integer_and_numeric_string_keys_and_rejects_invalid() {
+        let make_yaml = |counts_yaml: &str| {
+            format!(
+                r#"
+id: concurrent-counts-test
+title: Concurrent status counts format test
+source: unit-test
+steps:
+  - type: http_concurrent
+    name: race
+    requests:
+      - service: api
+        method: POST
+        path: /orders
+      - service: api
+        method: POST
+        path: /orders
+    expect:
+      status: {{ one_of: [201, 409] }}
+      counts:
+{counts_yaml}
+"#
+            )
+        };
+
+        // Integer keys
+        let int_spec =
+            ReproductionSpec::parse_str(&make_yaml("        201: 1\n        409: 1")).unwrap();
+        let Step::HttpConcurrent(int_step) = &int_spec.steps[0] else {
+            panic!("expected http_concurrent");
+        };
+        assert_eq!(
+            int_step.expect.counts,
+            BTreeMap::from([(201u16, 1usize), (409u16, 1usize)])
+        );
+
+        // Numeric string keys
+        let str_spec =
+            ReproductionSpec::parse_str(&make_yaml("        \"201\": 1\n        \"409\": 1"))
+                .unwrap();
+        let Step::HttpConcurrent(str_step) = &str_spec.steps[0] else {
+            panic!("expected http_concurrent");
+        };
+        assert_eq!(str_step.expect.counts, int_step.expect.counts);
+
+        // Mixed integer + numeric string keys for distinct statuses
+        let mixed_spec =
+            ReproductionSpec::parse_str(&make_yaml("        201: 1\n        \"409\": 1")).unwrap();
+        let Step::HttpConcurrent(mixed_step) = &mixed_spec.steps[0] else {
+            panic!("expected http_concurrent");
+        };
+        assert_eq!(mixed_step.expect.counts, int_step.expect.counts);
+
+        // Invalid keys rejected: non-numeric, signed, out of 100..=599, duplicate int+string
+        for bad in [
+            "        \"abc\": 1",
+            "        \"+201\": 1",
+            "        \"99\": 1",
+            "        \"600\": 1",
+            "        99: 1",
+            "        600: 1",
+            "        201: 1\n        \"201\": 1",
+        ] {
+            assert!(
+                ReproductionSpec::parse_str(&make_yaml(bad)).is_err(),
+                "should reject counts:\n{bad}"
+            );
+        }
     }
 }
