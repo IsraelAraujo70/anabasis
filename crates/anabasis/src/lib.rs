@@ -9,6 +9,7 @@ pub mod config;
 pub mod env_guard;
 pub mod formal;
 pub mod json_match;
+pub mod lifecycle;
 pub mod provider;
 pub mod redact;
 pub mod redis;

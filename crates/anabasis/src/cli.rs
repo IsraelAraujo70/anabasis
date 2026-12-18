@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::config::ProjectConfig;
-use crate::runner;
+use crate::lifecycle::{RunOnceOptions, Workbench};
 use crate::spec::ReproductionSpec;
 
 pub const EXIT_OK: u8 = 0;
@@ -156,25 +156,43 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             out,
             no_formal,
         } => {
-            if let Some(sha_ref) = sha {
+            let config_path = cli.config.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
+            let config = ProjectConfig::load(&config_path)?;
+            let config_dir = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+
+            let workbench =
+                Workbench::from_config(config, config_dir, cli.workdir, cli.repo, cli.slots)?;
+
+            if let Some(sha_ref) = &sha
+                && workbench.repo.is_none()
+            {
                 bail!(
-                    "'anabasis run --sha {sha_ref}' requires Level 2 worktree lifecycle (scheduled for Slice 3)"
+                    "'anabasis run --sha {sha_ref}' requires Level 2 configuration with 'repo' (or --repo)"
                 );
             }
-            let config_path = cli.config.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
-            let mut config = ProjectConfig::load(&config_path)?;
-            if let Some(workdir) = cli.workdir {
-                config.workdir = workdir.to_string_lossy().into_owned();
-            }
-            let spec = ReproductionSpec::load(&spec_path)?;
-            spec.validate_against_config(&config)?;
 
-            let config_dir = config_path
+            let spec = ReproductionSpec::load(&spec_path)?;
+            spec.validate_against_config(&workbench.config)?;
+
+            let spec_dir = spec_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
 
-            let result = runner::run_level1(&spec, &config, config_dir, out.as_deref(), no_formal)?;
+            let result = workbench.run_once(
+                &spec,
+                RunOnceOptions {
+                    sha: sha.as_deref(),
+                    out_dir: out.as_deref(),
+                    spec_dir: Some(spec_dir),
+                    skip_formal: no_formal,
+                    ..RunOnceOptions::default()
+                },
+            )?;
             let rendered = serde_json::to_string_pretty(&result)
                 .context("failed to serialize run result JSON")?;
             println!("{rendered}");
@@ -195,8 +213,27 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Command::Replay { .. } => {
             bail!("'anabasis replay' is not yet implemented (scheduled for Slice 6)")
         }
-        Command::Down { .. } => {
-            bail!("'anabasis down' is not yet implemented (scheduled for Slice 3)")
+        Command::Down { slot } => {
+            let config_path = cli.config.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
+            let config = ProjectConfig::load(&config_path)?;
+            let config_dir = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+
+            let workbench =
+                Workbench::from_config(config, config_dir, cli.workdir, cli.repo, cli.slots)?;
+
+            let lines = workbench.down_slots(slot)?;
+            if lines.is_empty() {
+                println!("no active slots to tear down");
+            } else {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Ok(EXIT_OK)
         }
     }
 }
