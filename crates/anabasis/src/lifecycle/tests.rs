@@ -83,6 +83,11 @@ fn wait_lock_slot(wb: &Workbench, slot: u8) -> File {
     }
 }
 
+fn unlock_and_drop(f: File) {
+    let _ = f.unlock();
+    drop(f);
+}
+
 fn wait_reserve_slots(wb: &Workbench, shas: &[&str]) -> Vec<Arc<SlotReservation>> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -650,7 +655,7 @@ lifecycle:
 
     // Keep slot 0 locked; release slot 1 and wait until OS lock is observable as free.
     drop(r1);
-    drop(wait_lock_slot(&wb, 1));
+    unlock_and_drop(wait_lock_slot(&wb, 1));
 
     let lines = wb.down_slots(None).unwrap();
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -669,7 +674,7 @@ lifecycle:
 
     // Release slot 0 and tear down specifically `--slot 0`.
     drop(r0);
-    drop(wait_lock_slot(&wb, 0));
+    unlock_and_drop(wait_lock_slot(&wb, 0));
     let lines = wb.down_slots(Some(0)).unwrap();
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("slot 0") && lines[0].contains("torn down"));
