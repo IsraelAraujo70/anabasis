@@ -1,6 +1,0 @@
-[entities.Order]
-terminal = ["CANCELLED"]
-
-[transactions]
-wrappers = ["runTransaction", "runInTx"]
-ambient = ["Db"]

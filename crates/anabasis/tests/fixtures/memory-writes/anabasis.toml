@@ -1,5 +1,0 @@
-# A project that writes statuses and ids in memory: values read from the
-# database or the request cannot be trusted once code may overwrite them.
-
-[entities.Order]
-terminal = ["DELIVERED", "CANCELLED"]

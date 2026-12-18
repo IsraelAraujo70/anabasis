@@ -1,0 +1,1781 @@
+//! Reproduction YAML and `formal:` specification schema, loader, and validator.
+//!
+//! All field names are English-only with `#[serde(deny_unknown_fields)]`.
+//! See `docs/v2-contract.md` (Sections 4 and 5) for the full contract.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::LazyLock;
+
+use anyhow::{Context, Result, bail};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::config::ProjectConfig;
+
+pub const MAX_CONCURRENT_REQUESTS: usize = 10;
+pub const MAX_BODY_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_BASE64_DECODED_BYTES: usize = 1024 * 1024;
+pub const MAX_REGEX_LEN: usize = 200;
+pub const MAX_SLEEP_S: u64 = 70;
+pub const MAX_WAIT_TIMEOUT_S: u64 = 1200;
+pub const MAX_REDIS_DELETE_KEYS: usize = 20;
+pub const MAX_HMAC_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_FORMAL_HIDDEN: u32 = 64;
+pub const MAX_FORMAL_LIMIT: usize = 1_000_000;
+
+pub const ORIGIN_IP_HEADERS: [&str; 2] = ["x-forwarded-for", "x-real-ip"];
+
+static VAR_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
+static PROVIDER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,63}$").unwrap());
+static HEADER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,63}$").unwrap());
+static QUEUE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9-]{1,64}$").unwrap());
+
+/// Root reproduction specification loaded from a `*.yaml` file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReproductionSpec {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    #[serde(default)]
+    pub requires: Requires,
+    #[serde(default)]
+    pub formal: Option<FormalSpec>,
+    pub steps: Vec<Step>,
+}
+
+/// Pre-run setup and environment requirements.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Requires {
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub flags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub providers: Vec<FakeProvider>,
+    #[serde(default)]
+    pub redis: Vec<RedisSeed>,
+    #[serde(default)]
+    pub fixtures: Vec<SqlFixture>,
+    #[serde(default)]
+    pub forge_origin_ip: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FakeProvider {
+    pub name: String,
+    pub script: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_var: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisSeed {
+    pub key: String,
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub ttl_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlFixture {
+    pub name: String,
+    pub sql: String,
+}
+
+// -----------------------------------------------------------------------------
+// Formal verification (`formal:` block, aligned with `everystate::conform`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FormalMode {
+    /// Mismatch or invariant violation fails the run (and kills mutants).
+    #[default]
+    Strict,
+    /// Recorded in `formal.json` and replay without failing the run.
+    Advisory,
+}
+
+/// TLA+ trace-conformance configuration for a reproduction spec.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FormalSpec {
+    /// Path to the `.tla` specification module.
+    pub spec: String,
+    /// Optional `.cfg` file path. Defaults to `<spec-stem>.cfg` when present.
+    #[serde(default)]
+    pub cfg: Option<String>,
+    /// Optional inline `SPECIFICATION` override (mutually exclusive with `init`/`next`).
+    #[serde(default)]
+    pub specification: Option<String>,
+    /// Optional inline `INIT` predicate name.
+    #[serde(default)]
+    pub init: Option<String>,
+    /// Optional inline `NEXT` action predicate name.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Inline `CONSTANTS` definitions/overrides merged on top of `.cfg`.
+    #[serde(default)]
+    pub constants: BTreeMap<String, serde_json::Value>,
+    /// Additional `INVARIANT` predicates checked on matched frontier states.
+    #[serde(default)]
+    pub invariants: Vec<String>,
+    /// Maps to `everystate::conform::ConformOptions.hidden`.
+    #[serde(default)]
+    pub hidden: Option<u32>,
+    /// Maps to `everystate::conform::ConformOptions.stutter`.
+    #[serde(default)]
+    pub stutter: Option<bool>,
+    /// Maps to `everystate::conform::ConformOptions.limit`.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Maps to `everystate::conform::ConformOptions.constraints` (default `true`).
+    #[serde(default)]
+    pub constraints: Option<bool>,
+    #[serde(default)]
+    pub mode: FormalMode,
+    /// Reusable read-only probes executed when referenced by `observe.probes`.
+    #[serde(default)]
+    pub probes: BTreeMap<String, FormalProbe>,
+    /// Optional initial observation captured before step 1.
+    #[serde(default)]
+    pub initial: Option<ObserveSpec>,
+}
+
+/// Read-only data source used to project live backend state into TLA+ variables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FormalProbe {
+    Sql {
+        query: String,
+    },
+    Http {
+        service: String,
+        #[serde(default = "default_get_method")]
+        method: HttpMethod,
+        path: String,
+        #[serde(default)]
+        persona: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+    Redis {
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        keys: Option<String>,
+        #[serde(default)]
+        queue: Option<String>,
+    },
+}
+
+fn default_get_method() -> HttpMethod {
+    HttpMethod::Get
+}
+
+/// One formal observation attached to `formal.initial` or a step's `observe:`.
+///
+/// Emits `{"action": ..., "params": ..., "state": {...}}` for
+/// `everystate::conform::read_observations`. Object values in `state` may
+/// contain `"..."` (`everystate::conform::REST_KEY`) for partial record/function
+/// matching.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ObserveSpec {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub state: BTreeMap<String, serde_json::Value>,
+}
+
+// -----------------------------------------------------------------------------
+// Steps
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Setup precondition: mismatch yields `Inconclusive`.
+    Setup,
+    /// Verified behavior: mismatch yields `Fail`.
+    #[default]
+    Proof,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Step {
+    Http(HttpStep),
+    HttpConcurrent(HttpConcurrentStep),
+    Sql(SqlStep),
+    SqlWrite(SqlWriteStep),
+    Redis(RedisStep),
+    RedisWrite(RedisWriteStep),
+    Compute(ComputeStep),
+    Log(LogStep),
+    Sleep(SleepStep),
+    WaitUntil(WaitUntilStep),
+}
+
+impl Step {
+    pub fn name(&self) -> &str {
+        match self {
+            Step::Http(s) => &s.name,
+            Step::HttpConcurrent(s) => &s.name,
+            Step::Sql(s) => &s.name,
+            Step::SqlWrite(s) => &s.name,
+            Step::Redis(s) => &s.name,
+            Step::RedisWrite(s) => &s.name,
+            Step::Compute(s) => &s.name,
+            Step::Log(s) => &s.name,
+            Step::Sleep(s) => &s.name,
+            Step::WaitUntil(s) => &s.name,
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        match self {
+            Step::Http(s) => s.role,
+            Step::HttpConcurrent(s) => s.role,
+            Step::Sql(s) => s.role,
+            Step::SqlWrite(s) => s.role,
+            Step::Redis(s) => s.role,
+            Step::RedisWrite(s) => s.role,
+            Step::Compute(_) => Role::Setup,
+            Step::Log(s) => s.role,
+            Step::Sleep(_) => Role::Setup,
+            Step::WaitUntil(s) => s.role,
+        }
+    }
+
+    pub fn observe(&self) -> Option<&ObserveSpec> {
+        match self {
+            Step::Http(s) => s.observe.as_ref(),
+            Step::HttpConcurrent(s) => s.observe.as_ref(),
+            Step::Sql(s) => s.observe.as_ref(),
+            Step::SqlWrite(s) => s.observe.as_ref(),
+            Step::Redis(s) => s.observe.as_ref(),
+            Step::RedisWrite(s) => s.observe.as_ref(),
+            Step::Log(s) => s.observe.as_ref(),
+            Step::WaitUntil(s) => s.observe.as_ref(),
+            Step::Compute(_) | Step::Sleep(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    pub method: HttpMethod,
+    pub path: String,
+    #[serde(default)]
+    pub persona: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+    #[serde(default)]
+    pub body_text: Option<String>,
+    #[serde(default)]
+    pub multipart: Option<Vec<MultipartPart>>,
+    #[serde(default)]
+    pub basic: Option<BasicAuth>,
+    pub expect: HttpExpect,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+impl HttpStep {
+    pub fn as_request(&self) -> HttpRequest {
+        HttpRequest {
+            service: self.service.clone(),
+            provider: self.provider.clone(),
+            method: self.method,
+            path: self.path.clone(),
+            persona: self.persona.clone(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+            body_text: self.body_text.clone(),
+            multipart: self.multipart.clone(),
+            basic: self.basic.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpRequest {
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    pub method: HttpMethod,
+    pub path: String,
+    #[serde(default)]
+    pub persona: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+    #[serde(default)]
+    pub body_text: Option<String>,
+    #[serde(default)]
+    pub multipart: Option<Vec<MultipartPart>>,
+    #[serde(default)]
+    pub basic: Option<BasicAuth>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BasicAuth {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MultipartPart {
+    pub field: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum StatusExpect {
+    Single(u16),
+    OneOf(StatusOneOf),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StatusOneOf {
+    pub one_of: Vec<u16>,
+}
+
+impl StatusExpect {
+    pub fn accepts(&self, status: u16) -> bool {
+        match self {
+            StatusExpect::Single(s) => *s == status,
+            StatusExpect::OneOf(list) => list.one_of.contains(&status),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let statuses: &[u16] = match self {
+            StatusExpect::Single(s) => std::slice::from_ref(s),
+            StatusExpect::OneOf(l) => &l.one_of,
+        };
+        if statuses.is_empty() || statuses.iter().any(|s| !(100..=599).contains(s)) {
+            bail!("status must be 100..=599 (and one_of must be non-empty)");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpExpect {
+    pub status: StatusExpect,
+    #[serde(default)]
+    pub headers: Vec<Condition>,
+    #[serde(default)]
+    pub raw: Option<RawExpect>,
+    #[serde(default)]
+    pub body: Vec<Condition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RawExpect {
+    #[serde(default)]
+    pub min_bytes: Option<u64>,
+    #[serde(default)]
+    pub starts_with: Option<String>,
+    #[serde(default)]
+    pub integrity: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConcurrentStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub requests: Vec<HttpRequest>,
+    pub expect: HttpConcurrentExpect,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConcurrentExpect {
+    pub status: StatusExpect,
+    #[serde(default)]
+    pub counts: BTreeMap<u16, usize>,
+    #[serde(default)]
+    pub body: Vec<Condition>,
+    #[serde(default)]
+    pub responses: Vec<ResponseGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseGroup {
+    #[serde(default)]
+    pub status: Option<StatusExpect>,
+    pub body: Vec<Condition>,
+    pub count: usize,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub query: String,
+    #[serde(default)]
+    pub expect: Vec<Condition>,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlWriteStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub statement: String,
+    #[serde(default)]
+    pub rows: Option<u64>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub keys: Option<String>,
+    #[serde(default)]
+    pub queue: Option<String>,
+    #[serde(default)]
+    pub filter: Vec<Condition>,
+    #[serde(default)]
+    pub expect: Vec<Condition>,
+    #[serde(default)]
+    pub save: BTreeMap<String, SaveSpec>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisWriteStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub delete: Option<Vec<String>>,
+    #[serde(default)]
+    pub delete_pattern: Option<String>,
+    #[serde(default)]
+    pub set: Option<RedisSet>,
+    #[serde(default)]
+    pub hset: Option<RedisHset>,
+    #[serde(default)]
+    pub deleted: Option<u64>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisSet {
+    pub key: String,
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisHset {
+    pub key: String,
+    pub field: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ComputeStep {
+    pub name: String,
+    #[serde(default)]
+    pub hmac: Option<HmacSpec>,
+    #[serde(default)]
+    pub totp: Option<TotpSpec>,
+    #[serde(default)]
+    pub basic: Option<BasicAuth>,
+    pub save: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HmacSpec {
+    pub algorithm: HmacAlgorithm,
+    pub secret: String,
+    pub message: String,
+    #[serde(default)]
+    pub format: BytesFormat,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HmacAlgorithm {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BytesFormat {
+    #[default]
+    Hex,
+    Base64,
+    Base64url,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TotpSpec {
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LogStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub service: String,
+    #[serde(default)]
+    pub contains: Option<String>,
+    #[serde(default)]
+    pub not_contains: Option<String>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SleepStep {
+    pub name: String,
+    pub seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WaitUntilStep {
+    pub name: String,
+    #[serde(default)]
+    pub role: Role,
+    pub timeout_s: u64,
+    #[serde(default = "default_wait_interval_s")]
+    pub interval_s: u64,
+    pub step: Box<Step>,
+    #[serde(default)]
+    pub observe: Option<ObserveSpec>,
+}
+
+fn default_wait_interval_s() -> u64 {
+    10
+}
+
+// -----------------------------------------------------------------------------
+// Conditions & Save specs
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub path: String,
+    /// `equals: null` deserializes as `Some(Value::Null)` (present and null),
+    /// whereas an omitted `equals` field deserializes as `None`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub equals: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_of: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exists: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrences: Option<Occurrences>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Occurrences {
+    pub needle: String,
+    pub count: usize,
+}
+
+fn deserialize_present_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operator<'a> {
+    Equals(&'a serde_json::Value),
+    OneOf(&'a [serde_json::Value]),
+    Contains(&'a str),
+    NotContains(&'a str),
+    Exists(bool),
+    Length(usize),
+    Occurrences(&'a str, usize),
+}
+
+impl Condition {
+    pub fn operator(&self) -> Result<Operator<'_>> {
+        let mut ops = Vec::new();
+        if let Some(v) = &self.equals {
+            ops.push(Operator::Equals(v));
+        }
+        if let Some(list) = &self.one_of {
+            if list.is_empty() {
+                bail!("condition at '{}': one_of must be non-empty", self.path);
+            }
+            ops.push(Operator::OneOf(list));
+        }
+        if let Some(t) = &self.contains {
+            ops.push(Operator::Contains(t));
+        }
+        if let Some(t) = &self.not_contains {
+            ops.push(Operator::NotContains(t));
+        }
+        if let Some(e) = self.exists {
+            ops.push(Operator::Exists(e));
+        }
+        if let Some(n) = self.length {
+            ops.push(Operator::Length(n));
+        }
+        if let Some(o) = &self.occurrences {
+            ops.push(Operator::Occurrences(&o.needle, o.count));
+        }
+        if matches!(
+            ops.as_slice(),
+            [Operator::Contains("") | Operator::NotContains("") | Operator::Occurrences("", _)]
+        ) {
+            bail!(
+                "condition at '{}': substring/needle cannot be empty",
+                self.path
+            );
+        }
+        match ops.len() {
+            1 => Ok(ops.remove(0)),
+            0 => bail!(
+                "condition at '{}' must declare an operator (equals, one_of, contains, not_contains, exists, length, occurrences)",
+                self.path
+            ),
+            _ => bail!(
+                "condition at '{}' must declare only one operator",
+                self.path
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum SaveSpec {
+    Path(String),
+    Extract(ExtractSave),
+    Integrity(IntegritySave),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractSave {
+    pub path: String,
+    pub regex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct IntegritySave {
+    pub integrity: SriAlgorithm,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SriAlgorithm {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+// -----------------------------------------------------------------------------
+// Loading & validation
+// -----------------------------------------------------------------------------
+
+impl ReproductionSpec {
+    /// Reads and validates a reproduction YAML file from disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read reproduction {}", path.display()))?;
+        Self::parse_str(&text)
+            .with_context(|| format!("invalid reproduction in {}", path.display()))
+    }
+
+    /// Parses and validates a reproduction YAML string.
+    pub fn parse_str(yaml: &str) -> Result<Self> {
+        let spec: Self = serde_yaml::from_str(yaml).context("failed to parse reproduction YAML")?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Structural validation independent of `anabasis.yaml`.
+    pub fn validate(&self) -> Result<()> {
+        let id_ok = !self.id.is_empty()
+            && self.id != "."
+            && self.id != ".."
+            && self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        if !id_ok {
+            bail!(
+                "id '{}': only ASCII letters, digits, '.', '-', '_' (not '.' or '..')",
+                self.id
+            );
+        }
+        if self.title.trim().is_empty() {
+            bail!("title cannot be empty");
+        }
+        if self.source.trim().is_empty() {
+            bail!("source cannot be empty");
+        }
+        if self.steps.is_empty() {
+            bail!("reproduction '{}' must contain at least one step", self.id);
+        }
+        let has_proof = self.steps.iter().any(|s| s.role() == Role::Proof);
+        let has_strict_formal = self
+            .formal
+            .as_ref()
+            .is_some_and(|f| f.mode == FormalMode::Strict);
+        if !has_proof && !has_strict_formal {
+            bail!(
+                "reproduction '{}' must contain at least one proof step (or a strict formal spec)",
+                self.id
+            );
+        }
+
+        self.validate_requires()?;
+        if let Some(formal) = &self.formal {
+            self.validate_formal(formal)?;
+        }
+        if self.requires.forge_origin_ip && !self.steps.iter().any(step_forges_origin_ip) {
+            bail!(
+                "requires.forge_origin_ip is true, but no step sends x-forwarded-for or x-real-ip"
+            );
+        }
+
+        for step in &self.steps {
+            self.validate_step(step)?;
+            if !self.requires.services.is_empty() {
+                let mut used = Vec::new();
+                collect_step_services(step, &mut used);
+                if let Some(outside) = used.iter().find(|s| !self.requires.services.contains(s)) {
+                    bail!(
+                        "step '{}': references service '{outside}', which is not in requires.services",
+                        step.name()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-validates this reproduction against a loaded `ProjectConfig`.
+    pub fn validate_against_config(&self, config: &ProjectConfig) -> Result<()> {
+        if self.requires.providers.len() > config.providers.max_per_run {
+            bail!(
+                "reproduction '{}' declares {} providers, exceeding config providers.max_per_run ({})",
+                self.id,
+                self.requires.providers.len(),
+                config.providers.max_per_run
+            );
+        }
+        for svc in &self.requires.services {
+            if !config.services.contains_key(svc) {
+                bail!("requires.services references unknown service '{svc}'");
+            }
+        }
+        for step in &self.steps {
+            validate_step_against_config(step, config)?;
+        }
+        if let Some(formal) = &self.formal {
+            for (name, probe) in &formal.probes {
+                if let FormalProbe::Http {
+                    service, persona, ..
+                } = probe
+                {
+                    if !config.services.contains_key(service) {
+                        bail!("formal.probes.{name}: unknown service '{service}'");
+                    }
+                    if let Some(p) = persona
+                        && !config.personas.contains_key(p)
+                    {
+                        bail!("formal.probes.{name}: unknown persona '{p}'");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_requires(&self) -> Result<()> {
+        let mut req_services = BTreeSet::new();
+        for svc in &self.requires.services {
+            if svc.trim().is_empty() {
+                bail!("requires.services cannot contain an empty service name");
+            }
+            if !req_services.insert(svc) {
+                bail!("requires.services: duplicate service '{svc}'");
+            }
+        }
+
+        let mut prov_names = BTreeSet::new();
+        let mut prov_vars = BTreeSet::new();
+        for p in &self.requires.providers {
+            if !PROVIDER_NAME.is_match(&p.name) {
+                bail!(
+                    "requires.providers '{}': name must use lowercase ASCII, digits, and '-'",
+                    p.name
+                );
+            }
+            if !prov_names.insert(&p.name) {
+                bail!("requires.providers '{}': duplicate provider name", p.name);
+            }
+            if p.script.trim().is_empty() || p.script.split('/').any(|seg| seg == "..") {
+                bail!(
+                    "requires.providers '{}': script must be non-empty and free of '..'",
+                    p.name
+                );
+            }
+            if let Some(var) = &p.env_var {
+                if !prov_vars.insert(var) {
+                    bail!("requires.providers '{}': duplicate env_var '{var}'", p.name);
+                }
+                if self.requires.env.contains_key(var) {
+                    bail!(
+                        "requires.providers '{}': env_var '{var}' is also set in requires.env",
+                        p.name
+                    );
+                }
+            }
+        }
+
+        let mut redis_keys = BTreeSet::new();
+        for r in &self.requires.redis {
+            if r.key.is_empty() || r.key.len() > 200 {
+                bail!("requires.redis '{}': key must be 1..=200 chars", r.key);
+            }
+            if r.ttl_s == Some(0) {
+                bail!("requires.redis '{}': ttl_s must be >= 1", r.key);
+            }
+            if !redis_keys.insert(&r.key) {
+                bail!("requires.redis '{}': duplicate key", r.key);
+            }
+        }
+
+        for f in &self.requires.fixtures {
+            if f.name.trim().is_empty() || f.sql.trim().is_empty() {
+                bail!("requires.fixtures: each fixture requires non-empty name and sql");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_formal(&self, formal: &FormalSpec) -> Result<()> {
+        if formal.spec.trim().is_empty()
+            || formal.spec.split('/').any(|s| s == "..")
+            || !formal.spec.ends_with(".tla")
+        {
+            bail!(
+                "formal.spec '{}': must be a .tla path without '..'",
+                formal.spec
+            );
+        }
+        if let Some(cfg) = &formal.cfg
+            && (cfg.trim().is_empty() || cfg.split('/').any(|s| s == ".."))
+        {
+            bail!("formal.cfg '{cfg}': must be non-empty and free of '..'");
+        }
+        if formal.specification.is_some() && (formal.init.is_some() || formal.next.is_some()) {
+            bail!("formal: specification cannot be combined with init/next");
+        }
+        if formal.init.is_some() != formal.next.is_some() {
+            bail!("formal: init and next must either both be set or both omitted");
+        }
+        if let Some(h) = formal.hidden
+            && h > MAX_FORMAL_HIDDEN
+        {
+            bail!("formal.hidden must be <= {MAX_FORMAL_HIDDEN}, got {h}");
+        }
+        if let Some(limit) = formal.limit
+            && (limit == 0 || limit > MAX_FORMAL_LIMIT)
+        {
+            bail!("formal.limit must be 1..={MAX_FORMAL_LIMIT}, got {limit}");
+        }
+        for (name, probe) in &formal.probes {
+            if !VAR_NAME.is_match(name) {
+                bail!("formal.probes '{name}': invalid probe identifier");
+            }
+            match probe {
+                FormalProbe::Sql { query } => {
+                    if query.trim().is_empty() {
+                        bail!("formal.probes.{name}: sql query cannot be empty");
+                    }
+                }
+                FormalProbe::Http { service, path, .. } => {
+                    if service.trim().is_empty() {
+                        bail!("formal.probes.{name}: service cannot be empty");
+                    }
+                    if !path.starts_with('/') {
+                        bail!("formal.probes.{name}: path must start with '/'");
+                    }
+                }
+                FormalProbe::Redis { key, keys, queue } => {
+                    let count = usize::from(key.is_some())
+                        + usize::from(keys.is_some())
+                        + usize::from(queue.is_some());
+                    if count != 1 {
+                        bail!(
+                            "formal.probes.{name}: redis probe must specify exactly one of key, keys, or queue"
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(init_obs) = &formal.initial {
+            validate_observe(init_obs, formal).context("formal.initial")?;
+        }
+        Ok(())
+    }
+
+    fn validate_step(&self, step: &Step) -> Result<()> {
+        let ctx = || format!("step '{}'", step.name());
+        if step.name().trim().is_empty() {
+            bail!("step name cannot be empty");
+        }
+        if let Some(obs) = step.observe() {
+            let Some(formal) = &self.formal else {
+                bail!("{}: observe requires top-level formal: block", ctx());
+            };
+            validate_observe(obs, formal).with_context(|| format!("{}: observe", ctx()))?;
+        }
+
+        let conditions: &[Condition] = match step {
+            Step::Http(h) => {
+                self.validate_http_request(&h.as_request())
+                    .with_context(ctx)?;
+                h.expect.status.validate().with_context(ctx)?;
+                validate_saves(&h.save, true).with_context(ctx)?;
+                for c in &h.expect.headers {
+                    c.operator().with_context(ctx)?;
+                    if !HEADER_NAME.is_match(&c.path) {
+                        bail!(
+                            "{}: expect.headers '{}': header name must be lowercase ASCII, digits, and '-'",
+                            ctx(),
+                            c.path
+                        );
+                    }
+                }
+                if let Some(raw) = &h.expect.raw {
+                    if raw.min_bytes.is_none()
+                        && raw.starts_with.is_none()
+                        && raw.integrity.is_none()
+                    {
+                        bail!("{}: expect.raw must specify at least one check", ctx());
+                    }
+                    if let Some(integrity) = &raw.integrity
+                        && !is_valid_integrity_or_var(integrity)
+                    {
+                        bail!(
+                            "{}: expect.raw.integrity must be <sha256|sha384|sha512>-<base64> or a single {{{{var}}}}",
+                            ctx()
+                        );
+                    }
+                    if let Some(sw) = &raw.starts_with
+                        && (sw.is_empty()
+                            || sw.len() > 64
+                            || !sw.chars().all(|c| (' '..='~').contains(&c)))
+                    {
+                        bail!(
+                            "{}: expect.raw.starts_with must be 1..=64 printable ASCII chars",
+                            ctx()
+                        );
+                    }
+                }
+                &h.expect.body
+            }
+            Step::HttpConcurrent(s) => {
+                if !(2..=MAX_CONCURRENT_REQUESTS).contains(&s.requests.len()) {
+                    bail!(
+                        "{}: requests must contain 2..={MAX_CONCURRENT_REQUESTS} items",
+                        ctx()
+                    );
+                }
+                for (i, req) in s.requests.iter().enumerate() {
+                    self.validate_http_request(req)
+                        .with_context(|| format!("{}: request {}", ctx(), i + 1))?;
+                }
+                s.expect.status.validate().with_context(ctx)?;
+                let mut total = 0usize;
+                for (&st, &n) in &s.expect.counts {
+                    if !s.expect.status.accepts(st) {
+                        bail!(
+                            "{}: expect.counts status {st} is not accepted by expect.status",
+                            ctx()
+                        );
+                    }
+                    total = total.saturating_add(n);
+                }
+                if total > s.requests.len() {
+                    bail!(
+                        "{}: expect.counts sum ({total}) exceeds requests.len() ({})",
+                        ctx(),
+                        s.requests.len()
+                    );
+                }
+                for (i, g) in s.expect.responses.iter().enumerate() {
+                    let gctx = || format!("{}: expect.responses[{i}]", ctx());
+                    if g.body.is_empty() {
+                        bail!("{}: body conditions must be non-empty", gctx());
+                    }
+                    if g.count == 0 || g.count > s.requests.len() {
+                        bail!("{}: count must be 1..={}", gctx(), s.requests.len());
+                    }
+                    if let Some(st) = &g.status {
+                        st.validate().with_context(gctx)?;
+                        let group_statuses: &[u16] = match st {
+                            StatusExpect::Single(code) => std::slice::from_ref(code),
+                            StatusExpect::OneOf(l) => &l.one_of,
+                        };
+                        if let Some(bad) = group_statuses
+                            .iter()
+                            .find(|code| !s.expect.status.accepts(**code))
+                        {
+                            bail!(
+                                "{}: status {bad} is not accepted by outer expect.status",
+                                gctx()
+                            );
+                        }
+                    }
+                    for c in &g.body {
+                        c.operator().with_context(gctx)?;
+                    }
+                    if !g.save.is_empty() && g.count != 1 {
+                        bail!("{}: save is only allowed when count == 1", gctx());
+                    }
+                    validate_saves(&g.save, false).with_context(gctx)?;
+                }
+                &s.expect.body
+            }
+            Step::Sql(s) => {
+                if s.query.trim().is_empty() {
+                    bail!("{}: query cannot be empty", ctx());
+                }
+                validate_saves(&s.save, false).with_context(ctx)?;
+                &s.expect
+            }
+            Step::SqlWrite(s) => {
+                if s.role != Role::Setup {
+                    bail!("{}: sql_write requires role: setup", ctx());
+                }
+                if s.statement.trim().is_empty() {
+                    bail!("{}: statement cannot be empty", ctx());
+                }
+                &[]
+            }
+            Step::Redis(r) => {
+                let sources = usize::from(r.key.is_some())
+                    + usize::from(r.keys.is_some())
+                    + usize::from(r.queue.is_some());
+                if sources != 1 {
+                    bail!(
+                        "{}: redis requires exactly one of key, keys, or queue",
+                        ctx()
+                    );
+                }
+                if let Some(q) = &r.queue
+                    && !QUEUE_NAME.is_match(q)
+                {
+                    bail!(
+                        "{}: queue '{q}': only lowercase ASCII, digits, and '-'",
+                        ctx()
+                    );
+                }
+                if !r.filter.is_empty() && r.queue.is_none() {
+                    bail!("{}: filter is only valid with queue", ctx());
+                }
+                if r.expect.is_empty() && r.save.is_empty() {
+                    bail!("{}: redis requires at least one expect or save", ctx());
+                }
+                for c in &r.filter {
+                    c.operator().with_context(ctx)?;
+                }
+                validate_saves(&r.save, false).with_context(ctx)?;
+                &r.expect
+            }
+            Step::RedisWrite(e) => {
+                if e.role != Role::Setup {
+                    bail!("{}: redis_write requires role: setup", ctx());
+                }
+                let ops = usize::from(e.delete.is_some())
+                    + usize::from(e.delete_pattern.is_some())
+                    + usize::from(e.set.is_some())
+                    + usize::from(e.hset.is_some());
+                if ops != 1 {
+                    bail!(
+                        "{}: redis_write requires exactly one of delete, delete_pattern, set, or hset",
+                        ctx()
+                    );
+                }
+                if let Some(keys) = &e.delete
+                    && (keys.is_empty() || keys.len() > MAX_REDIS_DELETE_KEYS)
+                {
+                    bail!(
+                        "{}: delete requires 1..={MAX_REDIS_DELETE_KEYS} keys",
+                        ctx()
+                    );
+                }
+                if let Some(pat) = &e.delete_pattern
+                    && pat.find('*').is_none_or(|idx| idx == 0)
+                {
+                    bail!(
+                        "{}: delete_pattern '{pat}' must contain '*' with a non-empty prefix before it",
+                        ctx()
+                    );
+                }
+                if let Some(set) = &e.set
+                    && set.ttl_ms == Some(0)
+                {
+                    bail!("{}: set.ttl_ms must be >= 1", ctx());
+                }
+                if e.deleted.is_some() && e.delete.is_none() && e.delete_pattern.is_none() {
+                    bail!(
+                        "{}: deleted is only valid with delete or delete_pattern",
+                        ctx()
+                    );
+                }
+                &[]
+            }
+            Step::Compute(c) => {
+                if !VAR_NAME.is_match(&c.save) {
+                    bail!("{}: save '{}' is not a valid variable name", ctx(), c.save);
+                }
+                let ops = usize::from(c.hmac.is_some())
+                    + usize::from(c.totp.is_some())
+                    + usize::from(c.basic.is_some());
+                if ops != 1 {
+                    bail!(
+                        "{}: compute requires exactly one of hmac, totp, or basic",
+                        ctx()
+                    );
+                }
+                if let Some(h) = &c.hmac
+                    && (h.message.is_empty() || h.message.len() > MAX_HMAC_MESSAGE_BYTES)
+                {
+                    bail!(
+                        "{}: hmac.message must be 1..={MAX_HMAC_MESSAGE_BYTES} bytes",
+                        ctx()
+                    );
+                }
+                if let Some(b) = &c.basic
+                    && (b.username.is_empty() || b.password.is_empty())
+                {
+                    bail!("{}: basic requires non-empty username and password", ctx());
+                }
+                &[]
+            }
+            Step::Log(l) => {
+                if l.service.trim().is_empty() {
+                    bail!("{}: log.service cannot be empty", ctx());
+                }
+                match (&l.contains, &l.not_contains) {
+                    (Some(t), None) | (None, Some(t)) if !t.is_empty() => {}
+                    _ => bail!(
+                        "{}: log requires exactly one non-empty contains or not_contains",
+                        ctx()
+                    ),
+                }
+                &[]
+            }
+            Step::Sleep(s) => {
+                if !(1..=MAX_SLEEP_S).contains(&s.seconds) {
+                    bail!("{}: seconds must be 1..={MAX_SLEEP_S}", ctx());
+                }
+                &[]
+            }
+            Step::WaitUntil(w) => {
+                if w.timeout_s == 0 || w.timeout_s > MAX_WAIT_TIMEOUT_S {
+                    bail!("{}: timeout_s must be 1..={MAX_WAIT_TIMEOUT_S}", ctx());
+                }
+                if w.interval_s == 0 || w.interval_s > w.timeout_s {
+                    bail!("{}: interval_s must be 1..=timeout_s", ctx());
+                }
+                if !matches!(
+                    *w.step,
+                    Step::Http(_) | Step::Sql(_) | Step::Log(_) | Step::Redis(_)
+                ) {
+                    bail!(
+                        "{}: wait_until only wraps http, sql, log, or redis steps",
+                        ctx()
+                    );
+                }
+                return self.validate_step(&w.step).with_context(ctx);
+            }
+        };
+
+        for c in conditions {
+            c.operator().with_context(ctx)?;
+        }
+        Ok(())
+    }
+
+    fn validate_http_request(&self, r: &HttpRequest) -> Result<()> {
+        if !r.path.starts_with('/') {
+            bail!("path '{}' must start with '/'", r.path);
+        }
+        match (&r.service, &r.provider) {
+            (Some(svc), None) if !svc.trim().is_empty() => {}
+            (None, Some(prov)) => {
+                if !self.requires.providers.iter().any(|p| &p.name == prov) {
+                    bail!("provider '{prov}' is not declared in requires.providers");
+                }
+                if r.persona.is_some() {
+                    bail!("provider requests cannot specify persona");
+                }
+            }
+            _ => bail!("declare exactly one of service or provider"),
+        }
+        for name in r.headers.keys() {
+            if !HEADER_NAME.is_match(name) {
+                bail!("header '{name}': name must use lowercase ASCII, digits, and '-'");
+            }
+            if !self.requires.forge_origin_ip && ORIGIN_IP_HEADERS.contains(&name.as_str()) {
+                bail!("header '{name}' requires requires.forge_origin_ip: true");
+            }
+        }
+        let body_kinds = usize::from(r.body.is_some())
+            + usize::from(r.body_text.is_some())
+            + usize::from(r.multipart.is_some());
+        if body_kinds > 1 {
+            bail!("body, body_text, and multipart are mutually exclusive");
+        }
+        if let Some(bt) = &r.body_text
+            && (bt.is_empty() || bt.len() > MAX_BODY_TEXT_BYTES)
+        {
+            bail!("body_text must be 1..={MAX_BODY_TEXT_BYTES} bytes");
+        }
+        if r.persona.is_some() && r.headers.contains_key("authorization") {
+            bail!("persona already sets the authorization header");
+        }
+        if r.basic.is_some() && (r.persona.is_some() || r.headers.contains_key("authorization")) {
+            bail!("basic cannot be combined with persona or headers.authorization");
+        }
+        if let Some(parts) = &r.multipart {
+            if parts.is_empty() {
+                bail!("multipart must contain at least one part");
+            }
+            if r.headers.contains_key("content-type") {
+                bail!("do not set content-type header when using multipart");
+            }
+            for p in parts {
+                let sources = usize::from(p.value.is_some())
+                    + usize::from(p.content.is_some())
+                    + usize::from(p.content_base64.is_some())
+                    + usize::from(p.file.is_some());
+                if sources != 1 {
+                    bail!(
+                        "multipart field '{}': declare exactly one of value, content, content_base64, or file",
+                        p.field
+                    );
+                }
+                if p.value.is_some() && (p.filename.is_some() || p.content_type.is_some()) {
+                    bail!(
+                        "multipart field '{}': filename and content_type only apply to file parts",
+                        p.field
+                    );
+                }
+                if let Some(f) = &p.file
+                    && (f.starts_with('/')
+                        || f.split('/')
+                            .any(|seg| seg.is_empty() || seg == ".." || seg.starts_with('.')))
+                {
+                    bail!(
+                        "multipart field '{}': file '{f}' must be a relative path without '..' or hidden components",
+                        p.field
+                    );
+                }
+                if let Some(b64) = &p.content_base64
+                    && b64.len() > 2 * MAX_BASE64_DECODED_BYTES
+                {
+                    bail!(
+                        "multipart field '{}': content_base64 exceeds maximum size",
+                        p.field
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_single_var(s: &str) -> bool {
+    s.len() > 4 && s.starts_with("{{") && s.ends_with("}}") && VAR_NAME.is_match(&s[2..s.len() - 2])
+}
+
+fn is_valid_integrity_or_var(s: &str) -> bool {
+    if is_single_var(s) {
+        return true;
+    }
+    let Some((alg, b64)) = s.split_once('-') else {
+        return false;
+    };
+    let expected_len = match alg {
+        "sha256" => 44,
+        "sha384" => 64,
+        "sha512" => 88,
+        _ => return false,
+    };
+    b64.len() == expected_len
+        && b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result<()> {
+    if obs.action.is_none() && obs.state.is_empty() {
+        bail!("observe must declare at least action or a non-empty state map");
+    }
+    if obs.params.is_some() && obs.action.is_none() {
+        bail!("observe.params requires observe.action");
+    }
+    if let Some(params) = &obs.params
+        && !matches!(
+            params,
+            serde_json::Value::Array(_) | serde_json::Value::Object(_)
+        )
+    {
+        bail!("observe.params must be an array or an object");
+    }
+    for probe in &obs.probes {
+        if !formal.probes.contains_key(probe) {
+            bail!("observe.probes references unknown probe '{probe}'");
+        }
+    }
+    Ok(())
+}
+
+fn validate_saves(saves: &BTreeMap<String, SaveSpec>, allow_integrity: bool) -> Result<()> {
+    for (k, spec) in saves {
+        if !VAR_NAME.is_match(k) {
+            bail!("save '{k}': invalid variable name (use [A-Za-z_][A-Za-z0-9_]*)");
+        }
+        match spec {
+            SaveSpec::Path(_) => {}
+            SaveSpec::Integrity(_) if !allow_integrity => {
+                bail!("save '{k}': integrity is only supported on http steps");
+            }
+            SaveSpec::Integrity(_) => {}
+            SaveSpec::Extract(e) => {
+                if e.regex.len() > MAX_REGEX_LEN {
+                    bail!("save '{k}': regex exceeds {MAX_REGEX_LEN} chars");
+                }
+                let r =
+                    Regex::new(&e.regex).with_context(|| format!("save '{k}': invalid regex"))?;
+                if r.captures_len() != 2 {
+                    bail!("save '{k}': regex must contain exactly one capture group");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn step_forges_origin_ip(step: &Step) -> bool {
+    let has_ip = |headers: &BTreeMap<String, String>| {
+        ORIGIN_IP_HEADERS.iter().any(|h| headers.contains_key(*h))
+    };
+    match step {
+        Step::Http(h) => has_ip(&h.headers),
+        Step::HttpConcurrent(s) => s.requests.iter().any(|r| has_ip(&r.headers)),
+        Step::WaitUntil(w) => step_forges_origin_ip(&w.step),
+        _ => false,
+    }
+}
+
+fn collect_step_services(step: &Step, out: &mut Vec<String>) {
+    match step {
+        Step::Http(h) => {
+            if let Some(svc) = &h.service {
+                out.push(svc.clone());
+            }
+        }
+        Step::HttpConcurrent(s) => {
+            for r in &s.requests {
+                if let Some(svc) = &r.service {
+                    out.push(svc.clone());
+                }
+            }
+        }
+        Step::Log(l) => out.push(l.service.clone()),
+        Step::WaitUntil(w) => collect_step_services(&w.step, out),
+        _ => {}
+    }
+}
+
+fn validate_step_against_config(step: &Step, config: &ProjectConfig) -> Result<()> {
+    let check_req = |r: &HttpRequest, name: &str| -> Result<()> {
+        if let Some(svc) = &r.service
+            && !config.services.contains_key(svc)
+        {
+            bail!("step '{name}': unknown service '{svc}'");
+        }
+        if let Some(persona) = &r.persona {
+            let Some(pcfg) = config.personas.get(persona) else {
+                bail!("step '{name}': unknown persona '{persona}'");
+            };
+            if let (Some(req_svc), Some(p_svc)) = (&r.service, &pcfg.service)
+                && req_svc != p_svc
+            {
+                bail!(
+                    "step '{name}': persona '{persona}' belongs to service '{p_svc}', not '{req_svc}'"
+                );
+            }
+        }
+        Ok(())
+    };
+
+    match step {
+        Step::Http(h) => check_req(&h.as_request(), &h.name),
+        Step::HttpConcurrent(s) => {
+            for r in &s.requests {
+                check_req(r, &s.name)?;
+            }
+            Ok(())
+        }
+        Step::Log(l) => {
+            let Some(svc) = config.services.get(&l.service) else {
+                bail!("step '{}': unknown service '{}'", l.name, l.service);
+            };
+            if svc.log_file.is_none() {
+                bail!(
+                    "step '{}': service '{}' has no log_file configured",
+                    l.name,
+                    l.service
+                );
+            }
+            Ok(())
+        }
+        Step::WaitUntil(w) => validate_step_against_config(&w.step, config),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CASH_OUT_FORMAL_SPEC: &str = r#"
+id: cashout-concurrent-debit
+title: Concurrent cash-outs never overdraw the wallet and conform to CashOut.tla
+source: formal/cash-out/CashOut.tla AvailableNeverNegative
+requires:
+  services: [public-api]
+  env:
+    PIX_PROVIDER_ENABLED: "true"
+  fixtures:
+    - name: funded wallet
+      sql: INSERT INTO "AccountWallet" (id, available) VALUES ('w1', 5);
+formal:
+  spec: formal/cash-out/CashOut.tla
+  cfg: formal/cash-out/pix.cfg
+  constants:
+    InitialBalance: 5
+    Amount: 1
+    Fee: 1
+  hidden: 4
+  stutter: true
+  limit: 100000
+  probes:
+    wallet:
+      type: sql
+      query: SELECT available::int AS available FROM "AccountWallet" WHERE id = 'w1'
+    tx:
+      type: sql
+      query: SELECT status::text AS status FROM "Transaction" WHERE id = '{{tx_id}}'
+  initial:
+    probes: [wallet]
+    state:
+      available: { from: probe.wallet.0.available, as: int }
+      status: { t1: "NONE", "...": 0 }
+steps:
+  - type: http
+    name: submit cash-out request
+    service: public-api
+    method: POST
+    path: /v1/pix/transfers
+    persona: merchantA
+    body: { amount: 1 }
+    expect:
+      status: 201
+      body:
+        - { path: status, equals: PROCESSING }
+        - { path: deletedAt, equals: null }
+    save:
+      tx_id: id
+    observe:
+      action: OpenAndDebit
+      params: ["t1"]
+      probes: [wallet, tx]
+      state:
+        available: { from: probe.wallet.0.available, as: int }
+        status:
+          t1: { from: probe.tx.0.status, default: "NONE" }
+          "...": 0
+  - type: compute
+    name: encode webhook basic header
+    basic: { username: "qa-hook", password: "qa-password" }
+    save: hook_auth
+"#;
+
+    #[test]
+    fn parses_reproduction_with_formal_block_and_partial_state() {
+        let spec = ReproductionSpec::parse_str(CASH_OUT_FORMAL_SPEC).unwrap();
+        assert_eq!(spec.id, "cashout-concurrent-debit");
+        let formal = spec.formal.as_ref().unwrap();
+        assert_eq!(formal.spec, "formal/cash-out/CashOut.tla");
+        assert_eq!(formal.hidden, Some(4));
+        assert_eq!(formal.stutter, Some(true));
+        assert_eq!(formal.probes.len(), 2);
+        let init_state = &formal.initial.as_ref().unwrap().state;
+        assert!(
+            init_state["status"]
+                .get(everystate::conform::REST_KEY)
+                .is_some()
+        );
+
+        // Verify `equals: null` deserialized as Some(Value::Null), not None.
+        let Step::Http(http) = &spec.steps[0] else {
+            panic!("expected http step");
+        };
+        assert_eq!(http.expect.body[1].equals, Some(serde_json::Value::Null));
+        assert_eq!(
+            http.observe.as_ref().unwrap().action.as_deref(),
+            Some("OpenAndDebit")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_formal_and_observe_blocks() {
+        // Observe without top-level formal:
+        let no_formal = r#"
+id: missing-formal
+title: Bad observe
+source: test
+steps:
+  - type: sql
+    name: check
+    query: SELECT 1
+    expect: [{ path: 0.x, exists: true }]
+    observe:
+      action: Step
+"#;
+        assert!(ReproductionSpec::parse_str(no_formal).is_err());
+
+        // Observe referencing undeclared probe:
+        let bad_probe = r#"
+id: bad-probe
+title: Bad probe
+source: test
+formal:
+  spec: Spec.tla
+steps:
+  - type: sql
+    name: check
+    query: SELECT 1
+    observe:
+      probes: [missing]
+      state: { x: 1 }
+"#;
+        assert!(ReproductionSpec::parse_str(bad_probe).is_err());
+
+        // Observe params without action:
+        let params_without_action = r#"
+id: bad-params
+title: Params without action
+source: test
+formal:
+  spec: Spec.tla
+steps:
+  - type: sql
+    name: check
+    query: SELECT 1
+    observe:
+      params: ["t1"]
+      state: { x: 1 }
+"#;
+        assert!(ReproductionSpec::parse_str(params_without_action).is_err());
+    }
+
+    #[test]
+    fn rejects_pt_br_aliases_and_unknown_fields() {
+        let pt_br = r#"
+id: legacy-pt
+titulo: Em portugues
+fonte: teste
+passos: []
+"#;
+        assert!(ReproductionSpec::parse_str(pt_br).is_err());
+    }
+
+    #[test]
+    fn validates_cross_references_against_project_config() {
+        let cfg = ProjectConfig::parse_str(
+            r#"
+services:
+  public-api: { url: http://127.0.0.1:18080 }
+  backoffice-api: { url: http://127.0.0.1:18081 }
+personas:
+  merchantA:
+    service: public-api
+    auth: { type: bearer, token: qa-tok }
+"#,
+        )
+        .unwrap();
+
+        let spec = ReproductionSpec::parse_str(CASH_OUT_FORMAL_SPEC).unwrap();
+        spec.validate_against_config(&cfg).unwrap();
+
+        // Persona belonging to public-api used on backoffice-api is rejected.
+        let wrong_service = CASH_OUT_FORMAL_SPEC
+            .replace("services: [public-api]", "services: [backoffice-api]")
+            .replace("service: public-api", "service: backoffice-api");
+        let spec_wrong = ReproductionSpec::parse_str(&wrong_service).unwrap();
+        assert!(spec_wrong.validate_against_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn enforces_origin_ip_flag_and_concurrent_group_status_subset() {
+        let missing_flag = r#"
+id: unflagged-ip
+title: Uses x-forwarded-for without opt-in
+source: test
+steps:
+  - type: http
+    name: send forged ip
+    service: public-api
+    method: GET
+    path: /ping
+    headers: { x-forwarded-for: "198.51.100.1" }
+    expect: { status: 200 }
+"#;
+        assert!(ReproductionSpec::parse_str(missing_flag).is_err());
+
+        let bad_group_status = r#"
+id: bad-concurrent-group
+title: Group status outside outer status
+source: test
+steps:
+  - type: http_concurrent
+    name: race
+    requests:
+      - { service: public-api, method: POST, path: /x }
+      - { service: public-api, method: POST, path: /x }
+    expect:
+      status: { one_of: [201, 409] }
+      responses:
+        - { status: 500, body: [{ path: err, exists: true }], count: 1 }
+"#;
+        assert!(ReproductionSpec::parse_str(bad_group_status).is_err());
+    }
+}

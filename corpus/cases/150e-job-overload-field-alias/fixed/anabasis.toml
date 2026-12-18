@@ -1,5 +1,0 @@
-[entities.Job]
-terminal = ["DONE", "CANCELLED"]
-
-[entry_points]
-mode = "generic"

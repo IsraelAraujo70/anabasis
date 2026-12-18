@@ -1,2 +1,0 @@
-# A lease on an `@updatedAt` field: the client writes the clock there on
-# every create and update that does not set it (`// expect:` markers).
