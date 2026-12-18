@@ -1,0 +1,334 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{DEFAULT_EXEC_PROBE_TIMEOUT_S, HttpMethod};
+
+// -----------------------------------------------------------------------------
+// Formal verification (`formal:` block, aligned with `everystate::conform`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FormalMode {
+    /// Mismatch or invariant violation fails the run (and kills mutants).
+    #[default]
+    Strict,
+    /// Recorded in `formal.json` and replay without failing the run.
+    Advisory,
+}
+
+/// TLA+ trace-conformance configuration for a reproduction spec.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FormalSpec {
+    /// Path to the `.tla` specification module.
+    pub spec: String,
+    /// Optional `.cfg` file path. Defaults to `<spec-stem>.cfg` when present.
+    #[serde(default)]
+    pub cfg: Option<String>,
+    /// Optional inline `SPECIFICATION` override (mutually exclusive with `init`/`next`).
+    #[serde(default)]
+    pub specification: Option<String>,
+    /// Optional inline `INIT` predicate name.
+    #[serde(default)]
+    pub init: Option<String>,
+    /// Optional inline `NEXT` action predicate name.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Inline `CONSTANTS` definitions/overrides merged on top of `.cfg`.
+    #[serde(default)]
+    pub constants: BTreeMap<String, serde_json::Value>,
+    /// Additional `INVARIANT` predicates checked on matched frontier states.
+    #[serde(default)]
+    pub invariants: Vec<String>,
+    /// Maps to `everystate::conform::ConformOptions.hidden`.
+    #[serde(default)]
+    pub hidden: Option<u32>,
+    /// Maps to `everystate::conform::ConformOptions.stutter`.
+    #[serde(default)]
+    pub stutter: Option<bool>,
+    /// Maps to `everystate::conform::ConformOptions.limit`.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Maps to `everystate::conform::ConformOptions.constraints` (default `true`).
+    #[serde(default)]
+    pub constraints: Option<bool>,
+    #[serde(default)]
+    pub mode: FormalMode,
+    /// Reusable read-only probes executed when referenced by `observe.probes`.
+    #[serde(default)]
+    pub probes: BTreeMap<String, FormalProbe>,
+    /// Optional default probes and state projection inherited by `formal.initial`
+    /// and every `steps[*].observe` (with field-level merge/override).
+    #[serde(default)]
+    pub observe_defaults: Option<ObserveDefaults>,
+    /// Optional initial observation captured before step 1.
+    #[serde(default)]
+    pub initial: Option<ObserveSpec>,
+}
+
+impl FormalSpec {
+    /// Resolves `obs` against `self.observe_defaults`, when configured.
+    pub fn resolve_observe(&self, obs: &ObserveSpec) -> ObserveSpec {
+        obs.resolve_with_defaults(self.observe_defaults.as_ref())
+    }
+}
+
+/// Reusable default probes and state projection declared under `formal.observe_defaults`.
+///
+/// Inherited automatically by `formal.initial` and every `steps[*].observe` via
+/// [`ObserveSpec::resolve_with_defaults`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ObserveDefaults {
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub state: BTreeMap<String, serde_json::Value>,
+}
+
+/// Read-only DynamoDB actions allowed in formal probes and `wait_until`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamodbReadAction {
+    GetItem,
+    Query,
+    Scan,
+}
+
+/// Read-only data source used to project live backend state into TLA+ variables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FormalProbe {
+    Sql {
+        query: String,
+    },
+    Http {
+        service: String,
+        #[serde(default = "default_get_method")]
+        method: HttpMethod,
+        path: String,
+        #[serde(default)]
+        persona: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+    Redis {
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        keys: Option<String>,
+        #[serde(default)]
+        queue: Option<String>,
+    },
+    Exec {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default = "default_exec_probe_timeout_s")]
+        timeout_s: u64,
+    },
+    Dynamodb {
+        action: DynamodbReadAction,
+        table: String,
+        #[serde(default)]
+        no_prefix: bool,
+        #[serde(default = "default_true_spec")]
+        consistent_read: bool,
+        #[serde(default = "default_true_spec")]
+        unmarshal: bool,
+        #[serde(default = "default_empty_object")]
+        payload: serde_json::Value,
+    },
+    Sqs {
+        #[serde(default)]
+        queue: Option<String>,
+        #[serde(default)]
+        queue_url: Option<String>,
+        #[serde(default = "default_empty_object")]
+        payload: serde_json::Value,
+    },
+}
+
+fn default_get_method() -> HttpMethod {
+    HttpMethod::Get
+}
+
+pub(super) fn default_true_spec() -> bool {
+    true
+}
+
+pub(super) fn default_empty_object() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
+fn default_exec_probe_timeout_s() -> u64 {
+    DEFAULT_EXEC_PROBE_TIMEOUT_S
+}
+
+/// One formal observation attached to `formal.initial` or a step's `observe:`.
+///
+/// Emits `{"action": ..., "params": ..., "state": {...}}` for
+/// `everystate::conform::read_observations`. Object values in `state` may
+/// contain `"..."` (`everystate::conform::REST_KEY`) for partial record/function
+/// matching.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ObserveSpec {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub state: BTreeMap<String, serde_json::Value>,
+}
+
+impl ObserveSpec {
+    /// Resolves this observation against optional [`ObserveDefaults`].
+    ///
+    /// - `probes`: order-preserving deduplicated union (`defaults.probes` followed by `self.probes`).
+    /// - `state`: recursive JSON-object merge where non-descriptor maps merge key-by-key, while
+    ///   projection descriptors (`{ from: ... }`), scalars, and arrays in `self.state` replace the
+    ///   corresponding leaf from `defaults.state`.
+    pub fn resolve_with_defaults(&self, defaults: Option<&ObserveDefaults>) -> ObserveSpec {
+        let Some(defaults) = defaults else {
+            return self.clone();
+        };
+
+        let mut probes = Vec::with_capacity(defaults.probes.len() + self.probes.len());
+        for probe in defaults.probes.iter().chain(self.probes.iter()) {
+            if !probes.iter().any(|existing| existing == probe) {
+                probes.push(probe.clone());
+            }
+        }
+
+        let mut state = defaults.state.clone();
+        for (k, v) in &self.state {
+            match state.get_mut(k) {
+                Some(existing) => deep_merge_state_value(existing, v),
+                None => {
+                    state.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        ObserveSpec {
+            action: self.action.clone(),
+            params: self.params.clone(),
+            probes,
+            state,
+        }
+    }
+
+    /// Removes `probes` and `state` entries that are already implied by `defaults`
+    /// while preserving exact resolved semantics (`compacted.resolve_with_defaults(Some(defaults))`
+    /// equals `self.resolve_with_defaults(Some(defaults))`).
+    pub fn compact_against_defaults(&self, defaults: &ObserveDefaults) -> ObserveSpec {
+        let mut probes = Vec::new();
+        for probe in &self.probes {
+            if !defaults.probes.iter().any(|d| d == probe)
+                && !probes.iter().any(|existing| existing == probe)
+            {
+                probes.push(probe.clone());
+            }
+        }
+
+        let mut state = BTreeMap::new();
+        for (k, v) in &self.state {
+            match defaults.state.get(k) {
+                Some(def_val) => {
+                    if let Some(kept) = compact_state_value(def_val, v) {
+                        state.insert(k.clone(), kept);
+                    }
+                }
+                None => {
+                    state.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        ObserveSpec {
+            action: self.action.clone(),
+            params: self.params.clone(),
+            probes,
+            state,
+        }
+    }
+}
+
+/// Returns `true` when `map` represents a formal state projection descriptor
+/// (`{ from, as?, default?, omit_if_null?, map?, divide_by? }`) rather than a
+/// plain nested record/function map.
+pub(crate) fn is_projection_descriptor(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    const DESCRIPTOR_KEYS: &[&str] = &["from", "as", "default", "omit_if_null", "map", "divide_by"];
+    let Some(serde_json::Value::String(from)) = map.get("from") else {
+        return false;
+    };
+    let all_descriptor_keys = map.keys().all(|k| DESCRIPTOR_KEYS.contains(&k.as_str()));
+    let is_descriptor_source = from == "step"
+        || from.starts_with("step.")
+        || from.starts_with("probe.")
+        || from.starts_with("var.");
+    all_descriptor_keys || is_descriptor_source
+}
+
+/// Recursively merges `incoming` onto `target` for `ObserveSpec.state` values.
+///
+/// Plain JSON objects (not projection descriptors) merge key-by-key; projection
+/// descriptors (`{ from: ... }`), scalars, and arrays replace `target`.
+pub(crate) fn deep_merge_state_value(target: &mut serde_json::Value, incoming: &serde_json::Value) {
+    if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) =
+        (&mut *target, incoming)
+        && !is_projection_descriptor(dst)
+        && !is_projection_descriptor(src)
+    {
+        for (k, v) in src {
+            match dst.get_mut(k) {
+                Some(existing) => deep_merge_state_value(existing, v),
+                None => {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    } else {
+        *target = incoming.clone();
+    }
+}
+
+fn compact_state_value(
+    default_val: &serde_json::Value,
+    obs_val: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if obs_val == default_val {
+        return None;
+    }
+    if let (serde_json::Value::Object(def_map), serde_json::Value::Object(obs_map)) =
+        (default_val, obs_val)
+        && !is_projection_descriptor(def_map)
+        && !is_projection_descriptor(obs_map)
+    {
+        let mut compacted = serde_json::Map::new();
+        for (k, v) in obs_map {
+            match def_map.get(k) {
+                Some(def_child) => {
+                    if let Some(kept) = compact_state_value(def_child, v) {
+                        compacted.insert(k.clone(), kept);
+                    }
+                }
+                None => {
+                    compacted.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if compacted.is_empty() {
+            return None;
+        }
+        return Some(serde_json::Value::Object(compacted));
+    }
+    Some(obs_val.clone())
+}

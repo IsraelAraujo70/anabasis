@@ -1,0 +1,837 @@
+//! Declarative E2E step executor, persona authenticator, formal probe capturer,
+//! and Level 1 plug-and-play lifecycle runner.
+//!
+//! Every piece of evidence (`steps.jsonl`), summary text, and proof detail
+//! passes exclusively through [`crate::redact::EvidenceWriter`] and
+//! [`crate::redact::text`] so no JWT, credential header, Redis read, TOTP/HMAC
+//! output, or secret-named variable can ever leak.
+
+mod chaos_clock;
+mod data;
+mod encoding;
+mod exec;
+mod formal_capture;
+mod http;
+mod level1;
+mod template;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::aws::ResolvedAwsConfig;
+use crate::chaos::ChaosProviderHandle;
+use crate::config::ProjectConfig;
+use crate::env_guard;
+use crate::formal::{self, FormalReport, FormalStatus, VerdictEffect};
+use crate::json_match::{describe_with, interpolate};
+use crate::provider::{self, ProviderRecord};
+use crate::redact::{self, EvidenceWriter, redact_value};
+use crate::redis::RedisEndpoint;
+use crate::spec::{
+    Condition, FormalMode, HttpMethod, ObserveSpec, ReproductionSpec, Role, StatusExpect, Step,
+};
+
+pub use encoding::{
+    base64_decode, base64_encode, compute_hmac, compute_totp, parse_sri, sri_digest, totp_instant,
+};
+pub(crate) use level1::{
+    build_shell_command, early_inconclusive_stage, infer_required_services, run_level1_full,
+    run_shell_command, wait_for_healthcheck,
+};
+pub use level1::{resolve_redis_endpoint, run_level1, run_level1_with_spec_dir};
+
+use chaos_clock::{step_chaos, step_clock};
+use data::{
+    execute_sql_fixture, step_dynamodb, step_log, step_redis, step_redis_write, step_sleep,
+    step_sql, step_sql_write, step_sqs, step_wait_until,
+};
+use encoding::step_compute;
+use exec::step_exec;
+use formal_capture::{capture_observation, evaluate_formal_observations, formal_status_label};
+use http::{step_http, step_http_concurrent};
+
+/// Maximum HTTP response payload accepted (20 MiB).
+pub const MAX_RESPONSE_BYTES: u64 = 20 << 20;
+
+/// Maximum multipart file size read from disk (10 MiB).
+pub const MAX_MULTIPART_FILE_BYTES: u64 = 10 << 20;
+
+/// Notice appended to the run summary whenever `requires.forge_origin_ip: true`.
+pub const FORGED_IP_NOTICE: &str = "Origin IP forged by reproduction (x-forwarded-for/x-real-ip with documentation or loopback IP).";
+
+/// Final verdict of a single reproduction run.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+impl Outcome {
+    /// Maps a run outcome to the v2 CLI exit code contract (Section 6.3).
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Outcome::Pass => crate::cli::EXIT_OK,
+            Outcome::Fail => crate::cli::EXIT_FAIL,
+            Outcome::Inconclusive => crate::cli::EXIT_INCONCLUSIVE,
+        }
+    }
+}
+
+/// Raw snapshot captured at `formal.initial` (`step_index == 0`) or after a
+/// matching step declaring `observe:`. Consumed by `formal.rs` (Slice 4) to
+/// project concrete observations into `everystate::conform`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturedObservation {
+    /// `0` for `formal.initial`, `1..=N` for concrete steps.
+    pub step_index: usize,
+    pub step_name: String,
+    pub observe: ObserveSpec,
+    /// Output JSON of the step that triggered this observation (`Value::Null` for `initial`).
+    pub step_output: Value,
+    /// Raw results of every probe listed in `observe.probes`.
+    pub probe_outputs: BTreeMap<String, Value>,
+    /// Saved variables available at the moment of observation.
+    pub vars: BTreeMap<String, String>,
+}
+
+/// Compact formal conformance summary included in `anabasis run` JSON output.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FormalSummary {
+    pub status: FormalStatus,
+    pub mode: FormalMode,
+    pub matched: usize,
+    pub observations: usize,
+    pub covered_actions: usize,
+    pub total_actions: usize,
+    pub report_path: PathBuf,
+}
+
+/// Complete redacted output of one reproduction run.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunResult {
+    pub spec_id: String,
+    pub outcome: Outcome,
+    pub summary: String,
+    pub evidence_dir: PathBuf,
+    pub steps_dir: PathBuf,
+    pub steps_file: PathBuf,
+    pub duration_ms: u128,
+    /// Proof steps that matched: step name -> redacted detail.
+    pub proofs: BTreeMap<String, String>,
+    pub forged_ip: bool,
+    /// Formal conformance summary when `spec.formal` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal: Option<FormalSummary>,
+    /// Path to generated `replay.html` inside `evidence_dir` (omitted if generation failed or skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PathBuf>,
+    /// Full redacted formal conformance report (internal; written to `formal.json`).
+    #[serde(skip_serializing)]
+    pub formal_report: Option<FormalReport>,
+    /// Captured formal observations for downstream `formal.rs` checking.
+    #[serde(skip_serializing)]
+    pub observations: Vec<CapturedObservation>,
+    /// Collected runtime secrets (internal; never serialized).
+    #[serde(skip_serializing)]
+    pub secrets: Vec<String>,
+}
+
+impl RunResult {
+    fn finalize_redacted(mut self, secrets: &[String]) -> Self {
+        self.summary = redact::text(&self.summary, secrets);
+        for detail in self.proofs.values_mut() {
+            *detail = redact::text(detail, secrets);
+        }
+        self
+    }
+
+    /// Redacts summary and proofs when a run terminates before executing steps.
+    pub fn redacted(self) -> Self {
+        self.finalize_redacted(&[])
+    }
+}
+
+/// Resolved target endpoint and metadata for one service.
+#[derive(Debug, Clone)]
+pub struct ResolvedService {
+    pub name: String,
+    pub base_url: String,
+    pub log_file: Option<PathBuf>,
+    pub pid_file: Option<PathBuf>,
+    pub pid: Option<u32>,
+}
+
+/// Resolved runtime environment passed into [`execute`].
+///
+/// Both Level 1 ([`run_level1`]) and Level 2 (`lifecycle.rs`, Slice 3) build
+/// a `RunTarget` and hand it to [`execute`].
+#[derive(Debug, Clone)]
+pub struct RunTarget {
+    /// Worktree or project root directory for relative files (`credentials_file`, `multipart.file`).
+    pub root_dir: PathBuf,
+    /// Fallback configuration directory for relative files.
+    pub config_dir: PathBuf,
+    /// Directory containing the reproduction YAML file (added to formal search roots).
+    pub spec_dir: Option<PathBuf>,
+    /// Active services mapped by declared service name.
+    pub services: BTreeMap<String, ResolvedService>,
+    /// Optional Postgres connection URL / libpq DSN.
+    pub database_url: Option<String>,
+    /// Optional loopback Redis endpoint.
+    pub redis: Option<RedisEndpoint>,
+    /// Optional resolved AWS/LocalStack configuration (`dynamodb` / `sqs`).
+    pub aws: Option<ResolvedAwsConfig>,
+    /// Per-run template tokens (`slot`, `run_id`, `random_uuid`, `containers.<name>.port`,
+    /// `containers.<name>.url`, etc.) available to `exec`, `dynamodb`, and `sqs` steps.
+    pub runtime_templates: BTreeMap<String, String>,
+    /// Running fake providers for this execution.
+    pub providers: Vec<ProviderRecord>,
+    /// Active built-in chaos providers keyed by declared provider name.
+    pub chaos_providers: BTreeMap<String, ChaosProviderHandle>,
+    /// Flags and extra env applied to target services (recorded in Step 0).
+    pub applied_flags: BTreeMap<String, String>,
+    pub applied_env: BTreeMap<String, String>,
+    /// Optional git commit SHA (Level 2).
+    pub sha: Option<String>,
+    /// Slot index (`0` for Level 1).
+    pub slot: u8,
+    /// Enforce `git ls-files --error-unmatch` on `multipart.file` (true when inside a git repo).
+    pub require_git_tracked_files: bool,
+    /// When `true`, skip formal probe execution (`--no-formal`).
+    pub skip_formal: bool,
+}
+
+/// Internal outcome of executing a single step before applying `step.role()`.
+pub(super) enum StepOutcome {
+    Match(String),
+    Mismatch(String),
+    /// Environment, transport, SQL/Redis, or undefined variable error -> always `Inconclusive`.
+    Error(String),
+}
+
+#[derive(Serialize)]
+pub(super) struct EvidenceLine<'a> {
+    pub(super) step: usize,
+    #[serde(rename = "type")]
+    pub(super) kind: &'a str,
+    pub(super) name: &'a str,
+    pub(super) role: Role,
+    pub(super) sent: Value,
+    pub(super) received: Value,
+    pub(super) duration_ms: u128,
+    pub(super) verdict: &'a str,
+    pub(super) detail: &'a str,
+}
+
+pub(super) struct ExecCtx<'a> {
+    pub(super) config: &'a ProjectConfig,
+    pub(super) target: &'a RunTarget,
+    pub(super) vars: BTreeMap<String, String>,
+    pub(super) persona_headers: BTreeMap<String, Vec<(String, String)>>,
+    pub(super) agent: ureq::Agent,
+    pub(super) secrets: Vec<String>,
+    pub(super) clock_fixed_ms: Option<i64>,
+    pub(super) clock_offset_s: i64,
+}
+
+impl<'a> ExecCtx<'a> {
+    fn new(config: &'a ProjectConfig, target: &'a RunTarget) -> Self {
+        Self {
+            config,
+            target,
+            vars: BTreeMap::new(),
+            persona_headers: BTreeMap::new(),
+            agent: build_http_agent(),
+            secrets: Vec::new(),
+            clock_fixed_ms: None,
+            clock_offset_s: 0,
+        }
+    }
+
+    pub(super) fn record_secret(&mut self, secret: impl Into<String>) {
+        let s = secret.into();
+        if !s.is_empty() && !self.secrets.contains(&s) {
+            self.secrets.push(s);
+        }
+    }
+}
+
+/// Builds the reproduction HTTP client. Redirects (`3xx`) are strictly disabled
+/// so external `Location` headers can never be followed and raw `3xx` status
+/// codes are faithfully observed.
+pub(super) fn build_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .redirects(0)
+        .build()
+}
+
+pub(super) fn write_evidence(
+    writer: &mut EvidenceWriter,
+    line: &EvidenceLine<'_>,
+    secrets: &[String],
+) -> Result<()> {
+    writer.write_line(serde_json::to_value(line)?, secrets)
+}
+
+fn append_forged_ip_notice(spec: &ReproductionSpec, summary: String) -> String {
+    if spec.requires.forge_origin_ip {
+        format!("{summary}\n{FORGED_IP_NOTICE}")
+    } else {
+        summary
+    }
+}
+
+/// Executes a validated reproduction spec against an already-prepared [`RunTarget`],
+/// writing redacted evidence to `<evidence_dir>/steps.jsonl`.
+pub fn execute(
+    spec: &ReproductionSpec,
+    config: &ProjectConfig,
+    target: &RunTarget,
+    evidence_dir: &Path,
+) -> Result<RunResult> {
+    std::fs::create_dir_all(evidence_dir)
+        .with_context(|| format!("failed to create evidence dir {}", evidence_dir.display()))?;
+    let steps_file = evidence_dir.join("steps.jsonl");
+    let mut writer = EvidenceWriter::create(&steps_file)?;
+    let started = Instant::now();
+    let mut proofs = BTreeMap::new();
+    let mut observations = Vec::new();
+    let mut secrets = Vec::new();
+
+    let run_res = run_steps(
+        spec,
+        config,
+        target,
+        &mut writer,
+        &mut proofs,
+        &mut observations,
+        &mut secrets,
+    )
+    .and_then(|(mut outcome, mut summary)| {
+        let mut formal_summary = None;
+        let mut formal_report = None;
+
+        if !target.skip_formal
+            && let Some(formal_spec) = &spec.formal
+            && (outcome == Outcome::Pass || !observations.is_empty())
+        {
+            let report = evaluate_formal_observations(formal_spec, config, target, &observations);
+            let formal_path = evidence_dir.join("formal.json");
+            formal::write_formal_report(&formal_path, &report, &secrets)?;
+            let redacted_report = report.redacted(&secrets);
+
+            if outcome == Outcome::Pass {
+                match redacted_report.verdict_effect() {
+                    VerdictEffect::Pass | VerdictEffect::Advisory => {
+                        if summary.is_empty() {
+                            summary = format!("formal: {}", redacted_report.message);
+                        }
+                    }
+                    VerdictEffect::Fail => {
+                        outcome = Outcome::Fail;
+                        summary = format!(
+                            "formal {}: {}",
+                            formal_status_label(redacted_report.status),
+                            redacted_report.message
+                        );
+                    }
+                    VerdictEffect::Inconclusive => {
+                        outcome = Outcome::Inconclusive;
+                        summary = format!(
+                            "formal {}: {}",
+                            formal_status_label(redacted_report.status),
+                            redacted_report.message
+                        );
+                    }
+                }
+            }
+
+            formal_summary = Some(FormalSummary {
+                status: redacted_report.status,
+                mode: redacted_report.mode,
+                matched: redacted_report.matched,
+                observations: redacted_report.observations,
+                covered_actions: redacted_report.covered_actions.len(),
+                total_actions: redacted_report.declared_actions.len(),
+                report_path: formal_path,
+            });
+            formal_report = Some(redacted_report);
+        }
+
+        Ok(RunResult {
+            spec_id: spec.id.clone(),
+            outcome,
+            summary: append_forged_ip_notice(spec, summary),
+            evidence_dir: evidence_dir.to_path_buf(),
+            steps_dir: evidence_dir.to_path_buf(),
+            steps_file,
+            duration_ms: started.elapsed().as_millis(),
+            proofs,
+            forged_ip: spec.requires.forge_origin_ip,
+            formal: formal_summary,
+            replay: None,
+            formal_report,
+            observations,
+            secrets: secrets.clone(),
+        })
+    });
+
+    // Always rewrite steps.jsonl atomically with every secret gathered during the run
+    // (including error paths), preserving the original error if one occurred.
+    let result = writer.finish_with(run_res, &secrets)?;
+    Ok(result.finalize_redacted(&secrets))
+}
+
+fn run_steps(
+    spec: &ReproductionSpec,
+    config: &ProjectConfig,
+    target: &RunTarget,
+    writer: &mut EvidenceWriter,
+    proofs: &mut BTreeMap<String, String>,
+    observations: &mut Vec<CapturedObservation>,
+    secrets: &mut Vec<String>,
+) -> Result<(Outcome, String)> {
+    // Step 0a: environment, fake providers, and dead-proxy verification.
+    let t = Instant::now();
+    let env_check = verify_environment(config, target);
+    let (verdict, detail, received) = match env_check {
+        Ok((d, r)) => ("match", d, r),
+        Err(e) => ("error", format!("{e:#}"), Value::Null),
+    };
+    let mask_env = |m: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        m.iter()
+            .map(|(k, v)| (k.clone(), env_guard::display_env_value(k, v)))
+            .collect()
+    };
+    write_evidence(
+        writer,
+        &EvidenceLine {
+            step: 0,
+            kind: "environment",
+            name: "services, env overrides, fake providers, and dead proxy",
+            role: Role::Setup,
+            sent: json!({
+                "sha": target.sha,
+                "slot": target.slot,
+                "services": target.services.keys().collect::<Vec<_>>(),
+                "flags": mask_env(&target.applied_flags),
+                "env": mask_env(&target.applied_env),
+                "providers": target.providers,
+                "chaos_providers": target
+                    .chaos_providers
+                    .values()
+                    .map(ChaosProviderHandle::record)
+                    .collect::<Vec<_>>(),
+            }),
+            received,
+            duration_ms: t.elapsed().as_millis(),
+            verdict,
+            detail: &detail,
+        },
+        &[],
+    )?;
+    if verdict != "match" {
+        return Ok((Outcome::Inconclusive, format!("environment: {detail}")));
+    }
+
+    let mut ctx = ExecCtx::new(config, target);
+
+    // Step 0b: requires.redis seeds (SET [EX]).
+    for seed in &spec.requires.redis {
+        let t = Instant::now();
+        let text = env_guard::redis_value_text(&seed.value);
+        let res = match &target.redis {
+            Some(ep) => ep.set_ex(&seed.key, &text, seed.ttl_s),
+            None => Err(anyhow::anyhow!(
+                "reproduction requires Redis seed '{}', but no redis config is set",
+                seed.key
+            )),
+        };
+        let detail = res
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        write_evidence(
+            writer,
+            &EvidenceLine {
+                step: 0,
+                kind: "redis_seed",
+                name: &seed.key,
+                role: Role::Setup,
+                sent: json!({
+                    "key": seed.key,
+                    "ttl_s": seed.ttl_s,
+                    "bytes": text.len(),
+                    "value": redact_value(&seed.value),
+                }),
+                received: Value::Null,
+                duration_ms: t.elapsed().as_millis(),
+                verdict: if res.is_ok() { "match" } else { "error" },
+                detail: &detail,
+            },
+            &ctx.secrets,
+        )?;
+        if res.is_err() {
+            return Ok((
+                Outcome::Inconclusive,
+                format!("redis seed '{}': {detail}", seed.key),
+            ));
+        }
+    }
+
+    // Step 0c: requires.fixtures SQL (each in its own transaction).
+    for fixture in &spec.requires.fixtures {
+        let t = Instant::now();
+        let res = interpolate(&fixture.sql, &BTreeMap::new())
+            .and_then(|sql| execute_sql_fixture(target.database_url.as_deref(), &sql));
+        let detail = res
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        write_evidence(
+            writer,
+            &EvidenceLine {
+                step: 0,
+                kind: "fixture",
+                name: &fixture.name,
+                role: Role::Setup,
+                sent: json!({ "sql": fixture.sql }),
+                received: Value::Null,
+                duration_ms: t.elapsed().as_millis(),
+                verdict: if res.is_ok() { "match" } else { "error" },
+                detail: &detail,
+            },
+            &ctx.secrets,
+        )?;
+        if res.is_err() {
+            return Ok((
+                Outcome::Inconclusive,
+                format!("fixture '{}': {detail}", fixture.name),
+            ));
+        }
+    }
+
+    // Step 0d: formal.initial observation (if formal: is active and not skipped).
+    if !target.skip_formal
+        && let Some(formal) = &spec.formal
+        && let Some(init_obs) = &formal.initial
+    {
+        let resolved_obs = init_obs.resolve_with_defaults(formal.observe_defaults.as_ref());
+        let t = Instant::now();
+        let cap = capture_observation(
+            &mut ctx,
+            0,
+            "initial",
+            &resolved_obs,
+            Value::Null,
+            &formal.probes,
+        );
+        secrets.clone_from(&ctx.secrets);
+        match cap {
+            Ok(obs) => {
+                write_evidence(
+                    writer,
+                    &EvidenceLine {
+                        step: 0,
+                        kind: "formal_observe",
+                        name: "initial",
+                        role: Role::Setup,
+                        sent: json!({ "probes": resolved_obs.probes }),
+                        received: json!({ "probe_count": obs.probe_outputs.len() }),
+                        duration_ms: t.elapsed().as_millis(),
+                        verdict: "match",
+                        detail: "captured initial formal observation",
+                    },
+                    &ctx.secrets,
+                )?;
+                observations.push(obs);
+            }
+            Err(e) => {
+                let detail = format!("{e:#}");
+                write_evidence(
+                    writer,
+                    &EvidenceLine {
+                        step: 0,
+                        kind: "formal_observe",
+                        name: "initial",
+                        role: Role::Setup,
+                        sent: json!({ "probes": resolved_obs.probes }),
+                        received: Value::Null,
+                        duration_ms: t.elapsed().as_millis(),
+                        verdict: "error",
+                        detail: &detail,
+                    },
+                    &ctx.secrets,
+                )?;
+                return Ok((
+                    Outcome::Inconclusive,
+                    format!("formal.initial probe error: {detail}"),
+                ));
+            }
+        }
+    }
+
+    let mut last_proof = String::new();
+    for (idx, step) in spec.steps.iter().enumerate() {
+        let step_num = idx + 1;
+        let step_res = run_step(&mut ctx, step, step_num, writer);
+        secrets.clone_from(&ctx.secrets);
+        let (outcome, step_output) = step_res?;
+
+        match outcome {
+            StepOutcome::Match(detail) => {
+                if step.role() == Role::Proof {
+                    last_proof = format!("'{}': {detail}", step.name());
+                    proofs.insert(step.name().to_string(), detail);
+                }
+                if !target.skip_formal
+                    && let Some(formal) = &spec.formal
+                    && let Some(obs_spec) = step.observe()
+                {
+                    let resolved_obs =
+                        obs_spec.resolve_with_defaults(formal.observe_defaults.as_ref());
+                    let cap = capture_observation(
+                        &mut ctx,
+                        step_num,
+                        step.name(),
+                        &resolved_obs,
+                        step_output,
+                        &formal.probes,
+                    );
+                    secrets.clone_from(&ctx.secrets);
+                    match cap {
+                        Ok(obs) => observations.push(obs),
+                        Err(e) => {
+                            let detail = format!("{e:#}");
+                            write_evidence(
+                                writer,
+                                &EvidenceLine {
+                                    step: step_num,
+                                    kind: "formal_observe",
+                                    name: step.name(),
+                                    role: Role::Setup,
+                                    sent: json!({ "probes": resolved_obs.probes }),
+                                    received: Value::Null,
+                                    duration_ms: 0,
+                                    verdict: "error",
+                                    detail: &detail,
+                                },
+                                &ctx.secrets,
+                            )?;
+                            return Ok((
+                                Outcome::Inconclusive,
+                                format!("'{}': formal probe error: {detail}", step.name()),
+                            ));
+                        }
+                    }
+                }
+            }
+            StepOutcome::Mismatch(detail) => {
+                let summary = format!("'{}': {detail}", step.name());
+                return Ok(match step.role() {
+                    Role::Proof => (Outcome::Fail, summary),
+                    Role::Setup => (Outcome::Inconclusive, format!("setup {summary}")),
+                });
+            }
+            StepOutcome::Error(detail) => {
+                return Ok((
+                    Outcome::Inconclusive,
+                    format!("'{}': {detail}", step.name()),
+                ));
+            }
+        }
+    }
+
+    Ok((Outcome::Pass, last_proof))
+}
+
+fn verify_environment(config: &ProjectConfig, target: &RunTarget) -> Result<(String, Value)> {
+    let mut notes = Vec::new();
+    let mut observed = Map::new();
+
+    let requested_env: Vec<(&String, &String)> = target
+        .applied_flags
+        .iter()
+        .chain(&target.applied_env)
+        .collect();
+
+    for (name, svc) in &target.services {
+        let mut svc_info = Map::new();
+        svc_info.insert("url".into(), json!(svc.base_url));
+        let pid = svc.pid.or_else(|| {
+            svc.pid_file.as_ref().and_then(|p| {
+                std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            })
+        });
+        if let Some(pid) = pid {
+            svc_info.insert("pid".into(), json!(pid));
+            if let Ok(Some(proc_env)) = env_guard::read_process_env(pid) {
+                for (k, expected) in &requested_env {
+                    let actual = proc_env.get(*k);
+                    if actual != Some(*expected) {
+                        bail!(
+                            "service '{name}' (pid {pid}) missing env {k}={} (found {:?})",
+                            env_guard::display_env_value(k, expected),
+                            actual.map(|v| env_guard::display_env_value(k, v))
+                        );
+                    }
+                    svc_info.insert(
+                        (*k).clone(),
+                        json!(env_guard::display_env_value(k, expected)),
+                    );
+                }
+                if let Some(msg) = env_guard::check_process_dead_proxy(pid, &config.env_guard)? {
+                    notes.push(format!("{name}: {msg}"));
+                }
+            }
+        }
+        observed.insert(name.clone(), Value::Object(svc_info));
+    }
+
+    if !target.providers.is_empty() {
+        let live = provider::verify_providers_alive(&target.providers)?;
+        for (name, addrs) in live {
+            observed.insert(format!("provider:{name}"), json!(addrs));
+            notes.push(format!("provider:{name} listening"));
+        }
+    }
+
+    for (name, handle) in &target.chaos_providers {
+        if !handle.is_alive() {
+            bail!(
+                "chaos provider '{name}' is no longer accepting connections on 127.0.0.1:{}",
+                handle.port()
+            );
+        }
+        observed.insert(format!("chaos:{name}"), json!(handle.url()));
+        notes.push(format!("chaos:{name} listening"));
+    }
+
+    let summary = if notes.is_empty() {
+        "environment ready".to_string()
+    } else {
+        notes.join("; ")
+    };
+    Ok((summary, Value::Object(observed)))
+}
+
+fn run_step(
+    ctx: &mut ExecCtx<'_>,
+    step: &Step,
+    step_num: usize,
+    writer: &mut EvidenceWriter,
+) -> Result<(StepOutcome, Value)> {
+    let t = Instant::now();
+    let (outcome, sent, received, raw_output) = execute_step_inner(ctx, step);
+    let (verdict, detail) = match &outcome {
+        StepOutcome::Match(d) => ("match", d.as_str()),
+        StepOutcome::Mismatch(d) => ("mismatch", d.as_str()),
+        StepOutcome::Error(d) => ("error", d.as_str()),
+    };
+    write_evidence(
+        writer,
+        &EvidenceLine {
+            step: step_num,
+            kind: step_kind(step),
+            name: step.name(),
+            role: step.role(),
+            sent,
+            received,
+            duration_ms: t.elapsed().as_millis(),
+            verdict,
+            detail,
+        },
+        &ctx.secrets,
+    )?;
+    Ok((outcome, raw_output))
+}
+
+/// Executes a step and returns `(outcome, evidence_sent, evidence_received, raw_step_output)`.
+pub(super) fn execute_step_inner(
+    ctx: &mut ExecCtx<'_>,
+    step: &Step,
+) -> (StepOutcome, Value, Value, Value) {
+    match step {
+        Step::Http(h) => step_http(ctx, h),
+        Step::HttpConcurrent(s) => step_http_concurrent(ctx, s),
+        Step::Sql(s) => step_sql(ctx, s),
+        Step::SqlWrite(s) => step_sql_write(ctx, s),
+        Step::Redis(r) => step_redis(ctx, r),
+        Step::RedisWrite(e) => step_redis_write(ctx, e),
+        Step::Compute(c) => step_compute(ctx, c),
+        Step::Log(l) => step_log(ctx, l),
+        Step::Sleep(s) => step_sleep(s),
+        Step::WaitUntil(w) => step_wait_until(ctx, w),
+        Step::Exec(e) => step_exec(ctx, e),
+        Step::Dynamodb(d) => step_dynamodb(ctx, d),
+        Step::Sqs(s) => step_sqs(ctx, s),
+        Step::Chaos(c) => step_chaos(ctx, c),
+        Step::Clock(c) => step_clock(ctx, c),
+    }
+}
+
+pub(super) fn step_kind(step: &Step) -> &'static str {
+    match step {
+        Step::Http(_) => "http",
+        Step::HttpConcurrent(_) => "http_concurrent",
+        Step::Sql(_) => "sql",
+        Step::SqlWrite(_) => "sql_write",
+        Step::Redis(_) => "redis",
+        Step::RedisWrite(_) => "redis_write",
+        Step::Compute(_) => "compute",
+        Step::Log(_) => "log",
+        Step::Sleep(_) => "sleep",
+        Step::WaitUntil(_) => "wait_until",
+        Step::Exec(_) => "exec",
+        Step::Dynamodb(_) => "dynamodb",
+        Step::Sqs(_) => "sqs",
+        Step::Chaos(_) => "chaos",
+        Step::Clock(_) => "clock",
+    }
+}
+
+pub(super) fn method_name(method: HttpMethod) -> &'static str {
+    match method {
+        HttpMethod::Get => "GET",
+        HttpMethod::Post => "POST",
+        HttpMethod::Put => "PUT",
+        HttpMethod::Patch => "PATCH",
+        HttpMethod::Delete => "DELETE",
+        HttpMethod::Options => "OPTIONS",
+    }
+}
+
+pub(super) fn describe_status_expect(expect: &StatusExpect) -> String {
+    match expect {
+        StatusExpect::Single(s) => s.to_string(),
+        StatusExpect::OneOf(list) => format!(
+            "one of [{}]",
+            list.one_of
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+pub(super) fn describe_ok(status: Option<u16>, conditions: &[Condition], opaque: bool) -> String {
+    let mut parts: Vec<String> = status.map(|s| format!("status {s}")).into_iter().collect();
+    parts.extend(conditions.iter().map(|c| describe_with(c, opaque)));
+    parts.join(", ")
+}

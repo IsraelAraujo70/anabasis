@@ -1,0 +1,481 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, anyhow, bail};
+use everystate::conform::REST_KEY;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+
+use crate::json_match;
+use crate::spec::{ObserveDefaults, ObserveSpec, is_projection_descriptor};
+
+// -----------------------------------------------------------------------------
+// State projection engine (Section 5.2 of docs/v2-contract.md)
+// -----------------------------------------------------------------------------
+
+/// Observed runtime inputs fed into [`project_observation`].
+#[derive(Debug, Clone)]
+pub struct ProjectionContext<'a> {
+    /// Current step's structured output (HTTP JSON body, SQL row array, Redis object, etc.).
+    pub step_output: Option<&'a Value>,
+    /// Results of all read-only probes executed for this observation (`probe.<name>`).
+    pub probe_outputs: &'a BTreeMap<String, Value>,
+    /// Saved reproduction variables (`var.<name>` and `{{var}}` interpolation).
+    pub vars: &'a BTreeMap<String, String>,
+    /// 1-based step index in the reproduction spec (`None` for `formal.initial`).
+    pub step_index: Option<usize>,
+    /// Step name in the reproduction spec (`None` or `"initial"` for `formal.initial`).
+    pub step_name: Option<&'a str>,
+}
+
+/// One projected formal observation ready to feed into `everystate::conform`
+/// and linked back to the concrete reproduction step for dual-track replay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectedObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub state: BTreeMap<String, Value>,
+    /// 1-based concrete step index (`None` for `formal.initial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    /// Concrete step name (`None` for `formal.initial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_name: Option<String>,
+}
+
+impl ProjectedObservation {
+    /// Builds the clean observation JSON object consumed by
+    /// `everystate::conform::read_observations`.
+    pub fn to_trace_value(&self) -> Value {
+        let mut obj = Map::new();
+        if let Some(action) = &self.action {
+            obj.insert("action".to_string(), Value::String(action.clone()));
+        }
+        if let Some(params) = &self.params {
+            obj.insert("params".to_string(), params.clone());
+        }
+        if !self.state.is_empty() || self.action.is_none() {
+            let state_obj: Map<String, Value> = self
+                .state
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            obj.insert("state".to_string(), Value::Object(state_obj));
+        }
+        Value::Object(obj)
+    }
+
+    /// Serializes this observation to one single-line JSON string ready for
+    /// `everystate::conform::read_observations`.
+    pub fn to_jsonl_line(&self) -> Result<String> {
+        serde_json::to_string(&self.to_trace_value())
+            .context("failed to serialize projected observation to JSON")
+    }
+}
+
+/// Serializes a sequence of projected observations into JSON Lines (`\n`-delimited).
+pub fn serialize_trace_jsonl(observations: &[ProjectedObservation]) -> Result<String> {
+    let mut lines = Vec::with_capacity(observations.len());
+    for obs in observations {
+        lines.push(obs.to_jsonl_line()?);
+    }
+    Ok(lines.join("\n"))
+}
+
+enum ProjectedField {
+    Value(Value),
+    Omit,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ProjectionType {
+    #[default]
+    Raw,
+    Int,
+    Bool,
+    String,
+    Set,
+    List,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectionDescriptor {
+    from: String,
+    #[serde(rename = "as", default)]
+    as_type: ProjectionType,
+    #[serde(default, deserialize_with = "deserialize_present_json")]
+    default: Option<Value>,
+    #[serde(default)]
+    omit_if_null: bool,
+    #[serde(default)]
+    map: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    divide_by: Option<i64>,
+}
+
+fn deserialize_present_json<'de, D>(deserializer: D) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Projects an [`ObserveSpec`] against concrete runtime outputs into a
+/// [`ProjectedObservation`] ready for `everystate::conform`.
+///
+/// Callers with a [`FormalSpec::observe_defaults`] block should either resolve
+/// `obs` first via [`ObserveSpec::resolve_with_defaults`] or call
+/// [`project_observation_with_defaults`].
+pub fn project_observation(
+    obs: &ObserveSpec,
+    ctx: &ProjectionContext<'_>,
+) -> Result<ProjectedObservation> {
+    let action = obs
+        .action
+        .as_deref()
+        .map(|a| json_match::interpolate(a, ctx.vars))
+        .transpose()
+        .context("observe.action interpolation failed")?;
+
+    let params = match &obs.params {
+        Some(p) => match project_value(p, ctx).context("observe.params projection failed")? {
+            ProjectedField::Value(v) => {
+                if !matches!(v, Value::Array(_) | Value::Object(_)) {
+                    bail!("observe.params must project to a JSON array or object");
+                }
+                Some(v)
+            }
+            ProjectedField::Omit => {
+                bail!("observe.params cannot be omitted via omit_if_null");
+            }
+        },
+        None => None,
+    };
+
+    let mut state = BTreeMap::new();
+    for (var_name, expr) in &obs.state {
+        match project_value(expr, ctx)
+            .with_context(|| format!("observe.state.{var_name} projection failed"))?
+        {
+            ProjectedField::Value(v) => {
+                if v.is_null() {
+                    bail!(
+                        "observe.state.{var_name} projected to null (everystate never matches null; use 'default' or 'omit_if_null: true')"
+                    );
+                }
+                state.insert(var_name.clone(), v);
+            }
+            ProjectedField::Omit => {}
+        }
+    }
+
+    Ok(ProjectedObservation {
+        action,
+        params,
+        state,
+        step_index: ctx.step_index,
+        step_name: ctx.step_name.map(str::to_string),
+    })
+}
+
+/// Resolves `obs` against optional [`ObserveDefaults`] and projects the
+/// resulting observation into a [`ProjectedObservation`].
+pub fn project_observation_with_defaults(
+    obs: &ObserveSpec,
+    defaults: Option<&ObserveDefaults>,
+    ctx: &ProjectionContext<'_>,
+) -> Result<ProjectedObservation> {
+    let resolved = obs.resolve_with_defaults(defaults);
+    project_observation(&resolved, ctx)
+}
+
+fn project_value(expr: &Value, ctx: &ProjectionContext<'_>) -> Result<ProjectedField> {
+    match expr {
+        Value::Null => bail!(
+            "null literal is not allowed in formal state projection (everystate never matches null)"
+        ),
+        Value::Bool(_) | Value::Number(_) => Ok(ProjectedField::Value(expr.clone())),
+        Value::String(s) => Ok(ProjectedField::Value(Value::String(
+            json_match::interpolate(s, ctx.vars)?,
+        ))),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                match project_value(item, ctx).with_context(|| format!("array element [{idx}]"))? {
+                    ProjectedField::Value(v) => out.push(v),
+                    ProjectedField::Omit => {
+                        bail!("array element [{idx}] cannot be omitted via omit_if_null");
+                    }
+                }
+            }
+            Ok(ProjectedField::Value(Value::Array(out)))
+        }
+        Value::Object(map) => {
+            if is_projection_descriptor(map) {
+                let desc: ProjectionDescriptor = serde_json::from_value(Value::Object(map.clone()))
+                    .context("invalid projection descriptor")?;
+                return evaluate_descriptor(&desc, ctx);
+            }
+
+            let mut out = Map::new();
+            for (k, v) in map {
+                if k == REST_KEY {
+                    out.insert(REST_KEY.to_string(), v.clone());
+                    continue;
+                }
+                let key = json_match::interpolate(k, ctx.vars)
+                    .with_context(|| format!("object key '{k}'"))?;
+                match project_value(v, ctx).with_context(|| format!("field '{key}'"))? {
+                    ProjectedField::Value(pv) => {
+                        out.insert(key, pv);
+                    }
+                    ProjectedField::Omit => {}
+                }
+            }
+            Ok(ProjectedField::Value(Value::Object(out)))
+        }
+    }
+}
+
+fn evaluate_descriptor(
+    desc: &ProjectionDescriptor,
+    ctx: &ProjectionContext<'_>,
+) -> Result<ProjectedField> {
+    let from = json_match::interpolate(&desc.from, ctx.vars)
+        .with_context(|| format!("invalid placeholder in from '{}'", desc.from))?;
+
+    let raw = resolve_from_source(&from, ctx)?;
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return handle_null_or_missing(&from, desc, ctx.vars);
+    };
+
+    let val = if let Some(table) = &desc.map {
+        apply_map_table(val, table, ctx.vars)?
+    } else {
+        val
+    };
+
+    if val.is_null() {
+        return handle_null_or_missing(&from, desc, ctx.vars);
+    }
+
+    let val = coerce_value(val, desc.as_type)
+        .with_context(|| format!("from '{from}' coercion failed"))?;
+
+    let val = if let Some(divisor) = desc.divide_by {
+        apply_divide_by(val, divisor)
+            .with_context(|| format!("from '{from}' divide_by {divisor} failed"))?
+    } else {
+        val
+    };
+
+    Ok(ProjectedField::Value(val))
+}
+
+fn handle_null_or_missing(
+    from: &str,
+    desc: &ProjectionDescriptor,
+    vars: &BTreeMap<String, String>,
+) -> Result<ProjectedField> {
+    if desc.omit_if_null {
+        return Ok(ProjectedField::Omit);
+    }
+    if let Some(default_val) = &desc.default {
+        if default_val.is_null() {
+            bail!("from '{from}': default value cannot be null (use omit_if_null: true instead)");
+        }
+        return Ok(ProjectedField::Value(json_match::interpolate_json(
+            default_val,
+            vars,
+        )?));
+    }
+    bail!("from '{from}' resolved to null or missing; set 'default' or 'omit_if_null: true'");
+}
+
+fn resolve_from_source(from: &str, ctx: &ProjectionContext<'_>) -> Result<Option<Value>> {
+    if let Some(rest) = from.strip_prefix("probe.") {
+        let (probe_name, path) = match rest.split_once('.') {
+            Some((name, path)) => (name, path),
+            None => (rest, ""),
+        };
+        if probe_name.is_empty() {
+            bail!("from '{from}': missing probe name after 'probe.'");
+        }
+        let probe_val = ctx.probe_outputs.get(probe_name).ok_or_else(|| {
+            anyhow!("from '{from}': probe '{probe_name}' was not executed or has no output")
+        })?;
+        return Ok(json_match::lookup(probe_val, path).cloned());
+    }
+
+    if from == "step" {
+        return Ok(ctx.step_output.cloned());
+    }
+    if let Some(path) = from.strip_prefix("step.") {
+        return Ok(ctx
+            .step_output
+            .and_then(|out| json_match::lookup(out, path))
+            .cloned());
+    }
+
+    if let Some(var_name) = from.strip_prefix("var.") {
+        if var_name.is_empty() {
+            bail!("from '{from}': missing variable name after 'var.'");
+        }
+        return Ok(ctx.vars.get(var_name).map(|s| Value::String(s.clone())));
+    }
+
+    bail!("from '{from}': source must start with 'probe.<name>', 'step', or 'var.<name>'");
+}
+
+fn apply_map_table(
+    val: Value,
+    table: &BTreeMap<String, Value>,
+    vars: &BTreeMap<String, String>,
+) -> Result<Value> {
+    let key = scalar_map_key(&val);
+    if let Some(mapped) = table.get(&key) {
+        return json_match::interpolate_json(mapped, vars);
+    }
+    if let Value::Array(items) = val {
+        let mut mapped_items = Vec::with_capacity(items.len());
+        for item in items {
+            let item_key = scalar_map_key(&item);
+            if let Some(mapped) = table.get(&item_key) {
+                mapped_items.push(json_match::interpolate_json(mapped, vars)?);
+            } else {
+                mapped_items.push(item);
+            }
+        }
+        return Ok(Value::Array(mapped_items));
+    }
+    Ok(val)
+}
+
+fn scalar_map_key(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn coerce_value(val: Value, target: ProjectionType) -> Result<Value> {
+    match target {
+        ProjectionType::Raw => Ok(val),
+        ProjectionType::Int => Ok(Value::Number(parse_int_value(&val)?.into())),
+        ProjectionType::Bool => Ok(Value::Bool(parse_bool_value(&val)?)),
+        ProjectionType::String => match val {
+            Value::String(s) => Ok(Value::String(s)),
+            Value::Number(n) => Ok(Value::String(n.to_string())),
+            Value::Bool(b) => Ok(Value::String(b.to_string())),
+            other => bail!("cannot coerce {other} to string"),
+        },
+        ProjectionType::Set => {
+            let Value::Array(items) = val else {
+                bail!("expected JSON array for 'as: set', got {val}");
+            };
+            let mut deduped: BTreeMap<String, Value> = BTreeMap::new();
+            for item in items {
+                if item.is_null() {
+                    bail!("'as: set' array cannot contain null");
+                }
+                let canonical = serde_json::to_string(&item)?;
+                deduped.entry(canonical).or_insert(item);
+            }
+            Ok(Value::Array(deduped.into_values().collect()))
+        }
+        ProjectionType::List => {
+            let Value::Array(items) = val else {
+                bail!("expected JSON array for 'as: list', got {val}");
+            };
+            if items.iter().any(Value::is_null) {
+                bail!("'as: list' array cannot contain null");
+            }
+            Ok(Value::Array(items))
+        }
+    }
+}
+
+fn parse_int_value(val: &Value) -> Result<i64> {
+    match val {
+        Value::Number(n) => json_number_as_i64(n)
+            .ok_or_else(|| anyhow!("number '{n}' is not an exact integer fitting in i64")),
+        Value::String(s) => parse_int_string(s)
+            .ok_or_else(|| anyhow!("string '{s}' cannot be parsed as an integer")),
+        other => bail!("expected integer or numeric string, got {other}"),
+    }
+}
+
+fn parse_int_string(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return Some(i);
+    }
+    // Support SQL NUMERIC/DECIMAL strings with zero fractional digits such as "500.00".
+    let (whole, frac) = trimmed.split_once('.')?;
+    if !frac.is_empty() && frac.bytes().all(|b| b == b'0') {
+        whole.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_bool_value(val: &Value) -> Result<bool> {
+    match val {
+        Value::Bool(b) => Ok(*b),
+        Value::Number(n) => match json_number_as_i64(n) {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => bail!("cannot coerce number '{n}' to bool (expected 0 or 1)"),
+        },
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" => Ok(true),
+            "false" | "f" | "0" => Ok(false),
+            _ => bail!("cannot coerce string '{s}' to bool"),
+        },
+        other => bail!("cannot coerce {other} to bool"),
+    }
+}
+
+fn apply_divide_by(val: Value, divisor: i64) -> Result<Value> {
+    if divisor == 0 {
+        bail!("divide_by cannot be 0");
+    }
+    let n = parse_int_value(&val)?;
+    let quotient = n
+        .checked_div(divisor)
+        .ok_or_else(|| anyhow!("integer overflow dividing {n} by {divisor}"))?;
+    let rem = n
+        .checked_rem(divisor)
+        .ok_or_else(|| anyhow!("integer overflow taking remainder of {n} by {divisor}"))?;
+    if rem == 0 {
+        Ok(Value::Number(quotient.into()))
+    } else {
+        // Emit the exact non-integral float rather than silently truncating, so
+        // `everystate::conform` reports a mismatch instead of masking cent-level bugs.
+        let exact = (n as f64) / (divisor as f64);
+        let num = Number::from_f64(exact)
+            .ok_or_else(|| anyhow!("division {n}/{divisor} produced a non-finite number"))?;
+        Ok(Value::Number(num))
+    }
+}
+
+pub(super) fn json_number_as_i64(n: &Number) -> Option<i64> {
+    if let Some(i) = n.as_i64() {
+        return Some(i);
+    }
+    if let Some(u) = n.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    let f = n.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
