@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.2.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/IsraelAraujo70/anabasis"
@@ -14,7 +14,7 @@ anyhow = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 # crates/everystate, at the version of the workspace (npm/scripts/versions.mjs
 # checks it).
-everystate = { package = "anabasis-everystate", path = "crates/everystate", version = "=1.2.0" }
+everystate = { package = "anabasis-everystate", path = "crates/everystate", version = "=2.0.0" }
 hmac = "0.12"
 postgres = "0.19"
 regex = "1"

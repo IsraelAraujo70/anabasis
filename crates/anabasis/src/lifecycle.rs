@@ -1561,9 +1561,13 @@ impl Workbench {
                     format!("failed to connect to database '{dbname}' for role grants")
                 })?;
             grant_role_on_database(&mut db_admin, db)?;
+            let _ = db_admin.close();
         }
 
         if custom_template_hook.is_none() {
+            // Ensure no lingering sessions remain attached to the source database
+            // before taking the template snapshot (`CREATE DATABASE ... TEMPLATE`).
+            terminate_db_backends(&mut admin, dbname)?;
             admin.batch_execute(&format!(
                 "DROP DATABASE IF EXISTS {template_name} WITH (FORCE)"
             ))?;
@@ -2502,6 +2506,27 @@ pub fn verify_clean_worktree(worktree: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn terminate_db_backends(admin: &mut postgres::Client, dbname: &str) -> Result<()> {
+    validate_pg_ident(dbname, "database.database")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = admin.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+            &[&dbname],
+        )?;
+        let active: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                &[&dbname],
+            )?
+            .get(0);
+        if active == 0 || Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn ensure_unprivileged_role(admin: &mut postgres::Client, db: &DatabaseConfig) -> Result<()> {

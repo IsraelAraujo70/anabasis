@@ -1,0 +1,250 @@
+//! End-to-end CLI tests for Slice 7:
+//! 1. `anabasis init` (Level 1 & Level 2, overwrite refusal exit 3, `--force`) + `anabasis validate`.
+//! 2. `anabasis validate` on single spec, suite directory, broken TLA+ model, and `--no-formal`.
+//! 3. `examples/moneria-api/anabasis.yaml` Level 2 template config validation.
+//! 4. `examples/python-wallet/` end-to-end: `anabasis validate` + `anabasis suite` against the
+//!    real Python 3 stdlib wallet server verifying `Pass`, `formal_coverage`, uncovered-action
+//!    witnesses, and `replay.html`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anabasis::config::ProjectConfig;
+use serde_json::Value;
+
+const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
+    let out = Command::new(ANABASIS_BIN)
+        .args(args)
+        .output()
+        .expect("spawn anabasis CLI");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+    (code, stdout, parsed, stderr)
+}
+
+#[test]
+fn cli_init_and_validate_level1_and_level2() {
+    for level in ["1", "2"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_str = tmp.path().to_str().unwrap();
+
+        let (code, _stdout, json, stderr) = run_bin(&["init", "--dir", dir_str, "--level", level]);
+        assert_eq!(code, 0, "init --level {level} failed: {stderr}");
+        assert_eq!(json["level"], level.parse::<u64>().unwrap());
+        assert!(tmp.path().join("anabasis.yaml").is_file());
+        assert!(tmp.path().join("specs/health.yaml").is_file());
+
+        // Second init without --force must exit 3.
+        let (code2, _, _, stderr2) = run_bin(&["init", "--dir", dir_str, "--level", level]);
+        assert_eq!(code2, 3, "expected exit 3 on overwrite refusal: {stderr2}");
+        assert!(stderr2.contains("--force"), "stderr: {stderr2}");
+
+        // Overwrite with --force exits 0.
+        let (code3, _, _, stderr3) =
+            run_bin(&["init", "--dir", dir_str, "--level", level, "--force"]);
+        assert_eq!(code3, 0, "init --force failed: {stderr3}");
+
+        // `anabasis validate` on generated config + specs directory exits 0.
+        let cfg_str = tmp.path().join("anabasis.yaml");
+        let specs_str = tmp.path().join("specs");
+        let (vcode, _vout, vjson, verr) = run_bin(&[
+            "--config",
+            cfg_str.to_str().unwrap(),
+            "validate",
+            specs_str.to_str().unwrap(),
+        ]);
+        assert_eq!(vcode, 0, "validate failed: {verr}");
+        assert_eq!(vjson["valid"], true);
+        assert_eq!(vjson["level"], level.parse::<u64>().unwrap());
+        assert_eq!(vjson["specs"].as_array().unwrap().len(), 1);
+    }
+
+    // Invalid level returns exit 3.
+    let tmp = tempfile::tempdir().unwrap();
+    let (code, _, _, _) = run_bin(&[
+        "init",
+        "--dir",
+        tmp.path().to_str().unwrap(),
+        "--level",
+        "9",
+    ]);
+    assert_eq!(code, 3);
+}
+
+#[test]
+fn cli_validate_refuses_invalid_formal_unless_no_formal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_str = tmp.path().to_str().unwrap();
+    let (code, _, _, stderr) = run_bin(&["init", "--dir", dir_str]);
+    assert_eq!(code, 0, "{stderr}");
+
+    std::fs::write(tmp.path().join("Broken.tla"), "NOT A VALID TLA MODULE").unwrap();
+    let bad_spec = tmp.path().join("specs/broken.yaml");
+    std::fs::write(
+        &bad_spec,
+        r#"id: broken-formal
+title: References broken TLA+
+source: test
+formal:
+  spec: Broken.tla
+steps:
+  - type: http
+    name: health
+    service: api
+    method: GET
+    path: /health
+    expect:
+      status: 200
+"#,
+    )
+    .unwrap();
+
+    let cfg = tmp.path().join("anabasis.yaml");
+    let (code_strict, _, _, stderr_strict) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "validate",
+        bad_spec.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code_strict, 3,
+        "expected exit 3 on broken TLA+, stderr: {stderr_strict}"
+    );
+
+    let (code_skip, _, json_skip, stderr_skip) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "validate",
+        bad_spec.to_str().unwrap(),
+        "--no-formal",
+    ]);
+    assert_eq!(code_skip, 0, "validate --no-formal failed: {stderr_skip}");
+    assert_eq!(json_skip["valid"], true);
+    assert_eq!(json_skip["formal_checked"], false);
+}
+
+#[test]
+fn moneria_api_level2_example_config_parses_and_validates() {
+    let cfg_path = repo_root().join("examples/moneria-api/anabasis.yaml");
+    let cfg = ProjectConfig::load(&cfg_path).expect("examples/moneria-api/anabasis.yaml valid");
+    assert!(cfg.is_level2());
+    assert!(cfg.services.contains_key("public-api"));
+    assert!(cfg.services.contains_key("backoffice-api"));
+    assert_eq!(cfg.personas.len(), 5);
+    assert!(cfg.database.is_some());
+    assert!(cfg.redis.is_some());
+    assert!(cfg.slots.is_some());
+    assert!(cfg.lifecycle.is_some());
+
+    let (code, _, json, stderr) = run_bin(&["--config", cfg_path.to_str().unwrap(), "validate"]);
+    assert_eq!(code, 0, "moneria-api validate failed: {stderr}");
+    assert_eq!(json["valid"], true);
+    assert_eq!(json["level"], 2);
+}
+
+#[test]
+fn python_wallet_example_validates_and_passes_suite_with_formal_coverage() {
+    let example_dir = repo_root().join("examples/python-wallet");
+    let cfg_path = example_dir.join("anabasis.yaml");
+    let specs_dir = example_dir.join("specs");
+
+    // 1. Offline validation always runs (no python3 required).
+    let (vcode, _vout, vjson, verr) = run_bin(&[
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "validate",
+        specs_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(vcode, 0, "python-wallet validate failed: {verr}");
+    assert_eq!(vjson["valid"], true);
+    assert_eq!(vjson["specs"].as_array().unwrap().len(), 2);
+    assert_eq!(vjson["formal_models"].as_array().unwrap().len(), 2);
+
+    // 2. Live suite run against Python 3 stdlib server.
+    let has_python3 = Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_python3 {
+        eprintln!("skipping live python-wallet suite: python3 not found on PATH");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("workdir");
+    let out_dir = tmp.path().join("suite-out");
+
+    let (scode, _sout, sjson, serr) = run_bin(&[
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--workdir",
+        workdir.to_str().unwrap(),
+        "suite",
+        specs_dir.to_str().unwrap(),
+        "--out",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(scode, 0, "python-wallet suite failed:\nstderr:\n{serr}");
+    assert_eq!(sjson["total"], 2);
+    assert_eq!(sjson["passed"], 2);
+    assert_eq!(sjson["failed"], 0);
+
+    // Verify formal coverage & uncovered-action witness (`Refund`) in suite.json.
+    let coverage = sjson["formal_coverage"]
+        .as_array()
+        .expect("formal_coverage array");
+    assert_eq!(coverage.len(), 1);
+    let model_cov = &coverage[0];
+    assert_eq!(model_cov["spec"], "WalletLedger.tla");
+    assert_eq!(model_cov["covered_actions"].as_array().unwrap().len(), 3);
+    assert_eq!(model_cov["total_actions"], 4);
+
+    let uncovered = model_cov["uncovered_actions"]
+        .as_array()
+        .expect("uncovered_actions array");
+    assert_eq!(uncovered.len(), 1);
+    assert_eq!(uncovered[0]["action"], "Refund");
+    assert_eq!(uncovered[0]["status"], "found");
+    assert!(
+        !uncovered[0]["witness"].as_array().unwrap().is_empty(),
+        "expected concrete witness for uncovered action Refund"
+    );
+
+    // Verify suite.json, suite.md, and per-run replay.html + formal.json were generated.
+    assert!(out_dir.join("suite.json").is_file());
+    assert!(out_dir.join("suite.md").is_file());
+
+    let items = sjson["items"].as_array().expect("suite items");
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item["status"], "Pass");
+        assert_eq!(item["formal"]["status"], "conforms");
+        let steps_file = Path::new(item["evidence"].as_str().expect("item evidence path"));
+        let evidence_dir = steps_file.parent().expect("evidence dir");
+        let replay_html = evidence_dir.join("replay.html");
+        assert!(
+            replay_html.is_file(),
+            "expected replay.html at {}",
+            replay_html.display()
+        );
+        let formal_json = evidence_dir.join("formal.json");
+        assert!(
+            formal_json.is_file(),
+            "expected formal.json at {}",
+            formal_json.display()
+        );
+    }
+}
