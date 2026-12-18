@@ -38,6 +38,7 @@ fn wallet_formal_spec(constants: BTreeMap<String, Value>) -> FormalSpec {
         constraints: Some(true),
         mode: FormalMode::Strict,
         probes: BTreeMap::new(),
+        observe_defaults: None,
         initial: None,
     }
 }

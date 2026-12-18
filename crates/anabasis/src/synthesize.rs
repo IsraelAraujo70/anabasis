@@ -22,7 +22,7 @@ use std::rc::Rc;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use everystate::checker::{CheckOptions, Checker, LnCheck, NoEvents};
-use everystate::conform::{Json as EverystateJson, REST_KEY, to_json};
+use everystate::conform::{Json as EverystateJson, to_json};
 use everystate::eval::{Evaluator, StateRef};
 use everystate::host::{Host, HostRef};
 use everystate::intern::R;
@@ -39,8 +39,8 @@ use crate::formal::{
 use crate::json_match;
 use crate::spec::{
     FormalMode, FormalProbe, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep,
-    MAX_CONCURRENT_REQUESTS, MAX_FORMAL_HIDDEN, ObserveSpec, ReproductionSpec, Requires, Role,
-    StatusExpect, StatusOneOf, Step,
+    MAX_CONCURRENT_REQUESTS, MAX_FORMAL_HIDDEN, ObserveDefaults, ObserveSpec, ReproductionSpec,
+    Requires, Role, StatusExpect, StatusOneOf, Step, deep_merge_state_value,
 };
 
 /// Stack size (8 MiB) for dedicated `everystate` arena worker threads.
@@ -128,6 +128,17 @@ impl ActionMap {
                 }
             }
         }
+        if let Some(formal) = &self.formal
+            && let Some(defaults) = &formal.observe_defaults
+        {
+            for probe in &defaults.probes {
+                if !formal.probes.contains_key(probe) {
+                    bail!(
+                        "action map formal.observe_defaults.probes references unknown probe '{probe}'"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -165,6 +176,8 @@ pub struct FormalTemplate {
     pub mode: FormalMode,
     #[serde(default)]
     pub probes: BTreeMap<String, FormalProbe>,
+    #[serde(default)]
+    pub observe_defaults: Option<ObserveDefaults>,
     #[serde(default)]
     pub initial: Option<ObserveSpec>,
 }
@@ -1458,7 +1471,7 @@ fn compile_trace_to_spec(
         formal.initial = Some(interpolate_initial_observe(init_obs, &trace.initial_state)?);
     }
 
-    let spec = ReproductionSpec {
+    let mut spec = ReproductionSpec {
         id,
         title,
         source,
@@ -1467,6 +1480,7 @@ fn compile_trace_to_spec(
         formal: Some(formal),
         steps,
     };
+    compact_spec_observations(&mut spec);
 
     let yaml = render_and_validate_spec(&spec)?;
     let validated = ReproductionSpec::parse_str(&yaml)
@@ -1693,7 +1707,7 @@ pub(crate) fn merge_observations<'a>(
         }
         for (k, v) in &obs.state {
             match state.get_mut(k) {
-                Some(existing) => deep_merge_json(existing, v),
+                Some(existing) => deep_merge_state_value(existing, v),
                 None => {
                     state.insert(k.clone(), v.clone());
                 }
@@ -1723,31 +1737,35 @@ pub(crate) fn merge_observations<'a>(
     })
 }
 
-fn is_projection_descriptor_obj(map: &Map<String, Value>) -> bool {
-    const DESCRIPTOR_KEYS: &[&str] = &["from", "as", "default", "omit_if_null", "map", "divide_by"];
-    map.get("from").is_some_and(Value::is_string)
-        && map.keys().all(|k| DESCRIPTOR_KEYS.contains(&k.as_str()))
+/// Strips redundant `probes` and `state` entries from `formal.initial` and every
+/// step's `observe:` whenever `formal.observe_defaults` is declared, keeping
+/// synthesized and explored YAML specs DRY without changing resolved semantics.
+pub(crate) fn compact_spec_observations(spec: &mut ReproductionSpec) {
+    let Some(defaults) = spec
+        .formal
+        .as_ref()
+        .and_then(|f| f.observe_defaults.clone())
+    else {
+        return;
+    };
+
+    if let Some(formal) = &mut spec.formal
+        && let Some(init_obs) = &mut formal.initial
+    {
+        *init_obs = init_obs.compact_against_defaults(&defaults);
+    }
+
+    for step in &mut spec.steps {
+        compact_step_observations(step, &defaults);
+    }
 }
 
-fn deep_merge_json(target: &mut Value, incoming: &Value) {
-    if let (Value::Object(dst), Value::Object(src)) = (&mut *target, incoming)
-        && !is_projection_descriptor_obj(dst)
-        && !is_projection_descriptor_obj(src)
-    {
-        for (k, v) in src {
-            if k == REST_KEY {
-                dst.entry(k.clone()).or_insert_with(|| v.clone());
-                continue;
-            }
-            match dst.get_mut(k) {
-                Some(existing) => deep_merge_json(existing, v),
-                None => {
-                    dst.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    } else {
-        *target = incoming.clone();
+fn compact_step_observations(step: &mut Step, defaults: &ObserveDefaults) {
+    if let Some(obs) = step.observe_mut() {
+        *obs = obs.compact_against_defaults(defaults);
+    }
+    if let Step::WaitUntil(w) = step {
+        compact_step_observations(&mut w.step, defaults);
     }
 }
 
@@ -2115,6 +2133,9 @@ fn prune_spec_defaults(root: &mut serde_yaml::Value) {
                     prune_mapping_nulls_and_empties(probe, &["headers"], &[]);
                 }
             }
+            if let Some(defaults) = fmap.get_mut(yaml_key("observe_defaults")) {
+                prune_mapping_nulls_and_empties(defaults, &["probes", "state"], &[]);
+            }
             if let Some(init) = fmap.get_mut(yaml_key("initial")) {
                 prune_observe(init);
             }
@@ -2240,6 +2261,7 @@ pub(crate) fn build_probe_formal_spec(
         constraints: tpl.constraints,
         mode: tpl.mode,
         probes: tpl.probes,
+        observe_defaults: tpl.observe_defaults,
         initial: tpl.initial,
     })
 }
@@ -2297,6 +2319,7 @@ fn build_output_formal_spec(
         constraints: tpl.constraints,
         mode: tpl.mode,
         probes: tpl.probes,
+        observe_defaults: tpl.observe_defaults,
         initial: tpl.initial,
     })
 }
@@ -3169,7 +3192,7 @@ actions:
         let debits_obj = obs.state["debits"].as_object().unwrap();
         assert!(debits_obj.contains_key("t1"));
         assert!(debits_obj.contains_key("t2"));
-        assert!(debits_obj.contains_key(REST_KEY));
+        assert!(debits_obj.contains_key(everystate::conform::REST_KEY));
     }
 
     #[test]
@@ -3365,7 +3388,7 @@ actions:
     fn deep_merge_replaces_projection_descriptors_instead_of_blending() {
         let mut a = json!({"from": "probe.a.x", "default": "NONE"});
         let b = json!({"from": "probe.b.y", "omit_if_null": true});
-        deep_merge_json(&mut a, &b);
+        deep_merge_state_value(&mut a, &b);
         assert_eq!(a, b);
     }
 

@@ -46,7 +46,7 @@ use serde_json::{Map, Number, Value};
 use crate::config::FormalDefaults;
 use crate::json_match;
 use crate::redact;
-use crate::spec::{FormalMode, FormalSpec, ObserveSpec};
+use crate::spec::{FormalMode, FormalSpec, ObserveDefaults, ObserveSpec, is_projection_descriptor};
 
 /// Stack size (8 MiB) for dedicated `everystate` arena worker threads so
 /// recursive TLA+ operators behave consistently across Linux, macOS, and Windows.
@@ -987,10 +987,12 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-const DESCRIPTOR_KEYS: &[&str] = &["from", "as", "default", "omit_if_null", "map", "divide_by"];
-
 /// Projects an [`ObserveSpec`] against concrete runtime outputs into a
 /// [`ProjectedObservation`] ready for `everystate::conform`.
+///
+/// Callers with a [`FormalSpec::observe_defaults`] block should either resolve
+/// `obs` first via [`ObserveSpec::resolve_with_defaults`] or call
+/// [`project_observation_with_defaults`].
 pub fn project_observation(
     obs: &ObserveSpec,
     ctx: &ProjectionContext<'_>,
@@ -1043,19 +1045,15 @@ pub fn project_observation(
     })
 }
 
-fn is_descriptor_source(from: &str) -> bool {
-    from == "step"
-        || from.starts_with("step.")
-        || from.starts_with("probe.")
-        || from.starts_with("var.")
-}
-
-fn is_projection_descriptor(map: &Map<String, Value>) -> bool {
-    let Some(Value::String(from)) = map.get("from") else {
-        return false;
-    };
-    let all_descriptor_keys = map.keys().all(|k| DESCRIPTOR_KEYS.contains(&k.as_str()));
-    all_descriptor_keys || is_descriptor_source(from)
+/// Resolves `obs` against optional [`ObserveDefaults`] and projects the
+/// resulting observation into a [`ProjectedObservation`].
+pub fn project_observation_with_defaults(
+    obs: &ObserveSpec,
+    defaults: Option<&ObserveDefaults>,
+    ctx: &ProjectionContext<'_>,
+) -> Result<ProjectedObservation> {
+    let resolved = obs.resolve_with_defaults(defaults);
+    project_observation(&resolved, ctx)
 }
 
 fn project_value(expr: &Value, ctx: &ProjectionContext<'_>) -> Result<ProjectedField> {
@@ -2733,5 +2731,50 @@ state:
             "[amount |-> 1, flow |-> \"PIX\"]"
         );
         assert!(format_tla_constant(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn project_observation_with_defaults_merges_and_projects_cleanly() {
+        let defaults: ObserveDefaults = serde_yaml::from_str(
+            r#"
+probes: [wallet_state]
+state:
+  available: { from: probe.wallet_state.available, as: int }
+  status:
+    t1: { from: probe.wallet_state.status.t1 }
+    "...": 0
+"#,
+        )
+        .unwrap();
+        let obs: ObserveSpec = serde_yaml::from_str(
+            r#"
+action: Approve
+params: [t1]
+state:
+  status:
+    t1: "APPROVED"
+"#,
+        )
+        .unwrap();
+        let probes = BTreeMap::from([(
+            "wallet_state".to_string(),
+            json!({ "available": 6, "status": { "t1": "PROCESSING" } }),
+        )]);
+        let vars = BTreeMap::new();
+        let ctx = ProjectionContext {
+            step_output: None,
+            probe_outputs: &probes,
+            vars: &vars,
+            step_index: Some(2),
+            step_name: Some("approve-t1"),
+        };
+        let projected = project_observation_with_defaults(&obs, Some(&defaults), &ctx).unwrap();
+        assert_eq!(projected.action.as_deref(), Some("Approve"));
+        assert_eq!(projected.params, Some(json!(["t1"])));
+        assert_eq!(projected.state["available"], json!(6));
+        assert_eq!(
+            projected.state["status"],
+            json!({ "t1": "APPROVED", "...": 0 })
+        );
     }
 }

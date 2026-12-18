@@ -173,9 +173,33 @@ pub struct FormalSpec {
     /// Reusable read-only probes executed when referenced by `observe.probes`.
     #[serde(default)]
     pub probes: BTreeMap<String, FormalProbe>,
+    /// Optional default probes and state projection inherited by `formal.initial`
+    /// and every `steps[*].observe` (with field-level merge/override).
+    #[serde(default)]
+    pub observe_defaults: Option<ObserveDefaults>,
     /// Optional initial observation captured before step 1.
     #[serde(default)]
     pub initial: Option<ObserveSpec>,
+}
+
+impl FormalSpec {
+    /// Resolves `obs` against `self.observe_defaults`, when configured.
+    pub fn resolve_observe(&self, obs: &ObserveSpec) -> ObserveSpec {
+        obs.resolve_with_defaults(self.observe_defaults.as_ref())
+    }
+}
+
+/// Reusable default probes and state projection declared under `formal.observe_defaults`.
+///
+/// Inherited automatically by `formal.initial` and every `steps[*].observe` via
+/// [`ObserveSpec::resolve_with_defaults`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ObserveDefaults {
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub state: BTreeMap<String, serde_json::Value>,
 }
 
 /// Read-only DynamoDB actions allowed in formal probes and `wait_until`.
@@ -276,6 +300,151 @@ pub struct ObserveSpec {
     pub probes: Vec<String>,
     #[serde(default)]
     pub state: BTreeMap<String, serde_json::Value>,
+}
+
+impl ObserveSpec {
+    /// Resolves this observation against optional [`ObserveDefaults`].
+    ///
+    /// - `probes`: order-preserving deduplicated union (`defaults.probes` followed by `self.probes`).
+    /// - `state`: recursive JSON-object merge where non-descriptor maps merge key-by-key, while
+    ///   projection descriptors (`{ from: ... }`), scalars, and arrays in `self.state` replace the
+    ///   corresponding leaf from `defaults.state`.
+    pub fn resolve_with_defaults(&self, defaults: Option<&ObserveDefaults>) -> ObserveSpec {
+        let Some(defaults) = defaults else {
+            return self.clone();
+        };
+
+        let mut probes = Vec::with_capacity(defaults.probes.len() + self.probes.len());
+        for probe in defaults.probes.iter().chain(self.probes.iter()) {
+            if !probes.iter().any(|existing| existing == probe) {
+                probes.push(probe.clone());
+            }
+        }
+
+        let mut state = defaults.state.clone();
+        for (k, v) in &self.state {
+            match state.get_mut(k) {
+                Some(existing) => deep_merge_state_value(existing, v),
+                None => {
+                    state.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        ObserveSpec {
+            action: self.action.clone(),
+            params: self.params.clone(),
+            probes,
+            state,
+        }
+    }
+
+    /// Removes `probes` and `state` entries that are already implied by `defaults`
+    /// while preserving exact resolved semantics (`compacted.resolve_with_defaults(Some(defaults))`
+    /// equals `self.resolve_with_defaults(Some(defaults))`).
+    pub fn compact_against_defaults(&self, defaults: &ObserveDefaults) -> ObserveSpec {
+        let mut probes = Vec::new();
+        for probe in &self.probes {
+            if !defaults.probes.iter().any(|d| d == probe)
+                && !probes.iter().any(|existing| existing == probe)
+            {
+                probes.push(probe.clone());
+            }
+        }
+
+        let mut state = BTreeMap::new();
+        for (k, v) in &self.state {
+            match defaults.state.get(k) {
+                Some(def_val) => {
+                    if let Some(kept) = compact_state_value(def_val, v) {
+                        state.insert(k.clone(), kept);
+                    }
+                }
+                None => {
+                    state.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        ObserveSpec {
+            action: self.action.clone(),
+            params: self.params.clone(),
+            probes,
+            state,
+        }
+    }
+}
+
+/// Returns `true` when `map` represents a formal state projection descriptor
+/// (`{ from, as?, default?, omit_if_null?, map?, divide_by? }`) rather than a
+/// plain nested record/function map.
+pub(crate) fn is_projection_descriptor(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    const DESCRIPTOR_KEYS: &[&str] = &["from", "as", "default", "omit_if_null", "map", "divide_by"];
+    let Some(serde_json::Value::String(from)) = map.get("from") else {
+        return false;
+    };
+    let all_descriptor_keys = map.keys().all(|k| DESCRIPTOR_KEYS.contains(&k.as_str()));
+    let is_descriptor_source = from == "step"
+        || from.starts_with("step.")
+        || from.starts_with("probe.")
+        || from.starts_with("var.");
+    all_descriptor_keys || is_descriptor_source
+}
+
+/// Recursively merges `incoming` onto `target` for `ObserveSpec.state` values.
+///
+/// Plain JSON objects (not projection descriptors) merge key-by-key; projection
+/// descriptors (`{ from: ... }`), scalars, and arrays replace `target`.
+pub(crate) fn deep_merge_state_value(target: &mut serde_json::Value, incoming: &serde_json::Value) {
+    if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) =
+        (&mut *target, incoming)
+        && !is_projection_descriptor(dst)
+        && !is_projection_descriptor(src)
+    {
+        for (k, v) in src {
+            match dst.get_mut(k) {
+                Some(existing) => deep_merge_state_value(existing, v),
+                None => {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    } else {
+        *target = incoming.clone();
+    }
+}
+
+fn compact_state_value(
+    default_val: &serde_json::Value,
+    obs_val: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if obs_val == default_val {
+        return None;
+    }
+    if let (serde_json::Value::Object(def_map), serde_json::Value::Object(obs_map)) =
+        (default_val, obs_val)
+        && !is_projection_descriptor(def_map)
+        && !is_projection_descriptor(obs_map)
+    {
+        let mut compacted = serde_json::Map::new();
+        for (k, v) in obs_map {
+            match def_map.get(k) {
+                Some(def_child) => {
+                    if let Some(kept) = compact_state_value(def_child, v) {
+                        compacted.insert(k.clone(), kept);
+                    }
+                }
+                None => {
+                    compacted.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if compacted.is_empty() {
+            return None;
+        }
+        return Some(serde_json::Value::Object(compacted));
+    }
+    Some(obs_val.clone())
 }
 
 // -----------------------------------------------------------------------------
@@ -379,6 +548,25 @@ impl Step {
             Step::Sqs(s) => s.observe.as_ref(),
             Step::Chaos(s) => s.observe.as_ref(),
             Step::Clock(s) => s.observe.as_ref(),
+            Step::Compute(_) | Step::Sleep(_) => None,
+        }
+    }
+
+    pub fn observe_mut(&mut self) -> Option<&mut ObserveSpec> {
+        match self {
+            Step::Http(s) => s.observe.as_mut(),
+            Step::HttpConcurrent(s) => s.observe.as_mut(),
+            Step::Sql(s) => s.observe.as_mut(),
+            Step::SqlWrite(s) => s.observe.as_mut(),
+            Step::Redis(s) => s.observe.as_mut(),
+            Step::RedisWrite(s) => s.observe.as_mut(),
+            Step::Log(s) => s.observe.as_mut(),
+            Step::WaitUntil(s) => s.observe.as_mut(),
+            Step::Exec(s) => s.observe.as_mut(),
+            Step::Dynamodb(s) => s.observe.as_mut(),
+            Step::Sqs(s) => s.observe.as_mut(),
+            Step::Chaos(s) => s.observe.as_mut(),
+            Step::Clock(s) => s.observe.as_mut(),
             Step::Compute(_) | Step::Sleep(_) => None,
         }
     }
@@ -1671,6 +1859,9 @@ impl ReproductionSpec {
                 }
             }
         }
+        if let Some(defaults) = &formal.observe_defaults {
+            validate_observe_defaults(defaults, formal).context("formal.observe_defaults")?;
+        }
         if let Some(init_obs) = &formal.initial {
             validate_observe(init_obs, formal).context("formal.initial")?;
         }
@@ -2377,10 +2568,31 @@ fn is_valid_integrity_or_var(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
-fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result<()> {
-    if obs.action.is_none() && obs.state.is_empty() {
-        bail!("observe must declare at least action or a non-empty state map");
+fn validate_observe_state(state: &BTreeMap<String, serde_json::Value>) -> Result<()> {
+    for (var_name, val) in state {
+        if var_name.trim().is_empty() {
+            bail!("state variable name cannot be empty");
+        }
+        if val.is_null() {
+            bail!(
+                "state.{var_name} cannot be null (use a projection descriptor with 'default' or 'omit_if_null: true')"
+            );
+        }
     }
+    Ok(())
+}
+
+fn validate_observe_defaults(defaults: &ObserveDefaults, formal: &FormalSpec) -> Result<()> {
+    for probe in &defaults.probes {
+        if !formal.probes.contains_key(probe) {
+            bail!("observe_defaults.probes references unknown probe '{probe}'");
+        }
+    }
+    validate_observe_state(&defaults.state)?;
+    Ok(())
+}
+
+fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result<()> {
     if obs.params.is_some() && obs.action.is_none() {
         bail!("observe.params requires observe.action");
     }
@@ -2396,6 +2608,11 @@ fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result<()> {
         if !formal.probes.contains_key(probe) {
             bail!("observe.probes references unknown probe '{probe}'");
         }
+    }
+    validate_observe_state(&obs.state)?;
+    let resolved = obs.resolve_with_defaults(formal.observe_defaults.as_ref());
+    if resolved.action.is_none() && resolved.state.is_empty() {
+        bail!("observe must declare at least action or a non-empty state map");
     }
     Ok(())
 }
@@ -3263,5 +3480,252 @@ steps:
         )
         .unwrap();
         assert!(spec.validate_against_config(&no_gw_cfg).is_err());
+    }
+
+    #[test]
+    fn observe_resolve_with_defaults_inheritance_nested_override_descriptor_replace_and_probe_dedup()
+     {
+        let defaults: ObserveDefaults = serde_yaml::from_str(
+            r#"
+probes: [wallet_state, audit_log]
+state:
+  available:
+    from: probe.wallet_state.available
+    as: int
+    default: 0
+    divide_by: 100
+  status:
+    t1: { from: probe.wallet_state.status.t1 }
+    t2: { from: probe.wallet_state.status.t2 }
+    "...": 0
+  tags: [a, b]
+  edge:
+    from: CREATED
+    to: OPEN
+"#,
+        )
+        .unwrap();
+
+        // 1. Full inheritance (e.g. `initial: {}` or `observe: { action: ..., params: [...] }`).
+        let empty_initial = ObserveSpec::default();
+        let resolved_initial = empty_initial.resolve_with_defaults(Some(&defaults));
+        assert_eq!(resolved_initial.action, None);
+        assert_eq!(resolved_initial.params, None);
+        assert_eq!(resolved_initial.probes, vec!["wallet_state", "audit_log"]);
+        assert_eq!(resolved_initial.state, defaults.state);
+
+        let action_only: ObserveSpec = serde_yaml::from_str(
+            r#"
+action: OpenAndDebit
+params: [t1]
+"#,
+        )
+        .unwrap();
+        let resolved_action = action_only.resolve_with_defaults(Some(&defaults));
+        assert_eq!(resolved_action.action.as_deref(), Some("OpenAndDebit"));
+        assert_eq!(resolved_action.params, Some(serde_json::json!(["t1"])));
+        assert_eq!(resolved_action.probes, vec!["wallet_state", "audit_log"]);
+        assert_eq!(resolved_action.state, defaults.state);
+
+        // 2. Nested key override + descriptor replacement + array replacement + probe dedup/order.
+        let override_obs: ObserveSpec = serde_yaml::from_str(
+            r#"
+action: Approve
+params: [t1]
+probes: [audit_log, extra_probe, wallet_state]
+state:
+  available:
+    from: step.available
+    as: int
+  status:
+    t1: "APPROVED"
+  tags: [c]
+  edge:
+    to: CLOSED
+  extra_var: 99
+"#,
+        )
+        .unwrap();
+        let resolved = override_obs.resolve_with_defaults(Some(&defaults));
+        assert_eq!(
+            resolved.probes,
+            vec!["wallet_state", "audit_log", "extra_probe"]
+        );
+        // Descriptor leaf was replaced wholesale (stale `default` / `divide_by` NOT leaked).
+        assert_eq!(
+            resolved.state["available"],
+            serde_json::json!({ "from": "step.available", "as": "int" })
+        );
+        // Nested plain map merged key-by-key: only `status.t1` changed; `t2` and `"..."` intact.
+        assert_eq!(
+            resolved.state["status"],
+            serde_json::json!({
+                "t1": "APPROVED",
+                "t2": { "from": "probe.wallet_state.status.t2" },
+                "...": 0
+            })
+        );
+        // Arrays are replaced rather than concatenated.
+        assert_eq!(resolved.state["tags"], serde_json::json!(["c"]));
+        // Non-descriptor map with literal `from` key merges cleanly.
+        assert_eq!(
+            resolved.state["edge"],
+            serde_json::json!({ "from": "CREATED", "to": "CLOSED" })
+        );
+        assert_eq!(resolved.state["extra_var"], serde_json::json!(99));
+
+        // 3. Descriptor replacing an entire default map.
+        let map_to_desc: ObserveSpec = serde_yaml::from_str(
+            r#"
+state:
+  status:
+    from: probe.wallet_state.status
+"#,
+        )
+        .unwrap();
+        let resolved_desc = map_to_desc.resolve_with_defaults(Some(&defaults));
+        assert_eq!(
+            resolved_desc.state["status"],
+            serde_json::json!({ "from": "probe.wallet_state.status" })
+        );
+
+        // 4. `None` defaults returns an exact clone.
+        assert_eq!(override_obs.resolve_with_defaults(None), override_obs);
+
+        // 5. `compact_against_defaults` preserves exact resolved semantics.
+        for sample in [&empty_initial, &action_only, &override_obs, &map_to_desc] {
+            let compacted = sample.compact_against_defaults(&defaults);
+            assert_eq!(
+                compacted.resolve_with_defaults(Some(&defaults)),
+                sample.resolve_with_defaults(Some(&defaults))
+            );
+        }
+        // Full redundant copy compacts probes and state to empty.
+        let redundant = ObserveSpec {
+            action: Some("Approve".to_string()),
+            params: Some(serde_json::json!(["t1"])),
+            probes: defaults.probes.clone(),
+            state: defaults.state.clone(),
+        };
+        let compacted_redundant = redundant.compact_against_defaults(&defaults);
+        assert!(compacted_redundant.probes.is_empty());
+        assert!(compacted_redundant.state.is_empty());
+        assert_eq!(compacted_redundant.action.as_deref(), Some("Approve"));
+        assert_eq!(
+            compacted_redundant.resolve_with_defaults(Some(&defaults)),
+            redundant.resolve_with_defaults(Some(&defaults))
+        );
+    }
+
+    #[test]
+    fn validates_observe_defaults_and_rejects_invalid_combinations() {
+        // Valid DRY spec with `observe_defaults`, `initial: {}`, and concise step observes.
+        let valid_yaml = r#"
+id: dry-wallet
+title: DRY formal spec using observe_defaults
+source: unit-test
+formal:
+  spec: WalletLedger.tla
+  probes:
+    wallet_state:
+      type: http
+      service: wallet
+      method: GET
+      path: /state
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      status: { t1: { from: probe.wallet_state.status.t1 }, "...": 0 }
+  initial: {}
+steps:
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    expect: { status: 200 }
+    observe:
+      action: OpenAndDebit
+      params: [t1]
+  - type: http
+    name: check-state-only
+    service: wallet
+    method: GET
+    path: /state
+    expect: { status: 200 }
+    observe: {}
+"#;
+        let spec = ReproductionSpec::parse_str(valid_yaml).unwrap();
+        let formal = spec.formal.as_ref().unwrap();
+        let init_resolved = formal.resolve_observe(formal.initial.as_ref().unwrap());
+        assert_eq!(init_resolved.probes, vec!["wallet_state"]);
+        assert!(init_resolved.state.contains_key("available"));
+
+        // Reject unknown probe in `observe_defaults.probes`.
+        let unknown_default_probe = valid_yaml.replace("probes: [wallet_state]", "probes: [ghost]");
+        let err = ReproductionSpec::parse_str(&unknown_default_probe).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown probe 'ghost'"),
+            "unexpected error: {err:#}"
+        );
+
+        // Reject `observe: {}` when no `observe_defaults` is declared.
+        let empty_obs_no_defaults = r#"
+id: empty-obs
+title: Empty observe without defaults
+source: unit-test
+formal:
+  spec: WalletLedger.tla
+steps:
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    expect: { status: 200 }
+    observe: {}
+"#;
+        assert!(ReproductionSpec::parse_str(empty_obs_no_defaults).is_err());
+
+        // Reject `initial: {}` when `observe_defaults` declares only `probes` (no state).
+        let probes_only_defaults = r#"
+id: probes-only-defaults
+title: Empty initial with probes-only defaults
+source: unit-test
+formal:
+  spec: WalletLedger.tla
+  probes:
+    wallet_state:
+      type: http
+      service: wallet
+      method: GET
+      path: /state
+  observe_defaults:
+    probes: [wallet_state]
+  initial: {}
+steps:
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    expect: { status: 200 }
+"#;
+        assert!(ReproductionSpec::parse_str(probes_only_defaults).is_err());
+
+        // Reject `null` literal inside `observe_defaults.state`.
+        let null_default_state = valid_yaml.replace(
+            "available: { from: probe.wallet_state.available, as: int }",
+            "available: null",
+        );
+        assert!(ReproductionSpec::parse_str(&null_default_state).is_err());
+
+        // Reject unknown field inside `observe_defaults` (`deny_unknown_fields`).
+        let unknown_field = valid_yaml.replace(
+            "  observe_defaults:\n    probes: [wallet_state]",
+            "  observe_defaults:\n    action: NotAllowed\n    probes: [wallet_state]",
+        );
+        assert!(ReproductionSpec::parse_str(&unknown_field).is_err());
     }
 }
