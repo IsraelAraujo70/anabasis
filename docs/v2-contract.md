@@ -658,13 +658,15 @@ all evidence (including prior lines via final rewrite).
    - `observe`: `Option<ObserveSpec>`.
 
 3. **`sql`**:
-   - `query`: read-only SQL executed in a `READ ONLY` transaction under the
-     unprivileged role. Result rows serialize as a JSON array (`0.col`).
+   - `query`: single read-only SQL query executed via prepared statement in a `READ ONLY`
+     transaction under the unprivileged role. Result rows serialize as a JSON array (`0.col`).
    - `expect`: `Vec<Condition>`, `save`: `BTreeMap<String, SaveSpec>` (no `integrity`), `observe`: `Option<ObserveSpec>`.
 
 4. **`sql_write`**:
    - `role`: must be `setup`.
-   - `statement`: SQL command executed in a transaction under the unprivileged role.
+   - `statement`: single SQL command executed via prepared statement in a transaction under the
+     unprivileged role (multiple commands must be split into separate `sql_write` steps; use
+     `requires.fixtures[].sql` for multi-statement setup scripts).
    - `rows`: `Option<u64>` (exact expected affected row count).
    - `observe`: `Option<ObserveSpec>`.
 
