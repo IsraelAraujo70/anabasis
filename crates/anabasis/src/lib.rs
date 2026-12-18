@@ -10,6 +10,8 @@ pub mod env_guard;
 pub mod formal;
 pub mod json_match;
 pub mod lifecycle;
+pub mod mutant;
+pub mod pair;
 pub mod provider;
 pub mod redact;
 pub mod redis;

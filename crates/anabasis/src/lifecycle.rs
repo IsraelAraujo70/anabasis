@@ -581,6 +581,10 @@ pub struct RunOnceOptions<'a> {
     pub skip_formal: bool,
     /// Force running `lifecycle.build` before `lifecycle.up` (e.g. on mutant worktrees).
     pub run_build: bool,
+    /// Generate `replay.json`, `replay.html`, and `replay.md` inside `evidence_dir` when finished.
+    /// Standalone `anabasis run` leaves this `true`; `pair` and `mutant` set this `false`
+    /// so they emit one combined replay at the parent evidence directory.
+    pub generate_replay: bool,
 }
 
 impl Default for RunOnceOptions<'_> {
@@ -594,6 +598,7 @@ impl Default for RunOnceOptions<'_> {
             spec_dir: None,
             skip_formal: false,
             run_build: false,
+            generate_replay: true,
         }
     }
 }
@@ -852,10 +857,10 @@ impl Workbench {
     // Mutant worktree & orphan slot marker helpers (reusable by Slice 5)
     // -------------------------------------------------------------------------
 
-    /// Deterministic mutant worktree path (`<workdir>/mutants/<sha7>-<patch_hash>`).
+    /// Deterministic mutant worktree path (`<workdir>/mutants/mutant-<sha7>-<patch_hash>`).
     pub fn mutant_worktree_path(&self, sha: &str, patch_hash: &str) -> PathBuf {
         self.mutants_dir()
-            .join(format!("{}-{patch_hash}", short_sha(sha)))
+            .join(format!("mutant-{}-{patch_hash}", short_sha(sha)))
     }
 
     /// Lock file name for a mutant worktree inside `<workdir>/slots/`.
@@ -1721,14 +1726,18 @@ impl Workbench {
         }
 
         if !self.config.is_level2() && opts.sha.is_none() && opts.reservation.is_none() {
-            return runner::run_level1_with_spec_dir(
+            let mut result = runner::run_level1_with_spec_dir(
                 spec,
                 &self.config,
                 &self.config_dir,
                 opts.spec_dir,
                 opts.out_dir,
                 opts.skip_formal,
-            );
+            )?;
+            if opts.generate_replay {
+                attach_run_replay(spec, &mut result, None);
+            }
+            return Ok(result);
         }
 
         // Level 2 path: reuse caller's reservation or reserve a fresh slot.
@@ -1762,7 +1771,12 @@ impl Workbench {
             None => reservation.context.clone(),
         };
 
-        self.run_once_in_context(spec, &ctx, &opts)
+        let mut result = self.run_once_in_context(spec, &ctx, &opts)?;
+        if opts.generate_replay {
+            let sha_opt = (!ctx.sha.is_empty()).then_some(ctx.sha.as_str());
+            attach_run_replay(spec, &mut result, sha_opt);
+        }
+        Ok(result)
     }
 
     fn run_once_in_context(
@@ -1772,16 +1786,16 @@ impl Workbench {
         opts: &RunOnceOptions<'_>,
     ) -> Result<RunResult> {
         let evidence_dir = match opts.out_dir {
-            Some(dir) => dir.to_path_buf(),
-            None => self.evidence_root().join(format!(
-                "{}-{}-{}",
-                spec.id,
-                now_millis(),
-                std::process::id()
-            )),
+            Some(dir) => {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("failed to create evidence dir {}", dir.display()))?;
+                dir.to_path_buf()
+            }
+            None => create_unique_dir(
+                &self.evidence_root(),
+                &format!("run-{}-{}", utc_timestamp(), spec.id),
+            )?,
         };
-        std::fs::create_dir_all(&evidence_dir)
-            .with_context(|| format!("failed to create evidence dir {}", evidence_dir.display()))?;
 
         let fail_early = |reason: String| -> Result<RunResult> {
             Ok(runner::early_inconclusive_stage(
@@ -2707,6 +2721,104 @@ fn short_sha(sha: &str) -> &str {
         &sha[..end]
     } else {
         sha
+    }
+}
+
+/// Formats the current UTC instant as `YYYYMMDD-HHMMSS` using Howard Hinnant's
+/// `civil_from_days` algorithm (zero external calendar dependencies).
+pub fn utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// Exclusively creates a unique subdirectory under `base` named `name`, falling
+/// back to `<name>-2`, `<name>-3`, ... when `AlreadyExists` occurs (Lesson U3).
+///
+/// Uses atomic `std::fs::create_dir` so concurrent runs within the same second
+/// (even across separate OS processes) can never share or overwrite each other's
+/// evidence directory.
+pub fn create_unique_dir(base: &Path, name: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(base)
+        .with_context(|| format!("failed to create parent directory {}", base.display()))?;
+    for k in 1usize.. {
+        let candidate = if k == 1 {
+            base.join(name)
+        } else {
+            base.join(format!("{name}-{k}"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to create unique directory {}", candidate.display())
+                });
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Best-effort attaches `replay.json`, `replay.html`, and `replay.md` to a
+/// standalone [`RunResult`]. On failure, prints a warning to stderr and leaves
+/// `result.replay` as `None` without altering the verdict or exit code.
+pub(crate) fn attach_run_replay(
+    spec: &ReproductionSpec,
+    result: &mut RunResult,
+    sha: Option<&str>,
+) {
+    let outcome_str = match result.outcome {
+        runner::Outcome::Pass => "Pass",
+        runner::Outcome::Fail => "Fail",
+        runner::Outcome::Inconclusive => "Inconclusive",
+    };
+    let steps = crate::replay::relative_evidence_path(
+        &result.steps_file,
+        &result.evidence_dir,
+        "steps.jsonl",
+    )
+    .filter(|_| result.steps_file.is_file());
+    let formal = result.formal.as_ref().and_then(|f| {
+        crate::replay::relative_evidence_path(&f.report_path, &result.evidence_dir, "formal.json")
+            .filter(|_| f.report_path.is_file())
+    });
+    let exec = crate::replay::ReplayExecution {
+        label: "run".to_string(),
+        side: "run".to_string(),
+        sha: sha.map(str::to_string),
+        outcome: outcome_str.to_string(),
+        summary: result.summary.clone(),
+        duration_ms: u64::try_from(result.duration_ms).unwrap_or(u64::MAX),
+        steps,
+        formal,
+    };
+    let index = crate::replay::ReplayIndex::from_spec(
+        crate::replay::ReplayCommand::Run,
+        spec,
+        outcome_str,
+        Vec::new(),
+        vec![exec],
+    );
+    if let Some(outputs) = crate::replay::try_write_replay_files(&result.evidence_dir, &index) {
+        result.replay = Some(outputs.html_path);
     }
 }
 
