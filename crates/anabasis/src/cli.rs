@@ -251,11 +251,35 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             println!("{rendered}");
             Ok(output.verdict.exit_code())
         }
-        Command::Suite { parallel, .. } => {
+        Command::Suite {
+            dir,
+            sha,
+            parallel,
+            budget_min,
+            out,
+            no_formal,
+        } => {
             if parallel == 0 {
                 bail!("--parallel must be at least 1");
             }
-            bail!("'anabasis suite' is not yet implemented (scheduled for Slice 6)")
+            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            let output = crate::suite::run_suite(
+                &workbench,
+                &dir,
+                crate::suite::SuiteOptions {
+                    sha: sha.as_deref(),
+                    parallel,
+                    budget_min,
+                    budget_override: None,
+                    out_dir: out.as_deref(),
+                    skip_formal: no_formal,
+                },
+            )?;
+            let md = output.render_markdown();
+            eprint!("{md}");
+            let rendered = crate::suite::serialize_redacted_json(&output)?;
+            println!("{rendered}");
+            Ok(output.exit_code())
         }
         Command::Replay { evidence_dir } => {
             let outputs = crate::replay::regenerate_replay(&evidence_dir)?;

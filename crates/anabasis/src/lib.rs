@@ -18,3 +18,4 @@ pub mod redis;
 pub mod replay;
 pub mod runner;
 pub mod spec;
+pub mod suite;
