@@ -1,0 +1,498 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::PathBuf;
+
+use anyhow::{Result, anyhow, bail};
+use everystate::checker::{CheckOptions, Checker, LnCheck};
+use everystate::eval::StateRef;
+use everystate::intern::R;
+use everystate::model::Model;
+use everystate::value::Hasher;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::FormalDefaults;
+use crate::redact;
+use crate::spec::FormalSpec;
+
+use super::conformance::{
+    FormalReport, FormalStatus, collect_declared_actions, format_action_label, redact_state_map,
+    state_to_json_map,
+};
+use super::model::{FormalLoadError, FormalLoadErrorKind, LoadedModel, display_path, load_model};
+use super::{DEFAULT_WITNESS_MAX_DEPTH, DEFAULT_WITNESS_MAX_STATES, run_in_everystate_thread};
+
+// -----------------------------------------------------------------------------
+// Suite model coverage & minimal witnesses (`compute_model_coverage`)
+// -----------------------------------------------------------------------------
+
+/// Exploration limits for uncovered-action witness synthesis.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WitnessBudget {
+    /// Maximum distinct states queued during BFS.
+    pub max_states: usize,
+    /// Maximum transition depth from `Init` during BFS.
+    pub max_depth: usize,
+    /// Whether to enforce `CONSTRAINT` / `ACTION_CONSTRAINT` from `.cfg`.
+    pub respect_constraints: bool,
+}
+
+impl Default for WitnessBudget {
+    fn default() -> Self {
+        Self {
+            max_states: DEFAULT_WITNESS_MAX_STATES,
+            max_depth: DEFAULT_WITNESS_MAX_DEPTH,
+            respect_constraints: true,
+        }
+    }
+}
+
+/// One reproduction's formal report input to [`compute_model_coverage`].
+#[derive(Debug, Clone)]
+pub struct SuiteFormalRun {
+    pub spec_id: String,
+    pub report: FormalReport,
+}
+
+/// Aggregated coverage stats for one TLA+ action covered by at least one run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoveredAction {
+    pub action: String,
+    pub executions: usize,
+    pub spec_ids: Vec<String>,
+}
+
+/// Outcome of the bounded BFS witness search for an uncovered TLA+ action.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WitnessStatus {
+    Found,
+    Unreachable,
+    UnreachableWithinBudget,
+}
+
+/// One step in a minimal `Init -> ... -> UncoveredAction` witness path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WitnessStep {
+    /// `None` for the initial state (`Init`), `Some(action_name)` for transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Full instantiated action label with parameters (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    /// Full TLA+ state projected via `everystate::conform::to_json`.
+    pub state: BTreeMap<String, Value>,
+}
+
+/// Coverage gap entry for a TLA+ action not exercised by any conforming run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UncoveredAction {
+    pub action: String,
+    pub status: WitnessStatus,
+    /// `true` when BFS hit `max_states` or `max_depth` before finding this action.
+    pub unreachable_within_budget: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Vec<WitnessStep>>,
+    pub states_explored: usize,
+}
+
+/// Suite-level TLA+ action coverage report with minimal witnesses for gaps.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelCoverageReport {
+    pub spec_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg_path: Option<String>,
+    pub total_actions: usize,
+    pub covered_actions: Vec<CoveredAction>,
+    pub uncovered_actions: Vec<UncoveredAction>,
+    pub coverage_pct: f64,
+    pub budget: WitnessBudget,
+    pub states_explored: usize,
+}
+
+impl ModelCoverageReport {
+    /// Returns a redacted copy safe to write into `suite.json` / `suite.md`.
+    pub fn redacted(&self, secrets: &[String]) -> Self {
+        Self {
+            spec_path: redact::text(&self.spec_path, secrets),
+            cfg_path: self.cfg_path.as_deref().map(|p| redact::text(p, secrets)),
+            total_actions: self.total_actions,
+            covered_actions: self
+                .covered_actions
+                .iter()
+                .map(|c| CoveredAction {
+                    action: redact::text(&c.action, secrets),
+                    executions: c.executions,
+                    spec_ids: c
+                        .spec_ids
+                        .iter()
+                        .map(|id| redact::text(id, secrets))
+                        .collect(),
+                })
+                .collect(),
+            uncovered_actions: self
+                .uncovered_actions
+                .iter()
+                .map(|u| UncoveredAction {
+                    action: redact::text(&u.action, secrets),
+                    status: u.status,
+                    unreachable_within_budget: u.unreachable_within_budget,
+                    witness: u.witness.as_ref().map(|steps| {
+                        steps
+                            .iter()
+                            .map(|s| WitnessStep {
+                                action: s.action.as_deref().map(|a| redact::text(a, secrets)),
+                                action_label: s
+                                    .action_label
+                                    .as_deref()
+                                    .map(|a| redact::text(a, secrets)),
+                                state: redact_state_map(&s.state, secrets),
+                            })
+                            .collect()
+                    }),
+                    states_explored: u.states_explored,
+                })
+                .collect(),
+            coverage_pct: self.coverage_pct,
+            budget: self.budget,
+            states_explored: self.states_explored,
+        }
+    }
+}
+
+/// Computes TLA+ action coverage and synthesizes minimal witnesses on an
+/// already-loaded [`LoadedModel`].
+pub fn compute_model_coverage_on_model(
+    loaded: &LoadedModel,
+    runs: &[SuiteFormalRun],
+    budget: WitnessBudget,
+) -> Result<ModelCoverageReport> {
+    let model = &loaded.model;
+    let declared_actions = collect_declared_actions(model);
+    let declared_set: BTreeSet<&str> = declared_actions.iter().map(String::as_str).collect();
+
+    let mut counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    for run in runs {
+        // Only conforming runs contribute to model coverage (Section 5.3).
+        if run.report.status != FormalStatus::Conforms {
+            continue;
+        }
+        for step in &run.report.behavior {
+            if let Some(action) = &step.action
+                && declared_set.contains(action.as_str())
+            {
+                let entry = counts.entry(action.clone()).or_default();
+                entry.0 += 1;
+                entry.1.insert(run.spec_id.clone());
+            }
+        }
+    }
+
+    let mut covered_actions = Vec::new();
+    let mut uncovered_names = BTreeSet::new();
+    for action in &declared_actions {
+        if let Some((executions, spec_ids)) = counts.remove(action) {
+            covered_actions.push(CoveredAction {
+                action: action.clone(),
+                executions,
+                spec_ids: spec_ids.into_iter().collect(),
+            });
+        } else {
+            uncovered_names.insert(action.clone());
+        }
+    }
+
+    let search = if uncovered_names.is_empty() {
+        WitnessSearchResult::default()
+    } else {
+        search_minimal_witnesses(model, &uncovered_names, budget)?
+    };
+
+    let uncovered_actions = uncovered_names
+        .into_iter()
+        .map(|action| match search.witnesses.get(&action) {
+            Some(found) => UncoveredAction {
+                action,
+                status: WitnessStatus::Found,
+                unreachable_within_budget: false,
+                witness: Some(found.steps.clone()),
+                states_explored: found.states_explored,
+            },
+            None => {
+                let status = if search.hit_budget {
+                    WitnessStatus::UnreachableWithinBudget
+                } else {
+                    WitnessStatus::Unreachable
+                };
+                UncoveredAction {
+                    action,
+                    status,
+                    unreachable_within_budget: search.hit_budget,
+                    witness: None,
+                    states_explored: search.states_explored,
+                }
+            }
+        })
+        .collect();
+
+    let total_actions = declared_actions.len();
+    let coverage_pct = if total_actions == 0 {
+        100.0
+    } else {
+        (covered_actions.len() as f64 / total_actions as f64) * 100.0
+    };
+
+    Ok(ModelCoverageReport {
+        spec_path: display_path(&loaded.spec_path),
+        cfg_path: loaded.cfg_path.as_deref().map(display_path),
+        total_actions,
+        covered_actions,
+        uncovered_actions,
+        coverage_pct,
+        budget,
+        states_explored: search.states_explored,
+    })
+}
+
+/// Loads the TLA+ model in an isolated `everystate::arena::run` thread,
+/// aggregates action coverage across `runs`, and finds shortest-path witnesses
+/// for every uncovered action within `budget`.
+pub fn compute_model_coverage(
+    formal: &FormalSpec,
+    defaults: &FormalDefaults,
+    search_roots: &[PathBuf],
+    runs: &[SuiteFormalRun],
+    budget: WitnessBudget,
+) -> std::result::Result<ModelCoverageReport, FormalLoadError> {
+    let formal = formal.clone();
+    let defaults = defaults.clone();
+    let search_roots = search_roots.to_vec();
+    let runs = runs.to_vec();
+
+    run_in_everystate_thread(move || {
+        let loaded = load_model(&formal, &defaults, &search_roots)?;
+        compute_model_coverage_on_model(&loaded, &runs, budget).map_err(|e| {
+            FormalLoadError::new(
+                FormalLoadErrorKind::InternalError,
+                format!("witness search failed: {e:#}"),
+            )
+            .with_path(&loaded.spec_path)
+        })
+    })
+}
+
+struct FoundWitness {
+    steps: Vec<WitnessStep>,
+    states_explored: usize,
+}
+
+#[derive(Default)]
+struct WitnessSearchResult {
+    witnesses: BTreeMap<String, FoundWitness>,
+    states_explored: usize,
+    hit_budget: bool,
+}
+
+struct BfsNode {
+    state: StateRef,
+    parent: Option<usize>,
+    action_idx: Option<usize>,
+    depth: usize,
+}
+
+fn search_minimal_witnesses(
+    model: &Model,
+    targets: &BTreeSet<String>,
+    budget: WitnessBudget,
+) -> Result<WitnessSearchResult> {
+    let ck = Checker::new(
+        model,
+        CheckOptions {
+            check_deadlock: false,
+            record_graph: false,
+            lncheck: LnCheck::Final,
+            par: None,
+            store: None,
+        },
+    );
+
+    if let Some(res) = ck.check_assumptions() {
+        bail!(
+            "TLA+ assumption failed during witness search: {}",
+            res.message.unwrap_or_else(|| res.status.to_string())
+        );
+    }
+
+    let nvars = model.vars.len();
+    let mut nodes: Vec<BfsNode> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut remaining = targets.clone();
+    let mut found: BTreeMap<String, FoundWitness> = BTreeMap::new();
+    let mut hit_budget = false;
+
+    let init_states = ck
+        .enumerate_init()
+        .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
+
+    for state in init_states {
+        if budget.respect_constraints
+            && !state_passes_constraints(&ck, model, None, &state)
+                .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
+        {
+            continue;
+        }
+        let h = hash_state(&state, nvars).map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
+        if !visited.insert(h) {
+            continue;
+        }
+        if nodes.len() >= budget.max_states {
+            hit_budget = true;
+            break;
+        }
+        let idx = nodes.len();
+        nodes.push(BfsNode {
+            state,
+            parent: None,
+            action_idx: None,
+            depth: 0,
+        });
+        queue.push_back(idx);
+    }
+
+    let mut succs: Vec<StateRef> = Vec::new();
+    let mut acts: Vec<u32> = Vec::new();
+
+    while let Some(cur_idx) = queue.pop_front() {
+        if remaining.is_empty() {
+            break;
+        }
+        let cur_depth = nodes[cur_idx].depth;
+        if cur_depth >= budget.max_depth {
+            hit_budget = true;
+            continue;
+        }
+
+        let cur_state = nodes[cur_idx].state.clone();
+        succs.clear();
+        acts.clear();
+        ck.successors(&cur_state, &mut succs, &mut acts)
+            .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
+
+        for (succ_state, &act_raw) in succs.iter().zip(acts.iter()) {
+            if budget.respect_constraints
+                && !state_passes_constraints(&ck, model, Some(&cur_state), succ_state)
+                    .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
+            {
+                continue;
+            }
+
+            let act_idx = act_raw as usize;
+            let act_name = &model.actions[act_idx].name;
+
+            // Check target match BEFORE visited-set dedup so transitions into
+            // already-visited states (e.g. idempotent/self-loop actions) still
+            // produce a witness.
+            if remaining.remove(act_name) {
+                let steps = reconstruct_witness(model, &nodes, cur_idx, act_idx, succ_state);
+                found.insert(
+                    act_name.clone(),
+                    FoundWitness {
+                        steps,
+                        states_explored: nodes.len(),
+                    },
+                );
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+
+            let h = hash_state(succ_state, nvars)
+                .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
+            if visited.insert(h) {
+                if nodes.len() >= budget.max_states {
+                    hit_budget = true;
+                    continue;
+                }
+                let next_idx = nodes.len();
+                nodes.push(BfsNode {
+                    state: succ_state.clone(),
+                    parent: Some(cur_idx),
+                    action_idx: Some(act_idx),
+                    depth: cur_depth + 1,
+                });
+                queue.push_back(next_idx);
+            }
+        }
+    }
+
+    Ok(WitnessSearchResult {
+        witnesses: found,
+        states_explored: nodes.len(),
+        hit_budget,
+    })
+}
+
+fn state_passes_constraints(
+    ck: &Checker<'_>,
+    model: &Model,
+    prev: Option<&StateRef>,
+    next: &StateRef,
+) -> R<bool> {
+    for c in &model.constraints {
+        if !ck.eval_pred(c, next, None)? {
+            return Ok(false);
+        }
+    }
+    if let Some(s) = prev {
+        for ac in &model.action_constraints {
+            if !ck.eval_pred(ac, s, Some(next))? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
+    let mut h = Hasher::new();
+    for i in 0..nvars {
+        h.value(&state.get(i))?;
+    }
+    Ok(h.finish())
+}
+
+fn reconstruct_witness(
+    model: &Model,
+    nodes: &[BfsNode],
+    parent_idx: usize,
+    final_act_idx: usize,
+    final_state: &StateRef,
+) -> Vec<WitnessStep> {
+    let mut chain = Vec::new();
+    let mut cursor = Some(parent_idx);
+    while let Some(idx) = cursor {
+        let node = &nodes[idx];
+        let (action, action_label) = match node.action_idx {
+            Some(ai) => (
+                Some(model.actions[ai].name.clone()),
+                Some(format_action_label(&model.actions[ai])),
+            ),
+            None => (None, None),
+        };
+        chain.push(WitnessStep {
+            action,
+            action_label,
+            state: state_to_json_map(model, &node.state),
+        });
+        cursor = node.parent;
+    }
+    chain.reverse();
+
+    let act = &model.actions[final_act_idx];
+    chain.push(WitnessStep {
+        action: Some(act.name.clone()),
+        action_label: Some(format_action_label(act)),
+        state: state_to_json_map(model, final_state),
+    });
+    chain
+}

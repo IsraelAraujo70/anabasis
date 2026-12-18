@@ -1,0 +1,834 @@
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::config::ProjectConfig;
+
+const CASH_OUT_FORMAL_SPEC: &str = r#"
+id: cashout-concurrent-debit
+title: Concurrent cash-outs never overdraw the wallet and conform to CashOut.tla
+source: formal/cash-out/CashOut.tla AvailableNeverNegative
+requires:
+  services: [public-api]
+  env:
+    PIX_PROVIDER_ENABLED: "true"
+  fixtures:
+    - name: funded wallet
+      sql: INSERT INTO "AccountWallet" (id, available) VALUES ('w1', 5);
+formal:
+  spec: formal/cash-out/CashOut.tla
+  cfg: formal/cash-out/pix.cfg
+  constants:
+    InitialBalance: 5
+    Amount: 1
+    Fee: 1
+  hidden: 4
+  stutter: true
+  limit: 100000
+  probes:
+    wallet:
+      type: sql
+      query: SELECT available::int AS available FROM "AccountWallet" WHERE id = 'w1'
+    tx:
+      type: sql
+      query: SELECT status::text AS status FROM "Transaction" WHERE id = '{{tx_id}}'
+  initial:
+    probes: [wallet]
+    state:
+      available: { from: probe.wallet.0.available, as: int }
+      status: { t1: "NONE", "...": 0 }
+steps:
+  - type: http
+    name: submit cash-out request
+    service: public-api
+    method: POST
+    path: /v1/pix/transfers
+    persona: merchantA
+    body: { amount: 1 }
+    expect:
+      status: 201
+      body:
+        - { path: status, equals: PROCESSING }
+        - { path: deletedAt, equals: null }
+    save:
+      tx_id: id
+    observe:
+      action: OpenAndDebit
+      params: ["t1"]
+      probes: [wallet, tx]
+      state:
+        available: { from: probe.wallet.0.available, as: int }
+        status:
+          t1: { from: probe.tx.0.status, default: "NONE" }
+          "...": 0
+  - type: compute
+    name: encode webhook basic header
+    basic: { username: "qa-hook", password: "qa-password" }
+    save: hook_auth
+"#;
+
+#[test]
+fn parses_reproduction_with_formal_block_and_partial_state() {
+    let spec = ReproductionSpec::parse_str(CASH_OUT_FORMAL_SPEC).unwrap();
+    assert_eq!(spec.id, "cashout-concurrent-debit");
+    let formal = spec.formal.as_ref().unwrap();
+    assert_eq!(formal.spec, "formal/cash-out/CashOut.tla");
+    assert_eq!(formal.hidden, Some(4));
+    assert_eq!(formal.stutter, Some(true));
+    assert_eq!(formal.probes.len(), 2);
+    let init_state = &formal.initial.as_ref().unwrap().state;
+    assert!(
+        init_state["status"]
+            .get(everystate::conform::REST_KEY)
+            .is_some()
+    );
+
+    // Verify `equals: null` deserialized as Some(Value::Null), not None.
+    let Step::Http(http) = &spec.steps[0] else {
+        panic!("expected http step");
+    };
+    assert_eq!(http.expect.body[1].equals, Some(serde_json::Value::Null));
+    assert_eq!(
+        http.observe.as_ref().unwrap().action.as_deref(),
+        Some("OpenAndDebit")
+    );
+}
+
+#[test]
+fn rejects_invalid_formal_and_observe_blocks() {
+    // Observe without top-level formal:
+    let no_formal = r#"
+id: missing-formal
+title: Bad observe
+source: test
+steps:
+  - type: sql
+    name: check
+    query: SELECT 1
+    expect: [{ path: 0.x, exists: true }]
+    observe:
+      action: Step
+"#;
+    assert!(ReproductionSpec::parse_str(no_formal).is_err());
+
+    // Observe referencing undeclared probe:
+    let bad_probe = r#"
+id: bad-probe
+title: Bad probe
+source: test
+formal:
+  spec: Spec.tla
+steps:
+  - type: sql
+    name: check
+    query: SELECT 1
+    observe:
+      probes: [missing]
+      state: { x: 1 }
+"#;
+    assert!(ReproductionSpec::parse_str(bad_probe).is_err());
+
+    // Observe params without action:
+    let params_without_action = r#"
+id: bad-params
+title: Params without action
+source: test
+formal:
+  spec: Spec.tla
+steps:
+  - type: sql
+    name: check
+    query: SELECT 1
+    observe:
+      params: ["t1"]
+      state: { x: 1 }
+"#;
+    assert!(ReproductionSpec::parse_str(params_without_action).is_err());
+}
+
+#[test]
+fn rejects_pt_br_aliases_and_unknown_fields() {
+    let pt_br = r#"
+id: legacy-pt
+titulo: Em portugues
+fonte: teste
+passos: []
+"#;
+    assert!(ReproductionSpec::parse_str(pt_br).is_err());
+}
+
+#[test]
+fn validates_cross_references_against_project_config() {
+    let cfg = ProjectConfig::parse_str(
+        r#"
+services:
+  public-api: { url: http://127.0.0.1:18080 }
+  backoffice-api: { url: http://127.0.0.1:18081 }
+personas:
+  merchantA:
+    service: public-api
+    auth: { type: bearer, token: qa-tok }
+"#,
+    )
+    .unwrap();
+
+    let spec = ReproductionSpec::parse_str(CASH_OUT_FORMAL_SPEC).unwrap();
+    spec.validate_against_config(&cfg).unwrap();
+
+    // Persona belonging to public-api used on backoffice-api is rejected.
+    let wrong_service = CASH_OUT_FORMAL_SPEC
+        .replace("services: [public-api]", "services: [backoffice-api]")
+        .replace("service: public-api", "service: backoffice-api");
+    let spec_wrong = ReproductionSpec::parse_str(&wrong_service).unwrap();
+    assert!(spec_wrong.validate_against_config(&cfg).is_err());
+}
+
+#[test]
+fn enforces_origin_ip_flag_and_concurrent_group_status_subset() {
+    let missing_flag = r#"
+id: unflagged-ip
+title: Uses x-forwarded-for without opt-in
+source: test
+steps:
+  - type: http
+    name: send forged ip
+    service: public-api
+    method: GET
+    path: /ping
+    headers: { x-forwarded-for: "198.51.100.1" }
+    expect: { status: 200 }
+"#;
+    assert!(ReproductionSpec::parse_str(missing_flag).is_err());
+
+    let bad_group_status = r#"
+id: bad-concurrent-group
+title: Group status outside outer status
+source: test
+steps:
+  - type: http_concurrent
+    name: race
+    requests:
+      - { service: public-api, method: POST, path: /x }
+      - { service: public-api, method: POST, path: /x }
+    expect:
+      status: { one_of: [201, 409] }
+      responses:
+        - { status: 500, body: [{ path: err, exists: true }], count: 1 }
+"#;
+    assert!(ReproductionSpec::parse_str(bad_group_status).is_err());
+}
+
+#[test]
+fn enforces_env_guard_headers_forged_ip_redis_and_secrets_in_spec() {
+    let cfg = ProjectConfig::parse_str(
+        r#"
+services:
+  public-api: { url: http://127.0.0.1:18080 }
+env_guard:
+  flag_prefix: VERIFY_
+  synthetic_prefixes: [qa-, verify-]
+"#,
+    )
+    .unwrap();
+
+    // Valid forged IP (RFC 5737) + valid flag + valid secret header passes.
+    let good = r#"
+id: valid-forged-ip
+title: Valid forged IP and headers
+source: test
+requires:
+  forge_origin_ip: true
+  flags: { VERIFY_MODE: "true" }
+  env: { PAYMENT_TOKEN: "qa-tok" }
+  redis:
+    - { key: "cache:1", value: { ok: true }, ttl_s: 30 }
+steps:
+  - type: http
+    name: send
+    service: public-api
+    method: GET
+    path: /ping
+    headers:
+      x-forwarded-for: "192.0.2.1, 2001:db8::1"
+      x-api-key: "verify-key"
+    expect: { status: 200 }
+"#;
+    let spec = ReproductionSpec::parse_str(good).unwrap();
+    spec.validate_against_config(&cfg).unwrap();
+
+    // Public IP in x-forwarded-for is rejected even with forge_origin_ip: true.
+    let bad_ip = good.replace("192.0.2.1, 2001:db8::1", "8.8.8.8");
+    assert!(ReproductionSpec::parse_str(&bad_ip).is_err());
+
+    // Forbidden proxy header (x-forwarded-host) is rejected unconditionally.
+    let bad_hdr = good.replace(
+        "x-api-key: \"verify-key\"",
+        "x-forwarded-host: \"evil.test\"",
+    );
+    assert!(ReproductionSpec::parse_str(&bad_hdr).is_err());
+
+    // URL inside requires.redis value is rejected.
+    let bad_redis = good.replace("{ ok: true }", "{ url: \"http://127.0.0.1:9\" }");
+    assert!(ReproductionSpec::parse_str(&bad_redis).is_err());
+
+    // Non-synthetic secret header fails validate_against_config.
+    let bad_secret_hdr = good.replace("verify-key", "real-secret-key");
+    let spec_bad_hdr = ReproductionSpec::parse_str(&bad_secret_hdr).unwrap();
+    assert!(spec_bad_hdr.validate_against_config(&cfg).is_err());
+
+    // Protected env var (DATABASE_URL) fails validate_against_config.
+    let bad_env = good.replace(
+        "PAYMENT_TOKEN: \"qa-tok\"",
+        "DATABASE_URL: \"http://127.0.0.1:1\"",
+    );
+    let spec_bad_env = ReproductionSpec::parse_str(&bad_env).unwrap();
+    assert!(spec_bad_env.validate_against_config(&cfg).is_err());
+
+    // Flag missing flag_prefix fails validate_against_config.
+    let bad_flag = good.replace("VERIFY_MODE: \"true\"", "PLAIN_MODE: \"true\"");
+    let spec_bad_flag = ReproductionSpec::parse_str(&bad_flag).unwrap();
+    assert!(spec_bad_flag.validate_against_config(&cfg).is_err());
+}
+
+#[test]
+fn parses_and_validates_tags_exec_dynamodb_sqs_and_new_probes() {
+    let cfg = ProjectConfig::parse_str(
+        r#"
+version: 2
+containers:
+  localstack:
+    image: localstack/localstack:3.8.1
+    port: 4566
+    pull: never
+aws:
+  endpoint: "{{containers.localstack.url}}"
+  region: us-east-1
+"#,
+    )
+    .unwrap();
+
+    let yaml = r#"
+id: aws-exec-flow
+title: Exec plus DynamoDB and SQS steps with tags and probes
+source: v2.1-test
+tags: [auctions, smoke_1]
+formal:
+  spec: WalletLedger.tla
+  probes:
+    ddb_wallet:
+      type: dynamodb
+      action: get_item
+      table: wallets
+      payload:
+        Key: { id: { S: "w1" } }
+    sqs_depth:
+      type: sqs
+      queue: auctions.fifo
+    cli_state:
+      type: exec
+      command: node
+      args: ["-e", "console.log('{}')"]
+steps:
+  - type: exec
+    name: run vitest suite
+    command: node
+    args: ["-e", "console.log(JSON.stringify({numPassedTests:2,numFailedTests:0}))"]
+    env:
+      APP_MODE: test
+      LOCAL_ENDPOINT: "{{containers.localstack.url}}"
+    parse_json: stdout
+    expect:
+      exit_code: 0
+      json:
+        - { path: numPassedTests, gte: 1 }
+        - { path: numFailedTests, equals: 0 }
+  - type: exec
+    name: parse json report file
+    command: "echo ok"
+    parse_json: { file: "reports/vitest.json" }
+    expect:
+      json:
+        - { path: total, gt: 0 }
+  - type: dynamodb
+    name: read wallet item
+    action: get_item
+    table: wallets
+    payload:
+      Key: { id: { S: "w1" } }
+    expect:
+      - { path: Item.available, gte: 0 }
+  - type: sqs
+    name: send fifo event
+    action: send_message
+    queue: auctions.fifo
+    payload:
+      MessageBody: '{"event":"bid"}'
+      MessageGroupId: auction-1
+      MessageDeduplicationId: dedup-1
+    expect:
+      - { path: MessageId, exists: true }
+"#;
+    let spec = ReproductionSpec::parse_str(yaml).unwrap();
+    spec.validate_against_config(&cfg).unwrap();
+    assert_eq!(spec.tags, vec!["auctions", "smoke_1"]);
+    assert_eq!(spec.steps.len(), 4);
+
+    // Invalid tag (uppercase) rejected.
+    let bad_tag = yaml.replace("auctions", "BadTag");
+    assert!(ReproductionSpec::parse_str(&bad_tag).is_err());
+
+    // Duplicate tag rejected.
+    let dup_tag = yaml.replace("smoke_1", "auctions");
+    assert!(ReproductionSpec::parse_str(&dup_tag).is_err());
+
+    // expect.json without parse_json rejected.
+    let bad_exec_json = r#"
+id: bad-exec
+title: Bad exec json
+source: test
+steps:
+  - type: exec
+    name: check
+    command: echo hi
+    expect:
+      json:
+        - { path: ok, equals: true }
+"#;
+    assert!(ReproductionSpec::parse_str(bad_exec_json).is_err());
+
+    // Proxy var in inherit_env rejected.
+    let bad_inherit = r#"
+id: bad-inherit
+title: Proxy inherit rejected
+source: test
+steps:
+  - type: exec
+    name: check
+    command: echo hi
+    inherit_env: [PATH, HTTPS_PROXY]
+"#;
+    assert!(ReproductionSpec::parse_str(bad_inherit).is_err());
+
+    // DynamoDB step fails validate_against_config when config.aws is absent.
+    let no_aws_cfg =
+        ProjectConfig::parse_str("version: 2\nservices:\n  api: { url: http://127.0.0.1:3000 }\n")
+            .unwrap();
+    assert!(spec.validate_against_config(&no_aws_cfg).is_err());
+}
+
+#[test]
+fn http_concurrent_counts_accepts_integer_and_numeric_string_keys_and_rejects_invalid() {
+    let make_yaml = |counts_yaml: &str| {
+        format!(
+            r#"
+id: concurrent-counts-test
+title: Concurrent status counts format test
+source: unit-test
+steps:
+  - type: http_concurrent
+    name: race
+    requests:
+      - service: api
+        method: POST
+        path: /orders
+      - service: api
+        method: POST
+        path: /orders
+    expect:
+      status: {{ one_of: [201, 409] }}
+      counts:
+{counts_yaml}
+"#
+        )
+    };
+
+    // Integer keys
+    let int_spec =
+        ReproductionSpec::parse_str(&make_yaml("        201: 1\n        409: 1")).unwrap();
+    let Step::HttpConcurrent(int_step) = &int_spec.steps[0] else {
+        panic!("expected http_concurrent");
+    };
+    assert_eq!(
+        int_step.expect.counts,
+        BTreeMap::from([(201u16, 1usize), (409u16, 1usize)])
+    );
+
+    // Numeric string keys
+    let str_spec =
+        ReproductionSpec::parse_str(&make_yaml("        \"201\": 1\n        \"409\": 1")).unwrap();
+    let Step::HttpConcurrent(str_step) = &str_spec.steps[0] else {
+        panic!("expected http_concurrent");
+    };
+    assert_eq!(str_step.expect.counts, int_step.expect.counts);
+
+    // Mixed integer + numeric string keys for distinct statuses
+    let mixed_spec =
+        ReproductionSpec::parse_str(&make_yaml("        201: 1\n        \"409\": 1")).unwrap();
+    let Step::HttpConcurrent(mixed_step) = &mixed_spec.steps[0] else {
+        panic!("expected http_concurrent");
+    };
+    assert_eq!(mixed_step.expect.counts, int_step.expect.counts);
+
+    // Invalid keys rejected: non-numeric, signed, out of 100..=599, duplicate int+string
+    for bad in [
+        "        \"abc\": 1",
+        "        \"+201\": 1",
+        "        \"99\": 1",
+        "        \"600\": 1",
+        "        99: 1",
+        "        600: 1",
+        "        201: 1\n        \"201\": 1",
+    ] {
+        assert!(
+            ReproductionSpec::parse_str(&make_yaml(bad)).is_err(),
+            "should reject counts:\n{bad}"
+        );
+    }
+}
+
+#[test]
+fn parses_and_validates_chaos_and_clock_steps() {
+    let cfg = ProjectConfig::parse_str(
+        r#"
+version: 2
+services:
+  app:
+    url: http://127.0.0.1:3100
+chaos_providers:
+  - name: gateway
+    env_var: GATEWAY_URL
+    routes:
+      - method: POST
+        path: /pay
+        status: 200
+        body: { ok: true }
+clock:
+  kind: file
+  path: clock.json
+"#,
+    )
+    .unwrap();
+
+    let yaml = r#"
+id: chaos-and-clock-unit
+title: Validate chaos and clock schema and default roles
+source: unit-test
+steps:
+  - type: chaos
+    name: set 429 fault
+    provider: gateway
+    action: set_fault
+    fault:
+      type: status
+      status: 429
+      body: { error: rate_limited }
+    for_calls: 1
+  - type: clock
+    name: advance 5 minutes
+    action:
+      advance:
+        seconds: 300
+  - type: clock
+    name: reset clock
+    action: reset
+  - type: http
+    name: call gateway directly
+    provider: gateway
+    method: POST
+    path: /pay
+    expect:
+      status: 429
+  - type: chaos
+    name: inspect gateway calls
+    provider: gateway
+    action: inspect
+    expect:
+      - { path: count, equals: 1 }
+  - type: chaos
+    name: deliver duplicate webhook
+    provider: gateway
+    action: deliver
+    callback:
+      service: app
+      path: /webhooks/pay
+      body: { ok: true }
+    duplicate: 2
+    expect:
+      - { path: delivered, equals: 2 }
+  - type: chaos
+    name: reset gateway
+    provider: gateway
+    action: reset
+    clear_calls: true
+"#;
+    let spec = ReproductionSpec::parse_str(yaml).unwrap();
+    spec.validate_against_config(&cfg).unwrap();
+
+    // Verify role defaults: set_fault/reset/clock -> Setup; inspect & deliver with expect -> Proof.
+    assert_eq!(spec.steps[0].role(), Role::Setup);
+    assert_eq!(spec.steps[1].role(), Role::Setup);
+    assert_eq!(spec.steps[2].role(), Role::Setup);
+    assert_eq!(spec.steps[3].role(), Role::Proof);
+    assert_eq!(spec.steps[4].role(), Role::Proof);
+    assert_eq!(spec.steps[5].role(), Role::Proof);
+    assert_eq!(spec.steps[6].role(), Role::Setup);
+
+    // Missing clock config fails validate_against_config.
+    let no_clock_cfg = ProjectConfig::parse_str(
+        "services:\n  app: { url: http://127.0.0.1:3100 }\nchaos_providers:\n  - name: gateway\n",
+    )
+    .unwrap();
+    assert!(spec.validate_against_config(&no_clock_cfg).is_err());
+
+    // Unknown chaos provider fails validate_against_config.
+    let no_gw_cfg = ProjectConfig::parse_str(
+            "services:\n  app: { url: http://127.0.0.1:3100 }\nclock:\n  kind: file\n  path: clock.json\n",
+        )
+        .unwrap();
+    assert!(spec.validate_against_config(&no_gw_cfg).is_err());
+}
+
+#[test]
+fn observe_resolve_with_defaults_inheritance_nested_override_descriptor_replace_and_probe_dedup() {
+    let defaults: ObserveDefaults = serde_yaml::from_str(
+        r#"
+probes: [wallet_state, audit_log]
+state:
+  available:
+    from: probe.wallet_state.available
+    as: int
+    default: 0
+    divide_by: 100
+  status:
+    t1: { from: probe.wallet_state.status.t1 }
+    t2: { from: probe.wallet_state.status.t2 }
+    "...": 0
+  tags: [a, b]
+  edge:
+    from: CREATED
+    to: OPEN
+"#,
+    )
+    .unwrap();
+
+    // 1. Full inheritance (e.g. `initial: {}` or `observe: { action: ..., params: [...] }`).
+    let empty_initial = ObserveSpec::default();
+    let resolved_initial = empty_initial.resolve_with_defaults(Some(&defaults));
+    assert_eq!(resolved_initial.action, None);
+    assert_eq!(resolved_initial.params, None);
+    assert_eq!(resolved_initial.probes, vec!["wallet_state", "audit_log"]);
+    assert_eq!(resolved_initial.state, defaults.state);
+
+    let action_only: ObserveSpec = serde_yaml::from_str(
+        r#"
+action: OpenAndDebit
+params: [t1]
+"#,
+    )
+    .unwrap();
+    let resolved_action = action_only.resolve_with_defaults(Some(&defaults));
+    assert_eq!(resolved_action.action.as_deref(), Some("OpenAndDebit"));
+    assert_eq!(resolved_action.params, Some(serde_json::json!(["t1"])));
+    assert_eq!(resolved_action.probes, vec!["wallet_state", "audit_log"]);
+    assert_eq!(resolved_action.state, defaults.state);
+
+    // 2. Nested key override + descriptor replacement + array replacement + probe dedup/order.
+    let override_obs: ObserveSpec = serde_yaml::from_str(
+        r#"
+action: Approve
+params: [t1]
+probes: [audit_log, extra_probe, wallet_state]
+state:
+  available:
+    from: step.available
+    as: int
+  status:
+    t1: "APPROVED"
+  tags: [c]
+  edge:
+    to: CLOSED
+  extra_var: 99
+"#,
+    )
+    .unwrap();
+    let resolved = override_obs.resolve_with_defaults(Some(&defaults));
+    assert_eq!(
+        resolved.probes,
+        vec!["wallet_state", "audit_log", "extra_probe"]
+    );
+    // Descriptor leaf was replaced wholesale (stale `default` / `divide_by` NOT leaked).
+    assert_eq!(
+        resolved.state["available"],
+        serde_json::json!({ "from": "step.available", "as": "int" })
+    );
+    // Nested plain map merged key-by-key: only `status.t1` changed; `t2` and `"..."` intact.
+    assert_eq!(
+        resolved.state["status"],
+        serde_json::json!({
+            "t1": "APPROVED",
+            "t2": { "from": "probe.wallet_state.status.t2" },
+            "...": 0
+        })
+    );
+    // Arrays are replaced rather than concatenated.
+    assert_eq!(resolved.state["tags"], serde_json::json!(["c"]));
+    // Non-descriptor map with literal `from` key merges cleanly.
+    assert_eq!(
+        resolved.state["edge"],
+        serde_json::json!({ "from": "CREATED", "to": "CLOSED" })
+    );
+    assert_eq!(resolved.state["extra_var"], serde_json::json!(99));
+
+    // 3. Descriptor replacing an entire default map.
+    let map_to_desc: ObserveSpec = serde_yaml::from_str(
+        r#"
+state:
+  status:
+    from: probe.wallet_state.status
+"#,
+    )
+    .unwrap();
+    let resolved_desc = map_to_desc.resolve_with_defaults(Some(&defaults));
+    assert_eq!(
+        resolved_desc.state["status"],
+        serde_json::json!({ "from": "probe.wallet_state.status" })
+    );
+
+    // 4. `None` defaults returns an exact clone.
+    assert_eq!(override_obs.resolve_with_defaults(None), override_obs);
+
+    // 5. `compact_against_defaults` preserves exact resolved semantics.
+    for sample in [&empty_initial, &action_only, &override_obs, &map_to_desc] {
+        let compacted = sample.compact_against_defaults(&defaults);
+        assert_eq!(
+            compacted.resolve_with_defaults(Some(&defaults)),
+            sample.resolve_with_defaults(Some(&defaults))
+        );
+    }
+    // Full redundant copy compacts probes and state to empty.
+    let redundant = ObserveSpec {
+        action: Some("Approve".to_string()),
+        params: Some(serde_json::json!(["t1"])),
+        probes: defaults.probes.clone(),
+        state: defaults.state.clone(),
+    };
+    let compacted_redundant = redundant.compact_against_defaults(&defaults);
+    assert!(compacted_redundant.probes.is_empty());
+    assert!(compacted_redundant.state.is_empty());
+    assert_eq!(compacted_redundant.action.as_deref(), Some("Approve"));
+    assert_eq!(
+        compacted_redundant.resolve_with_defaults(Some(&defaults)),
+        redundant.resolve_with_defaults(Some(&defaults))
+    );
+}
+
+#[test]
+fn validates_observe_defaults_and_rejects_invalid_combinations() {
+    // Valid DRY spec with `observe_defaults`, `initial: {}`, and concise step observes.
+    let valid_yaml = r#"
+id: dry-wallet
+title: DRY formal spec using observe_defaults
+source: unit-test
+formal:
+  spec: WalletLedger.tla
+  probes:
+    wallet_state:
+      type: http
+      service: wallet
+      method: GET
+      path: /state
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      status: { t1: { from: probe.wallet_state.status.t1 }, "...": 0 }
+  initial: {}
+steps:
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    expect: { status: 200 }
+    observe:
+      action: OpenAndDebit
+      params: [t1]
+  - type: http
+    name: check-state-only
+    service: wallet
+    method: GET
+    path: /state
+    expect: { status: 200 }
+    observe: {}
+"#;
+    let spec = ReproductionSpec::parse_str(valid_yaml).unwrap();
+    let formal = spec.formal.as_ref().unwrap();
+    let init_resolved = formal.resolve_observe(formal.initial.as_ref().unwrap());
+    assert_eq!(init_resolved.probes, vec!["wallet_state"]);
+    assert!(init_resolved.state.contains_key("available"));
+
+    // Reject unknown probe in `observe_defaults.probes`.
+    let unknown_default_probe = valid_yaml.replace("probes: [wallet_state]", "probes: [ghost]");
+    let err = ReproductionSpec::parse_str(&unknown_default_probe).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unknown probe 'ghost'"),
+        "unexpected error: {err:#}"
+    );
+
+    // Reject `observe: {}` when no `observe_defaults` is declared.
+    let empty_obs_no_defaults = r#"
+id: empty-obs
+title: Empty observe without defaults
+source: unit-test
+formal:
+  spec: WalletLedger.tla
+steps:
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    expect: { status: 200 }
+    observe: {}
+"#;
+    assert!(ReproductionSpec::parse_str(empty_obs_no_defaults).is_err());
+
+    // Reject `initial: {}` when `observe_defaults` declares only `probes` (no state).
+    let probes_only_defaults = r#"
+id: probes-only-defaults
+title: Empty initial with probes-only defaults
+source: unit-test
+formal:
+  spec: WalletLedger.tla
+  probes:
+    wallet_state:
+      type: http
+      service: wallet
+      method: GET
+      path: /state
+  observe_defaults:
+    probes: [wallet_state]
+  initial: {}
+steps:
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    expect: { status: 200 }
+"#;
+    assert!(ReproductionSpec::parse_str(probes_only_defaults).is_err());
+
+    // Reject `null` literal inside `observe_defaults.state`.
+    let null_default_state = valid_yaml.replace(
+        "available: { from: probe.wallet_state.available, as: int }",
+        "available: null",
+    );
+    assert!(ReproductionSpec::parse_str(&null_default_state).is_err());
+
+    // Reject unknown field inside `observe_defaults` (`deny_unknown_fields`).
+    let unknown_field = valid_yaml.replace(
+        "  observe_defaults:\n    probes: [wallet_state]",
+        "  observe_defaults:\n    action: NotAllowed\n    probes: [wallet_state]",
+    );
+    assert!(ReproductionSpec::parse_str(&unknown_field).is_err());
+}

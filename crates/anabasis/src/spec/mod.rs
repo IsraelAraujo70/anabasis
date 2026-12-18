@@ -1,0 +1,137 @@
+//! Reproduction YAML and `formal:` specification schema, loader, and validator.
+//!
+//! All field names are English-only with `#[serde(deny_unknown_fields)]`.
+//! See `docs/v2-contract.md` (Sections 4 and 5) for the full contract.
+
+mod conditions;
+mod formal;
+mod steps;
+mod validate;
+mod validate_steps;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::chaos::ChaosProviderConfig;
+
+pub const MAX_CONCURRENT_REQUESTS: usize = 10;
+pub const MAX_BODY_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_BASE64_DECODED_BYTES: usize = 1024 * 1024;
+pub const MAX_REGEX_LEN: usize = 200;
+pub const MAX_SLEEP_S: u64 = 70;
+pub const MAX_WAIT_TIMEOUT_S: u64 = 1200;
+pub const MAX_REDIS_DELETE_KEYS: usize = 20;
+pub const MAX_HMAC_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_FORMAL_HIDDEN: u32 = 64;
+pub const MAX_FORMAL_LIMIT: usize = 1_000_000;
+pub const DEFAULT_EXEC_TIMEOUT_S: u64 = 180;
+pub const MAX_EXEC_TIMEOUT_S: u64 = 1_800;
+pub const DEFAULT_EXEC_PROBE_TIMEOUT_S: u64 = 30;
+pub const MAX_EXEC_PROBE_TIMEOUT_S: u64 = 300;
+
+pub use crate::env_guard::ORIGIN_IP_HEADERS;
+
+pub use conditions::{
+    Condition, ExtractSave, IntegritySave, Occurrences, Operator, SaveSpec, SriAlgorithm,
+};
+pub use formal::{
+    DynamodbReadAction, FormalMode, FormalProbe, FormalSpec, ObserveDefaults, ObserveSpec,
+};
+pub(crate) use formal::{deep_merge_state_value, is_projection_descriptor};
+pub use steps::{
+    BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
+    DynamodbAction, DynamodbStep, ExecExpect, ExecJsonSource, ExecStep, HmacAlgorithm, HmacSpec,
+    HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
+    LogStep, MultipartPart, RawExpect, RedisHset, RedisSet, RedisStep, RedisWriteStep,
+    ResponseGroup, Role, SleepStep, SqlStep, SqlWriteStep, SqsAction, SqsStep, StatusExpect,
+    StatusOneOf, Step, TotpSpec, WaitUntilStep, default_exec_inherit_env,
+};
+
+pub(super) static VAR_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
+pub(super) static PROVIDER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,63}$").unwrap());
+pub(super) static HEADER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,63}$").unwrap());
+pub(super) static QUEUE_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9-]{1,64}$").unwrap());
+static TAG_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").unwrap());
+
+/// Returns `true` when `tag` matches `^[a-z0-9][a-z0-9_-]{0,63}$`.
+pub fn is_valid_tag(tag: &str) -> bool {
+    TAG_NAME.is_match(tag)
+}
+
+/// Root reproduction specification loaded from a `*.yaml` file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReproductionSpec {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub requires: Requires,
+    #[serde(default)]
+    pub formal: Option<FormalSpec>,
+    pub steps: Vec<Step>,
+}
+
+/// Pre-run setup and environment requirements.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Requires {
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub flags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub providers: Vec<FakeProvider>,
+    #[serde(default)]
+    pub chaos_providers: Vec<ChaosProviderConfig>,
+    #[serde(default)]
+    pub redis: Vec<RedisSeed>,
+    #[serde(default)]
+    pub fixtures: Vec<SqlFixture>,
+    #[serde(default)]
+    pub forge_origin_ip: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FakeProvider {
+    pub name: String,
+    pub script: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_var: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisSeed {
+    pub key: String,
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub ttl_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlFixture {
+    pub name: String,
+    pub sql: String,
+}
