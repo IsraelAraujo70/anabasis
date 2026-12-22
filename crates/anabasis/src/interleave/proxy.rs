@@ -141,6 +141,8 @@ pub(super) struct Conn {
     /// The request did go on without this transaction, which is held all the same.
     aside: bool,
     pub(super) running_since: Instant,
+    /// When its command began to wait in `Parked`.
+    parked_at: Instant,
 }
 
 impl Conn {
@@ -280,6 +282,17 @@ impl State {
             }
         }
         self.moved(k);
+    }
+
+    /// Whether a command of a request that was already answered has been held for longer than `limit`.
+    /// It may be of another request, which then waits for it and never comes back.
+    pub(super) fn left_waiting(&self, limit: Duration) -> bool {
+        let answered = |k: usize| self.burst.as_ref().is_some_and(|b| b.finished[k - 1]);
+        self.conns.values().any(|c| {
+            c.phase == Phase::Parked
+                && c.owner.is_some_and(answered)
+                && c.parked_at.elapsed() > limit
+        })
     }
 
     /// What request `k` does, seen from connection `id`, which has a command that may be its own.
@@ -557,6 +570,7 @@ fn serve(mut client: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             refutable: false,
             aside: false,
             running_since: Instant::now(),
+            parked_at: Instant::now(),
         };
         if state.shutdown {
             close(&conn.sockets);
@@ -820,6 +834,7 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
     conn.presumed = (whose == Whose::Presumed).then_some(conn.arrival);
     conn.refutable &= by_itself && !conn.aside;
     conn.phase = Phase::Parked;
+    conn.parked_at = Instant::now();
     state.last_activity = Some(Instant::now());
     shared.changed.notify_all();
     while !state.shutdown
@@ -1235,5 +1250,20 @@ mod tests {
         std::thread::sleep(NEXT_COMMAND * 2);
         run(&mut cron, &mut database, CHECK, b'I');
         assert_eq!(parked(&proxy.shared.lock()), [Some(1)]);
+    }
+
+    #[test]
+    fn a_command_of_an_answered_request_is_not_held_for_ever() {
+        let (proxy, [(mut client, _db), _]) = service_that_sent(&[]);
+        let burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        client.write_all(&query("SELECT 1")).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        std::thread::sleep(Duration::from_millis(20));
+        let limit = Duration::from_millis(10);
+        assert!(!proxy.shared.lock().left_waiting(limit));
+        burst.finished(1);
+        assert!(proxy.shared.lock().left_waiting(limit));
+        assert!(!proxy.shared.lock().left_waiting(Duration::from_secs(60)));
     }
 }

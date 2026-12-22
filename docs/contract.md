@@ -959,6 +959,12 @@ switches or makes a recorded `order` match less:
   for another service, if the one that went instead is not at the database either.
   A race right after such a pause can be missed.
 
+An `order` says which request goes, not which command. When a request uses two
+connections at once, the one that comes first is up to the service, so a recorded
+`order` may stand for other commands the next time, and a repeat of it may pass
+with the bug still there. For such a request keep `schedules`. Its search may also
+end without control (exit `2`), with the reason.
+
 A part of the service that reaches the database by another address (a replica, a
 Unix socket, a URL built from parts) is not seen at all.
 

@@ -502,6 +502,10 @@ fn a_worker_of_the_service_does_not_take_part() {
 
 /// A cron that sends the same words as a request must not let the request pass unheld: with the bug
 /// the race is found in the same schedule and the same order as without the cron.
+///
+/// `/charge-audited` uses two connections at once, and which one comes first is up to the service. A
+/// search may then end without control, with the reason, but never gives the wrong answer. Its order
+/// is not repeated here, because the same numbers may stand for other commands (Section 4.7).
 #[test]
 fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
     let Some(db) = Db::create() else { return };
@@ -514,26 +518,31 @@ fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
         for boot in ["", "check", "charge", "everything"] {
             let project = Project::new(&db, &format!("FIXED: '0', BOOT: '{boot}'"));
             let what = format!("{path}, boot '{boot}'");
+            let parallel = path == "/charge-audited";
+            let expect = |out: &Outcome, exit: i32, what: &str| {
+                if !(parallel && out.exit == 2 && out.burst()["uncontrolled"].is_string()) {
+                    out.expect(exit, what);
+                }
+            };
             let out = project.run(&race, "{ schedules: 8 }");
-            out.expect(1, &what);
-            assert_eq!(out.burst()["uncontrolled"], Value::Null, "{}", out.log);
+            expect(&out, 1, &what);
             // The boot sends the same words, and the requests are held all the same.
             let held = |out: &Outcome| {
                 let background = out.burst()["background"].to_string();
                 assert!(!background.contains("INTO charges"), "{what}: {}", out.log);
             };
             held(&out);
-            let order = out.order();
-            let again = project.run(&race, &format!("{{ order: {order} }}"));
-            again.expect(1, &format!("{what}, repeated"));
-            // What runs on a second connection may come before or after.
-            if path != "/charge-audited" {
+            if !parallel {
+                assert_eq!(out.burst()["uncontrolled"], Value::Null, "{}", out.log);
+                let order = out.order();
+                let again = project.run(&race, &format!("{{ order: {order} }}"));
+                again.expect(1, &format!("{what}, repeated"));
                 orders.push(order);
             }
 
             project.configure(&format!("FIXED: '1', BOOT: '{boot}'"));
             let fixed = project.run(&race, "{ schedules: 8 }");
-            fixed.expect(0, &format!("{what}, fixed"));
+            expect(&fixed, 0, &format!("{what}, fixed"));
             held(&fixed);
         }
         orders.dedup();

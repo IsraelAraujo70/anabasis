@@ -605,6 +605,9 @@ impl Driver<'_> {
         let Some(burst) = &state.burst else {
             return Ok(());
         };
+        if state.left_waiting(HOLD_LIMIT) {
+            return Err((Cause::Environment, HELD_TOO_LONG.to_string()));
+        }
         for (i, launched) in self.launched_at.iter().enumerate() {
             if let Some(at) = launched
                 && !burst.finished[i]
