@@ -158,7 +158,7 @@ regression.
 2. Tie the model to the service in an action map (below).
 3. Look for differences:
    `{cli} explore --spec {example_tla} --map {example_action_map} --out .anabasis/explore`
-   Read `explore.md`: the bugs, and `gaps`, which says why an action was not covered. For races in
+   Read `explore.md`: the bugs, and why each uncovered action was not covered. For races in
    Postgres add `--interleave 20`: it controls the order of the requests, and starts the services once
    for each order.
 4. Decide who is wrong, the service or the model. Do not loosen the model to make it pass.
@@ -205,7 +205,7 @@ simulated:               # the test does it, in place of a provider, a person or
 
 - Exit codes: `0` as expected, `1` the service or the model is wrong (also a flaky run or a surviving
   mutant), `2` inconclusive, `3` invalid input. `2` is not a pass.
-- A result that did not pass has a `cause`: `product`, `environment`, `spec` or `limit`. Only `product`
+- A `run` that did not pass has a `cause`: `product`, `environment`, `spec` or `limit`. Only `product`
   is a bug in the service. `Flaky` is a failure.
 - A green run covers the actions listed as covered, with the values and orders it tried.
   `inferred_actions` and `simulated_actions` were not seen in the service.

@@ -221,6 +221,7 @@ runs:
           || [ -f "$OUT_DIR/pr-proof.md" ] \
           || [ -f "$OUT_DIR/explore.json" ] \
           || [ -f "$OUT_DIR/explore.md" ] \
+          || [ -f "$OUT_DIR/mutant.json" ] \
           || [ -f "$OUT_DIR/mutant_suite.json" ] \
           || [ -f "$OUT_DIR/mutant_suite.md" ] \
           || [ -f "$OUT_DIR/check.json" ] \

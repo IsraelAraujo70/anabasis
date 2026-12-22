@@ -6,7 +6,7 @@ fail: each failure is a step nobody observed, or a bug. The rest is a smaller
 command line.
 
 `version: 2` in `anabasis.yaml` stays as it is. So do the exit codes and the
-names of the fields in `suite.json`, `check.json` and `explore.json`. What was
+names of the fields in `suite.json`, `mutant_suite.json` and `explore.json`. What was
 added is listed at the end.
 
 Suggested order:
@@ -304,7 +304,7 @@ A folder run repeats what did not pass. In v2, a `setup` step that got a `5xx`, 
 a request that took the service down, and then passed, was `Pass` with a warning.
 It is now `Flaky`, with exit `1`: it is a bug that showed once.
 
-Every result that did not pass has a `cause`: `product`, `environment`, `spec` or
+Every `run` that did not pass has a `cause`: `product`, `environment`, `spec` or
 `limit`. An `environment` cause keeps the old rule. To see what happened, open the
 evidence of the first attempt.
 
@@ -356,9 +356,9 @@ Readers that refuse unknown fields have to accept them.
 
 | File | New |
 |---|---|
-| the output of `run` on a file | `cause`, `phases`, `warning`, `reused_environment`, `interleave` |
+| the output of `run` on a file | `cause`, `phases`, `warning`, `reused_environment`, `interleave`; `inferred_actions` and `simulated_actions` in `formal` |
 | `suite.json` | `cause` and `phases` in each item; `causes`, `phase_totals`; `inferred_actions` and `simulated_actions` for each model |
-| `explore.json` | `forbidden_calls`, `interleave`, `gaps` |
+| `explore.json` | `forbidden_calls`, `interleave`, `gaps`, `simulated_actions` |
 | `pr-proof.json` | `suite.causes`, and `inferred_actions` and `simulated_actions` for each model |
 
 In the Rust library, `setup` is now `init` (`init_project`, `InitOptions`,

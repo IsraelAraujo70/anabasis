@@ -69,7 +69,7 @@ server to `.mcp.json`.
 An action map says who does each action of the model:
 
 ```yaml
-base: specs/withdrawal.yaml    # how to start the service and read its state
+base: specs/withdrawal.yaml    # takes `requires` and `formal` from this spec
 
 calls:                         # the test asks the service
   Open: { POST: "api/withdrawals", body: { amount: 1 }, expect: 201 }
@@ -110,7 +110,7 @@ worktree and one database per run.
 The Action writes the report to the job summary and uploads the replays. Exit
 codes are the same everywhere: `0` as expected, `1` the service or the model is
 wrong, `2` no answer (environment or limit), `3` invalid input. `2` is never a
-pass, and every result that did not pass says whose fault it is (`cause`).
+pass, and every `run` that did not pass says whose fault it is (`cause`).
 
 ## What a green does not prove
 
