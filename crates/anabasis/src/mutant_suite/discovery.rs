@@ -1,4 +1,4 @@
-//! Pre-validation and discovery for `anabasis mutant-suite` (exit 3 before touching
+//! Pre-validation and discovery for `anabasis mutant` with a folder (exit 3 before touching
 //! any slot, lock, or worktree).
 
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ pub fn validate_score_threshold(flag: &str, value: Option<f64>) -> Result<Option
 
 /// Discovers and strictly pre-validates every `*.diff` file in `mutants_dir`
 /// (non-recursive, sorted alphabetically by filename) against `policy` and `repo`.
+/// A path to one patch file is that patch alone.
 ///
 /// Any invalid directory, empty patch set, escaping/broken symlink, or single patch
 /// violating `MutantPolicy` causes the entire suite to be refused (exit `3`) before
@@ -37,11 +38,10 @@ pub fn discover_and_validate_mutants(
             mutants_dir.display()
         )
     })?;
-    if !dir_meta.is_dir() {
-        bail!(
-            "mutants path '{}' is not a directory",
-            mutants_dir.display()
-        );
+    if dir_meta.is_file() {
+        let name = mutants_dir.file_name().unwrap_or(mutants_dir.as_os_str());
+        let patch = mutant::read_and_validate_patch(mutants_dir, repo, policy)?;
+        return Ok(vec![(name.to_string_lossy().into_owned(), patch)]);
     }
     let dir_canon = mutants_dir.canonicalize().with_context(|| {
         format!(
@@ -132,7 +132,7 @@ pub fn discover_and_validate_mutants(
 
     if !errors.is_empty() {
         bail!(
-            "mutant-suite refused ({} patch error(s)):\n  - {}",
+            "mutants refused ({} patch error(s)):\n  - {}",
             errors.len(),
             errors.join("\n  - ")
         );

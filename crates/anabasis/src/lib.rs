@@ -1,7 +1,7 @@
-//! Anabasis v2: declarative black-box verification and TLA+ trace conformance
-//! harness for backend services.
+//! Checks a TLA+ model of a backend, holds the running service to it, and keeps
+//! what breaks as a YAML regression.
 //!
-//! See `docs/v2-contract.md` for the complete specification of `anabasis.yaml`,
+//! See `docs/contract.md` for the complete specification of `anabasis.yaml`,
 //! reproduction YAML specs, `formal:` trace projections, and CLI exit codes.
 
 pub mod aws;
@@ -13,6 +13,7 @@ pub mod containers;
 pub mod env_guard;
 pub mod explore;
 pub mod formal;
+pub mod init;
 pub mod interleave;
 pub mod json_match;
 pub mod lifecycle;
@@ -24,9 +25,9 @@ pub mod pr_proof;
 pub mod provider;
 pub mod redact;
 pub mod redis;
+mod removed;
 pub mod replay;
 pub mod runner;
-pub mod setup;
 pub mod spec;
 pub mod suite;
 pub mod synthesize;

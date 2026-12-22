@@ -5,7 +5,7 @@
 //! 2. `anabasis run` with native `dynamodb` + `sqs` steps and `FormalProbe::Dynamodb` /
 //!    `FormalProbe::Sqs` against a loopback HTTP mock AWS JSON-RPC server wired to
 //!    `WalletLedger.tla` -> `conforms` (exit 0) and `mismatch` (exit 1).
-//! 3. `anabasis suite --list` and `anabasis suite --tag auctions` filtering + exit 3 on no match.
+//! 3. `anabasis run <DIR> --list` and `anabasis run <DIR> --tag auctions` filtering + exit 3 on no match.
 //! 4. `anabasis doctor` returning structured JSON + exit 0 (healthy), exit 1 (unhealthy),
 //!    and exit 3 (invalid config).
 
@@ -618,7 +618,7 @@ steps:
 }
 
 // -----------------------------------------------------------------------------
-// 3. E2E: `anabasis suite --list` and `anabasis suite --tag auctions`
+// 3. E2E: `anabasis run <DIR> --list` and `anabasis run <DIR> --tag auctions`
 // -----------------------------------------------------------------------------
 
 #[test]
@@ -680,7 +680,7 @@ steps:
     // 1. `--list` lists all specs without running them (exit 0).
     let (code, stdout, parsed, stderr) = run_cli(
         &config_path,
-        &["suite", specs_dir.to_str().unwrap(), "--list"],
+        &["run", specs_dir.to_str().unwrap(), "--list"],
         &[],
     );
     assert_eq!(code, 0, "suite --list failed:\n{stdout}\n{stderr}");
@@ -695,7 +695,7 @@ steps:
     let (code, stdout, parsed, stderr) = run_cli(
         &config_path,
         &[
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--tag",
             "auctions",
@@ -713,7 +713,7 @@ steps:
     // 3. `--tag nonexistent` fails with exit 3 before running anything.
     let (code_miss, _, _, stderr_miss) = run_cli(
         &config_path,
-        &["suite", specs_dir.to_str().unwrap(), "--tag", "nonexistent"],
+        &["run", specs_dir.to_str().unwrap(), "--tag", "nonexistent"],
         &[],
     );
     assert_eq!(
@@ -1026,7 +1026,7 @@ steps:
     let (code, stdout, parsed, stderr) = run_cli(
         &config_path,
         &[
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--out",
             out_dir.to_str().unwrap(),

@@ -2,7 +2,7 @@
 //!
 //! Proves:
 //! 1. `examples/python-wallet/specs/` (with `happy-path.yaml` reduced by ~50%) passes
-//!    `anabasis validate` and live `anabasis suite`.
+//!    `anabasis validate` and live `anabasis run <DIR>`.
 //! 2. `anabasis run` resolves `observe_defaults` with nested state overrides and extra probes
 //!    against the live Python wallet service (and detects formal mismatches).
 //! 3. `anabasis synthesize` preserves `formal.observe_defaults`, compacts redundant `probes`/`state`
@@ -164,7 +164,7 @@ fn python_wallet_specs_use_observe_defaults_and_pass_validate_and_suite() {
         cfg_path.to_str().unwrap(),
         "--workdir",
         workdir.to_str().unwrap(),
-        "suite",
+        "run",
         specs_dir.to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),

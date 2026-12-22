@@ -13,9 +13,8 @@
 //!      budget-bounded `unreachable_within_budget` reporting.
 //!    - Redacted atomic `formal.json` output (`write_formal_report`).
 //!    - Structured load/compile errors (`FormalLoadError`).
-//! 2. Local validation against real Moneria TLA+ specs (`CashOut.tla` and
-//!    `CaptureSession.tla`) when present on the developer machine (cleanly skipped
-//!    in CI environments where `/home/israel/moneria-api/formal` is absent).
+//! 2. Two larger models of the same folder, `Shipment.tla` and `UploadLink.tla`: a flow with
+//!    a third party that answers later, and requests that read and write in separate steps.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1552,24 +1551,16 @@ fn load_errors_return_structured_kinds_for_inconclusive_mapping() {
 }
 
 // -----------------------------------------------------------------------------
-// Local validation against real Moneria TLA+ specs (skipped cleanly in CI when
-// `/home/israel/moneria-api/formal` is not present).
+// Larger models: `Shipment.tla` and `UploadLink.tla`.
 // -----------------------------------------------------------------------------
 
-fn moneria_formal_root() -> Option<PathBuf> {
-    let p = PathBuf::from("/home/israel/moneria-api/formal");
-    p.is_dir().then_some(p)
-}
-
 #[test]
-fn real_moneria_cash_out_conforms_mismatch_and_invariant() {
-    let Some(moneria_root) = moneria_formal_root() else {
-        return;
-    };
+fn shipment_conforms_mismatch_and_invariant() {
+    let root = fixtures_root();
     let defaults = FormalDefaults::default();
     let mut base_spec = FormalSpec {
-        spec: "cash-out/CashOut.tla".to_string(),
-        cfg: Some("cash-out/pix.cfg".to_string()),
+        spec: "Shipment.tla".to_string(),
+        cfg: Some("Shipment.cfg".to_string()),
         specification: None,
         init: None,
         next: None,
@@ -1585,25 +1576,25 @@ fn real_moneria_cash_out_conforms_mismatch_and_invariant() {
         observe_defaults: None,
         initial: None,
     };
-    allow_hidden(&mut base_spec, 4, &defaults, &moneria_root);
+    allow_hidden(&mut base_spec, 4, &defaults, &root);
 
     let empty = BTreeMap::new();
-    let vars = BTreeMap::from([("tx".to_string(), "t1".to_string())]);
+    let vars = BTreeMap::from([("order".to_string(), "o1".to_string())]);
 
-    // 1. Conforming Pix cash-out trace: Init -> OpenAndDebit -> (hidden provider+webhook) -> APPROVED.
-    let probes_init = BTreeMap::from([("wallet".to_string(), json!([{ "available": 500 }]))]);
+    // 1. Conforming trace: Init -> PlaceAndTake -> (hidden carrier + notice) -> SHIPPED.
+    let probes_init = BTreeMap::from([("stock".to_string(), json!([{ "available": 500 }]))]);
     let obs_init = project(
         r#"
 state:
   available:
-    from: probe.wallet.0.available
+    from: probe.stock.0.available
     as: int
     divide_by: 100
   status:
-    t1: "NONE"
+    o1: "NONE"
     "...": 0
-  debits:
-    t1: 0
+  taken:
+    o1: 0
     "...": 0
 "#,
         None,
@@ -1614,79 +1605,79 @@ state:
     );
 
     let probes_open = BTreeMap::from([
-        ("wallet".to_string(), json!([{ "available": 300 }])),
+        ("stock".to_string(), json!([{ "available": 300 }])),
         (
-            "tx".to_string(),
-            json!([{ "status": "PROCESSING", "debits": 1 }]),
+            "order".to_string(),
+            json!([{ "status": "PROCESSING", "taken": 1 }]),
         ),
     ]);
     let obs_open = project(
         r#"
-action: OpenAndDebit
-params: ["{{tx}}"]
+action: PlaceAndTake
+params: ["{{order}}"]
 state:
   available:
-    from: probe.wallet.0.available
+    from: probe.stock.0.available
     as: int
     divide_by: 100
   status:
-    t1: { from: probe.tx.0.status }
+    o1: { from: probe.order.0.status }
     "...": 0
-  debits:
-    t1: { from: probe.tx.0.debits, as: int }
+  taken:
+    o1: { from: probe.order.0.taken, as: int }
     "...": 0
 "#,
         None,
         &probes_open,
         &vars,
         Some(1),
-        Some("create pix transfer"),
+        Some("place order"),
     );
 
     let probes_approved = BTreeMap::from([
-        ("wallet".to_string(), json!([{ "available": 300 }])),
-        ("tx".to_string(), json!([{ "status": "APPROVED" }])),
+        ("stock".to_string(), json!([{ "available": 300 }])),
+        ("order".to_string(), json!([{ "status": "SHIPPED" }])),
     ]);
     let obs_approved = project(
         r#"
-action: ConsumeWebhook
+action: ConsumeDelivery
 state:
   available:
-    from: probe.wallet.0.available
+    from: probe.stock.0.available
     as: int
     divide_by: 100
   status:
-    t1: { from: probe.tx.0.status }
+    o1: { from: probe.order.0.status }
     "...": 0
 "#,
         None,
         &probes_approved,
         &vars,
         Some(2),
-        Some("consume provider APPROVED webhook"),
+        Some("consume the delivery notice"),
     );
 
     let ok = check_formal_trace(
         &base_spec,
         &defaults,
-        std::slice::from_ref(&moneria_root),
+        std::slice::from_ref(&root),
         &[obs_init.clone(), obs_open.clone(), obs_approved],
     )
-    .expect("CashOut conforming check");
+    .expect("Shipment conforming check");
     assert_eq!(ok.status, FormalStatus::Conforms, "{}", ok.message);
     assert_eq!(ok.verdict_effect(), VerdictEffect::Pass);
-    assert!(ok.covered_actions.contains(&"OpenAndDebit".to_string()));
-    assert!(ok.covered_actions.contains(&"ConsumeWebhook".to_string()));
+    assert!(ok.covered_actions.contains(&"PlaceAndTake".to_string()));
+    assert!(ok.covered_actions.contains(&"ConsumeDelivery".to_string()));
 
-    // 1b. Suite coverage + minimal witness synthesis on CashOut.tla (1-tx slice for fast BFS).
+    // 1b. Suite coverage + minimal witness synthesis on Shipment.tla (1-order slice for fast BFS).
     let mut cov_spec = base_spec.clone();
-    cov_spec.constants.insert("Txs".into(), json!(["t1"]));
+    cov_spec.constants.insert("Orders".into(), json!(["o1"]));
     let cov = compute_model_coverage(
         &cov_spec,
         &defaults,
-        std::slice::from_ref(&moneria_root),
+        std::slice::from_ref(&root),
         &[SuiteFormalRun {
-            spec_id: "cash-out-pix-approved".to_string(),
+            spec_id: "shipment-delivered".to_string(),
             report: ok,
         }],
         WitnessBudget {
@@ -1695,43 +1686,43 @@ state:
             respect_constraints: true,
         },
     )
-    .expect("CashOut coverage");
+    .expect("Shipment coverage");
     assert!(cov.total_actions >= 15);
     assert!(
         cov.covered_actions
             .iter()
-            .any(|c| c.action == "OpenAndDebit")
+            .any(|c| c.action == "PlaceAndTake")
     );
     assert!(
         cov.uncovered_actions
             .iter()
-            .any(|u| u.action == "ConsumeRefund" && u.status == WitnessStatus::Found),
-        "expected shortest witness for ConsumeRefund on CashOut.tla"
+            .any(|u| u.action == "ConsumeReturn" && u.status == WitnessStatus::Found),
+        "expected shortest witness for ConsumeReturn on Shipment.tla"
     );
 
-    // 2. Illegal transition: wallet credited back while status becomes APPROVED.
+    // 2. Illegal transition: units back in the stock while status becomes SHIPPED.
     let obs_illegal = project(
         r#"
-action: ConsumeWebhook
+action: ConsumeDelivery
 state:
   available: 5
   status:
-    t1: "APPROVED"
+    o1: "SHIPPED"
     "...": 0
 "#,
         None,
         &empty,
         &vars,
         Some(2),
-        Some("illegal credit on APPROVED"),
+        Some("illegal return on SHIPPED"),
     );
     let bad = check_formal_trace(
         &base_spec,
         &defaults,
-        std::slice::from_ref(&moneria_root),
+        std::slice::from_ref(&root),
         &[obs_init, obs_open, obs_illegal],
     )
-    .expect("CashOut mismatch check");
+    .expect("Shipment mismatch check");
     assert_eq!(bad.status, FormalStatus::Mismatch);
     assert_eq!(bad.verdict_effect(), VerdictEffect::Fail);
     assert!(
@@ -1740,20 +1731,22 @@ state:
             .is_some_and(|d| !d.nearest.is_empty())
     );
 
-    // 3. Invariant violation on regression config (DebitInLockedTx = FALSE, InitialBalance = 2):
-    // two concurrent transfers debit after commit -> available = -2 violates AvailableNeverNegative.
+    // 3. Invariant violation on regression config (TakeWithOrder = FALSE, InitialStock = 2):
+    // two concurrent orders take units after commit -> available = -2 violates StockNeverNegative.
     let mut reg_spec = base_spec;
     reg_spec.hidden = Some(0);
     reg_spec.stutter = Some(false);
     reg_spec
         .constants
-        .insert("DebitInLockedTx".into(), json!(false));
-    reg_spec.constants.insert("InitialBalance".into(), json!(2));
-    reg_spec.constants.insert("Txs".into(), json!(["t1", "t2"]));
+        .insert("TakeWithOrder".into(), json!(false));
+    reg_spec.constants.insert("InitialStock".into(), json!(2));
+    reg_spec
+        .constants
+        .insert("Orders".into(), json!(["o1", "o2"]));
 
     let inv_trace = vec![
         project(
-            r#"state: { available: 2, status: { t1: "NONE", t2: "NONE" } }"#,
+            r#"state: { available: 2, status: { o1: "NONE", o2: "NONE" } }"#,
             None,
             &empty,
             &vars,
@@ -1761,49 +1754,49 @@ state:
             Some("initial"),
         ),
         project(
-            r#"action: OpenWithoutDebit
-params: ["t1"]
-state: { available: 2, status: { t1: "PROCESSING", t2: "NONE" } }"#,
+            r#"action: PlaceWithoutTaking
+params: ["o1"]
+state: { available: 2, status: { o1: "PROCESSING", o2: "NONE" } }"#,
             None,
             &empty,
             &vars,
             Some(1),
-            Some("open t1 without debit"),
+            Some("place o1 without taking"),
         ),
         project(
-            r#"action: OpenWithoutDebit
-params: ["t2"]
-state: { available: 2, status: { t1: "PROCESSING", t2: "PROCESSING" } }"#,
+            r#"action: PlaceWithoutTaking
+params: ["o2"]
+state: { available: 2, status: { o1: "PROCESSING", o2: "PROCESSING" } }"#,
             None,
             &empty,
             &vars,
             Some(2),
-            Some("open t2 without debit"),
+            Some("place o2 without taking"),
         ),
         project(
-            r#"action: DebitAfterCommit
-params: ["t1"]
+            r#"action: TakeAfterCommit
+params: ["o1"]
 state: { available: 0 }"#,
             None,
             &empty,
             &vars,
             Some(3),
-            Some("debit t1"),
+            Some("take for o1"),
         ),
         project(
-            r#"action: DebitAfterCommit
-params: ["t2"]
+            r#"action: TakeAfterCommit
+params: ["o2"]
 state: { available: -2 }"#,
             None,
             &empty,
             &vars,
             Some(4),
-            Some("debit t2 overdraft"),
+            Some("take for o2, below zero"),
         ),
     ];
 
-    let inv_rep = check_formal_trace(&reg_spec, &defaults, &[moneria_root], &inv_trace)
-        .expect("CashOut invariant check");
+    let inv_rep = check_formal_trace(&reg_spec, &defaults, &[root], &inv_trace)
+        .expect("Shipment invariant check");
     assert_eq!(inv_rep.status, FormalStatus::Invariant);
     assert_eq!(inv_rep.verdict_effect(), VerdictEffect::Fail);
     assert_eq!(
@@ -1811,19 +1804,17 @@ state: { available: -2 }"#,
             .diagnostics
             .as_ref()
             .and_then(|d| d.invariant_name.as_deref()),
-        Some("AvailableNeverNegative")
+        Some("StockNeverNegative")
     );
 }
 
 #[test]
-fn real_moneria_capture_session_conforms_mismatch_and_invariant() {
-    let Some(moneria_root) = moneria_formal_root() else {
-        return;
-    };
+fn upload_link_conforms_mismatch_and_invariant() {
+    let root = fixtures_root();
     let defaults = FormalDefaults::default();
     let mut base_spec = FormalSpec {
-        spec: "capture-session/CaptureSession.tla".to_string(),
-        cfg: Some("capture-session/session.cfg".to_string()),
+        spec: "UploadLink.tla".to_string(),
+        cfg: Some("UploadLink.cfg".to_string()),
         specification: None,
         init: None,
         next: None,
@@ -1839,7 +1830,7 @@ fn real_moneria_capture_session_conforms_mismatch_and_invariant() {
         observe_defaults: None,
         initial: None,
     };
-    allow_hidden(&mut base_spec, 2, &defaults, &moneria_root);
+    allow_hidden(&mut base_spec, 2, &defaults, &root);
 
     let empty = BTreeMap::new();
     let vars = BTreeMap::new();
@@ -1862,7 +1853,7 @@ state:
 
     let issue_out = json!({
         "status": "CREATED",
-        "capabilities": ["PERSONAL_DOCUMENT", "LIVENESS"]
+        "photos": ["COVER", "BACK"]
     });
     let obs_issue = project(
         r#"
@@ -1870,7 +1861,7 @@ action: Issue
 state:
   status: { from: step.status }
   required:
-    from: step.capabilities
+    from: step.photos
     as: set
   boundTo:
     from: step.deviceId
@@ -1880,7 +1871,7 @@ state:
         &empty,
         &vars,
         Some(1),
-        Some("issue capture session"),
+        Some("issue link"),
     );
 
     let bind_out = json!({ "status": "IN_PROGRESS", "deviceUuid": "device-uuid-alpha" });
@@ -1904,7 +1895,7 @@ state:
 
     let upload_probes = BTreeMap::from([(
         "uploads".to_string(),
-        json!([{ "personal_doc_count": 1, "emitted_completed": 0 }]),
+        json!([{ "cover_count": 1, "emitted_finished": 0 }]),
     )]);
     let obs_upload = project(
         r#"
@@ -1912,19 +1903,19 @@ action: UploadWrite
 state:
   status: "IN_PROGRESS"
   uploads:
-    PERSONAL_DOCUMENT:
-      from: probe.uploads.0.personal_doc_count
+    COVER:
+      from: probe.uploads.0.cover_count
       as: int
     "...": 0
   emitted:
-    from: probe.uploads.0.emitted_completed
+    from: probe.uploads.0.emitted_finished
     as: int
 "#,
         None,
         &upload_probes,
         &vars,
         Some(3),
-        Some("upload personal document"),
+        Some("upload the cover"),
     );
 
     let obs_cancel = project(
@@ -1938,13 +1929,13 @@ state:
         &empty,
         &vars,
         Some(4),
-        Some("cancel open session"),
+        Some("cancel open link"),
     );
 
     let ok = check_formal_trace(
         &base_spec,
         &defaults,
-        std::slice::from_ref(&moneria_root),
+        std::slice::from_ref(&root),
         &[
             obs_init.clone(),
             obs_issue.clone(),
@@ -1953,7 +1944,7 @@ state:
             obs_cancel.clone(),
         ],
     )
-    .expect("CaptureSession conforming check");
+    .expect("UploadLink conforming check");
     assert_eq!(ok.status, FormalStatus::Conforms, "{}", ok.message);
     assert_eq!(ok.verdict_effect(), VerdictEffect::Pass);
     assert!(ok.inferred_actions.contains(&"BindRead".to_string()));
@@ -1961,16 +1952,15 @@ state:
     assert!(ok.covered_actions.contains(&"UploadWrite".to_string()));
     assert!(ok.covered_actions.contains(&"Cancel".to_string()));
 
-    // 1b. Suite coverage + minimal witness synthesis on CaptureSession.tla (1-client slice).
+    // 1b. Suite coverage + minimal witness synthesis on UploadLink.tla (1-device slice).
     let mut cov_spec = base_spec.clone();
-    cov_spec.constants.insert("Clients".into(), json!(["a"]));
-    cov_spec.constants.insert("Parallel".into(), json!(1));
+    cov_spec.constants.insert("Devices".into(), json!(["a"]));
     let cov = compute_model_coverage(
         &cov_spec,
         &defaults,
-        std::slice::from_ref(&moneria_root),
+        std::slice::from_ref(&root),
         &[SuiteFormalRun {
-            spec_id: "capture-session-upload-cancel".to_string(),
+            spec_id: "upload-link-cancel".to_string(),
             report: ok,
         }],
         WitnessBudget {
@@ -1979,16 +1969,16 @@ state:
             respect_constraints: true,
         },
     )
-    .expect("CaptureSession coverage");
+    .expect("UploadLink coverage");
     assert!(cov.total_actions >= 10);
     assert!(
         cov.uncovered_actions
             .iter()
-            .any(|u| u.action == "ExpireWrite" && u.status == WitnessStatus::Found),
-        "expected shortest witness for ExpireWrite on CaptureSession.tla"
+            .any(|u| u.action == "Expire" && u.status == WitnessStatus::Found),
+        "expected shortest witness for Expire on UploadLink.tla"
     );
 
-    // 2. Illegal transition: attempting to reopen a CANCELLED session back to IN_PROGRESS.
+    // 2. Illegal transition: attempting to reopen a CANCELLED link back to IN_PROGRESS.
     let obs_reopen = project(
         r#"
 state:
@@ -2003,19 +1993,17 @@ state:
     let bad = check_formal_trace(
         &base_spec,
         &defaults,
-        std::slice::from_ref(&moneria_root),
+        std::slice::from_ref(&root),
         &[obs_init.clone(), obs_issue.clone(), obs_cancel, obs_reopen],
     )
-    .expect("CaptureSession mismatch check");
+    .expect("UploadLink mismatch check");
     assert_eq!(bad.status, FormalStatus::Mismatch);
     assert_eq!(bad.verdict_effect(), VerdictEffect::Fail);
 
-    // 3. Invariant violation on regression config (TokenBindsOnce = FALSE):
-    // device "a" binds, then device "b" rebinds the same token -> violates TokenBoundOnce.
+    // 3. Invariant violation on regression config (BindsOnce = FALSE):
+    // device "a" binds, then device "b" binds the same link -> violates OneDevicePerLink.
     let mut reg_spec = base_spec;
-    reg_spec
-        .constants
-        .insert("TokenBindsOnce".into(), json!(false));
+    reg_spec.constants.insert("BindsOnce".into(), json!(false));
 
     let bind_b_out = json!({ "status": "IN_PROGRESS", "deviceUuid": "device-uuid-beta" });
     let obs_bind_b = project(
@@ -2033,16 +2021,16 @@ state:
         &empty,
         &vars,
         Some(3),
-        Some("rebind token on device b"),
+        Some("bind device b too"),
     );
 
     let inv_rep = check_formal_trace(
         &reg_spec,
         &defaults,
-        &[moneria_root],
+        &[root],
         &[obs_init, obs_issue, obs_bind, obs_bind_b],
     )
-    .expect("CaptureSession invariant check");
+    .expect("UploadLink invariant check");
     assert_eq!(inv_rep.status, FormalStatus::Invariant);
     assert_eq!(inv_rep.verdict_effect(), VerdictEffect::Fail);
     assert_eq!(
@@ -2050,7 +2038,7 @@ state:
             .diagnostics
             .as_ref()
             .and_then(|d| d.invariant_name.as_deref()),
-        Some("TokenBoundOnce")
+        Some("OneDevicePerLink")
     );
 }
 

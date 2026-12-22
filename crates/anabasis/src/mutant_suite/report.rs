@@ -1,5 +1,5 @@
 //! Report structures, redaction, JSON serialization, and Markdown rendering for
-//! `anabasis mutant-suite`.
+//! `anabasis mutant` with a folder.
 
 use std::path::PathBuf;
 
@@ -127,7 +127,7 @@ impl MutantSuiteItem {
     }
 }
 
-/// Complete redacted output of `anabasis mutant-suite`, written to `mutant_suite.json`
+/// Complete redacted output of `anabasis mutant` with a folder, written to `mutant_suite.json`
 /// and printed to stdout.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MutantSuiteOutput {

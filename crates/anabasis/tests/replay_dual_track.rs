@@ -1000,7 +1000,7 @@ fn dual_track_conforming_trace_with_hidden_and_stutter_steps() {
             }),
             http_step(
                 1,
-                "Open cashout",
+                "Open transfer",
                 "setup",
                 "match",
                 202,
@@ -1229,7 +1229,7 @@ fn dual_track_invariant_violation_links_counterexample_behavior() {
                 ("status".into(), json!({"t1": "PROCESSING", "...": 0})),
             ]),
             step_index: Some(1),
-            step_name: Some("Overdraft cashout".into()),
+            step_name: Some("Overdraft transfer".into()),
             actors: Vec::new(),
         },
     ];
@@ -1248,7 +1248,7 @@ fn dual_track_invariant_violation_links_counterexample_behavior() {
         "mutant-1",
         &[http_step(
             1,
-            "Overdraft cashout",
+            "Overdraft transfer",
             "proof",
             "match",
             200,
@@ -1294,7 +1294,7 @@ fn dual_track_invariant_violation_links_counterexample_behavior() {
         md.contains("Violated invariant: `AvailableNeverNegative`"),
         "{md}"
     );
-    assert!(md.contains("step 1 (Overdraft cashout)"), "{md}");
+    assert!(md.contains("step 1 (Overdraft transfer)"), "{md}");
 }
 
 #[test]

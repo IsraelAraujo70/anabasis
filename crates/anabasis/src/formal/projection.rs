@@ -9,7 +9,7 @@ use crate::json_match;
 use crate::spec::{Actor, BurstAction, ObserveDefaults, ObserveSpec, is_projection_descriptor};
 
 // -----------------------------------------------------------------------------
-// State projection engine (Section 5.2 of docs/v2-contract.md)
+// State projection engine (Section 5.2 of docs/contract.md)
 // -----------------------------------------------------------------------------
 
 /// Observed runtime inputs fed into [`project_observation`].

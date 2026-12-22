@@ -387,7 +387,7 @@ fn a_race_fails_both_attempts_of_a_suite() {
     let project = Project::new(&db, "FIXED: '0'");
     std::fs::create_dir(project.dir.path().join("specs")).unwrap();
     project.write("specs/race.yaml", &CHARGE.spec("{ schedules: 8 }"));
-    let out = project.anabasis(&["suite", "specs"]);
+    let out = project.anabasis(&["run", "specs"]);
     out.expect(1, "suite with a race");
     let item = &out.items()[0];
     assert_eq!(item["status"], "Fail", "{}", out.log);
@@ -760,7 +760,7 @@ steps:
         for (name, spec) in names {
             project.write(name, spec);
         }
-        let out = project.anabasis(&["suite", "specs"]);
+        let out = project.anabasis(&["run", "specs"]);
         out.expect(0, "suite");
         assert_eq!(out.json["passed"], 3, "{}", out.log);
         assert_eq!(project.starts_with_proxy(), starts, "{}", out.log);

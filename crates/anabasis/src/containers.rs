@@ -939,7 +939,7 @@ version: 2
 compose:
   file: docker-compose.test.yml
   services: [localstack]
-  project_prefix: insiderxl
+  project_prefix: shop
 "#;
         let cfg_compose = ProjectConfig::parse_str(yaml_compose).unwrap();
         assert!(cfg_compose.services.is_empty());
@@ -1014,11 +1014,11 @@ slots:
         let compose = ComposeConfig {
             file: "docker-compose.test.yml".to_string(),
             services: vec!["localstack".to_string(), "redis".to_string()],
-            project_prefix: Some("insiderxl".to_string()),
+            project_prefix: Some("shop".to_string()),
             down_volumes: true,
         };
         let project = build_compose_project_name(&compose, 3, "run-abc123");
-        assert_eq!(project, "insiderxl-s3-run-abc123");
+        assert_eq!(project, "shop-s3-run-abc123");
 
         let file = Path::new("/tmp/docker-compose.test.yml");
         let up = build_compose_up_args(&compose, file, &project);
@@ -1029,7 +1029,7 @@ slots:
                 "-f",
                 "/tmp/docker-compose.test.yml",
                 "-p",
-                "insiderxl-s3-run-abc123",
+                "shop-s3-run-abc123",
                 "up",
                 "-d",
                 "localstack",
@@ -1044,7 +1044,7 @@ slots:
                 "-f",
                 "/tmp/docker-compose.test.yml",
                 "-p",
-                "insiderxl-s3-run-abc123",
+                "shop-s3-run-abc123",
                 "down",
                 "--remove-orphans",
                 "-v"

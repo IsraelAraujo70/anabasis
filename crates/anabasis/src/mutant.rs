@@ -559,6 +559,7 @@ pub fn run_mutant(
     sha_ref: Option<&str>,
     patch: ValidatedPatch,
     spec_dir: Option<&Path>,
+    out_dir: Option<&Path>,
 ) -> Result<MutantOutput> {
     if workbench.repo.is_none() {
         bail!("'anabasis mutant' requires Level 2 configuration with 'repo' (or --repo)");
@@ -572,11 +573,19 @@ pub fn run_mutant(
     let (_mutant_lock, lock_name) = workbench.lock_mutant(&sha, &patch.hash)?;
     workbench.cleanup_mutant_leftovers(&lock_name)?;
 
-    // Lesson U3: exclusive evidence directory created after acquiring the mutant lock.
-    let evidence_dir = create_unique_dir(
-        &workbench.evidence_root(),
-        &format!("mutant-{}-{}", utc_timestamp(), spec.id),
-    )?;
+    // Lesson U3: exclusive evidence directory created after acquiring the mutant lock, unless
+    // the caller chose one.
+    let evidence_dir = match out_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create output dir {}", dir.display()))?;
+            dir.to_path_buf()
+        }
+        None => create_unique_dir(
+            &workbench.evidence_root(),
+            &format!("mutant-{}-{}", utc_timestamp(), spec.id),
+        )?,
+    };
 
     let t_res = Instant::now();
     let reservations = workbench.reserve_slots(&[sha.as_str()])?;

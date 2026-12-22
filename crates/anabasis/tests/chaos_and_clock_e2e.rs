@@ -198,15 +198,15 @@ services:
   app:
     url: http://127.0.0.1:{}
 chaos_providers:
-  - name: pix-gw
-    env_var: PIX_GATEWAY_URL
+  - name: payment-gw
+    env_var: PAYMENT_GATEWAY_URL
     routes:
       - method: POST
-        path: /v1/pix/transfers
+        path: /v1/transfers
         status: 201
         body:
           providerStatus: ACCEPTED
-          channel: pix
+          channel: card
 "#,
             app.port
         ),
@@ -223,9 +223,9 @@ source: fatia-11-e2e
 steps:
   - type: http
     name: send payout directly to chaos provider
-    provider: pix-gw
+    provider: payment-gw
     method: POST
-    path: /v1/pix/transfers
+    path: /v1/transfers
     headers:
       authorization: "Bearer verify-secret-token"
     body:
@@ -235,10 +235,10 @@ steps:
       status: 201
       body:
         - { path: providerStatus, equals: ACCEPTED }
-        - { path: channel, equals: pix }
+        - { path: channel, equals: card }
   - type: chaos
     name: inspect recorded calls and save txId
-    provider: pix-gw
+    provider: payment-gw
     action: inspect
     expect:
       - { path: count, equals: 1 }

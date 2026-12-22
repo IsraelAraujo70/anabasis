@@ -639,7 +639,7 @@ fn how_to_migrate(old: &Yaml) -> String {
         }
     }
     text.push_str(
-        "\nformal.hidden_actions is now 'internal'. See section 5.4 of docs/v2-contract.md.",
+        "\nformal.hidden_actions is now 'internal'. See section 5.4 of docs/contract.md.",
     );
     text
 }

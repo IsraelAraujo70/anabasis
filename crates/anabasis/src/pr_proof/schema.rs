@@ -53,7 +53,7 @@ pub struct PrProofOptions {
     pub no_formal_regression: bool,
 }
 
-/// Overall verdict of a Proof-Carrying PR Bundle.
+/// Overall verdict of a pull request bundle.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrProofStatus {
@@ -352,7 +352,7 @@ pub struct ReplayLink {
     pub md_path: Option<String>,
 }
 
-/// Signed, tamper-evident Proof-Carrying PR Bundle written to `pr-proof.json`.
+/// Pull request bundle written to `pr-proof.json`: reports and their hashes, not signed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PrProofBundle {
     pub format_version: u32,

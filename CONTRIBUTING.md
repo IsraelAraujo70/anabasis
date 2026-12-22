@@ -2,7 +2,7 @@
 
 Thanks for looking. `anabasis` is useful only if its verdicts and evidence can
 be trusted, so changes must stay aligned with
-[`docs/v2-contract.md`](docs/v2-contract.md): strict `deny_unknown_fields`
+[`docs/contract.md`](docs/contract.md): strict `deny_unknown_fields`
 parsing, single-exit secret redaction, deterministic exit codes, loopback-only
 isolation, and in-process TLA+ conformance via `anabasis-everystate`.
 
@@ -52,7 +52,7 @@ node npm/scripts/versions.mjs
 # python-wallet example suite
 cargo build --locked -p anabasis
 ./target/debug/anabasis --config examples/python-wallet/anabasis.yaml validate examples/python-wallet/specs
-./target/debug/anabasis --config examples/python-wallet/anabasis.yaml suite examples/python-wallet/specs --out .anabasis/out
+./target/debug/anabasis --config examples/python-wallet/anabasis.yaml run examples/python-wallet/specs --out .anabasis/out
 ```
 
 To run the live Postgres + Redis integration suite against local services:
@@ -70,7 +70,9 @@ cargo test --locked --test live_pg_redis -- --nocapture
   offline `replay.html` / `replay.md` artifacts.
 - Keep contract guarantees tested end to end; never weaken an existing test or
   contract invariant to make a change pass.
-- Update [`docs/v2-contract.md`](docs/v2-contract.md) and [`README.md`](README.md)
+- The commands of the README quickstart and the snippets of the migration guide
+  run in `crates/anabasis/tests/docs.rs`.
+- Update [`docs/contract.md`](docs/contract.md) and [`README.md`](README.md)
   in the same pull request when changing CLI flags, config/spec schemas, or
   contracted output formats.
 

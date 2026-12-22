@@ -522,7 +522,7 @@ mod tests {
             "abc/{\"a\":{\"b\":1}}"
         );
         assert!(interpolate_json(&json!({"k": ["{{ id }}"]}), &vars).is_err());
-        assert!(is_valid_var_name("acquirer_1"));
+        assert!(is_valid_var_name("provider_1"));
         assert!(!is_valid_var_name("bad-name"));
         assert!(!is_valid_var_name(" leading"));
         assert_eq!(strip_vars("prefix:{{id}}:{{other}}"), "prefix:v:v");

@@ -78,28 +78,28 @@ impl Drop for EchoCallbackServer {
 #[test]
 fn normal_route_and_drop_cleanup_leave_zero_open_ports() {
     let cfg = ChaosProviderConfig {
-        name: "pix-gw".into(),
-        env_var: Some("PIX_GATEWAY_URL".into()),
+        name: "payment-gw".into(),
+        env_var: Some("PAYMENT_GATEWAY_URL".into()),
         port: None,
         routes: vec![ChaosRoute {
             method: Some(HttpMethod::Post),
             path: "/v1/transfers/*".into(),
             status: 201,
             headers: BTreeMap::from([("x-gw".into(), "chaos".into())]),
-            body: Some(json!({ "ok": true, "provider": "pix-gw" })),
+            body: Some(json!({ "ok": true, "provider": "payment-gw" })),
             body_text: None,
         }],
     };
 
     let running = start_chaos_providers(&[cfg], &EnvGuardConfig::default(), Ok, None).unwrap();
     let handles = running.handles();
-    let gw = &handles["pix-gw"];
+    let gw = &handles["payment-gw"];
     let port = gw.port();
     assert!(port > 0);
     assert_eq!(
         running
             .env_vars()
-            .get("PIX_GATEWAY_URL")
+            .get("PAYMENT_GATEWAY_URL")
             .map(String::as_str),
         Some(gw.url())
     );

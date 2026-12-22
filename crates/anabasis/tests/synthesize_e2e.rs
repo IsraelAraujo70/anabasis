@@ -3,7 +3,7 @@
 //!    `anabasis synthesize --spec examples/python-wallet/WalletLedger.tla --map <map> --mode action --target-action Refund --out <tmp.yaml>`
 //!    followed by `anabasis run <tmp.yaml>` against the real Python server,
 //!    proving exit `0` (`Pass`), `formal.status == "conforms"`, and `Refund` covered.
-//! 2. Closed-loop `suite` -> `suite.json` -> `anabasis synthesize --mode suite-uncovered`
+//! 2. Closed-loop `run <DIR>` -> `suite.json` -> `anabasis synthesize --mode suite-uncovered`
 //!    -> `anabasis run` covering the previously uncovered `Refund` action.
 //! 3. Counterexample mode via CLI on both a violable model (`status: "synthesized"`)
 //!    and a safe model (`status: "no_counterexample"`, exit `0`).

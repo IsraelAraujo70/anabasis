@@ -1,6 +1,6 @@
-//! End-to-end integration tests for Slice 13 (`anabasis mutant-suite`):
+//! End-to-end integration tests for Slice 13 (`anabasis mutant` with a folder):
 //! 1. Real git repo + real loopback HTTP wallet server + `WalletLedger.tla` with
-//!    4 real mutant patches in the same `--mutants` directory:
+//!    4 real mutant patches in the same `--mutant` directory:
 //!    - `01-breaks-http-only.diff` -> `KilledByConcreteOnly`
 //!    - `02-breaks-tla-only.diff`  -> `KilledByFormalOnly`
 //!    - `03-breaks-both.diff`      -> `KilledByBoth`
@@ -465,9 +465,9 @@ fn e2e_mutant_suite_classifies_four_mutants_and_enforces_formal_score_gates() {
     let (code, _, json_out, stderr) = run_cli(
         &h.cfg_path,
         &[
-            "mutant-suite",
+            "mutant",
             h.spec_path.to_str().unwrap(),
-            "--mutants",
+            "--mutant",
             h.mutants_dir.to_str().unwrap(),
             "--sha",
             &h.sha,
@@ -613,9 +613,9 @@ fn e2e_mutant_suite_classifies_four_mutants_and_enforces_formal_score_gates() {
     let (code, _, json_fail, stderr) = run_cli(
         &h.cfg_path,
         &[
-            "mutant-suite",
+            "mutant",
             h.spec_path.to_str().unwrap(),
-            "--mutants",
+            "--mutant",
             h.mutants_dir.to_str().unwrap(),
             "--sha",
             &h.sha,
@@ -648,9 +648,9 @@ fn e2e_mutant_suite_prevalidation_refusal_clean_failure_and_budget_expiry() {
     let (code, _, _, stderr) = run_cli(
         &h.cfg_path,
         &[
-            "mutant-suite",
+            "mutant",
             h.spec_path.to_str().unwrap(),
-            "--mutants",
+            "--mutant",
             h.mutants_dir.to_str().unwrap(),
             "--min-formal-score",
             "105",
@@ -678,9 +678,9 @@ diff --git a/package.json b/package.json
     let (code, _, _, stderr) = run_cli(
         &h.cfg_path,
         &[
-            "mutant-suite",
+            "mutant",
             h.spec_path.to_str().unwrap(),
-            "--mutants",
+            "--mutant",
             bad_dir.to_str().unwrap(),
         ],
     );
@@ -714,9 +714,9 @@ steps:
     let (code, _, json_clean, stderr) = run_cli(
         &h.cfg_path,
         &[
-            "mutant-suite",
+            "mutant",
             failing_clean_spec.to_str().unwrap(),
-            "--mutants",
+            "--mutant",
             h.mutants_dir.to_str().unwrap(),
             "--sha",
             &h.sha,
@@ -735,9 +735,9 @@ steps:
     let (code, _, json_budget, stderr) = run_cli(
         &h.cfg_path,
         &[
-            "mutant-suite",
+            "mutant",
             h.spec_path.to_str().unwrap(),
-            "--mutants",
+            "--mutant",
             h.mutants_dir.to_str().unwrap(),
             "--sha",
             &h.sha,
@@ -752,4 +752,52 @@ steps:
     assert_eq!(json_budget["verdict"], "Inconclusive");
     assert_eq!(json_budget["evaluated_mutants"], 0);
     assert_eq!(json_budget["not_run"], 4);
+}
+
+/// One spec and one patch give the verdict; a folder on either side gives the scores.
+#[test]
+fn e2e_mutant_takes_a_file_or_a_folder_on_either_side() {
+    let h = setup_wallet_harness(25400);
+    let patch = h.mutants_dir.join("03-breaks-both.diff");
+    let (spec, patch) = (h.spec_path.to_str().unwrap(), patch.to_str().unwrap());
+
+    // One and one, with `--out`: verdict, card and replay in that folder.
+    let out = h.root.join("out-one");
+    let (code, _, json, stderr) = run_cli(
+        &h.cfg_path,
+        &[
+            "mutant",
+            spec,
+            "--mutant",
+            patch,
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(json["verdict"], "Kills");
+    for file in ["mutant.json", "card.md", "replay.html"] {
+        assert!(out.join(file).is_file(), "{file}");
+    }
+
+    // A score needs a folder.
+    let (code, _, _, stderr) = run_cli(
+        &h.cfg_path,
+        &["mutant", spec, "--mutant", patch, "--min-score", "50"],
+    );
+    assert_eq!(code, 3, "{stderr}");
+    assert!(stderr.contains("need a folder"), "{stderr}");
+
+    // A folder of specs and one patch.
+    let specs = h.root.join("only-spec");
+    std::fs::create_dir(&specs).unwrap();
+    std::fs::copy(&h.spec_path, specs.join("spec.yaml")).unwrap();
+    let (code, _, json, stderr) = run_cli(
+        &h.cfg_path,
+        &["mutant", specs.to_str().unwrap(), "--mutant", patch],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(json["total_mutants"], 1);
+    assert_eq!(json["combined_score_pct"], 100.0);
+    assert_eq!(json["mutants"][0]["name"], "03-breaks-both.diff");
 }

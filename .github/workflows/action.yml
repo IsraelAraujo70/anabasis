@@ -58,17 +58,17 @@ jobs:
           node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!r.valid || r.specs.length !== 2 || r.formal_models.length !== 2) process.exit(1);' "$REPORT"
 
       - id: suite
-        name: Action suite on examples/python-wallet
+        name: Action run on the specs folder of examples/python-wallet
         uses: ./
         with:
-          command: suite
+          command: run
           working-directory: examples/python-wallet
           target: specs
           package: ${{ steps.pack.outputs.package }}
           upload-replays: 'true'
           artifact-name: python-wallet-suite-replays
 
-      - name: Assert suite outputs and generated reports
+      - name: Assert the outputs and reports of the folder
         env:
           EXIT_CODE: ${{ steps.suite.outputs.exit-code }}
           OUTCOME: ${{ steps.suite.outputs.outcome }}
@@ -85,6 +85,24 @@ jobs:
             if (s.total !== 2 || s.passed !== 2 || s.failed !== 0) process.exit(1);
             if (!Array.isArray(s.formal_coverage) || s.formal_coverage.length !== 1) process.exit(1);
           ' "$OUT_DIR/suite.json"
+
+      - id: removed
+        name: Action refuses a command removed in v3
+        continue-on-error: true
+        uses: ./
+        with:
+          command: suite
+          working-directory: examples/python-wallet
+          target: specs
+          package: ${{ steps.pack.outputs.package }}
+
+      - name: Assert the refusal
+        env:
+          EXIT_CODE: ${{ steps.removed.outputs.exit-code }}
+          OUTCOME: ${{ steps.removed.outputs.outcome }}
+        run: |
+          [ "$EXIT_CODE" = "3" ] || { echo "expected exit-code 3, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "invalid" ] || { echo "expected outcome invalid, got $OUTCOME" >&2; exit 1; }
 
       - id: single_run
         name: Action run on examples/python-wallet/specs/happy-path.yaml (tests replay upload)

@@ -1,20 +1,21 @@
 # anabasis
 
-Declarative, language-agnostic black-box verification, model-guided concurrency
-fuzzing, and TLA+ trace conformance harness for backend services. Run data-only
-YAML reproduction specs (`init`, `setup`, `validate`, `run`, `pair`, `mutant`,
-`mutant-suite`, `suite`, `synthesize`, `explore`, `pr-proof`, `replay`, `doctor`,
-`down`, `mcp`), inject HTTP chaos faults and virtual clock steps, verify
-observed runtime state against TLA+ specs in-process (no JVM), score formal
-mutation kills, compile tamper-evident SHA-256 PR proof bundles, and inspect
-self-contained dual-track HTML/Markdown replays.
+Check a TLA+ model of your backend, hold the running service to it, and keep what
+breaks as a YAML regression.
+
+A TLA+ model lists what your backend may do, in any order. `anabasis check` walks
+every state of the model. `anabasis explore` walks the model against the running
+service, with concurrent requests and calls the model forbids, and writes each
+difference as a small YAML spec. `anabasis run` repeats those specs as
+regressions, on your machine and in CI. The service can be in any language, and
+the TLA+ checker is inside the binary: there is no Java to install.
 
 ```sh
 npm install -D anabasis
-npx anabasis setup --agents both --mcp   # config + specs + coding-agent skills + .mcp.json
-npx anabasis validate specs/
-npx anabasis suite specs/ --out .anabasis/suite
-npx anabasis pr-proof --suite .anabasis/suite/suite.json --out .anabasis/proof
+npx anabasis init                                # anabasis.yaml, a first spec, a skill for coding agents
+npx anabasis check formal/Model.tla              # is the model right?
+npx anabasis explore --spec formal/Model.tla --map action-map.yaml --out found
+npx anabasis run specs --out report              # every spec of the folder
 ```
 
 This package holds a launcher. The binary comes in the optional dependency
@@ -25,8 +26,8 @@ built into it: a vendored copy of
 [everystate](https://github.com/mattzcarey/everystate) (MIT, copyright (c)
 2026 Matt Carey; see `NOTICE`).
 
-The contract, runnable `examples/python-wallet/` concurrency-race demo, GitHub
-Action, and v1 archive (`v1.2.0` / `legacy/v1`) are in the
+A quickstart you can run, the limits of a green result, the GitHub Action and the
+guide to migrate from v2 are in the
 [repository](https://github.com/IsraelAraujo70/anabasis).
 
 MIT licensed.

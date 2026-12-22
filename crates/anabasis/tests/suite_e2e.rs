@@ -1,4 +1,4 @@
-//! End-to-end CLI integration tests for Slice 6B (`anabasis suite`):
+//! End-to-end CLI integration tests for Slice 6B (`anabasis run <DIR>`):
 //! 1. Level 1 suite with 3 specs (`Pass`, persistent `Fail`, `Flaky`) + `forged_ip: true`
 //!    against a real loopback HTTP server -> exit `1`, `suite.json` + `suite.md`,
 //!    `replays/<fail>.{html,md}` & `replays/<flaky>.{html,md}` copied, `Pass` has no replay,
@@ -303,7 +303,7 @@ steps:
     let (code, stdout, parsed, stderr) = run_cli(
         &cfg_path,
         &[
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--out",
             out_dir.to_str().unwrap(),
@@ -659,7 +659,7 @@ steps:
     let (code, stdout, parsed, stderr) = run_cli(
         &cfg_path,
         &[
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--out",
             out_dir.to_str().unwrap(),
@@ -749,7 +749,7 @@ steps:
     let (code_nf, stdout_nf, parsed_nf, stderr_nf) = run_cli(
         &cfg_path,
         &[
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--no-formal",
             "--out",
@@ -917,7 +917,7 @@ steps:
         &[
             "--slots",
             "2",
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--parallel",
             "2",
@@ -1019,7 +1019,7 @@ steps:
     let (code, stdout, parsed, stderr) = run_cli(
         &cfg_path,
         &[
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--budget-min",
             "0",
@@ -1038,14 +1038,14 @@ steps:
     // 4b. `--parallel 2` on Level 1 refused with exit 3 before running anything
     let (code_p, _, _, stderr_p) = run_cli(
         &cfg_path,
-        &["suite", specs_dir.to_str().unwrap(), "--parallel", "2"],
+        &["run", specs_dir.to_str().unwrap(), "--parallel", "2"],
     );
     assert_eq!(code_p, 3, "stderr:\n{stderr_p}");
     assert!(stderr_p.contains("Level 2"), "{stderr_p}");
 
     // 4c. Adding a `.yml` file refuses the entire suite with exit 3 and 0 HTTP calls
     std::fs::write(specs_dir.join("bad.yml"), "id: nope\n").unwrap();
-    let (code_yml, _, _, stderr_yml) = run_cli(&cfg_path, &["suite", specs_dir.to_str().unwrap()]);
+    let (code_yml, _, _, stderr_yml) = run_cli(&cfg_path, &["run", specs_dir.to_str().unwrap()]);
     assert_eq!(code_yml, 3, "stderr:\n{stderr_yml}");
     assert!(stderr_yml.contains(".yaml"), "{stderr_yml}");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
@@ -1166,7 +1166,7 @@ steps:
     let (code, stdout, parsed, stderr) = run_cli(
         &cfg_path,
         &[
-            "suite",
+            "run",
             specs_dir.to_str().unwrap(),
             "--out",
             out_dir.to_str().unwrap(),

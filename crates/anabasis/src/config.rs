@@ -622,11 +622,11 @@ pub struct LifecycleConfig {
     pub reset: Option<HookSpec>,
     #[serde(default)]
     pub teardown: Option<HookSpec>,
-    /// Keep services (and per-run containers) up between consecutive `suite` specs that ask
+    /// Keep services (and per-run containers) up between consecutive specs of a folder that ask
     /// for exactly the same environment (services, env, flags, providers). Database, Redis,
     /// service logs, and fake providers still go back to clean between specs; process memory
     /// and caches inside the services do not. Off by default. A spec can opt out with
-    /// `requires.fresh_environment: true`. `pair`, `mutant`, and `mutant-suite` never reuse.
+    /// `requires.fresh_environment: true`. `pair` and `mutant` never reuse.
     #[serde(default)]
     pub reuse_environment: bool,
     /// Longest total wait, in seconds, when a transient environment error (port still in
@@ -1568,50 +1568,50 @@ personas:
       token_path: token
 "#;
 
-    const LEVEL2_MONERIA_YAML: &str = r#"
+    const LEVEL2_YAML: &str = r#"
 version: 2
-repo: ../moneria-api
+repo: ../shop
 workdir: .anabasis
 http_delay_ms: 400
 services:
-  public-api:
+  shop-api:
     port: 18080
-    log_file: .verify/logs/public-api.log
-    pid_file: .verify/public-api.pid
+    log_file: .verify/logs/shop-api.log
+    pid_file: .verify/shop-api.pid
     healthcheck: { path: /health, status: 200, timeout_s: 60 }
-  backoffice-api:
+  admin-api:
     port: 18081
-    log_file: .verify/logs/backoffice-api.log
-    pid_file: .verify/backoffice-api.pid
+    log_file: .verify/logs/admin-api.log
+    pid_file: .verify/admin-api.pid
     healthcheck: { path: /health, status: 200, timeout_s: 60 }
 database:
   kind: postgres
   port: 55432
-  database: moneria_verify
-  template: moneria_qa_clean
+  database: shop_verify
+  template: shop_qa_clean
   admin_url: "host=127.0.0.1 port={{database.port}} user=postgres password=postgres dbname=postgres"
   role:
-    name: moneria_qa_repro
-    password: moneria-qa-repro
+    name: shop_qa_repro
+    password: shop-qa-repro
 redis:
   port: 56379
   password: verify
   flush_on_reset: true
 personas:
-  merchantA:
-    service: public-api
+  customerA:
+    service: shop-api
     auth:
       type: http_login
       path: /v1/auth/login
-      credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.lojistaA.email}}", password: "{{fixtures.lojistaA.password}}" }
+      credentials_file: tests/fixtures/accounts.json
+      body: { email: "{{fixtures.customerA.email}}", password: "{{fixtures.customerA.password}}" }
       token_path: accessToken
   admin:
-    service: backoffice-api
+    service: admin-api
     auth:
       type: http_login
       path: /v1/auth/login
-      credentials_file: prisma/seeds/e2e/fixtures.json
+      credentials_file: tests/fixtures/accounts.json
       body: { email: "{{fixtures.admin.email}}", password: "{{fixtures.admin.password}}" }
       token_path: accessToken
 env_guard:
@@ -1619,7 +1619,7 @@ env_guard:
   flag_prefix: VERIFY_
   synthetic_prefixes: [verify-, qa-]
 providers:
-  search_paths: [providers, "verify:.claude/skills/verify"]
+  search_paths: [providers, "verify:tools/verify"]
   port_base: 59993
   max_per_run: 6
 slots:
@@ -1628,23 +1628,23 @@ slots:
   port_offset: { base: 2000, step: 100 }
   ports:
     kafka: 59092
-    kyc: 59981
-    pinbank: 59990
-    fiserv: 59991
-    fiserv_onboarding: 59992
+    identity: 59981
+    payments: 59990
+    shipping: 59991
+    shipping_events: 59992
   env:
     VERIFY_ROOT: "{{worktree}}"
-    COMPOSE_PROJECT_NAME: "moneria-qa-v{{slot}}"
-    VERIFY_PUBLIC_PORT: "{{services.public-api.port}}"
+    COMPOSE_PROJECT_NAME: "shop-qa-v{{slot}}"
+    VERIFY_SHOP_PORT: "{{services.shop-api.port}}"
 lifecycle:
   prepare: "bun install --frozen-lockfile && bunx prisma generate"
-  up: "bash .claude/skills/verify/scripts/up.sh {{services}}"
-  down: "bash .claude/skills/verify/scripts/down.sh"
-  reset: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} rm -s -f -v kafka zookeeper"
-  teardown: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} down -v --remove-orphans"
+  up: "bash tools/verify/scripts/up.sh {{services}}"
+  down: "bash tools/verify/scripts/down.sh"
+  reset: "docker compose -f tools/verify/docker-compose.verify.yml -p shop-qa-v{{slot}} rm -s -f -v kafka zookeeper"
+  teardown: "docker compose -f tools/verify/docker-compose.verify.yml -p shop-qa-v{{slot}} down -v --remove-orphans"
 mutant:
   allow_paths: ["apps/", "libs/"]
-  deny_paths: ["libs/verify-cli/"]
+  deny_paths: ["libs/test-tools/"]
 formal:
   library_paths: ["formal"]
   default_hidden: 0
@@ -1665,8 +1665,8 @@ formal:
     }
 
     #[test]
-    fn parses_level2_moneria_api_config() {
-        let cfg = ProjectConfig::parse_str(LEVEL2_MONERIA_YAML).unwrap();
+    fn parses_level2_config() {
+        let cfg = ProjectConfig::parse_str(LEVEL2_YAML).unwrap();
         assert!(cfg.is_level2());
         assert_eq!(cfg.services.len(), 2);
         assert_eq!(cfg.http_delay_ms, 400);
@@ -1853,8 +1853,8 @@ services:
   api:
     url: http://127.0.0.1:3000
 chaos_providers:
-  - name: pix-gateway
-    env_var: PIX_GATEWAY_URL
+  - name: payment-gateway
+    env_var: PAYMENT_GATEWAY_URL
     routes:
       - method: POST
         path: /v1/transfers/*
@@ -1870,7 +1870,7 @@ clock:
 "#;
         let cfg = ProjectConfig::parse_str(yaml).unwrap();
         assert_eq!(cfg.chaos_providers.len(), 1);
-        assert_eq!(cfg.chaos_providers[0].name, "pix-gateway");
+        assert_eq!(cfg.chaos_providers[0].name, "payment-gateway");
         assert_eq!(cfg.chaos_providers[0].port, None);
         let clock = cfg.clock.as_ref().unwrap();
         assert_eq!(clock.kind, ClockKind::Http);

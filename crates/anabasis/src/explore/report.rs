@@ -129,7 +129,7 @@ pub struct ExploreReport {
 }
 
 impl ExploreReport {
-    /// Exit code per the Anabasis v2 contract:
+    /// Exit code per the contract:
     /// - `1` if one or more real bugs were discovered (`bugs_found > 0`).
     /// - `0` if no bugs were found and at least one iteration passed (`passed_runs > 0`).
     /// - `2` if no iteration passed (all runs were `Inconclusive` / environment errors).

@@ -1,4 +1,4 @@
-//! Parallel worker queue, retry-once classification, and budget enforcement for `anabasis suite`.
+//! Parallel worker queue, retry-once classification, and budget enforcement for `anabasis run <DIR>`.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;

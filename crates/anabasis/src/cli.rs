@@ -1,4 +1,4 @@
-//! Command-line interface for Anabasis v2.
+//! Command-line interface.
 //!
 //! Exit codes (consistent across all subcommands):
 //! - `0`: pass / valid / kills / completed
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::config::{ProjectConfig, PullPolicy};
@@ -19,14 +19,17 @@ use crate::containers;
 use crate::formal::{self, ModelSummary};
 use crate::lifecycle::{RunOnceOptions, Workbench, git};
 use crate::provider;
+use crate::removed;
+use crate::runner::RunResult;
 use crate::spec::ReproductionSpec;
+use crate::suite::{SuiteListOutput, SuiteOutput};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAIL: u8 = 1;
 pub const EXIT_INCONCLUSIVE: u8 = 2;
 pub const EXIT_INVALID_INPUT: u8 = 3;
 
-/// Declarative black-box verification and TLA+ trace conformance harness.
+/// Check a TLA+ model of a backend, hold the running service to it, and keep what breaks as a YAML regression.
 #[derive(Debug, Parser)]
 #[command(name = "anabasis", version, about)]
 pub struct Cli {
@@ -52,39 +55,27 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Create a starter anabasis.yaml and minimal example spec.
+    /// Create anabasis.yaml, a first spec and the coding-agent skill, from what the repository has.
     Init {
-        /// Target directory where anabasis.yaml and specs/health.yaml are created.
+        /// Repository directory.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
-        /// Configuration level: 1 (plug-and-play) or 2 (full worktree/slot isolation).
-        #[arg(long, default_value_t = 1)]
-        level: u8,
-        /// Overwrite existing starter files if present.
-        #[arg(long)]
-        force: bool,
-    },
-
-    /// Auto-detect repository stack and set up anabasis.yaml, specs, agent skills, and optional MCP config.
-    Setup {
-        /// Target repository directory (defaults to current directory).
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-        /// Where to install the Anabasis SKILL.md (auto, agents, claude, both, or none).
-        #[arg(long, value_enum, default_value_t = crate::setup::AgentsTarget::Auto)]
-        agents: crate::setup::AgentsTarget,
-        /// Create or merge the native Anabasis MCP server entry into .mcp.json.
+        /// Where to install the Anabasis SKILL.md.
+        #[arg(long, value_enum, default_value_t = crate::init::AgentsTarget::Auto)]
+        agents: crate::init::AgentsTarget,
+        /// Add the Anabasis MCP server to .mcp.json.
         #[arg(long)]
         mcp: bool,
-        /// Configuration level: 1 (plug-and-play) or 2 (full worktree/slot isolation).
+        /// Configuration level: 1 (a service already running, or one command that starts it) or
+        /// 2 (git worktrees, slots, a database per run).
         #[arg(long, default_value_t = 1)]
         level: u8,
-        /// Overwrite existing config, skills, starter spec, or conflicting .mcp.json entry.
+        /// Overwrite the existing config, skill, starter spec, or a different .mcp.json entry.
         #[arg(long)]
         force: bool,
     },
 
-    /// Validate anabasis.yaml, optional spec file or directory, and referenced TLA+ models.
+    /// Validate anabasis.yaml, a spec or a folder of specs, and their TLA+ models. Starts nothing.
     Validate {
         /// Optional path to a single *.yaml spec file or a suite directory.
         target: Option<PathBuf>,
@@ -93,22 +84,38 @@ pub enum Command {
         no_formal: bool,
     },
 
-    /// Execute a reproduction spec once from clean state.
+    /// Run a reproduction spec, or every spec in a folder, from a clean state.
+    ///
+    /// A file runs once. A folder runs all its *.yaml (not recursive), repeats once what did not
+    /// pass, and writes suite.json and suite.md with the TLA+ action coverage.
     Run {
-        /// Path to the reproduction YAML file.
-        spec: PathBuf,
+        /// A reproduction *.yaml, or a folder of them.
+        #[arg(value_name = "SPEC|DIR")]
+        target: PathBuf,
         /// Git commit/ref to test (Level 2).
         #[arg(long)]
         sha: Option<String>,
-        /// Output directory for evidence and replay files.
+        /// Output directory: evidence and replay of a file, suite.json and suite.md of a folder.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Skip formal TLA+ conformance checking even if the spec declares `formal:`.
+        /// Skip formal TLA+ conformance checking even if a spec declares `formal:`.
         #[arg(long)]
         no_formal: bool,
+        /// Folder only: specs to run at the same time (1..=slots) [default: 1].
+        #[arg(long)]
+        parallel: Option<u8>,
+        /// Folder only: time budget in minutes; no new spec starts after it.
+        #[arg(long)]
+        budget_min: Option<u64>,
+        /// Folder only: run the specs with any of these tags (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Folder only: list the specs (ID, title, tags) without running them.
+        #[arg(long)]
+        list: bool,
     },
 
-    /// Validate a bug reproduction against a before/after commit pair (2x each side).
+    /// Show that a spec fails on the commit with the bug and passes on the fix (2x each).
     Pair {
         /// Path to the reproduction YAML file.
         spec: PathBuf,
@@ -123,87 +130,51 @@ pub enum Command {
         source: Option<String>,
     },
 
-    /// Validate a reproduction against a clean commit and a mutant diff (2x each side).
+    /// Show that a spec, or a folder of them, notices a planted bug: one patch or a folder of them.
+    ///
+    /// One spec and one patch give a verdict (mutant.json). A folder on either side gives the
+    /// mutation scores (mutant_suite.json). Both exit 1 when a mutant survives.
     Mutant {
-        /// Path to the reproduction YAML file.
+        /// A reproduction *.yaml, or a folder of them.
+        #[arg(value_name = "SPEC|DIR")]
         spec: PathBuf,
-        /// Path to unified git diff patch breaking the verified behavior.
-        #[arg(long)]
+        /// A git patch that breaks the behavior, or a folder of *.diff (not recursive).
+        #[arg(long, value_name = "PATCH|DIR")]
         mutant: PathBuf,
         /// Git commit/ref to test (defaults to HEAD).
         #[arg(long)]
         sha: Option<String>,
-    },
-
-    /// Evaluate a directory of mutant diffs (*.diff) against a spec (or spec directory),
-    /// computing concrete, formal (TLA+), and combined mutation scores.
-    MutantSuite {
-        /// Path to a reproduction YAML file or a directory of *.yaml specs.
-        spec: PathBuf,
-        /// Directory containing *.diff mutant patches (non-recursive, sorted alphabetically).
-        #[arg(long)]
-        mutants: PathBuf,
-        /// Git commit/ref to test (defaults to HEAD).
-        #[arg(long)]
-        sha: Option<String>,
-        /// Output directory for mutant_suite.json, mutant_suite.md, and run evidence.
+        /// Output directory for the report and the evidence of each run.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Minimum required formal (TLA+) mutation score percentage (0.0..=100.0).
+        /// Folder only: minimum formal (TLA+) mutation score, in percent (0.0..=100.0).
         #[arg(long, allow_hyphen_values = true)]
         min_formal_score: Option<f64>,
-        /// Minimum required combined mutation score percentage (0.0..=100.0).
+        /// Folder only: minimum combined mutation score, in percent (0.0..=100.0).
         #[arg(long, allow_hyphen_values = true)]
         min_score: Option<f64>,
-        /// Time budget in minutes; no new mutant starts after this deadline.
+        /// Folder only: time budget in minutes; no new mutant starts after it.
         #[arg(long)]
         budget_min: Option<u64>,
     },
 
-    /// Run all reproduction specs (*.yaml, non-recursive) in a directory.
-    Suite {
-        /// Directory containing *.yaml reproduction specs.
-        dir: PathBuf,
-        /// Git commit/ref to test (Level 2).
-        #[arg(long)]
-        sha: Option<String>,
-        /// Number of specs to execute concurrently (1..=slots).
-        #[arg(long, default_value_t = 1)]
-        parallel: u8,
-        /// Time budget in minutes; no new spec starts after this deadline.
-        #[arg(long)]
-        budget_min: Option<u64>,
-        /// Directory for suite.json, suite.md, and failed replays.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Skip formal TLA+ conformance checking across the suite.
-        #[arg(long)]
-        no_formal: bool,
-        /// Filter specs to those matching any of the given tags (repeatable).
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        /// List matching valid specs (ID, title, tags) without running anything.
-        #[arg(long)]
-        list: bool,
-    },
-
-    /// Regenerate replay.html and replay.md from an existing evidence directory.
+    /// Write replay.html and replay.md again from an evidence directory.
     Replay {
         /// Path to an evidence directory containing replay.json.
         evidence_dir: PathBuf,
     },
 
-    /// Stop running services/providers and tear down idle slot infrastructure.
+    /// Stop services and fake providers, and tear down idle slots.
     Down {
         /// Tear down only a specific slot number.
         #[arg(long)]
         slot: Option<u8>,
     },
 
-    /// Diagnose environment health without mutating state (config, git, Docker, ports, services).
+    /// Say what is missing in the environment (config, git, Docker, ports, services). Changes nothing.
     Doctor,
 
-    /// Synthesize runnable reproduction YAML specs from TLA+ counterexamples, witnesses, or suite.json gaps.
+    /// Write specs from the model: a counterexample, the way to an action, or what suite.json did not cover.
     Synthesize {
         /// Path to the TLA+ specification (.tla). Required in counterexample and action modes.
         #[arg(long)]
@@ -237,7 +208,7 @@ pub enum Command {
         concurrent: bool,
     },
 
-    /// Run model-guided concurrency fuzzing against a live API with automatic YAML shrinking.
+    /// Walk the model against the running service, and shrink each difference to a small spec.
     Explore {
         /// Path to the TLA+ specification (.tla).
         #[arg(long)]
@@ -282,7 +253,13 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 
-    /// Compile or verify a tamper-evident Proof-Carrying PR Bundle (pr-proof.json + pr-proof.md).
+    /// Summarize reports for a pull request, with the SHA-256 of each file.
+    ///
+    /// The hashes are not a signature. `--verify` says that the summary and the files it lists have
+    /// not changed since it was built. It does not say who built it, or that the results are true:
+    /// whoever edits a suite.json and builds it again gets VERIFIED.
+    ///
+    /// Frozen: it works as it is, with no further development planned.
     PrProof {
         /// Verify an existing pr-proof.json (or directory containing it) instead of building.
         #[arg(long)]
@@ -308,10 +285,10 @@ pub enum Command {
         /// Explicit commit SHA override.
         #[arg(long)]
         sha: Option<String>,
-        /// Optional PR or bundle title.
+        /// Title of the summary.
         #[arg(long)]
         title: Option<String>,
-        /// Fail the bundle if formal TLA+ coverage regresses relative to --baseline-suite.
+        /// Fail if the TLA+ action coverage regresses relative to --baseline-suite.
         #[arg(long)]
         no_formal_regression: bool,
         /// Output directory for pr-proof.json and pr-proof.md.
@@ -319,8 +296,7 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 
-    /// Model-check a TLA+ spec (or a manifest of specs) on the built-in checker and
-    /// hold each result against what the manifest expects.
+    /// Check a TLA+ model, or a manifest of models with what each must find. Needs no service.
     Check {
         /// A `.tla` model that must hold (omit with `--manifest`).
         spec: Option<PathBuf>,
@@ -369,14 +345,59 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 
-    /// Start the native Model Context Protocol (MCP) JSON-RPC 2.0 server on stdio.
+    /// Serve the daily commands to a coding agent over MCP (stdio).
     Mcp,
+}
+
+/// Commands in the order of the work, for `--help`.
+const COMMAND_GROUPS: &[(&str, &[&str])] = &[
+    ("Model", &["check", "explore", "synthesize"]),
+    (
+        "Reproductions",
+        &["run", "pair", "mutant", "validate", "replay"],
+    ),
+    ("Environment", &["init", "doctor", "down", "mcp"]),
+    (
+        "Frozen (works as it is, no further development planned; so are the `chaos` and `clock` steps)",
+        &["pr-proof"],
+    ),
+];
+
+/// The `clap` command, with `--help` grouped by [`COMMAND_GROUPS`].
+fn command() -> clap::Command {
+    let cmd = Cli::command();
+    let mut groups = String::new();
+    for (title, names) in COMMAND_GROUPS {
+        groups.push_str(&format!("{title}:\n"));
+        for name in *names {
+            let about = cmd
+                .find_subcommand(name)
+                .and_then(clap::Command::get_about)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            groups.push_str(&format!("  {name:<11} {about}\n"));
+        }
+        groups.push('\n');
+    }
+    cmd.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}Options:\n{{options}}\n"
+    ))
 }
 
 /// Entrypoint invoked by `main`. Maps `clap` usage errors to exit code `3` so
 /// they are never confused with `2` (Inconclusive).
 pub fn run_from_env() -> u8 {
-    let cli = match Cli::try_parse() {
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if let Some(message) = removed::command_message(&args) {
+        eprintln!("anabasis: {message}");
+        return EXIT_INVALID_INPUT;
+    }
+    let parsed = command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() => {
             let _ = err.print();
@@ -394,27 +415,90 @@ pub fn run_from_env() -> u8 {
     }
 }
 
+/// What `anabasis run` was asked to do (also the `anabasis_run` MCP tool).
+pub(crate) struct RunRequest<'a> {
+    pub target: &'a Path,
+    pub sha: Option<&'a str>,
+    pub out: Option<&'a Path>,
+    pub no_formal: bool,
+    pub parallel: Option<u8>,
+    pub budget_min: Option<u64>,
+    pub tags: &'a [String],
+    pub list: bool,
+}
+
+/// Answer of [`run_target`]: a file gives one run, a folder gives a suite.
+pub(crate) enum RunReport {
+    Spec(Box<RunResult>),
+    Folder(Box<SuiteOutput>),
+    List(SuiteListOutput),
+}
+
+/// Runs a spec file once, or every spec of a folder.
+pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<RunReport> {
+    if req.target.is_dir() {
+        if req.list {
+            return crate::suite::list_suite_specs(workbench, req.target, req.tags)
+                .map(RunReport::List);
+        }
+        let output = crate::suite::run_suite(
+            workbench,
+            req.target,
+            crate::suite::SuiteOptions {
+                sha: req.sha,
+                parallel: req.parallel.unwrap_or(1),
+                budget_min: req.budget_min,
+                budget_override: None,
+                out_dir: req.out,
+                skip_formal: req.no_formal,
+                tags: req.tags,
+            },
+        )?;
+        return Ok(RunReport::Folder(Box::new(output)));
+    }
+
+    if req.parallel.is_some() || req.budget_min.is_some() || !req.tags.is_empty() || req.list {
+        bail!(
+            "'parallel', 'budget-min', 'tag' and 'list' need a folder of specs, and '{}' is not a folder",
+            req.target.display()
+        );
+    }
+    if let Some(sha_ref) = req.sha
+        && workbench.repo.is_none()
+    {
+        bail!(
+            "'anabasis run --sha {sha_ref}' requires Level 2 configuration with 'repo' (or --repo)"
+        );
+    }
+    let spec = ReproductionSpec::load(req.target)?;
+    spec.validate_against_config(&workbench.config)?;
+    let result = workbench.run_once(
+        &spec,
+        RunOnceOptions {
+            sha: req.sha,
+            out_dir: req.out,
+            spec_dir: Some(spec_parent_dir(req.target)),
+            skip_formal: req.no_formal,
+            ..RunOnceOptions::default()
+        },
+    )?;
+    Ok(RunReport::Spec(Box::new(result)))
+}
+
 /// Dispatches a parsed CLI command.
 pub fn dispatch(cli: Cli) -> Result<u8> {
     if let Some(0) = cli.slots {
         bail!("--slots must be at least 1");
     }
     match cli.command {
-        Command::Init { dir, level, force } => {
-            let summary = init_project(&dir, level, force)?;
-            let rendered = serde_json::to_string_pretty(&summary)
-                .context("failed to serialize init summary JSON")?;
-            println!("{rendered}");
-            Ok(EXIT_OK)
-        }
-        Command::Setup {
+        Command::Init {
             dir,
             agents,
             mcp,
             level,
             force,
         } => {
-            let summary = crate::setup::setup_project(&crate::setup::SetupOptions {
+            let summary = crate::init::init_project(&crate::init::InitOptions {
                 dir,
                 agents,
                 mcp,
@@ -422,7 +506,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 force,
             })?;
             let rendered = serde_json::to_string_pretty(&summary)
-                .context("failed to serialize setup summary JSON")?;
+                .context("failed to serialize init summary JSON")?;
             println!("{rendered}");
             Ok(EXIT_OK)
         }
@@ -439,39 +523,49 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             Ok(EXIT_OK)
         }
         Command::Run {
-            spec: spec_path,
+            target,
             sha,
             out,
             no_formal,
+            parallel,
+            budget_min,
+            tags,
+            list,
         } => {
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
-
-            if let Some(sha_ref) = &sha
-                && workbench.repo.is_none()
-            {
-                bail!(
-                    "'anabasis run --sha {sha_ref}' requires Level 2 configuration with 'repo' (or --repo)"
-                );
-            }
-
-            let spec = ReproductionSpec::load(&spec_path)?;
-            spec.validate_against_config(&workbench.config)?;
-            let spec_dir = spec_parent_dir(&spec_path);
-
-            let result = workbench.run_once(
-                &spec,
-                RunOnceOptions {
+            let report = run_target(
+                &workbench,
+                &RunRequest {
+                    target: &target,
                     sha: sha.as_deref(),
-                    out_dir: out.as_deref(),
-                    spec_dir: Some(spec_dir),
-                    skip_formal: no_formal,
-                    ..RunOnceOptions::default()
+                    out: out.as_deref(),
+                    no_formal,
+                    parallel,
+                    budget_min,
+                    tags: &tags,
+                    list,
                 },
             )?;
-            let rendered = serde_json::to_string_pretty(&result)
-                .context("failed to serialize run result JSON")?;
-            println!("{rendered}");
-            Ok(result.outcome.exit_code())
+            match report {
+                RunReport::Spec(result) => {
+                    let rendered = serde_json::to_string_pretty(&result)
+                        .context("failed to serialize run result JSON")?;
+                    println!("{rendered}");
+                    Ok(result.outcome.exit_code())
+                }
+                RunReport::Folder(output) => {
+                    eprint!("{}", output.render_markdown());
+                    println!("{}", crate::suite::serialize_redacted_json(&output)?);
+                    Ok(output.exit_code())
+                }
+                RunReport::List(listed) => {
+                    eprint!("{}", listed.render_table());
+                    let rendered = serde_json::to_string_pretty(&listed)
+                        .context("failed to serialize spec list JSON")?;
+                    println!("{rendered}");
+                    Ok(EXIT_OK)
+                }
+            }
         }
         Command::Pair {
             spec: spec_path,
@@ -505,10 +599,38 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         }
         Command::Mutant {
             spec: spec_path,
-            mutant: patch_path,
+            mutant: mutant_path,
             sha,
+            out,
+            min_formal_score,
+            min_score,
+            budget_min,
         } => {
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+            if spec_path.is_dir() || mutant_path.is_dir() {
+                let output = crate::mutant_suite::run_mutant_suite(
+                    &workbench,
+                    &spec_path,
+                    &mutant_path,
+                    crate::mutant_suite::MutantSuiteOptions {
+                        sha: sha.as_deref(),
+                        out_dir: out.as_deref(),
+                        min_score,
+                        min_formal_score,
+                        budget_min,
+                        budget_override: None,
+                    },
+                )?;
+                eprint!("{}", output.render_markdown());
+                println!("{}", crate::mutant_suite::serialize_redacted_json(&output)?);
+                return Ok(output.exit_code());
+            }
+
+            if min_formal_score.is_some() || min_score.is_some() || budget_min.is_some() {
+                bail!(
+                    "--min-score, --min-formal-score and --budget-min need a folder of patches or of specs"
+                );
+            }
             let repo = workbench.repo.clone().ok_or_else(|| {
                 anyhow::anyhow!(
                     "'anabasis mutant' requires Level 2 configuration with 'repo' (or --repo)"
@@ -519,18 +641,18 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             spec.validate_against_config(&workbench.config)?;
             // Strict patch validation runs BEFORE touching any slot or worktree (exit 3 on refusal).
             let validated_patch = crate::mutant::read_and_validate_patch(
-                &patch_path,
+                &mutant_path,
                 &repo,
                 &workbench.config.mutant,
             )?;
-            let spec_dir = spec_parent_dir(&spec_path);
 
             let output = crate::mutant::run_mutant(
                 &workbench,
                 &spec,
                 sha.as_deref(),
                 validated_patch,
-                Some(spec_dir),
+                Some(spec_parent_dir(&spec_path)),
+                out.as_deref(),
             )?;
             let card = crate::mutant::render_card(&spec, &output);
             eprint!("{card}");
@@ -538,76 +660,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 .context("failed to serialize mutant result JSON")?;
             println!("{rendered}");
             Ok(output.verdict.exit_code())
-        }
-        Command::MutantSuite {
-            spec: spec_path,
-            mutants: mutants_dir,
-            sha,
-            out,
-            min_formal_score,
-            min_score,
-            budget_min,
-        } => {
-            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
-            let output = crate::mutant_suite::run_mutant_suite(
-                &workbench,
-                &spec_path,
-                &mutants_dir,
-                crate::mutant_suite::MutantSuiteOptions {
-                    sha: sha.as_deref(),
-                    out_dir: out.as_deref(),
-                    min_score,
-                    min_formal_score,
-                    budget_min,
-                    budget_override: None,
-                },
-            )?;
-            let md = output.render_markdown();
-            eprint!("{md}");
-            let rendered = crate::mutant_suite::serialize_redacted_json(&output)?;
-            println!("{rendered}");
-            Ok(output.exit_code())
-        }
-        Command::Suite {
-            dir,
-            sha,
-            parallel,
-            budget_min,
-            out,
-            no_formal,
-            tags,
-            list,
-        } => {
-            if parallel == 0 {
-                bail!("--parallel must be at least 1");
-            }
-            let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
-            if list {
-                let listed = crate::suite::list_suite_specs(&workbench, &dir, &tags)?;
-                eprint!("{}", listed.render_table());
-                let rendered = serde_json::to_string_pretty(&listed)
-                    .context("failed to serialize suite list JSON")?;
-                println!("{rendered}");
-                return Ok(EXIT_OK);
-            }
-            let output = crate::suite::run_suite(
-                &workbench,
-                &dir,
-                crate::suite::SuiteOptions {
-                    sha: sha.as_deref(),
-                    parallel,
-                    budget_min,
-                    budget_override: None,
-                    out_dir: out.as_deref(),
-                    skip_formal: no_formal,
-                    tags: &tags,
-                },
-            )?;
-            let md = output.render_markdown();
-            eprint!("{md}");
-            let rendered = crate::suite::serialize_redacted_json(&output)?;
-            println!("{rendered}");
-            Ok(output.exit_code())
         }
         Command::Replay { evidence_dir } => {
             let outputs = crate::replay::regenerate_replay(&evidence_dir)?;
@@ -932,15 +984,6 @@ pub(crate) fn spec_parent_dir(spec_path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// JSON summary emitted by `anabasis init`.
-#[derive(Debug, Clone, Serialize)]
-pub struct InitSummary {
-    pub dir: PathBuf,
-    pub level: u8,
-    pub config: PathBuf,
-    pub example_spec: PathBuf,
-}
-
 /// Per-spec summary included in `anabasis validate` output.
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidatedSpecSummary {
@@ -990,160 +1033,6 @@ pub struct ValidateSummary {
     pub formal_models: Vec<ValidatedFormalSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_subdirs: Vec<PathBuf>,
-}
-
-const STARTER_CONFIG_LEVEL1: &str = r#"version: 2
-
-services:
-  api:
-    url: http://127.0.0.1:3000
-    healthcheck:
-      path: /health
-      status: 200
-      timeout_s: 30
-
-# Optional: let Anabasis start and stop a local process instead of `url`:
-#   api:
-#     start: "python3 server.py"
-#     port: 3000
-#     healthcheck:
-#       path: /health
-#       status: 200
-#       timeout_s: 30
-#
-# Optional: Postgres, Redis, reset command, personas, and TLA+ defaults:
-# database:
-#   kind: postgres
-#   url: postgres://app:app@127.0.0.1:5432/app_test
-#
-# redis:
-#   url: redis://127.0.0.1:6379
-#
-# reset: "psql $DATABASE_URL -c 'TRUNCATE items RESTART IDENTITY CASCADE'"
-#
-# formal:
-#   library_paths: ["formal"]
-#   default_hidden: 0
-"#;
-
-const STARTER_CONFIG_LEVEL2: &str = r#"version: 2
-
-repo: .
-workdir: .anabasis
-
-services:
-  api:
-    port: 18080
-    log_file: .anabasis/logs/api.log
-    pid_file: .anabasis/api.pid
-    healthcheck:
-      path: /health
-      status: 200
-      timeout_s: 60
-
-database:
-  kind: postgres
-  port: 55432
-  database: app_verify
-  template: app_verify_clean
-  admin_url: "host=127.0.0.1 port={{database.port}} user=postgres password=postgres dbname=postgres connect_timeout=5"
-  role:
-    name: app_verify_repro
-    password: verify-repro-password
-
-redis:
-  port: 56379
-  flush_on_reset: true
-
-env_guard:
-  dead_proxy: http://127.0.0.1:9
-  synthetic_prefixes: [qa-, verify-, test-]
-
-slots:
-  default: 2
-  max: 4
-  port_offset:
-    base: 2000
-    step: 100
-  env:
-    ANABASIS_WORKTREE: "{{worktree}}"
-    API_PORT: "{{services.api.port}}"
-    PG_PORT: "{{database.port}}"
-    REDIS_PORT: "{{redis.port}}"
-
-lifecycle:
-  prepare: "echo 'TODO: install dependencies in {{worktree}}'"
-  up: "echo 'TODO: start {{services}} using {{env_file}}'"
-  down: "echo 'TODO: stop services for slot {{slot}}'"
-  teardown: "echo 'TODO: remove slot {{slot}} containers and volumes'"
-
-mutant:
-  allow_paths: ["src/"]
-
-formal:
-  library_paths: ["formal"]
-  default_hidden: 0
-  default_stutter: true
-  default_limit: 100000
-"#;
-
-const STARTER_HEALTH_SPEC: &str = r#"id: health-check
-title: Service responds 200 on GET /health
-source: starter
-requires:
-  services: [api]
-steps:
-  - type: http
-    name: check-health
-    service: api
-    method: GET
-    path: /health
-    expect:
-      status: 200
-"#;
-
-/// Creates starter `anabasis.yaml` (Level 1 or 2) and `specs/health.yaml`.
-/// Refuses to overwrite existing files unless `force` is `true`.
-pub fn init_project(dir: &Path, level: u8, force: bool) -> Result<InitSummary> {
-    let config_yaml = match level {
-        1 => STARTER_CONFIG_LEVEL1,
-        2 => STARTER_CONFIG_LEVEL2,
-        other => bail!("--level must be 1 or 2, got {other}"),
-    };
-
-    let config_path = dir.join("anabasis.yaml");
-    let specs_dir = dir.join("specs");
-    let example_spec = specs_dir.join("health.yaml");
-
-    if !force {
-        let mut existing = Vec::new();
-        if std::fs::symlink_metadata(&config_path).is_ok() {
-            existing.push(config_path.display().to_string());
-        }
-        if std::fs::symlink_metadata(&example_spec).is_ok() {
-            existing.push(example_spec.display().to_string());
-        }
-        if !existing.is_empty() {
-            bail!(
-                "refusing to overwrite existing file(s): {} (pass --force to overwrite)",
-                existing.join(", ")
-            );
-        }
-    }
-
-    std::fs::create_dir_all(&specs_dir)
-        .with_context(|| format!("failed to create directory {}", specs_dir.display()))?;
-    std::fs::write(&config_path, config_yaml)
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
-    std::fs::write(&example_spec, STARTER_HEALTH_SPEC)
-        .with_context(|| format!("failed to write {}", example_spec.display()))?;
-
-    Ok(InitSummary {
-        dir: dir.to_path_buf(),
-        level,
-        config: config_path,
-        example_spec,
-    })
 }
 
 /// Validates `anabasis.yaml`, optional spec file or suite directory, and (unless
@@ -1602,22 +1491,41 @@ fn is_executable_in_path(bin: &str, base_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::init::{AgentsTarget, InitOptions, InitSummary};
+
+    fn init_project(dir: &Path, level: u8, force: bool) -> Result<InitSummary> {
+        crate::init::init_project(&InitOptions {
+            dir: dir.to_path_buf(),
+            level,
+            force,
+            ..InitOptions::default()
+        })
+    }
 
     #[test]
-    fn parses_all_v2_subcommands() {
-        let cli = Cli::try_parse_from([
-            "anabasis", "init", "--dir", "proj", "--level", "2", "--force",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Init {
-                level: 2,
-                force: true,
-                ..
-            }
-        ));
+    fn help_lists_every_command_once() {
+        let mut grouped: Vec<&str> = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        grouped.sort_unstable();
+        let root = Cli::command();
+        let mut commands: Vec<&str> = root
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .collect();
+        commands.sort_unstable();
+        assert_eq!(grouped, commands);
 
+        let help = command().render_help().to_string();
+        for name in commands {
+            let about = root.find_subcommand(name).unwrap().get_about().unwrap();
+            assert!(help.contains(&about.to_string()), "{name}: {help}");
+        }
+    }
+
+    #[test]
+    fn parses_all_subcommands() {
         let cli = Cli::try_parse_from(["anabasis", "validate", "specs/", "--no-formal"]).unwrap();
         assert!(matches!(
             cli.command,
@@ -1683,7 +1591,7 @@ mod tests {
 
         let cli = Cli::try_parse_from([
             "anabasis",
-            "suite",
+            "run",
             "specs/",
             "--parallel",
             "4",
@@ -1698,8 +1606,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::Suite {
-                parallel: 4,
+            Command::Run {
+                parallel: Some(4),
                 budget_min: Some(30),
                 list: true,
                 ref tags,
@@ -1717,14 +1625,14 @@ mod tests {
         assert!(matches!(cli.command, Command::Doctor));
 
         let cli = Cli::try_parse_from([
-            "anabasis", "setup", "--dir", "proj", "--agents", "both", "--mcp", "--level", "2",
+            "anabasis", "init", "--dir", "proj", "--agents", "both", "--mcp", "--level", "2",
             "--force",
         ])
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::Setup {
-                agents: crate::setup::AgentsTarget::Both,
+            Command::Init {
+                agents: AgentsTarget::Both,
                 mcp: true,
                 level: 2,
                 force: true,
@@ -1786,8 +1694,22 @@ mod tests {
         let cli = Cli::try_parse_from(["anabasis", "--slots", "0", "down"]).unwrap();
         assert!(dispatch(cli).is_err());
 
-        let cli = Cli::try_parse_from(["anabasis", "suite", "specs", "--parallel", "0"]).unwrap();
-        assert!(dispatch(cli).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = init_project(tmp.path(), 1, false).unwrap();
+        let config = summary.config_path.to_str().unwrap();
+        let specs = tmp.path().join("specs");
+        let specs = specs.to_str().unwrap();
+        let args = [
+            "anabasis",
+            "--config",
+            config,
+            "run",
+            specs,
+            "--parallel",
+            "0",
+        ];
+        let err = dispatch(Cli::try_parse_from(args).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("--parallel"), "{err:#}");
     }
 
     #[test]
@@ -1796,8 +1718,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let summary = init_project(tmp.path(), level, false).unwrap();
             assert_eq!(summary.level, level);
-            assert!(summary.config.is_file());
-            assert!(summary.example_spec.is_file());
+            assert!(summary.config_path.is_file());
+            assert!(summary.spec_path.is_file());
 
             // Second call without --force must fail and leave files untouched.
             let err = init_project(tmp.path(), level, false).unwrap_err();
@@ -1810,9 +1732,14 @@ mod tests {
             init_project(tmp.path(), level, true).unwrap();
 
             // Generated config + specs directory must validate cleanly.
-            let wb = load_workbench(Some(summary.config.clone()), None, None, None).unwrap();
-            let val = validate_target(&wb, &summary.config, Some(&tmp.path().join("specs")), false)
-                .unwrap();
+            let wb = load_workbench(Some(summary.config_path.clone()), None, None, None).unwrap();
+            let val = validate_target(
+                &wb,
+                &summary.config_path,
+                Some(&tmp.path().join("specs")),
+                false,
+            )
+            .unwrap();
             assert!(val.valid);
             assert_eq!(val.level, level);
             assert_eq!(val.specs.len(), 1);
@@ -1873,15 +1800,16 @@ steps:
         )
         .unwrap();
 
-        let wb = load_workbench(Some(summary.config.clone()), None, None, None).unwrap();
+        let wb = load_workbench(Some(summary.config_path.clone()), None, None, None).unwrap();
 
         // Config-only validate
-        let v_cfg = validate_target(&wb, &summary.config, None, false).unwrap();
+        let v_cfg = validate_target(&wb, &summary.config_path, None, false).unwrap();
         assert!(v_cfg.valid);
         assert!(v_cfg.specs.is_empty());
 
         // Single spec validate with formal compilation
-        let v_one = validate_target(&wb, &summary.config, Some(&formal_spec_path), false).unwrap();
+        let v_one =
+            validate_target(&wb, &summary.config_path, Some(&formal_spec_path), false).unwrap();
         assert_eq!(v_one.specs.len(), 1);
         assert_eq!(v_one.formal_models.len(), 1);
         assert_eq!(v_one.formal_models[0].model.root_name, "Counter");
@@ -1894,22 +1822,36 @@ steps:
         );
 
         // Directory validate checks both specs + formal model
-        let v_dir =
-            validate_target(&wb, &summary.config, Some(&tmp.path().join("specs")), false).unwrap();
+        let v_dir = validate_target(
+            &wb,
+            &summary.config_path,
+            Some(&tmp.path().join("specs")),
+            false,
+        )
+        .unwrap();
         assert_eq!(v_dir.specs.len(), 2);
         assert_eq!(v_dir.formal_models.len(), 1);
 
         // Break the TLA+ model: validate fails when formal enabled, passes with --no-formal.
         std::fs::write(tmp.path().join("Counter.tla"), "NOT VALID TLA+").unwrap();
-        assert!(validate_target(&wb, &summary.config, Some(&formal_spec_path), false).is_err());
-        let v_skip = validate_target(&wb, &summary.config, Some(&formal_spec_path), true).unwrap();
+        assert!(
+            validate_target(&wb, &summary.config_path, Some(&formal_spec_path), false).is_err()
+        );
+        let v_skip =
+            validate_target(&wb, &summary.config_path, Some(&formal_spec_path), true).unwrap();
         assert!(!v_skip.formal_checked);
         assert!(v_skip.formal_models.is_empty());
 
         // Reject .yml file in directory just like suite.
         std::fs::write(tmp.path().join("specs").join("bad.yml"), "id: x\n").unwrap();
         assert!(
-            validate_target(&wb, &summary.config, Some(&tmp.path().join("specs")), true).is_err()
+            validate_target(
+                &wb,
+                &summary.config_path,
+                Some(&tmp.path().join("specs")),
+                true
+            )
+            .is_err()
         );
     }
 }

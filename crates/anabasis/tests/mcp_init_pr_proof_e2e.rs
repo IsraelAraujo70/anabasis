@@ -1,14 +1,14 @@
 //! End-to-end CLI & subprocess tests for Slice 14B:
-//! 1. `anabasis setup` (stack detection, `formal.library_paths`, `--agents auto|both|none`,
+//! 1. `anabasis init` (stack detection, `formal.library_paths`, `--agents auto|both|none`,
 //!    `.gitignore` idempotency, `.mcp.json` safe merge + conflict refusal without `--force`,
 //!    and immediate `anabasis validate` pass).
 //! 2. `anabasis pr-proof` CLI (build + `--verify` intact exit 0, 1-byte tamper exit 1,
 //!    failing/inconclusive exit 1/2, invalid input exit 3).
 //! 3. `anabasis mcp` real child process over stdio JSON-RPC 2.0 (both newline-delimited
 //!    and `Content-Length` framing): `initialize`, `notifications/initialized`, `ping`,
-//!    `tools/list` (all 13 tools + schemas), `tools/call` (`anabasis_setup`,
-//!    `anabasis_validate`, `anabasis_doctor`, `anabasis_pr_proof`), JSON-RPC error codes,
-//!    and clean EOF shutdown.
+//!    `tools/list`, `tools/call` (`anabasis_validate`, `anabasis_run` on a folder and on a
+//!    file), the answer of each removed tool, JSON-RPC error codes, and clean EOF shutdown.
+//! 4. Removed commands: exit 3 and the command to run instead.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -87,11 +87,11 @@ fn write_suite_json(path: &Path, status: SuiteStatus, replay_rel: Option<&str>) 
 }
 
 // =============================================================================
-// 1. `anabasis setup` E2E
+// 1. `anabasis init` E2E
 // =============================================================================
 
 #[test]
-fn cli_setup_both_mcp_stack_detection_merge_and_validate() {
+fn cli_init_both_mcp_stack_detection_merge_and_validate() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let dir_str = dir.to_str().unwrap();
@@ -116,8 +116,8 @@ fn cli_setup_both_mcp_stack_detection_merge_and_validate() {
     .unwrap();
 
     let (code, _stdout, json, stderr) =
-        run_bin(&["setup", "--dir", dir_str, "--agents", "both", "--mcp"]);
-    assert_eq!(code, 0, "setup failed:\nstderr: {stderr}");
+        run_bin(&["init", "--dir", dir_str, "--agents", "both", "--mcp"]);
+    assert_eq!(code, 0, "init failed:\nstderr: {stderr}");
 
     // Verify structured JSON output fields.
     assert_eq!(json["gitignore_updated"], true);
@@ -181,7 +181,7 @@ fn cli_setup_both_mcp_stack_detection_merge_and_validate() {
 
     // Re-running setup without --force must refuse with exit 3.
     let (code_refuse, _, _, err_refuse) =
-        run_bin(&["setup", "--dir", dir_str, "--agents", "both", "--mcp"]);
+        run_bin(&["init", "--dir", dir_str, "--agents", "both", "--mcp"]);
     assert_eq!(
         code_refuse, 3,
         "expected exit 3 without --force, stderr: {err_refuse}"
@@ -190,17 +190,17 @@ fn cli_setup_both_mcp_stack_detection_merge_and_validate() {
 
     // Re-running with --force succeeds and keeps .gitignore idempotent (gitignore_updated = false).
     let (code_force, _, json_force, err_force) = run_bin(&[
-        "setup", "--dir", dir_str, "--agents", "both", "--mcp", "--force",
+        "init", "--dir", dir_str, "--agents", "both", "--mcp", "--force",
     ]);
-    assert_eq!(code_force, 0, "setup --force failed: {err_force}");
+    assert_eq!(code_force, 0, "init --force failed: {err_force}");
     assert_eq!(json_force["gitignore_updated"], false);
 }
 
 #[test]
-fn cli_setup_agents_auto_and_mcp_conflict_refusal() {
+fn cli_init_agents_auto_and_mcp_conflict_refusal() {
     // Case A: clean dir -> installs only in .agents/skills/anabasis/SKILL.md
     let clean = tempfile::tempdir().unwrap();
-    let (c1, _, j1, e1) = run_bin(&["setup", "--dir", clean.path().to_str().unwrap()]);
+    let (c1, _, j1, e1) = run_bin(&["init", "--dir", clean.path().to_str().unwrap()]);
     assert_eq!(c1, 0, "{e1}");
     assert_eq!(j1["skills_written"].as_array().unwrap().len(), 1);
     assert!(
@@ -219,7 +219,7 @@ fn cli_setup_agents_auto_and_mcp_conflict_refusal() {
     // Case B: .claude/ exists and .agents/ does not -> installs only in .claude/
     let claude_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(claude_dir.path().join(".claude")).unwrap();
-    let (c2, _, j2, e2) = run_bin(&["setup", "--dir", claude_dir.path().to_str().unwrap()]);
+    let (c2, _, j2, e2) = run_bin(&["init", "--dir", claude_dir.path().to_str().unwrap()]);
     assert_eq!(c2, 0, "{e2}");
     assert_eq!(j2["skills_written"].as_array().unwrap().len(), 1);
     assert!(
@@ -243,7 +243,7 @@ fn cli_setup_agents_auto_and_mcp_conflict_refusal() {
     )
     .unwrap();
     let (c3, _, _, e3) = run_bin(&[
-        "setup",
+        "init",
         "--dir",
         conflict.path().to_str().unwrap(),
         "--agents",
@@ -255,40 +255,40 @@ fn cli_setup_agents_auto_and_mcp_conflict_refusal() {
 }
 
 #[test]
-fn cli_setup_detects_moneria_insiderxl_and_empty_repo_layouts_without_clobbering_config() {
-    // 1. moneria-api style repo with existing anabasis.yaml: `--agents claude` preserves config
+fn cli_init_detects_nested_and_empty_repo_layouts_without_clobbering_config() {
+    // 1. nested QA repo with existing anabasis.yaml: `--agents claude` preserves config
     //    and writes SKILL.md pointing to real detected paths.
-    let moneria = tempfile::tempdir().unwrap();
-    let mroot = moneria.path();
+    let nested = tempfile::tempdir().unwrap();
+    let mroot = nested.path();
     let existing_cfg = "version: 2\nservices:\n  public-api:\n    url: http://127.0.0.1:18080\n";
     std::fs::write(mroot.join("anabasis.yaml"), existing_cfg).unwrap();
     std::fs::create_dir_all(mroot.join("qa/anabasis/specs")).unwrap();
     std::fs::write(
-        mroot.join("qa/anabasis/specs/formal-cash-out.yaml"),
-        "id: formal-cash-out\ntitle: Cash out\nsteps: []\n",
+        mroot.join("qa/anabasis/specs/formal-refund.yaml"),
+        "id: formal-refund\ntitle: Refund\nsteps: []\n",
     )
     .unwrap();
     std::fs::create_dir_all(mroot.join("qa/anabasis/action-maps")).unwrap();
     std::fs::write(
-        mroot.join("qa/anabasis/action-maps/cash-out.yaml"),
-        "spec: formal/cash-out/CashOut.tla\n",
+        mroot.join("qa/anabasis/action-maps/refund.yaml"),
+        "spec: formal/refund/Refund.tla\n",
     )
     .unwrap();
-    std::fs::create_dir_all(mroot.join("formal/cash-out")).unwrap();
+    std::fs::create_dir_all(mroot.join("formal/refund")).unwrap();
     std::fs::write(
-        mroot.join("formal/cash-out/CashOut.tla"),
-        "---- MODULE CashOut ----\n====\n",
+        mroot.join("formal/refund/Refund.tla"),
+        "---- MODULE Refund ----\n====\n",
     )
     .unwrap();
 
     let (mcode, _, mjson, merr) = run_bin(&[
-        "setup",
+        "init",
         "--dir",
         mroot.to_str().unwrap(),
         "--agents",
         "claude",
     ]);
-    assert_eq!(mcode, 0, "moneria setup failed:\nstderr: {merr}");
+    assert_eq!(mcode, 0, "nested init failed:\nstderr: {merr}");
     assert_eq!(
         std::fs::read_to_string(mroot.join("anabasis.yaml")).unwrap(),
         existing_cfg
@@ -297,7 +297,7 @@ fn cli_setup_detects_moneria_insiderxl_and_empty_repo_layouts_without_clobbering
     assert_eq!(mjson["detected_layout"]["specs_dir"], "qa/anabasis/specs");
     assert_eq!(
         mjson["detected_layout"]["example_spec"],
-        "qa/anabasis/specs/formal-cash-out.yaml"
+        "qa/anabasis/specs/formal-refund.yaml"
     );
     assert_eq!(
         mjson["detected_layout"]["action_maps_dir"],
@@ -305,25 +305,25 @@ fn cli_setup_detects_moneria_insiderxl_and_empty_repo_layouts_without_clobbering
     );
     assert_eq!(
         mjson["detected_layout"]["example_action_map"],
-        "qa/anabasis/action-maps/cash-out.yaml"
+        "qa/anabasis/action-maps/refund.yaml"
     );
     assert_eq!(
         mjson["detected_layout"]["example_tla"],
-        "formal/cash-out/CashOut.tla"
+        "formal/refund/Refund.tla"
     );
 
     let mskill = std::fs::read_to_string(mroot.join(".claude/skills/anabasis/SKILL.md")).unwrap();
     assert!(mskill.starts_with("---\nname: anabasis\n"));
-    assert!(mskill.contains("qa/anabasis/specs/formal-cash-out.yaml"));
-    assert!(mskill.contains("qa/anabasis/action-maps/cash-out.yaml"));
-    assert!(mskill.contains("formal/cash-out/CashOut.tla"));
+    assert!(mskill.contains("qa/anabasis/specs/formal-refund.yaml"));
+    assert!(mskill.contains("qa/anabasis/action-maps/refund.yaml"));
+    assert!(mskill.contains("formal/refund/Refund.tla"));
     assert!(mskill.contains("formal.observe_defaults"));
     assert!(!mskill.contains("action_map.yaml"));
     assert!(!mskill.contains("specs/spec.yaml"));
 
     // Running again without --force refuses to overwrite existing SKILL.md (exit 3).
     let (mcode2, _, _, merr2) = run_bin(&[
-        "setup",
+        "init",
         "--dir",
         mroot.to_str().unwrap(),
         "--agents",
@@ -332,61 +332,56 @@ fn cli_setup_detects_moneria_insiderxl_and_empty_repo_layouts_without_clobbering
     assert_eq!(mcode2, 3, "expected exit 3 on second run: {merr2}");
     assert!(merr2.contains("--force"), "{merr2}");
 
-    // 2. InsiderXL style repo: anabasis/formal + anabasis/action-maps + formal/AuctionProxy.tla.
+    // 2. specs beside the models: repo: anabasis/formal + anabasis/action-maps + formal/OrderPayment.tla.
     let insider = tempfile::tempdir().unwrap();
     let iroot = insider.path();
     std::fs::create_dir_all(iroot.join("anabasis/formal")).unwrap();
     std::fs::write(
-        iroot.join("anabasis/formal/auction-proxy-formal.yaml"),
-        "id: auction-proxy-formal\ntitle: Auction proxy\nsteps: []\n",
+        iroot.join("anabasis/formal/order-payment-formal.yaml"),
+        "id: order-payment-formal\ntitle: Order payment\nsteps: []\n",
     )
     .unwrap();
     std::fs::create_dir_all(iroot.join("anabasis/action-maps")).unwrap();
     std::fs::write(
-        iroot.join("anabasis/action-maps/auction-proxy.yaml"),
-        "spec: formal/AuctionProxy.tla\n",
+        iroot.join("anabasis/action-maps/order-payment.yaml"),
+        "spec: formal/OrderPayment.tla\n",
     )
     .unwrap();
     std::fs::create_dir_all(iroot.join("formal")).unwrap();
     std::fs::write(
-        iroot.join("formal/AuctionProxy.tla"),
-        "---- MODULE AuctionProxy ----\n====\n",
+        iroot.join("formal/OrderPayment.tla"),
+        "---- MODULE OrderPayment ----\n====\n",
     )
     .unwrap();
 
-    let (icode, _, ijson, ierr) = run_bin(&[
-        "setup",
-        "--dir",
-        iroot.to_str().unwrap(),
-        "--agents",
-        "both",
-    ]);
-    assert_eq!(icode, 0, "insiderxl setup failed:\nstderr: {ierr}");
+    let (icode, _, ijson, ierr) =
+        run_bin(&["init", "--dir", iroot.to_str().unwrap(), "--agents", "both"]);
+    assert_eq!(icode, 0, "second init failed:\nstderr: {ierr}");
     assert_eq!(ijson["detected_layout"]["specs_dir"], "anabasis/formal");
     assert_eq!(
         ijson["detected_layout"]["example_spec"],
-        "anabasis/formal/auction-proxy-formal.yaml"
+        "anabasis/formal/order-payment-formal.yaml"
     );
     assert_eq!(
         ijson["detected_layout"]["example_action_map"],
-        "anabasis/action-maps/auction-proxy.yaml"
+        "anabasis/action-maps/order-payment.yaml"
     );
     assert_eq!(
         ijson["detected_layout"]["example_tla"],
-        "formal/AuctionProxy.tla"
+        "formal/OrderPayment.tla"
     );
     let iskill = std::fs::read_to_string(iroot.join(".agents/skills/anabasis/SKILL.md")).unwrap();
-    assert!(iskill.contains("anabasis/formal/auction-proxy-formal.yaml"));
-    assert!(iskill.contains("anabasis/action-maps/auction-proxy.yaml"));
-    assert!(iskill.contains("formal/AuctionProxy.tla"));
+    assert!(iskill.contains("anabasis/formal/order-payment-formal.yaml"));
+    assert!(iskill.contains("anabasis/action-maps/order-payment.yaml"));
+    assert!(iskill.contains("formal/OrderPayment.tla"));
     assert!(!iskill.contains("action_map.yaml"));
     assert!(!iskill.contains("specs/spec.yaml"));
 
     // 3. Empty/new repo: clean defaults.
     let fresh = tempfile::tempdir().unwrap();
     let froot = fresh.path();
-    let (fcode, _, fjson, ferr) = run_bin(&["setup", "--dir", froot.to_str().unwrap()]);
-    assert_eq!(fcode, 0, "fresh setup failed:\nstderr: {ferr}");
+    let (fcode, _, fjson, ferr) = run_bin(&["init", "--dir", froot.to_str().unwrap()]);
+    assert_eq!(fcode, 0, "fresh init failed:\nstderr: {ferr}");
     assert_eq!(fjson["detected_layout"]["specs_dir"], "specs");
     assert_eq!(
         fjson["detected_layout"]["example_spec"],
@@ -546,13 +541,13 @@ fn read_content_length_frame(reader: &mut BufReader<impl Read>) -> Value {
     serde_json::from_slice(&buf).expect("valid JSON in Content-Length body")
 }
 
-/// Spawns a tiny single-request loopback HTTP server on `127.0.0.1:0` responding `200 OK`
-/// to `GET /health` so `anabasis_doctor` can be verified as `healthy: true`.
-fn spawn_one_shot_health_server() -> (u16, thread::JoinHandle<()>) {
+/// Spawns a loopback HTTP server on `127.0.0.1:0` that answers `200 OK` to everything.
+fn spawn_health_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback health server");
     let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf);
             let _ = stream
@@ -560,15 +555,18 @@ fn spawn_one_shot_health_server() -> (u16, thread::JoinHandle<()>) {
             let _ = stream.flush();
         }
     });
-    (port, handle)
+    port
 }
 
 #[test]
-fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
+fn cli_mcp_full_stdio_session_validate_run_removed_tools_and_eof() {
     let tmp = tempfile::tempdir().unwrap();
     let proj_dir = tmp.path().join("sample-repo");
     std::fs::create_dir_all(proj_dir.join("formal")).unwrap();
     std::fs::write(proj_dir.join("package.json"), r#"{"name":"sample"}"#).unwrap();
+    let (icode, _, _, ierr) = run_bin(&["init", "--dir", proj_dir.to_str().unwrap(), "--mcp"]);
+    assert_eq!(icode, 0, "{ierr}");
+    assert!(proj_dir.join(".mcp.json").is_file());
 
     let mut child = Command::new(ANABASIS_BIN)
         .arg("mcp")
@@ -632,7 +630,7 @@ fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
     assert_eq!(ping_resp["id"], 2, "notification should not have replied");
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 3. `tools/list` — verify all 13 tools and schemas.
+    // 3. `tools/list`: the tools of the daily cycle and their schemas.
     writeln!(
         stdin,
         "{}",
@@ -649,7 +647,7 @@ fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
     let list_resp = read_json_line(&mut stdout);
     assert_eq!(list_resp["id"], 3);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert!(tools.len() <= 6);
     let actual_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(actual_names, TOOL_NAMES);
     for tool in tools {
@@ -657,39 +655,43 @@ fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
         assert!(tool["inputSchema"]["properties"].is_object());
     }
 
-    // 4. `tools/call`: `anabasis_setup` on temp repo.
-    writeln!(
-        stdin,
-        "{}",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "anabasis_setup",
-                "arguments": {
-                    "dir": proj_dir.to_str().unwrap(),
-                    "agents": "both",
-                    "mcp": true,
-                    "level": 1
-                }
-            }
-        })
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-
-    let setup_resp = read_json_line(&mut stdout);
-    assert_eq!(setup_resp["id"], 4);
-    assert_eq!(setup_resp["result"]["isError"], false);
-    let setup_payload: Value =
-        serde_json::from_str(setup_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(setup_payload["tool"], "anabasis_setup");
-    assert_eq!(setup_payload["exit_code"], 0);
-    assert!(proj_dir.join("anabasis.yaml").is_file());
-    assert!(proj_dir.join(".agents/skills/anabasis/SKILL.md").is_file());
-    assert!(proj_dir.join(".claude/skills/anabasis/SKILL.md").is_file());
-    assert!(proj_dir.join(".mcp.json").is_file());
+    // 4. Each removed tool is an error that says what to use instead.
+    let removed = [
+        ("anabasis_suite", "`anabasis_run` with the folder in `spec`"),
+        ("anabasis_doctor", "`anabasis doctor`"),
+        ("anabasis_setup", "`anabasis init`"),
+        (
+            "anabasis_mutant",
+            "`anabasis mutant <SPEC> --mutant <PATCH>`",
+        ),
+        (
+            "anabasis_mutant_suite",
+            "`anabasis mutant <SPEC|DIR> --mutant <DIR>`",
+        ),
+        ("anabasis_synthesize", "`anabasis synthesize "),
+        ("anabasis_pr_proof", "`anabasis pr-proof "),
+    ];
+    for (tool, instead) in removed {
+        assert!(!TOOL_NAMES.contains(&tool));
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": tool,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": { "dir": "specs" } }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let resp = read_json_line(&mut stdout);
+        assert_eq!(resp["id"], tool);
+        assert_eq!(resp["error"]["code"], -32602);
+        let message = resp["error"]["message"].as_str().unwrap();
+        assert!(message.contains("removed in v3"), "{message}");
+        assert!(message.contains(instead), "{tool}: {message}");
+    }
 
     // 5. `tools/call`: `anabasis_validate` on the newly set up project.
     let cfg_path = proj_dir.join("anabasis.yaml");
@@ -721,110 +723,68 @@ fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
     assert_eq!(val_payload["result"]["valid"], true);
     assert_eq!(val_payload["result"]["specs"].as_array().unwrap().len(), 1);
 
-    // 6. `tools/call`: `anabasis_doctor` against a real loopback health server -> healthy=true, exit_code=0.
-    let (port, server_handle) = spawn_one_shot_health_server();
-    let healthy_cfg = tmp.path().join("doctor.yaml");
+    // 6. `tools/call`: `anabasis_run` on the folder and on the file, against a live server.
+    //    The second call uses Content-Length framing.
+    let port = spawn_health_server();
+    let live_cfg = proj_dir.join("live.yaml");
     std::fs::write(
-        &healthy_cfg,
+        &live_cfg,
         format!(
             "version: 2\nservices:\n  api:\n    url: http://127.0.0.1:{port}\n    healthcheck:\n      path: /health\n      status: 200\n      timeout_s: 5\n"
         ),
     )
     .unwrap();
-
-    writeln!(
-        stdin,
-        "{}",
+    let run_call = |id: u32, spec: &str, extra: Value| {
+        let mut arguments = json!({
+            "config": live_cfg.to_str().unwrap(),
+            "workdir": tmp.path().join("work").to_str().unwrap(),
+            "spec": proj_dir.join(spec).to_str().unwrap(),
+        });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         json!({
             "jsonrpc": "2.0",
-            "id": 6,
+            "id": id,
             "method": "tools/call",
-            "params": {
-                "name": "anabasis_doctor",
-                "arguments": {
-                    "config": healthy_cfg.to_str().unwrap()
-                }
-            }
+            "params": { "name": "anabasis_run", "arguments": arguments }
         })
-    )
-    .unwrap();
+        .to_string()
+    };
+    let payload = |resp: &Value| -> Value {
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    writeln!(stdin, "{}", run_call(6, "specs", json!({ "parallel": 1 }))).unwrap();
     stdin.flush().unwrap();
+    let folder = read_json_line(&mut stdout);
+    assert_eq!(folder["id"], 6);
+    assert_eq!(folder["result"]["isError"], false, "{folder}");
+    let folder = payload(&folder);
+    assert_eq!(folder["exit_code"], 0);
+    assert_eq!(folder["result"]["total"], 1);
+    assert_eq!(folder["result"]["passed"], 1);
 
-    let doc_resp = read_json_line(&mut stdout);
-    server_handle.join().unwrap();
-    assert_eq!(doc_resp["id"], 6);
-    assert_eq!(doc_resp["result"]["isError"], false);
-    let doc_payload: Value =
-        serde_json::from_str(doc_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(doc_payload["exit_code"], 0);
-    assert_eq!(doc_payload["result"]["healthy"], true);
-
-    // 7. `tools/call`: `anabasis_pr_proof` build + verify over Content-Length framing!
-    let suite_file = tmp.path().join("ev/suite.json");
-    write_suite_json(&suite_file, SuiteStatus::Pass, None);
-    let proof_out = tmp.path().join("mcp-proof");
-
-    let build_msg = json!({
-        "jsonrpc": "2.0",
-        "id": 7,
-        "method": "tools/call",
-        "params": {
-            "name": "anabasis_pr_proof",
-            "arguments": {
-                "suite": suite_file.to_str().unwrap(),
-                "out": proof_out.to_str().unwrap(),
-                "sha": "cafebabe"
-            }
-        }
-    })
-    .to_string();
-    write!(
-        stdin,
-        "Content-Length: {}\r\n\r\n{}",
-        build_msg.len(),
-        build_msg
-    )
-    .unwrap();
+    let msg = run_call(7, "specs/health.yaml", json!({}));
+    write!(stdin, "Content-Length: {}\r\n\r\n{msg}", msg.len()).unwrap();
     stdin.flush().unwrap();
+    let file = read_content_length_frame(&mut stdout);
+    assert_eq!(file["id"], 7);
+    assert_eq!(file["result"]["isError"], false, "{file}");
+    let file = payload(&file);
+    assert_eq!(file["exit_code"], 0);
+    assert_eq!(file["result"]["outcome"], "pass");
 
-    let proof_resp = read_content_length_frame(&mut stdout);
-    assert_eq!(proof_resp["id"], 7);
-    assert_eq!(proof_resp["result"]["isError"], false);
-    let proof_payload: Value =
-        serde_json::from_str(proof_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(proof_payload["exit_code"], 0);
-    assert_eq!(proof_payload["result"]["overall_status"], "verified");
-
-    // Verify via MCP tool call as well
-    writeln!(
-        stdin,
-        "{}",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "anabasis_pr_proof",
-                "arguments": {
-                    "verify": proof_out.join("pr-proof.json").to_str().unwrap()
-                }
-            }
-        })
-    )
-    .unwrap();
+    // 7. What only a folder has is refused on a file, with exit code 3.
+    let msg = run_call(8, "specs/health.yaml", json!({ "tags": ["smoke"] }));
+    writeln!(stdin, "{msg}").unwrap();
     stdin.flush().unwrap();
-
-    let verify_resp = read_json_line(&mut stdout);
-    assert_eq!(verify_resp["id"], 8);
-    assert_eq!(verify_resp["result"]["isError"], false);
-    let verify_payload: Value = serde_json::from_str(
-        verify_resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(verify_payload["exit_code"], 0);
-    assert_eq!(verify_payload["result"]["valid"], true);
+    let refused = read_json_line(&mut stdout);
+    assert_eq!(refused["result"]["isError"], true);
+    let refused = payload(&refused);
+    assert_eq!(refused["exit_code"], 3);
+    assert!(refused["error"].as_str().unwrap().contains("folder"));
 
     // 8. JSON-RPC error handling (-32700, -32601, -32602).
     writeln!(stdin, "not valid json").unwrap();
@@ -858,4 +818,63 @@ fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
         status.success(),
         "anabasis mcp did not exit cleanly on EOF: {status:?}"
     );
+}
+
+// =============================================================================
+// 4. Commands removed in v3
+// =============================================================================
+
+#[test]
+fn cli_removed_commands_exit_3_with_the_command_to_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "setup --dir api --agents both --mcp",
+            "anabasis init --dir api --agents both --mcp",
+        ),
+        (
+            "--config q/anabasis.yaml suite q/specs --parallel 2 --out out",
+            "anabasis --config q/anabasis.yaml run q/specs --parallel 2 --out out",
+        ),
+        (
+            "mutant-suite specs --mutants mutants --min-formal-score 80",
+            "anabasis mutant specs --mutant mutants --min-formal-score 80",
+        ),
+        ("suite --help", "anabasis run --help"),
+    ];
+    for (old, new) in cases {
+        let out = Command::new(ANABASIS_BIN)
+            .args(old.split(' '))
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{old}: {stderr}");
+        assert!(out.stdout.is_empty(), "{old}");
+        assert!(stderr.contains("removed in v3"), "{old}: {stderr}");
+        assert!(stderr.contains(&format!("    {new}\n")), "{old}: {stderr}");
+    }
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn cli_run_refuses_on_a_file_what_only_a_folder_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (code, _, _, stderr) = run_bin(&["init", "--dir", tmp.path().to_str().unwrap()]);
+    assert_eq!(code, 0, "{stderr}");
+    let config = tmp.path().join("anabasis.yaml");
+    let spec = tmp.path().join("specs/health.yaml");
+    for extra in [
+        &["--parallel", "1"][..],
+        &["--budget-min", "5"],
+        &["--tag", "smoke"],
+        &["--list"],
+    ] {
+        let mut args = vec!["--config", config.to_str().unwrap(), "run"];
+        args.push(spec.to_str().unwrap());
+        args.extend(extra);
+        let (code, _, _, stderr) = run_bin(&args);
+        assert_eq!(code, 3, "{extra:?}: {stderr}");
+        assert!(stderr.contains("need a folder of specs"), "{stderr}");
+    }
 }

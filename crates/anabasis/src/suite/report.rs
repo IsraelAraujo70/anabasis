@@ -116,7 +116,7 @@ impl SuiteItem {
     }
 }
 
-/// Complete redacted output of `anabasis suite`, written to `suite.json` and stdout.
+/// Complete redacted output of `anabasis run <DIR>`, written to `suite.json` and stdout.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SuiteOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]

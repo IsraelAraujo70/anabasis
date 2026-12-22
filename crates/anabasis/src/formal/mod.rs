@@ -14,7 +14,7 @@
 //! 3. **Trace conformance checking** ([`check_formal_trace`], [`write_formal_report`]):
 //!    runs `everystate::conform::check_trace` inside a clean per-check arena thread,
 //!    produces a redacted [`FormalReport`] ready for `formal.json`, and computes
-//!    the pure [`VerdictEffect`] for `run`, `pair`, `mutant`, and `suite`.
+//!    the pure [`VerdictEffect`] for `run`, `pair`, and `mutant`.
 //! 4. **Suite model coverage & minimal witnesses** ([`compute_model_coverage`]):
 //!    aggregates TLA+ action coverage across conforming runs and runs a single
 //!    bounded BFS from `Init` to synthesize shortest-path witnesses for every

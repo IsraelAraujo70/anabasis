@@ -13,13 +13,13 @@ version: 2
 repo: ./repo
 workdir: .anabasis
 services:
-  public-api:
+  shop-api:
     port: 18080
     log_file: logs/public.log
     pid_file: pids/public.pid
-  backoffice-api:
+  admin-api:
     port: 18081
-    log_file: logs/backoffice.log
+    log_file: logs/admin.log
 database:
   kind: postgres
   port: 55432
@@ -48,7 +48,7 @@ slots:
     COMMIT_SHA: "{{sha}}"
     ROOT_DIR: "{{worktree}}"
     WORK_DIR: "{{workdir}}"
-    PUBLIC_PORT: "{{services.public-api.port}}"
+    PUBLIC_PORT: "{{services.shop-api.port}}"
     PG_PORT: "{{database.port}}"
     REDIS_PORT: "{{redis.port}}"
     KAFKA_PORT: "{{ports.kafka}}"
@@ -164,8 +164,8 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
 
     let ctx0 = SlotContext::new(&cfg, 0, &sha, workdir.clone(), worktree.clone()).unwrap();
     assert_eq!(ctx0.offset, 0);
-    assert_eq!(ctx0.service_ports["public-api"], 18080);
-    assert_eq!(ctx0.service_ports["backoffice-api"], 18081);
+    assert_eq!(ctx0.service_ports["shop-api"], 18080);
+    assert_eq!(ctx0.service_ports["admin-api"], 18081);
     assert_eq!(ctx0.database_port, Some(55432));
     assert_eq!(ctx0.redis_port, Some(56379));
     assert_eq!(ctx0.provider_port_base, 59993);
@@ -175,8 +175,8 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
     let ctx2 = SlotContext::new(&cfg, 2, &sha, workdir.clone(), worktree.clone()).unwrap();
     // offset = 2000 + 100 * 2 = 2200
     assert_eq!(ctx2.offset, 2200);
-    assert_eq!(ctx2.service_ports["public-api"], 20280);
-    assert_eq!(ctx2.service_ports["backoffice-api"], 20281);
+    assert_eq!(ctx2.service_ports["shop-api"], 20280);
+    assert_eq!(ctx2.service_ports["admin-api"], 20281);
     assert_eq!(ctx2.database_port, Some(57632));
     assert_eq!(ctx2.redis_port, Some(58579));
     assert_eq!(ctx2.provider_port_base, 62193);
