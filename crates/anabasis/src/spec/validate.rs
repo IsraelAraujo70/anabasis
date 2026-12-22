@@ -109,6 +109,9 @@ impl ReproductionSpec {
 
     /// Cross-validates this reproduction against a loaded `ProjectConfig`.
     pub fn validate_against_config(&self, config: &ProjectConfig) -> Result<()> {
+        if let Some(formal) = &self.formal {
+            formal.check_hidden_actions(config.formal.default_hidden)?;
+        }
         if self.requires.providers.len() > config.providers.max_per_run {
             bail!(
                 "reproduction '{}' declares {} providers, exceeding config providers.max_per_run ({})",
@@ -339,6 +342,7 @@ impl ReproductionSpec {
         {
             bail!("formal.hidden must be <= {MAX_FORMAL_HIDDEN}, got {h}");
         }
+        formal.check_hidden_actions(0)?;
         if let Some(limit) = formal.limit
             && (limit == 0 || limit > MAX_FORMAL_LIMIT)
         {
@@ -446,6 +450,9 @@ impl ReproductionSpec {
             validate_observe_defaults(defaults, formal).context("formal.observe_defaults")?;
         }
         if let Some(init_obs) = &formal.initial {
+            if !init_obs.burst.is_empty() {
+                bail!("formal.initial: burst is only supported on http_concurrent steps");
+            }
             validate_observe(init_obs, formal).context("formal.initial")?;
         }
         Ok(())
@@ -480,13 +487,17 @@ pub(super) fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result
     if obs.params.is_some() && obs.action.is_none() {
         bail!("observe.params requires observe.action");
     }
-    if let Some(params) = &obs.params
-        && !matches!(
+    if !obs.burst.is_empty() && obs.action.is_some() {
+        bail!("observe.burst already names the actions; remove observe.action");
+    }
+    let burst_params = obs.burst.iter().map(|b| &b.params);
+    for params in std::iter::once(&obs.params).chain(burst_params).flatten() {
+        if !matches!(
             params,
             serde_json::Value::Array(_) | serde_json::Value::Object(_)
-        )
-    {
-        bail!("observe.params must be an array or an object");
+        ) {
+            bail!("observe.params must be an array or an object");
+        }
     }
     for probe in &obs.probes {
         if !formal.probes.contains_key(probe) {
@@ -495,8 +506,8 @@ pub(super) fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result
     }
     validate_observe_state(&obs.state)?;
     let resolved = obs.resolve_with_defaults(formal.observe_defaults.as_ref());
-    if resolved.action.is_none() && resolved.state.is_empty() {
-        bail!("observe must declare at least action or a non-empty state map");
+    if resolved.action.is_none() && resolved.burst.is_empty() && resolved.state.is_empty() {
+        bail!("observe must declare at least action, burst, or a non-empty state map");
     }
     Ok(())
 }

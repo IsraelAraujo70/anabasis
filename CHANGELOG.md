@@ -9,6 +9,19 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+### Unobserved steps no longer hide bugs
+
+**Changed (breaking)**
+
+- **`formal.hidden` defaults to `0`, and above `0` it requires `formal.hidden_actions`.** The checker used to insert any 4 unobserved steps before each observation, so a transition the model forbids could conform: a refund of a transaction nobody approved passed with an inferred approval. Now only the listed actions may go unobserved. `validate` refuses `hidden` or `default_hidden` above `0` without the list, and names the model does not have (exit `3`).
+  - To migrate, remove `default_hidden` from `anabasis.yaml` and run the specs. For each mismatch, the hint names the action that went unobserved: observe it, list it in `hidden_actions` if it is internal, or fix the bug.
+- **`observe.burst` for `http_concurrent` steps.** It names the action of each request. Any subset of them, in any order, may lead to the observed state, in that step only. `explore` and `synthesize` write it instead of raising `hidden` for the whole trace.
+- **Coverage counts observed steps only.** Inferred actions are listed apart in `inferred_actions` (`formal.json`, `suite.json`, `suite.md`, replay, `pr-proof`) and count as uncovered. Percentages go down, so `pr-proof --baseline-suite` needs a baseline made with this version.
+
+**Added**
+
+- A corpus of planted bugs (`tests/corpus.rs`) with the answer each command has to give, known gaps included.
+
 ## 2.2.2 - 2026-12-18
 
 ### Static Validation for Multi-Statement SQL & `sleep` Step `role`

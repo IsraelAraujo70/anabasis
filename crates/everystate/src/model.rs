@@ -45,6 +45,8 @@ pub struct Model {
     pub vars: Vec<&'static Decl>,
     pub inits: Vec<Pred>,
     pub actions: Vec<Action>,
+    // anabasis: the name of the steps of Next that are not an operator of their own (see `split`).
+    pub next_name: String,
     pub invariants: Vec<Pred>,
     pub implied_inits: Vec<Pred>,
     pub implied_actions: Vec<Pred>,
@@ -722,9 +724,14 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     }
 
     // ---- split Next into actions ----
+    let mut next_name = String::new();
     if let Some((e, ctx, nm)) = b.next_pred.take() {
         let nm = if nm.is_empty() { "Action".to_string() } else { nm };
         b.split(e, &ctx, &nm, None, root_name)?;
+        next_name = match app_parts(e) {
+            Some((an, _, Res::Def(_))) => an.to_string(),
+            _ => nm,
+        };
     }
 
     // ---- properties ----
@@ -819,6 +826,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         vars,
         inits: b.inits,
         actions: b.actions,
+        next_name,
         invariants: b.invariants,
         implied_inits: b.implied_inits,
         implied_actions: b.implied_actions,

@@ -396,7 +396,7 @@ actions:
     .unwrap();
 
     let defaults = FormalDefaults::default();
-    let report = synthesize(&SynthesizeOptions {
+    let options = SynthesizeOptions {
         spec: Some(&tla_path),
         cfg: Some(&cfg_path),
         map: &map_path,
@@ -409,8 +409,8 @@ actions:
         concurrent: false,
         formal_defaults: &defaults,
         search_roots: &[],
-    })
-    .unwrap();
+    };
+    let report = synthesize(&options).unwrap();
 
     assert_eq!(report.status, SynthesizeStatus::Synthesized);
     assert_eq!(report.specs[0].steps, 1);
@@ -426,16 +426,25 @@ actions:
     assert_eq!(conc.expect.status, StatusExpect::Single(200));
     assert_eq!(conc.expect.counts.get(&200), Some(&2));
     let obs = conc.observe.as_ref().expect("merged observe preserved");
-    assert_eq!(obs.action.as_deref(), Some("OpenAndDebit"));
-    assert!(
-        obs.params.is_none(),
-        "distinct params cleared for race order independence"
+    assert!(obs.action.is_none() && obs.params.is_none());
+    let burst: Vec<_> = obs.burst.iter().map(|b| (&*b.action, &b.params)).collect();
+    let (t1, t2) = (
+        Some(serde_json::json!(["t1"])),
+        Some(serde_json::json!(["t2"])),
     );
+    assert_eq!(burst, [("OpenAndDebit", &t1), ("OpenAndDebit", &t2)]);
     assert_eq!(obs.probes, vec!["wallet_state"]);
     let debits_obj = obs.state["debits"].as_object().unwrap();
     assert!(debits_obj.contains_key("t1"));
     assert!(debits_obj.contains_key("t2"));
     assert!(debits_obj.contains_key(everystate::conform::REST_KEY));
+    assert!(!yaml.contains("hidden_actions"), "{yaml}");
+
+    // A template that observes only the action is enough for a burst.
+    let map = std::fs::read_to_string(&map_path).unwrap();
+    let (bare, _) = map.split_once("          probes: [wallet_state]").unwrap();
+    std::fs::write(&map_path, bare).unwrap();
+    synthesize(&options).unwrap();
 }
 
 #[test]

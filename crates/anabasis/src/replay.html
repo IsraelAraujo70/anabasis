@@ -1079,7 +1079,8 @@ function renderFormalPanel() {
       el(
         "span",
         "mono",
-        "actions " + (formal.covered_actions || []).length + "/" + (formal.declared_actions || []).length
+        "actions observed " + (formal.covered_actions || []).length + "/" + (formal.declared_actions || []).length +
+          ((formal.inferred_actions || []).length ? " · inferred " + formal.inferred_actions.length : "")
       )
     );
     banner.append(metaRow);
@@ -1106,8 +1107,12 @@ function renderFormalPanel() {
       cov.append(el("div", "label", "Declared TLA+ actions"));
       const pills = el("div", "tla-cov-pills");
       const coveredSet = new Set(formal.covered_actions || []);
+      const inferredSet = new Set(formal.inferred_actions || []);
       for (const act of formal.declared_actions) {
-        pills.append(el("span", "badge " + (coveredSet.has(act) ? "ok" : "none"), act));
+        const inferred = inferredSet.has(act);
+        pills.append(
+          el("span", "badge " + (coveredSet.has(act) ? "ok" : inferred ? "hidden-kind" : "none"), inferred ? act + " (inferred)" : act)
+        );
       }
       cov.append(pills);
       runBox.append(cov);

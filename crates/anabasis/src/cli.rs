@@ -901,7 +901,7 @@ services:
 #
 # formal:
 #   library_paths: ["formal"]
-#   default_hidden: 4
+#   default_hidden: 0
 "#;
 
 const STARTER_CONFIG_LEVEL2: &str = r#"version: 2
@@ -960,7 +960,7 @@ mutant:
 
 formal:
   library_paths: ["formal"]
-  default_hidden: 4
+  default_hidden: 0
   default_stutter: true
   default_limit: 100000
 "#;

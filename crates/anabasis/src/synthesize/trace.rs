@@ -17,7 +17,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::config::FormalDefaults;
 use crate::formal::{self, FormalLoadError, FormalLoadErrorKind};
-use crate::spec::FormalSpec;
+use crate::spec::{BurstAction, FormalSpec};
 
 use super::action_map::ActionMap;
 use super::emit::{
@@ -44,6 +44,16 @@ pub(crate) struct TraceTransition {
     pub(crate) named_params: BTreeMap<String, Value>,
     pub(crate) prev_state: BTreeMap<String, Value>,
     pub(crate) state: BTreeMap<String, Value>,
+}
+
+impl TraceTransition {
+    /// This transition as one entry of an `observe.burst`.
+    pub(crate) fn burst_action(&self) -> BurstAction {
+        BurstAction {
+            action: self.action.clone(),
+            params: (!self.params.is_empty()).then(|| Value::Array(self.params.clone())),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

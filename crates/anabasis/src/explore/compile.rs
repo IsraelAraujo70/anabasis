@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::spec::{
-    FormalMode, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep, MAX_FORMAL_HIDDEN,
-    ObserveSpec, ReproductionSpec, Role, StatusExpect, StatusOneOf, Step,
+    FormalMode, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep, ObserveSpec,
+    ReproductionSpec, Role, StatusExpect, StatusOneOf, Step,
 };
 use crate::synthesize::{
     ActionMap, TraceTransition, compact_spec_observations, expand_transition_steps,
@@ -37,7 +37,6 @@ pub(crate) fn compile_candidate_trace(
 ) -> Result<CompiledCandidate> {
     let mut steps: Vec<Step> = Vec::new();
     let mut step_counter = 0usize;
-    let mut max_burst_len = 1usize;
 
     let fallback_initial_obs = action_map
         .formal
@@ -91,7 +90,6 @@ pub(crate) fn compile_candidate_trace(
                         );
                     }
                 }
-                max_burst_len = max_burst_len.max(http_steps.len());
                 let concurrent_step = build_concurrent_step(
                     burst_start,
                     step_counter,
@@ -109,8 +107,7 @@ pub(crate) fn compile_candidate_trace(
         bail!("explored trace produced 0 concrete steps");
     }
 
-    let mut formal =
-        build_explore_formal_spec(action_map, trace, out_hint, search_roots, max_burst_len)?;
+    let mut formal = build_explore_formal_spec(action_map, trace, out_hint, search_roots)?;
     if let Some(init_obs) = fallback_initial_obs {
         formal.initial = Some(init_obs);
     }
@@ -217,13 +214,17 @@ fn build_concurrent_step(
         (status, BTreeMap::new())
     };
 
-    // Merge post-burst observations and clear action/params so `everystate::conform`
-    // accepts any valid linearization order or legitimate race winner.
+    // Merge post-burst observations and replace action/params with the burst's actions, so
+    // `everystate::conform` accepts any order of them or legitimate race winner, and nothing else.
     let mut observe = merge_observations(http_steps.iter().filter_map(|h| h.observe.as_ref()))
         .or_else(|| fallback_initial_obs.cloned());
     if let Some(obs) = &mut observe {
         obs.action = None;
         obs.params = None;
+        obs.burst = transitions
+            .iter()
+            .map(TraceTransition::burst_action)
+            .collect();
     }
 
     HttpConcurrentStep {
@@ -247,7 +248,6 @@ fn build_explore_formal_spec(
     trace: &CandidateTrace,
     out_hint: Option<&Path>,
     search_roots: &[PathBuf],
-    max_burst_len: usize,
 ) -> Result<FormalSpec> {
     let tpl = action_map.formal.clone().unwrap_or_default();
 
@@ -257,15 +257,6 @@ fn build_explore_formal_spec(
         .as_deref()
         .map(|p| format_output_formal_path(p, out_hint, search_roots));
 
-    // Ensure `formal.hidden` can linearize every concurrent burst (size k needs >= k - 1 hidden steps).
-    let needed_hidden = max_burst_len.saturating_sub(1) as u32;
-    let hidden = if needed_hidden > 0 {
-        let base = tpl.hidden.unwrap_or(0);
-        Some(base.max(needed_hidden).min(MAX_FORMAL_HIDDEN))
-    } else {
-        tpl.hidden
-    };
-
     Ok(FormalSpec {
         spec,
         cfg,
@@ -274,7 +265,8 @@ fn build_explore_formal_spec(
         next: tpl.next,
         constants: tpl.constants,
         invariants: tpl.invariants,
-        hidden,
+        hidden: tpl.hidden,
+        hidden_actions: tpl.hidden_actions,
         stutter: tpl.stutter,
         limit: tpl.limit,
         constraints: tpl.constraints,

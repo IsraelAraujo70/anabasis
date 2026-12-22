@@ -34,6 +34,7 @@ pub enum FormalLoadErrorKind {
     TlaParseError,
     TlaSemanticError,
     ModelConfigError,
+    HiddenActions,
     InternalError,
 }
 
@@ -325,6 +326,9 @@ pub fn load_model(
     defaults: &FormalDefaults,
     search_roots: &[PathBuf],
 ) -> std::result::Result<LoadedModel, FormalLoadError> {
+    formal
+        .check_hidden_actions(defaults.default_hidden)
+        .map_err(|e| FormalLoadError::new(FormalLoadErrorKind::HiddenActions, e.to_string()))?;
     let resolved = resolve_formal_paths(formal, defaults, search_roots)?;
 
     let mut tla_cfg = match &resolved.cfg_path {
@@ -367,6 +371,31 @@ pub fn load_model(
             resolved.cfg_path.as_deref(),
         )
     })?;
+
+    if formal.hidden_actions.contains(&model.next_name) {
+        return Err(FormalLoadError::new(
+            FormalLoadErrorKind::HiddenActions,
+            format!(
+                "formal.hidden_actions: '{}' stands for every step of the model without a name \
+                 of its own. Move the internal step to an operator, such as \
+                 InternalRead(x) == ..., and list that operator.",
+                model.next_name
+            ),
+        )
+        .with_path(&resolved.spec_path));
+    }
+    let declared = collect_declared_actions(&model);
+    if let Some(unknown) = formal.hidden_actions.iter().find(|a| !declared.contains(a)) {
+        return Err(FormalLoadError::new(
+            FormalLoadErrorKind::HiddenActions,
+            format!(
+                "formal.hidden_actions: '{unknown}' is not an action of {}. Its actions are: {}.",
+                model.root_name,
+                declared.join(", ")
+            ),
+        )
+        .with_path(&resolved.spec_path));
+    }
 
     Ok(LoadedModel {
         spec_path: resolved.spec_path,

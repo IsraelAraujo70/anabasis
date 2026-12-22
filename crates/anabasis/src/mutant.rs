@@ -1416,6 +1416,7 @@ steps:
                         matched: if outcome == Outcome::Pass { 3 } else { 2 },
                         observations: 3,
                         covered_actions: 2,
+                        inferred_actions: 0,
                         total_actions: 5,
                         report_path: PathBuf::from("/ev/sub/formal.json"),
                     }),

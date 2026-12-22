@@ -102,7 +102,12 @@ pub struct ModelCoverageReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cfg_path: Option<String>,
     pub total_actions: usize,
+    /// Actions of an observed step in at least one conforming run.
     pub covered_actions: Vec<CoveredAction>,
+    /// Actions that conforming runs only inferred (see `formal.hidden_actions`). They
+    /// count as uncovered, and are in `uncovered_actions` too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_actions: Vec<CoveredAction>,
     pub uncovered_actions: Vec<UncoveredAction>,
     pub coverage_pct: f64,
     pub budget: WitnessBudget,
@@ -112,12 +117,8 @@ pub struct ModelCoverageReport {
 impl ModelCoverageReport {
     /// Returns a redacted copy safe to write into `suite.json` / `suite.md`.
     pub fn redacted(&self, secrets: &[String]) -> Self {
-        Self {
-            spec_path: redact::text(&self.spec_path, secrets),
-            cfg_path: self.cfg_path.as_deref().map(|p| redact::text(p, secrets)),
-            total_actions: self.total_actions,
-            covered_actions: self
-                .covered_actions
+        let redact_actions = |actions: &[CoveredAction]| {
+            actions
                 .iter()
                 .map(|c| CoveredAction {
                     action: redact::text(&c.action, secrets),
@@ -128,7 +129,14 @@ impl ModelCoverageReport {
                         .map(|id| redact::text(id, secrets))
                         .collect(),
                 })
-                .collect(),
+                .collect()
+        };
+        Self {
+            spec_path: redact::text(&self.spec_path, secrets),
+            cfg_path: self.cfg_path.as_deref().map(|p| redact::text(p, secrets)),
+            total_actions: self.total_actions,
+            covered_actions: redact_actions(&self.covered_actions),
+            inferred_actions: redact_actions(&self.inferred_actions),
             uncovered_actions: self
                 .uncovered_actions
                 .iter()
@@ -170,7 +178,8 @@ pub fn compute_model_coverage_on_model(
     let declared_actions = collect_declared_actions(model);
     let declared_set: BTreeSet<&str> = declared_actions.iter().map(String::as_str).collect();
 
-    let mut counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut observed: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut inferred = observed.clone();
     for run in runs {
         // Only conforming runs contribute to model coverage (Section 5.3).
         if run.report.status != FormalStatus::Conforms {
@@ -180,6 +189,11 @@ pub fn compute_model_coverage_on_model(
             if let Some(action) = &step.action
                 && declared_set.contains(action.as_str())
             {
+                let counts = if step.inferred {
+                    &mut inferred
+                } else {
+                    &mut observed
+                };
                 let entry = counts.entry(action.clone()).or_default();
                 entry.0 += 1;
                 entry.1.insert(run.spec_id.clone());
@@ -187,19 +201,24 @@ pub fn compute_model_coverage_on_model(
         }
     }
 
-    let mut covered_actions = Vec::new();
-    let mut uncovered_names = BTreeSet::new();
-    for action in &declared_actions {
-        if let Some((executions, spec_ids)) = counts.remove(action) {
-            covered_actions.push(CoveredAction {
-                action: action.clone(),
+    let uncovered_names: BTreeSet<String> = declared_actions
+        .iter()
+        .filter(|a| !observed.contains_key(*a))
+        .cloned()
+        .collect();
+    inferred.retain(|action, _| uncovered_names.contains(action));
+    let to_covered = |counts: BTreeMap<String, (usize, BTreeSet<String>)>| -> Vec<CoveredAction> {
+        counts
+            .into_iter()
+            .map(|(action, (executions, spec_ids))| CoveredAction {
+                action,
                 executions,
                 spec_ids: spec_ids.into_iter().collect(),
-            });
-        } else {
-            uncovered_names.insert(action.clone());
-        }
-    }
+            })
+            .collect()
+    };
+    let covered_actions = to_covered(observed);
+    let inferred_actions = to_covered(inferred);
 
     let search = if uncovered_names.is_empty() {
         WitnessSearchResult::default()
@@ -246,6 +265,7 @@ pub fn compute_model_coverage_on_model(
         cfg_path: loaded.cfg_path.as_deref().map(display_path),
         total_actions,
         covered_actions,
+        inferred_actions,
         uncovered_actions,
         coverage_pct,
         budget,

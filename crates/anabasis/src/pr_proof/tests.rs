@@ -32,6 +32,7 @@ fn make_model_cov(
                     spec_ids: vec!["spec-1".to_string()],
                 })
                 .collect(),
+            inferred_actions: Vec::new(),
             uncovered_actions: uncovered
                 .iter()
                 .map(|a| UncoveredAction {

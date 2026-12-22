@@ -22,6 +22,7 @@ formal:
     Amount: 1
     Fee: 1
   hidden: 4
+  hidden_actions: [InternalStep]
   stutter: true
   limit: 100000
   probes:
@@ -73,6 +74,7 @@ fn parses_reproduction_with_formal_block_and_partial_state() {
     let formal = spec.formal.as_ref().unwrap();
     assert_eq!(formal.spec, "formal/cash-out/CashOut.tla");
     assert_eq!(formal.hidden, Some(4));
+    assert_eq!(formal.hidden_actions, ["InternalStep"]);
     assert_eq!(formal.stutter, Some(true));
     assert_eq!(formal.probes.len(), 2);
     let init_state = &formal.initial.as_ref().unwrap().state;
@@ -708,6 +710,7 @@ state:
     let redundant = ObserveSpec {
         action: Some("Approve".to_string()),
         params: Some(serde_json::json!(["t1"])),
+        burst: Vec::new(),
         probes: defaults.probes.clone(),
         state: defaults.state.clone(),
     };
@@ -1163,4 +1166,45 @@ steps:
     let valid_sleep = sleep_with_role.replace("    role: setup\n", "");
     let spec = ReproductionSpec::parse_str(&valid_sleep).unwrap();
     assert_eq!(spec.steps[0].role(), Role::Setup);
+}
+
+#[test]
+fn observe_burst_is_one_action_per_concurrent_request() {
+    let parse = |step: &str, observe: &str| {
+        ReproductionSpec::parse_str(&format!(
+            "id: x\ntitle: x\nsource: x\nrequires: {{ services: [api] }}\nformal: {{ spec: M.tla }}\nsteps:\n  - {{ {step}, name: s, expect: {{ status: 200 }}, observe: {observe} }}\n"
+        ))
+        .map_err(|e| format!("{e:#}"))
+    };
+    let request = "{ service: api, method: POST, path: /a }";
+    let concurrent = format!("type: http_concurrent, requests: [{request}, {request}]");
+    let two = "burst: [{ action: A }, { action: B, params: [1] }]";
+    parse(&concurrent, &format!("{{ {two}, state: {{ x: 1 }} }}")).unwrap();
+
+    let refused = [
+        (
+            &*concurrent,
+            "burst: [{ action: A }, { action: A }, { action: A }]",
+            "2 concurrent",
+        ),
+        (
+            "type: http, service: api, method: POST, path: /a",
+            two,
+            "0 concurrent",
+        ),
+        (
+            &concurrent,
+            "action: A, burst: [{ action: A }]",
+            "remove observe.action",
+        ),
+        (
+            &concurrent,
+            "burst: [{ action: A, params: 1 }]",
+            "an array or an object",
+        ),
+    ];
+    for (step, observe, message) in refused {
+        let err = parse(step, &format!("{{ {observe}, state: {{ x: 1 }} }}")).unwrap_err();
+        assert!(err.contains(message), "{observe}: {err}");
+    }
 }

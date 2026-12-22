@@ -110,6 +110,7 @@ fn everystate_conform_checks_partial_trace_and_detects_mismatch() {
 
         let opts = ConformOptions {
             hidden: 2,
+            hidden_actions: None,
             stutter: true,
             limit: 10_000,
             behavior: true,
@@ -131,6 +132,7 @@ fn everystate_conform_checks_partial_trace_and_detects_mismatch() {
             &bad_trace,
             &ConformOptions {
                 hidden: 0,
+                hidden_actions: None,
                 stutter: false,
                 limit: 10_000,
                 behavior: true,

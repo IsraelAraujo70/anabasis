@@ -86,6 +86,7 @@ pub(super) fn evaluate_formal_observations(
                     candidates: 0,
                     declared_actions: Vec::new(),
                     covered_actions: Vec::new(),
+                    inferred_actions: Vec::new(),
                     behavior: Vec::new(),
                     diagnostics: None,
                     trace_jsonl: projected

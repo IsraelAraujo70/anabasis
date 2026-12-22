@@ -8,8 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::spec::{
-    FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep, MAX_CONCURRENT_REQUESTS,
-    MAX_FORMAL_HIDDEN, ObserveDefaults, ObserveSpec, ReproductionSpec, Role, StatusExpect,
+    BurstAction, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep,
+    MAX_CONCURRENT_REQUESTS, ObserveDefaults, ObserveSpec, ReproductionSpec, Role, StatusExpect,
     StatusOneOf, Step, deep_merge_state_value,
 };
 
@@ -31,6 +31,7 @@ pub(super) struct CompiledSpec {
 struct ExpandedTransition {
     step_index: usize,
     action: String,
+    burst: BurstAction,
     steps: Vec<Step>,
 }
 
@@ -60,6 +61,7 @@ pub(super) fn compile_trace_to_spec(
             expanded.push(ExpandedTransition {
                 step_index: 1,
                 action: "Init".to_string(),
+                burst: synthetic.burst_action(),
                 steps,
             });
         } else {
@@ -83,12 +85,13 @@ pub(super) fn compile_trace_to_spec(
             expanded.push(ExpandedTransition {
                 step_index,
                 action: tr.action.clone(),
+                burst: tr.burst_action(),
                 steps,
             });
         }
     }
 
-    let (steps, concurrent_groups, max_group_len) =
+    let (steps, concurrent_groups) =
         apply_concurrency_grouping(expanded, &action_map.concurrency, concurrency_enabled);
 
     if steps.is_empty() {
@@ -99,8 +102,7 @@ pub(super) fn compile_trace_to_spec(
     let id = deduplicate_id(base_id, used_ids);
     let title = build_spec_title(&trace.root_name, &trace.kind);
     let source = build_spec_source(action_map, trace);
-    let mut formal =
-        build_output_formal_spec(action_map, trace, out_hint, search_roots, max_group_len)?;
+    let mut formal = build_output_formal_spec(action_map, trace, out_hint, search_roots)?;
 
     // Allow `formal.initial` to reference `{{state.<var>}}` from the TLA+ Init state.
     if let Some(init_obs) = &formal.initial {
@@ -177,15 +179,14 @@ fn apply_concurrency_grouping(
     expanded: Vec<ExpandedTransition>,
     cfg: &ConcurrencyConfig,
     enabled: bool,
-) -> (Vec<Step>, usize, usize) {
+) -> (Vec<Step>, usize) {
     if !enabled {
         let steps = expanded.into_iter().flat_map(|e| e.steps).collect();
-        return (steps, 0, 1);
+        return (steps, 0);
     }
 
     let mut out_steps: Vec<Step> = Vec::new();
     let mut concurrent_groups = 0usize;
-    let mut max_group_len = 1usize;
 
     let mut idx = 0usize;
     while idx < expanded.len() {
@@ -210,7 +211,6 @@ fn apply_concurrency_grouping(
                         let merged = merge_http_steps_into_concurrent(group_action, chunk);
                         out_steps.push(Step::HttpConcurrent(merged));
                         concurrent_groups += 1;
-                        max_group_len = max_group_len.max(chunk_len);
                         pos += chunk_len;
                     } else {
                         out_steps.extend(expanded[pos].steps.iter().cloned());
@@ -226,7 +226,7 @@ fn apply_concurrency_grouping(
         idx += 1;
     }
 
-    (out_steps, concurrent_groups, max_group_len)
+    (out_steps, concurrent_groups)
 }
 
 fn is_concurrent_groupable(item: &ExpandedTransition, cfg: &ConcurrencyConfig) -> bool {
@@ -308,7 +308,12 @@ fn merge_http_steps_into_concurrent(
         _ => Vec::new(),
     };
 
-    let observe = merge_observations(http_steps.iter().filter_map(|h| h.observe.as_ref()));
+    let mut observe = merge_observations(http_steps.iter().filter_map(|h| h.observe.as_ref()));
+    if let Some(obs) = &mut observe {
+        obs.action = None;
+        obs.params = None;
+        obs.burst = chunk.iter().map(|item| item.burst.clone()).collect();
+    }
 
     HttpConcurrentStep {
         name,
@@ -368,6 +373,7 @@ pub(crate) fn merge_observations<'a>(
     Some(ObserveSpec {
         action,
         params,
+        burst: Vec::new(),
         probes,
         state,
     })
@@ -586,6 +592,7 @@ pub(crate) fn build_probe_formal_spec(
         constants: tpl.constants,
         invariants: tpl.invariants,
         hidden: tpl.hidden,
+        hidden_actions: tpl.hidden_actions,
         stutter: tpl.stutter,
         limit: tpl.limit,
         constraints: tpl.constraints,
@@ -601,7 +608,6 @@ fn build_output_formal_spec(
     trace: &ExtractedTrace,
     out_hint: Option<&Path>,
     search_roots: &[PathBuf],
-    max_group_len: usize,
 ) -> Result<FormalSpec> {
     let tpl = action_map.formal.clone().unwrap_or_default();
 
@@ -625,16 +631,6 @@ fn build_output_formal_spec(
             .map(|p| format_output_formal_path(p, out_hint, search_roots)),
     };
 
-    // Concurrent groups collapse `max_group_len` transitions into 1 observation,
-    // which requires at least `max_group_len - 1` hidden steps in `everystate::conform`.
-    let needed_hidden = max_group_len.saturating_sub(1) as u32;
-    let hidden = match tpl.hidden {
-        Some(h) if needed_hidden > h => Some(needed_hidden.min(MAX_FORMAL_HIDDEN)),
-        Some(h) => Some(h),
-        None if needed_hidden > 4 => Some(needed_hidden.min(MAX_FORMAL_HIDDEN)),
-        None => None,
-    };
-
     Ok(FormalSpec {
         spec,
         cfg,
@@ -643,7 +639,8 @@ fn build_output_formal_spec(
         next: tpl.next,
         constants: tpl.constants,
         invariants: tpl.invariants,
-        hidden,
+        hidden: tpl.hidden,
+        hidden_actions: tpl.hidden_actions,
         stutter: tpl.stutter,
         limit: tpl.limit,
         constraints: tpl.constraints,

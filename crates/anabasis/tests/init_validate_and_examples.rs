@@ -445,3 +445,42 @@ steps:
     assert_eq!(code_ok, 0, "expected exit 0, stderr: {stderr_ok}");
     assert_eq!(json_ok["valid"], true);
 }
+
+#[test]
+fn cli_validate_refuses_hidden_steps_without_their_actions_exit_3() {
+    let example = repo_root().join("examples/python-wallet");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for file in ["WalletLedger.tla", "WalletLedger.cfg"] {
+        std::fs::copy(example.join(file), dir.join(file)).unwrap();
+    }
+    let config = std::fs::read_to_string(example.join("anabasis.yaml")).unwrap();
+    let spec = std::fs::read_to_string(example.join("specs/happy-path.yaml")).unwrap();
+    let validate = |default_hidden: u32, formal: &str| {
+        let defaults = format!("default_hidden: {default_hidden}");
+        let config = config.replace("default_hidden: 0", &defaults);
+        std::fs::write(dir.join("anabasis.yaml"), config).unwrap();
+        let spec = spec.replace("formal:\n", &format!("formal:\n{formal}"));
+        std::fs::write(dir.join("spec.yaml"), spec).unwrap();
+        let config = dir.join("anabasis.yaml");
+        let spec = dir.join("spec.yaml");
+        let args = ["validate", spec.to_str().unwrap()];
+        let (code, _, _, stderr) =
+            run_bin(&[&["--config", config.to_str().unwrap()], &args[..]].concat());
+        (code, stderr)
+    };
+    assert_eq!(validate(0, "").0, 0);
+    assert_eq!(validate(2, "  hidden_actions: [Approve]\n").0, 0);
+
+    let refused = [
+        (0, "  hidden: 1\n", "formal.hidden is 1"),
+        (2, "", "formal.default_hidden in anabasis.yaml is 2"),
+        (0, "  hidden: 1\n  hidden_actions: [Aprove]\n", "'Aprove'"),
+    ];
+    for (default_hidden, formal, message) in refused {
+        let (code, stderr) = validate(default_hidden, formal);
+        assert_eq!(code, 3, "{formal}: {stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(stderr.contains("hidden_actions"), "{stderr}");
+    }
+}

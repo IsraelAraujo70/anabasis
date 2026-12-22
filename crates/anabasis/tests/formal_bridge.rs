@@ -22,9 +22,10 @@ use std::path::{Path, PathBuf};
 
 use anabasis::config::FormalDefaults;
 use anabasis::formal::{
-    FormalLoadErrorKind, FormalReport, FormalStatus, ProjectedObservation, ProjectionContext,
-    SuiteFormalRun, VerdictEffect, WitnessBudget, WitnessStatus, check_formal_trace,
-    compute_model_coverage, project_observation, validate_model, write_formal_report,
+    CoveredAction, FormalLoadErrorKind, FormalReport, FormalStatus, ProjectedObservation,
+    ProjectionContext, SuiteFormalRun, VerdictEffect, WitnessBudget, WitnessStatus,
+    check_formal_trace, compute_model_coverage, project_observation, validate_model,
+    write_formal_report,
 };
 use anabasis::spec::{FormalMode, FormalSpec, ObserveSpec};
 use serde_json::{Value, json};
@@ -39,7 +40,7 @@ fn fixtures_root() -> PathBuf {
 fn wallet_defaults() -> FormalDefaults {
     FormalDefaults {
         library_paths: vec!["lib".to_string()],
-        default_hidden: 4,
+        default_hidden: 0,
         default_stutter: true,
         default_limit: 100_000,
     }
@@ -55,6 +56,7 @@ fn wallet_formal_spec(mode: FormalMode) -> FormalSpec {
         constants: BTreeMap::new(),
         invariants: Vec::new(),
         hidden: None,
+        hidden_actions: Vec::new(),
         stutter: None,
         limit: None,
         constraints: None,
@@ -63,6 +65,13 @@ fn wallet_formal_spec(mode: FormalMode) -> FormalSpec {
         observe_defaults: None,
         initial: None,
     }
+}
+
+/// Lets any action of the model happen unobserved: these traces skip internal steps.
+fn allow_hidden(formal: &mut FormalSpec, hidden: u32, defaults: &FormalDefaults, root: &Path) {
+    let model = validate_model(formal, defaults, &[root.to_path_buf()]).expect("model compiles");
+    formal.hidden = Some(hidden);
+    formal.hidden_actions = model.declared_actions;
 }
 
 fn project(
@@ -99,6 +108,7 @@ fn valid_projected_trace_with_rest_key_hidden_stutter_and_overrides_conforms() {
     formal.invariants = vec!["RefundOnlyOnce".to_string()];
     formal.constants.insert("InitialBalance".into(), json!(6));
     formal.hidden = Some(2);
+    formal.hidden_actions = vec!["OpenAndDebit".to_string()];
     formal.stutter = Some(true);
 
     let vars = BTreeMap::from([("tx".to_string(), "t1".to_string())]);
@@ -219,10 +229,9 @@ state:
     );
     assert_eq!(report.behavior[3].state["available"], json!(4));
 
-    assert_eq!(
-        report.covered_actions,
-        vec!["Approve".to_string(), "OpenAndDebit".to_string()]
-    );
+    assert!(report.behavior[2].inferred);
+    assert_eq!(report.covered_actions, vec!["Approve"]);
+    assert_eq!(report.inferred_actions, vec!["OpenAndDebit"]);
     assert_eq!(
         report.declared_actions,
         vec![
@@ -234,6 +243,276 @@ state:
             "Refund",
         ]
     );
+}
+
+/// Checks observations written as YAML, with up to `hidden` steps of `actions` unobserved.
+fn check_wallet(hidden: u32, actions: &[&str], observations: &[&str]) -> FormalReport {
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    formal.hidden = Some(hidden);
+    formal.hidden_actions = actions.iter().map(|a| a.to_string()).collect();
+    let observations: Vec<_> = observations
+        .iter()
+        .enumerate()
+        .map(|(i, yaml)| {
+            project(
+                yaml,
+                None,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                Some(i + 1),
+                None,
+            )
+        })
+        .collect();
+    check_formal_trace(
+        &formal,
+        &wallet_defaults(),
+        &[fixtures_root()],
+        &observations,
+    )
+    .expect("check runs")
+}
+
+const WALLET_INIT: &str = r#"state: { available: 5, status: { t1: "NONE", t2: "NONE" } }"#;
+
+#[test]
+fn an_unobserved_step_is_only_ever_a_listed_action() {
+    let trace = [
+        WALLET_INIT,
+        r#"{ action: OpenAndDebit, params: [t1], state: { status: { t1: "PROCESSING", "...": 0 } } }"#,
+        r#"{ action: Refund, params: [t1], state: { status: { t1: "REFUNDED", "...": 0 } } }"#,
+    ];
+    let listed = check_wallet(1, &["Approve"], &trace);
+    assert_eq!(listed.status, FormalStatus::Conforms, "{}", listed.message);
+    assert_eq!(listed.covered_actions, ["OpenAndDebit", "Refund"]);
+    assert_eq!(listed.inferred_actions, ["Approve"]);
+
+    let others = ["OpenAndDebit", "FailAndReverse", "Refund", "Cancel"];
+    let unlisted = check_wallet(4, &others, &trace);
+    assert_eq!(unlisted.status, FormalStatus::Mismatch);
+    let mut steps = unlisted.behavior.iter();
+    assert!(steps.all(|s| s.action.as_deref() != Some("Approve")));
+    // The hint names the action that is missing, instead of proposing more hidden steps.
+    let hints = unlisted.diagnostics.unwrap().hints.join("\n");
+    assert!(hints.contains("if Approve(t1) had happened"), "{hints}");
+}
+
+#[test]
+fn a_step_before_the_first_observation_is_inferred_too() {
+    let opened = [r#"state: { status: { t1: "PROCESSING", "...": 0 } }"#];
+    let listed = check_wallet(1, &["OpenAndDebit"], &opened);
+    assert_eq!(listed.status, FormalStatus::Conforms, "{}", listed.message);
+    assert!(listed.covered_actions.is_empty());
+    assert_eq!(listed.inferred_actions, ["OpenAndDebit"]);
+
+    let unlisted = check_wallet(1, &["Approve"], &opened);
+    assert_eq!(unlisted.status, FormalStatus::Mismatch);
+}
+
+#[test]
+fn a_burst_allows_each_of_its_actions_once_and_only_in_its_step() {
+    let burst = |a: &str, b: &str, state: &str| {
+        format!(
+            "{{ burst: [{{ action: OpenAndDebit, params: [{a}] }}, {{ action: OpenAndDebit, params: [{b}] }}], state: {state} }}"
+        )
+    };
+    let both = r#"{ available: 1, status: { t1: "PROCESSING", t2: "PROCESSING" } }"#;
+    let only_t2 = r#"{ available: 3, status: { t1: "NONE", t2: "PROCESSING" } }"#;
+    let status = |trace: &[&str]| check_wallet(0, &[], trace).status;
+
+    let report = check_wallet(0, &[], &[WALLET_INIT, &burst("t1", "t2", both)]);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(report.behavior.len(), 3);
+    assert_eq!(report.covered_actions, ["OpenAndDebit"]);
+    assert!(report.inferred_actions.is_empty());
+    // A subset, none of them, and a burst as the first observation.
+    let conforms = FormalStatus::Conforms;
+    assert_eq!(
+        status(&[WALLET_INIT, &burst("t1", "t2", only_t2)]),
+        conforms
+    );
+    let none = WALLET_INIT.trim_start_matches("state: ");
+    assert_eq!(status(&[WALLET_INIT, &burst("t1", "t2", none)]), conforms);
+    assert_eq!(status(&[&burst("t1", "t2", both)]), conforms);
+
+    // Not an action of the burst.
+    let mismatch = FormalStatus::Mismatch;
+    assert_eq!(status(&[WALLET_INIT, &burst("t1", "t1", both)]), mismatch);
+    let approved = r#"{ status: { t1: "APPROVED", "...": 0 } }"#;
+    assert_eq!(
+        status(&[WALLET_INIT, &burst("t1", "t2", approved)]),
+        mismatch
+    );
+    // The steps after the burst get no extra steps from it.
+    let refund = r#"{ action: Refund, params: [t1] }"#;
+    let trace = [WALLET_INIT, &burst("t1", "t2", both), refund];
+    assert_eq!(status(&trace), mismatch);
+    let approve_t2 = r#"{ action: Approve, params: [t2] }"#;
+    let trace = [WALLET_INIT, &burst("t1", "t1", none), approve_t2];
+    assert_eq!(status(&trace), mismatch);
+}
+
+#[test]
+fn a_burst_needs_no_state_or_initial_observation() {
+    let open_t1 = "burst: [{ action: OpenAndDebit, params: [t1] }]";
+    let approve =
+        r#"{ action: Approve, params: [t1], state: { status: { t1: "APPROVED", "...": 0 } } }"#;
+    // Without a state, the next observation tells what the burst did.
+    let report = check_wallet(0, &[], &[open_t1, approve]);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(report.observations, 2);
+    assert_eq!(report.covered_actions, ["Approve", "OpenAndDebit"]);
+
+    // Without stuttering, one of its actions has to take effect, first observation or not.
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    formal.stutter = Some(false);
+    let no_effect = project(
+        &format!("{{ {open_t1}, {WALLET_INIT} }}"),
+        None,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        Some(1),
+        None,
+    );
+    let init = project(
+        WALLET_INIT,
+        None,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+        None,
+    );
+    for trace in [vec![no_effect.clone()], vec![init, no_effect]] {
+        let report =
+            check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap();
+        assert_eq!(report.status, FormalStatus::Mismatch);
+        assert!(
+            report.message.contains("concurrent actions of the burst"),
+            "{}",
+            report.message
+        );
+    }
+}
+
+#[test]
+fn the_hint_of_a_burst_names_only_steps_outside_it() {
+    let refund = |hidden, actions: &[&str]| {
+        let trace = [
+            WALLET_INIT,
+            r#"{ action: OpenAndDebit, params: [t1] }"#,
+            r#"{ burst: [{ action: Refund, params: [t1] }], state: { status: { t1: "REFUNDED", "...": 0 } } }"#,
+        ];
+        check_wallet(hidden, actions, &trace)
+    };
+    let hints = refund(0, &[]).diagnostics.unwrap().hints.join("\n");
+    assert!(hints.contains("if Approve(t1) had happened"), "{hints}");
+    assert!(hints.contains("hidden: 1"), "{hints}");
+    assert_eq!(refund(1, &["Approve"]).status, FormalStatus::Conforms);
+
+    // No unobserved step explains a state that no action of the burst leads to.
+    let failed = r#"{ burst: [{ action: Refund, params: [t1] }], state: { status: { t1: "PROCESSING", "...": 0 } } }"#;
+    let hints = check_wallet(0, &[], &[WALLET_INIT, failed])
+        .diagnostics
+        .unwrap()
+        .hints;
+    assert!(hints.is_empty(), "{hints:?}");
+}
+
+#[test]
+fn a_burst_conforms_when_an_unobserved_step_commutes_with_it() {
+    // OpenAndDebit(t1) then Approve(t2) reaches the same state first, and does not end the burst.
+    let trace = [
+        WALLET_INIT,
+        r#"{ action: OpenAndDebit, params: [t2], state: { available: 3 } }"#,
+        r#"{ burst: [{ action: OpenAndDebit, params: [t1] }], state: { available: 1, status: { t1: "PROCESSING", t2: "APPROVED" } } }"#,
+    ];
+    let listed = check_wallet(1, &["Approve"], &trace);
+    assert_eq!(listed.status, FormalStatus::Conforms, "{}", listed.message);
+    assert_eq!(listed.inferred_actions, ["Approve"]);
+
+    let strict = check_wallet(0, &[], &trace);
+    assert_eq!(strict.status, FormalStatus::Mismatch);
+    let hints = strict.diagnostics.unwrap().hints.join("\n");
+    assert!(hints.contains("if Approve(t2) had happened"), "{hints}");
+}
+
+#[test]
+fn an_inferred_action_is_not_coverage() {
+    let report = check_wallet(
+        1,
+        &["OpenAndDebit"],
+        &[
+            WALLET_INIT,
+            r#"{ action: Approve, params: [t1], state: { status: { t1: "APPROVED", "...": 0 } } }"#,
+        ],
+    );
+    let coverage = compute_model_coverage(
+        &wallet_formal_spec(FormalMode::Strict),
+        &wallet_defaults(),
+        &[fixtures_root()],
+        &[SuiteFormalRun {
+            spec_id: "approve".to_string(),
+            report,
+        }],
+        WitnessBudget::default(),
+    )
+    .expect("coverage");
+    let names = |actions: &[CoveredAction]| -> Vec<String> {
+        actions.iter().map(|a| a.action.clone()).collect()
+    };
+    assert_eq!(names(&coverage.covered_actions), ["Approve"]);
+    assert_eq!(names(&coverage.inferred_actions), ["OpenAndDebit"]);
+    let mut uncovered = coverage.uncovered_actions.iter();
+    assert!(uncovered.any(|u| u.action == "OpenAndDebit"));
+    assert_eq!(coverage.coverage_pct.round(), 17.0); // 1 of 6
+}
+
+#[test]
+fn hidden_steps_need_a_list_of_actions_the_model_has() {
+    let check = |hidden: Option<u32>, actions: &[&str], default_hidden: u32| {
+        let mut formal = wallet_formal_spec(FormalMode::Strict);
+        formal.hidden = hidden;
+        formal.hidden_actions = actions.iter().map(|a| a.to_string()).collect();
+        let mut defaults = wallet_defaults();
+        defaults.default_hidden = default_hidden;
+        validate_model(&formal, &defaults, &[fixtures_root()]).map_err(|e| {
+            assert_eq!(e.kind, FormalLoadErrorKind::HiddenActions);
+            e.message
+        })
+    };
+    assert_eq!(FormalDefaults::default().default_hidden, 0);
+    assert!(check(None, &[], 0).is_ok());
+    assert!(check(Some(0), &[], 4).is_ok());
+    assert!(check(Some(2), &["Approve"], 0).is_ok());
+
+    let err = check(Some(2), &[], 0).unwrap_err();
+    assert!(err.contains("formal.hidden is 2"), "{err}");
+    assert!(err.contains("hidden_actions"), "{err}");
+    let err = check(None, &[], 4).unwrap_err();
+    assert!(err.contains("formal.default_hidden"), "{err}");
+    let err = check(Some(1), &["Approve", "Aprove"], 0).unwrap_err();
+    assert!(err.contains("'Aprove' is not an action"), "{err}");
+    assert!(err.contains("Approve, Cancel"), "{err}");
+
+    // `Next` names the steps without an operator, which could be all of them.
+    let tmp = tempfile::tempdir().unwrap();
+    let module = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nStep == x' = x + 1\nNext == Step \\/ (x > 0 /\\ x' = 0)\nSpec == Init /\\ [][Next]_x\n====\n";
+    std::fs::write(tmp.path().join("M.tla"), module).unwrap();
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    formal.spec = "M.tla".to_string();
+    formal.hidden = Some(1);
+    for (specification, next) in [(Some("Spec"), None), (None, Some("Next"))] {
+        formal.specification = specification.map(str::to_string);
+        formal.next = next.map(str::to_string);
+        formal.init = next.map(|_| "Init".to_string());
+        let mut validate = |action: &str| {
+            formal.hidden_actions = vec![action.to_string()];
+            validate_model(&formal, &wallet_defaults(), &[tmp.path().to_path_buf()])
+        };
+        assert_eq!(validate("Step").unwrap().declared_actions, ["Next", "Step"]);
+        let err = validate("Next").unwrap_err().message;
+        assert!(err.contains("without a name of its own"), "{err}");
+    }
 }
 
 #[test]
@@ -597,6 +876,7 @@ state: { available: 5, status: { t1: "APPROVED", "...": 0 } }"#,
         .map(|(i, step)| ProjectedObservation {
             action: step.action.clone(),
             params: None,
+            burst: Vec::new(),
             state: step.state.clone(),
             step_index: (i > 0).then_some(i),
             step_name: step.action.clone(),
@@ -744,7 +1024,7 @@ fn real_moneria_cash_out_conforms_mismatch_and_invariant() {
         return;
     };
     let defaults = FormalDefaults::default();
-    let base_spec = FormalSpec {
+    let mut base_spec = FormalSpec {
         spec: "cash-out/CashOut.tla".to_string(),
         cfg: Some("cash-out/pix.cfg".to_string()),
         specification: None,
@@ -752,7 +1032,8 @@ fn real_moneria_cash_out_conforms_mismatch_and_invariant() {
         next: None,
         constants: BTreeMap::new(),
         invariants: Vec::new(),
-        hidden: Some(4),
+        hidden: None,
+        hidden_actions: Vec::new(),
         stutter: Some(true),
         limit: Some(100_000),
         constraints: Some(true),
@@ -761,6 +1042,7 @@ fn real_moneria_cash_out_conforms_mismatch_and_invariant() {
         observe_defaults: None,
         initial: None,
     };
+    allow_hidden(&mut base_spec, 4, &defaults, &moneria_root);
 
     let empty = BTreeMap::new();
     let vars = BTreeMap::from([("tx".to_string(), "t1".to_string())]);
@@ -996,7 +1278,7 @@ fn real_moneria_capture_session_conforms_mismatch_and_invariant() {
         return;
     };
     let defaults = FormalDefaults::default();
-    let base_spec = FormalSpec {
+    let mut base_spec = FormalSpec {
         spec: "capture-session/CaptureSession.tla".to_string(),
         cfg: Some("capture-session/session.cfg".to_string()),
         specification: None,
@@ -1004,7 +1286,8 @@ fn real_moneria_capture_session_conforms_mismatch_and_invariant() {
         next: None,
         constants: BTreeMap::new(),
         invariants: Vec::new(),
-        hidden: Some(2),
+        hidden: None,
+        hidden_actions: Vec::new(),
         stutter: Some(true),
         limit: Some(100_000),
         constraints: Some(true),
@@ -1013,6 +1296,7 @@ fn real_moneria_capture_session_conforms_mismatch_and_invariant() {
         observe_defaults: None,
         initial: None,
     };
+    allow_hidden(&mut base_spec, 2, &defaults, &moneria_root);
 
     let empty = BTreeMap::new();
     let vars = BTreeMap::new();
@@ -1129,7 +1413,7 @@ state:
     .expect("CaptureSession conforming check");
     assert_eq!(ok.status, FormalStatus::Conforms, "{}", ok.message);
     assert_eq!(ok.verdict_effect(), VerdictEffect::Pass);
-    assert!(ok.covered_actions.contains(&"BindRead".to_string()));
+    assert!(ok.inferred_actions.contains(&"BindRead".to_string()));
     assert!(ok.covered_actions.contains(&"BindWrite".to_string()));
     assert!(ok.covered_actions.contains(&"UploadWrite".to_string()));
     assert!(ok.covered_actions.contains(&"Cancel".to_string()));

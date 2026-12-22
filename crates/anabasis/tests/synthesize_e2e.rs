@@ -82,7 +82,7 @@ services:
       timeout_s: 15
 
 formal:
-  default_hidden: 2
+  default_hidden: 0
   default_stutter: true
   default_limit: 50000
 "#

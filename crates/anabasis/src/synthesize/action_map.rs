@@ -116,6 +116,8 @@ pub struct FormalTemplate {
     #[serde(default)]
     pub hidden: Option<u32>,
     #[serde(default)]
+    pub hidden_actions: Vec<String>,
+    #[serde(default)]
     pub stutter: Option<bool>,
     #[serde(default)]
     pub limit: Option<usize>,

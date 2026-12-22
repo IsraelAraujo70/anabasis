@@ -1,0 +1,152 @@
+//! Planted-bug corpus: a small wallet service with bugs that can be switched on, and what each
+//! `anabasis` command has to say about each of them, with the default configuration.
+//!
+//! A row marked `gap` pins today's wrong answer: the command does not see the bug. Closing the
+//! gap changes the row's expectation and removes the mark.
+
+mod support;
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use serde_json::Value;
+use support::wallet::{WalletMode, WalletServer};
+
+#[derive(Clone, Copy)]
+enum Cmd {
+    /// `anabasis run <fixtures/corpus/NAME.yaml>`
+    Run(&'static str),
+    /// `anabasis explore` on the wallet model, with a fixed seed.
+    Explore,
+}
+
+struct Row {
+    bug: WalletMode,
+    cmd: Cmd,
+    exit: i32,
+    /// `run`: the status in `formal.json`. `explore`: the number of bugs found.
+    expect: &'static str,
+    gap: Option<&'static str>,
+}
+
+const fn row(bug: WalletMode, cmd: Cmd, exit: i32, expect: &'static str) -> Row {
+    Row {
+        bug,
+        cmd,
+        exit,
+        expect,
+        gap: None,
+    }
+}
+
+use Cmd::{Explore, Run};
+use WalletMode::{AcksWithoutEffect, Clean, DoubleDebitRace, LostUpdate, RefundWithoutApproval};
+
+const CORPUS: &[Row] = &[
+    // The clean service raises no alarm.
+    row(Clean, Run("lifecycle"), 0, "conforms"),
+    row(Clean, Run("refund-before-approval"), 0, "conforms"),
+    row(Clean, Run("concurrent-open-two"), 0, "conforms"),
+    row(Clean, Run("concurrent-open-same"), 0, "conforms"),
+    row(Clean, Explore, 0, "0"),
+    // Each bug is found by the spec that exercises it.
+    row(
+        RefundWithoutApproval,
+        Run("refund-before-approval"),
+        1,
+        "mismatch",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("refund-before-approval-named"),
+        1,
+        "mismatch",
+    ),
+    row(LostUpdate, Run("concurrent-open-two"), 1, "mismatch"),
+    row(DoubleDebitRace, Run("concurrent-open-same"), 1, "mismatch"),
+    // Known gaps.
+    Row {
+        gap: Some(
+            "explore only sends requests the model enables, so it never asks for a refund before the approval; should exit 1",
+        ),
+        ..row(RefundWithoutApproval, Explore, 0, "0")
+    },
+    Row {
+        gap: Some(
+            "responses are not tied to actions, so a 200 without its effect passes; should exit 1",
+        ),
+        ..row(AcksWithoutEffect, Run("concurrent-open-two"), 0, "conforms")
+    },
+];
+
+/// Runs one row against a fresh service and returns what the command answered.
+fn answer(row: &Row) -> (i32, String, String) {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let example = tests.join("../../../examples/python-wallet");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for file in ["WalletLedger.tla", "WalletLedger.cfg", "action-map.yaml"] {
+        std::fs::copy(example.join(file), dir.join(file)).unwrap();
+    }
+    // Every corpus spec sends the two racing requests, so the first one can wait long for its
+    // rival; explore also opens transactions alone.
+    let server = WalletServer::start_with_window(row.bug, Duration::from_secs(20));
+    let port = server.port;
+    let config = format!(
+        "version: 2\nservices:\n  wallet:\n    url: http://127.0.0.1:{port}\n    healthcheck: {{ path: /health, status: 200, timeout_s: 30 }}\n"
+    );
+    std::fs::write(dir.join("anabasis.yaml"), config).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anabasis"));
+    cmd.current_dir(dir);
+    match row.cmd {
+        Run(name) => {
+            let file = format!("{name}.yaml");
+            std::fs::copy(tests.join("fixtures/corpus").join(&file), dir.join(&file)).unwrap();
+            cmd.args(["run", &file]);
+        }
+        Explore => {
+            cmd.args(["explore", "--spec", "WalletLedger.tla", "--map"]);
+            cmd.args(["action-map.yaml", "--seed", "7", "--iterations", "12"]);
+            cmd.args(["--max-depth", "8", "--concurrency", "0.35", "--out", "out"]);
+        }
+    }
+    let out = cmd.output().expect("run anabasis");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let got = match row.cmd {
+        Run(_) => json["formal"]["status"].as_str().unwrap_or("").to_string(),
+        Explore => json["bugs_found"].to_string(),
+    };
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), got, log)
+}
+
+#[test]
+fn every_planted_bug_gets_its_expected_answer() {
+    let mut wrong = Vec::new();
+    for row in CORPUS {
+        let (exit, got, log) = answer(row);
+        if (exit, got.as_str()) != (row.exit, row.expect) {
+            let cmd = match row.cmd {
+                Run(name) => format!("run {name}"),
+                Explore => "explore".to_string(),
+            };
+            wrong.push(format!(
+                "{:?} / {cmd}: expected exit {} and '{}', got exit {exit} and '{got}'{}\n{log}",
+                row.bug,
+                row.exit,
+                row.expect,
+                match row.gap {
+                    Some(gap) => format!(" (known gap: {gap})"),
+                    None => String::new(),
+                }
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
