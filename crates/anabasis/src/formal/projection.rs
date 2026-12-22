@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::json_match;
-use crate::spec::{BurstAction, ObserveDefaults, ObserveSpec, is_projection_descriptor};
+use crate::spec::{Actor, BurstAction, ObserveDefaults, ObserveSpec, is_projection_descriptor};
 
 // -----------------------------------------------------------------------------
 // State projection engine (Section 5.2 of docs/contract.md)
@@ -36,10 +36,19 @@ pub struct ObservedBurstAction {
     /// Whether the action took effect, going by the answer. `None` when the answer does not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub happened: Option<bool>,
+    /// As `observe.burst[].refused_when_disabled`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub when_disabled: bool,
     /// 1-based request of the step, and the status it was answered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<(usize, u16)>,
+    /// 1-based observation of the read that names the action, when it is a later one.
+    #[serde(skip)]
+    pub(super) named_at: Option<usize>,
 }
+
+/// A state of the model, variable by variable.
+type State = BTreeMap<String, Value>;
 
 impl ObservedBurstAction {
     /// The action with its parameters, such as `Refund(t1)`.
@@ -79,9 +88,59 @@ pub struct ProjectedObservation {
     /// Concrete step name (`None` for `formal.initial`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_name: Option<String>,
+    /// Who acts in the step for `action`, or for each entry of `burst`. The service, when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actors: Vec<Actor>,
 }
 
 impl ProjectedObservation {
+    /// Who made the step labelled `label` happen, an action of this observation, and the
+    /// observation that names it when it is not this one.
+    pub(super) fn credit(&self, label: &str) -> (Actor, Option<usize>) {
+        let actor = |i: usize| self.actors.get(i).copied().unwrap_or(Actor::Service);
+        let name = label.split('(').next().unwrap_or(label);
+        let position = |matches: &dyn Fn(&ObservedBurstAction) -> bool| {
+            let mut entries = self.burst.iter();
+            entries.position(|b| b.as_ref().is_some_and(matches))
+        };
+        // Several requests for one action: the parameters tell them apart, when they are known.
+        let found = position(&|b| b.label() == label).or_else(|| position(&|b| b.action == name));
+        let Some(i) = found else {
+            return (actor(0), None);
+        };
+        let named_at = self.burst[i].as_ref().and_then(|b| b.named_at);
+        (actor(i), named_at)
+    }
+
+    /// Whether some value this observation reads was not there at `last`, the state of the
+    /// observation before, and is what the action that led from `before` to `after` made it, still
+    /// in `read`, the state observed.
+    pub(super) fn shows(&self, last: &State, before: &State, after: &State, read: &State) -> bool {
+        self.any_value([last, before, after, read], &|[
+            last,
+            before,
+            after,
+            read,
+        ]| {
+            before != after && read == after && last != after
+        })
+    }
+
+    /// Whether the action that led from `before` to `after` changes values this observation reads,
+    /// and all of them were read as they had been without it.
+    pub(super) fn hides(&self, last: &State, before: &State, after: &State, read: &State) -> bool {
+        let states = [last, before, after, read];
+        self.any_value(states, &|[_, before, after, _]| before != after)
+            && !self.any_value(states, &|[last, before, after, read]| {
+                before != after && read != last && read != before
+            })
+    }
+
+    fn any_value(&self, states: [&State; 4], test: &dyn Fn([Option<&Value>; 4]) -> bool) -> bool {
+        let mut vars = self.state.iter();
+        vars.any(|(var, seen)| any_leaf(seen, states.map(|s| s.get(var)), test))
+    }
+
     /// Records in the burst what each answer says about its action.
     pub(crate) fn read_answers(&mut self, burst: &[Option<BurstAction>], statuses: &[u16]) {
         for (request, (observed, entry)) in self.burst.iter_mut().zip(burst).enumerate() {
@@ -115,6 +174,9 @@ impl ProjectedObservation {
                 if let Some(happened) = b.happened {
                     entry.insert("happened".to_string(), Value::Bool(happened));
                 }
+                if b.when_disabled {
+                    entry.insert("when_disabled".to_string(), Value::Bool(true));
+                }
                 // Not read by the checker: it tells the reader of `formal.json` why.
                 if let Some((_, status)) = b.answer {
                     entry.insert("status".to_string(), status.into());
@@ -140,6 +202,46 @@ impl ProjectedObservation {
         serde_json::to_string(&self.to_trace_value())
             .context("failed to serialize projected observation to JSON")
     }
+}
+
+/// Applies `test` to the values at each place that `seen` constrains.
+fn any_leaf(
+    seen: &Value,
+    values: [Option<&Value>; 4],
+    test: &dyn Fn([Option<&Value>; 4]) -> bool,
+) -> bool {
+    let Value::Object(map) = seen else {
+        return test(values);
+    };
+    if map.is_empty() {
+        return test(values);
+    }
+    if !map.contains_key(REST_KEY) {
+        // All of it was read, so a key that is not there was seen to be gone.
+        let objects = values.iter().flatten().filter_map(|v| v.as_object());
+        let mut gone = objects
+            .flat_map(|object| object.keys())
+            .filter(|key| !map.contains_key(*key));
+        if gone.any(|key| test(values.map(|v| v.and_then(|v| v.get(key))))) {
+            return true;
+        }
+    }
+    let mut keys = map.iter().filter(|(key, _)| *key != REST_KEY);
+    keys.any(|(key, seen)| {
+        // A function over 1..n is an array, which an observation may address by its keys.
+        let child = |value: &'_ Value| -> Option<usize> {
+            value
+                .is_array()
+                .then(|| key.parse::<usize>().ok())??
+                .checked_sub(1)
+        };
+        let at = values.map(|value| match value {
+            Some(Value::Object(object)) => object.get(key),
+            Some(array) => child(array).and_then(|i| array.get(i)),
+            None => None,
+        });
+        any_leaf(seen, at, test)
+    })
 }
 
 /// Serializes a sequence of projected observations into JSON Lines (`\n`-delimited).
@@ -218,7 +320,9 @@ pub fn project_observation(
             let Some(b) = b else { return Ok(None) };
             Ok(Some(ObservedBurstAction {
                 happened: None,
+                when_disabled: b.refused_when_disabled,
                 answer: None,
+                named_at: None,
                 action: project_action(&b.action, ctx)?,
                 params: b
                     .params
@@ -254,6 +358,7 @@ pub fn project_observation(
         state,
         step_index: ctx.step_index,
         step_name: ctx.step_name.map(str::to_string),
+        actors: Vec::new(),
     })
 }
 

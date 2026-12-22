@@ -248,6 +248,9 @@ pub struct FormalModelDelta {
     /// Uncovered actions that the current suite only inferred, never observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inferred_actions: Vec<String>,
+    /// Uncovered actions that the test only simulated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulated_actions: Vec<String>,
     pub remaining_uncovered: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remaining_witnesses: Vec<RemainingWitness>,

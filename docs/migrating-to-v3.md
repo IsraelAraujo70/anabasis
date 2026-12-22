@@ -263,7 +263,7 @@ actions:
 ```
 
 Any command that reads the map refuses it (exit `3`), and says in which section
-each action goes:
+each action goes, guessing by its steps:
 
 ```text
 this action map has the format of anabasis v2 ('actions')
@@ -281,7 +281,15 @@ calls:
 - `calls`: the test asks the service. `internal`: the service does it by itself,
   with the read that shows it, if there is one. `simulated`: the test does it, in
   place of a provider, a person or the clock.
+- An action whose steps only read is refused under `calls`. It goes in `internal`,
+  with that read.
 - `formal.hidden_actions` of a map is now the list under `internal`.
+- A refusal needs a reason in the model. When an `internal` action may have
+  disabled a call, `explore` accepts the refusal only if the state it reads next
+  fits that. If the service rightly refuses for a reason the model does not have,
+  add it to the model.
+- Every error in the map is reported at once, before a service starts, so an old
+  mistake in an action that no walk reached now stops `explore`.
 - A map no longer has an `Init` action, and a name that the model does not have is
   refused.
 - The steps can still be written in full, under `steps`. The short form above is

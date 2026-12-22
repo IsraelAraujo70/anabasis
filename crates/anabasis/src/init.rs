@@ -190,6 +190,8 @@ simulated:               # the test does it, in place of a provider, a person or
 
 - `internal` is the list of what may happen without being seen. Never put there an action that a
   request, a job or a webhook you can observe performs: the checker would assume it and hide a bug.
+- A refusal needs a reason in the model, or it is a bug. If the service rightly refuses for a reason
+  the model does not have, add it to the model.
 - `effect_optional: true` on a call whose 2xx may come without the effect (an idempotent replay, a 202).
 - `try_forbidden: false` on a call the model forbids only to stay small.
 

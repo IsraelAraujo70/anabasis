@@ -40,7 +40,7 @@ pub enum FormalLoadErrorKind {
 
 /// Structured error returned when loading or compiling a TLA+ model fails.
 ///
-/// Callers in `run`, `pair`, `mutant`, and `suite` map load errors in `strict`
+/// Callers in `run`, `pair`, and `mutant` map load errors in `strict`
 /// mode to `Inconclusive` (never `Fail` or `Pass`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FormalLoadError {

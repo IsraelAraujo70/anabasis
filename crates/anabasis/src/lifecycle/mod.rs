@@ -1,5 +1,5 @@
 //! Level 1 & Level 2 instance lifecycle manager (`anabasis run --sha`, `anabasis down`,
-//! and reusable clean-run orchestration for `pair`, `mutant`, and `suite`).
+//! and reusable clean-run orchestration for `pair`, `mutant`, and `run <DIR>`).
 //!
 //! Responsibilities:
 //! - Concurrent slot allocation (`0..slots`) with cross-platform exclusive file locks
@@ -65,13 +65,13 @@ use util::resolve_under;
 // Clean-run options & Workbench
 // -----------------------------------------------------------------------------
 
-/// Options passed to [`Workbench::run_once`] by `run`, `pair`, `mutant`, and `suite`.
+/// Options passed to [`Workbench::run_once`] by `run`, `pair`, and `mutant`.
 #[derive(Debug, Clone)]
 pub struct RunOnceOptions<'a> {
     /// Git commit/ref to test (Level 2). `None` runs Level 1 (or `HEAD` when a Level 2
     /// repo is configured without an explicit `--sha`).
     pub sha: Option<&'a str>,
-    /// Pre-reserved slot to reuse (used by `pair`, `mutant`, `suite`).
+    /// Pre-reserved slot to reuse (used by `pair`, `mutant`, `run <DIR>`).
     pub reservation: Option<&'a SlotReservation>,
     /// Optional suite-scoped running containers to reuse across specs on the same worker/slot.
     pub reused_containers: Option<&'a RunningContainers>,
@@ -93,7 +93,7 @@ pub struct RunOnceOptions<'a> {
     /// Standalone `anabasis run` leaves this `true`; `pair` and `mutant` set this `false`
     /// so they emit one combined replay at the parent evidence directory.
     pub generate_replay: bool,
-    /// Reusable environment of a suite worker (`lifecycle.reuse_environment`). Only `suite`
+    /// Reusable environment of a suite worker (`lifecycle.reuse_environment`). Only `run <DIR>`
     /// sets it; `run` of a file, `pair` and `mutant` always start from scratch, and a
     /// run inside a mutant worktree (`worktree_override`) ignores it.
     pub warm: Option<&'a WarmEnvironment>,

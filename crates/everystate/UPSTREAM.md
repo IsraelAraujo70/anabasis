@@ -93,8 +93,11 @@ thread-local read at each of these points.
   requests sent at the same time: any subset of them, each at most once and in
   any order, leads to that observation, and to no other. An entry's `"happened"`,
   taken from the answer to its request, says that the subset has it (`true`) or
-  does not (`false`), and a `null` entry is a request that is no action. A burst
-  with no effect needs no `stutter`. The hint of a mismatch names the actions that
+  does not (`false`), and a `null` entry is a request that is no action. A `false` entry with
+  `"when_disabled": true` also needs a state on the way that does not enable it. A burst
+  with no effect needs no `stutter`. Unobserved steps may also come between the
+  actions of the burst and the observation; an observation with an `"action"` is
+  checked as a burst of one when `hidden` is above 0, for the same reason. The hint of a mismatch names the actions that
   would have to go unobserved instead of proposing a larger `-hidden`. Upstream
   has nothing equivalent. Since 0.4.7 it carries violations of invariants and of
   action properties along the candidate behaviours; the burst search does too.

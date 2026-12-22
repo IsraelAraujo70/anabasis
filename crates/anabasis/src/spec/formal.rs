@@ -213,6 +213,10 @@ pub struct BurstAction {
         with = "super::status_list::optional"
     )]
     pub refused: Option<Vec<u16>>,
+    /// A refusal is right only if the model had the action disabled at some point between the
+    /// observation before this one and this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused_when_disabled: bool,
 }
 
 /// The statuses that mean a refusal, given the declared list.

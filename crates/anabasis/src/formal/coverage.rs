@@ -108,6 +108,10 @@ pub struct ModelCoverageReport {
     /// count as uncovered, and are in `uncovered_actions` too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inferred_actions: Vec<CoveredAction>,
+    /// Actions that only the test did in conforming runs, in place of something outside the
+    /// service. They count as uncovered, and are in `uncovered_actions` too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulated_actions: Vec<CoveredAction>,
     pub uncovered_actions: Vec<UncoveredAction>,
     pub coverage_pct: f64,
     pub budget: WitnessBudget,
@@ -137,6 +141,7 @@ impl ModelCoverageReport {
             total_actions: self.total_actions,
             covered_actions: redact_actions(&self.covered_actions),
             inferred_actions: redact_actions(&self.inferred_actions),
+            simulated_actions: redact_actions(&self.simulated_actions),
             uncovered_actions: self
                 .uncovered_actions
                 .iter()
@@ -180,6 +185,7 @@ pub fn compute_model_coverage_on_model(
 
     let mut observed: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     let mut inferred = observed.clone();
+    let mut simulated = observed.clone();
     for run in runs {
         // Only conforming runs contribute to model coverage (Section 5.3).
         if run.report.status != FormalStatus::Conforms {
@@ -191,6 +197,8 @@ pub fn compute_model_coverage_on_model(
             {
                 let counts = if step.inferred {
                     &mut inferred
+                } else if step.simulated {
+                    &mut simulated
                 } else {
                     &mut observed
                 };
@@ -207,6 +215,7 @@ pub fn compute_model_coverage_on_model(
         .cloned()
         .collect();
     inferred.retain(|action, _| uncovered_names.contains(action));
+    simulated.retain(|action, _| uncovered_names.contains(action));
     let to_covered = |counts: BTreeMap<String, (usize, BTreeSet<String>)>| -> Vec<CoveredAction> {
         counts
             .into_iter()
@@ -219,6 +228,7 @@ pub fn compute_model_coverage_on_model(
     };
     let covered_actions = to_covered(observed);
     let inferred_actions = to_covered(inferred);
+    let simulated_actions = to_covered(simulated);
 
     let search = if uncovered_names.is_empty() {
         WitnessSearchResult::default()
@@ -266,6 +276,7 @@ pub fn compute_model_coverage_on_model(
         total_actions,
         covered_actions,
         inferred_actions,
+        simulated_actions,
         uncovered_actions,
         coverage_pct,
         budget,

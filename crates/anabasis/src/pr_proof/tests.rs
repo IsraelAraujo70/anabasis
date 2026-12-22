@@ -33,6 +33,7 @@ fn make_model_cov(
                 })
                 .collect(),
             inferred_actions: Vec::new(),
+            simulated_actions: Vec::new(),
             uncovered_actions: uncovered
                 .iter()
                 .map(|a| UncoveredAction {

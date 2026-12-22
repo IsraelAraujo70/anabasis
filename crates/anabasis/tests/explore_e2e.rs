@@ -114,131 +114,40 @@ formal:
         t2:
           from: probe.wallet_state.refunds.t2
           as: int
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            debits:
-              "{{param.0}}":
-                from: "probe.wallet_state.debits.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   FailAndReverse:
-    steps:
-      - type: http
-        name: "fail-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/fail
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/fail
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   Refund:
-    steps:
-      - type: http
-        name: "refund-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/refund
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-            - path: "refunds.{{param.0}}"
-              equals: "{{state.refunds.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            refunds:
-              "{{param.0}}":
-                from: "probe.wallet_state.refunds.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/refund
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
+        - { path: "refunds.{{param.0}}", equals: "{{state.refunds.{{param.0}}}}" }
 "#
 }
 
@@ -877,55 +786,15 @@ formal:
       refunds:
         t1: { from: probe.wallet_state.refunds.t1, as: int }
         t2: { from: probe.wallet_state.refunds.t2, as: int }
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status:
-            one_of: [200, 409]
-        observe:
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            debits:
-              "{{param.0}}":
-                from: "probe.wallet_state.debits.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: [200, 409]
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-        observe:
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect: 200
 "#,
     )
     .unwrap();
@@ -981,4 +850,62 @@ actions:
     assert_eq!(rcode, 1, "repro-1.yaml must fail on buggy server: {rerr}");
     assert_eq!(rjson["outcome"], "fail");
     assert_eq!(rjson["formal"]["status"], "invariant");
+}
+
+/// The service of this project says on disk when it starts.
+#[test]
+fn an_action_map_with_errors_is_refused_with_all_of_them_before_a_service_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let example = repo_root().join("examples/python-wallet");
+    let map = r#"
+requires: { services: [wallet] }
+formal:
+  probes: { s: { type: http, service: wallet, method: GET, path: /state } }
+  initial: { probes: [s], state: { available: { from: probe.s.available } } }
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, expect: { json: { ok: true } } }
+  Refund: { POST: wallet/tx/refund, persona: PERSONA, expect: 200 }
+internal:
+  - Approve: { GET: wallet/state, expect: 200, interval_s: 0.05 }
+  - FailAndReverse: { GET: wallet/state, expect: { body: [{ path: a, exists: true }] } }
+"#;
+    let started = tmp.path().join("started");
+    let config = format!(
+        "version: 2\nservices:\n  wallet:\n    start: \"touch {}\"\n    port: 1\n    healthcheck: {{ path: /health, timeout_s: 1 }}\n",
+        started.display()
+    );
+    let (config_path, map_path) = (
+        tmp.path().join("anabasis.yaml"),
+        tmp.path().join("map.yaml"),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let explore = |map: &str| {
+        std::fs::write(&map_path, map).unwrap();
+        let tla = example.join("WalletLedger.tla");
+        let [config, map, tla] = [&config_path, &map_path, &tla].map(|p| p.to_str().unwrap());
+        let (code, _, _, stderr) =
+            run_bin(&["--config", config, "explore", "--spec", tla, "--map", map]);
+        assert_eq!(code, 3, "{stderr}");
+        assert!(!started.exists(), "a service was started");
+        stderr
+    };
+    let stderr = explore(&map.replace("persona: PERSONA, ", ""));
+    for part in [
+        "3 problems",
+        "calls.OpenAndDebit: unknown field `json`",
+        "internal.Approve: invalid type: floating point `0.05`",
+        "internal.FailAndReverse: missing field `status`",
+    ] {
+        assert!(stderr.contains(part), "{part}\n{stderr}");
+    }
+    // What does not agree with `anabasis.yaml` is found then too.
+    let map = map
+        .replace("{ json: { ok: true } }", "200")
+        .replace("0.05", "1");
+    let map = map.replace("expect: { body", "expect: { status: 200, body");
+    let stderr = explore(&map.replace("PERSONA", "nobody"));
+    assert!(
+        stderr.contains("calls.Refund: ") && stderr.contains("nobody"),
+        "{stderr}"
+    );
 }

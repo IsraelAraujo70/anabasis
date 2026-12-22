@@ -467,16 +467,8 @@ formal:
 concurrency:
   enabled: true
   same_action_groups: [Charge]
-actions:
-  Charge:
-    steps:
-      - type: http
-        name: charge
-        service: api
-        method: POST
-        path: /charge
-        expect: {{ status: 201 }}
-        observe: {{ action: Charge }}
+calls:
+  Charge: {{ POST: api/charge, expect: 201 }}
 ",
         pg_service::SEED
     )
@@ -529,6 +521,88 @@ fn explore_finds_the_race_and_writes_its_order() {
     // With a pool of 1 nothing was controlled, so nothing was verified.
     project.configure("FIXED: '1', POOL: '1'");
     project.anabasis(&EXPLORE).expect(2, "explore, pool of 1");
+}
+
+/// `Charge` is a `GET`, which `Expire` may disable, and a deposit does not get in its way: their burst
+/// has to accept a refusal, and to control the order all the same.
+#[test]
+fn explore_controls_the_order_of_calls_an_internal_action_may_disable() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '0'");
+    project.write(
+        "Order.tla",
+        "---- MODULE Order ----
+EXTENDS Integers
+VARIABLES status, charges, balance
+Init == status = \"open\" /\\ charges = 0 /\\ balance = 0
+Charge == status = \"open\" /\\ status' = \"paid\" /\\ charges' = charges + 1 /\\ UNCHANGED balance
+Expire == status = \"open\" /\\ status' = \"expired\" /\\ UNCHANGED <<charges, balance>>
+Deposit == balance < 100 /\\ balance' = balance + 10 /\\ UNCHANGED <<status, charges>>
+Next == Charge \\/ Expire \\/ Deposit
+Spec == Init /\\ [][Next]_<<status, charges, balance>>
+====
+",
+    );
+    project.write("Order.cfg", "SPECIFICATION Spec\n");
+    let map = format!(
+        "requires:
+  services: [api]
+  fixtures: [{{ name: seed, sql: \"{}\" }}]
+formal:
+  probes:
+    order: {{ type: http, service: api, method: GET, path: /order }}
+    account: {{ type: sql, query: SELECT balance FROM accounts WHERE id = 1 }}
+  initial:
+    probes: [order, account]
+    state:
+      status: {{ from: probe.order.status }}
+      charges: {{ from: probe.order.charges, as: int }}
+      balance: {{ from: probe.account.0.balance, as: int }}
+calls:
+  Charge: {{ GET: api/charge, expect: 201, has_effect: true }}
+  Deposit: {{ POST: api/deposit, expect: 201, try_forbidden: false }}
+internal: [Expire]
+",
+        pg_service::SEED
+    );
+    project.write("action-map.yaml", &map);
+    let explore = |seed: &str| {
+        let mut args = EXPLORE.to_vec();
+        args.extend(["--max-depth", "2", "--seed", seed]);
+        project.anabasis(&args)
+    };
+    let out = explore("1");
+    out.expect(1, "explore with the bug");
+    project
+        .anabasis(&["run", "out/repro-1.yaml"])
+        .expect(1, "the repro");
+
+    project.configure("FIXED: '1'");
+    for seed in ["1", "2", "3"] {
+        let fixed = explore(seed);
+        fixed.expect(0, "explore, fixed");
+        assert_eq!(fixed.json["interleave"]["uncontrolled"], 0, "{}", fixed.log);
+        assert!(fixed.json["covered_actions"].to_string().contains("Charge"));
+    }
+    assert!(contested_bursts(project.dir.path()) > 0);
+}
+
+/// The recorded traces with a burst of two requests that `Expire` may have disabled.
+fn contested_bursts(dir: &Path) -> usize {
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    entries
+        .map(|path| {
+            if path.is_dir() {
+                return contested_bursts(&path);
+            }
+            let is_trace = path.file_name().is_some_and(|n| n == "formal.json");
+            let text = is_trace.then(|| std::fs::read_to_string(&path).unwrap());
+            let lines = text.iter().flat_map(|t| t.lines());
+            lines
+                .filter(|l| l.matches("when_disabled").count() == 2)
+                .count()
+        })
+        .sum()
 }
 
 #[test]

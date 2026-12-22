@@ -1,4 +1,4 @@
-//! End-to-end CLI integration tests for Slice 6B (`anabasis suite`):
+//! End-to-end CLI integration tests for Slice 6B (`anabasis run <DIR>`):
 //! 1. Level 1 suite with 3 specs (`Pass`, persistent `Fail`, `Flaky`) + `forged_ip: true`
 //!    against a real loopback HTTP server -> exit `1`, `suite.json` + `suite.md`,
 //!    `replays/<fail>.{html,md}` & `replays/<flaky>.{html,md}` copied, `Pass` has no replay,

@@ -14,7 +14,7 @@
 //! 3. **Trace conformance checking** ([`check_formal_trace`], [`write_formal_report`]):
 //!    runs `everystate::conform::check_trace` inside a clean per-check arena thread,
 //!    produces a redacted [`FormalReport`] ready for `formal.json`, and computes
-//!    the pure [`VerdictEffect`] for `run`, `pair`, `mutant`, and `suite`.
+//!    the pure [`VerdictEffect`] for `run`, `pair`, and `mutant`.
 //! 4. **Suite model coverage & minimal witnesses** ([`compute_model_coverage`]):
 //!    aggregates TLA+ action coverage across conforming runs and runs a single
 //!    bounded BFS from `Init` to synthesize shortest-path witnesses for every
@@ -38,6 +38,7 @@ pub const DEFAULT_WITNESS_MAX_STATES: usize = 50_000;
 /// Default depth cap for uncovered-action witness BFS.
 pub const DEFAULT_WITNESS_MAX_DEPTH: usize = 20;
 
+pub(crate) use conformance::collect_declared_actions as declared_actions;
 pub use conformance::{
     FormalBehaviorStep, FormalDiagnostics, FormalDiff, FormalEnabled, FormalNearest, FormalReport,
     FormalStatus, VerdictEffect, check_formal_trace, check_formal_trace_on_model,

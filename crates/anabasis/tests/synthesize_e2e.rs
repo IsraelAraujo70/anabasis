@@ -3,7 +3,7 @@
 //!    `anabasis synthesize --spec examples/python-wallet/WalletLedger.tla --map <map> --mode action --target-action Refund --out <tmp.yaml>`
 //!    followed by `anabasis run <tmp.yaml>` against the real Python server,
 //!    proving exit `0` (`Pass`), `formal.status == "conforms"`, and `Refund` covered.
-//! 2. Closed-loop `suite` -> `suite.json` -> `anabasis synthesize --mode suite-uncovered`
+//! 2. Closed-loop `run <DIR>` -> `suite.json` -> `anabasis synthesize --mode suite-uncovered`
 //!    -> `anabasis run` covering the previously uncovered `Refund` action.
 //! 3. Counterexample mode via CLI on both a violable model (`status: "synthesized"`)
 //!    and a safe model (`status: "no_counterexample"`, exit `0`).
@@ -128,131 +128,40 @@ formal:
         t2:
           from: probe.wallet_state.refunds.t2
           as: int
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            debits:
-              "{{param.0}}":
-                from: "probe.wallet_state.debits.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   FailAndReverse:
-    steps:
-      - type: http
-        name: "fail-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/fail
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/fail
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   Refund:
-    steps:
-      - type: http
-        name: "refund-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/refund
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-            - path: "refunds.{{param.0}}"
-              equals: "{{state.refunds.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            refunds:
-              "{{param.0}}":
-                from: "probe.wallet_state.refunds.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/refund
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
+        - { path: "refunds.{{param.0}}", equals: "{{state.refunds.{{param.0}}}}" }
 "#
 }
 
@@ -386,21 +295,18 @@ AvailableNeverNegative == available >= 0
         r#"id_prefix: finding
 requires:
   services: [wallet]
+formal:
+  probes:
+    st: { type: http, service: wallet, method: GET, path: /state }
+  initial: { probes: [st], state: { available: { from: probe.st.available, as: int } } }
 concurrency:
   enabled: false
   same_action_groups: [OpenAndDebit]
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "debit-{{param.0}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: 200
 "#,
     )
     .unwrap();

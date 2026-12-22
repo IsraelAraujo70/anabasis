@@ -54,6 +54,7 @@ fn make_model_coverage(
                 })
                 .collect(),
             inferred_actions: Vec::new(),
+            simulated_actions: Vec::new(),
             uncovered_actions: uncovered
                 .iter()
                 .map(|(action, steps)| {
@@ -693,6 +694,7 @@ fn markdown_sanitizes_hostile_payloads_and_enforces_60k_ceiling() {
                     spec_ids: vec!["s1".to_string()],
                 }],
                 inferred_actions: Vec::new(),
+                simulated_actions: Vec::new(),
                 uncovered_actions: vec![UncoveredAction {
                     action: uncovered_action.clone(),
                     status: WitnessStatus::Found,

@@ -61,6 +61,31 @@ How to move from v2, with each error and what to do: [`docs/migrating-to-v3.md`]
 - `effect_optional`, `refused` and `try_forbidden` for each action of the action map, and `forbidden_calls` in `explore.json`.
 - `observe.burst` with one entry on `http` steps, and status classes in `one_of` (`4xx`).
 
+### Action maps say how each action happens
+
+**Changed (breaking)**
+
+- **An action map has three sections instead of `actions`:** `calls` (the test asks the service), `internal` (the service does it by itself, with the read that shows it, if any) and `simulated` (the test does it, in place of a provider, a person or the clock). See section 5.4 of the contract.
+  - To migrate, run any command with the old map: it is refused (exit `3`) with the section each action goes to. Then drop `observe.action` and `observe.params`, which the map now fills in.
+- **An action that only reads is refused.** A `SELECT` under the name of an action used to count it as covered, and a service that never did it passed.
+- **`internal` is the only list of what may go unobserved.** It becomes `formal.hidden_actions` in the generated specs, and `formal.hidden_actions` in a map is refused.
+- **Coverage counts what the service was seen to do.** An action observed on a `sql_write`, a clock step or a request to a provider goes to the new `simulated_actions`. One named by a step that only reads counts when a value read shows what it did, and is in `inferred_actions` otherwise. Both stay uncovered in `suite.json`, `explore.json` and `pr-proof`, so percentages go down and `--baseline-suite` needs a baseline made with this version.
+- Every step made from a map is observed, reading what `formal.initial` reads, unless it has an `observe` of its own. A map in which nothing reads the state is refused. A map can no longer have an `Init` action, and a name that the model does not have is refused.
+
+**Added**
+
+- `base` in a map: it starts from the `requires` and `formal` of a reproduction spec, instead of repeating them.
+- A short form for the steps of a map: `POST: api/orders`, `expect: 201`, `sql: SELECT ...`, `sql_write: ...` and `wait: { ... }`. `name` and `id_prefix` have defaults.
+- `gaps` in `explore.json` and `explore.md`: why each uncovered action is uncovered, and how many times it was called and refused. `not_driven` for each spec of `synthesize`.
+- `explore` takes into account that the service may have done some of its internal actions by itself: it does not ask for a forbidden action they may allow, and accepts the refusal of a call they may have disabled. A refusal that nothing explains is a bug.
+- `refused_when_disabled` in `observe.burst`: a refusal is right only if the model may have had the action disabled since the previous observation.
+- Errors in a map are all reported at once, with the action each one is in, before a service starts.
+
+**Fixed**
+
+- An internal action that happens between a request and its observation, or before the read that names it, is no longer a mismatch.
+- A map with a `clock` step, or an `exec` that reads a file, produced a spec that could not be read back.
+
 ### The suite spends its time testing, and says whose fault a failure is
 
 **Added**

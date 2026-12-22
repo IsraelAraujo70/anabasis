@@ -5,23 +5,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use everystate::conform::REST_KEY;
-use serde_json::Value;
 
-use crate::json_match::placeholders;
+use crate::formal::FormalStatus;
+use crate::runner::{Outcome, RunResult};
 use crate::spec::{
     BurstAction, FormalMode, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpExpect,
     HttpStep, ObserveSpec, ReproductionSpec, Role, StatusExpect, StatusOneOf, Step,
-    is_projection_descriptor, refusal_statuses,
+    refusal_statuses,
 };
 use crate::synthesize::{
-    ActionMap, ActionTemplate, TraceTransition, compact_spec_observations, expand_transition_steps,
+    ActionMap, MappedAction, Observer, TraceTransition, expand_transition_steps,
     format_output_formal_path, interpolate_initial_observe, merge_observations,
     render_and_validate_spec, slugify,
 };
 
 use super::driver::{CandidateEvent, CandidateTrace};
-use super::forbidden::saved_vars;
 
 /// HTTP client rejection status codes tolerated from losing requests in a
 /// competing (non-commuting) concurrent burst.
@@ -33,6 +31,49 @@ pub(super) const FORBIDDEN_STEP_PREFIX: &str = "forbidden-";
 pub(crate) struct CompiledCandidate {
     pub(crate) spec: ReproductionSpec,
     pub(crate) yaml: String,
+    pub(super) contested: Vec<Contested>,
+}
+
+/// A call of the trace that the service may refuse, though the walk went on as if it had not.
+pub(super) struct Contested {
+    event: usize,
+    /// 1-based step of the spec.
+    step: usize,
+    /// What its answer says.
+    entry: BurstAction,
+}
+
+impl CompiledCandidate {
+    /// The event of a contested call that was refused before `result` failed. What the walk did
+    /// after it was for a state the service was not in, so that failure says nothing.
+    pub(super) fn refused_before_failure(&self, result: &RunResult) -> Option<usize> {
+        if result.outcome == Outcome::Pass {
+            return None;
+        }
+        let failed = result.formal_report.as_ref().and_then(|report| {
+            let is_verdict = matches!(
+                report.status,
+                FormalStatus::Mismatch | FormalStatus::Invariant
+            );
+            is_verdict.then(|| {
+                report
+                    .diagnostics
+                    .as_ref()
+                    .and_then(|d| d.step_index)
+                    .unwrap_or(0)
+            })
+        });
+        let refused = |c: &&Contested| {
+            let mut seen = result.observations.iter();
+            let status = seen
+                .find(|o| o.step_index == c.step)
+                .and_then(|o| o.statuses.first());
+            c.step < self.spec.steps.len()
+                && failed.is_none_or(|step| step > c.step)
+                && status.is_some_and(|s| c.entry.happened(*s) == Some(false))
+        };
+        self.contested.iter().find(refused).map(|c| c.event)
+    }
 }
 
 pub(crate) fn compile_candidate_trace(
@@ -46,80 +87,92 @@ pub(crate) fn compile_candidate_trace(
     let mut steps: Vec<Step> = Vec::new();
     let mut step_counter = 0usize;
 
-    let fallback_initial_obs = action_map
+    let initial = action_map
         .formal
+        .initial
         .as_ref()
-        .and_then(|f| f.initial.as_ref())
         .map(|obs| interpolate_initial_observe(obs, &trace.initial_state))
         .transpose()?;
-    let fallback_concurrent_obs = fallback_initial_obs.clone().or_else(|| {
+
+    let mut observer = Observer::new(action_map);
+    let (mut silent_run, mut longest_silent_run) = (0, 0);
+    let action_of = |tr: &TraceTransition| {
         action_map
-            .formal
-            .as_ref()
-            .and_then(|f| f.observe_defaults.as_ref())
-            .filter(|d| !d.state.is_empty())
-            .map(|_| ObserveSpec::default())
-    });
+            .actions
+            .get(&tr.action)
+            .ok_or_else(|| anyhow!("action '{}' is not in the action map", tr.action))
+    };
 
-    // What a forbidden call may rely on: the variables saved so far, and whether every step so far
-    // was observed, without which the checker does not know the state the call is made in.
-    let mut saved: BTreeSet<String> = BTreeSet::new();
-    let mut all_observed = true;
-
-    for event in &trace.events {
+    let mut contested_calls = Vec::new();
+    for (position, event) in trace.events.iter().enumerate() {
         match event {
             CandidateEvent::Forbidden { transition, .. } => {
                 step_counter += 1;
-                let tpl = action_map.actions.get(&transition.action).ok_or_else(|| {
-                    anyhow!(
-                        "action '{}' missing from action_map.actions",
-                        transition.action
-                    )
-                })?;
-                let expanded = expand_transition_steps(step_counter, transition, tpl)?;
+                let action = action_of(transition)?;
+                let expanded = expand_transition_steps(step_counter, transition, action)?;
                 let Some(Step::Http(http)) = expanded.into_iter().next() else {
                     bail!(
                         "forbidden call '{}' did not expand to an HTTP step",
                         transition.action
                     );
                 };
-                let observe = all_observed
-                    .then(|| unchanged_state(action_map, transition, &http, &saved))
-                    .transpose()?
-                    .flatten();
-                steps.push(Step::Http(forbidden_step(http, transition, tpl, observe)));
+                let observe = observer.after_refusal(&http, &transition.state)?;
+                steps.push(Step::Http(forbidden_step(
+                    http, transition, action, observe,
+                )));
             }
-            CandidateEvent::Sequential { transition, .. } => {
+            CandidateEvent::Sequential {
+                transition,
+                contested,
+                ..
+            } => {
                 step_counter += 1;
-                let tpl = action_map.actions.get(&transition.action).ok_or_else(|| {
-                    anyhow!(
-                        "action '{}' missing from action_map.actions",
-                        transition.action
-                    )
-                })?;
-                let expanded = expand_transition_steps(step_counter, transition, tpl)?;
-                saved_vars(&expanded, &mut saved);
-                all_observed &= expanded.iter().any(|s| s.observe().is_some());
-                steps.extend(expanded);
+                if *contested {
+                    let action = action_of(transition)?;
+                    let expanded = expand_transition_steps(step_counter, transition, action)?;
+                    let Some(Step::Http(http)) = expanded.into_iter().next() else {
+                        bail!("contested call '{}' is not a request", transition.action);
+                    };
+                    let observe = observer.after_refusal(&http, &transition.state)?;
+                    let entry = BurstAction {
+                        refused_when_disabled: true,
+                        ..transition.burst_action(action, &http.expect.status)
+                    };
+                    steps.push(Step::Http(contested_step(http, entry.clone(), observe)));
+                    contested_calls.push(Contested {
+                        event: position,
+                        step: steps.len(),
+                        entry,
+                    });
+                    silent_run = 0;
+                    continue;
+                }
+                let done = observer.steps(step_counter, transition)?;
+                silent_run = if done.is_empty() { silent_run + 1 } else { 0 };
+                longest_silent_run = longest_silent_run.max(silent_run);
+                steps.extend(done);
             }
             CandidateEvent::ConcurrentBurst {
                 transitions,
                 commuting,
+                contested,
                 ..
             } => {
+                silent_run = 0;
                 let burst_start = step_counter + 1;
                 let mut http_steps: Vec<HttpStep> = Vec::with_capacity(transitions.len());
                 let mut burst: Vec<BurstAction> = Vec::with_capacity(transitions.len());
                 for tr in transitions {
                     step_counter += 1;
-                    let tpl = action_map.actions.get(&tr.action).ok_or_else(|| {
-                        anyhow!("action '{}' missing from action_map.actions", tr.action)
-                    })?;
-                    let expanded = expand_transition_steps(step_counter, tr, tpl)?;
+                    let tpl = action_of(tr)?;
+                    let expanded = observer.steps(step_counter, tr)?;
                     if expanded.len() == 1
                         && let Step::Http(h) = expanded.into_iter().next().unwrap()
                     {
-                        burst.push(tr.burst_action(tpl, &h.expect.status));
+                        burst.push(BurstAction {
+                            refused_when_disabled: *contested,
+                            ..tr.burst_action(tpl, &h.expect.status)
+                        });
                         http_steps.push(h);
                     } else {
                         bail!(
@@ -128,16 +181,13 @@ pub(crate) fn compile_candidate_trace(
                         );
                     }
                 }
-                let concurrent_step = build_concurrent_step(
+                steps.push(Step::HttpConcurrent(build_concurrent_step(
                     burst_start,
                     step_counter,
                     burst,
                     &http_steps,
                     *commuting,
-                    fallback_concurrent_obs.as_ref(),
-                );
-                all_observed &= concurrent_step.observe.is_some();
-                steps.push(Step::HttpConcurrent(concurrent_step));
+                )));
             }
         }
     }
@@ -146,9 +196,15 @@ pub(crate) fn compile_candidate_trace(
         bail!("explored trace produced 0 concrete steps");
     }
 
-    let mut formal = build_explore_formal_spec(action_map, trace, out_hint, search_roots)?;
-    if let Some(init_obs) = fallback_initial_obs {
-        formal.initial = Some(init_obs);
+    let mut formal = build_explore_formal_spec(
+        action_map,
+        trace,
+        longest_silent_run,
+        out_hint,
+        search_roots,
+    );
+    if initial.is_some() {
+        formal.initial = initial;
     }
 
     let source = action_map
@@ -175,7 +231,7 @@ pub(crate) fn compile_candidate_trace(
         formal: Some(formal),
         steps,
     };
-    compact_spec_observations(&mut spec);
+    observer.finish(&mut spec)?;
 
     let yaml = render_and_validate_spec(&spec)?;
     let validated = ReproductionSpec::parse_str(&yaml)
@@ -184,6 +240,7 @@ pub(crate) fn compile_candidate_trace(
     Ok(CompiledCandidate {
         spec: validated,
         yaml,
+        contested: contested_calls,
     })
 }
 
@@ -192,7 +249,7 @@ pub(crate) fn compile_candidate_trace(
 fn forbidden_step(
     http: HttpStep,
     transition: &TraceTransition,
-    tpl: &ActionTemplate,
+    tpl: &MappedAction,
     observe: Option<ObserveSpec>,
 ) -> HttpStep {
     let burst = transition.burst_action(tpl, &http.expect.status);
@@ -219,67 +276,33 @@ fn forbidden_step(
     }
 }
 
-/// Observes the state after a refused call. The template's own `observe` describes a success, so
-/// only what comes from probes is kept, and what `formal.initial` observes is added to it. `None`
-/// when `observe_defaults`, which every observation inherits, needs more than that.
-fn unchanged_state(
-    action_map: &ActionMap,
-    transition: &TraceTransition,
-    http: &HttpStep,
-    saved: &BTreeSet<String>,
-) -> Result<Option<ObserveSpec>> {
-    let formal = action_map.formal.as_ref();
-    let mut usable: BTreeSet<&str> = BTreeSet::new();
-    for (name, probe) in formal.iter().flat_map(|f| &f.probes) {
-        if placeholders(&serde_json::to_string(probe)?).is_subset(saved) {
-            usable.insert(name);
+/// A call that one of the service's internal actions may have disabled by now, so a refusal may be
+/// right too. The checker still ties the answer to what happened, and a refusal to a state in which
+/// the call was disabled.
+fn contested_step(http: HttpStep, entry: BurstAction, observe: Option<ObserveSpec>) -> HttpStep {
+    let mut one_of = match &http.expect.status {
+        StatusExpect::Single(status) => vec![*status],
+        StatusExpect::OneOf(list) => list.one_of.clone(),
+    };
+    for status in refusal_statuses(entry.refused.as_deref()) {
+        if !one_of.contains(&status) {
+            one_of.push(status);
         }
     }
-    if let Some(defaults) = formal.and_then(|f| f.observe_defaults.as_ref())
-        && !(defaults.probes.iter().all(|p| usable.contains(p.as_str()))
-            && defaults
-                .state
-                .values()
-                .all(|v| from_probes(v, &usable, saved)))
-    {
-        return Ok(None);
+    HttpStep {
+        expect: HttpExpect {
+            status: StatusExpect::OneOf(StatusOneOf { one_of }),
+            headers: Vec::new(),
+            raw: None,
+            body: Vec::new(),
+        },
+        save: BTreeMap::new(),
+        observe: Some(ObserveSpec {
+            burst: vec![Some(entry)],
+            ..observe.unwrap_or_default()
+        }),
+        ..http
     }
-
-    let initial = formal
-        .and_then(|f| f.initial.as_ref())
-        .map(|obs| interpolate_initial_observe(obs, &transition.state))
-        .transpose()?;
-    let mut kept: Vec<ObserveSpec> = Vec::new();
-    for mut obs in initial.into_iter().chain(http.observe.clone()) {
-        obs.probes.retain(|p| usable.contains(p.as_str()));
-        obs.state.retain(|_, v| from_probes(v, &usable, saved));
-        kept.push(obs);
-    }
-    let merged = merge_observations(kept.iter()).unwrap_or_default();
-    Ok(Some(ObserveSpec {
-        action: None,
-        params: None,
-        ..merged
-    }))
-}
-
-/// Whether every value of a state projection is read by one of `probes`, with variables in `saved`.
-fn from_probes(expr: &Value, probes: &BTreeSet<&str>, saved: &BTreeSet<String>) -> bool {
-    let Value::Object(map) = expr else {
-        return false;
-    };
-    if !placeholders(&expr.to_string()).is_subset(saved) {
-        return false;
-    }
-    if is_projection_descriptor(map) {
-        let from = map.get("from").and_then(Value::as_str).unwrap_or_default();
-        let probe = from
-            .strip_prefix("probe.")
-            .and_then(|p| p.split('.').next());
-        return probe.is_some_and(|name| probes.contains(name));
-    }
-    map.iter()
-        .all(|(key, value)| key == REST_KEY || from_probes(value, probes, saved))
 }
 
 fn build_concurrent_step(
@@ -288,7 +311,6 @@ fn build_concurrent_step(
     burst: Vec<BurstAction>,
     http_steps: &[HttpStep],
     commuting: bool,
-    fallback_initial_obs: Option<&ObserveSpec>,
 ) -> HttpConcurrentStep {
     let distinct_actions: Vec<String> = burst
         .iter()
@@ -341,6 +363,8 @@ fn build_concurrent_step(
         // Competing burst: winners return template status(es), losers return 4xx conflict/rejection
         // or a status their action declares as a refusal.
         all_statuses.extend(burst.iter().flat_map(|b| b.refused.iter().flatten()));
+        let contested = burst.iter().filter(|b| b.refused_when_disabled);
+        all_statuses.extend(contested.flat_map(|b| refusal_statuses(b.refused.as_deref())));
         for &code in COMPETING_BURST_CLIENT_STATUSES {
             all_statuses.insert(code);
         }
@@ -353,8 +377,7 @@ fn build_concurrent_step(
     // Merge post-burst observations and replace action/params with the burst's actions, so
     // `everystate::conform` accepts any order of the ones that were answered with a success, and
     // nothing else.
-    let mut observe = merge_observations(http_steps.iter().filter_map(|h| h.observe.as_ref()))
-        .or_else(|| fallback_initial_obs.cloned());
+    let mut observe = merge_observations(http_steps.iter().filter_map(|h| h.observe.as_ref()));
     if let Some(obs) = &mut observe {
         obs.action = None;
         obs.params = None;
@@ -381,34 +404,19 @@ fn build_concurrent_step(
 fn build_explore_formal_spec(
     action_map: &ActionMap,
     trace: &CandidateTrace,
+    silent_run: usize,
     out_hint: Option<&Path>,
     search_roots: &[PathBuf],
-) -> Result<FormalSpec> {
-    let tpl = action_map.formal.clone().unwrap_or_default();
-
+) -> FormalSpec {
     let spec = format_output_formal_path(&trace.spec_path, out_hint, search_roots);
     let cfg = trace
         .cfg_path
         .as_deref()
         .map(|p| format_output_formal_path(p, out_hint, search_roots));
 
-    Ok(FormalSpec {
-        spec,
-        cfg,
-        specification: tpl.specification,
-        init: tpl.init,
-        next: tpl.next,
-        constants: tpl.constants,
-        invariants: tpl.invariants,
-        hidden: tpl.hidden,
-        hidden_actions: tpl.hidden_actions,
-        stutter: tpl.stutter,
-        limit: tpl.limit,
-        constraints: tpl.constraints,
+    FormalSpec {
         // Explore always enforces strict formal conformance!
         mode: FormalMode::Strict,
-        probes: tpl.probes,
-        observe_defaults: tpl.observe_defaults,
-        initial: tpl.initial,
-    })
+        ..action_map.formal_spec(spec, cfg, silent_run)
+    }
 }

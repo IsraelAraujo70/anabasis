@@ -47,6 +47,7 @@ fn make_run_result(
         observations: 3,
         covered_actions: 2,
         inferred_actions: 0,
+        simulated_actions: 0,
         total_actions: 4,
         report_path: PathBuf::from("/nonexistent/formal.json"),
     });
@@ -63,6 +64,7 @@ fn make_run_result(
         declared_actions: vec!["OpenAndDebit".into(), "Approve".into()],
         covered_actions: vec!["OpenAndDebit".into()],
         inferred_actions: Vec::new(),
+        simulated_actions: Vec::new(),
         behavior: Vec::new(),
         diagnostics: invariant_name.map(|inv| FormalDiagnostics {
             invariant_name: Some(inv.to_string()),

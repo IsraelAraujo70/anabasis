@@ -937,6 +937,7 @@ fn dual_track_conforming_trace_with_hidden_and_stutter_steps() {
             ]),
             step_index: Some(0),
             step_name: Some("initial".into()),
+            actors: Vec::new(),
         },
         ProjectedObservation {
             action: Some("Approve".into()),
@@ -949,6 +950,7 @@ fn dual_track_conforming_trace_with_hidden_and_stutter_steps() {
             ]),
             step_index: Some(2),
             step_name: Some("Confirm settlement".into()),
+            actors: Vec::new(),
         },
         ProjectedObservation {
             action: None,
@@ -960,6 +962,7 @@ fn dual_track_conforming_trace_with_hidden_and_stutter_steps() {
             ]),
             step_index: Some(3),
             step_name: Some("Verify unchanged balance".into()),
+            actors: Vec::new(),
         },
     ];
 
@@ -1107,6 +1110,7 @@ fn dual_track_mismatch_includes_nearest_enabled_and_step_link() {
             ]),
             step_index: Some(0),
             step_name: Some("initial".into()),
+            actors: Vec::new(),
         },
         ProjectedObservation {
             action: Some("OpenAndDebit".into()),
@@ -1118,6 +1122,7 @@ fn dual_track_mismatch_includes_nearest_enabled_and_step_link() {
             ]),
             step_index: Some(2),
             step_name: Some("Debit wallet".into()),
+            actors: Vec::new(),
         },
     ];
 
@@ -1213,6 +1218,7 @@ fn dual_track_invariant_violation_links_counterexample_behavior() {
             ]),
             step_index: Some(0),
             step_name: Some("initial".into()),
+            actors: Vec::new(),
         },
         ProjectedObservation {
             action: Some("OpenAndDebit".into()),
@@ -1224,6 +1230,7 @@ fn dual_track_invariant_violation_links_counterexample_behavior() {
             ]),
             step_index: Some(1),
             step_name: Some("Overdraft transfer".into()),
+            actors: Vec::new(),
         },
     ];
 
@@ -1308,6 +1315,7 @@ fn dual_track_pair_compares_before_mismatch_against_after_conforms() {
         ]),
         step_index: Some(0),
         step_name: Some("initial".into()),
+        actors: Vec::new(),
     };
 
     let before_report = check_formal_trace(
@@ -1327,6 +1335,7 @@ fn dual_track_pair_compares_before_mismatch_against_after_conforms() {
                 ]),
                 step_index: Some(1),
                 step_name: Some("Debit wallet".into()),
+                actors: Vec::new(),
             },
         ],
     )
@@ -1350,6 +1359,7 @@ fn dual_track_pair_compares_before_mismatch_against_after_conforms() {
                 ]),
                 step_index: Some(1),
                 step_name: Some("Debit wallet".into()),
+                actors: Vec::new(),
             },
         ],
     )

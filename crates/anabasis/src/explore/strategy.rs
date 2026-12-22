@@ -12,12 +12,12 @@ use serde_json::Value;
 
 use crate::spec::MAX_CONCURRENT_REQUESTS;
 use crate::synthesize::{
-    TraceTransition, hash_state, state_passes_constraints, state_to_json_map,
+    ActionMap, How, TraceTransition, hash_state, state_passes_constraints, state_to_json_map,
     transition_from_action,
 };
 
-use super::driver::{CandidateEvent, CandidateTrace, SplitMix64};
-use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position};
+use super::driver::{CandidateEvent, CandidateTrace, SplitMix64, drop_silent_tail, fits_a_burst};
+use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position, call_label};
 
 pub(super) struct WorkerExplorerState {
     pub(super) rng: SplitMix64,
@@ -36,6 +36,9 @@ struct EnabledTransition {
     action_label: String,
     succ_state: StateRef,
     succ_hash: u64,
+    /// An internal action that no step shows: the walk goes through it, and does not aim at it.
+    silent: bool,
+    internal: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -46,9 +49,7 @@ pub(super) fn generate_guided_trace(
     cfg_path: Option<&Path>,
     init_states: &[(StateRef, u64)],
     respect_constraints: bool,
-    mapped_actions: &BTreeSet<String>,
-    http_groupable_actions: &BTreeSet<String>,
-    same_action_groups: &[String],
+    action_map: &ActionMap,
     forbidden: &ForbiddenCalls<'_>,
     max_depth: usize,
     concurrency: f64,
@@ -80,31 +81,47 @@ pub(super) fn generate_guided_trace(
 
     let mut saved: BTreeSet<String> = BTreeSet::new();
 
-    for depth in 0..=max_depth {
-        // A forbidden call changes nothing, so it is not a step of the walk.
-        let at = Position {
-            state: &cur_state,
-            json: &cur_json,
-            saved: &saved,
-        };
-        let cur_hash = *visited_state_hashes.last().expect("starts with Init");
-        events.extend(forbidden.pick(
-            &at,
-            cur_hash,
-            &mut st.forbidden_rng,
-            &mut st.forbidden_hits,
-        )?);
+    let hidden = action_map.formal_spec(String::new(), None, 0).hidden;
+    let mut cur_hash = cur_hash;
+    // Steps the walk takes, and internal actions in a row that no step shows.
+    let (mut depth, mut silent_run) = (0, 0);
+
+    loop {
+        // A forbidden call changes nothing, so it is not a step of the walk. After an internal
+        // action that no step shows, the service may still be where the call is allowed.
+        if silent_run == 0 {
+            let at = Position {
+                state: &cur_state,
+                json: &cur_json,
+                saved: &saved,
+            };
+            events.extend(forbidden.pick(
+                &at,
+                cur_hash,
+                &mut st.forbidden_rng,
+                &mut st.forbidden_hits,
+            )?);
+        }
         if depth == max_depth {
             break;
         }
-        let enabled = enumerate_mapped_enabled(
+        let mut enabled = enumerate_mapped_enabled(
             model,
             ck,
             &cur_state,
             nvars,
             respect_constraints,
-            mapped_actions,
+            action_map,
         )?;
+        if silent_run >= hidden.unwrap_or(0) {
+            // The checker would not find its way through more of them.
+            enabled.retain(|e| !e.silent);
+        }
+        // Calls the service may have disabled by itself: only the answer to a request tells.
+        let lost = forbidden.may_be_lost(&cur_state)?;
+        enabled.retain(|e| {
+            e.internal || !lost.contains(&e.action_label) || forbidden.is_one_request(e.act_idx)
+        });
         if enabled.is_empty() {
             break;
         }
@@ -121,7 +138,12 @@ pub(super) fn generate_guided_trace(
             let http_eligible: Vec<usize> = enabled
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| http_groupable_actions.contains(&e.action_name))
+                .filter(|(_, e)| {
+                    action_map
+                        .actions
+                        .get(&e.action_name)
+                        .is_some_and(fits_a_burst)
+                })
                 .map(|(idx, _)| idx)
                 .collect();
 
@@ -136,10 +158,32 @@ pub(super) fn generate_guided_trace(
                     &enabled,
                     &weights,
                     &http_eligible,
-                    same_action_groups,
+                    &action_map.concurrency.same_action_groups,
                     &mut st.rng,
                 )?
             {
+                let burst_choice = match burst_choice {
+                    ChosenBurst::Commuting {
+                        act_indices,
+                        transitions,
+                        intermediate_hashes,
+                        final_hash,
+                        ..
+                    } if act_indices
+                        .iter()
+                        .any(|&i| lost.contains(&call_label(&model.actions[i]))) =>
+                    {
+                        let mut candidate_hashes = intermediate_hashes;
+                        candidate_hashes.push(final_hash);
+                        ChosenBurst::Competing {
+                            act_indices,
+                            transitions,
+                            candidate_hashes,
+                            contested: true,
+                        }
+                    }
+                    other => other,
+                };
                 match burst_choice {
                     ChosenBurst::Commuting {
                         act_indices,
@@ -169,15 +213,20 @@ pub(super) fn generate_guided_trace(
                             act_indices,
                             transitions,
                             commuting: true,
+                            contested: false,
                         });
                         cur_state = final_state;
                         cur_json = final_json;
+                        cur_hash = final_hash;
+                        depth += 1;
+                        silent_run = 0;
                         continue;
                     }
                     ChosenBurst::Competing {
                         act_indices,
                         transitions,
                         candidate_hashes,
+                        contested,
                     } => {
                         for h in candidate_hashes {
                             visited_state_hashes.push(h);
@@ -194,6 +243,7 @@ pub(super) fn generate_guided_trace(
                             act_indices,
                             transitions,
                             commuting: false,
+                            contested,
                         });
                         // Winner is nondeterministic on a clean API, so end the walk cleanly here.
                         break;
@@ -205,6 +255,7 @@ pub(super) fn generate_guided_trace(
         // Sequential coverage-guided step.
         let chosen_idx = st.rng.pick_weighted(&weights);
         let chosen = &enabled[chosen_idx];
+        let contested = !chosen.internal && lost.contains(&chosen.action_label);
         let next_json = state_to_json_map(model, &chosen.succ_state);
         let tr =
             transition_from_action(&model.actions[chosen.act_idx], cur_json, next_json.clone());
@@ -216,20 +267,32 @@ pub(super) fn generate_guided_trace(
         *st.global_label_hits
             .entry(chosen.action_label.clone())
             .or_insert(0) += 1;
-        visited_state_hashes.push(chosen.succ_hash);
         trace_visited.insert(chosen.succ_hash);
         st.global_visited_states.insert(chosen.succ_hash);
+        if chosen.silent {
+            silent_run += 1;
+        } else {
+            visited_state_hashes.push(chosen.succ_hash);
+            depth += 1;
+            silent_run = 0;
+        }
+        cur_hash = chosen.succ_hash;
 
         forbidden.record_saved(&tr, &mut saved)?;
         events.push(CandidateEvent::Sequential {
             act_idx: chosen.act_idx,
             transition: tr,
+            contested,
         });
+        if contested && forbidden.saves(chosen.act_idx) {
+            break;
+        }
 
         cur_state = chosen.succ_state.clone();
         cur_json = next_json;
     }
 
+    drop_silent_tail(&mut events, action_map);
     Ok(CandidateTrace {
         root_name: model.root_name.clone(),
         spec_path: spec_path.to_path_buf(),
@@ -248,7 +311,7 @@ fn transition_weight(
     trace_visited: &HashSet<u64>,
     st: &WorkerExplorerState,
 ) -> f64 {
-    let mut w = if !confirmed_covered.contains(&e.action_name) {
+    let mut w = if !e.silent && !confirmed_covered.contains(&e.action_name) {
         if !walk_actions.contains(&e.action_name) {
             1000.0
         } else {
@@ -288,6 +351,8 @@ enum ChosenBurst {
         act_indices: Vec<usize>,
         transitions: Vec<TraceTransition>,
         candidate_hashes: Vec<u64>,
+        /// They commute, and an internal action may disable one of them.
+        contested: bool,
     },
 }
 
@@ -448,6 +513,7 @@ fn choose_concurrent_burst(
                 act_indices,
                 transitions,
                 candidate_hashes,
+                contested: false,
             }))
         }
         BurstOption::Duplicate(idx, count) => {
@@ -459,6 +525,7 @@ fn choose_concurrent_burst(
                 act_indices: vec![e.act_idx; n],
                 transitions: vec![tr; n],
                 candidate_hashes: vec![e.succ_hash],
+                contested: false,
             }))
         }
     }
@@ -585,7 +652,7 @@ fn enumerate_mapped_enabled(
     cur_state: &StateRef,
     nvars: usize,
     respect_constraints: bool,
-    mapped_actions: &BTreeSet<String>,
+    action_map: &ActionMap,
 ) -> Result<Vec<EnabledTransition>> {
     let mut succs = Vec::new();
     let mut acts = Vec::new();
@@ -596,7 +663,7 @@ fn enumerate_mapped_enabled(
     for (succ_state, &act_raw) in succs.into_iter().zip(acts.iter()) {
         let act_idx = act_raw as usize;
         let act = &model.actions[act_idx];
-        if !mapped_actions.contains(act.part_name()) {
+        if !action_map.actions.contains_key(act.part_name()) {
             continue;
         }
         if respect_constraints
@@ -610,6 +677,8 @@ fn enumerate_mapped_enabled(
         let action_label = format!("{}{}", act.part_name(), act.part_params());
         out.push(EnabledTransition {
             act_idx,
+            silent: action_map.is_silent(act.part_name()),
+            internal: action_map.actions[act.part_name()].how == How::Internal,
             action_name: act.part_name().to_string(),
             action_label,
             succ_state,

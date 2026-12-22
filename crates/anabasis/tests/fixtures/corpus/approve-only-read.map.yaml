@@ -1,0 +1,16 @@
+# The service approves by itself, and this map passes a read off as the approval.
+requires: { services: [wallet] }
+formal:
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      status:
+        t1: { from: probe.wallet_state.status.t1 }
+        t2: { from: probe.wallet_state.status.t2 }
+  initial: {}
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, body: { tx: "{{param.0}}" }, expect: 200 }
+  Approve: { GET: wallet/state, expect: 200 }

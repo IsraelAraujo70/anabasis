@@ -279,3 +279,69 @@ fn guide_models_the_checker_refuses() {
         wallet.expect("anabasis check M.tla", code, says);
     }
 }
+
+#[test]
+fn guide_action_maps() {
+    let [old, error, new] = &guide_blocks("Action maps: calls, internal, simulated")[..] else {
+        panic!("blocks");
+    };
+    let wallet = Wallet::new();
+    let example = read("examples/python-wallet/action-map.yaml");
+    let (head, _) = example.split_once("# Every action").unwrap();
+    let line = "anabasis synthesize --spec WalletLedger.tla --map map.yaml --target-action OpenAndDebit --out o.yaml";
+    wallet.write("map.yaml", &format!("{head}{old}"));
+    wallet.expect(line, 3, error);
+    wallet.write("map.yaml", &format!("{head}{new}"));
+    wallet.expect(line, 0, "synthesized");
+    wallet.expect("anabasis run o.yaml", 0, "conforms");
+}
+
+/// The action maps of the README and of the skill that `init` writes, with a model that has their
+/// actions: a call, what a third party does, and what the service does after it.
+#[test]
+fn readme_and_skill_action_maps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let write = |file: &str, text: String| std::fs::write(dir.join(file), text).unwrap();
+    assert!(shell("anabasis init", dir).status.success());
+    let skill = std::fs::read_to_string(dir.join(".agents/skills/anabasis/SKILL.md")).unwrap();
+    let readme = read("README.md");
+    for (text, call, bank, spec) in [
+        (&readme, "Open", "BankPays", "withdrawal"),
+        (&skill, "Pay", "BankConfirms", "pay"),
+    ] {
+        let map = text
+            .split("```yaml\n")
+            .find(|block| block.starts_with("base:"))
+            .unwrap();
+        write("map.yaml", map.split("```").next().unwrap().to_string());
+        write(
+            "M.tla",
+            format!(
+                "---- MODULE M ----\nVARIABLES st, paid\nInit == st = \"NEW\" /\\ paid = FALSE\n\
+                 {call}(o) == st = \"NEW\" /\\ st' = \"OPEN\" /\\ UNCHANGED paid\n\
+                 {bank} == st = \"OPEN\" /\\ ~paid /\\ paid' = TRUE /\\ UNCHANGED st\n\
+                 Settle == st = \"OPEN\" /\\ paid /\\ st' = \"SETTLED\" /\\ UNCHANGED paid\n\
+                 Next == (\\E o \\in {{\"o1\"}} : {call}(o)) \\/ {bank} \\/ Settle\n====\n"
+            ),
+        );
+        write("M.cfg", "INIT Init\nNEXT Next\n".to_string());
+        write(
+            &format!("specs/{spec}.yaml"),
+            "id: base\ntitle: base\nsource: docs\nrequires: { services: [api] }\nformal:\n  \
+             spec: M.tla\n  probes: { s: { type: sql, query: SELECT 1 } }\n  initial: { probes: [s], \
+             state: { st: { from: probe.s.0.st } } }\nsteps:\n  - { type: http, name: a, service: api, \
+             method: GET, path: /health, expect: { status: 200 } }\n"
+                .to_string(),
+        );
+        let line =
+            "anabasis synthesize --spec M.tla --map map.yaml --target-action Settle --out o.yaml";
+        let out = shell(line, dir);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{call}: {stderr}");
+        let made = std::fs::read_to_string(dir.join("o.yaml")).unwrap();
+        for action in [call, bank, "Settle"] {
+            assert!(made.contains(&format!("action: {action}\n")), "{made}");
+        }
+    }
+}
