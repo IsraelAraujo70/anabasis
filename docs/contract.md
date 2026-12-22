@@ -861,9 +861,26 @@ Reports from before it have no `reach`.
 
 The summary of a failure has the order. `together` is the most requests that were
 at the database at the same time: with 5 requests and a pool of 2 it is 2, and
-that is all that was ordered. `background` lists the commands the
-service sends by itself (a worker, a health check): they are recognized because
-they were also seen before the first request of the run, and they are not held.
+that is all that was ordered. `background` lists the commands that belong to no
+request, and were not held.
+
+**Whose a command is.** Only one request runs in the service at a time, so a
+command that comes is of the request that is running, unless the service sent it
+by itself (a cron, a worker, a health check). The words do not tell, because with
+an ORM a cron and a request send the same ones. So a command whose words were also
+seen before the first request of the run waits, and what the request does tells:
+
+- the request goes on without it (another command, or its answer): it is the
+  service's own, and passes;
+- the request stays silent, for 30 ms right after it moved and for 200 ms
+  otherwise: it is the request's, and is held as any other one.
+
+The same goes for the first command of a transaction, and the others follow it.
+In a transaction taken for the service's, a command the service never sent before
+is held all the same. A transaction that was open when the requests were sent is
+the service's. A command that was given to a request only because of its silence
+counts for `together` once the request goes on right after it, so a worker does
+not stand in for a request that waits for a lock in memory.
 
 **When the order was not controlled**, `uncontrolled` says why, and a run whose
 answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
@@ -909,6 +926,25 @@ proxy that ends with the run. It behaves as with `requires.fresh_environment`.
 a queue or in memory runs when it runs. A lease or lock that expires in less than
 1.5 s can expire because of the hold. A connection pooler between the service and
 Postgres hides which connection waits for which.
+
+Whose a command is comes from what is seen, so these are not held, and only
+`background` shows them:
+
+- a command the service also sends by itself, when a request sends it at the same
+  time as another one on a second connection;
+- a command that begins after its request was answered.
+
+And these are held, but may be counted for the wrong request, which adds to its
+switches or makes a recorded `order` match less:
+
+- a command of a worker that the service had not sent before the first request,
+  such as the update of an outbox that was empty until then. When it comes while a
+  request waits for a lock in memory, `together` counts it too;
+- a command of a worker that comes while a request computes for longer than the
+  silence above, or a command of a request that was silent for more than 250 ms.
+
+A part of the service that reaches the database by another address (a replica, a
+Unix socket, a URL built from parts) is not seen at all.
 
 ---
 

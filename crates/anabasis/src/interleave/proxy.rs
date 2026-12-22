@@ -767,11 +767,15 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
     {
         state = shared.wait(state, Duration::from_millis(50));
     }
-    if let Some(conn) = state.conns.get_mut(&id)
-        && conn.phase == Phase::Parked
-    {
-        conn.phase = Phase::Running;
-        conn.running_since = Instant::now();
+    let State { conns, burst, .. } = &mut *state;
+    match (conns.get_mut(&id), burst) {
+        (Some(conn), _) if conn.phase == Phase::Parked => {
+            conn.phase = Phase::Running;
+            conn.running_since = Instant::now();
+        }
+        // The request went on without it.
+        (Some(conn), Some(burst)) if conn.is_background() => burst.passed(sql, neutral),
+        _ => {}
     }
 }
 
@@ -1003,5 +1007,93 @@ mod tests {
         set_running(&proxy, 2);
         second.write_all(&query).unwrap();
         wait_until(&proxy, |state| parked(state) == [Some(1), Some(2)]);
+    }
+
+    /// Runs `sql` to its end. `state` is what `ReadyForQuery` says: `I`, or `T` in a transaction.
+    fn run(client: &mut TcpStream, database: &mut TcpStream, sql: &str, state: u8) {
+        client.write_all(&query(sql)).unwrap();
+        answer(client, database, sql, state);
+    }
+
+    /// Reads `sql` at the database, which only gets it once it is not held, and answers.
+    fn answer(client: &mut TcpStream, database: &mut TcpStream, sql: &str, state: u8) {
+        let mut got = vec![0; query(sql).len()];
+        database.read_exact(&mut got).unwrap();
+        assert_eq!(got, query(sql));
+        database.write_all(&message(b'Z', &[state])).unwrap();
+        client.read_exact(&mut [0; 6]).unwrap();
+    }
+
+    fn query(sql: &str) -> Vec<u8> {
+        message(b'Q', format!("{sql}\0").as_bytes())
+    }
+
+    /// A proxy with two connections, whose service sent `known` by itself, and request 1 running.
+    fn service_that_sent(known: &[&str]) -> (PgProxy, [(TcpStream, TcpStream); 2]) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = PgProxy::start("127.0.0.1", server.local_addr().unwrap().port()).unwrap();
+        let mut conns = [open(&proxy, &server), open(&proxy, &server)];
+        for sql in known {
+            let (client, database) = &mut conns[0];
+            run(client, database, sql, b'I');
+        }
+        proxy.request_sent();
+        (proxy, conns)
+    }
+
+    const CHECK: &str = "SELECT status FROM orders WHERE id = $1";
+
+    #[test]
+    fn a_request_that_waits_for_words_the_service_also_sends_is_held() {
+        let (proxy, [(mut client, mut database), _]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut client, &mut database, "BEGIN", b'T');
+        client.write_all(&query(CHECK)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+    }
+
+    #[test]
+    fn a_request_that_goes_on_shows_that_the_command_was_of_a_worker() {
+        let (proxy, [(mut worker, mut database), (mut other, _db)]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut worker, &mut database, "BEGIN", b'T');
+        worker.write_all(&query(CHECK)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        // Late, and all the same: it was never waiting for the worker.
+        other.write_all(&query("SELECT 1")).unwrap();
+        answer(&mut worker, &mut database, CHECK, b'T');
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        // The words that end a transaction are the same for all, and it is still the worker's.
+        run(&mut worker, &mut database, "COMMIT", b'I');
+        let state = proxy.shared.lock();
+        let background = &state.burst.as_ref().unwrap().background;
+        assert_eq!(background, &[CHECK, "COMMIT"]);
+        assert!(state.burst.as_ref().unwrap().confirmed.is_empty());
+    }
+
+    #[test]
+    fn new_words_in_a_transaction_taken_for_a_workers_are_held() {
+        let (proxy, [(mut client, mut database), (mut other, _db)]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut client, &mut database, "BEGIN", b'T');
+        other.write_all(&query("SELECT 1")).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        run(&mut client, &mut database, CHECK, b'T');
+        let write = "UPDATE orders SET status = 'paid'";
+        client.write_all(&query(write)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn a_transaction_that_was_open_when_the_burst_began_is_not_held() {
+        let (proxy, [(mut client, mut database), _]) = service_that_sent(&[]);
+        run(&mut client, &mut database, "BEGIN", b'T');
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut client, &mut database, "SELECT 1", b'T');
+        run(&mut client, &mut database, "COMMIT", b'I');
     }
 }

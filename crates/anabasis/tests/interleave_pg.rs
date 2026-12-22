@@ -562,7 +562,7 @@ fn work_in_the_background_does_not_disturb_a_race() {
     }
 }
 
-/// While request 2 waits for a lock inside the process, a worker is not taken for it: nothing was
+/// While request 2 waits for a lock inside the process or for the only connection, a worker is not taken for it: nothing was
 /// controlled.
 #[test]
 fn a_worker_is_not_taken_for_a_request_that_never_came() {
@@ -571,11 +571,14 @@ fn a_worker_is_not_taken_for_a_request_that_never_came() {
         paths: ["/charge-alone", "/charge-alone"],
         ..CHARGE
     };
-    for worker in ["poll", "outbox", "1"] {
-        let project = Project::new(&db, &format!("FIXED: '0', WORKER: '{worker}'"));
-        let out = project.run(&race, "{ schedules: 8 }");
-        out.expect(2, worker);
-        assert_eq!(out.json["cause"], "spec", "{}", out.log);
+    for (race, pool) in [(race, 10), (CHARGE, 1)] {
+        for worker in ["poll", "outbox", "1"] {
+            let env = format!("FIXED: '0', WORKER: '{worker}', POOL: '{pool}'");
+            let project = Project::new(&db, &env);
+            let out = project.run(&race, "{ schedules: 8 }");
+            out.expect(2, &env);
+            assert_eq!(out.json["cause"], "spec", "{}", out.log);
+        }
     }
 }
 
