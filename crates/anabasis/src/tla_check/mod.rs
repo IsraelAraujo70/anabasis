@@ -116,8 +116,10 @@ fn execute(
     let started = Instant::now();
     let deadline = options
         .budget_override
-        .or(options.budget_min.map(|m| Duration::from_secs(m * 60)))
-        .map(|d| started + d);
+        .or(options
+            .budget_min
+            .map(|m| Duration::from_secs(m.saturating_mul(60))))
+        .and_then(|d| started.checked_add(d));
     let full_trace = mode == "single";
     let slots: Vec<Mutex<Option<CheckItem>>> = checks.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);

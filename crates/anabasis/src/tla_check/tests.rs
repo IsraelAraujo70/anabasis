@@ -264,7 +264,7 @@ fn shards_partition_the_selection_deterministically() {
     let mut all: Vec<String> = sample().into_iter().map(|c| c.name).collect();
     all.sort();
     assert_eq!(seen, all, "every check lands in exactly one shard");
-    // pass-expecting and violation-expecting checks are dealt separately:
+    // pass-expecting checks are dealt first, violations continue the rotation:
     let one = select(
         sample(),
         &Selection {
@@ -588,7 +588,6 @@ fn jobs_in_parallel_give_the_same_report_as_one_at_a_time() {
 #[test]
 fn deadlock_is_a_violation_only_when_asked() {
     let dir = workspace();
-    let spec = dir.path().join("Counter.tla");
     write(
         dir.path(),
         "Stuck.tla",
@@ -608,7 +607,6 @@ fn deadlock_is_a_violation_only_when_asked() {
     let out = run_single(&stuck, None, &strict).unwrap();
     assert_eq!(out.exit_code(), 1);
     assert_eq!(out.checks[0].actual.kind.as_deref(), Some("deadlock"));
-    let _ = spec;
 }
 
 #[test]
@@ -649,4 +647,91 @@ fn reports_are_written_redacted_and_markdown_stays_under_the_ceiling() {
 
 fn report_ceiling() -> usize {
     super::report::MAX_CHECK_MARKDOWN_CHARS
+}
+
+#[test]
+fn a_pair_of_checks_lands_one_per_shard() {
+    let pair = || {
+        vec![
+            check("p", "d", Expect::Pass, &[]),
+            check("v", "d", Expect::Violates("Inv".into()), &[]),
+        ]
+    };
+    let shard = |k| {
+        let sel = Selection {
+            shard: Some(Shard { k, n: 2 }),
+            ..Selection::default()
+        };
+        select(pair(), &sel)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (shard(1), shard(2)),
+        (vec!["p".to_string()], vec!["v".to_string()])
+    );
+}
+
+#[test]
+fn a_limit_that_fires_while_the_model_is_built_is_a_limit_not_invalid_input() {
+    let r = interpret(
+        "{\"status\":\"setup-error\",\"kind\":\"parse\",\"message\":\"the run was cancelled\"}",
+        150,
+        Some(BudgetKind::Timeout),
+    );
+    assert_eq!(r.actual, Actual::Budget(BudgetKind::Timeout));
+}
+
+#[test]
+fn an_expect_with_an_unknown_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "m.yaml",
+        "version: 1\nchecks:\n  - name: a\n    spec: A.tla\n    expect: {violates: Inv, extra: 1}\n",
+    );
+    assert!(Manifest::load(&path).is_err());
+}
+
+#[test]
+fn runaway_recursion_in_a_spec_is_an_error_not_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "Deep.tla",
+        "---- MODULE Deep ----\nEXTENDS Naturals\nVARIABLE x\nF(n) == F(n + 1)\nInit == x = F(0)\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nInv == TRUE\n====\n",
+    );
+    write(
+        dir.path(),
+        "Deep.cfg",
+        "SPECIFICATION Spec\nINVARIANT Inv\n",
+    );
+    let out = run_single(&dir.path().join("Deep.tla"), None, &options()).unwrap();
+    assert_eq!(out.exit_code(), 1, "{:?}", out.checks[0]);
+    assert_eq!(out.checks[0].actual.verdict, "error");
+}
+
+#[test]
+fn a_secret_named_variable_is_hidden_in_the_markdown_too() {
+    let dir = workspace();
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: holds, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n",
+    );
+    let mut out = run_manifest(&path, &options()).unwrap();
+    let mut item = out.checks[0].clone();
+    item.status = ItemStatus::Unexpected;
+    item.trace = Some(vec![TraceStep {
+        action: None,
+        state: super::runner::Vars(vec![("password".into(), "hunter2-plain".into())]),
+    }]);
+    out.checks = vec![item];
+    assert!(!out.render_markdown().contains("hunter2-plain"));
+    assert!(
+        !serialize_redacted_json(&out)
+            .unwrap()
+            .contains("hunter2-plain")
+    );
 }

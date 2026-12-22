@@ -1065,8 +1065,7 @@ fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
         crate::tla_check::write_outputs(dir, &output)?;
     }
     let code = output.exit_code();
-    let val = serde_json::from_str(&crate::tla_check::serialize_redacted_json(&output)?)
-        .context("failed to serialize check report")?;
+    let val = serde_json::to_value(&output).context("failed to serialize check report")?;
     Ok((code, val))
 }
 

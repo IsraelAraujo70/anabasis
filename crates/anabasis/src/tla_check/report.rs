@@ -292,7 +292,11 @@ fn push_trace(md: &mut String, trace: &[TraceStep]) {
         for (var, value) in &step.state.0 {
             // A trace value never needs more than one line to be read; the
             // checker already prints sets and records on one.
-            let value = redact::text(&value.replace('\n', " "), &[]).replace("```", "'''");
+            let value = if redact::is_secret_field(var) {
+                redact::REDACTED.to_string()
+            } else {
+                redact::text(&value.replace(['\r', '\n'], " "), &[]).replace("```", "'''")
+            };
             let _ = writeln!(md, "  {var} = {value}");
         }
     }
@@ -383,10 +387,12 @@ impl CheckOutput {
 }
 
 fn truncate_markdown(md: String) -> String {
-    if md.chars().count() <= MAX_CHECK_MARKDOWN_CHARS {
-        return md;
+    // Single-exit redaction + ceiling, as the other reports: the cut goes through `redact`.
+    const CEILING: usize = MAX_CHECK_MARKDOWN_CHARS - 200;
+    if md.chars().count() <= CEILING {
+        return redact::text(&md, &[]);
     }
-    let mut cut: String = md.chars().take(MAX_CHECK_MARKDOWN_CHARS - 200).collect();
+    let mut cut = redact::text(&redact::marked(&md, CEILING), &[]);
     // Never leave a code fence open.
     if cut.matches("```").count() % 2 == 1 {
         cut.push_str("\n```\n");

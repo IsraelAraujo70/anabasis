@@ -15,6 +15,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// A thread of its own per check: the checker recurses deeply on big specs.
 const CHECK_THREAD_STACK_BYTES: usize = 128 * 1024 * 1024;
 
+/// Stack left unused when the checker's recursion guard fires.
+const STACK_HEADROOM_BYTES: usize = 16 * 1024 * 1024;
+
 /// Why a run was stopped before it had a verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,6 +219,8 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
 }
 
 fn run_in_arena(spec: &str, cfg: &str, limits: Limits) -> RunResult {
+    // Without a limit, runaway recursion in a spec overflows the thread and aborts the whole process.
+    everystate::eval::set_stack_limit(CHECK_THREAD_STACK_BYTES - STACK_HEADROOM_BYTES);
     let out = Rc::new(RefCell::new(String::new()));
     let tripped = Rc::new(Cell::new(None));
     let host: HostRef = Rc::new(CheckHost {
@@ -287,8 +292,9 @@ pub(super) fn interpret(output: &str, exit_code: i32, tripped: Option<BudgetKind
             kind: "deadlock".into(),
             name: "Deadlock".into(),
         },
-        "setup-error" => Actual::Invalid(message),
+        // A limit that fires while the model is still being built surfaces as a setup error.
         _ if tripped.is_some() => Actual::Budget(tripped.expect("checked")),
+        "setup-error" => Actual::Invalid(message),
         "cancelled" => Actual::Budget(BudgetKind::Timeout),
         other => Actual::Error(if message.is_empty() {
             format!("the checker stopped with '{other}' (exit {exit_code})")

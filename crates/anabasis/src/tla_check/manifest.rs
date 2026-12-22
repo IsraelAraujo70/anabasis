@@ -23,20 +23,22 @@ pub enum Expect {
 impl<'de> Deserialize<'de> for Expect {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Violates {
+            violates: String,
+        }
+        #[derive(Deserialize)]
         #[serde(untagged)]
         enum Raw {
             Word(String),
-            Violates {
-                #[serde(rename = "violates")]
-                name: String,
-            },
+            Violates(Violates),
         }
         match Raw::deserialize(de)? {
             Raw::Word(w) if w == "pass" => Ok(Expect::Pass),
             Raw::Word(w) => Err(serde::de::Error::custom(format!(
                 "expect must be `pass` or `{{ violates: <Invariant> }}`, not `{w}`"
             ))),
-            Raw::Violates { name } => Ok(Expect::Violates(name)),
+            Raw::Violates(v) => Ok(Expect::Violates(v.violates)),
         }
     }
 }
@@ -315,12 +317,13 @@ pub fn select(checks: Vec<Check>, sel: &Selection) -> Result<Vec<Check>> {
     })
 }
 
-/// Deterministic split: entries that expect `pass` (the whole state space) and
-/// entries that expect a violation (short runs) are dealt round-robin in
-/// manifest order, each on its own, so every shard gets a similar mix of slow
-/// and fast checks without per-check weights.
+/// Deterministic split: entries that expect `pass` (the whole state space) are
+/// dealt round-robin in manifest order, then the entries that expect a
+/// violation (short runs) continue the same rotation, so every shard gets a
+/// similar mix of slow and fast checks and a similar count, without weights.
 fn apply_shard(checks: Vec<Check>, shard: Shard) -> Vec<Check> {
-    let (mut pass_i, mut viol_i) = (0usize, 0usize);
+    let passes = checks.iter().filter(|c| c.expect == Expect::Pass).count();
+    let (mut pass_i, mut viol_i) = (0usize, passes);
     checks
         .into_iter()
         .filter(|c| {

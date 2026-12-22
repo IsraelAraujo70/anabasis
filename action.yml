@@ -158,8 +158,11 @@ runs:
           esac
         fi
         if [ -n "$EXTRA_ARGS" ]; then
+          # No globbing: `--name 'wallet-*'` must reach anabasis as written.
+          set -f
           # shellcheck disable=SC2206
           extra=($EXTRA_ARGS)
+          set +f
           cmd+=("${extra[@]}")
         fi
 
