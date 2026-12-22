@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
-use crate::formal::WitnessStep;
+use crate::formal::{WitnessStep, validate_model};
 
-use super::action_map::{ActionMap, parse_action_label_params};
+use super::action_map::ActionMap;
 use super::emit::{
     build_probe_formal_spec, build_search_roots, compile_trace_to_spec, display_path,
     write_yaml_file,
 };
+use super::placeholders::parse_action_label_params;
 use super::trace::{
     ActionSearchOutcome, ExtractedTrace, TraceKind, TraceTransition, search_action_witness,
 };
@@ -72,10 +73,14 @@ pub(super) fn synthesize_suite_uncovered(
     let suite_data: SuiteJsonInput = serde_json::from_str(&raw_suite)
         .with_context(|| format!("failed to parse suite JSON in {}", suite_path.display()))?;
 
+    // A map is about one model, and a suite may cover several.
+    let model = opts
+        .spec
+        .or(action_map.formal.spec.as_deref().map(Path::new));
     let matching_entries: Vec<&SuiteCoverageEntry> = suite_data
         .formal_coverage
         .iter()
-        .filter(|entry| entry_matches_spec_filter(entry, opts.spec))
+        .filter(|entry| entry_matches_spec_filter(entry, model))
         .collect();
 
     if matching_entries.is_empty() {
@@ -122,6 +127,15 @@ pub(super) fn synthesize_suite_uncovered(
             report_cfg_path = resolved_entry_cfg.as_deref().map(display_path);
         }
 
+        // The witnesses in the report are enough to write the specs, but not to know the names.
+        if let Some(path) = resolved_entry_spec.as_deref().filter(|p| p.is_file()) {
+            let formal = build_probe_formal_spec(path, resolved_entry_cfg.as_deref(), action_map)?;
+            let roots = build_search_roots(opts, path);
+            let model = validate_model(&formal, opts.formal_defaults, &roots)
+                .map_err(|e| anyhow!("{e}"))?;
+            action_map.check_names(&model.declared_actions)?;
+        }
+
         let root_name = resolved_entry_spec
             .as_deref()
             .and_then(|p| p.file_stem())
@@ -137,6 +151,13 @@ pub(super) fn synthesize_suite_uncovered(
             .to_string();
 
         for uncovered in &entry.uncovered_actions {
+            if let Some(reason) = action_map.cannot_exercise(&uncovered.action) {
+                skipped.push(SkippedSynthesis {
+                    action: uncovered.action.clone(),
+                    reason: reason.to_string(),
+                });
+                continue;
+            }
             let trace_opt = if let Some(witness_steps) = &uncovered.witness
                 && witness_steps.len() >= 2
             {
@@ -153,6 +174,7 @@ pub(super) fn synthesize_suite_uncovered(
                 let search_roots = build_search_roots(opts, spec_path);
                 match search_action_witness(
                     &probe_formal,
+                    action_map,
                     opts.formal_defaults,
                     &search_roots,
                     &uncovered.action,
@@ -236,6 +258,7 @@ pub(super) fn synthesize_suite_uncovered(
                 trace_len: compiled.trace_len,
                 concurrent_groups: compiled.concurrent_groups,
                 actions: compiled.actions,
+                not_driven: compiled.not_driven,
             });
         }
     }
@@ -314,7 +337,7 @@ fn resolve_entry_spec_path(
     for raw in [
         entry.spec_path.as_deref(),
         entry.spec.as_deref(),
-        action_map.formal.as_ref().and_then(|f| f.spec.as_deref()),
+        action_map.formal.spec.as_deref(),
     ]
     .into_iter()
     .flatten()

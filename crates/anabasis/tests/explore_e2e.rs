@@ -114,131 +114,40 @@ formal:
         t2:
           from: probe.wallet_state.refunds.t2
           as: int
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            debits:
-              "{{param.0}}":
-                from: "probe.wallet_state.debits.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   FailAndReverse:
-    steps:
-      - type: http
-        name: "fail-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/fail
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/fail
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
   Refund:
-    steps:
-      - type: http
-        name: "refund-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/refund
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-          body:
-            - path: available
-              equals: "{{state.available}}"
-            - path: "status.{{param.0}}"
-              equals: "{{state.status.{{param.0}}}}"
-            - path: "refunds.{{param.0}}"
-              equals: "{{state.refunds.{{param.0}}}}"
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            refunds:
-              "{{param.0}}":
-                from: "probe.wallet_state.refunds.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/refund
+    body: { tx: "{{param.0}}" }
+    expect:
+      status: 200
+      body:
+        - { path: available, equals: "{{state.available}}" }
+        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
+        - { path: "refunds.{{param.0}}", equals: "{{state.refunds.{{param.0}}}}" }
 "#
 }
 
@@ -877,55 +786,15 @@ formal:
       refunds:
         t1: { from: probe.wallet_state.refunds.t1, as: int }
         t2: { from: probe.wallet_state.refunds.t2, as: int }
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status:
-            one_of: [200, 409]
-        observe:
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            debits:
-              "{{param.0}}":
-                from: "probe.wallet_state.debits.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: [200, 409]
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-        observe:
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect: 200
 "#,
     )
     .unwrap();

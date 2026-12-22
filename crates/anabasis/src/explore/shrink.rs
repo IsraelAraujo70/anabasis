@@ -170,7 +170,8 @@ pub(super) fn shrink_failing_trace(
             Ok(r) => r,
             Err(_) => return Ok(None),
         };
-        if let Some(kind) = FailureKind::classify(&res)
+        if compiled.refused_before_failure(&res).is_none()
+            && let Some(kind) = FailureKind::classify(&res)
             && target_kind.matches_for_shrink(&kind)
         {
             return Ok(Some((regrounded, res, kind)));

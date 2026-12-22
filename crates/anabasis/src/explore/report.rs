@@ -1,7 +1,6 @@
 //! Exploration report schema (`ShrunkRepro`, `ExploreReport`), redaction,
 //! JSON/Markdown rendering, bounded dual-track replay copying, and filesystem helpers.
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +13,9 @@ use serde_json::Value;
 use crate::formal::FormalStatus;
 use crate::redact;
 use crate::runner::RunResult;
+use crate::synthesize::ActionMap;
 
+use super::SeenActions;
 use super::compile::FORBIDDEN_STEP_PREFIX;
 use super::driver::{CandidateEvent, CandidateTrace};
 use super::shrink::FailureKind;
@@ -58,6 +59,13 @@ impl ShrunkRepro {
     }
 }
 
+/// An action of the model that no run saw the service do.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoverageGap {
+    pub action: String,
+    pub reason: String,
+}
+
 /// Complete redacted report emitted to `explore.json` and stdout by `anabasis explore`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExploreReport {
@@ -69,6 +77,12 @@ pub struct ExploreReport {
     pub covered_actions: Vec<String>,
     pub uncovered_actions: Vec<String>,
     pub coverage_pct: f64,
+    /// Actions only the test did, in place of something outside the service. Not covered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulated_actions: Vec<String>,
+    /// Why each action of `uncovered_actions` is there, and what would cover it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<CoverageGap>,
     pub bugs_found: usize,
     pub inconclusive_runs: usize,
     /// Requests for an action the model forbids in the state they were sent in.
@@ -118,6 +132,19 @@ impl ExploreReport {
                 .map(|a| redact::text(a, &[]))
                 .collect(),
             coverage_pct: self.coverage_pct,
+            simulated_actions: self
+                .simulated_actions
+                .iter()
+                .map(|a| redact::text(a, &[]))
+                .collect(),
+            gaps: self
+                .gaps
+                .iter()
+                .map(|gap| CoverageGap {
+                    action: redact::text(&gap.action, &[]),
+                    reason: redact::text(&gap.reason, &[]),
+                })
+                .collect(),
             bugs_found: self.bugs_found,
             inconclusive_runs: self.inconclusive_runs,
             forbidden_calls: self.forbidden_calls,
@@ -184,15 +211,18 @@ impl ExploreReport {
                 .collect();
             md.push_str(&format!("- **Covered:** {}\n", list.join(", ")));
         }
-        if clean.uncovered_actions.is_empty() {
+        if clean.gaps.is_empty() {
             md.push_str("- **Uncovered:** _none_\n\n");
         } else {
-            let list: Vec<String> = clean
-                .uncovered_actions
-                .iter()
-                .map(|a| format!("`{}`", md_cell(a)))
-                .collect();
-            md.push_str(&format!("- **Uncovered:** {}\n\n", list.join(", ")));
+            md.push_str("\n| Uncovered | Why |\n| --- | --- |\n");
+            for gap in &clean.gaps {
+                md.push_str(&format!(
+                    "| `{}` | {} |\n",
+                    md_cell(&gap.action),
+                    md_cell(&gap.reason)
+                ));
+            }
+            md.push('\n');
         }
 
         md.push_str("## Discovered Bugs\n\n");
@@ -251,7 +281,8 @@ pub(super) fn build_explore_report(
     iterations: usize,
     unique_states: usize,
     declared_actions: &[String],
-    covered_set: &BTreeSet<String>,
+    action_map: &ActionMap,
+    seen: &SeenActions,
     passed_runs: usize,
     inconclusive_runs: usize,
     forbidden_calls: usize,
@@ -261,14 +292,33 @@ pub(super) fn build_explore_report(
 ) -> ExploreReport {
     let covered_actions: Vec<String> = declared_actions
         .iter()
-        .filter(|a| covered_set.contains(*a))
+        .filter(|a| seen.covered.contains(*a))
         .cloned()
         .collect();
     let uncovered_actions: Vec<String> = declared_actions
         .iter()
-        .filter(|a| !covered_set.contains(*a))
+        .filter(|a| !seen.covered.contains(*a))
         .cloned()
         .collect();
+    let simulated_actions = uncovered_actions
+        .iter()
+        .filter(|a| seen.simulated.contains(*a))
+        .cloned()
+        .collect();
+    let gap = |action: &String| {
+        let reason = action_map.cannot_exercise(action);
+        let reason = reason.unwrap_or(if seen.inferred.contains(action) {
+            "only inferred: no value read after it changed"
+        } else {
+            "no walk that conforms got to it: raise --iterations or --max-depth (a call of several \
+             steps is not made while an internal action may disable it)"
+        });
+        CoverageGap {
+            action: action.clone(),
+            reason: reason.to_string(),
+        }
+    };
+    let gaps = uncovered_actions.iter().map(gap).collect();
     let total_actions = declared_actions.len();
     let coverage_pct = if total_actions == 0 {
         100.0
@@ -285,6 +335,8 @@ pub(super) fn build_explore_report(
         covered_actions,
         uncovered_actions,
         coverage_pct,
+        simulated_actions,
+        gaps,
         bugs_found: shrunk_repros.len(),
         inconclusive_runs,
         forbidden_calls,

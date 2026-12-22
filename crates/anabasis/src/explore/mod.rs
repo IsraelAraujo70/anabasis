@@ -28,6 +28,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 
 use crate::containers::{self, RunningContainers};
+use crate::formal::FormalStatus;
 use crate::lifecycle::{
     RunOnceOptions, SlotContext, SlotReservation, Workbench, attach_run_replay,
 };
@@ -249,7 +250,8 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             0,
             0,
             &declared_actions,
-            &BTreeSet::new(),
+            &action_map,
+            &SeenActions::default(),
             0,
             1,
             0,
@@ -261,7 +263,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         return Ok(report);
     }
 
-    let mut confirmed_covered: BTreeSet<String> = BTreeSet::new();
+    let mut seen = SeenActions::default();
     let mut confirmed_unique_states: HashSet<u64> = HashSet::new();
     let mut seen_fingerprints: BTreeSet<BugFingerprint> = BTreeSet::new();
     let mut shrunk_repros: Vec<ShrunkRepro> = Vec::new();
@@ -270,8 +272,8 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let mut inconclusive_runs = 0usize;
     let mut forbidden_calls = 0usize;
 
-    for iter_idx in 1..=opts.iterations {
-        let trace = driver.generate_trace(opts.max_depth, opts.concurrency, &confirmed_covered)?;
+    'walks: for iter_idx in 1..=opts.iterations {
+        let mut trace = driver.generate_trace(opts.max_depth, opts.concurrency, &seen.any())?;
         if trace.events.is_empty() {
             inconclusive_runs += 1;
             executed_iterations += 1;
@@ -279,36 +281,45 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         }
 
         let iter_id = format!("{}-iter-{iter_idx}", slugify(&action_map.id_prefix));
-        let compiled = compile_candidate_trace(
-            &trace,
-            &action_map,
-            &iter_id,
-            &format!("Explore iteration {iter_idx} ({})", trace.root_name),
-            Some(&out_dir),
-            &output_search_roots,
-        )?;
-        compiled.spec.validate_against_config(&workbench.config)?;
-
-        let run_dir = create_unique_dir(
-            &workbench.evidence_root(),
-            &format!("explore-iter-{}-{iter_idx}", utc_timestamp()),
-        )?;
-
         executed_iterations += 1;
+        let (compiled, result) = loop {
+            let compiled = compile_candidate_trace(
+                &trace,
+                &action_map,
+                &iter_id,
+                &format!("Explore iteration {iter_idx} ({})", trace.root_name),
+                Some(&out_dir),
+                &output_search_roots,
+            )?;
+            compiled.spec.validate_against_config(&workbench.config)?;
 
-        let result = match execute_candidate(
-            workbench,
-            &session,
-            &compiled.spec,
-            sha_ref,
-            &run_dir,
-            &out_dir,
-        ) {
-            Ok(r) => r,
-            Err(_) => {
+            let run_dir = create_unique_dir(
+                &workbench.evidence_root(),
+                &format!("explore-iter-{}-{iter_idx}", utc_timestamp()),
+            )?;
+            let run = execute_candidate(
+                workbench,
+                &session,
+                &compiled.spec,
+                sha_ref,
+                &run_dir,
+                &out_dir,
+            );
+            let Ok(result) = run else {
                 inconclusive_runs += 1;
-                continue;
-            }
+                continue 'walks;
+            };
+            // The service refused a call it had every right to refuse, and the rest of the walk
+            // made no sense: judge the walk up to there.
+            let Some(refused) = compiled.refused_before_failure(&result) else {
+                break (compiled, result);
+            };
+            let plan = trace.event_plans()[..=refused].to_vec();
+            let Some(shorter) = driver.reground_trace(trace.init_index, plan)? else {
+                inconclusive_runs += 1;
+                continue 'walks;
+            };
+            trace = shorter;
         };
 
         if result.outcome != Outcome::Inconclusive {
@@ -320,14 +331,14 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             Outcome::Pass => {
                 passed_runs += 1;
                 confirmed_unique_states.extend(&trace.visited_state_hashes);
-                record_action_coverage(&result, &trace, &declared_actions, &mut confirmed_covered);
+                seen.record(&result);
             }
             Outcome::Inconclusive => {
                 inconclusive_runs += 1;
             }
             Outcome::Fail => {
                 confirmed_unique_states.extend(&trace.visited_state_hashes);
-                record_action_coverage(&result, &trace, &declared_actions, &mut confirmed_covered);
+                seen.record(&result);
 
                 let Some(initial_kind) = FailureKind::classify(&result) else {
                     continue;
@@ -418,7 +429,8 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         executed_iterations,
         confirmed_unique_states.len(),
         &declared_actions,
-        &confirmed_covered,
+        &action_map,
+        &seen,
         passed_runs,
         inconclusive_runs,
         forbidden_calls,
@@ -516,29 +528,34 @@ fn build_search_roots(workbench: &Workbench, spec_path: &Path, map_path: &Path) 
     roots
 }
 
-fn record_action_coverage(
-    result: &RunResult,
-    trace: &CandidateTrace,
-    declared_actions: &[String],
-    covered: &mut BTreeSet<String>,
-) {
-    if let Some(report) = &result.formal_report
-        && report.observations > 0
-    {
-        for action in &report.covered_actions {
-            if declared_actions.iter().any(|d| d == action) {
-                covered.insert(action.clone());
-            }
+/// What the runs showed of each action, from their formal reports.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SeenActions {
+    /// Done by the service.
+    pub(super) covered: BTreeSet<String>,
+    /// Done by the test, in place of something outside the service.
+    pub(super) simulated: BTreeSet<String>,
+    pub(super) inferred: BTreeSet<String>,
+}
+
+impl SeenActions {
+    fn record(&mut self, result: &RunResult) {
+        let Some(report) = &result.formal_report else {
+            return;
+        };
+        if report.status != FormalStatus::Conforms {
+            return;
         }
-        return;
+        self.covered.extend(report.covered_actions.iter().cloned());
+        self.simulated
+            .extend(report.simulated_actions.iter().cloned());
+        self.inferred
+            .extend(report.inferred_actions.iter().cloned());
     }
 
-    // Fallback for action maps without `observe:` projections: only count actions on Pass.
-    if result.outcome == Outcome::Pass {
-        for action in trace.executed_action_names() {
-            if declared_actions.iter().any(|d| d == &action) {
-                covered.insert(action);
-            }
-        }
+    /// The actions the walks need not look for any more.
+    fn any(&self) -> BTreeSet<String> {
+        let sets = [&self.covered, &self.simulated];
+        sets.into_iter().flatten().cloned().collect()
     }
 }

@@ -70,6 +70,7 @@ pub(super) fn evaluate_formal_observations(
         match formal::project_observation(&cap.observe, &ctx) {
             Ok(mut obs) => {
                 obs.read_answers(&cap.observe.burst, &cap.statuses);
+                obs.actors.clone_from(&cap.actors);
                 projected.push(obs);
             }
             Err(e) => {
@@ -90,6 +91,7 @@ pub(super) fn evaluate_formal_observations(
                     declared_actions: Vec::new(),
                     covered_actions: Vec::new(),
                     inferred_actions: Vec::new(),
+                    simulated_actions: Vec::new(),
                     behavior: Vec::new(),
                     diagnostics: None,
                     trace_jsonl: projected
@@ -140,6 +142,7 @@ pub(super) fn capture_observation(
         statuses,
         probe_outputs,
         vars: ctx.vars.clone(),
+        actors: Vec::new(),
     })
 }
 

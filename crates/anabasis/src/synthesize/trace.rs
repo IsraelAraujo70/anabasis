@@ -1,7 +1,7 @@
 //! Trace extraction modes (`counterexample`, `action`, `suite-uncovered`),
 //! bounded `everystate` worker orchestration, and TLA+ state/action conversion.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -19,7 +19,7 @@ use crate::config::FormalDefaults;
 use crate::formal::{self, FormalLoadError, FormalLoadErrorKind};
 use crate::spec::{BurstAction, FormalSpec, StatusExpect, refusal_statuses};
 
-use super::action_map::{ActionMap, ActionTemplate};
+use super::action_map::{ActionMap, MappedAction};
 use super::emit::{
     build_probe_formal_spec, build_search_roots, compile_trace_to_spec, display_path,
     write_single_output,
@@ -47,23 +47,27 @@ pub(crate) struct TraceTransition {
 }
 
 impl TraceTransition {
+    /// The parameters as `observe` takes them.
+    pub(crate) fn params_json(&self) -> Option<Value> {
+        (!self.params.is_empty()).then(|| Value::Array(self.params.clone()))
+    }
+
     /// This transition as one entry of an `observe.burst`, for a request with this `expect.status`.
     ///
-    /// The model may have an action for a refusal, whose own answer is a 409. No status says that
-    /// such an action did not happen.
-    pub(crate) fn burst_action(&self, tpl: &ActionTemplate, expect: &StatusExpect) -> BurstAction {
+    /// The model may have an action for a refusal, whose own answer is a 409 and never a success.
+    /// No status says that such an action did not happen.
+    pub(crate) fn burst_action(&self, tpl: &MappedAction, expect: &StatusExpect) -> BurstAction {
         let is_own_answer = |status: &u16| expect.accepts(*status);
-        let refused = if refusal_statuses(tpl.refused.as_deref())
-            .iter()
-            .any(is_own_answer)
-        {
-            Some(Vec::new())
-        } else {
-            tpl.refused.clone()
-        };
+        let refusals = refusal_statuses(tpl.refused.as_deref());
+        let refused =
+            if refusals.iter().any(is_own_answer) && !(200..300).any(|s| is_own_answer(&s)) {
+                Some(Vec::new())
+            } else {
+                tpl.refused.clone()
+            };
         BurstAction {
             action: self.action.clone(),
-            params: (!self.params.is_empty()).then(|| Value::Array(self.params.clone())),
+            params: self.params_json(),
             effect_optional: tpl.effect_optional,
             refused,
         }
@@ -121,6 +125,7 @@ pub(super) fn synthesize_counterexample(
 
     let outcome = run_counterexample_check(
         &probe_formal,
+        action_map,
         opts.formal_defaults,
         &search_roots,
         opts.max_states,
@@ -194,6 +199,7 @@ pub(super) fn synthesize_counterexample(
                 trace_len: compiled.trace_len,
                 concurrent_groups: compiled.concurrent_groups,
                 actions: compiled.actions,
+                not_driven: compiled.not_driven,
             };
 
             Ok(SynthesizeReport {
@@ -286,12 +292,14 @@ impl Host for BudgetedHost {
 
 fn run_counterexample_check(
     formal_spec: &FormalSpec,
+    action_map: &ActionMap,
     defaults: &FormalDefaults,
     search_roots: &[PathBuf],
     max_states: usize,
     max_depth: usize,
 ) -> Result<CounterexampleOutcome> {
     let formal_spec = formal_spec.clone();
+    let action_map = action_map.clone();
     let defaults = defaults.clone();
     let search_roots = search_roots.to_vec();
 
@@ -299,6 +307,7 @@ fn run_counterexample_check(
         let loaded = formal::load_model(&formal_spec, &defaults, &search_roots)
             .map_err(|e| anyhow!("{e}"))?;
         let model = &loaded.model;
+        action_map.check_names(&formal::declared_actions(model))?;
 
         let prev_host = model.ev.host.borrow().clone();
         let budgeted: HostRef = Rc::new(BudgetedHost {
@@ -420,11 +429,18 @@ pub(super) fn synthesize_action(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("--target-action <ACTION> is required in action mode"))?;
 
+    if action_map.is_silent(target_action)
+        && let Some(reason) = action_map.cannot_exercise(target_action)
+    {
+        bail!("cannot write a spec for '{target_action}': it is {reason}");
+    }
+
     let probe_formal = build_probe_formal_spec(spec_arg, opts.cfg, action_map)?;
     let search_roots = build_search_roots(opts, spec_arg);
 
     let outcome = search_action_witness(
         &probe_formal,
+        action_map,
         opts.formal_defaults,
         &search_roots,
         target_action,
@@ -496,6 +512,7 @@ pub(super) fn synthesize_action(
                 trace_len: compiled.trace_len,
                 concurrent_groups: compiled.concurrent_groups,
                 actions: compiled.actions,
+                not_driven: compiled.not_driven,
             };
 
             Ok(SynthesizeReport {
@@ -527,6 +544,7 @@ struct BfsNode {
 
 pub(super) fn search_action_witness(
     formal_spec: &FormalSpec,
+    action_map: &ActionMap,
     defaults: &FormalDefaults,
     search_roots: &[PathBuf],
     target_action: &str,
@@ -534,6 +552,7 @@ pub(super) fn search_action_witness(
     max_depth: usize,
 ) -> Result<ActionSearchOutcome> {
     let formal_spec = formal_spec.clone();
+    let action_map = action_map.clone();
     let defaults = defaults.clone();
     let search_roots = search_roots.to_vec();
     let target_action = target_action.to_string();
@@ -542,14 +561,8 @@ pub(super) fn search_action_witness(
         let loaded = formal::load_model(&formal_spec, &defaults, &search_roots)
             .map_err(|e| anyhow!("{e}"))?;
         let model = &loaded.model;
-
-        let declared: Vec<String> = model
-            .actions
-            .iter()
-            .map(|a| a.part_name().to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let declared = formal::declared_actions(model);
+        action_map.check_names(&declared)?;
         if !declared.iter().any(|name| name == &target_action) {
             bail!(
                 "target action '{target_action}' is not declared in {} (declared actions: [{}])",

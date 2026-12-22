@@ -18,6 +18,8 @@ enum Cmd {
     Explore,
     /// The same, with an action map that declares every action idempotent.
     ExploreIdempotent,
+    /// The same, with `fixtures/corpus/NAME.map.yaml`.
+    ExploreMap(&'static str),
 }
 
 struct Row {
@@ -37,10 +39,11 @@ const fn row(bug: WalletMode, cmd: Cmd, exit: i32, expect: &'static str) -> Row 
     }
 }
 
-use Cmd::{Explore, ExploreIdempotent, Run};
+use Cmd::{Explore, ExploreIdempotent, ExploreMap, Run};
 use WalletMode::{
-    AcksWithoutEffect, ApproveRevivesFailed, Clean, DoubleDebitRace, IdempotentReplay, LostUpdate,
-    RefundCrashes, RefundWithoutApproval, RefusedOpenTakesEffect, RefusedRefundTakesEffect,
+    AcksWithoutEffect, ApproveRevivesFailed, ApprovesByItself, Clean, DoubleDebitRace,
+    DoubleRefundRace, FailsByItself, IdempotentReplay, LostUpdate, RefundCrashes,
+    RefundWithoutApproval, RefusedOpenTakesEffect, RefusedRefundTakesEffect,
 };
 
 const CORPUS: &[Row] = &[
@@ -97,6 +100,15 @@ const CORPUS: &[Row] = &[
     row(RefundCrashes, Explore, 1, "1"),
     // A replay answered 200 is a bug until the action map says it may be.
     row(IdempotentReplay, Explore, 1, "1"),
+    // The service has to approve by itself, and never does: `Clean` only approves when asked. A map
+    // that calls a read "Approve" would count it as covered and find nothing, so it is refused. One
+    // that says how to see the approval finds the bug.
+    row(Clean, ExploreMap("approve-only-read"), 3, "null"),
+    row(Clean, ExploreMap("approve-internal"), 1, "1"),
+    row(ApprovesByItself, ExploreMap("approve-internal"), 0, "0"),
+    // An approval may find the transaction already failed. What comes after one is still explored.
+    row(FailsByItself, ExploreMap("fail-internal"), 0, "0"),
+    row(DoubleRefundRace, ExploreMap("fail-internal"), 1, "1"),
 ];
 
 /// Runs one row against a fresh service and returns what the command answered.
@@ -110,7 +122,13 @@ fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
     }
     // Every corpus spec sends the two racing requests, so the first one can wait long for its
     // rival; explore also opens transactions alone.
-    let server = WalletServer::start_with_window(row.bug, Duration::from_secs(20));
+    // A refund alone waits too, so there the rival, which comes with it, gets less.
+    let window = if row.bug == DoubleRefundRace {
+        500
+    } else {
+        20_000
+    };
+    let server = WalletServer::start_with_window(row.bug, Duration::from_millis(window));
     let port = server.port;
     let config = format!(
         "version: 2\nservices:\n  wallet:\n    url: http://127.0.0.1:{port}\n    healthcheck: {{ path: /health, status: 200, timeout_s: 30 }}\n"
@@ -125,10 +143,14 @@ fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
             std::fs::copy(tests.join("fixtures/corpus").join(&file), dir.join(&file)).unwrap();
             cmd.args(["run", &file]);
         }
-        Explore | ExploreIdempotent => {
+        Explore | ExploreIdempotent | ExploreMap(_) => {
+            if let ExploreMap(name) = row.cmd {
+                let map = tests.join(format!("fixtures/corpus/{name}.map.yaml"));
+                std::fs::copy(map, dir.join("action-map.yaml")).unwrap();
+            }
             if let ExploreIdempotent = row.cmd {
                 let map = std::fs::read_to_string(dir.join("action-map.yaml")).unwrap();
-                let map = map.replace("    steps:\n", "    effect_optional: true\n    steps:\n");
+                let map = map.replace("expect: 200 }", "expect: 200, effect_optional: true }");
                 std::fs::write(dir.join("action-map.yaml"), map).unwrap();
             }
             cmd.args(["explore", "--spec", "WalletLedger.tla", "--map"]);
@@ -141,7 +163,7 @@ fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
     let json: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let got = match row.cmd {
         Run(_) => json["formal"]["status"].as_str().unwrap_or("").to_string(),
-        Explore | ExploreIdempotent => json["bugs_found"].to_string(),
+        Explore | ExploreIdempotent | ExploreMap(_) => json["bugs_found"].to_string(),
     };
     let log = format!(
         "{}{}",
@@ -161,6 +183,7 @@ fn every_planted_bug_gets_its_expected_answer() {
                 Run(name) => format!("run {name}"),
                 Explore => "explore".to_string(),
                 ExploreIdempotent => "explore, idempotent".to_string(),
+                ExploreMap(name) => format!("explore, {name}"),
             };
             wrong.push(format!(
                 "{:?} / {cmd}: expected exit {} and '{}', got exit {exit} and '{got}'\n{log}",
@@ -169,6 +192,70 @@ fn every_planted_bug_gets_its_expected_answer() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Time passes because the test says so, which tells nothing about the service.
+#[test]
+fn a_simulated_action_is_reported_apart_with_every_other_gap() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python-wallet");
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["WalletLedger.tla", "WalletLedger.cfg"] {
+        std::fs::copy(example.join(file), dir.path().join(file)).unwrap();
+    }
+    let server = WalletServer::start(Clean);
+    let config = format!(
+        "version: 2\nservices:\n  wallet:\n    url: http://127.0.0.1:{}\n    healthcheck: {{ path: /health, status: 200, timeout_s: 30 }}\nclock: {{ kind: file, path: clock.json }}\n",
+        server.port
+    );
+    std::fs::write(dir.path().join("anabasis.yaml"), config).unwrap();
+    // The balance does not tell a transaction approved from one that is not.
+    let map = r#"
+requires: { services: [wallet] }
+formal:
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  initial: { probes: [wallet_state], state: { available: { from: probe.wallet_state.available } } }
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, body: { tx: "{{param.0}}" }, expect: 200 }
+internal: [Refund]
+simulated:
+  Approve: { type: clock, action: { advance: { seconds: 60 } } }
+"#;
+    std::fs::write(dir.path().join("map.yaml"), map).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .current_dir(dir.path())
+        .args(["explore", "--spec", "WalletLedger.tla", "--map", "map.yaml"])
+        .args(["--iterations", "8", "--seed", "7", "--concurrency", "0"])
+        .output()
+        .unwrap();
+    let log = [&out.stdout[..], &out.stderr[..]].concat();
+    let log = String::from_utf8_lossy(&log);
+    let report: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {log}"));
+    assert_eq!(out.status.code(), Some(0), "{log}");
+    assert_eq!(
+        report["covered_actions"],
+        serde_json::json!(["OpenAndDebit"]),
+        "{log}"
+    );
+    assert_eq!(report["simulated_actions"], serde_json::json!(["Approve"]));
+    assert_eq!(report["coverage_pct"], 25.0);
+    let gaps: Vec<(&str, &str)> = report["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["action"].as_str().unwrap(), g["reason"].as_str().unwrap()))
+        .collect();
+    let [(approve, simulated), (fail, unmapped), (refund, internal)] = gaps[..] else {
+        panic!("{gaps:?}");
+    };
+    assert_eq!(
+        [approve, fail, refund],
+        ["Approve", "FailAndReverse", "Refund"]
+    );
+    assert!(simulated.starts_with("simulated"), "{simulated}");
+    assert!(internal.contains("give it a wait"), "{internal}");
+    assert_eq!(unmapped, "not in the action map");
 }
 
 /// Without a burst, a 200 that lost its effect would conform, and the clean service would not.
@@ -212,15 +299,19 @@ fn a_concurrent_step_observed_without_a_burst_is_refused() {
 
 /// Slow, so not part of the suite: `cargo test --test corpus -- --ignored`.
 #[test]
-#[ignore = "runs explore 40 times with 60 iterations each"]
+#[ignore = "runs explore 80 times"]
 fn a_clean_service_raises_no_alarm_with_any_seed() {
     let clean = [
         row(Clean, Explore, 0, "0"),
         row(IdempotentReplay, ExploreIdempotent, 0, "0"),
+        row(ApprovesByItself, ExploreMap("approve-internal"), 0, "0"),
+        row(FailsByItself, ExploreMap("fail-internal"), 0, "0"),
     ];
     for row in &clean {
+        // Waiting for the service takes a second each time.
+        let iterations = if let ExploreMap(_) = row.cmd { 8 } else { 60 };
         for seed in 1..=20 {
-            let (exit, bugs, log) = answer(row, seed, 60);
+            let (exit, bugs, log) = answer(row, seed, iterations);
             assert_eq!(
                 (exit, &*bugs),
                 (0, "0"),

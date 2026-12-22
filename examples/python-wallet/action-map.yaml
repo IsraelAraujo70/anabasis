@@ -1,5 +1,4 @@
 id_prefix: wallet-explore
-source: examples/python-wallet/WalletLedger.tla
 requires:
   services: [wallet]
 formal:
@@ -28,56 +27,10 @@ formal:
 concurrency:
   enabled: true
   same_action_groups: [OpenAndDebit, Refund]
-actions:
-  OpenAndDebit:
-    steps:
-      - type: http
-        name: open-{{param.0}}
-        service: wallet
-        method: POST
-        path: /tx/open
-        body: { tx: "{{param.0}}" }
-        expect:
-          status: 200
-        observe:
-          action: OpenAndDebit
-          params: ["{{param.0}}"]
-  Approve:
-    steps:
-      - type: http
-        name: approve-{{param.0}}
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body: { tx: "{{param.0}}" }
-        expect:
-          status: 200
-        observe:
-          action: Approve
-          params: ["{{param.0}}"]
-  FailAndReverse:
-    steps:
-      - type: http
-        name: fail-{{param.0}}
-        service: wallet
-        method: POST
-        path: /tx/fail
-        body: { tx: "{{param.0}}" }
-        expect:
-          status: 200
-        observe:
-          action: FailAndReverse
-          params: ["{{param.0}}"]
-  Refund:
-    steps:
-      - type: http
-        name: refund-{{param.0}}
-        service: wallet
-        method: POST
-        path: /tx/refund
-        body: { tx: "{{param.0}}" }
-        expect:
-          status: 200
-        observe:
-          action: Refund
-          params: ["{{param.0}}"]
+# Every action of this model is a request to the service. What it does by itself would go in
+# `internal`, and what the test does in place of a third party in `simulated`.
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, body: { tx: "{{param.0}}" }, expect: 200 }
+  Approve: { POST: wallet/tx/approve, body: { tx: "{{param.0}}" }, expect: 200 }
+  FailAndReverse: { POST: wallet/tx/fail, body: { tx: "{{param.0}}" }, expect: 200 }
+  Refund: { POST: wallet/tx/refund, body: { tx: "{{param.0}}" }, expect: 200 }

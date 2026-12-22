@@ -536,6 +536,13 @@ pub struct BurstAction {
 pub const MAX_BURST: usize = 32;
 
 impl Observation {
+    /// anabasis: writes the observed action as a burst of one, if there is one and no burst.
+    fn name_as_burst(&mut self) -> bool {
+        let Some(action) = self.action.clone().filter(|_| self.burst.is_empty()) else { return false };
+        self.burst = vec![BurstAction { action, params: self.params.clone(), happened: Some(true) }];
+        true
+    }
+
     fn json(&self, model: &Model) -> Json {
         let mut o = vec![];
         if let Some(a) = &self.action {
@@ -1116,9 +1123,9 @@ impl<'a> Engine<'a> {
     }
 
     /// anabasis: the states matching a burst observation: from `frontier`, a subset of the burst's
-    /// actions, each at most once and in any order, mixed with up to `opts.hidden` unobserved steps
-    /// and ending with an action of the burst, if any of them took effect. The subset has every
-    /// entry that `happened`, and none that did not. As in `advance`, a way without a violated
+    /// actions, each at most once and in any order, mixed with up to `opts.hidden` unobserved steps,
+    /// which may also come after them. The subset has every entry that `happened`, and none that did
+    /// not. As in `advance`, a way without a violated
     /// property takes the place of one with.
     fn advance_burst(&mut self, frontier: &[u32], oi: usize) -> R<Advance> {
         let n = self.nvars();
@@ -1138,10 +1145,12 @@ impl<'a> Engine<'a> {
         let twin: Vec<Option<usize>> = (0..allows.len()).map(|e| (0..e).rev().find(|&d| allows[d] == allows[e] && burst[d].happened == burst[e].happened)).collect();
         // (node, burst entries used, unobserved steps used)
         let mut level: Vec<(u32, u32, u32)> = vec![];
-        let mut visited: HashMap<(u64, u32, u32), bool> = HashMap::new();
+        // (every step uses an entry or an unobserved step, so a state is first reached with the
+        // entries `used` by the fewest unobserved steps)
+        let mut visited: HashMap<(u64, u32), bool> = HashMap::new();
         for &f in frontier {
             let clean = self.bad_of(f) == NONE;
-            if visited.insert((state_hash(&self.nodes[f as usize].state, n)?, 0, 0), clean).is_none() {
+            if visited.insert((state_hash(&self.nodes[f as usize].state, n)?, 0), clean).is_none() {
                 level.push((f, 0, 0));
             }
         }
@@ -1180,12 +1189,10 @@ impl<'a> Engine<'a> {
                     // (a state kept with a violation on the way to it is still wanted without one)
                     let wanted = |was: Option<bool>| was.is_none() || (clean && was == Some(false));
                     for (u, hd) in ways {
-                        // apart, as in `advance`: the state may have been reached first by an
-                        // order that does not end with an action of the burst
-                        let ends = if u == 0 { required == 0 } else { u != used && u & required == required };
+                        let ends = u & required == required;
                         let was_matched = matched.get(&h).copied();
                         let want_match = ends && wanted(was_matched.map(|m| m.1)) && self.obs_match(oi, t);
-                        let want_expand = wanted(visited.get(&(h, u, hd)).copied());
+                        let want_expand = wanted(visited.get(&(h, u)).copied());
                         if !want_match && !want_expand {
                             continue;
                         }
@@ -1197,8 +1204,8 @@ impl<'a> Engine<'a> {
                         created += 1;
                         if want_match {
                             let mut end = id;
-                            if u == 0 {
-                                // only unobserved steps happened, and the observation came after them
+                            if u == used {
+                                // the observation came after an unobserved step
                                 end = self.nodes.len() as u32;
                                 self.nodes.push(Node { state: t.clone(), parent: id, action: ACT_STUTTER, obs: oi as u32, bad });
                             }
@@ -1214,7 +1221,7 @@ impl<'a> Engine<'a> {
                             return Ok(Advance { next, over_limit: true });
                         }
                         if want_expand {
-                            visited.insert((h, u, hd), clean);
+                            visited.insert((h, u), clean);
                             new_level.push((id, u, hd));
                         }
                     }
@@ -1427,6 +1434,7 @@ impl<'a> Engine<'a> {
         self.judge = false;
         // anabasis: the search is over every action, and names the ones that would have to go
         // unobserved, instead of proposing to raise the number of hidden steps for all of them.
+        let named = self.obs[oi].name_as_burst();
         let burst = !self.obs[oi].burst.is_empty();
         let saved_hidden = self.opts.hidden;
         let allowed = self.opts.hidden_actions.take();
@@ -1458,6 +1466,9 @@ impl<'a> Engine<'a> {
                 ));
                 break;
             }
+        }
+        if named {
+            self.obs[oi].burst.clear();
         }
         self.judge = true;
         self.opts.hidden_actions = allowed;
@@ -1545,7 +1556,18 @@ fn run(eng: &mut Engine) -> R<Report> {
             (if eng.opts.stutter && plain { Zero::Stutter } else { Zero::No }, Some(eng.opts.hidden))
         };
         eng.cut = 0;
-        let adv = if burst { eng.advance_burst(&frontier, oi)? } else { eng.advance(&frontier, oi, zero, steps)? };
+        // An observed action, when unobserved steps may also come between it and the observation, is
+        // a burst of one.
+        let named = eng.opts.hidden > 0 && eng.obs[oi].name_as_burst();
+        let adv = if named {
+            let adv = eng.advance_burst(&frontier, oi);
+            eng.obs[oi].burst.clear();
+            adv?
+        } else if burst {
+            eng.advance_burst(&frontier, oi)?
+        } else {
+            eng.advance(&frontier, oi, zero, steps)?
+        };
         if adv.over_limit {
             let mut r = Report::new(
                 "limit",

@@ -238,11 +238,13 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
                     model.current_covered, model.current_total, model.current_pct
                 ),
             };
-            if !model.inferred_actions.is_empty() {
-                cov_cell.push_str(&format!(
-                    " + {} only inferred",
-                    model.inferred_actions.len()
-                ));
+            for (actions, what) in [
+                (&model.inferred_actions, "only inferred"),
+                (&model.simulated_actions, "only simulated"),
+            ] {
+                if !actions.is_empty() {
+                    cov_cell.push_str(&format!(" + {} {what}", actions.len()));
+                }
             }
             let delta_cell = match model.delta_pp {
                 Some(d) => {

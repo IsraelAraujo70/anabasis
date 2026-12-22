@@ -16,7 +16,7 @@ use crate::config::FormalDefaults;
 use crate::formal;
 use crate::spec::FormalSpec;
 use crate::synthesize::{
-    ActionMap, ActionTemplate, TraceTransition, hash_state, state_passes_constraints,
+    ActionMap, MappedAction, TraceTransition, hash_state, state_passes_constraints,
     state_to_json_map, transition_from_action,
 };
 
@@ -111,6 +111,9 @@ pub(crate) enum CandidateEvent {
     Sequential {
         act_idx: usize,
         transition: TraceTransition,
+        /// The service may have disabled the call by itself, so a refusal is right too. The walk
+        /// goes on as if it had been accepted.
+        contested: bool,
     },
     ConcurrentBurst {
         act_indices: Vec<usize>,
@@ -188,24 +191,6 @@ impl CandidateTrace {
         self.events.iter().map(CandidateEvent::plan).collect()
     }
 
-    pub(super) fn executed_action_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for ev in &self.events {
-            match ev {
-                CandidateEvent::Sequential { transition, .. } => {
-                    names.push(transition.action.clone());
-                }
-                CandidateEvent::ConcurrentBurst { transitions, .. } => {
-                    for tr in transitions {
-                        names.push(tr.action.clone());
-                    }
-                }
-                CandidateEvent::Forbidden { .. } => {}
-            }
-        }
-        names
-    }
-
     pub(super) fn forbidden_calls(&self) -> usize {
         let is_forbidden = |ev: &&CandidateEvent| matches!(ev, CandidateEvent::Forbidden { .. });
         self.events.iter().filter(is_forbidden).count()
@@ -250,10 +235,7 @@ impl ModelDriver {
         action_map: &ActionMap,
         seed: u64,
     ) -> Result<Self> {
-        let mapped_actions: BTreeSet<String> = action_map.actions.keys().cloned().collect();
-        let http_groupable_actions = detect_http_groupable_actions(action_map);
-        let same_action_groups = action_map.concurrency.same_action_groups.clone();
-        let templates = action_map.actions.clone();
+        let action_map = action_map.clone();
 
         let (init_tx, init_rx) = mpsc::channel::<Result<ModelInitInfo>>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<ModelCmd>();
@@ -267,10 +249,7 @@ impl ModelDriver {
                         formal_spec,
                         defaults,
                         search_roots,
-                        mapped_actions,
-                        http_groupable_actions,
-                        same_action_groups,
-                        templates,
+                        action_map,
                         seed,
                         init_tx,
                         cmd_rx,
@@ -349,10 +328,7 @@ fn run_model_worker(
     formal_spec: FormalSpec,
     defaults: FormalDefaults,
     search_roots: Vec<PathBuf>,
-    mapped_actions: BTreeSet<String>,
-    http_groupable_actions: BTreeSet<String>,
-    same_action_groups: Vec<String>,
-    templates: BTreeMap<String, ActionTemplate>,
+    action_map: ActionMap,
     seed: u64,
     init_tx: mpsc::Sender<Result<ModelInitInfo>>,
     cmd_rx: mpsc::Receiver<ModelCmd>,
@@ -388,26 +364,9 @@ fn run_model_worker(
         return;
     }
 
-    let declared_actions: Vec<String> = model
-        .actions
-        .iter()
-        .map(|a| a.part_name().to_string())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-
-    let mapped_declared_actions: Vec<String> = declared_actions
-        .iter()
-        .filter(|a| mapped_actions.contains(*a))
-        .cloned()
-        .collect();
-
-    if mapped_declared_actions.is_empty() {
-        let _ = init_tx.send(Err(anyhow!(
-            "action_map.actions has no overlap with TLA+ model '{}' declared actions [{}]",
-            model.root_name,
-            declared_actions.join(", ")
-        )));
+    let declared_actions = formal::declared_actions(model);
+    if let Err(e) = action_map.check_names(&declared_actions) {
+        let _ = init_tx.send(Err(e));
         return;
     }
 
@@ -462,7 +421,7 @@ fn run_model_worker(
         return;
     }
 
-    let forbidden = ForbiddenCalls::new(model, &ck, &loaded.spec_path, templates);
+    let forbidden = ForbiddenCalls::new(model, &ck, &loaded.spec_path, action_map.clone());
     let mut state = WorkerExplorerState {
         rng: SplitMix64::new(seed),
         global_visited_states: HashSet::new(),
@@ -488,9 +447,7 @@ fn run_model_worker(
                     loaded.cfg_path.as_deref(),
                     &init_states,
                     respect_constraints,
-                    &mapped_actions,
-                    &http_groupable_actions,
-                    &same_action_groups,
+                    &action_map,
                     &forbidden,
                     max_depth,
                     concurrency,
@@ -511,6 +468,7 @@ fn run_model_worker(
                     loaded.cfg_path.as_deref(),
                     &init_states,
                     respect_constraints,
+                    &action_map,
                     &forbidden,
                     init_index,
                     &plan,
@@ -529,6 +487,7 @@ fn reground_plan(
     cfg_path: Option<&Path>,
     init_states: &[(StateRef, u64)],
     respect_constraints: bool,
+    action_map: &ActionMap,
     forbidden: &ForbiddenCalls<'_>,
     init_index: usize,
     plan: &[EventPlan],
@@ -544,6 +503,9 @@ fn reground_plan(
     let mut events = Vec::with_capacity(plan.len());
     let mut saved = BTreeSet::new();
 
+    // After an internal action that no step shows, the service may not have moved yet.
+    let mut after_silent = false;
+
     for (pos, step_plan) in plan.iter().enumerate() {
         match step_plan {
             EventPlan::Sequential { act_idx } => {
@@ -558,19 +520,33 @@ fn reground_plan(
                 else {
                     return Ok(None);
                 };
+                let contested = forbidden.is_contested(&cur_state, *act_idx)?;
+                if contested
+                    && (!forbidden.is_one_request(*act_idx)
+                        || (forbidden.saves(*act_idx) && pos + 1 != plan.len()))
+                {
+                    return Ok(None);
+                }
                 let next_json = state_to_json_map(model, &next_state);
                 let tr =
                     transition_from_action(&model.actions[*act_idx], cur_json, next_json.clone());
-                visited_state_hashes.push(next_hash);
+                after_silent = action_map.is_silent(&tr.action);
+                if !after_silent {
+                    visited_state_hashes.push(next_hash);
+                }
                 forbidden.record_saved(&tr, &mut saved)?;
                 events.push(CandidateEvent::Sequential {
                     act_idx: *act_idx,
                     transition: tr,
+                    contested,
                 });
                 cur_state = next_state;
                 cur_json = next_json;
             }
             EventPlan::Forbidden { act_idx } => {
+                if after_silent {
+                    return Ok(None);
+                }
                 let at = Position {
                     state: &cur_state,
                     json: &cur_json,
@@ -585,10 +561,16 @@ fn reground_plan(
                 if act_indices.len() < 2 {
                     return Ok(None);
                 }
+                after_silent = false;
+                let mut contested = false;
+                for act_idx in act_indices {
+                    contested |= forbidden.is_contested(&cur_state, *act_idx)?;
+                }
                 let unique_set: HashSet<usize> = act_indices.iter().copied().collect();
                 let all_distinct = unique_set.len() == act_indices.len();
 
                 if all_distinct
+                    && !contested
                     && let Some((
                         transitions,
                         intermediate_hashes,
@@ -650,6 +632,7 @@ fn reground_plan(
         }
     }
 
+    drop_silent_tail(&mut events, action_map);
     Ok(Some(CandidateTrace {
         root_name: model.root_name.clone(),
         spec_path: spec_path.to_path_buf(),
@@ -661,50 +644,28 @@ fn reground_plan(
     }))
 }
 
-fn detect_http_groupable_actions(action_map: &ActionMap) -> BTreeSet<String> {
-    action_map
-        .actions
-        .iter()
-        .filter(|(_, tpl)| template_is_http_concurrent_eligible(tpl))
-        .map(|(name, _)| name.clone())
-        .collect()
+/// Removes the internal actions that nothing follows: no step would show them.
+pub(super) fn drop_silent_tail(events: &mut Vec<CandidateEvent>, action_map: &ActionMap) {
+    while let Some(CandidateEvent::Sequential { transition, .. }) = events.last()
+        && action_map.is_silent(&transition.action)
+    {
+        events.pop();
+    }
 }
 
-fn template_is_http_concurrent_eligible(tpl: &ActionTemplate) -> bool {
-    if tpl.steps.len() != 1 {
-        return false;
-    }
-    let Some(map) = tpl.steps[0].as_mapping() else {
+/// Whether the action is one request that may be sent together with others.
+pub(super) fn fits_a_burst(action: &MappedAction) -> bool {
+    let Some(step) = action.single_request() else {
         return false;
     };
-    let is_http = map
-        .get(serde_yaml::Value::String("type".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-        == Some("http");
-    if !is_http {
-        return false;
-    }
-    let has_save = map
-        .get(serde_yaml::Value::String("save".to_string()))
-        .and_then(serde_yaml::Value::as_mapping)
-        .is_some_and(|m| !m.is_empty());
-    if has_save {
-        return false;
-    }
-    if let Some(expect) = map
-        .get(serde_yaml::Value::String("expect".to_string()))
-        .and_then(serde_yaml::Value::as_mapping)
-    {
-        let has_headers = expect
-            .get(serde_yaml::Value::String("headers".to_string()))
-            .and_then(serde_yaml::Value::as_mapping)
-            .is_some_and(|m| !m.is_empty());
-        let has_raw = expect
-            .get(serde_yaml::Value::String("raw".to_string()))
-            .is_some_and(|v| !v.is_null());
-        if has_headers || has_raw {
-            return false;
-        }
-    }
-    true
+    let filled = |value: Option<&serde_yaml::Value>| {
+        value.is_some_and(|v| match v {
+            serde_yaml::Value::Null => false,
+            serde_yaml::Value::Mapping(map) => !map.is_empty(),
+            serde_yaml::Value::Sequence(list) => !list.is_empty(),
+            _ => true,
+        })
+    };
+    let expect = |key: &str| step.get("expect").and_then(|e| e.get(key));
+    !filled(step.get("save")) && !filled(expect("headers")) && !filled(expect("raw"))
 }

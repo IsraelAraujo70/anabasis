@@ -38,8 +38,8 @@ use crate::provider::{self, ProviderRecord};
 use crate::redact::{self, EvidenceWriter, redact_value};
 use crate::redis::RedisEndpoint;
 use crate::spec::{
-    Condition, FormalMode, HttpMethod, ObserveSpec, ReproductionSpec, Role, StatusExpect, Step,
-    status_list,
+    Actor, Condition, FormalMode, HttpMethod, ObserveSpec, ReproductionSpec, Role, StatusExpect,
+    Step, status_list,
 };
 
 pub use encoding::{
@@ -104,6 +104,9 @@ pub struct CapturedObservation {
     /// Status of each HTTP response of the step, in the order of its requests.
     #[serde(default)]
     pub statuses: Vec<u16>,
+    /// Who acts in the step (see [`crate::formal::ProjectedObservation::actors`]).
+    #[serde(default)]
+    pub actors: Vec<Actor>,
     /// Raw results of every probe listed in `observe.probes`.
     pub probe_outputs: BTreeMap<String, Value>,
     /// Saved variables available at the moment of observation.
@@ -121,6 +124,10 @@ pub struct FormalSummary {
     /// Actions the checker only inferred, never observed. Not part of `covered_actions`.
     #[serde(default)]
     pub inferred_actions: usize,
+    /// Actions only the test did, in place of something outside the service. Not part of
+    /// `covered_actions`.
+    #[serde(default)]
+    pub simulated_actions: usize,
     pub total_actions: usize,
     pub report_path: PathBuf,
 }
@@ -408,6 +415,7 @@ pub fn execute(
                 observations: redacted_report.observations,
                 covered_actions: redacted_report.covered_actions.len(),
                 inferred_actions: redacted_report.inferred_actions.len(),
+                simulated_actions: redacted_report.simulated_actions.len(),
                 total_actions: redacted_report.declared_actions.len(),
                 report_path: formal_path,
             });
@@ -682,7 +690,10 @@ fn run_steps(
                     *probes_ms += millis(probe_started.elapsed());
                     secrets.clone_from(&ctx.secrets);
                     match cap {
-                        Ok(obs) => observations.push(obs),
+                        Ok(obs) => observations.push(CapturedObservation {
+                            actors: step.actors(),
+                            ..obs
+                        }),
                         Err(e) => {
                             let detail = format!("{e:#}");
                             write_evidence(

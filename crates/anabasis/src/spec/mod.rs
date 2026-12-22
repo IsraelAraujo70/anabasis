@@ -3,6 +3,7 @@
 //! All field names are English-only with `#[serde(deny_unknown_fields)]`.
 //! See `docs/v2-contract.md` (Sections 4 and 5) for the full contract.
 
+mod actor;
 mod conditions;
 mod formal;
 mod sql;
@@ -38,6 +39,7 @@ pub const MAX_EXEC_PROBE_TIMEOUT_S: u64 = 300;
 
 pub use crate::env_guard::ORIGIN_IP_HEADERS;
 
+pub use actor::Actor;
 pub use conditions::{
     Condition, ExtractSave, IntegritySave, Occurrences, Operator, SaveSpec, SriAlgorithm,
 };

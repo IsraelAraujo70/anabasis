@@ -114,20 +114,25 @@ impl Step {
     }
 
     pub fn observe_mut(&mut self) -> Option<&mut ObserveSpec> {
+        self.observe_slot()?.as_mut()
+    }
+
+    /// Where the step keeps its `observe`, for the types that have one.
+    pub(crate) fn observe_slot(&mut self) -> Option<&mut Option<ObserveSpec>> {
         match self {
-            Step::Http(s) => s.observe.as_mut(),
-            Step::HttpConcurrent(s) => s.observe.as_mut(),
-            Step::Sql(s) => s.observe.as_mut(),
-            Step::SqlWrite(s) => s.observe.as_mut(),
-            Step::Redis(s) => s.observe.as_mut(),
-            Step::RedisWrite(s) => s.observe.as_mut(),
-            Step::Log(s) => s.observe.as_mut(),
-            Step::WaitUntil(s) => s.observe.as_mut(),
-            Step::Exec(s) => s.observe.as_mut(),
-            Step::Dynamodb(s) => s.observe.as_mut(),
-            Step::Sqs(s) => s.observe.as_mut(),
-            Step::Chaos(s) => s.observe.as_mut(),
-            Step::Clock(s) => s.observe.as_mut(),
+            Step::Http(s) => Some(&mut s.observe),
+            Step::HttpConcurrent(s) => Some(&mut s.observe),
+            Step::Sql(s) => Some(&mut s.observe),
+            Step::SqlWrite(s) => Some(&mut s.observe),
+            Step::Redis(s) => Some(&mut s.observe),
+            Step::RedisWrite(s) => Some(&mut s.observe),
+            Step::Log(s) => Some(&mut s.observe),
+            Step::WaitUntil(s) => Some(&mut s.observe),
+            Step::Exec(s) => Some(&mut s.observe),
+            Step::Dynamodb(s) => Some(&mut s.observe),
+            Step::Sqs(s) => Some(&mut s.observe),
+            Step::Chaos(s) => Some(&mut s.observe),
+            Step::Clock(s) => Some(&mut s.observe),
             Step::Compute(_) | Step::Sleep(_) => None,
         }
     }

@@ -1222,12 +1222,17 @@ fn render_formal_section(label: &str, report: &FormalReport) -> String {
         report.declared_actions.len(),
         list(&report.covered_actions)
     ));
-    if !report.inferred_actions.is_empty() {
-        out.push_str(&format!(
-            "- Inferred actions, never observed ({}): {}\n",
-            report.inferred_actions.len(),
-            list(&report.inferred_actions)
-        ));
+    for (actions, what) in [
+        (&report.inferred_actions, "Inferred actions, never observed"),
+        (&report.simulated_actions, "Actions simulated by the test"),
+    ] {
+        if !actions.is_empty() {
+            out.push_str(&format!(
+                "- {what} ({}): {}\n",
+                actions.len(),
+                list(actions)
+            ));
+        }
     }
 
     if !report.message.is_empty() {
@@ -1262,6 +1267,8 @@ fn format_behavior_chain(behavior: &[FormalBehaviorStep]) -> String {
                     .unwrap_or("step");
                 if b.inferred || b.observation_index.is_none() {
                     format!("{name} [hidden]")
+                } else if b.simulated {
+                    format!("{name} [simulated]")
                 } else {
                     name.to_string()
                 }

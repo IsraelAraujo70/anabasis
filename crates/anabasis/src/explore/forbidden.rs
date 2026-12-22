@@ -1,22 +1,22 @@
 //! Forbidden calls: requests for an action that the model does not allow in the current state.
 //! The API has to refuse them and change nothing.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use everystate::ast::{E, K};
 use everystate::checker::Checker;
 use everystate::eval::StateRef;
-use everystate::intern::Loc;
+use everystate::intern::{Fail, Loc};
 use everystate::model::{Action, Model, expr_level};
 use serde_json::{Value, json};
 
 use crate::json_match;
 use crate::spec::{HttpRequest, Step};
 use crate::synthesize::{
-    ActionTemplate, TraceTransition, expand_transition_steps, state_to_json_map,
-    transition_from_action,
+    ActionMap, How, TraceTransition, expand_transition_steps, hash_state, saved_vars,
+    state_to_json_map, transition_from_action,
 };
 
 use super::driver::{CandidateEvent, SplitMix64};
@@ -29,6 +29,9 @@ const MAX_PICKS: usize = 16;
 
 /// Longest guard shown in a report, in characters.
 const MAX_GUARD_CHARS: usize = 120;
+
+/// Most states looked at to know where the service may be after its internal actions.
+const MAX_INTERNAL_STATES: usize = 256;
 
 /// How many times each call was tried, so that the walks spread over states and actions.
 #[derive(Default)]
@@ -44,6 +47,12 @@ pub(super) struct Position<'a> {
     pub(super) saved: &'a BTreeSet<String>,
 }
 
+/// A state the service may be in, and where each action enabled there leads.
+struct Reached {
+    state: StateRef,
+    successors: Vec<(StateRef, usize)>,
+}
+
 /// What the model allows at a position.
 struct Allowed {
     calls: HashSet<String>,
@@ -56,7 +65,7 @@ pub(super) struct ForbiddenCalls<'a> {
     model: &'a Model,
     ck: &'a Checker<'a>,
     spec_path: PathBuf,
-    templates: BTreeMap<String, ActionTemplate>,
+    map: ActionMap,
 }
 
 impl<'a> ForbiddenCalls<'a> {
@@ -64,13 +73,13 @@ impl<'a> ForbiddenCalls<'a> {
         model: &'a Model,
         ck: &'a Checker<'a>,
         spec_path: &Path,
-        templates: BTreeMap<String, ActionTemplate>,
+        map: ActionMap,
     ) -> Self {
         Self {
             model,
             ck,
             spec_path: spec_path.to_path_buf(),
-            templates,
+            map,
         }
     }
 
@@ -85,7 +94,9 @@ impl<'a> ForbiddenCalls<'a> {
         if rng.next_f64() >= FORBIDDEN_RATE {
             return Ok(None);
         }
-        let allowed = self.allowed(at)?;
+        let Some(allowed) = self.allowed(at)? else {
+            return Ok(None);
+        };
         let mut seen = HashSet::new();
         let mut calls: Vec<(usize, String)> = Vec::new();
         for (act_idx, action) in self.model.actions.iter().enumerate() {
@@ -122,7 +133,9 @@ impl<'a> ForbiddenCalls<'a> {
         at: &Position<'_>,
         act_idx: usize,
     ) -> Result<Option<CandidateEvent>> {
-        let allowed = self.allowed(at)?;
+        let Some(allowed) = self.allowed(at)? else {
+            return Ok(None);
+        };
         if allowed
             .calls
             .contains(&call_label(&self.model.actions[act_idx]))
@@ -138,52 +151,139 @@ impl<'a> ForbiddenCalls<'a> {
         transition: &TraceTransition,
         saved: &mut BTreeSet<String>,
     ) -> Result<()> {
-        if let Some(tpl) = self.templates.get(&transition.action) {
+        if let Some(tpl) = self.map.actions.get(&transition.action) {
             saved_vars(&expand_transition_steps(0, transition, tpl)?, saved);
         }
         Ok(())
     }
 
     fn may_try(&self, action: &Action) -> bool {
-        self.templates.get(action.part_name()).is_some_and(|tpl| {
-            tpl.try_forbidden
+        let action = self.map.actions.get(action.part_name());
+        action.is_some_and(|action| {
+            action.try_forbidden
                 // With no status for a refusal, no answer would be right.
-                && tpl.refused.as_ref().is_none_or(|list| !list.is_empty())
-                && tpl.steps.len() == 1
-                && tpl.steps[0].get("type").and_then(|t| t.as_str()) == Some("http")
+                && action.refused.as_ref().is_none_or(|list| !list.is_empty())
+                && action.single_request().is_some()
         })
     }
 
-    /// Every action enabled at `at`: also the ones that a CONSTRAINT would cut, which the system
-    /// may take, and the ones the action map leaves out.
-    fn allowed(&self, at: &Position<'_>) -> Result<Allowed> {
-        let (mut succs, mut acts) = (Vec::new(), Vec::new());
-        self.ck
-            .successors(at.state, &mut succs, &mut acts)
-            .map_err(|e| anyhow!("{}", self.ck.describe_err(&e, true)))?;
+    /// Every action enabled at `at`, or once the service has done some of its internal actions by
+    /// itself: the call may find it in any of those states. Counts also the actions that a
+    /// CONSTRAINT would cut, which the system may take, and the ones the action map leaves out.
+    /// `None` when there are too many such states to look at.
+    fn allowed(&self, at: &Position<'_>) -> Result<Option<Allowed>> {
+        let (reached, complete) = self.after_internal_actions(at.state)?;
         let mut calls = HashSet::new();
         let mut requests = Vec::new();
-        for (succ, act_idx) in succs.iter().zip(acts) {
-            let action = &self.model.actions[act_idx as usize];
-            calls.insert(call_label(action));
-            // As the walk would send it, and as a forbidden call, which has no next state.
-            for next in [&state_to_json_map(self.model, succ), at.json] {
-                let steps = self.render(at, action, next).unwrap_or_default();
-                requests.extend(steps.iter().filter_map(http_request));
+        for Reached { state, successors } in &reached {
+            let json = state_to_json_map(self.model, state);
+            for (succ, act_idx) in successors {
+                let action = &self.model.actions[*act_idx];
+                calls.insert(call_label(action));
+                if self.is_internal(action) {
+                    continue;
+                }
+                // As the walk would send it, and as a forbidden call, which has no next state.
+                for next in [&state_to_json_map(self.model, succ), &json] {
+                    let steps = self.render(&json, action, next).unwrap_or_default();
+                    requests.extend(steps.iter().filter_map(http_request));
+                }
             }
         }
-        Ok(Allowed { calls, requests })
+        Ok(complete.then_some(Allowed { calls, requests }))
     }
 
-    /// The steps of `action`, taken from `at` to the state `next`.
+    /// The actions enabled at `state` that the service may disable by itself, through its internal
+    /// actions, before a call for them arrives.
+    pub(super) fn may_be_lost(&self, state: &StateRef) -> Result<HashSet<String>> {
+        if !self.map.actions.values().any(|a| a.how == How::Internal) {
+            return Ok(HashSet::new());
+        }
+        let (reached, _) = self.after_internal_actions(state)?;
+        let enabled = |r: &Reached| -> HashSet<String> {
+            let labels = r.successors.iter();
+            labels
+                .map(|(_, act_idx)| call_label(&self.model.actions[*act_idx]))
+                .collect()
+        };
+        let here = enabled(&reached[0]);
+        let mut always = here.clone();
+        for later in &reached[1..] {
+            let there = enabled(later);
+            always.retain(|label| there.contains(label));
+        }
+        Ok(here.difference(&always).cloned().collect())
+    }
+
+    /// Whether the service may disable the call `act_idx` by itself before it arrives.
+    pub(super) fn is_contested(&self, state: &StateRef, act_idx: usize) -> Result<bool> {
+        let action = &self.model.actions[act_idx];
+        Ok(!self.is_internal(action) && self.may_be_lost(state)?.contains(&call_label(action)))
+    }
+
+    /// Whether the answer to `act_idx` tells if it happened.
+    pub(super) fn is_one_request(&self, act_idx: usize) -> bool {
+        let mapped = self
+            .map
+            .actions
+            .get(self.model.actions[act_idx].part_name());
+        mapped.is_some_and(|a| a.single_request().is_some())
+    }
+
+    /// Whether later steps may need a variable that `act_idx` saves, which a refusal does not give.
+    pub(super) fn saves(&self, act_idx: usize) -> bool {
+        let mapped = self
+            .map
+            .actions
+            .get(self.model.actions[act_idx].part_name());
+        mapped.is_some_and(|a| a.steps.iter().any(|step| step.get("save").is_some()))
+    }
+
+    fn is_internal(&self, action: &Action) -> bool {
+        let mapped = self.map.actions.get(action.part_name());
+        mapped.is_some_and(|a| a.how == How::Internal)
+    }
+
+    /// `state` first, and the ones internal actions lead to from it, with whether these are all.
+    fn after_internal_actions(&self, state: &StateRef) -> Result<(Vec<Reached>, bool)> {
+        let fail = |e: Box<Fail>| anyhow!("{}", self.ck.describe_err(&e, true));
+        let nvars = self.model.vars.len();
+        let mut seen = HashSet::from([hash_state(state, nvars).map_err(fail)?]);
+        let mut queue = VecDeque::from([state.clone()]);
+        let mut reached = Vec::new();
+        while let Some(state) = queue.pop_front() {
+            if reached.len() == MAX_INTERNAL_STATES {
+                return Ok((reached, false));
+            }
+            let (mut succs, mut acts) = (Vec::new(), Vec::new());
+            self.ck
+                .successors(&state, &mut succs, &mut acts)
+                .map_err(fail)?;
+            let successors: Vec<(StateRef, usize)> = succs
+                .into_iter()
+                .zip(acts.iter().map(|a| *a as usize))
+                .collect();
+            for (succ, act_idx) in &successors {
+                if self.is_internal(&self.model.actions[*act_idx])
+                    && seen.insert(hash_state(succ, nvars).map_err(fail)?)
+                {
+                    queue.push_back(succ.clone());
+                }
+            }
+            reached.push(Reached { state, successors });
+        }
+        Ok((reached, true))
+    }
+
+    /// The steps of `action`, taken from the state `from` to the state `next`.
     fn render(
         &self,
-        at: &Position<'_>,
+        from: &BTreeMap<String, Value>,
         action: &Action,
         next: &BTreeMap<String, Value>,
     ) -> Option<Vec<Step>> {
-        let tpl = self.templates.get(action.part_name())?;
-        let transition = transition_from_action(action, at.json.clone(), next.clone());
+        let tpl = self.map.actions.get(action.part_name())?;
+        let transition = transition_from_action(action, from.clone(), next.clone());
         expand_transition_steps(0, &transition, tpl).ok()
     }
 
@@ -196,7 +296,7 @@ impl<'a> ForbiddenCalls<'a> {
         allowed: &Allowed,
     ) -> Result<Option<CandidateEvent>> {
         let action = &self.model.actions[act_idx];
-        let steps = self.render(at, action, at.json);
+        let steps = self.render(at.json, action, at.json);
         let Some(request) = steps
             .as_deref()
             .and_then(<[Step]>::first)
@@ -306,7 +406,7 @@ impl<'a> ForbiddenCalls<'a> {
     }
 }
 
-fn call_label(action: &Action) -> String {
+pub(super) fn call_label(action: &Action) -> String {
     format!("{}{}", action.part_name(), action.part_params())
 }
 
@@ -314,29 +414,5 @@ fn http_request(step: &Step) -> Option<HttpRequest> {
     match step {
         Step::Http(h) => Some(h.as_request()),
         _ => None,
-    }
-}
-
-/// Adds the names under every `save` of `steps`.
-pub(super) fn saved_vars(steps: &[Step], out: &mut BTreeSet<String>) {
-    fn walk(value: &Value, out: &mut BTreeSet<String>) {
-        match value {
-            Value::Object(map) => {
-                for (key, inner) in map {
-                    match inner {
-                        Value::Object(names) if key == "save" => out.extend(names.keys().cloned()),
-                        Value::String(name) if key == "save" => {
-                            out.insert(name.clone());
-                        }
-                        _ => walk(inner, out),
-                    }
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
-            _ => {}
-        }
-    }
-    for step in steps {
-        walk(&serde_json::to_value(step).unwrap_or_default(), out);
     }
 }
