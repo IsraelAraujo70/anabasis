@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::cause::{Cause, CauseCounts, PhaseTimings};
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::{FormalReport, FormalStatus, WitnessStatus};
 use crate::redact;
@@ -22,6 +23,8 @@ use super::scheduler::SuiteStatus;
 
 /// Hard character ceiling for `suite.md` (below GitHub's 65,536-char comment limit).
 pub const MAX_SUITE_MARKDOWN_CHARS: usize = 60_000;
+
+const CAUSE_LEGEND: &str = "product = assertion or conformance failed; environment = services, ports, health, providers, or containers; spec = fixture, SQL, or projection invalid; limit = formal bounds or time budget";
 
 /// Zero-width space inserted to neutralize GitHub auto-links (`@user`, `#123`, `://`, `www.`).
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
@@ -60,6 +63,13 @@ pub struct SuiteItem {
     /// Compact formal conformance summary of the cited attempt (when formal ran).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formal: Option<FormalSummary>,
+    /// Why a non-passing spec did not pass: `product`, `environment`, `spec`, or `limit`.
+    /// Absent for `Pass`. Never changes the exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+    /// Wall-clock time per phase, summed over this spec's attempts.
+    #[serde(default)]
+    pub phases: PhaseTimings,
     pub attempts: usize,
     pub duration_ms: u64,
 
@@ -95,6 +105,8 @@ impl SuiteItem {
             retried_after_inconclusive: self.retried_after_inconclusive,
             warning: self.warning.as_deref().map(|w| redact::text(w, &[])),
             formal: self.formal.clone(),
+            cause: self.cause,
+            phases: self.phases,
             attempts: self.attempts,
             duration_ms: self.duration_ms,
             attempt_evidence_dir: self.attempt_evidence_dir.clone(),
@@ -121,6 +133,13 @@ pub struct SuiteOutput {
     pub flaky: usize,
     pub inconclusive: usize,
     pub not_run: usize,
+    /// Non-passing specs by cause (product, environment, spec, limit).
+    #[serde(default)]
+    pub causes: CauseCounts,
+    /// Wall-clock time per phase, summed over every spec and attempt (specs may run in
+    /// parallel, so this can exceed `duration_ms`).
+    #[serde(default)]
+    pub phase_totals: PhaseTimings,
     /// Direct subdirectories containing `*.yaml` files that were skipped (suite is non-recursive).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_subdirs: Vec<PathBuf>,
@@ -166,6 +185,8 @@ impl SuiteOutput {
             flaky: self.flaky,
             inconclusive: self.inconclusive,
             not_run: self.not_run,
+            causes: self.causes,
+            phase_totals: self.phase_totals,
             skipped_subdirs: self.skipped_subdirs.clone(),
             forged_ip_specs: self
                 .forged_ip_specs
@@ -227,6 +248,26 @@ impl SuiteOutput {
             format_duration_ms(self.duration_ms),
         );
 
+        let causes = self.causes.describe();
+        if !causes.is_empty() {
+            md.push_str(&format!(
+                "\nNot passed, by cause: **{}**. ({})\n",
+                causes, CAUSE_LEGEND
+            ));
+        }
+        let phases = &self.phase_totals;
+        if phases.total_ms() > 0 {
+            md.push_str(&format!(
+                "\nTime by phase (summed over specs and attempts): teardown {} · database {} · startup {} · steps {} · probes {} · formal {}.\n",
+                format_duration_ms(phases.teardown_ms),
+                format_duration_ms(phases.database_ms),
+                format_duration_ms(phases.startup_ms),
+                format_duration_ms(phases.steps_ms),
+                format_duration_ms(phases.probes_ms),
+                format_duration_ms(phases.formal_ms),
+            ));
+        }
+
         if !self.forged_ip_specs.is_empty() {
             let names: Vec<String> = self
                 .forged_ip_specs
@@ -253,8 +294,8 @@ impl SuiteOutput {
 
         // Short summary table
         md.push_str("\n## Summary\n\n");
-        md.push_str("| Spec | Verdict | Attempts | Duration | Formal | Replay |\n");
-        md.push_str("| --- | --- | ---: | ---: | --- | --- |\n");
+        md.push_str("| Spec | Verdict | Cause | Attempts | Duration | Formal | Replay |\n");
+        md.push_str("| --- | --- | --- | ---: | ---: | --- | --- |\n");
         for item in &self.items {
             let verdict_cell = if item.retried_after_inconclusive {
                 "Pass (retried)".to_string()
@@ -275,11 +316,13 @@ impl SuiteOutput {
                 None => "—".to_string(),
             };
             let forged_marker = if item.forged_ip { " (forged IP)" } else { "" };
+            let cause_cell = item.cause.map_or("—", Cause::as_str);
             md.push_str(&format!(
-                "| {}{} | {} | {} | {} | {} | {} |\n",
+                "| {}{} | {} | {} | {} | {} | {} | {} |\n",
                 md_inline_code(&item.id, 80),
                 forged_marker,
                 verdict_cell,
+                cause_cell,
                 item.attempts,
                 format_duration_ms(item.duration_ms),
                 md_prose(&formal_cell, 80),
@@ -291,16 +334,26 @@ impl SuiteOutput {
         let notable: Vec<&SuiteItem> = self
             .items
             .iter()
-            .filter(|i| i.status != SuiteStatus::Pass || i.retried_after_inconclusive)
+            .filter(|i| {
+                i.status != SuiteStatus::Pass || i.retried_after_inconclusive || i.warning.is_some()
+            })
             .collect();
         if !notable.is_empty() {
             md.push_str("\n## Findings & Warnings\n\n");
             for item in notable {
                 let heading = match (item.status, item.retried_after_inconclusive) {
                     (SuiteStatus::Pass, true) => "Pass (retried after inconclusive)",
+                    (SuiteStatus::Pass, false) => "Pass (with warning)",
                     (status, _) => status.as_str(),
                 };
-                md.push_str(&format!("- **{heading}** {}", md_inline_code(&item.id, 80)));
+                let cause_tag = item
+                    .cause
+                    .map(|c| format!(" [{}]", c.as_str()))
+                    .unwrap_or_default();
+                md.push_str(&format!(
+                    "- **{heading}**{cause_tag} {}",
+                    md_inline_code(&item.id, 80)
+                ));
                 let primary_text = if item.status == SuiteStatus::Pass {
                     item.warning.as_deref().unwrap_or(&item.summary)
                 } else {
@@ -447,6 +500,16 @@ pub fn build_suite_output(
         .filter(|i| i.forged_ip)
         .map(|i| i.id.clone())
         .collect();
+    let causes = CauseCounts::from_causes(
+        items
+            .iter()
+            .filter(|i| i.status != SuiteStatus::Pass)
+            .filter_map(|i| i.cause),
+    );
+    let mut phase_totals = PhaseTimings::default();
+    for item in &items {
+        phase_totals.add(&item.phases);
+    }
 
     SuiteOutput {
         sha,
@@ -461,6 +524,8 @@ pub fn build_suite_output(
         flaky: count(SuiteStatus::Flaky),
         inconclusive: count(SuiteStatus::Inconclusive),
         not_run: count(SuiteStatus::NotRun),
+        causes,
+        phase_totals,
         skipped_subdirs,
         forged_ip_specs,
         items,

@@ -3,30 +3,84 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::aws::ResolvedAwsConfig;
+use crate::cause::{PhaseTimings, millis};
 use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{HookSpec, ServiceConfig};
 use crate::containers::RunningContainers;
 use crate::env_guard::{self, EnvOrigin};
 use crate::provider::{self, RunningProviders};
 use crate::redact;
-use crate::runner::{self, ResolvedService, RunResult, RunTarget};
-use crate::spec::ReproductionSpec;
+use crate::runner::{self, Outcome, ResolvedService, RunResult, RunTarget};
+use crate::spec::{ReproductionSpec, Step};
 
 use super::context::SlotContext;
 use super::process::{
     Level2ServicesGuard, SlotManagedChild, read_pid_file, run_command_with_timeout,
-    stop_managed_children, wait_for_port_open,
+    wait_for_port_open,
 };
+use super::retry::{self, DEFAULT_TRANSIENT_RETRY, retry_default};
 use super::state::SlotReservation;
 use super::util::{
     attach_run_replay, create_unique_dir, random_hex_32, resolve_under, utc_timestamp,
 };
+use super::warm::{WarmEnvironment, WarmParts, environment_key_for};
 use super::{DEFAULT_PORT_WAIT_TIMEOUT, HOOK_OUTPUT_CAP, RunOnceOptions, Workbench};
+
+/// How a run relates to the suite worker's reusable environment.
+enum WarmMode<'a> {
+    /// Cold start, full teardown (every run outside a reusing suite).
+    Off,
+    /// Use the kept environment when it matches and is healthy; keep it again after a pass.
+    Reuse(&'a WarmEnvironment),
+    /// Always start a new environment; keep it afterwards only when `retain` is set.
+    Fresh {
+        warm: &'a WarmEnvironment,
+        retain: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Teardown,
+    Database,
+    Startup,
+}
+
+/// Accumulates wall-clock time per lifecycle phase, one lap at a time.
+struct PhaseClock {
+    phases: PhaseTimings,
+    mark: Instant,
+}
+
+impl PhaseClock {
+    fn new() -> Self {
+        Self {
+            phases: PhaseTimings::default(),
+            mark: Instant::now(),
+        }
+    }
+
+    /// Charges the time since the previous lap to `phase`.
+    fn lap(&mut self, phase: Phase) {
+        let ms = millis(self.mark.elapsed());
+        match phase {
+            Phase::Teardown => self.phases.teardown_ms += ms,
+            Phase::Database => self.phases.database_ms += ms,
+            Phase::Startup => self.phases.startup_ms += ms,
+        }
+        self.mark = Instant::now();
+    }
+
+    /// Forgets the time since the previous lap (it was measured elsewhere).
+    fn skip(&mut self) {
+        self.mark = Instant::now();
+    }
+}
 
 impl Workbench {
     // -------------------------------------------------------------------------
@@ -319,12 +373,41 @@ impl Workbench {
         Ok(result)
     }
 
+    /// Runs one spec in `ctx`. With a [`WarmEnvironment`] in `opts` (suite workers only) the
+    /// run takes the environment kept from the previous spec when it matches; the suite repeats
+    /// a failure in a brand-new one (`opts.fresh_environment`) and classifies both runs.
     fn run_once_in_context(
         &self,
         spec: &ReproductionSpec,
         ctx: &SlotContext,
         opts: &RunOnceOptions<'_>,
     ) -> Result<RunResult> {
+        let warm = opts
+            .warm
+            .filter(|_| opts.worktree_override.is_none() && self.reuse_environment_enabled());
+        let mode = match warm {
+            None => WarmMode::Off,
+            // The spec opted out: never reuse, never keep.
+            Some(warm) if spec.requires.fresh_environment => WarmMode::Fresh {
+                warm,
+                retain: false,
+            },
+            Some(warm) if opts.fresh_environment => WarmMode::Fresh { warm, retain: true },
+            Some(warm) => WarmMode::Reuse(warm),
+        };
+        let (mut result, reused) = self.run_once_attempt(spec, ctx, opts, mode)?;
+        result.reused_environment = reused;
+        Ok(result)
+    }
+
+    /// One attempt. Returns the result and whether a reused environment served it.
+    fn run_once_attempt(
+        &self,
+        spec: &ReproductionSpec,
+        ctx: &SlotContext,
+        opts: &RunOnceOptions<'_>,
+        mode: WarmMode<'_>,
+    ) -> Result<(RunResult, bool)> {
         let evidence_dir = match opts.out_dir {
             Some(dir) => {
                 std::fs::create_dir_all(dir)
@@ -337,62 +420,139 @@ impl Workbench {
             )?,
         };
 
-        let fail_early = |reason: String| -> Result<RunResult> {
-            Ok(runner::early_inconclusive_stage(
-                spec,
-                &evidence_dir,
-                "level 2 lifecycle",
-                reason,
-            ))
+        let required_services = runner::infer_required_services(spec, &self.config);
+        let env_key = environment_key_for(spec, &ctx.sha, &required_services);
+        let retry_budget = self.transient_budget();
+        let mut clock = PhaseClock::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        // Take the kept environment when it is the one this spec needs and still healthy;
+        // anything else kept from a previous spec is torn down before a new one starts.
+        let mut parts = match &mode {
+            WarmMode::Reuse(warm) => match warm.take_matching(&env_key) {
+                Some(kept) if self.verify_services_up(ctx, &required_services).is_ok() => {
+                    Some(kept)
+                }
+                _ => None,
+            },
+            WarmMode::Fresh { warm, .. } => {
+                warm.discard();
+                None
+            }
+            WarmMode::Off => None,
+        };
+        let reused = parts.is_some();
+        clock.lap(Phase::Teardown);
+
+        let fail_early = |reason: String,
+                          phases: PhaseTimings,
+                          warnings: &[String]|
+         -> Result<(RunResult, bool)> {
+            let mut result =
+                runner::early_inconclusive_stage(spec, &evidence_dir, "level 2 lifecycle", reason);
+            result.phases = phases;
+            result.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+            Ok((result, reused))
         };
 
-        let required_services = runner::infer_required_services(spec, &self.config);
         let pids_dir = self.provider_pids_dir(ctx.slot, &ctx.worktree)?;
         if let Err(e) = provider::cleanup_leftovers(&pids_dir) {
-            return fail_early(format!("provider leftover cleanup: {e:#}"));
+            clock.lap(Phase::Teardown);
+            return fail_early(
+                format!("provider leftover cleanup: {e:#}"),
+                clock.phases,
+                &warnings,
+            );
         }
 
-        // 1. Stop any running services on this slot and clear old service log files.
-        if let Some(down_hook) = self.config.lifecycle.as_ref().and_then(|l| l.down.as_ref())
-            && let Err(e) = self.run_hook(
-                "down",
-                down_hook,
-                ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )
-        {
-            return fail_early(format!("pre-run down: {e:#}"));
+        // 1. Stop any running services on this slot and clear old service log files. A reused
+        // environment keeps its services; their logs are truncated instead.
+        if !reused {
+            if let Some(down_hook) = self.config.lifecycle.as_ref().and_then(|l| l.down.as_ref())
+                && let Err(e) = self.run_hook(
+                    "down",
+                    down_hook,
+                    ctx,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &[],
+                )
+            {
+                clock.lap(Phase::Teardown);
+                return fail_early(format!("pre-run down: {e:#}"), clock.phases, &warnings);
+            }
+            // `down` only signals the services; their ports may stay bound for a moment. Give
+            // them the retry budget to close so the next `up` does not race a dying process.
+            for name in &required_services {
+                if let Some(port) = ctx.service_ports.get(name) {
+                    let _ = provider::wait_port_free(*port, retry_budget);
+                }
+            }
+            if let Err(e) = self.clear_service_logs(ctx) {
+                clock.lap(Phase::Teardown);
+                return fail_early(
+                    format!("clear service logs: {e:#}"),
+                    clock.phases,
+                    &warnings,
+                );
+            }
+        } else if let Err(e) = self.truncate_service_logs(ctx) {
+            clock.lap(Phase::Teardown);
+            return fail_early(
+                format!("reset service logs: {e:#}"),
+                clock.phases,
+                &warnings,
+            );
         }
-        if let Err(e) = self.clear_service_logs(ctx) {
-            return fail_early(format!("clear service logs: {e:#}"));
-        }
+        clock.lap(Phase::Teardown);
 
         // 1b. Start managed isolated containers / compose (if configured), reusing any
-        // suite-scoped containers already owned by the caller's worker/slot.
-        let _running_containers = match RunningContainers::start_for_run(
+        // suite-scoped containers already owned by the caller's worker/slot. A reused
+        // environment keeps no per-run containers (see `keep` below), so for it this only
+        // re-checks the suite-scoped ones and re-runs their `setup` hooks, exactly as a
+        // cold run would.
+        match RunningContainers::start_for_run(
             &self.config,
             ctx,
             &self.config_dir,
             opts.reused_containers,
         ) {
-            Ok(c) => c,
-            Err(e) => return fail_early(format!("containers startup: {e:#}")),
-        };
+            Ok(c) => match parts.as_mut() {
+                Some(kept) => kept.containers = c,
+                None => {
+                    let mut fresh = WarmParts::cold();
+                    fresh.containers = c;
+                    parts = Some(fresh);
+                }
+            },
+            Err(e) => {
+                clock.lap(Phase::Startup);
+                return fail_early(
+                    format!("containers startup: {e:#}"),
+                    clock.phases,
+                    &warnings,
+                );
+            }
+        }
+        let mut parts = parts.expect("environment parts are present after container startup");
+        clock.lap(Phase::Startup);
 
         // 2. Ensure Postgres template DB exists and matches this SHA.
         if let Err(e) = self.ensure_template(ctx, &required_services, opts.allow_template_create) {
-            return fail_early(format!("database template: {e:#}"));
+            clock.lap(Phase::Database);
+            return fail_early(format!("database template: {e:#}"), clock.phases, &warnings);
         }
+        clock.lap(Phase::Database);
 
         // 3. Optional build hook (runs on mutant worktrees or once per clean worktree/SHA).
-        if let Some(build_hook) = self
-            .config
-            .lifecycle
-            .as_ref()
-            .and_then(|l| l.build.as_ref())
+        // A reused environment is already built.
+        if !reused
+            && let Some(build_hook) = self
+                .config
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.build.as_ref())
         {
             let build_key = format!("{}:{}", ctx.sha, required_services.join(","));
             let stamp = self.build_stamp_path(&ctx.worktree);
@@ -410,7 +570,8 @@ impl Workbench {
                     &extra,
                     &[],
                 ) {
-                    return fail_early(format!("build: {e:#}"));
+                    clock.lap(Phase::Startup);
+                    return fail_early(format!("build: {e:#}"), clock.phases, &warnings);
                 }
                 if opts.worktree_override.is_none() {
                     if let Some(parent) = stamp.parent() {
@@ -421,7 +582,8 @@ impl Workbench {
             }
         }
 
-        // 4. Optional ephemeral infra reset hook (e.g. recreate Kafka/Zookeeper).
+        // 4. Optional ephemeral infra reset hook (e.g. recreate Kafka/Zookeeper). Runs on every
+        // spec, reused environment or not: it is how that infrastructure goes back to clean.
         if let Some(reset_hook) = self
             .config
             .lifecycle
@@ -437,42 +599,73 @@ impl Workbench {
                 &[],
             )
         {
-            return fail_early(format!("reset: {e:#}"));
+            clock.lap(Phase::Startup);
+            return fail_early(format!("reset: {e:#}"), clock.phases, &warnings);
         }
+        clock.lap(Phase::Startup);
 
         // 5. Clone clean database from template (if configured).
         if let Err(e) = self.clone_from_template(ctx) {
-            return fail_early(format!("database clone: {e:#}"));
+            clock.lap(Phase::Database);
+            return fail_early(format!("database clone: {e:#}"), clock.phases, &warnings);
         }
 
         // 6. Flush Redis on reset (if configured).
         let redis_endpoint = match ctx.redis_endpoint(&self.config) {
             Ok(ep) => ep,
-            Err(e) => return fail_early(format!("redis config: {e:#}")),
+            Err(e) => {
+                clock.lap(Phase::Database);
+                return fail_early(format!("redis config: {e:#}"), clock.phases, &warnings);
+            }
         };
         if let (Some(redis_cfg), Some(ep)) = (&self.config.redis, &redis_endpoint)
             && redis_cfg.flush_on_reset
             && let Err(e) = ep.flushall()
         {
-            return fail_early(format!("redis flush_on_reset: {e:#}"));
+            clock.lap(Phase::Database);
+            return fail_early(
+                format!("redis flush_on_reset: {e:#}"),
+                clock.phases,
+                &warnings,
+            );
         }
+        clock.lap(Phase::Database);
 
-        // 7. Start fake providers (loopback-only, shifted by slot offset).
+        // 7. Start fake providers (loopback-only, shifted by slot offset). Always fresh
+        // processes, so a reused environment never sees a provider's previous state.
         let search_roots = [&ctx.worktree as &Path, &self.config_dir as &Path];
         let running_providers: Option<RunningProviders> = if spec.requires.providers.is_empty() {
             None
         } else {
-            match provider::start_providers(
-                &spec.requires.providers,
-                &self.config.providers,
-                &self.config.env_guard,
-                ctx.provider_port_base,
-                &search_roots,
-                &pids_dir,
-                &evidence_dir,
-            ) {
+            let started = retry_default(
+                retry_budget,
+                retry::is_port_conflict,
+                || {
+                    provider::start_providers_waiting(
+                        &spec.requires.providers,
+                        &self.config.providers,
+                        &self.config.env_guard,
+                        ctx.provider_port_base,
+                        &search_roots,
+                        &pids_dir,
+                        &evidence_dir,
+                        retry_budget,
+                    )
+                },
+                || {},
+            );
+            if started.attempts > 1 && started.result.is_ok() {
+                warnings.push(format!(
+                    "fake providers started on attempt {} after a transient port error",
+                    started.attempts
+                ));
+            }
+            match started.result {
                 Ok(p) => Some(p),
-                Err(e) => return fail_early(format!("providers: {e:#}")),
+                Err(e) => {
+                    clock.lap(Phase::Startup);
+                    return fail_early(format!("providers: {e:#}"), clock.phases, &warnings);
+                }
             }
         };
 
@@ -483,14 +676,31 @@ impl Workbench {
         let running_chaos: Option<RunningChaosProviders> = if merged_chaos.is_empty() {
             None
         } else {
-            match chaos::start_chaos_providers(
-                &merged_chaos,
-                &self.config.env_guard,
-                |base| self.config.slot_port(base, ctx.slot),
-                Some(&evidence_dir),
-            ) {
+            let started = retry_default(
+                retry_budget,
+                retry::is_port_conflict,
+                || {
+                    chaos::start_chaos_providers(
+                        &merged_chaos,
+                        &self.config.env_guard,
+                        |base| self.config.slot_port(base, ctx.slot),
+                        Some(&evidence_dir),
+                    )
+                },
+                || {},
+            );
+            if started.attempts > 1 && started.result.is_ok() {
+                warnings.push(format!(
+                    "chaos providers started on attempt {} after a transient port error",
+                    started.attempts
+                ));
+            }
+            match started.result {
                 Ok(c) => Some(c),
-                Err(e) => return fail_early(format!("chaos providers: {e:#}")),
+                Err(e) => {
+                    clock.lap(Phase::Startup);
+                    return fail_early(format!("chaos providers: {e:#}"), clock.phases, &warnings);
+                }
             }
         };
 
@@ -510,42 +720,79 @@ impl Workbench {
         applied_env.extend(provider_env);
 
         // 8. Generate env_file and start services (via `lifecycle.up` or `ServiceConfig.start`).
+        // A reused environment already has them running.
         let env_file_path =
             match self.write_slot_env_file(ctx.slot, &spec.requires.flags, &applied_env) {
                 Ok(p) => p,
-                Err(e) => return fail_early(format!("write env_file: {e:#}")),
+                Err(e) => {
+                    clock.lap(Phase::Startup);
+                    return fail_early(format!("write env_file: {e:#}"), clock.phases, &warnings);
+                }
             };
 
-        let mut _up_guard: Option<Level2ServicesGuard> = None;
-        let mut managed_children: Vec<SlotManagedChild> = Vec::new();
-
-        if let Some(up_hook) = self.config.lifecycle.as_ref().and_then(|l| l.up.as_ref()) {
+        if reused {
+            // Nothing to start.
+        } else if let Some(up_hook) = self.config.lifecycle.as_ref().and_then(|l| l.up.as_ref()) {
             let tpl_extra = BTreeMap::from([
                 ("services".to_string(), required_services.join(" ")),
                 ("env_file".to_string(), env_file_path.display().to_string()),
             ]);
             // Arm the teardown guard BEFORE running `up` so partial startups are stopped cleanly.
-            _up_guard = Some(Level2ServicesGuard {
+            parts.up_guard = Some(Level2ServicesGuard {
                 workbench: self.clone(),
                 ctx: ctx.clone(),
                 env_file: env_file_path.clone(),
             });
-            if let Err(e) = self.run_hook(
-                "up",
-                up_hook,
-                ctx,
-                &spec.requires.flags,
-                &applied_env,
-                &tpl_extra,
-                &[],
-            ) {
-                return fail_early(format!("up: {e:#}"));
+            let down_hook = self.config.lifecycle.as_ref().and_then(|l| l.down.as_ref());
+            let up = retry_default(
+                retry_budget,
+                retry::is_port_conflict,
+                || {
+                    self.run_hook(
+                        "up",
+                        up_hook,
+                        ctx,
+                        &spec.requires.flags,
+                        &applied_env,
+                        &tpl_extra,
+                        &[],
+                    )
+                },
+                || {
+                    // Stop whatever the failed attempt left running before trying again.
+                    if let Some(down) = down_hook {
+                        let _ = self.run_hook(
+                            "down",
+                            down,
+                            ctx,
+                            &BTreeMap::new(),
+                            &BTreeMap::new(),
+                            &BTreeMap::new(),
+                            &[],
+                        );
+                    }
+                },
+            );
+            if up.attempts > 1 && up.result.is_ok() {
+                warnings.push(format!(
+                    "lifecycle.up succeeded on attempt {} after a transient port error",
+                    up.attempts
+                ));
+            }
+            if let Err(e) = up.result {
+                clock.lap(Phase::Startup);
+                return fail_early(format!("up: {e:#}"), clock.phases, &warnings);
             }
         } else {
             // Level 2 config without `lifecycle.up`: fall back to `ServiceConfig.start` on shifted ports.
             for svc_name in &required_services {
                 let Some(svc_cfg) = self.config.services.get(svc_name) else {
-                    return fail_early(format!("unknown service '{svc_name}'"));
+                    clock.lap(Phase::Startup);
+                    return fail_early(
+                        format!("unknown service '{svc_name}'"),
+                        clock.phases,
+                        &warnings,
+                    );
                 };
                 if let Some(start_cmd) = &svc_cfg.start {
                     match self.start_slot_managed_service(
@@ -556,26 +803,36 @@ impl Workbench {
                         &evidence_dir,
                         &spec.requires.flags,
                         &applied_env,
+                        retry_budget,
                     ) {
-                        Ok(child) => managed_children.push(child),
+                        Ok(child) => parts.managed_children.push(child),
                         Err(e) => {
-                            stop_managed_children(&mut managed_children);
-                            return fail_early(format!("service '{svc_name}' startup: {e:#}"));
+                            clock.lap(Phase::Startup);
+                            return fail_early(
+                                format!("service '{svc_name}' startup: {e:#}"),
+                                clock.phases,
+                                &warnings,
+                            );
                         }
                     }
                 }
             }
         }
 
-        // 9. Post-up verification (healthchecks + dead-proxy via pid_file).
+        // 9. Post-up verification (healthchecks + dead-proxy via pid_file). The healthcheck
+        // and port-readiness waits already tolerate a slow start up to their own timeouts.
         let mut resolved_services = match self.verify_services_up(ctx, &required_services) {
             Ok(s) => s,
             Err(e) => {
-                stop_managed_children(&mut managed_children);
-                return fail_early(format!("post-up verification: {e:#}"));
+                clock.lap(Phase::Startup);
+                return fail_early(
+                    format!("post-up verification: {e:#}"),
+                    clock.phases,
+                    &warnings,
+                );
             }
         };
-        for child in &managed_children {
+        for child in &parts.managed_children {
             if let Some(svc) = resolved_services.get_mut(&child.name) {
                 svc.pid = Some(child.child.id());
             }
@@ -584,8 +841,8 @@ impl Workbench {
         let database_url = match ctx.database_url(&self.config) {
             Ok(u) => u,
             Err(e) => {
-                stop_managed_children(&mut managed_children);
-                return fail_early(format!("database config: {e:#}"));
+                clock.lap(Phase::Startup);
+                return fail_early(format!("database config: {e:#}"), clock.phases, &warnings);
             }
         };
 
@@ -594,8 +851,8 @@ impl Workbench {
             {
                 Ok(resolved) => Some(resolved),
                 Err(e) => {
-                    stop_managed_children(&mut managed_children);
-                    return fail_early(format!("aws config: {e:#}"));
+                    clock.lap(Phase::Startup);
+                    return fail_early(format!("aws config: {e:#}"), clock.phases, &warnings);
                 }
             },
             None => None,
@@ -633,18 +890,62 @@ impl Workbench {
             require_git_tracked_files: ctx.worktree.join(".git").exists(),
             skip_formal: opts.skip_formal,
         };
+        clock.lap(Phase::Startup);
 
-        let result = runner::execute(spec, &self.config, &target, &evidence_dir);
+        let mut result = runner::execute(spec, &self.config, &target, &evidence_dir);
+        clock.skip();
 
-        // Tear down services, containers, fake providers, and chaos providers before returning.
-        stop_managed_children(&mut managed_children);
-        drop(_up_guard);
-        drop(_running_containers);
+        // Fake providers and chaos providers always go away between specs; services and
+        // containers only when the environment is not being kept for the next spec.
+        // State anabasis cannot put back to clean stops the environment from being kept: a
+        // virtual clock a step moved, a chaos provider (its port, and the URL the service was
+        // given, change per spec), and per-run containers or compose (their `setup` cannot be
+        // re-run on top of a running one).
+        let leaves_unresettable_state = spec.steps.iter().any(|st| matches!(st, Step::Clock(_)))
+            || running_chaos.is_some()
+            || !parts.containers.is_empty();
         drop(running_providers);
         drop(running_chaos);
-        let _ = std::fs::remove_file(&env_file_path);
+        let keep = !leaves_unresettable_state
+            && match (&mode, &result) {
+                (WarmMode::Reuse(_), Ok(r)) | (WarmMode::Fresh { retain: true, .. }, Ok(r)) => {
+                    r.outcome == Outcome::Pass
+                }
+                _ => false,
+            };
+        match (&mode, keep) {
+            (WarmMode::Reuse(warm), true) | (WarmMode::Fresh { warm, .. }, true) => {
+                warm.store(env_key, parts);
+            }
+            _ => {
+                drop(parts);
+                let _ = std::fs::remove_file(&env_file_path);
+            }
+        }
+        clock.lap(Phase::Teardown);
 
-        result
+        if let Ok(r) = &mut result {
+            r.phases.teardown_ms += clock.phases.teardown_ms;
+            r.phases.database_ms += clock.phases.database_ms;
+            r.phases.startup_ms += clock.phases.startup_ms;
+            if !warnings.is_empty() {
+                let joined = warnings.join("; ");
+                r.warning = Some(match r.warning.take() {
+                    Some(prev) => format!("{prev}; {joined}"),
+                    None => joined,
+                });
+            }
+        }
+        result.map(|r| (r, reused))
+    }
+
+    /// Longest total wait for a transient environment error (`lifecycle.transient_retry_s`).
+    fn transient_budget(&self) -> Duration {
+        self.config
+            .lifecycle
+            .as_ref()
+            .and_then(|l| l.transient_retry_s)
+            .map_or(DEFAULT_TRANSIENT_RETRY, Duration::from_secs)
     }
 
     fn clear_service_logs(&self, ctx: &SlotContext) -> Result<()> {
@@ -653,6 +954,22 @@ impl Workbench {
                 let path = ctx.resolve_worktree_path(raw_log)?;
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Empties service logs in place. A reused service keeps its file open, so deleting the
+    /// file would leave the log steps reading a file the service no longer writes to.
+    fn truncate_service_logs(&self, ctx: &SlotContext) -> Result<()> {
+        for svc in self.config.services.values() {
+            if let Some(raw_log) = &svc.log_file {
+                let path = ctx.resolve_worktree_path(raw_log)?;
+                match std::fs::OpenOptions::new().write(true).open(&path) {
+                    Ok(file) => file.set_len(0)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -711,12 +1028,17 @@ impl Workbench {
         evidence_dir: &Path,
         flags: &BTreeMap<String, String>,
         extra_env: &BTreeMap<String, String>,
+        port_wait: Duration,
     ) -> Result<SlotManagedChild> {
         let port = ctx.service_ports.get(name).copied();
         if let Some(p) = port
-            && provider::is_port_busy(p)
+            && !provider::wait_port_free(p, port_wait)
         {
-            bail!("service '{name}' loopback port 127.0.0.1:{p} is already in use before start");
+            bail!(
+                "service '{name}' loopback port 127.0.0.1:{p} is already in use before start \
+                 (still busy after waiting {}s)",
+                port_wait.as_secs_f32()
+            );
         }
 
         let cwd = match &svc.cwd {
@@ -730,7 +1052,10 @@ impl Workbench {
         if let Some(parent) = log_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let log_out = File::create(&log_file)?;
+        // Created empty, then reopened in append mode so the service keeps writing at the end
+        // of the file even after a later spec's `truncate_service_logs` empties it.
+        File::create(&log_file)?;
+        let log_out = std::fs::OpenOptions::new().append(true).open(&log_file)?;
         let log_err = log_out.try_clone()?;
 
         let pid_file = svc

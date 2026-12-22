@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cause::CauseCounts;
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::WitnessStatus;
 use crate::mutant::MutantVerdict;
@@ -210,6 +211,9 @@ pub struct SuiteSummary {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_specs: Vec<String>,
+    /// Non-passing specs by cause (product, environment, spec, limit).
+    #[serde(default, skip_serializing_if = "CauseCounts::is_empty")]
+    pub causes: CauseCounts,
 }
 
 /// Compact summary of one uncovered TLA+ action and its optional minimal witness.

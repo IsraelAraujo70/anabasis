@@ -146,6 +146,7 @@ pub(crate) fn attach_run_replay(
         duration_ms: u64::try_from(result.duration_ms).unwrap_or(u64::MAX),
         steps,
         formal,
+        cause: result.cause.map(|c| c.as_str().to_string()),
     };
     let index = crate::replay::ReplayIndex::from_spec(
         crate::replay::ReplayCommand::Run,

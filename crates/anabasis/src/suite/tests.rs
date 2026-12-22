@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
 
+use crate::cause::Cause;
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::config::ProjectConfig;
 use crate::formal::{self, FormalReport, FormalStatus};
@@ -88,7 +90,132 @@ fn attempt(outcome: Outcome, summary: &str) -> Attempt {
         replay_html: None,
         formal: None,
         formal_report: None,
+        cause: match outcome {
+            Outcome::Pass => None,
+            Outcome::Fail => Some(Cause::Product),
+            Outcome::Inconclusive => Some(Cause::Environment),
+        },
+        phases: Default::default(),
+        warning: None,
+        reused_environment: false,
     }
+}
+
+fn attempt_with(outcome: Outcome, cause: Option<Cause>, reused: bool, summary: &str) -> Attempt {
+    Attempt {
+        cause,
+        reused_environment: reused,
+        ..attempt(outcome, summary)
+    }
+}
+
+#[test]
+fn a_product_failure_that_shows_once_never_turns_green_on_the_second_try() {
+    // Fail then Pass is Flaky, with or without a reused environment.
+    let (status, summary, cited, retried, warning) = classify_attempts(&[
+        attempt(Outcome::Fail, "coin came up 500"),
+        attempt(Outcome::Pass, "ok"),
+    ]);
+    assert_eq!(
+        (status, cited, retried),
+        (SuiteStatus::Flaky, Some(0), false)
+    );
+    assert!(warning.is_none());
+    assert!(summary.contains("coin came up 500"), "{summary}");
+    assert!(
+        !summary.contains("reused environment"),
+        "a cold first attempt has nothing to say about reuse: {summary}"
+    );
+
+    // Inconclusive that blames the product (a request took the service down, setup got a
+    // 5xx) is a product bug that showed once: Flaky, not Pass.
+    let (status, summary, cited, retried, _) = classify_attempts(&[
+        attempt_with(
+            Outcome::Inconclusive,
+            Some(Cause::Product),
+            false,
+            "service went down",
+        ),
+        attempt(Outcome::Pass, "ok"),
+    ]);
+    assert_eq!(
+        (status, cited, retried),
+        (SuiteStatus::Flaky, Some(0), false)
+    );
+    assert!(summary.contains("service went down"), "{summary}");
+    assert!(summary.contains("product misbehaved"), "{summary}");
+
+    // Environment, spec, and limit causes keep today's Pass with a warning.
+    for cause in [Cause::Environment, Cause::Spec, Cause::Limit] {
+        let (status, _, cited, retried, warning) = classify_attempts(&[
+            attempt_with(Outcome::Inconclusive, Some(cause), false, "hiccup"),
+            attempt(Outcome::Pass, "ok"),
+        ]);
+        assert_eq!(
+            (status, cited, retried),
+            (SuiteStatus::Pass, Some(1), true),
+            "{cause:?}"
+        );
+        assert!(warning.unwrap().contains("hiccup"));
+    }
+}
+
+#[test]
+fn a_failure_in_a_reused_environment_that_passes_in_a_fresh_one_names_both_explanations() {
+    for first in [
+        attempt_with(Outcome::Fail, Some(Cause::Product), true, "wrong status"),
+        attempt_with(
+            Outcome::Inconclusive,
+            Some(Cause::Product),
+            true,
+            "wrong status",
+        ),
+    ] {
+        let (status, summary, cited, retried, _) =
+            classify_attempts(&[first, attempt(Outcome::Pass, "ok")]);
+        assert_eq!(
+            (status, cited, retried),
+            (SuiteStatus::Flaky, Some(0), false)
+        );
+        assert!(summary.contains("reused environment"), "{summary}");
+        assert!(summary.contains("intermittent"), "{summary}");
+        assert!(summary.contains("another spec"), "{summary}");
+        assert!(
+            summary.contains("requires.fresh_environment: true"),
+            "{summary}"
+        );
+        assert!(summary.contains("wrong status"), "{summary}");
+    }
+}
+
+#[test]
+fn the_repeat_of_a_failure_is_flagged_so_a_reusing_suite_starts_it_clean() {
+    let specs = loaded_specs(&["x"]);
+    let seen = Mutex::new(Vec::new());
+    let items = execute_queue_ordered(
+        &specs,
+        None,
+        1,
+        None,
+        || (),
+        |_, _, repeat| {
+            seen.lock().unwrap().push(repeat);
+            if repeat {
+                attempt(Outcome::Pass, "ok")
+            } else {
+                attempt_with(Outcome::Fail, Some(Cause::Product), true, "boom")
+            }
+        },
+    );
+    assert_eq!(*seen.lock().unwrap(), [false, true], "no third execution");
+    assert_eq!(items[0].status, SuiteStatus::Flaky);
+    assert_eq!(items[0].attempts, 2);
+    assert_eq!(items[0].cause, Some(Cause::Product));
+    assert_eq!(
+        items[0].evidence,
+        Some(PathBuf::from("/ev/boom/steps.jsonl")),
+        "the failing, reused attempt is the one cited"
+    );
 }
 
 fn run_scripted(
@@ -526,6 +653,8 @@ fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
             retried_after_inconclusive: false,
             warning: None,
             formal: None,
+            cause: None,
+            phases: Default::default(),
             attempts: 1,
             duration_ms: 10,
             attempt_evidence_dir: Some(ev_pass),
@@ -546,6 +675,8 @@ fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
             retried_after_inconclusive: false,
             warning: None,
             formal: None,
+            cause: None,
+            phases: Default::default(),
             attempts: 2,
             duration_ms: 20,
             attempt_evidence_dir: Some(ev_fail),
@@ -566,6 +697,8 @@ fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
             retried_after_inconclusive: false,
             warning: None,
             formal: None,
+            cause: None,
+            phases: Default::default(),
             attempts: 2,
             duration_ms: 20,
             attempt_evidence_dir: Some(ev_nomd),
@@ -630,6 +763,8 @@ fn collect_failed_replays_refuses_symlinks_escaping_evidence() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev.path().to_path_buf()),
@@ -661,6 +796,8 @@ fn collect_failed_replays_refuses_symlinks_escaping_evidence() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev2.path().to_path_buf()),
@@ -772,6 +909,8 @@ fn collect_failed_replays_refuses_symlink_dirs_in_source_and_destination() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev.path().to_path_buf()),
@@ -805,6 +944,8 @@ fn collect_failed_replays_refuses_symlink_dirs_in_source_and_destination() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev_good.path().to_path_buf()),
@@ -886,6 +1027,10 @@ steps:
                 replay_html: None,
                 formal: None,
                 formal_report: None,
+                cause: None,
+                phases: Default::default(),
+                warning: None,
+                reused_environment: false,
             }
         },
     );

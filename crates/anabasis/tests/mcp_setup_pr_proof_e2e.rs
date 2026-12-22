@@ -70,6 +70,8 @@ fn write_suite_json(path: &Path, status: SuiteStatus, replay_rel: Option<&str>) 
         flaky,
         inconclusive,
         not_run,
+        causes: Default::default(),
+        phase_totals: Default::default(),
         skipped_subdirs: vec![],
         forged_ip_specs: vec![],
         items: vec![item],

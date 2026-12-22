@@ -16,7 +16,7 @@ use crate::spec::{
 };
 
 use super::encoding::{build_multipart, parse_sri, resolve_basic_auth, sri_digest};
-use super::template::resolve_persona_headers;
+use super::template::{LoginFailure, LoginKind, resolve_persona_headers};
 use super::{
     ExecCtx, MAX_RESPONSE_BYTES, StepOutcome, describe_ok, describe_status_expect, method_name,
 };
@@ -76,6 +76,7 @@ pub(super) fn prepare_http_request(
     req: &HttpRequest,
 ) -> std::result::Result<PreparedRequest, (String, Value)> {
     let err = |e: anyhow::Error| (format!("{e:#}"), Value::Null);
+    ctx.persona_failure = None;
 
     let path = interpolate(&req.path, &ctx.vars).map_err(err)?;
     if !path.starts_with('/') || path.bytes().any(|b| b <= 0x1F || b == 0x7F) {
@@ -207,7 +208,10 @@ pub(super) fn prepare_http_request(
     if let Some(persona) = &req.persona {
         match resolve_persona_headers(ctx, persona) {
             Ok(auth_headers) => headers.extend(auth_headers),
-            Err(e) => return Err((format!("persona '{persona}' auth: {e:#}"), sent_evidence)),
+            Err(e) => {
+                ctx.persona_failure = e.downcast_ref::<LoginFailure>().map(|f| f.kind);
+                return Err((format!("persona '{persona}' auth: {e:#}"), sent_evidence));
+            }
         }
     }
 
@@ -305,10 +309,27 @@ fn check_raw_expect(bytes: &[u8], raw: &RawExpect) -> Option<String> {
     None
 }
 
+/// A request that could not be prepared is the spec's fault (undefined variable, bad path)
+/// unless it was a persona login that failed against the service itself.
+fn prepare_failure_outcome(ctx: &mut ExecCtx<'_>, detail: String) -> StepOutcome {
+    match ctx.persona_failure.take() {
+        Some(LoginKind::Transport) => StepOutcome::Error(detail),
+        Some(LoginKind::ServerError) => StepOutcome::ServerError(detail),
+        None => StepOutcome::SpecError(detail),
+    }
+}
+
 pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Value, Value, Value) {
     let prepared = match prepare_http_request(ctx, &h.as_request()) {
         Ok(p) => p,
-        Err((e, sent)) => return (StepOutcome::Error(e), sent, Value::Null, Value::Null),
+        Err((e, sent)) => {
+            return (
+                prepare_failure_outcome(ctx, e),
+                sent,
+                Value::Null,
+                Value::Null,
+            );
+        }
     };
     if ctx.config.http_delay_ms > 0 {
         sleep(Duration::from_millis(ctx.config.http_delay_ms));
@@ -358,7 +379,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
         Ok(c) => c,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("condition: {e:#}")),
+                StepOutcome::SpecError(format!("condition: {e:#}")),
                 sent,
                 received,
                 raw_output,
@@ -369,7 +390,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
         Ok(c) => c,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("header condition: {e:#}")),
+                StepOutcome::SpecError(format!("header condition: {e:#}")),
                 sent,
                 received,
                 raw_output,
@@ -383,7 +404,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
                 Some(alg) => Some((alg, interpolated)),
                 None => {
                     return (
-                        StepOutcome::Error(
+                        StepOutcome::SpecError(
                             "expect.raw.integrity after interpolation is not a valid SRI hash"
                                 .into(),
                         ),
@@ -395,7 +416,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
             },
             Err(e) => {
                 return (
-                    StepOutcome::Error(format!("expect.raw.integrity: {e:#}")),
+                    StepOutcome::SpecError(format!("expect.raw.integrity: {e:#}")),
                     sent,
                     received,
                     raw_output,
@@ -577,7 +598,7 @@ pub(super) fn step_http_concurrent(
             Ok(p) => prepared.push(p),
             Err((e, _)) => {
                 return (
-                    StepOutcome::Error(format!("request {}: {e}", idx + 1)),
+                    prepare_failure_outcome(ctx, format!("request {}: {e}", idx + 1)),
                     Value::Null,
                     Value::Null,
                     Value::Null,

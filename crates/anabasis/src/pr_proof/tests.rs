@@ -206,3 +206,49 @@ fn validate_options_rejects_empty_sources_and_orphan_baseline() {
     };
     assert!(build_pr_proof(&orphan_base).is_err());
 }
+
+#[test]
+fn suite_summary_counts_non_passing_specs_by_cause() {
+    use crate::cause::Cause;
+    use crate::suite::{SuiteItem, SuiteOutput, SuiteStatus};
+
+    let item = |id: &str, status: SuiteStatus, cause: Option<Cause>| -> SuiteItem {
+        serde_json::from_value(json!({
+            "id": id, "title": id, "file": format!("{id}.yaml"),
+            "status": status, "summary": "", "forged_ip": false,
+            "attempts": 1, "duration_ms": 1, "cause": cause,
+        }))
+        .unwrap()
+    };
+    let items = vec![
+        item("ok", SuiteStatus::Pass, None),
+        item("bug", SuiteStatus::Fail, Some(Cause::Product)),
+        item(
+            "broker",
+            SuiteStatus::Inconclusive,
+            Some(Cause::Environment),
+        ),
+        item("late", SuiteStatus::NotRun, Some(Cause::Limit)),
+    ];
+    let suite: SuiteOutput = serde_json::from_value(json!({
+        "dir": "specs", "out_dir": "out", "parallel": 1, "duration_ms": 10,
+        "total": 4, "passed": 1, "failed": 1, "flaky": 0, "inconclusive": 1, "not_run": 1,
+        "items": items,
+    }))
+    .unwrap();
+
+    let summary = super::delta::summarize_suite(&suite);
+    assert_eq!(
+        (
+            summary.causes.product,
+            summary.causes.environment,
+            summary.causes.spec,
+            summary.causes.limit
+        ),
+        (1, 1, 0, 1)
+    );
+    assert_eq!(
+        summary.causes.describe(),
+        "1 product, 1 environment, 1 limit"
+    );
+}

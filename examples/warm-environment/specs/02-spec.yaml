@@ -1,0 +1,47 @@
+id: spec-02
+title: Spec 2 sees its own log marker and none of the others'
+source: warm-environment example
+requires:
+  services: [api]
+steps:
+  - type: http
+    name: service is up
+    service: api
+    method: GET
+    path: /info
+    expect:
+      status: 200
+      body:
+        - { path: service, equals: warm-example }
+  - type: http
+    name: leave a marker in the service log
+    service: api
+    method: GET
+    path: /mark/spec-02
+    expect:
+      status: 200
+  - type: log
+    name: own marker is logged
+    role: proof
+    service: api
+    contains: "marker:spec-02"
+  - type: log
+    name: marker of spec 1 never shows up
+    role: proof
+    service: api
+    not_contains: "marker:spec-01"
+  - type: log
+    name: marker of spec 3 never shows up
+    role: proof
+    service: api
+    not_contains: "marker:spec-03"
+  - type: log
+    name: marker of spec 4 never shows up
+    role: proof
+    service: api
+    not_contains: "marker:spec-04"
+  - type: log
+    name: marker of spec 5 never shows up
+    role: proof
+    service: api
+    not_contains: "marker:spec-05"

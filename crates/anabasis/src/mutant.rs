@@ -1408,6 +1408,10 @@ steps:
                     steps_dir: PathBuf::from("/ev/sub"),
                     steps_file: PathBuf::from("/ev/sub/steps.jsonl"),
                     duration_ms: 10,
+                    cause: None,
+                    phases: Default::default(),
+                    warning: None,
+                    reused_environment: false,
                     proofs: BTreeMap::new(),
                     forged_ip: true,
                     formal: Some(FormalSummary {

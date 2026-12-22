@@ -72,6 +72,11 @@ jobs:
           ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
           ANABASIS_TEST_REDIS_PORT: "6379"
         run: cargo test --locked --test live_pg_redis -- --nocapture
+      - name: Reused environment keeps no state between specs (real Postgres + Redis)
+        env:
+          ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
+          ANABASIS_TEST_REDIS_PORT: "6379"
+        run: cargo test --locked --test warm_environment_e2e -- --nocapture
       - name: Validate, run, pr-proof, and explore python-wallet example
         run: |
           python3 --version

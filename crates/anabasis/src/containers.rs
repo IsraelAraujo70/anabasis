@@ -288,6 +288,11 @@ impl RunningContainers {
         }
     }
 
+    /// `true` when this guard owns no container and no compose stack.
+    pub fn is_empty(&self) -> bool {
+        self.containers.is_empty() && self.compose.is_none()
+    }
+
     pub fn container_ids(&self) -> Vec<String> {
         self.containers.iter().map(|c| c.id.clone()).collect()
     }

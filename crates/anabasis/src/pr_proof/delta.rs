@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cause::CauseCounts;
 use crate::formal::WitnessStep;
 use crate::mutant::MutantVerdict;
 use crate::mutant_suite::{self, MutantSuiteOutput, MutantSuiteVerdict};
@@ -58,6 +59,19 @@ pub(super) fn summarize_suite(suite: &SuiteOutput) -> SuiteSummary {
         .map(|i| redact::text(&i.id, &[]))
         .collect();
 
+    let from_items = CauseCounts::from_causes(
+        suite
+            .items
+            .iter()
+            .filter(|i| i.status != SuiteStatus::Pass)
+            .filter_map(|i| i.cause),
+    );
+    let causes = if from_items.is_empty() {
+        suite.causes
+    } else {
+        from_items
+    };
+
     SuiteSummary {
         status,
         sha: suite.sha.as_deref().map(|s| redact::text(s, &[])),
@@ -69,6 +83,7 @@ pub(super) fn summarize_suite(suite: &SuiteOutput) -> SuiteSummary {
         not_run,
         duration_ms: suite.duration_ms,
         failed_specs,
+        causes,
     }
 }
 

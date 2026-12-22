@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cause::{Cause, PhaseTimings};
 use crate::formal::FormalReport;
 use crate::redact;
 use crate::runner::{FormalSummary, Outcome, RunResult};
@@ -50,6 +51,12 @@ pub struct Attempt {
     pub replay_html: Option<PathBuf>,
     pub formal: Option<FormalSummary>,
     pub formal_report: Option<FormalReport>,
+    /// Why this attempt did not pass (`None` for `Pass`).
+    pub cause: Option<Cause>,
+    pub phases: PhaseTimings,
+    pub warning: Option<String>,
+    /// The attempt ran in an environment kept from a previous spec (`lifecycle.reuse_environment`).
+    pub reused_environment: bool,
 }
 
 impl Attempt {
@@ -62,9 +69,15 @@ impl Attempt {
             replay_html: res.replay,
             formal: res.formal,
             formal_report: res.formal_report,
+            cause: res.cause,
+            phases: res.phases,
+            warning: res.warning,
+            reused_environment: res.reused_environment,
         }
     }
 
+    /// An attempt that never produced a run: the environment (containers, slot, evidence
+    /// directory, startup) failed before the spec could execute.
     pub fn inconclusive(summary: impl Into<String>) -> Self {
         Self {
             outcome: Outcome::Inconclusive,
@@ -74,6 +87,10 @@ impl Attempt {
             replay_html: None,
             formal: None,
             formal_report: None,
+            cause: Some(Cause::Environment),
+            phases: PhaseTimings::default(),
+            warning: None,
+            reused_environment: false,
         }
     }
 }
@@ -86,7 +103,14 @@ impl Attempt {
 /// - `[Inconclusive, Inconclusive]` -> `Inconclusive` (cites attempt 1)
 /// - `[Fail, Inconclusive]` -> `Inconclusive` (cites attempt 0, the failure)
 /// - `[Inconclusive, Fail]` -> `Inconclusive` (cites attempt 1, the failure)
-/// - `[Inconclusive, Pass]` -> `Pass` with `retried_after_inconclusive = true` and warning
+/// - `[Inconclusive, Pass]` -> `Pass` with `retried_after_inconclusive = true` and warning,
+///   unless the inconclusive attempt blamed the product (a request took the service down, a
+///   setup step got a 5xx): that is `Flaky` (cites attempt 0) like `[Fail, Pass]`, because a
+///   product bug that shows once must not turn green on the second try
+///
+/// A failing first attempt that ran in a *reused* environment is repeated in a brand-new one
+/// (the second attempt); a `Flaky` verdict then says the failure is either intermittent
+/// behavior or state left behind by another spec, and how to rule the latter out.
 pub fn classify_attempts(
     attempts: &[Attempt],
 ) -> (SuiteStatus, String, Option<usize>, bool, Option<String>) {
@@ -118,7 +142,7 @@ pub fn classify_attempts(
             false,
             None,
         ),
-        (Outcome::Inconclusive, Outcome::Pass) => (
+        (Outcome::Inconclusive, Outcome::Pass) if first.cause != Some(Cause::Product) => (
             SuiteStatus::Pass,
             second.summary.clone(),
             Some(1),
@@ -128,16 +152,28 @@ pub fn classify_attempts(
                 first.summary
             )),
         ),
-        (Outcome::Fail, Outcome::Pass) => (
-            SuiteStatus::Flaky,
-            format!(
-                "failed on first attempt and passed on retry. First failure: {}",
-                first.summary
-            ),
-            Some(0),
-            false,
-            None,
-        ),
+        (Outcome::Inconclusive | Outcome::Fail, Outcome::Pass) => {
+            let what = if first.outcome == Outcome::Fail {
+                "failed"
+            } else {
+                "was inconclusive because the product misbehaved"
+            };
+            let summary = if first.reused_environment {
+                format!(
+                    "{what} on first attempt in a reused environment and passed in a fresh one: \
+                     either the behavior is intermittent, or state left behind by another spec \
+                     inside the service caused it (if so, set `requires.fresh_environment: true` \
+                     on this spec). First failure: {}",
+                    first.summary
+                )
+            } else {
+                format!(
+                    "{what} on first attempt and passed on retry. First failure: {}",
+                    first.summary
+                )
+            };
+            (SuiteStatus::Flaky, summary, Some(0), false, None)
+        }
         (Outcome::Fail, Outcome::Inconclusive) => (
             SuiteStatus::Inconclusive,
             format!(
@@ -206,8 +242,38 @@ where
     Init: Fn() -> S + Sync,
     F: Fn(&mut S, &LoadedSpec) -> Attempt + Sync,
 {
+    execute_queue_ordered(
+        specs,
+        None,
+        parallel,
+        budget,
+        init_worker,
+        |state, loaded, _| run_attempt(state, loaded),
+    )
+}
+
+/// Like [`execute_queue_with_state`], starting specs in `order` (indexes into `specs`; every
+/// index exactly once) instead of file order. The returned items are always in `specs` order.
+/// The suite uses it to run specs that share an environment back to back. `run_attempt`
+/// also learns whether this is the repeat of a failed first attempt, which a reusing suite
+/// runs in a brand-new environment.
+pub fn execute_queue_ordered<S, Init, F>(
+    specs: &[LoadedSpec],
+    order: Option<&[usize]>,
+    parallel: usize,
+    budget: Option<Duration>,
+    init_worker: Init,
+    run_attempt: F,
+) -> Vec<SuiteItem>
+where
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &LoadedSpec, bool) -> Attempt + Sync,
+{
     let suite_start = Instant::now();
-    let queue: Mutex<VecDeque<usize>> = Mutex::new((0..specs.len()).collect());
+    let queue: Mutex<VecDeque<usize>> = Mutex::new(match order {
+        Some(order) => order.iter().copied().collect(),
+        None => (0..specs.len()).collect(),
+    });
     let results: Mutex<Vec<Option<SuiteItem>>> = Mutex::new(vec![None; specs.len()]);
     let workers = parallel.max(1).min(specs.len().max(1));
 
@@ -228,9 +294,9 @@ where
                     let t0 = Instant::now();
                     let mut attempts = Vec::new();
                     if budget.is_none_or(|limit| suite_start.elapsed() < limit) {
-                        attempts.push(run_attempt(&mut worker_state, loaded));
+                        attempts.push(run_attempt(&mut worker_state, loaded, false));
                         if attempts[0].outcome != Outcome::Pass {
-                            attempts.push(run_attempt(&mut worker_state, loaded));
+                            attempts.push(run_attempt(&mut worker_state, loaded, true));
                         }
                     }
 
@@ -244,6 +310,29 @@ where
                     let attempt_replay_html = cited_attempt.and_then(|a| a.replay_html.clone());
                     let formal = cited_attempt.and_then(|a| a.formal.clone());
                     let attempt_formal_report = cited_attempt.and_then(|a| a.formal_report.clone());
+                    let cause = match status {
+                        SuiteStatus::Pass => None,
+                        // The time budget ran out before the spec started.
+                        SuiteStatus::NotRun => Some(Cause::Limit),
+                        SuiteStatus::Fail | SuiteStatus::Flaky => Some(
+                            cited_attempt
+                                .and_then(|a| a.cause)
+                                .unwrap_or(Cause::Product),
+                        ),
+                        SuiteStatus::Inconclusive => Some(
+                            cited_attempt
+                                .and_then(|a| a.cause)
+                                .unwrap_or(Cause::Environment),
+                        ),
+                    };
+                    let mut phases = PhaseTimings::default();
+                    for attempt in &attempts {
+                        phases.add(&attempt.phases);
+                    }
+                    let warning = match (warning, cited_attempt.and_then(|a| a.warning.clone())) {
+                        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                        (a, b) => a.or(b),
+                    };
 
                     let item = SuiteItem {
                         id: loaded.id.clone(),
@@ -259,6 +348,8 @@ where
                         retried_after_inconclusive,
                         warning,
                         formal,
+                        cause,
+                        phases,
                         attempts: attempts.len(),
                         duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                         attempt_evidence_dir,

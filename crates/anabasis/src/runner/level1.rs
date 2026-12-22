@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::aws::ResolvedAwsConfig;
+use crate::cause::{Cause, PhaseTimings, millis};
 use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{DatabaseConfig, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig};
 use crate::containers::RunningContainers;
@@ -107,6 +108,7 @@ pub(crate) fn run_level1_full(
     skip_formal: bool,
     reused_containers: Option<&RunningContainers>,
 ) -> Result<RunResult> {
+    let started = Instant::now();
     let config_dir_buf = crate::lifecycle::absolutize_path(config_dir)?;
     let config_dir = config_dir_buf.as_path();
     let workdir = crate::lifecycle::absolutize_path(workdir)?;
@@ -389,11 +391,17 @@ pub(crate) fn run_level1_full(
         skip_formal,
     };
 
-    let result = execute(spec, config, &target, &evidence_dir);
+    let startup_ms = millis(started.elapsed());
+    let mut result = execute(spec, config, &target, &evidence_dir);
+    let teardown_started = Instant::now();
     drop(managed);
     drop(running_containers);
     drop(running_providers);
     drop(running_chaos);
+    if let Ok(r) = &mut result {
+        r.phases.startup_ms = startup_ms;
+        r.phases.teardown_ms = millis(teardown_started.elapsed());
+    }
     result
 }
 
@@ -434,6 +442,10 @@ pub(crate) fn early_inconclusive_stage(
         steps_dir: evidence_dir.to_path_buf(),
         steps_file,
         duration_ms: 0,
+        cause: Some(Cause::Environment),
+        phases: PhaseTimings::default(),
+        warning: None,
+        reused_environment: false,
         proofs: BTreeMap::new(),
         forged_ip: spec.requires.forge_origin_ip,
         formal: None,

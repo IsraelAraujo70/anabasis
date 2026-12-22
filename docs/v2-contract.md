@@ -311,6 +311,11 @@ Each hook accepts either a shell command string or `{ command: String, cwd?: Str
 - `reset`: Resets ephemeral infra between runs (e.g. recreate Kafka/Zookeeper containers, wipe service logs).
 - `teardown`: Tears down all slot infra and volumes (invoked by `anabasis down` or when rebuilding a stale template).
 
+Two settings next to the hooks:
+
+- `transient_retry_s` (default `20`, `0` turns it off): longest total wait when a transient environment error is retried before giving up: a fake-provider or service port still held by the previous owner, a port conflict (`EADDRINUSE`) printed by `up`, or a service that is slow to pass its healthcheck. A retried error that recovers is not hidden: the run carries a `warning`. One that does not recover ends as `Inconclusive` with cause `environment` and says how many attempts it took. A fake provider's port is only reused once the previous process was killed, reaped, and its socket closed.
+- `reuse_environment` (default `false`): see [6.5](#65-cause-timing-and-environment-reuse).
+
 #### `mutant`
 
 | Field | Type | Default | Description |
@@ -558,6 +563,7 @@ steps:                             # non-empty; at least one proof step (or stri
   - `ttl_s`: `Option<u64>` (must be `>= 1` if present)
 - `fixtures`: `Vec<SqlFixture>` (`{ name, sql }`): each runs in its own
   transaction under the unprivileged database role after Redis seeding.
+- `fresh_environment`: `bool` (default `false`): with `lifecycle.reuse_environment` on, this spec never runs on a reused environment and nothing reuses its environment afterwards. It changes nothing when reuse is off.
 - `forge_origin_ip`: `bool` (default `false`):
   - When `true`, allows `x-forwarded-for` (up to 5 comma-separated literal IPs)
     and `x-real-ip` (1 literal IP) in HTTP step headers, restricted strictly to
@@ -1094,10 +1100,17 @@ anabasis mcp
   - `Fail + Fail` → `Fail`
   - `Fail + Pass` → `Flaky`
   - `Inconclusive + Inconclusive` or `Fail + Inconclusive` → `Inconclusive`
-  - `Inconclusive + Pass` → `Pass` (with warning in summary)
+  - `Inconclusive + Pass` → `Pass` (with warning in summary), **unless** the
+    inconclusive attempt has cause `product` (a request took the service down, a
+    `setup` step got a 5xx): that is `Flaky`, like `Fail + Pass`, because a product
+    bug that shows once must not turn green on the second try. Cause `environment`,
+    `spec`, or `limit` keeps the `Pass` with warning
   - Unstarted after `--budget-min` → `NotRun`
   Writes `suite.json`, `suite.md`, and copies replays of non-passing specs into
-  `<out>/replays/<id>.{html,md}`.
+  `<out>/replays/<id>.{html,md}`. Every non-passing item carries a `cause` and
+  every item its time per phase (see [6.5](#65-cause-timing-and-environment-reuse)).
+  With `lifecycle.reuse_environment` specs that need the same environment run
+  back to back on one started environment; the report keeps file order.
 - `replay`: Regenerates `replay.html` and `replay.md` from `replay.json`,
   `steps.jsonl`, and optional `formal.json` in `<EVIDENCE_DIR>` without running
   services (no `anabasis.yaml` required). Rejects path traversal / symlinks
@@ -1221,6 +1234,28 @@ more states than it. A check stopped by the time limit has no verdict either,
 even when the checker had printed one.
 
 ---
+
+### 6.5 Cause, Timing, and Environment Reuse
+
+**Cause.** Every result that did not pass says whose problem it is, in a machine-readable `cause` (`run` output, `suite.json` items, `suite.md`, `replay.json` executions, and `pr-proof.json` `suite.causes`). It never changes a verdict or an exit code; a failure of the environment is never a `Pass`, and a failure of the product is never blamed on the environment.
+
+| `cause` | Meaning |
+|---|---|
+| `product` | A `proof` step's assertion mismatched, or formal conformance failed (`mismatch`, `invariant`); a `setup` request or persona login the service answered with a 5xx; a request after which a service that was healthy is down (its process gone, or its healthcheck no longer answers). The verdict of the last three stays `Inconclusive`. |
+| `environment` | The environment did not come up or stayed unhealthy: containers, database template or clone, Redis, build/`reset`/`up` hooks (including a refused variable), fake providers and their ports, healthchecks, dead-proxy, or a transport/connection error during a step while the service is still healthy (when the service cannot be checked, because it has no pid and no healthcheck, the message says so). |
+| `spec` | The spec is wrong or stale: a fixture or SQL the database rejected (syntax, data, or integrity error), an undefined variable, an invalid condition or projection, a `setup` step whose precondition no longer holds (a 4xx or unexpected value, never a 5xx), a formal model that cannot be loaded. |
+| `limit` | A bound was hit: the formal checker's limits, or `--budget-min` (`NotRun`). |
+
+`suite.json` has `causes` (counts) and `suite.md` opens with `Not passed, by cause: ...`. A `Flaky` result carries the cause of its failing attempt.
+
+**Timing.** `suite.json` has `phases` per item (summed over its attempts) and `phase_totals`, in milliseconds: `teardown_ms` (`down` and stopping services/providers), `database_ms` (template check/clone, Redis flush), `startup_ms` (containers, `build`, `reset`, fake providers, `up`, health verification), `steps_ms`, `probes_ms` (formal observation probes), `formal_ms` (the conformance check). `run` prints the same `phases`. Specs may run in parallel, so totals can exceed `duration_ms`.
+
+**Environment reuse (`lifecycle.reuse_environment: true`, Level 2, `suite` only).** A suite worker keeps the services started for one spec, and the per-run containers, for the next spec that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). Between specs it still: truncates service logs, runs `lifecycle.reset`, recreates the database from its template, flushes Redis, and stops and starts fake providers again. It does **not** reset memory or caches inside the services, and a pool that does not reconnect after its database is recreated will fail the next spec, which is why reuse is off by default.
+
+- Reuse is checked with the services' healthchecks first; a service that died is replaced, never reused.
+- A spec that does not pass on a reused environment is repeated once, as its second attempt, on a brand-new one (the same single retry every failing spec gets, so no third execution), and the two attempts are classified as in [6.2](#62-subcommands): `Fail`/`Inconclusive` with cause `product` followed by `Pass` is `Flaky` (exit `1`, the failing attempt's evidence and cause cited), never `Pass`. The summary names both explanations, intermittent product behavior or state another spec left inside the service, and the remedy for the second: `requires.fresh_environment: true`. `Fail` on both is `Fail`. A reused attempt that was inconclusive for `environment`, `spec`, or `limit` reasons followed by `Pass` stays `Pass` with a warning. `attempts` is `2` and both attempts' evidence is kept. Reuse on or off never changes the status or exit code of an intermittent bug.
+- A passing run keeps its environment for the next spec; any other run tears it down. So does a run that leaves state anabasis cannot put back: a spec with a `clock` step, a chaos provider in play, or per-run containers/compose (suite-scoped containers are kept and their `setup` hooks re-run on every spec).
+- `pair`, `mutant`, and `mutant-suite` never reuse (neither across their sides nor between runs), and `run` always starts from scratch.
 
 ## 7. Evidence, Redaction & Replay Guarantees
 

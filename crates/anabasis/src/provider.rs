@@ -22,6 +22,29 @@ use crate::spec::FakeProvider;
 /// Maximum time to wait for a fake provider to start listening on its port.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default bounded wait for a loopback port to be released (a previous provider or service
+/// still shutting down) before giving up with an environment error.
+pub const DEFAULT_PORT_FREE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long dropping [`RunningProviders`] waits for its ports to close after the processes
+/// were killed and reaped, so the next run never races a socket that is still closing.
+const PORT_RELEASE_ON_DROP: Duration = Duration::from_secs(5);
+
+/// Waits until nothing accepts connections on `127.0.0.1:port`, polling every 50 ms.
+/// Returns `false` when the port is still busy after `timeout`.
+pub fn wait_port_free(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_port_busy(port) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Metadata for one running fake provider, persisted to `providers.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderRecord {
@@ -42,6 +65,8 @@ pub struct ProviderRecord {
 pub struct RunningProviders {
     pub records: Vec<ProviderRecord>,
     children: Vec<Child>,
+    /// Every port a child was spawned for (including a child that never became ready).
+    ports: Vec<u16>,
     pids_dir: PathBuf,
 }
 
@@ -70,6 +95,10 @@ impl Drop for RunningProviders {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // The processes are dead and reaped; only reuse the ports once the sockets closed too.
+        for port in &self.ports {
+            let _ = wait_port_free(*port, PORT_RELEASE_ON_DROP);
+        }
         let _ = std::fs::remove_dir_all(&self.pids_dir);
     }
 }
@@ -92,6 +121,31 @@ pub fn start_providers(
     pids_dir: &Path,
     evidence_dir: &Path,
 ) -> Result<RunningProviders> {
+    start_providers_waiting(
+        providers,
+        providers_cfg,
+        env_guard_cfg,
+        port_base,
+        search_roots,
+        pids_dir,
+        evidence_dir,
+        DEFAULT_PORT_FREE_WAIT,
+    )
+}
+
+/// Like [`start_providers`], waiting up to `port_wait` for a busy provider port to be
+/// released before failing (the previous owner may still be shutting down).
+#[allow(clippy::too_many_arguments)]
+pub fn start_providers_waiting(
+    providers: &[FakeProvider],
+    providers_cfg: &ProvidersConfig,
+    env_guard_cfg: &EnvGuardConfig,
+    port_base: u16,
+    search_roots: &[&Path],
+    pids_dir: &Path,
+    evidence_dir: &Path,
+    port_wait: Duration,
+) -> Result<RunningProviders> {
     cleanup_leftovers(pids_dir)?;
     std::fs::create_dir_all(pids_dir)
         .with_context(|| format!("failed to create provider pids dir {}", pids_dir.display()))?;
@@ -101,6 +155,7 @@ pub fn start_providers(
     let mut running = RunningProviders {
         records: Vec::new(),
         children: Vec::new(),
+        ports: Vec::new(),
         pids_dir: pids_dir.to_path_buf(),
     };
 
@@ -123,10 +178,12 @@ pub fn start_providers(
                 provider.name
             )
         })?;
-        if is_port_busy(port) {
+        if !wait_port_free(port, port_wait) {
             bail!(
-                "provider '{}' loopback port 127.0.0.1:{port} is already in use",
-                provider.name
+                "provider '{}' loopback port 127.0.0.1:{port} is already in use \
+                 (still busy after waiting {}s)",
+                provider.name,
+                port_wait.as_secs_f32()
             );
         }
 
@@ -214,6 +271,7 @@ pub fn start_providers(
         })?;
         let pid = child.id();
         running.children.push(child);
+        running.ports.push(port);
 
         let script_marker = script
             .file_name()
@@ -536,6 +594,19 @@ fn cleanup_pid_if_provider(_pid: u32, _marker: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Whether `pid` is a live (non-zombie) process. `None` where this cannot be checked.
+pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        Some(is_pid_alive(pid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn is_pid_alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -707,6 +778,133 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         drop(running);
         std::thread::sleep(Duration::from_millis(100));
         assert!(!is_port_busy(port), "provider port stayed open after drop");
+    }
+
+    /// Holds `port` on loopback for `hold`, then releases it. The thread is ready when this returns.
+    fn hold_port(port: u16, hold: Duration) -> std::thread::JoinHandle<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            tx.send(()).unwrap();
+            // Accept in the background so connect probes succeed while the port is held.
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            while start.elapsed() < hold {
+                let _ = listener.accept();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        rx.recv().unwrap();
+        handle
+    }
+
+    fn listening_provider(root: &Path) -> (FakeProvider, ProvidersConfig) {
+        std::fs::create_dir_all(root.join("providers")).unwrap();
+        std::fs::write(
+            root.join("providers/up.mjs"),
+            "import http from 'node:http';\n\
+             http.createServer((_q, r) => r.end('ok')).listen(Number(process.env.PORT), '127.0.0.1');\n",
+        )
+        .unwrap();
+        let provider = FakeProvider {
+            name: "up".into(),
+            script: "up.mjs".into(),
+            args: vec![],
+            env: BTreeMap::from([("PORT".into(), "{port}".into())]),
+            env_var: None,
+        };
+        let cfg = ProvidersConfig {
+            search_paths: vec!["providers".into()],
+            port_base: 0,
+            max_per_run: 6,
+            runtime: "node".into(),
+        };
+        (provider, cfg)
+    }
+
+    #[test]
+    fn wait_port_free_returns_once_the_port_is_released() {
+        let port = pick_free_port();
+        let holder = hold_port(port, Duration::from_millis(300));
+        assert!(is_port_busy(port));
+        assert!(wait_port_free(port, Duration::from_secs(5)));
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn wait_port_free_gives_up_when_the_port_never_releases() {
+        let port = pick_free_port();
+        let _holder = hold_port(port, Duration::from_secs(2));
+        let started = Instant::now();
+        assert!(!wait_port_free(port, Duration::from_millis(300)));
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "wait must stay bounded"
+        );
+    }
+
+    #[test]
+    fn provider_start_reuses_a_port_that_frees_up_while_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, cfg) = listening_provider(dir.path());
+        let port = pick_free_port();
+        let holder = hold_port(port, Duration::from_millis(500));
+        let running = start_providers_waiting(
+            &[provider],
+            &cfg,
+            &EnvGuardConfig::default(),
+            port,
+            &[dir.path()],
+            &dir.path().join("pids"),
+            &dir.path().join("ev"),
+            Duration::from_secs(10),
+        )
+        .expect("the port frees up inside the wait budget");
+        assert_eq!(running.records[0].port, port);
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn provider_start_fails_with_a_clear_error_when_the_port_never_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, cfg) = listening_provider(dir.path());
+        let port = pick_free_port();
+        let _holder = hold_port(port, Duration::from_secs(2));
+        let err = start_providers_waiting(
+            &[provider],
+            &cfg,
+            &EnvGuardConfig::default(),
+            port,
+            &[dir.path()],
+            &dir.path().join("pids"),
+            &dir.path().join("ev"),
+            Duration::from_millis(300),
+        )
+        .err()
+        .expect("a port that stays busy must fail the start");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("already in use"), "{msg}");
+        assert!(msg.contains("still busy after waiting"), "{msg}");
+    }
+
+    #[test]
+    fn dropping_providers_releases_their_ports_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, cfg) = listening_provider(dir.path());
+        let port = pick_free_port();
+        let running = start_providers(
+            std::slice::from_ref(&provider),
+            &cfg,
+            &EnvGuardConfig::default(),
+            port,
+            &[dir.path()],
+            &dir.path().join("pids"),
+            &dir.path().join("ev"),
+        )
+        .unwrap();
+        drop(running);
+        // No sleep: the drop itself must not return while the socket is still open.
+        assert!(!is_port_busy(port));
     }
 
     #[cfg(target_os = "linux")]

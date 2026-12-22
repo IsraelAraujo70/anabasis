@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::aws;
+use crate::cause::Cause;
 use crate::env_guard;
 use crate::json_match::{
     check_with, extract_saves, interpolate, interpolate_conditions, interpolate_json,
@@ -56,12 +57,21 @@ pub(super) fn query_sql_json(dsn: Option<&str>, query: &str) -> Result<Value> {
     Ok(serde_json::from_str(&json_text)?)
 }
 
+/// A database that answered with a syntax/data/integrity error blames the spec; a failure to
+/// reach it blames the environment.
+fn sql_error_outcome(err: &anyhow::Error, detail: String) -> StepOutcome {
+    match Cause::of_error(err) {
+        Cause::Spec => StepOutcome::SpecError(detail),
+        _ => StepOutcome::Error(detail),
+    }
+}
+
 pub(super) fn step_sql(ctx: &mut ExecCtx<'_>, s: &SqlStep) -> (StepOutcome, Value, Value, Value) {
     let query = match interpolate(&s.query, &ctx.vars) {
         Ok(q) => q,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("{e:#}")),
+                StepOutcome::SpecError(format!("{e:#}")),
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -72,7 +82,7 @@ pub(super) fn step_sql(ctx: &mut ExecCtx<'_>, s: &SqlStep) -> (StepOutcome, Valu
         Ok(c) => c,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("condition: {e:#}")),
+                StepOutcome::SpecError(format!("condition: {e:#}")),
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -84,7 +94,7 @@ pub(super) fn step_sql(ctx: &mut ExecCtx<'_>, s: &SqlStep) -> (StepOutcome, Valu
         Ok(v) => v,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("sql: {e:#}")),
+                sql_error_outcome(&e, format!("sql: {e:#}")),
                 sent,
                 Value::Null,
                 Value::Null,
@@ -93,7 +103,12 @@ pub(super) fn step_sql(ctx: &mut ExecCtx<'_>, s: &SqlStep) -> (StepOutcome, Valu
     };
     let received = json!({ "rows": rows });
     match check_with(&rows, &conds, false) {
-        Err(e) => (StepOutcome::Error(format!("{e:#}")), sent, received, rows),
+        Err(e) => (
+            StepOutcome::SpecError(format!("{e:#}")),
+            sent,
+            received,
+            rows,
+        ),
         Ok(Some(d)) => (StepOutcome::Mismatch(d), sent, received, rows),
         Ok(None) => match extract_saves(&rows, &s.save, &mut ctx.vars) {
             Ok(extracted) => {
@@ -124,7 +139,7 @@ pub(super) fn step_sql_write(
         Ok(st) => st,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("{e:#}")),
+                StepOutcome::SpecError(format!("{e:#}")),
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -141,7 +156,7 @@ pub(super) fn step_sql_write(
     })();
     match affected {
         Err(e) => (
-            StepOutcome::Error(format!("sql_write: {e:#}")),
+            sql_error_outcome(&e, format!("sql_write: {e:#}")),
             sent,
             Value::Null,
             Value::Null,
@@ -182,8 +197,16 @@ pub(super) fn step_redis(
             Value::Null,
         )
     };
+    let spec_err = |e: anyhow::Error, sent: Value| {
+        (
+            StepOutcome::SpecError(format!("{e:#}")),
+            sent,
+            Value::Null,
+            Value::Null,
+        )
+    };
     let Some(endpoint) = &ctx.target.redis else {
-        return err(
+        return spec_err(
             anyhow::anyhow!("redis step requires redis configuration in anabasis.yaml"),
             Value::Null,
         );
@@ -200,7 +223,7 @@ pub(super) fn step_redis(
         (None, Some(p), None) => RedisReadKind::Keys(p),
         (None, None, Some(q)) => RedisReadKind::Queue(q),
         _ => {
-            return err(
+            return spec_err(
                 anyhow::anyhow!("redis step requires exactly one of key, keys, or queue"),
                 Value::Null,
             );
@@ -215,12 +238,12 @@ pub(super) fn step_redis(
 
     let target_str = match interpolate(raw_target, &ctx.vars) {
         Ok(s) => s,
-        Err(e) => return err(e, Value::Null),
+        Err(e) => return spec_err(e, Value::Null),
     };
     let sent = json!({ label: target_str, "filter_count": r.filter.len() });
 
     if label != "queue" && !env_guard::is_valid_redis_key(&target_str, allow_wildcard) {
-        return err(
+        return spec_err(
             anyhow::anyhow!("{label} '{target_str}' after interpolation is not a valid Redis key"),
             sent,
         );
@@ -231,7 +254,7 @@ pub(super) fn step_redis(
         interpolate_conditions(&r.expect, &ctx.vars),
     ) {
         (Ok(f), Ok(c)) => (f, c),
-        (Err(e), _) | (_, Err(e)) => return err(e.context("condition"), sent),
+        (Err(e), _) | (_, Err(e)) => return spec_err(e.context("condition"), sent),
     };
 
     let raw_val = match match kind {
@@ -248,7 +271,7 @@ pub(super) fn step_redis(
 
     match check_with(&raw_val, &conds, true) {
         Err(e) => (
-            StepOutcome::Error(format!("{e:#}")),
+            StepOutcome::SpecError(format!("{e:#}")),
             sent,
             received,
             raw_val,
@@ -578,6 +601,14 @@ pub(super) fn step_wait_until(
                         w.timeout_s
                     )),
                     StepOutcome::Error(d) => StepOutcome::Error(format!(
+                        "{d} (timeout {}s exhausted after {attempts} attempts)",
+                        w.timeout_s
+                    )),
+                    StepOutcome::ServerError(d) => StepOutcome::ServerError(format!(
+                        "{d} (timeout {}s exhausted after {attempts} attempts)",
+                        w.timeout_s
+                    )),
+                    StepOutcome::SpecError(d) => StepOutcome::SpecError(format!(
                         "{d} (timeout {}s exhausted after {attempts} attempts)",
                         w.timeout_s
                     )),
