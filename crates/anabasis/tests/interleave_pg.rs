@@ -517,6 +517,12 @@ fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
             let out = project.run(&race, "{ schedules: 8 }");
             out.expect(1, &what);
             assert_eq!(out.burst()["uncontrolled"], Value::Null, "{}", out.log);
+            // The boot sends the same words, and the requests are held all the same.
+            let held = |out: &Outcome| {
+                let background = out.burst()["background"].to_string();
+                assert!(!background.contains("INTO charges"), "{what}: {}", out.log);
+            };
+            held(&out);
             let order = out.order();
             let again = project.run(&race, &format!("{{ order: {order} }}"));
             again.expect(1, &format!("{what}, repeated"));
@@ -528,6 +534,7 @@ fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
             project.configure(&format!("FIXED: '1', BOOT: '{boot}'"));
             let fixed = project.run(&race, "{ schedules: 8 }");
             fixed.expect(0, &format!("{what}, fixed"));
+            held(&fixed);
         }
         orders.dedup();
         assert!(orders.len() <= 1, "{path}: {orders:?}");

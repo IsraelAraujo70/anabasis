@@ -45,6 +45,8 @@ pub(super) struct Chooser {
     plan: Plan,
     current: usize,
     released: usize,
+    /// Where the last choice was in a followed order, if it came from there.
+    taken: Option<usize>,
     /// Entries of a followed order that no command matched, and commands past its end.
     pub(super) unmatched: usize,
 }
@@ -59,6 +61,7 @@ impl Chooser {
             plan,
             current,
             released: 0,
+            taken: None,
             unmatched: 0,
         }
     }
@@ -86,6 +89,7 @@ impl Chooser {
                         _ => {}
                     }
                 }
+                self.taken = found;
                 match found {
                     Some(at) => {
                         let k = order.remove(at);
@@ -120,6 +124,12 @@ impl Chooser {
     /// The command of the last choice was not there any more.
     pub(super) fn take_back(&mut self) {
         self.released -= 1;
+        if let Plan::Follow(order) = &mut self.plan {
+            match self.taken.take() {
+                Some(at) => order.insert(at, self.current),
+                None => self.unmatched -= 1,
+            }
+        }
     }
 
     /// Entries of a followed order that were never used.
@@ -501,6 +511,20 @@ mod tests {
         // One command more than the order has.
         assert_eq!(chooser.choose(&[Finished, Ready]), Choice::Release(2));
         assert_eq!(chooser.left_over(), 2);
+    }
+
+    #[test]
+    fn a_choice_that_is_taken_back_is_made_again() {
+        let ready = [Standing::Ready, Standing::Ready];
+        let mut chooser = Chooser::new(Plan::Follow(vec![2, 1]));
+        assert_eq!(chooser.choose(&ready), Choice::Release(2));
+        chooser.take_back();
+        let next: Vec<Choice> = (0..2).map(|_| chooser.choose(&ready)).collect();
+        assert_eq!(next, [Choice::Release(2), Choice::Release(1)]);
+        // Past its end.
+        chooser.choose(&ready);
+        chooser.take_back();
+        assert_eq!(chooser.left_over(), 0);
     }
 
     #[test]
