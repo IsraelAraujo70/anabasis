@@ -27,7 +27,7 @@ use crate::intern::*;
 use crate::model::*;
 use crate::value::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map, HashMap, HashSet};
 use std::rc::Rc;
 
 /// Exit status when the trace is not a behaviour of the spec.
@@ -611,7 +611,8 @@ fn quantifier_hint(model: &Model, op: &str) -> Option<String> {
 }
 
 /// anabasis: split out of `read_observations`, which also checks the entries of a burst with it.
-fn check_action(model: &Model, a: &str, params: Option<&Json>) -> Result<(), String> {
+/// Public, as `params_match`, so that a specification of a test is refused before it runs.
+pub fn check_action(model: &Model, a: &str, params: Option<&Json>) -> Result<(), String> {
     let named: Vec<&Action> = model.actions.iter().filter(|x| x.part_name() == a).collect();
     if named.is_empty() {
         return Err(format!(
@@ -745,7 +746,7 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
     Ok((out, ignored))
 }
 
-fn params_match(p: &Json, a: &Action) -> bool {
+pub fn params_match(p: &Json, a: &Action) -> bool {
     match p {
         Json::Arr(items) => items.len() == a.part_vals().len() && items.iter().zip(a.part_vals().iter()).all(|(j, (_, v))| matches(j, v)),
         Json::Obj(o) => o.iter().all(|(k, j)| a.part_vals().iter().any(|(n, v)| n == k && matches(j, v))),
@@ -761,8 +762,14 @@ fn params_match(p: &Json, a: &Action) -> bool {
 pub struct ConformOptions {
     /// Up to this many unobserved steps may happen before each observation.
     pub hidden: u32,
-    /// anabasis: the actions such an unobserved step may be (None: any action, as upstream).
+    /// anabasis: the actions such an unobserved step may be (None: any action, as upstream). With a
+    /// list, an observation after the first that names no action is no step of its own: it is the
+    /// state unchanged (`stutter`), or the one that unobserved steps lead to.
     pub hidden_actions: Option<Vec<String>>,
+    /// anabasis: the actions named by a step that only reads: the observation, and the entry in its
+    /// burst (0 for its action), both from 0. One of `hidden_actions`, alone in its observation, may
+    /// as well have happened before an earlier observation, unobserved. See also `Report::unseen`.
+    pub reads: Vec<(usize, usize)>,
     /// An observation without an action may also be matched by no step at all.
     pub stutter: bool,
     /// Maximum number of spec states tracked for one observation.
@@ -774,7 +781,7 @@ pub struct ConformOptions {
 }
 impl Default for ConformOptions {
     fn default() -> Self {
-        ConformOptions { hidden: 0, hidden_actions: None, stutter: false, limit: 100_000, behavior: false, constraints: true }
+        ConformOptions { hidden: 0, hidden_actions: None, reads: vec![], stutter: false, limit: 100_000, behavior: false, constraints: true }
     }
 }
 
@@ -791,6 +798,27 @@ struct Node {
     obs: u32,
     /// index into `Engine::bad` of the first violation on the way here (NONE: there is none)
     bad: u32,
+    /// anabasis: what happened unobserved on the way here and a later read may still name (`Reads`)
+    ahead: Ahead,
+    /// anabasis: the entry of the burst this step is (0 for the action of the observation, or NONE)
+    entry: u32,
+}
+
+/// anabasis: for each class of `Reads`, how many of its steps happened and were not named yet.
+type Ahead = Rc<[u8]>;
+
+/// anabasis: the observations of `ConformOptions::reads` that may name a step that already happened.
+/// Two that allow the same actions of the model are of one class.
+#[derive(Default)]
+struct Reads {
+    /// the class of each observation
+    class: Vec<Option<usize>>,
+    /// the actions of the model each class allows
+    allows: Vec<Vec<bool>>,
+    /// how many observations of each class there are, from each observation on
+    left: Vec<Vec<u8>>,
+    /// of `ConformOptions::reads`, the ones whose action changed something they read
+    seen: HashSet<(usize, usize)>,
 }
 
 /// What a behaviour violates: an invariant on a matched state, or a PROPERTY of the configuration.
@@ -817,6 +845,8 @@ pub struct BehaviorStep {
     pub stutter: bool,
     /// line of the observation matched by this state (None: an unobserved state)
     pub line: Option<usize>,
+    /// anabasis: which entry of the burst the step is (0 for the action of the observation)
+    pub entry: Option<usize>,
 }
 
 pub struct Differs {
@@ -863,6 +893,9 @@ pub struct Report {
     pub name: Option<String>,
     pub line: Option<usize>,
     pub behavior: Option<Vec<BehaviorStep>>,
+    /// anabasis: of `ConformOptions::reads`, the ones whose action changed nothing that their
+    /// observation reads, in any state the trace may have reached.
+    pub unseen: Vec<(usize, usize)>,
 }
 
 impl Report {
@@ -885,6 +918,7 @@ impl Report {
             name: None,
             line: None,
             behavior: None,
+            unseen: vec![],
         }
     }
     pub fn exit_code(&self) -> i32 {
@@ -915,6 +949,7 @@ struct Engine<'a> {
     /// states that matched an observation but were excluded by a CONSTRAINT, and the constraint
     cut: usize,
     cut_name: Option<String>,
+    reads: Reads,
 }
 
 enum Zero {
@@ -942,6 +977,39 @@ fn state_hash(s: &StateRef, n: usize) -> R<u64> {
     Ok(h.finish())
 }
 
+/// anabasis: are `a` and `b` different at a place that the observed value `seen` constrains?
+fn differs_at(seen: &Json, a: &Json, b: &Json) -> bool {
+    fn at<'a>(j: &'a Json, key: &str) -> Option<&'a Json> {
+        match j {
+            Json::Arr(items) => items.get(key.parse::<usize>().ok()?.checked_sub(1)?),
+            _ => j.get(key),
+        }
+    }
+    let part = |key: &str, seen: &Json| match (at(a, key), at(b, key)) {
+        (Some(a), Some(b)) => differs_at(seen, a, b),
+        (a, b) => a != b,
+    };
+    match (seen, a, b) {
+        (Json::Obj(o), ..) if !o.is_empty() => {
+            // without "..." all of it was read, so a key that is not there was seen to be gone
+            let whole = !o.iter().any(|(k, _)| k == REST_KEY);
+            let unknown = |j: &Json| matches!(j, Json::Obj(all) if all.iter().any(|(k, _)| !o.iter().any(|(x, _)| x == k)));
+            (whole && (unknown(a) || unknown(b)) && a != b) || o.iter().filter(|(k, _)| k != REST_KEY).any(|(k, seen)| part(k, seen))
+        }
+        // (a sequence; a set is an array of the same elements in one order)
+        (Json::Arr(items), Json::Arr(x), Json::Arr(y)) if items.len() == x.len() && x.len() == y.len() => items.iter().enumerate().any(|(n, seen)| part(&(n + 1).to_string(), seen)),
+        _ => a != b,
+    }
+}
+
+/// anabasis: `hash` of a state, told apart by `Node::ahead` when something is ahead.
+fn ahead_hash(hash: u64, ahead: &Ahead) -> u64 {
+    if ahead.iter().all(|&n| n == 0) {
+        return hash;
+    }
+    ahead.iter().fold(hash, |h, &n| (h ^ (u64::from(n) + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29))
+}
+
 fn short(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -963,10 +1031,89 @@ impl<'a> Engine<'a> {
         let name = o.action.as_ref()?;
         Some(self.model.actions.iter().map(|a| a.part_name() == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
     }
+    /// anabasis: is `oi` an observation after the first that names no action, held to `hidden_actions`?
+    fn names_nothing(&self, oi: usize) -> bool {
+        let o = &self.obs[oi];
+        oi > 0 && o.action.is_none() && o.burst.is_empty() && self.opts.hidden_actions.is_some()
+    }
     /// anabasis: may an unobserved step be the action `ai`?
     fn may_hide(&self, ai: u32) -> bool {
         self.opts.hidden_actions.as_ref().map_or(true, |l| l.iter().any(|x| x == self.model.actions[ai as usize].part_name()))
     }
+    /// anabasis: finds the `Reads` of the trace.
+    fn find_reads(&mut self) {
+        let mut reads = Reads { class: vec![None; self.obs.len()], ..Default::default() };
+        for &(oi, _) in &self.opts.reads {
+            let listed = |a: &String| self.opts.hidden_actions.iter().flatten().any(|x| x == a);
+            let named = self.obs.get(oi).and_then(|o| match (&o.action, &o.burst[..]) {
+                (Some(a), _) => Some((a, &o.params)),
+                (None, [b]) if b.happened == Some(true) => Some((&b.action, &b.params)),
+                _ => None,
+            });
+            let Some((action, params)) = named.filter(|(a, _)| self.opts.hidden > 0 && listed(a)) else { continue };
+            let allows: Vec<bool> = self.model.actions.iter().map(|a| a.part_name() == action && params.as_ref().map_or(true, |p| params_match(p, a))).collect();
+            let class = reads.allows.iter().position(|a| *a == allows).unwrap_or_else(|| {
+                reads.allows.push(allows);
+                reads.allows.len() - 1
+            });
+            reads.class[oi] = Some(class);
+        }
+        let mut left = vec![0u8; reads.allows.len()];
+        reads.left = vec![left.clone(); self.obs.len() + 1];
+        for oi in (0..self.obs.len()).rev() {
+            if let Some(c) = reads.class[oi] {
+                left[c] = left[c].saturating_add(1);
+            }
+            reads.left[oi] = left.clone();
+        }
+        self.reads = reads;
+    }
+
+    /// anabasis: notes when the step from `s` to `t`, the entry `e` of observation `oi`, changes
+    /// something that the observation reads. Among other requests, whose effects may cover it, what it
+    /// changes has to be what was read.
+    fn see(&mut self, oi: usize, e: usize, s: &StateRef, t: &StateRef) {
+        let key = (oi, e);
+        if self.opts.reads.contains(&key) && !self.reads.seen.contains(&key) && self.obs[oi].state.iter().any(|(i, j)| differs_at(j, &to_json(&s.get(*i)), &to_json(&t.get(*i))) && (self.obs[oi].burst.len() < 2 || matches(j, &t.get(*i)))) {
+            self.reads.seen.insert(key);
+        }
+    }
+
+    /// anabasis: `Node::ahead` after the unobserved step `ai`, on the way to observation `oi`: one more
+    /// of a class that has it and is still going to be named. A step of several classes may be any.
+    fn ahead_with(&self, ahead: &Ahead, oi: usize, ai: u32) -> Vec<Ahead> {
+        let wanted = |&c: &usize| self.reads.allows[c][ai as usize] && ahead[c] < self.reads.left[oi][c];
+        let mut out: Vec<Ahead> = (0..ahead.len())
+            .filter(wanted)
+            .map(|c| {
+                let mut more = ahead.to_vec();
+                more[c] += 1;
+                more.into()
+            })
+            .collect();
+        if out.is_empty() {
+            out.push(ahead.clone());
+        }
+        out
+    }
+
+    /// anabasis: `Node::ahead` past observation `oi`, or None when nothing did what it names: neither a
+    /// step of its own (`done`) nor one that already happened.
+    fn ahead_past(&self, ahead: &Ahead, oi: usize, done: bool) -> Option<Ahead> {
+        if ahead.is_empty() {
+            return done.then(|| ahead.clone());
+        }
+        let mut next = ahead.to_vec();
+        if !done {
+            let c = self.reads.class[oi]?;
+            next[c] = next[c].checked_sub(1)?;
+        }
+        for (n, left) in next.iter_mut().zip(&self.reads.left[oi + 1]) {
+            *n = (*n).min(*left);
+        }
+        Some(next.into())
+    }
+
     /// The name of a CONSTRAINT / ACTION_CONSTRAINT that excludes the state (or the step into it).
     fn constraint_violated(&self, s: Option<&StateRef>, t: &StateRef) -> R<Option<String>> {
         if !self.opts.constraints {
@@ -1044,7 +1191,8 @@ impl<'a> Engine<'a> {
         let mut created = 0usize;
         for &f in frontier {
             let s = self.nodes[f as usize].state.clone();
-            let h = state_hash(&s, n)?;
+            let ahead = self.nodes[f as usize].ahead.clone();
+            let h = ahead_hash(state_hash(&s, n)?, &ahead);
             let from = self.bad_of(f);
             visited.insert(h, from == NONE);
             match zero {
@@ -1061,7 +1209,7 @@ impl<'a> Engine<'a> {
                     if self.obs_match(oi, &s) && !matched.contains_key(&h) {
                         matched.insert(h, (next.len(), from == NONE));
                         next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from });
+                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from, ahead, entry: NONE });
                     }
                 }
             }
@@ -1081,8 +1229,13 @@ impl<'a> Engine<'a> {
                 succs.clear();
                 acts.clear();
                 self.ck.successors(&s, &mut succs, &mut acts)?;
-                for (t, &ai) in succs.iter().zip(acts.iter()) {
-                    let h = state_hash(t, n)?;
+                let before = self.nodes[f as usize].ahead.clone();
+                for (t, &ai, ahead) in succs.iter().zip(acts.iter()).flat_map(|(t, ai)| {
+                    // (the step to an observation that names it is not unobserved)
+                    let ways = if mask.is_some() { vec![before.clone()] } else { self.ahead_with(&before, oi, *ai) };
+                    ways.into_iter().map(move |a| (t, ai, a))
+                }).collect::<Vec<_>>() {
+                    let h = ahead_hash(state_hash(t, n)?, &ahead);
                     // (a state kept with a violation on the way to it is still wanted without one)
                     let (was_matched, was_visited) = (matched.get(&h).copied(), visited.get(&h).copied());
                     let may_hide = self.may_hide(ai);
@@ -1098,6 +1251,9 @@ impl<'a> Engine<'a> {
                         }
                         continue;
                     }
+                    if mask.is_some() && want_match {
+                        self.see(oi, 0, &s, t);
+                    }
                     let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
                     let clean = from == NONE && prop.is_none();
                     want_match &= was_matched.is_none() || clean;
@@ -1110,14 +1266,14 @@ impl<'a> Engine<'a> {
                         }
                         matched.insert(h, (was_matched.map_or(next.len() - 1, |m| m.0), clean));
                         let bad = self.bad_at(from, prop, Kind::Action);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad });
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad, ahead: ahead.clone(), entry: if mask.is_some() { 0 } else { NONE } });
                         created += 1;
                     }
                     if want_hidden {
                         visited.insert(h, clean);
                         new_level.push(self.nodes.len() as u32);
                         let bad = self.bad_at(from, prop, Kind::Action);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad, ahead, entry: NONE });
                         created += 1;
                     }
                     if created > self.opts.limit {
@@ -1137,24 +1293,31 @@ impl<'a> Engine<'a> {
     /// actions, each at most once and in any order, mixed with up to `opts.hidden` unobserved steps,
     /// which may also come after them. The subset has every entry that `happened`, and none that did
     /// not. On the way there is a state that does not enable each entry refused `when_disabled`. As in `advance`, a way without a violated
-    /// property takes the place of one with.
+    /// property takes the place of one with. An observation that names nothing is a burst of nothing,
+    /// which needs `opts.stutter` to have no effect. One of `Reads` may do without its action when it
+    /// already happened.
     fn advance_burst(&mut self, frontier: &[u32], oi: usize) -> R<Advance> {
         let n = self.nvars();
         let required = self.obs[oi].burst.iter().enumerate().filter(|(_, b)| b.happened == Some(true)).fold(0u32, |m, (e, _)| m | (1 << e));
         // the entries whose refusal needs a state that disables them, and the ones each state does
         let refused = self.obs[oi].burst.iter().enumerate().filter(|(_, b)| b.when_disabled && b.happened == Some(false)).fold(0u32, |m, (e, _)| m | (1 << e));
         let mut disabled: HashMap<u64, u32> = HashMap::new();
-        let zero = if required == 0 { Zero::Stutter } else { Zero::No };
-        let mut still: Vec<u32> = vec![];
-        for &f in frontier {
-            if self.disables(oi, refused, f, &mut disabled)? == refused {
-                still.push(f);
-            }
-        }
-        let mut next = self.advance(&still, oi, zero, None)?.next;
+        let may_be_still = self.opts.stutter || !self.obs[oi].burst.is_empty();
+        let mut next: Vec<u32> = vec![];
         let mut matched: HashMap<u64, (usize, bool)> = HashMap::new();
-        for (at, &m) in next.iter().enumerate() {
-            matched.insert(state_hash(&self.nodes[m as usize].state, n)?, (at, self.bad_of(m) == NONE));
+        for &f in frontier {
+            let s = self.nodes[f as usize].state.clone();
+            if !may_be_still || !self.obs_match(oi, &s) || self.disables(oi, refused, f, &mut disabled)? != refused {
+                continue;
+            }
+            let Some(ahead) = self.ahead_past(&self.nodes[f as usize].ahead, oi, required == 0) else { continue };
+            let bad = self.bad_of(f);
+            // (a stuttering step satisfies every [A]_v)
+            if let hash_map::Entry::Vacant(v) = matched.entry(ahead_hash(state_hash(&s, n)?, &ahead)) {
+                v.insert((next.len(), bad == NONE));
+                next.push(self.nodes.len() as u32);
+                self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad, ahead, entry: NONE });
+            }
         }
         let burst = &self.obs[oi].burst;
         // the actions each entry allows; of equal entries, the first free one is taken
@@ -1171,7 +1334,8 @@ impl<'a> Engine<'a> {
         for &f in frontier {
             let clean = self.bad_of(f) == NONE;
             let off = self.disables(oi, refused, f, &mut disabled)?;
-            if visited.insert((state_hash(&self.nodes[f as usize].state, n)?, 0, off), clean).is_none() {
+            let node = &self.nodes[f as usize];
+            if visited.insert((ahead_hash(state_hash(&node.state, n)?, &node.ahead), 0, off), clean).is_none() {
                 level.push((f, 0, 0, off));
             }
         }
@@ -1182,17 +1346,18 @@ impl<'a> Engine<'a> {
             for &(f, used, hid, off) in &level {
                 let s = self.nodes[f as usize].state.clone();
                 let from = self.bad_of(f);
+                let before = self.nodes[f as usize].ahead.clone();
                 succs.clear();
                 acts.clear();
                 self.ck.successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     let free = |e: usize| used & (1 << e) == 0;
-                    let mut ways: Vec<(u32, u32)> = (0..allows.len())
+                    let mut ways: Vec<(u32, u32, Ahead)> = (0..allows.len())
                         .filter(|&e| free(e) && allows[e][ai as usize] && twin[e].map_or(true, |d| !free(d)))
-                        .map(|e| (used | (1 << e), hid))
+                        .map(|e| (used | (1 << e), hid, before.clone()))
                         .collect();
                     if hid < self.opts.hidden && self.may_hide(ai) {
-                        ways.push((used, hid + 1));
+                        ways.extend(self.ahead_with(&before, oi, ai).into_iter().map(|a| (used, hid + 1, a)));
                     }
                     if ways.is_empty() {
                         continue;
@@ -1205,16 +1370,24 @@ impl<'a> Engine<'a> {
                         }
                         continue;
                     }
+                    for (u, ..) in ways.iter().filter(|w| w.0 != used) {
+                        self.see(oi, (u ^ used).trailing_zeros() as usize, &s, t);
+                    }
                     let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
                     let clean = from == NONE && prop.is_none();
                     // (a state kept with a violation on the way to it is still wanted without one)
                     let wanted = |was: Option<bool>| was.is_none() || (clean && was == Some(false));
                     let off = if refused & !off == 0 { off } else { off | self.disables_state(oi, refused, t, h, &mut disabled)? };
-                    for (u, hd) in ways {
-                        let ends = u & required == required && off == refused;
-                        let was_matched = matched.get(&h).copied();
-                        let want_match = ends && wanted(was_matched.map(|m| m.1)) && self.obs_match(oi, t);
-                        let want_expand = wanted(visited.get(&(h, u, off)).copied());
+                    for (u, hd, ahead) in ways {
+                        let done = u & required == required;
+                        let past = self.ahead_past(&ahead, oi, done);
+                        let ahead = past.clone().filter(|_| done).unwrap_or(ahead);
+                        let past = past.filter(|_| off == refused);
+                        let key = past.as_ref().map_or(0, |a| ahead_hash(h, a));
+                        let was_matched = matched.get(&key).copied();
+                        let want_match = past.is_some() && wanted(was_matched.map(|m| m.1)) && self.obs_match(oi, t);
+                        let here = (ahead_hash(h, &ahead), u, off);
+                        let want_expand = wanted(visited.get(&here).copied());
                         if !want_match && !want_expand {
                             continue;
                         }
@@ -1222,14 +1395,14 @@ impl<'a> Engine<'a> {
                         // a burst action belongs to the observation even when others follow it
                         let obs = if u != used { oi as u32 } else { NONE };
                         let bad = self.bad_at(from, prop, Kind::Action);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs, bad });
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs, bad, ahead, entry: if u != used { (u ^ used).trailing_zeros() } else { NONE } });
                         created += 1;
-                        if want_match {
+                        if let (true, Some(ahead)) = (want_match, past) {
                             let mut end = id;
                             if u == used {
                                 // the observation came after an unobserved step
                                 end = self.nodes.len() as u32;
-                                self.nodes.push(Node { state: t.clone(), parent: id, action: ACT_STUTTER, obs: oi as u32, bad });
+                                self.nodes.push(Node { state: t.clone(), parent: id, action: ACT_STUTTER, obs: oi as u32, bad, ahead, entry: NONE });
                             }
                             let at = was_matched.map_or(next.len(), |m| m.0);
                             if at == next.len() {
@@ -1237,13 +1410,13 @@ impl<'a> Engine<'a> {
                             } else {
                                 next[at] = end;
                             }
-                            matched.insert(h, (at, clean));
+                            matched.insert(key, (at, clean));
                         }
                         if created > self.opts.limit {
                             return Ok(Advance { next, over_limit: true });
                         }
                         if want_expand {
-                            visited.insert((h, u, off), clean);
+                            visited.insert(here, clean);
                             new_level.push((id, u, hd, off));
                         }
                     }
@@ -1294,6 +1467,7 @@ impl<'a> Engine<'a> {
                 action: if nd.action >= 0 { Some(nd.action as usize) } else { None },
                 stutter: nd.action == ACT_STUTTER,
                 line: if nd.obs == NONE { None } else { Some(self.obs[nd.obs as usize].line) },
+                entry: (nd.entry != NONE).then_some(nd.entry as usize),
             });
             i = nd.parent;
         }
@@ -1346,6 +1520,7 @@ impl<'a> Engine<'a> {
         let o = &self.obs[oi];
         let first_state = oi == 0 && o.action.is_none() && o.burst.is_empty();
         let mask = self.action_mask(oi);
+        let names_nothing = self.names_nothing(oi);
         // every step the spec allows here: (action, state after it)
         let mut cands: Vec<(Option<usize>, StateRef)> = vec![];
         let mut seen: HashSet<(i64, u64)> = HashSet::new();
@@ -1422,6 +1597,23 @@ impl<'a> Engine<'a> {
             format!("{} can happen here, but it does not produce the observed values.", act)
         } else if !o.burst.is_empty() {
             format!("No order of the {} concurrent actions of the burst produces the observed values.", o.burst.len())
+        } else if names_nothing {
+            // anabasis: the step is not taken for granted; what it could be is said instead.
+            let mut would: Vec<String> = cands.iter().filter(|(_, t)| self.obs_match(oi, t)).filter_map(|(a, _)| a.map(|ai| self.label(ai))).collect();
+            would.sort();
+            would.dedup();
+            let more = would.len().saturating_sub(3);
+            would.truncate(3);
+            let still = frontier.iter().any(|&f| self.obs_match(oi, &self.nodes[f as usize].state));
+            match &would[..] {
+                [] if still => "The observation names no action, and the observed values are the ones before it, but stutter is off.".to_string(),
+                [] => "The observation names no action, and the observed values are neither the ones before it nor one step of the spec away.".to_string(),
+                _ => {
+                    let list = would.join(" or ") + &if more > 0 { format!(" (or {} more)", more) } else { String::new() };
+                    let what = if still { "stutter is off" } else { "the observed values are not the ones before it" };
+                    format!("The observation names no action, and {}. {} would explain them. If that is what this step does, write it in observe.action. If it is internal, name it in hidden_actions, with hidden above 0. Otherwise this is a bug.", what, list)
+                }
+            }
         } else {
             "No step the spec allows here produces the observed values.".to_string()
         };
@@ -1469,7 +1661,11 @@ impl<'a> Engine<'a> {
         // hints: would another option have matched?
         let plain = o.action.is_none();
         if !first_state && plain && !self.opts.stutter && frontier.iter().any(|&f| self.obs_match(oi, &self.nodes[f as usize].state)) {
-            rep.hints.push("The observation matches the state before it, unchanged. If this line records a snapshot rather than a step, rerun with -stutter.".into());
+            rep.hints.push(if names_nothing {
+                "The observation matches the state before it, unchanged. If nothing happens in this step, set stutter: true.".into()
+            } else {
+                "The observation matches the state before it, unchanged. If this line records a snapshot rather than a step, rerun with -stutter.".into()
+            });
         }
         if self.cut > 0 {
             rep.hints.push(format!(
@@ -1487,10 +1683,12 @@ impl<'a> Engine<'a> {
         // anabasis: the search is over every action, and names the ones that would have to go
         // unobserved, instead of proposing to raise the number of hidden steps for all of them.
         let named = self.obs[oi].name_as_burst();
-        let burst = !self.obs[oi].burst.is_empty();
+        let burst = names_nothing || !self.obs[oi].burst.is_empty();
         let saved_hidden = self.opts.hidden;
         let allowed = self.opts.hidden_actions.take();
-        for h in 1..=saved_hidden.min(3) + 3 {
+        // (the message already has the one step that explains the observation)
+        let explained = names_nothing && cands.iter().any(|(_, t)| self.obs_match(oi, t));
+        for h in 1..=if explained { 0 } else { saved_hidden.min(3) + 3 } {
             self.opts.hidden = h;
             let steps = if first_state { Some(h - 1) } else { Some(h) };
             let found = if burst { self.advance_burst(frontier, oi) } else { self.advance(frontier, oi, Zero::No, steps) };
@@ -1559,12 +1757,14 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
         return r;
     }
     let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: false });
-    let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], bad: vec![], judge: true, cut: 0, cut_name: None };
+    let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], bad: vec![], judge: true, cut: 0, cut_name: None, reads: Reads::default() };
+    eng.find_reads();
     let total = eng.obs.len();
     let mut rep = match run(&mut eng) {
         Ok(r) => r,
         Err(e) => Report::new("error", eng.describe(&e)),
     };
+    rep.unseen = eng.opts.reads.iter().filter(|r| !eng.reads.seen.contains(r)).copied().collect();
     rep.observations = total;
     rep.ignored = ignored;
     rep
@@ -1584,7 +1784,8 @@ fn run(eng: &mut Engine) -> R<Report> {
             frontier.push(eng.nodes.len() as u32);
             let prop = eng.violated(&s, None)?;
             let bad = eng.bad_at(NONE, prop, Kind::Init);
-            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, bad });
+            let ahead = vec![0; eng.reads.allows.len()].into();
+            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, bad, ahead, entry: NONE });
             if frontier.len() > eng.opts.limit {
                 let mut r = Report::new("limit", format!("The spec has more than {} initial states.", eng.opts.limit));
                 r.hints.push("Raise the limit with -limit N.".into());
@@ -1615,7 +1816,7 @@ fn run(eng: &mut Engine) -> R<Report> {
             let adv = eng.advance_burst(&frontier, oi);
             eng.obs[oi].burst.clear();
             adv?
-        } else if burst {
+        } else if burst || eng.names_nothing(oi) {
             eng.advance_burst(&frontier, oi)?
         } else {
             eng.advance(&frontier, oi, zero, steps)?

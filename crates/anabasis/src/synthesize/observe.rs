@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 
 use crate::json_match::placeholders;
 use crate::spec::{
-    HttpStep, ObserveDefaults, ObserveSpec, ReproductionSpec, StatusExpect, Step,
-    is_projection_descriptor,
+    Actor, BurstAction, HttpStep, ObserveDefaults, ObserveSpec, ReproductionSpec, Step,
+    is_projection_descriptor, reads_something,
 };
 
 use super::action_map::{ActionMap, How};
@@ -18,11 +18,16 @@ use super::emit::expand_transition_steps;
 use super::placeholders::interpolate_initial_observe;
 use super::trace::TraceTransition;
 
+/// A state of the model, variable by variable.
+type State = BTreeMap<String, Value>;
+
 /// Writes the observations of one spec, step by step.
 pub(crate) struct Observer<'a> {
     map: &'a ActionMap,
     /// The variables saved by the steps so far.
     saved: BTreeSet<String>,
+    /// The state of the model, each variable where it was last read.
+    read_at: Option<State>,
     /// Some step came before a variable that `observe_defaults` needs, so the spec cannot have
     /// them: each observation says all that it reads.
     without_defaults: bool,
@@ -47,6 +52,7 @@ impl<'a> Observer<'a> {
         Self {
             map,
             saved: BTreeSet::new(),
+            read_at: None,
             without_defaults: false,
         }
     }
@@ -63,29 +69,69 @@ impl<'a> Observer<'a> {
                 format!("action '{}' is not in the action map", transition.action)
             })?;
         let mut steps = expand_transition_steps(step_index, transition, action)?;
+        let last = self
+            .read_at
+            .get_or_insert_with(|| transition.prev_state.clone())
+            .clone();
         if steps.is_empty() {
             return Ok(steps);
         }
+        let own = steps[action.observed].observe().cloned();
+        let saved = self.saved.clone();
         saved_vars(&steps[..=action.observed], &mut self.saved);
-        let step = &mut steps[action.observed];
-        let own = match step.observe() {
+        let mut at = action.observed;
+        let mut what = match &own {
             Some(own) => own.clone(),
             None => self.initial(&transition.state)?,
-        };
-        let defaults = self.defaults(true)?;
-        let what = own.resolve_with_defaults(defaults.as_ref());
+        }
+        .resolve_with_defaults(self.defaults(true)?.as_ref());
+        // A read has to show the action it names. When what it reads is not going to change, the
+        // request that asks for the action names it instead, without a promise of the effect.
+        let mut unseen = false;
+        if action.how == How::Call
+            && steps[at].actors() == [Actor::Reader]
+            && !may_show(&what, [&last, &transition.prev_state, &transition.state])
+        {
+            unseen = true;
+            let before = &steps[..at];
+            let asks = before.iter().rposition(|s| s.actors() == [Actor::Service]);
+            // (a `GET` with an effect)
+            let asks = asks.or_else(|| before.iter().rposition(|s| matches!(s, Step::Http(_))));
+            if let Some(request) = asks {
+                at = request;
+                self.saved = saved;
+                saved_vars(&steps[..=at], &mut self.saved);
+                what = match &own {
+                    Some(own) => self.readable(own, READ)?,
+                    None => self.initial(&transition.state)?,
+                }
+                .resolve_with_defaults(self.defaults(false)?.as_ref());
+                // Here the effect may still be on its way.
+                let settled =
+                    |var: &String| transition.prev_state.get(var) == transition.state.get(var);
+                let all = what.state.len();
+                what.state.retain(|var, _| settled(var));
+                self.without_defaults |= what.state.len() < all;
+            }
+        }
+        self.read(&what, &transition.state);
+        for (i, step) in steps.iter_mut().enumerate() {
+            if i != at
+                && let Some(slot) = step.observe_slot()
+            {
+                *slot = None;
+            }
+        }
+        let step = &mut steps[at];
         let by_answer = match &*step {
+            Step::Http(http) if unseen => Some(BurstAction {
+                effect_optional: true,
+                ..transition.burst_action(action, &http.expect.status)
+            }),
             // The answer tells whether the action happened when it can be a success or not.
             Step::Http(http) if action.how == How::Call => {
                 let entry = transition.burst_action(action, &http.expect.status);
-                let mixed = match &http.expect.status {
-                    StatusExpect::Single(_) => false,
-                    StatusExpect::OneOf(list) => {
-                        let successes = list.one_of.iter().filter(|s| (200..300).contains(*s));
-                        !matches!(successes.count(), n if n == 0 || n == list.one_of.len())
-                    }
-                };
-                (action.effect_optional || mixed).then_some(entry)
+                (action.effect_optional || http.expect.status.leaves_it_open()).then_some(entry)
             }
             _ => None,
         };
@@ -103,7 +149,7 @@ impl<'a> Observer<'a> {
         if let Some(slot) = step.observe_slot() {
             *slot = Some(observe);
         }
-        saved_vars(&steps[action.observed + 1..], &mut self.saved);
+        saved_vars(&steps[at + 1..], &mut self.saved);
         Ok(steps)
     }
 
@@ -125,7 +171,19 @@ impl<'a> Observer<'a> {
             probes: initial.probes,
             state: initial.state,
         }));
+        self.read_at.get_or_insert_with(|| state.clone());
+        self.read(&all, state);
         Ok((!all.state.is_empty()).then_some(all))
+    }
+
+    /// Notes that `observe` reads its variables in `state`.
+    fn read(&mut self, observe: &ObserveSpec, state: &State) {
+        let read = observe
+            .state
+            .keys()
+            .filter_map(|var| state.get_key_value(var));
+        let read = read.map(|(var, value)| (var.clone(), value.clone()));
+        self.read_at.get_or_insert_default().extend(read);
     }
 
     /// Leaves in `spec` only what each observation adds to `observe_defaults`, or, when some step
@@ -259,13 +317,34 @@ impl<'a> Observer<'a> {
     }
 }
 
-/// Whether a projection takes some value from a probe, a variable or an answer.
-pub(super) fn reads_something(expr: &Value) -> bool {
-    match expr {
-        Value::Object(map) => is_projection_descriptor(map) || map.values().any(reads_something),
-        Value::Array(items) => items.iter().any(reads_something),
-        _ => false,
+/// Whether what `observe` reads can show the step of the model that led from `before` to `after`,
+/// when it was read before in the state `last`: some value changes, and is not the one read before.
+fn may_show(observe: &ObserveSpec, [last, before, after]: [&State; 3]) -> bool {
+    fn differs(read: &Value, [last, before, after]: [Option<&Value>; 3]) -> bool {
+        let changed = before != after && last != after;
+        match read {
+            Value::Object(map) if !is_projection_descriptor(map) => {
+                let whole = !map.contains_key(REST_KEY);
+                (whole && changed && reads_something(read))
+                    || map.iter().any(|(key, read)| {
+                        // The model does not know the value of a variable of the test.
+                        let known = placeholders(key).is_empty();
+                        let at = |v: Option<&'_ Value>| match v? {
+                            Value::Object(map) => map.get(key).cloned(),
+                            Value::Array(items) => items
+                                .get(key.parse::<usize>().ok()?.checked_sub(1)?)
+                                .cloned(),
+                            _ => None,
+                        };
+                        let [last, before, after] = [at(last), at(before), at(after)];
+                        !known || differs(read, [last.as_ref(), before.as_ref(), after.as_ref()])
+                    })
+            }
+            _ => changed && reads_something(read),
+        }
     }
+    let mut vars = observe.state.iter();
+    vars.any(|(var, read)| differs(read, [last.get(var), before.get(var), after.get(var)]))
 }
 
 /// Adds the names under every `save` of `steps`.

@@ -239,6 +239,13 @@ pub(super) fn synthesize_suite_uncovered(
                 opts.search_roots,
                 Some(&mut emitted_ids),
             )?;
+            if let Err(e) = compiled.spec.check_reads_state() {
+                skipped.push(SkippedSynthesis {
+                    action: uncovered.action.clone(),
+                    reason: format!("{e:#}"),
+                });
+                continue;
+            }
 
             let out_file = if let Some(out_dir) = opts.out {
                 let target_file = out_dir.join(format!("{}.yaml", compiled.spec.id));

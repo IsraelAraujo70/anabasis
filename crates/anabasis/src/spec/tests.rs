@@ -1260,3 +1260,34 @@ fn a_status_list_reads_and_writes_whole_classes() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+/// What a step read may be in a variable, and a constant is no reading.
+#[test]
+fn a_spec_has_to_read_something_after_its_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spec.yaml");
+    let load = |initial: &str, state: &str| {
+        let yaml = format!(
+            "id: x\ntitle: x\nsource: x\nformal:\n  spec: M.tla\n  probes: {{ s: {{ type: http, service: api, path: /s }} }}\n  initial: {{ state: {{ x: {initial} }} }}\nsteps:\n  - {{ type: http, name: first, service: api, method: POST, path: /a, expect: {{ status: 200 }}, save: {{ v: x }}, observe: {{ action: A{state} }} }}\n"
+        );
+        std::fs::write(&path, yaml).unwrap();
+        ReproductionSpec::load(&path).map_err(|e| format!("{e:#}"))
+    };
+    let probe = "{ from: probe.s.x }";
+    for read in [probe, "\"{{v}}\"", "{ k: \"{{v}}\" }", "[{ from: step.x }]"] {
+        load("0", &format!(", state: {{ x: {read} }}")).unwrap();
+    }
+    let keyed = ", state: { x: { \"{{v}}\": 1 } }";
+    for (initial, state) in [
+        ("0", ""),
+        (probe, ""),
+        (probe, ", state: { x: 1 }"),
+        (probe, keyed),
+    ] {
+        let error = load(initial, state).unwrap_err();
+        assert!(
+            error.contains("nothing reads the state of the service after 'first'"),
+            "{error}"
+        );
+    }
+}

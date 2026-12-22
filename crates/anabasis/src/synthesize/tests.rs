@@ -733,6 +733,48 @@ fn only_spec(report: &SynthesizeReport) -> ReproductionSpec {
     ReproductionSpec::parse_str(report.specs[0].yaml.as_ref().unwrap()).unwrap()
 }
 
+/// A read names an action only where what it reads can show it. Otherwise the request does, and its
+/// answer is no promise of the effect.
+#[test]
+fn a_call_that_ends_in_a_wait_is_named_where_it_can_be_seen() {
+    let wait = r#"
+  Approve:
+    steps:
+      - { POST: wallet/tx/approve, body: { tx: "{{param.0}}" }, expect: 202 }
+      - wait: { GET: wallet/state, expect: { status: 200, body: [{ path: "status.{{param.0}}", equals: APPROVED }] } }"#;
+    let map = wallet_map(&["OpenAndDebit"], wait);
+    let named = |map: &str| -> Vec<(String, bool)> {
+        let spec = only_spec(&synthesize_refund(map, "Approve").unwrap());
+        let observe = spec.steps[1..].iter().map(|s| s.observe());
+        observe
+            .map(|o| match o {
+                Some(crate::spec::ObserveSpec {
+                    action: Some(action),
+                    ..
+                }) => (action.clone(), true),
+                Some(o) => {
+                    let entry = o.burst[0].as_ref().unwrap();
+                    assert!(entry.effect_optional && entry.params.is_some());
+                    (entry.action.clone(), false)
+                }
+                None => ("none".to_string(), false),
+            })
+            .collect()
+    };
+    let of = |name: &str, by_action| (name.to_string(), by_action);
+    // The balance, all that is read, is the same before and after an approval.
+    assert_eq!(named(&map), [of("Approve", false), of("none", false)]);
+    let balance = "        as: int\n";
+    let status = "      status: { t1: { from: probe.wallet_state.status.t1 }, \"...\": 0 }\n";
+    let seen = map.replacen(balance, &format!("{balance}{status}"), 1);
+    assert_eq!(named(&seen), [of("none", false), of("Approve", true)]);
+    // What the request may be answered with is kept.
+    let mixed = map.replace("expect: 202", "expect: 422");
+    let spec = only_spec(&synthesize_refund(&mixed, "Approve").unwrap());
+    let entry = spec.steps[1].observe().unwrap().burst[0].clone().unwrap();
+    assert_eq!((entry.effect_optional, entry.refused), (true, Some(vec![])));
+}
+
 #[test]
 fn an_internal_action_is_never_a_request_and_is_the_only_one_that_may_go_unobserved() {
     let calls = ["OpenAndDebit", "Refund"];
@@ -798,7 +840,7 @@ fn a_call_that_may_be_refused_is_judged_by_its_answer() {
         (observe.action, observe.burst.into_iter().next().flatten())
     };
     // A 409 means that it did not happen, though the map expects one too.
-    let (action, burst) = entry("expect: [200, 409]");
+    let (action, burst) = entry("expect: [200, 409], refused: [409]");
     let burst = burst.unwrap();
     assert_eq!(
         (action, burst.happened(200), burst.happened(409)),
@@ -941,6 +983,10 @@ fn an_action_map_says_what_is_wrong_and_what_to_write() {
         (
             "calls: { A: { refused: [409], steps: [{ POST: api/a, expect: 202 }, { wait: { sql: SELECT 1, expect: [{ path: 0.a, equals: 1 }] } }] } }",
             "observed at step 2",
+        ),
+        (
+            "calls: { A: { POST: api/a, expect: [200, 409] } }",
+            "409 can mean two things",
         ),
         (
             "calls: { A: { POST: api/a, expect: 200 } }",

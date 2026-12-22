@@ -183,6 +183,85 @@ fn guide_unobserved_step() {
     wallet.expect("anabasis run specs/happy-path.yaml", 0, "conforms");
 }
 
+/// A section with a spec before, its error, and the spec after, which conforms.
+fn guide_steps(heading: &str, head: impl Fn(&str) -> String, code: i32) {
+    let [old, error, new] = &guide_blocks(heading)[..] else {
+        panic!("blocks of {heading}");
+    };
+    let wallet = Wallet::new();
+    let run = "anabasis run specs/happy-path.yaml";
+    wallet.write("specs/happy-path.yaml", &head(old));
+    wallet.expect(run, code, error);
+    if code == 3 {
+        wallet.expect("anabasis validate specs", 3, error);
+    }
+    wallet.write("specs/happy-path.yaml", &head(new));
+    wallet.expect("anabasis validate specs", 0, "");
+    wallet.expect(run, 0, "conforms");
+}
+
+fn happy_path(steps: &str) -> String {
+    let example = read("examples/python-wallet/specs/happy-path.yaml");
+    let (head, _) = example.split_once("steps:\n").unwrap();
+    format!("{head}steps:\n{steps}")
+}
+
+#[test]
+fn guide_observation_without_an_action() {
+    guide_steps(
+        "An observation without an action is not a step",
+        happy_path,
+        1,
+    );
+}
+
+#[test]
+fn guide_read_that_shows_nothing() {
+    let only_the_balance = |steps: &str| {
+        let read = |line: &&str| {
+            !["      status:", "      debits:", "      refunds:"]
+                .iter()
+                .any(|v| line.starts_with(v))
+        };
+        let spec = happy_path("");
+        let head: Vec<&str> = spec.lines().filter(read).collect();
+        format!("{}\n{steps}", head.join("\n"))
+    };
+    guide_steps(
+        "A read has to show the action it names",
+        only_the_balance,
+        2,
+    );
+}
+
+#[test]
+fn guide_answer_says_whether_it_happened() {
+    guide_steps("The answer says whether the action happened", happy_path, 3);
+}
+
+#[test]
+fn guide_all_the_parameters() {
+    let heading = "An action says all of its parameters";
+    let [old, error, new] = &guide_blocks(heading)[..] else {
+        panic!("blocks");
+    };
+    let wallet = Wallet::new();
+    wallet.write_spec(old);
+    wallet.expect("anabasis validate specs", 3, error);
+    wallet.expect("anabasis run specs/happy-path.yaml", 2, error);
+    wallet.write_spec(new);
+    wallet.expect("anabasis validate specs", 0, "");
+    wallet.expect("anabasis run specs/happy-path.yaml", 0, "conforms");
+}
+
+#[test]
+fn guide_something_is_read() {
+    let steps = &guide_blocks("An action says all of its parameters")[2];
+    let spec =
+        |formal: &str| format!("id: wallet\ntitle: Wallet\nsource: guide\n{formal}steps:\n{steps}");
+    guide_steps("A spec has to read something", spec, 3);
+}
+
 #[test]
 fn guide_hidden_without_the_list() {
     let [old, error, new] = &guide_blocks("`hidden` above 0 needs `hidden_actions`")[..] else {
@@ -229,7 +308,7 @@ fn hidden_action_is_refused(heading: &str, refused: &str, accepted: &str) {
                 "id: stock\ntitle: Stock\nsource: guide\nformal:\n  spec: Stock.tla\n  hidden: 1\n  \
                  hidden_actions: [{hidden}]\nsteps:\n  - type: http\n    name: reserve\n    \
                  service: wallet\n    method: GET\n    path: /state\n    expect: {{ status: 200 }}\n    \
-                 observe: {{ action: Reserve, state: {{ held: 1 }} }}\n"
+                 observe: {{ action: Reserve, state: {{ held: {{ from: step.held }} }} }}\n"
             ),
         );
     };
@@ -292,7 +371,12 @@ fn guide_models_the_checker_refuses() {
 
 #[test]
 fn guide_action_maps() {
-    let [old, error, new] = &guide_blocks("Action maps: calls, internal, simulated")[..] else {
+    map_is_refused("Action maps: calls, internal, simulated");
+    map_is_refused("A call that accepts a 4xx says what it means");
+}
+
+fn map_is_refused(heading: &str) {
+    let [old, error, new] = &guide_blocks(heading)[..] else {
         panic!("blocks");
     };
     let wallet = Wallet::new();

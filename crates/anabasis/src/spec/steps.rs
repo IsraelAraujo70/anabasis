@@ -250,6 +250,23 @@ pub struct StatusOneOf {
     pub one_of: Vec<u16>,
 }
 
+impl StatusExpect {
+    /// Whether only the answer can say if an action happened: a 5xx never tells, and a list may have
+    /// a success and something else.
+    pub(crate) fn leaves_it_open(&self) -> bool {
+        self.is_mixed() || (500..600).any(|s| self.accepts(s))
+    }
+
+    /// Whether it accepts a 2xx and also something else.
+    pub(crate) fn is_mixed(&self) -> bool {
+        let StatusExpect::OneOf(list) = self else {
+            return false;
+        };
+        let success = |s: &u16| (200..300).contains(s);
+        list.one_of.iter().any(success) && !list.one_of.iter().all(success)
+    }
+}
+
 /// A list of statuses as written in YAML: codes, and classes such as `4xx`.
 pub(crate) mod status_list {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};

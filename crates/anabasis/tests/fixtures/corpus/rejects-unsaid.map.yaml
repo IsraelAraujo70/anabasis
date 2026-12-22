@@ -1,0 +1,35 @@
+# A withdrawal without balance is answered 422, and the model records it. The map does not say which it is.
+id_prefix: wallet-rejects
+requires:
+  services: [wallet]
+formal:
+  spec: WalletRejects.tla
+  cfg: WalletRejects.cfg
+  probes:
+    wallet_state:
+      type: http
+      service: wallet
+      method: GET
+      path: /state
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      status:
+        t1: { from: probe.wallet_state.status.t1 }
+        t2: { from: probe.wallet_state.status.t2 }
+      debits:
+        t1: { from: probe.wallet_state.debits.t1, as: int }
+        t2: { from: probe.wallet_state.debits.t2, as: int }
+      refunds:
+        t1: { from: probe.wallet_state.refunds.t1, as: int }
+        t2: { from: probe.wallet_state.refunds.t2, as: int }
+  initial: {}
+concurrency:
+  enabled: true
+  same_action_groups: [OpenAndDebit, Refund]
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, body: { tx: "{{param.0}}" }, expect: [200, 422] }
+  Approve: { POST: wallet/tx/approve, body: { tx: "{{param.0}}" }, expect: 200 }
+  FailAndReverse: { POST: wallet/tx/fail, body: { tx: "{{param.0}}" }, expect: 200 }
+  Refund: { POST: wallet/tx/refund, body: { tx: "{{param.0}}" }, expect: 200 }

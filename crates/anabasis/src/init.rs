@@ -192,6 +192,7 @@ simulated:               # the test does it, in place of a provider, a person or
   request, a job or a webhook you can observe performs: the checker would assume it and hide a bug.
 - A refusal needs a reason in the model, or it is a bug. If the service rightly refuses for a reason
   the model does not have, add it to the model.
+- `refused: [409]` on a call whose `expect` has a 2xx and a 4xx: the statuses that mean it did not happen.
 - `effect_optional: true` on a call whose 2xx may come without the effect (an idempotent replay, a 202).
 - `try_forbidden: false` on a call the model forbids only to stay small.
 
@@ -201,7 +202,12 @@ simulated:               # the test does it, in place of a provider, a person or
   `observe: {{ action: Pay, params: [o1] }}`.
 - `formal.hidden` is `0`: every step of the model has to be observed. To allow an internal one, set
   `hidden: N` and name it in `formal.hidden_actions`.
-- An `http_concurrent` step names the action of each request in `observe.burst`, `null` for a read.
+- An observation without an action (`observe: {{}}`) says that nothing happened in that step. If the
+  state changed, name the action. Give all its `params`; when only the service knows one, read it:
+  `params: [{{ from: probe.race.winner }}]`.
+- A step that only reads may name an action only if a value it reads in `observe.state` shows it.
+- An `http_concurrent` step names the action of each request in `observe.burst`, `null` for a read. So
+  does an `http` step whose `expect` accepts a success and a refusal: `burst: [{{ action: Pay, params: [o1] }}]`.
 
 ## Reading a result
 

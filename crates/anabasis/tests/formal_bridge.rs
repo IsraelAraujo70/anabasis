@@ -82,7 +82,8 @@ fn project(
     step_name: Option<&str>,
 ) -> ProjectedObservation {
     let obs: ObserveSpec = serde_yaml::from_str(yaml).expect("parse ObserveSpec");
-    project_observation(
+    // The values written here stand for what was read.
+    let observed = project_observation(
         &obs,
         &ProjectionContext {
             step_output,
@@ -92,7 +93,11 @@ fn project(
             step_name,
         },
     )
-    .expect("project observation")
+    .expect("project observation");
+    ProjectedObservation {
+        read: None,
+        ..observed
+    }
 }
 
 #[test]
@@ -342,6 +347,38 @@ fn a_read_may_find_an_internal_action_already_done() {
     let again = check(Service, APPROVED, &["Approve"]);
     assert_eq!(again.status, FormalStatus::Mismatch);
 
+    // The same when the read is written as a burst of one.
+    let burst = APPROVED.replace(
+        "action: Approve, params: [t1],",
+        "burst: [{ action: Approve, params: [t1] }],",
+    );
+    assert_ne!(burst, APPROVED);
+    let mut read = project(
+        &burst,
+        None,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        Some(3),
+        None,
+    );
+    read.burst[0].as_mut().unwrap().happened = Some(true);
+    read.actors = vec![Reader];
+    let observe = |yaml, actor| ProjectedObservation {
+        actors: vec![actor],
+        ..project(yaml, None, &BTreeMap::new(), &BTreeMap::new(), None, None)
+    };
+    let trace = [
+        observe(WALLET_INIT, Reader),
+        observe(OPENED_AND_APPROVED, Service),
+        read,
+    ];
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    (formal.hidden, formal.hidden_actions) = (Some(2), vec!["Approve".to_string()]);
+    let report =
+        check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap();
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(report.covered_actions, ["Approve", "OpenAndDebit"]);
+
     // It has to have happened: nothing approved `t1` here, nor `t2` above.
     let never =
         r#"{ action: Approve, params: [t1], state: { status: { t1: "PROCESSING", "...": 0 } } }"#;
@@ -409,11 +446,7 @@ Next == Lock \/ Expire"#;
     let free = r#"state: { v: free }"#;
     let locked = r#"{ action: Lock, state: { v: free } }"#;
     // Nothing changed for whoever looks, whether the service was asked or only read.
-    for (by, hidden) in [
-        (Service, &["Expire"][..]),
-        (Reader, &["Expire"]),
-        (Reader, &["Lock", "Expire"]),
-    ] {
+    for (by, hidden) in [(Service, &["Expire"][..]), (Reader, &["Lock", "Expire"])] {
         let report = check_small(lock, hidden, &[(Reader, free), (by, locked)]);
         assert_eq!(
             report.status,
@@ -426,6 +459,13 @@ Next == Lock \/ Expire"#;
             "{by:?} {hidden:?}: {report:?}"
         );
         assert!(report.inferred_actions.contains(&"Lock".to_string()));
+    }
+    // A read that names it says that it saw it. The service may be right, so it is not accused.
+    let report = check_small(lock, &["Expire"], &[(Reader, free), (Reader, locked)]);
+    assert_eq!(report.status, FormalStatus::TraceError);
+    assert_eq!(report.verdict_effect, VerdictEffect::Inconclusive);
+    for way_out in ["observe.state a value that Lock changes", "hidden_actions"] {
+        assert!(report.message.contains(way_out), "{}", report.message);
     }
     // Without `Expire` on the list it is a bug, and the hint names it though it comes after.
     let report = check_small(lock, &[], &[(Reader, free), (Service, locked)]);
@@ -471,6 +511,446 @@ Next == Lock \/ Expire \/ Approve"#;
     };
     assert!(run("free").is_empty());
     assert_eq!(run("held"), ["Lock"]);
+}
+
+#[test]
+fn an_observation_without_an_action_is_no_step() {
+    let opened = r#"{ action: OpenAndDebit, params: [t1], state: { available: 3 } }"#;
+    let state = |s: &str| format!("state: {{ status: {{ t1: {s}, \"...\": 0 }} }}");
+    let check = |hidden: &[&str], then: &str| {
+        check_wallet(hidden.len() as u32, hidden, &[WALLET_INIT, opened, then])
+    };
+    // Nothing happened, and nothing is assumed: the refund of the next step has no approval.
+    let still = check(&[], &state("PROCESSING"));
+    assert_eq!(still.status, FormalStatus::Conforms, "{}", still.message);
+    assert!(still.behavior.last().unwrap().stutter);
+    let refund = r#"{ action: Refund, params: [t1] }"#;
+    for quiet in ["state: { available: 3 }", "state: {}"] {
+        let trace = [WALLET_INIT, opened, quiet, refund];
+        assert_eq!(
+            check_wallet(0, &[], &trace).status,
+            FormalStatus::Mismatch,
+            "{quiet}"
+        );
+    }
+
+    // Something did happen: the message names it, and what to do.
+    let report = check(&[], &state("APPROVED"));
+    assert_eq!(report.status, FormalStatus::Mismatch);
+    for part in [
+        "Approve(t1) would explain them",
+        "observe.action",
+        "hidden_actions",
+    ] {
+        assert!(report.message.contains(part), "{}", report.message);
+    }
+    // Two steps away, the hint has both.
+    let report = check(&[], &state("REFUNDED"));
+    let hints = report.diagnostics.unwrap().hints.join("\n");
+    assert!(hints.contains("if Approve(t1), Refund(t1) had"), "{hints}");
+
+    // A listed action explains it, as an inferred step, which is not coverage.
+    let report = check(&["Approve"], &state("APPROVED"));
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(report.covered_actions, ["OpenAndDebit"]);
+    assert_eq!(report.inferred_actions, ["Approve"]);
+
+    // With `stutter: false` something has to have happened.
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    formal.stutter = Some(false);
+    (formal.hidden, formal.hidden_actions) = (Some(1), vec!["Approve".to_string()]);
+    let status = |last: &str| {
+        let (none, vars) = (BTreeMap::new(), BTreeMap::new());
+        let read = |yaml| project(yaml, None, &none, &vars, None, None);
+        let trace = [read(WALLET_INIT), read(opened), read(last)];
+        let roots = [fixtures_root()];
+        check_formal_trace(&formal, &wallet_defaults(), &roots, &trace)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(&state("APPROVED")), FormalStatus::Conforms);
+    assert_eq!(status(&state("PROCESSING")), FormalStatus::Mismatch);
+}
+
+#[test]
+fn a_read_has_to_show_an_action_that_is_not_internal() {
+    use Actor::{Reader, Service};
+    let quiet = r#"{ action: Approve, params: [t1], state: { available: 3 } }"#;
+    let opened = r#"{ action: OpenAndDebit, params: [t1], state: { available: 3 } }"#;
+    let check = |hidden: &[&str], last| {
+        let trace = [(Reader, WALLET_INIT), (Service, opened), (Reader, last)];
+        check_wallet_by(1, hidden, &trace)
+    };
+    for unseen in [quiet, r#"{ action: Approve, params: [t1] }"#] {
+        let report = check(&["Refund"], unseen);
+        assert_eq!(report.status, FormalStatus::TraceError, "{unseen}");
+        assert!(
+            report.message.contains("names Approve(t1)"),
+            "{}",
+            report.message
+        );
+        assert_eq!(report.diagnostics.unwrap().step_index, Some(3));
+        assert_eq!(check(&["Approve"], unseen).status, FormalStatus::Conforms);
+    }
+    // A value read for the first time shows it too, and so does one that changed.
+    let seen = check(&["Refund"], APPROVED);
+    assert_eq!(seen.status, FormalStatus::Conforms, "{}", seen.message);
+    assert_eq!(seen.covered_actions, ["Approve", "OpenAndDebit"]);
+    // The answer to a request says it.
+    let trace = [(Reader, WALLET_INIT), (Service, opened), (Service, quiet)];
+    let asked = check_wallet_by(0, &[], &trace);
+    assert_eq!(asked.covered_actions, ["Approve", "OpenAndDebit"]);
+}
+
+#[test]
+fn an_answer_that_does_not_tell_covers_only_what_is_seen() {
+    let seen = r#"{ available: 1, status: { t1: "PROCESSING", t2: "PROCESSING" } }"#;
+    let report = open_both([None, Some(true)], &[], seen);
+    assert_eq!(report.covered_actions, ["OpenAndDebit"]);
+    // A 500, and then a refund that needs the approval it may have been.
+    let trace = [
+        WALLET_INIT,
+        r#"{ action: OpenAndDebit, params: [t1], state: { available: 3 } }"#,
+        "{ burst: [{ action: Approve, params: [t1] }], state: { available: 3 } }",
+        r#"{ action: Refund, params: [t1] }"#,
+    ];
+    let report = check_wallet(0, &[], &trace);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(report.covered_actions, ["OpenAndDebit", "Refund"]);
+    assert_eq!(report.inferred_actions, ["Approve"]);
+
+    // Next to it, one that was refused says nothing for it, whatever the parameters.
+    let observe = |yaml: &str| project(yaml, None, &BTreeMap::new(), &BTreeMap::new(), None, None);
+    for refused in ["t1", "t2"] {
+        let mut both = observe(&format!(
+            "{{ burst: [{{ action: Approve, params: [{refused}] }}, {{ action: Approve, params: [t1] }}], state: {{ available: 3 }} }}"
+        ));
+        both.burst[0].as_mut().unwrap().happened = Some(false);
+        let trace = [
+            observe(trace[0]),
+            observe(trace[1]),
+            both,
+            observe(trace[3]),
+        ];
+        let formal = wallet_formal_spec(FormalMode::Strict);
+        let report =
+            check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap();
+        assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+        assert_eq!(report.inferred_actions, ["Approve"], "{refused}");
+    }
+}
+
+/// Of two approvals that nobody saw, each read finds its own.
+#[test]
+fn a_read_finds_the_step_with_its_parameters() {
+    use Actor::{Reader, Service};
+    let open = |tx| {
+        format!(
+            "{{ action: OpenAndDebit, params: [{tx}], state: {{ status: {{ {tx}: PROCESSING, \"...\": 0 }} }} }}"
+        )
+    };
+    let approved = |tx| {
+        format!(
+            "{{ action: Approve, params: [{tx}], state: {{ status: {{ {tx}: APPROVED, \"...\": 0 }} }} }}"
+        )
+    };
+    for tx in ["t1", "t2"] {
+        let trace = [
+            (Reader, WALLET_INIT.to_string()),
+            (Service, open("t1")),
+            (Service, open("t2")),
+            (
+                Reader,
+                "state: { status: { t1: APPROVED, t2: APPROVED } }".to_string(),
+            ),
+            (Reader, approved(tx)),
+        ];
+        let trace: Vec<_> = trace.iter().map(|(by, o)| (*by, o.as_str())).collect();
+        let report = check_wallet_by(2, &["Approve"], &trace);
+        assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+        let mut seen = report
+            .behavior
+            .iter()
+            .filter(|s| s.observation_index == Some(5));
+        let label = seen.find_map(|s| s.action_label.clone());
+        assert_eq!(label, Some(format!("Approve({tx})")));
+    }
+}
+
+/// A constant of the spec shows nothing. A variable that a step saved was read.
+#[test]
+fn only_what_was_read_shows_an_action() {
+    use Actor::{Reader, Service};
+    let vars = [("seen", "APPROVED"), ("tx", "t1")];
+    let vars = BTreeMap::from(vars.map(|(name, value)| (name.to_string(), value.to_string())));
+    let probes = BTreeMap::from([("w".to_string(), json!({ "t1": "APPROVED", "available": 3 }))]);
+    let check = |state: &str| {
+        let read = |actor, yaml: &str| {
+            let observe: ObserveSpec = serde_yaml::from_str(yaml).unwrap();
+            let context = ProjectionContext {
+                step_output: None,
+                probe_outputs: &probes,
+                vars: &vars,
+                step_index: None,
+                step_name: None,
+            };
+            let observed = project_observation(&observe, &context).unwrap();
+            ProjectedObservation {
+                actors: vec![actor],
+                ..observed
+            }
+        };
+        let approved = format!("{{ action: Approve, params: [t1], state: {state} }}");
+        let trace = [
+            read(Reader, WALLET_INIT),
+            read(Service, OPENED),
+            read(Reader, &approved),
+        ];
+        let formal = wallet_formal_spec(FormalMode::Strict);
+        let roots = [fixtures_root()];
+        let report = check_formal_trace(&formal, &wallet_defaults(), &roots, &trace).unwrap();
+        (
+            report.status,
+            report.covered_actions.contains(&"Approve".to_string()),
+        )
+    };
+    let seen = (FormalStatus::Conforms, true);
+    assert_eq!(
+        check(r#"{ status: { t1: { from: probe.w.t1 }, "...": 0 } }"#),
+        seen
+    );
+    assert_eq!(check(r#"{ status: { t1: "{{seen}}", "...": 0 } }"#), seen);
+    let mixed = r#"{ available: { from: probe.w.available }, status: { t1: APPROVED, "...": 0 } }"#;
+    let keyed = r#"{ status: { "{{tx}}": APPROVED, "...": 0 } }"#;
+    for written in [r#"{ status: { t1: APPROVED, "...": 0 } }"#, mixed, keyed] {
+        assert_eq!(check(written).0, FormalStatus::TraceError, "{written}");
+    }
+}
+
+#[test]
+fn an_observation_says_every_parameter_of_its_action() {
+    let model = "Init == v = 0\nSet(a, b) == v = 0 /\\ v' = a * 10 + b\nReset == v' = 0\nNext == Reset \\/ \\E a \\in 1..2, b \\in 1..2 : Set(a, b)";
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    let dir = small_model(model, &mut formal, &[]);
+    let roots = [dir.path().to_path_buf()];
+    let validate = |observe: &str| {
+        let yaml = format!(
+            "id: x\ntitle: x\nsource: x\nformal: {{ spec: Small.tla, probes: {{ s: {{ type: http, service: api, path: /s }} }} }}\nsteps:\n  - {{ type: http, name: first, service: api, method: POST, path: /a, expect: {{ status: 200 }}, observe: {observe} }}\n"
+        );
+        let spec = anabasis::spec::ReproductionSpec::parse_str(&yaml).unwrap();
+        let checked = anabasis::formal::validate_spec_model(&spec, &wallet_defaults(), &roots);
+        checked.unwrap().map_err(|e| e.message)
+    };
+    for good in [
+        "{ action: Set, params: [1, 2] }",
+        "{ action: Set, params: { a: 1, b: 2 } }",
+        "{ action: Set, params: [{ from: probe.s.a }, 2] }",
+        "{ action: Set, params: { a: { from: probe.s.a }, b: 2 } }",
+        "{ action: Set, params: { from: probe.s.both } }",
+        "{ action: Reset }",
+        "{ burst: [{ action: Set, params: [1, { from: probe.s.b }] }] }",
+        "{ burst: [null] , state: { v: { from: probe.s.v } } }",
+    ] {
+        validate(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+    for (bad, why) in [
+        ("{ action: Set }", "(a, b), and this gives none"),
+        ("{ action: Set, params: [1] }", "(a, b), and this gives 1"),
+        ("{ action: Set, params: { b: 2 } }", "this leaves out a"),
+        ("{ burst: [{ action: Set }] }", "request 1: Set has"),
+        ("{ action: Set, params: [1, 3] }", "no step of Set"),
+        (
+            "{ action: Set, params: { a: 1, b: 2, c: 3 } }",
+            "\"c\" is not a parameter",
+        ),
+        ("{ action: Reset, params: [1] }", "has no parameters"),
+        ("{ action: Sett }", "\"Sett\" is not an action"),
+    ] {
+        let error = validate(bad).unwrap_err();
+        assert!(
+            error.starts_with("step 'first'") && error.contains(why),
+            "{bad}: {error}"
+        );
+    }
+    let error = validate("{ action: Set }").unwrap_err();
+    assert!(error.contains("params: [<a>, <b>]"), "{error}");
+    assert!(
+        error.contains("params: [{ from: probe.<name>.<path> }]"),
+        "{error}"
+    );
+
+    // What a probe gives is what the checker gets, in an action and in a burst.
+    let winner = BTreeMap::from([("s".to_string(), serde_json::json!({ "a": 2, "v": 21 }))]);
+    let run = |observe: &str| {
+        let observed = project(observe, None, &winner, &BTreeMap::new(), Some(1), None);
+        check_formal_trace(&formal, &wallet_defaults(), &roots, &[observed])
+    };
+    for (params, status) in [
+        ("[{ from: probe.s.a }, 1]", FormalStatus::Conforms),
+        ("[1, { from: probe.s.a }]", FormalStatus::Mismatch),
+    ] {
+        for observe in [
+            format!("{{ action: Set, params: {params}, state: {{ v: {{ from: probe.s.v }} }} }}"),
+            format!(
+                "{{ burst: [{{ action: Set, params: {params} }}], state: {{ v: {{ from: probe.s.v }} }} }}"
+            ),
+        ] {
+            assert_eq!(run(&observe).unwrap().status, status, "{observe}");
+        }
+    }
+    // A run refuses what `validate` was not asked about.
+    let error = run("{ action: Set, state: { v: 21 } }").unwrap_err();
+    assert_eq!(error.kind, FormalLoadErrorKind::ObservedParams);
+}
+
+/// What the consumer of a queue finished is read later, whatever else is on the list.
+#[test]
+fn a_longer_list_does_not_undo_what_already_happened() {
+    use Actor::{Reader, Service};
+    let job = r#"Init == v = [pc |-> "idle", done |-> FALSE, manual |-> 0]
+Webhook == v.pc = "idle" /\ v' = [v EXCEPT !.pc = "run"]
+Finish == v.pc = "run" /\ v' = [v EXCEPT !.pc = "end", !.done = TRUE]
+Manual == v.manual = 0 /\ v' = [v EXCEPT !.manual = 1, !.done = TRUE]
+Next == Webhook \/ Finish \/ Manual"#;
+    let done = |action: &str| {
+        format!("{{ action: {action}, state: {{ v: {{ done: true, \"...\": 0 }} }} }}")
+    };
+    let (webhook, finish, manual) = (done("Webhook"), done("Finish"), done("Manual"));
+    for hidden in [&["Finish"][..], &["Finish", "Manual"]] {
+        let trace = [
+            (Service, &*webhook),
+            (Reader, &*finish),
+            (Service, &*manual),
+        ];
+        let report = check_small(job, hidden, &trace);
+        assert_eq!(
+            report.status,
+            FormalStatus::Conforms,
+            "{hidden:?}: {}",
+            report.message
+        );
+    }
+    // It happened once, so two reads cannot each have seen one.
+    let twice = [(Service, &*webhook), (Reader, &*finish), (Reader, &*finish)];
+    let report = check_small(job, &["Finish"], &twice);
+    assert_eq!(report.status, FormalStatus::Mismatch);
+}
+
+/// More names in `hidden_actions`, or a larger `hidden`, only add ways to explain a trace.
+#[test]
+fn a_longer_list_never_makes_a_trace_fail() {
+    use Actor::{Reader, Service};
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n) as usize
+    };
+    let actions = ["A", "B", "C"];
+    let (mut conforming, mut earlier) = (0, 0);
+    for case in 0..300 {
+        // Each action takes one of the steps of a job, or uses something that is there once. Some
+        // raise a flag, one takes it down, and only the flag is read.
+        let steps: Vec<[usize; 5]> = (0..3)
+            .map(|_| match below(4) {
+                0 => [0, 0, 1, 2, below(2)],
+                1 => [0, 1, 2, 2, 1],
+                2 => [1, 0, 1, 2, 1],
+                _ => [2, 1, 0, 1, below(2)],
+            })
+            .collect();
+        let definition = |(name, step): (&&str, &[usize; 5])| {
+            let [var, when, then, other, value] = step;
+            let sets = if *value == 1 {
+                format!(", ![{}] = 1", other + 1)
+            } else {
+                String::new()
+            };
+            let var = var + 1;
+            format!("{name} == v[{var}] = {when} /\\ v' = [v EXCEPT ![{var}] = {then}{sets}]")
+        };
+        let definitions: Vec<String> = actions.iter().zip(&steps).map(definition).collect();
+        let model = format!(
+            "Init == v = <<0, 0, 0>>\n{}\nNext == A \\/ B \\/ C",
+            definitions.join("\n")
+        );
+        // A walk of the model. The service does some of it unobserved, maybe before the observation of
+        // the step before, and a read names it later.
+        let mut walk: Vec<(usize, usize, bool)> = Vec::new();
+        let mut at = [0; 3];
+        for _ in 0..6 {
+            let can: Vec<usize> = (0..3).filter(|&a| at[steps[a][0]] == steps[a][1]).collect();
+            if can.is_empty() {
+                break;
+            }
+            let action = can[below(can.len() as u64)];
+            let [var, _, then, other, value] = steps[action];
+            at[var] = then;
+            at[other] = at[other].max(value);
+            walk.push((action, at[2], below(3) == 0));
+        }
+        let mut trace: Vec<(Actor, String)> = Vec::new();
+        let mut unseen: Vec<usize> = Vec::new();
+        for (i, &(action, _, hidden)) in walk.iter().enumerate() {
+            if hidden {
+                unseen.push(action);
+            }
+            let after = walk[i + 1..].iter().take_while(|w| w.2).count();
+            let flag = walk[i + below(after as u64 + 1)].1;
+            let state = match below(4) {
+                0 => "state: { v: { \"...\": 0 } }".to_string(),
+                _ => format!("state: {{ v: {{ \"3\": {flag}, \"...\": 0 }} }}"),
+            };
+            let named = |a: usize| format!("{{ action: {}, {state} }}", actions[a]);
+            if !hidden {
+                trace.push((Service, named(action)));
+            } else if below(3) == 0 {
+                trace.push((Reader, format!("{{ {state} }}")));
+            }
+            if !unseen.is_empty() && below(2) == 0 {
+                trace.push((Reader, named(unseen.remove(0))));
+            }
+        }
+        if trace.is_empty() {
+            continue;
+        }
+        let mut formal = wallet_formal_spec(FormalMode::Strict);
+        let dir = small_model(&model, &mut formal, &[]);
+        let roots = [dir.path().to_path_buf()];
+        let (none, vars) = (BTreeMap::new(), BTreeMap::new());
+        let steps = trace.iter().enumerate();
+        let observed: Vec<_> = steps
+            .map(|(i, (actor, yaml))| ProjectedObservation {
+                actors: vec![*actor],
+                ..project(yaml, None, &none, &vars, Some(i + 1), None)
+            })
+            .collect();
+        let mut conforms: Vec<(u32, usize, bool)> = Vec::new();
+        for hidden in 0..4 {
+            for list in 1..8 {
+                let names = (0..3).filter(|a| list & (1 << a) != 0);
+                formal.hidden = Some(hidden);
+                formal.hidden_actions = names.map(|a| actions[a].to_string()).collect();
+                let report =
+                    check_formal_trace(&formal, &wallet_defaults(), &roots, &observed).unwrap();
+                let ok = report.status == FormalStatus::Conforms;
+                conforms.push((hidden, list, ok));
+            }
+        }
+        for &(h, l, ok) in &conforms {
+            for &(more, longer, still) in &conforms {
+                assert!(
+                    !ok || still || more < h || l & !longer != 0,
+                    "case {case}: conforms with hidden {h} and list {l:03b}, not with {more} and {longer:03b}\n{model}\n{trace:#?}"
+                );
+            }
+        }
+        conforming += usize::from(conforms.iter().any(|c| c.2));
+        earlier += usize::from(conforms.iter().any(|c| c.2) && conforms.iter().any(|c| !c.2));
+    }
+    // (the cases say something: many conform, and many only with a longer list)
+    assert!(conforming > 20 && earlier > 10, "{conforming} {earlier}");
 }
 
 /// `Pay` was refused in each trace, by a service that says nothing about why.
@@ -632,28 +1112,30 @@ fn a_change_where_nothing_was_read_shows_nothing() {
     use Actor::Reader;
     let model = "Init == v = [i \\in 1..2 |-> 0]\nSecond == v[2] = 0 /\\ v' = [v EXCEPT ![2] = 1]\nNext == Second";
     let start = "state: { v: [0, 0] }";
-    let covered = |state: &str| {
+    let check = |hidden: &[&str], state: &str| {
         let second = format!("{{ action: Second, state: {{ v: {state} }} }}");
-        let report = check_small(model, &[], &[(Reader, start), (Reader, &second)]);
-        assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
-        report.covered_actions.len()
+        let report = check_small(model, hidden, &[(Reader, start), (Reader, &second)]);
+        (report.status, report.covered_actions.len())
     };
-    assert_eq!(covered(r#"{ "1": 0, "...": 0 }"#), 0);
-    assert_eq!(covered(r#"{ "2": 1, "...": 0 }"#), 1);
-    assert_eq!(covered("[0, 1]"), 1);
+    let elsewhere = r#"{ "1": 0, "...": 0 }"#;
+    assert_eq!(check(&["Second"], elsewhere), (FormalStatus::Conforms, 0));
+    assert_eq!(check(&[], elsewhere).0, FormalStatus::TraceError);
+    for shown in [r#"{ "2": 1, "...": 0 }"#, "[0, 1]"] {
+        assert_eq!(check(&[], shown), (FormalStatus::Conforms, 1), "{shown}");
+    }
 }
 
 #[test]
 fn an_action_counts_only_when_the_service_was_seen_to_do_it() {
     use Actor::{Reader, Service, Test};
-    let approve = |by, state| {
+    let approve = |by, hidden: &[&str], state| {
         let approved = format!("{{ action: Approve, params: [t1], state: {state} }}");
         let trace = [
             (Reader, WALLET_INIT),
             (Service, OPENED),
             (by, approved.as_str()),
         ];
-        let report = check_wallet_by(0, &[], &trace);
+        let report = check_wallet_by(hidden.len() as u32, hidden, &trace);
         assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
         report
     };
@@ -662,18 +1144,18 @@ fn an_action_counts_only_when_the_service_was_seen_to_do_it() {
     let blind = "{ available: 3 }";
 
     for (by, state) in [(Service, seen), (Service, blind), (Reader, seen)] {
-        let report = approve(by, state);
+        let report = approve(by, &[], state);
         assert_eq!(
             report.covered_actions,
             ["Approve", "OpenAndDebit"],
             "{by:?} {state}"
         );
     }
-    let report = approve(Reader, blind);
+    let report = approve(Reader, &["Approve"], blind);
     assert_eq!(report.covered_actions, ["OpenAndDebit"]);
     assert_eq!(report.inferred_actions, ["Approve"]);
 
-    let report = approve(Test, seen);
+    let report = approve(Test, &[], seen);
     assert_eq!(report.covered_actions, ["OpenAndDebit"]);
     assert_eq!(report.simulated_actions, ["Approve"]);
     let run = SuiteFormalRun {
@@ -778,7 +1260,9 @@ fn a_burst_needs_no_state_or_initial_observation() {
     let report = check_wallet(0, &[], &[open_t1, approve]);
     assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
     assert_eq!(report.observations, 2);
-    assert_eq!(report.covered_actions, ["Approve", "OpenAndDebit"]);
+    // No answer and no value says that it did, though the approval needs it.
+    assert_eq!(report.covered_actions, ["Approve"]);
+    assert_eq!(report.inferred_actions, ["OpenAndDebit"]);
 
     // An action that happened has to show, first observation or not; one that was refused does
     // not, whatever `stutter` says.
@@ -1573,12 +2057,14 @@ state: { available: 5, status: { t1: "APPROVED", "...": 0 } }"#,
         .enumerate()
         .map(|(i, step)| ProjectedObservation {
             action: step.action.clone(),
-            params: None,
+            // Every action of these is on t1.
+            params: step.action.as_ref().map(|_| json!(["t1"])),
             burst: Vec::new(),
             state: step.state.clone(),
             step_index: (i > 0).then_some(i),
             step_name: step.action.clone(),
             actors: Vec::new(),
+            read: None,
         })
         .collect();
     let rechecked = check_formal_trace(
@@ -1798,6 +2284,7 @@ state:
     let obs_approved = project(
         r#"
 action: ConsumeDelivery
+params: ["{{order}}"]
 state:
   available:
     from: probe.stock.0.available
@@ -1861,6 +2348,7 @@ state:
     let obs_illegal = project(
         r#"
 action: ConsumeDelivery
+params: ["{{order}}"]
 state:
   available: 5
   status:
@@ -2035,6 +2523,7 @@ state:
     let obs_bind = project(
         r#"
 action: BindWrite
+params: [a]
 state:
   status: { from: step.status }
   boundTo:
@@ -2057,6 +2546,7 @@ state:
     let obs_upload = project(
         r#"
 action: UploadWrite
+params: [a, COVER]
 state:
   status: "IN_PROGRESS"
   uploads:
@@ -2166,6 +2656,7 @@ state:
     let obs_bind_b = project(
         r#"
 action: BindWrite
+params: [b]
 state:
   status: { from: step.status }
   boundTo:
@@ -2242,4 +2733,89 @@ fn a_trace_that_only_a_forbidden_step_explains_violates_the_property() {
     let burst = "{ burst: [{ action: Jump }, { action: Inc }, { action: Inc }], state: { n: 2 } }";
     let report = check(&[start, burst, "{ action: Inc, state: { n: 3 } }"]);
     assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+}
+
+/// A read that names an action, among what makes it hard to tell whether it was seen.
+#[test]
+fn what_a_read_shows_is_told_place_by_place() {
+    use Actor::{Reader, Service};
+    // `Tick` is internal, and changes another place of what is read.
+    let model = r#"Init == v = <<[st |-> "open", n |-> 0], [st |-> "open", n |-> 0]>>
+Approve == v[1].st = "open" /\ v' = [v EXCEPT ![1].st = "approved"]
+Tick == v[2].n = 0 /\ v' = [v EXCEPT ![2].n = 1]
+Reopen == v[1].st = "approved" /\ v' = [v EXCEPT ![1].st = "open"]
+Next == Approve \/ Tick \/ Reopen"#;
+    let place = |st: &str, n: u8| match st {
+        "" => format!("{{ n: {n}, \"...\": 0 }}"),
+        st => format!("{{ st: {st}, n: {n} }}"),
+    };
+    let state = |a: String, b: String| format!("state: {{ v: [{a}, {b}] }}");
+    let check = |trace: &[(Actor, String)]| {
+        let trace: Vec<_> = trace.iter().map(|(by, o)| (*by, o.as_str())).collect();
+        check_small(model, &["Tick", "Reopen"], &trace)
+    };
+    let approve = |state: String| format!("{{ action: Approve, {state} }}");
+    let start = (Reader, state(place("open", 0), place("open", 0)));
+    // Only the tick was read: what changed next to it was not.
+    let blind = approve(state(place("", 0), place("", 1)));
+    let report = check(&[start.clone(), (Reader, blind)]);
+    assert_eq!(
+        report.status,
+        FormalStatus::TraceError,
+        "{}",
+        report.message
+    );
+    let seen = approve(state(place("approved", 0), place("", 1)));
+    let report = check(&[start.clone(), (Reader, seen.clone())]);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    // It is the same as before, though the observation before says more.
+    let again =
+        approve(r#"state: { v: { "1": { st: approved, "...": 0 }, "...": 0 } }"#.to_string());
+    let before = (Reader, state(place("approved", 0), place("open", 1)));
+    let report = check(&[start, (Service, seen), before, (Reader, again)]);
+    assert_eq!(
+        report.status,
+        FormalStatus::TraceError,
+        "{}",
+        report.message
+    );
+
+    // A listed action that a read found late does not hide what the next one shows.
+    let refunded =
+        r#"{ action: Refund, params: [t1], state: { status: { t1: "REFUNDED", "...": 0 } } }"#;
+    let trace = [
+        (Reader, WALLET_INIT),
+        (Service, OPENED_AND_APPROVED),
+        (Reader, APPROVED),
+        (Reader, refunded),
+    ];
+    let report = check_wallet_by(1, &["Approve"], &trace);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(
+        report.covered_actions,
+        ["Approve", "OpenAndDebit", "Refund"]
+    );
+
+    // Next to a request, a read shows an action only by what the action left.
+    let observe = |yaml: &str, actors: &[Actor]| ProjectedObservation {
+        actors: actors.to_vec(),
+        ..project(yaml, None, &BTreeMap::new(), &BTreeMap::new(), None, None)
+    };
+    let burst = "burst: [{ action: Approve, params: [t1] }, { action: Refund, params: [t1] }]";
+    let refunded = r#"state: { status: { t1: "REFUNDED", "...": 0 } }"#;
+    let mut both = observe(&format!("{{ {burst}, {refunded} }}"), &[Reader, Service]);
+    for entry in both.burst.iter_mut().flatten() {
+        entry.happened = Some(true);
+    }
+    let start = [observe(WALLET_INIT, &[Reader]), observe(OPENED, &[Service])];
+    let trace = [&start[..], &[both]].concat();
+    let formal = wallet_formal_spec(FormalMode::Strict);
+    let report =
+        check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap();
+    assert_eq!(
+        report.status,
+        FormalStatus::TraceError,
+        "{}",
+        report.message
+    );
 }

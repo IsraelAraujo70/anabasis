@@ -42,8 +42,9 @@ const fn row(bug: WalletMode, cmd: Cmd, exit: i32, expect: &'static str) -> Row 
 use Cmd::{Explore, ExploreIdempotent, ExploreMap, Run};
 use WalletMode::{
     AcksWithoutEffect, ApproveRevivesFailed, ApprovesByItself, Clean, DoubleDebitRace,
-    DoubleRefundRace, FailsByItself, IdempotentReplay, LostUpdate, RefundCrashes,
-    RefundWithoutApproval, RefusedOpenTakesEffect, RefusedRefundTakesEffect, RefusesApproval,
+    DoubleRefundRace, FailsByItself, IdempotentReplay, LostUpdate, RecordsRejections,
+    RefundCrashes, RefundWithoutApproval, RefusedOpenTakesEffect, RefusedRefundTakesEffect,
+    RefusesApproval, RejectedOpenDebits,
 };
 
 const CORPUS: &[Row] = &[
@@ -54,6 +55,9 @@ const CORPUS: &[Row] = &[
     row(Clean, Run("concurrent-open-same"), 0, "conforms"),
     row(Clean, Run("concurrent-open-two-refusable"), 0, "conforms"),
     row(Clean, Run("refund-before-approval-tied"), 0, "conforms"),
+    row(Clean, Run("refund-behind-a-request"), 0, "conforms"),
+    row(Clean, Run("approval-seen-by-a-read"), 0, "conforms"),
+    row(Clean, Run("approval-of-the-other"), 0, "conforms"),
     row(Clean, Explore, 0, "0"),
     row(Clean, ExploreIdempotent, 0, "0"),
     row(IdempotentReplay, ExploreIdempotent, 0, "0"),
@@ -85,6 +89,60 @@ const CORPUS: &[Row] = &[
         1,
         "mismatch",
     ),
+    // The approval nobody gave, where a spec could make it pass. An observation without an action is
+    // no step, a read has to show the action it names, the answer to a request decides, and an
+    // action says its parameters. Where the spec says too little, there is no verdict on the service.
+    row(
+        RefundWithoutApproval,
+        Run("refund-behind-a-request"),
+        1,
+        "mismatch",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("approval-named-by-a-read"),
+        2,
+        "trace-error",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("approval-next-to-another-change"),
+        2,
+        "trace-error",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("approval-named-by-one-of-two-reads"),
+        2,
+        "trace-error",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("approval-written-in-the-spec"),
+        2,
+        "trace-error",
+    ),
+    row(
+        RefusesApproval,
+        Run("approval-seen-by-a-read"),
+        1,
+        "mismatch",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("approval-whatever-the-answer"),
+        3,
+        "",
+    ),
+    row(RefundWithoutApproval, Run("approval-of-any"), 2, "error"),
+    row(
+        RefundWithoutApproval,
+        Run("approval-of-the-other"),
+        1,
+        "mismatch",
+    ),
+    row(AcksWithoutEffect, Run("reads-nothing"), 3, ""),
+    row(AcksWithoutEffect, Run("reads-only-at-the-start"), 3, ""),
     row(LostUpdate, Run("concurrent-open-two"), 1, "mismatch"),
     row(DoubleDebitRace, Run("concurrent-open-same"), 1, "mismatch"),
     // An answer that does not agree with what happened.
@@ -115,6 +173,10 @@ const CORPUS: &[Row] = &[
     row(RefundCrashes, Explore, 1, "1"),
     // A replay answered 200 is a bug until the action map says it may be.
     row(IdempotentReplay, Explore, 1, "1"),
+    // A 422 that is a step of the model, and not a refusal. The map has to say so.
+    row(RecordsRejections, ExploreMap("rejects"), 0, "0"),
+    row(RejectedOpenDebits, ExploreMap("rejects"), 1, "1"),
+    row(RecordsRejections, ExploreMap("rejects-unsaid"), 3, "null"),
     // The service has to approve by itself, and never does: `Clean` only approves when asked. A map
     // that calls a read "Approve" would count it as covered and find nothing, so it is refused. One
     // that says how to see the approval finds the bug.
@@ -144,11 +206,9 @@ fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
     for file in ["WalletLedger.tla", "WalletLedger.cfg", "action-map.yaml"] {
         std::fs::copy(example.join(file), dir.join(file)).unwrap();
     }
-    std::fs::copy(
-        tests.join("fixtures/corpus/WalletSystem.tla"),
-        dir.join("WalletSystem.tla"),
-    )
-    .unwrap();
+    for file in ["WalletSystem.tla", "WalletRejects.tla", "WalletRejects.cfg"] {
+        std::fs::copy(tests.join("fixtures/corpus").join(file), dir.join(file)).unwrap();
+    }
     // Every corpus spec sends the two racing requests, so the first one can wait long for its
     // rival; explore also opens transactions alone.
     // A refund alone waits too, so there the rival, which comes with it, gets less.
@@ -182,12 +242,14 @@ fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
                 let map = map.replace("expect: 200 }", "expect: 200, effect_optional: true }");
                 std::fs::write(dir.join("action-map.yaml"), map).unwrap();
             }
-            let model = match row.cmd {
-                ExploreMap("approve-grouped") => "WalletSystem.tla",
-                _ => "WalletLedger.tla",
+            let (model, cfg) = match row.cmd {
+                ExploreMap("approve-grouped") => ("WalletSystem.tla", "WalletLedger.cfg"),
+                ExploreMap("rejects" | "rejects-unsaid") => {
+                    ("WalletRejects.tla", "WalletRejects.cfg")
+                }
+                _ => ("WalletLedger.tla", "WalletLedger.cfg"),
             };
-            cmd.args(["explore", "--spec", model, "--cfg", "WalletLedger.cfg"]);
-            cmd.arg("--map");
+            cmd.args(["explore", "--spec", model, "--cfg", cfg, "--map"]);
             cmd.args(["action-map.yaml", "--seed", &seed.to_string()]);
             cmd.args(["--iterations", &iterations.to_string()]);
             cmd.args(["--max-depth", "8", "--concurrency", "0.35", "--out", "out"]);
@@ -341,6 +403,7 @@ fn a_clean_service_raises_no_alarm_with_any_seed() {
         row(ApprovesByItself, ExploreMap("approve-internal"), 0, "0"),
         row(FailsByItself, ExploreMap("fail-internal"), 0, "0"),
         row(FailsByItself, ExploreMap("fail-internal-refusable"), 0, "0"),
+        row(RecordsRejections, ExploreMap("rejects"), 0, "0"),
     ];
     for row in &clean {
         // Waiting for the service takes a second each time.

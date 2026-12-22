@@ -24,6 +24,7 @@ mod action_names;
 mod conformance;
 mod coverage;
 mod model;
+mod params;
 mod projection;
 
 #[cfg(test)]
@@ -51,7 +52,7 @@ pub use coverage::{
 };
 pub use model::{
     FormalLoadError, FormalLoadErrorKind, LoadedModel, ModelSummary, ResolvedFormalPaths,
-    format_tla_constant, load_model, resolve_formal_paths, validate_model,
+    format_tla_constant, load_model, resolve_formal_paths, validate_model, validate_spec_model,
 };
 pub use projection::{
     ObservedBurstAction, ProjectedObservation, ProjectionContext, project_observation,

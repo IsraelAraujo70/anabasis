@@ -171,7 +171,7 @@ pub(crate) fn compile_candidate_trace(
                     {
                         burst.push(BurstAction {
                             refused_when_disabled: *contested,
-                            ..tr.burst_action(tpl, &h.expect.status)
+                            ..tr.entry_of(tpl, &h)
                         });
                         http_steps.push(h);
                     } else {

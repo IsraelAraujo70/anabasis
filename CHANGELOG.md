@@ -40,6 +40,12 @@ How to move from v2, with each error and what to do: [`docs/migrating-to-v3.md`]
   - To migrate, remove `default_hidden` from `anabasis.yaml` and run the specs. For each mismatch, the hint names the action that went unobserved: observe it, list it in `hidden_actions` if it is internal, or fix the bug.
 - **A name in `formal.hidden_actions`, or under `internal` in a map, has to stand for one action.** `System == (\E i \in 1..Len(q) : Post(i)) \/ (paid > 5 /\ ...)` gives its own name to both steps, so listing `System` let a posting nobody observed go by. `validate` now refuses the name of a group (exit `3`) and says what is inside, as it did only for `Next`. Section 5.1 of the contract has the rule.
   - To migrate, give each step an operator, with the `\E` inside it, and list the internal ones.
+- **An observation without an action is no longer a step.** After the first one, `observe: {}` or an `observe` with only `state` used to match one step of any action, also with `hidden: 0`: an approval that was refused with a 401 passed for the approval, and counted as covered. Now it matches the state unchanged (`stutter`) or steps of `hidden_actions`, which are inferred. The mismatch names the action that would explain what was read.
+  - To migrate, write that action in `observe.action`, or list it if it is internal. `stutter: false` with nothing listed is refused by `validate`.
+- **A read has to show the action it names.** A `GET`, a `sql` or a `wait_until` with `observe.action` passed when nothing it read had to do with the action. Now the run is inconclusive (`trace-error`, exit `2`), unless the action is in `hidden_actions`.
+- **`observe.action` is refused on a request whose `expect` accepts a 2xx and another status, or a 5xx.** A `409` counted as the action having happened. `validate` shows the `burst` to write. In an action map, a call with such a list has to say in `refused` which statuses are refusals.
+- **An observation says all the parameters of its action.** With `observe: { action: Approve }` the checker took the transaction that made the trace conform. `validate` also refuses parameters that the action does not take, which used to fail at the end of the run. `params: [{ from: probe.race.winner }]` says who won a race.
+- **A spec whose steps read nothing is refused**, as a map already was.
 - **`observe.burst` for `http_concurrent` steps.** It names the action of each request. Any subset of them, in any order, may lead to the observed state, in that step only. `explore` and `synthesize` write it instead of raising `hidden` for the whole trace.
 - **Coverage counts observed steps only.** Inferred actions are listed apart in `inferred_actions` (`formal.json`, `suite.json`, `suite.md`, replay, `pr-proof`) and count as uncovered. Percentages go down, so `pr-proof --baseline-suite` needs a baseline made with this version.
 
@@ -48,6 +54,13 @@ How to move from v2, with each error and what to do: [`docs/migrating-to-v3.md`]
 - The refusal of a name that is in the model but is not the name of a step (`Post` above) says which name its steps have, and why.
 - `validate` warns, in `formal_models[].model.warnings`, about the actions whose name stands for several: to observe one does not tell which happened, and coverage counts them as one.
 - A corpus of planted bugs (`tests/corpus.rs`) with the answer each command has to give.
+- Section 5.1 of the contract says, in one place, what counts as observed.
+- `validate` reports everything wrong with a spec at once, each with its step, and with it what the model says of the observations.
+
+**Fixed**
+
+- A longer `hidden_actions`, or a larger `hidden`, no longer makes a trace fail. A read that names a listed action looked for one that already happened only when no other way fit, so listing a second action could hide the first. A test checks it on random models.
+- An answer that does not tell whether the action happened (a 5xx, a 2xx with `effect_optional`) no longer covers it, unless a value read shows it. An action named in `formal.initial` is reported as simulated: the fixtures did it.
 
 ### Missing guards and untrue answers
 

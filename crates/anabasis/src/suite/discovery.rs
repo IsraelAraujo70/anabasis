@@ -231,9 +231,7 @@ pub fn discover_and_validate_specs(
     let mut by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut loaded = Vec::with_capacity(yaml_files.len());
     for file in yaml_files {
-        match ReproductionSpec::load(&file)
-            .and_then(|spec| spec.validate_against_config(config).map(|()| spec))
-        {
+        match ReproductionSpec::load_for(&file, config) {
             Ok(spec) => {
                 if let Some(prev) = by_id.insert(spec.id.clone(), file.clone()) {
                     errors.push(format!(

@@ -9,11 +9,11 @@ use crate::json_match;
 use super::sql::validate_single_sql_statement;
 use super::validate::{validate_observe, validate_saves};
 use super::{
-    ChaosAction, ClockAction, Condition, DynamodbAction, ExecJsonSource, HEADER_NAME, HttpRequest,
-    MAX_BASE64_DECODED_BYTES, MAX_BODY_TEXT_BYTES, MAX_CONCURRENT_REQUESTS, MAX_EXEC_TIMEOUT_S,
-    MAX_HMAC_MESSAGE_BYTES, MAX_REDIS_DELETE_KEYS, MAX_SLEEP_S, MAX_WAIT_TIMEOUT_S,
-    ORIGIN_IP_HEADERS, PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role, SqsAction, StatusExpect,
-    Step, VAR_NAME, validate_refused,
+    Actor, ChaosAction, ClockAction, Condition, DynamodbAction, ExecJsonSource, HEADER_NAME,
+    HttpRequest, MAX_BASE64_DECODED_BYTES, MAX_BODY_TEXT_BYTES, MAX_CONCURRENT_REQUESTS,
+    MAX_EXEC_TIMEOUT_S, MAX_HMAC_MESSAGE_BYTES, MAX_REDIS_DELETE_KEYS, MAX_SLEEP_S,
+    MAX_WAIT_TIMEOUT_S, ORIGIN_IP_HEADERS, PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role,
+    SqsAction, StatusExpect, Step, VAR_NAME, validate_refused,
 };
 
 /// What is missing from the `observe` of an `http_concurrent` step, and how to write it.
@@ -53,6 +53,24 @@ impl ReproductionSpec {
                     "{}: observe.burst has {} entries, one per request; only an http_concurrent step, or an http step with one entry, may have it",
                     ctx(),
                     obs.burst.len()
+                );
+            }
+            if let (Step::Http(http), Some(action)) = (step, &obs.action)
+                && http.expect.status.leaves_it_open()
+                && step.actors() == [Actor::Service]
+            {
+                let params = obs.params.as_ref();
+                let params = params.map_or(String::new(), |p| format!(", params: {p}"));
+                let open = match http.expect.status.is_mixed() {
+                    true => "a 2xx and another status",
+                    false => "a 5xx, which does not tell",
+                };
+                bail!(
+                    "{}: expect accepts {open}, and observe.action says that \
+                     {action} happened whatever the answer. To let the answer say it, write observe: \
+                     {{ burst: [{{ action: {action}{params} }}] }} (a 4xx means it did not happen, or \
+                     only the statuses in refused)",
+                    ctx()
                 );
             }
             for entry in obs.burst.iter().flatten() {

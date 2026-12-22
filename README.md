@@ -119,7 +119,10 @@ pass, and every `run` that did not pass says whose fault it is (`cause`).
 - **`run` and `explore` are about the runs they made.** They are tests: other
   values and other orders were not tried. `explore` is not exhaustive.
 - **Only what you read is compared.** A wrong value in a column that no probe
-  reads is not seen.
+  reads is not seen, and a variable of the model that no `observe` reads may have
+  any value the model allows.
+- **The spec is believed about the test**: that a request asks for the action
+  written next to it, and that `effect_optional` and `refused` describe the API.
 - **What you list as unobserved is assumed.** The checker may insert an action
   listed in `internal` (`formal.hidden_actions` in a spec) wherever it makes the
   trace fit. An action that is there by mistake hides a bug.
