@@ -27,6 +27,11 @@ sha1.workspace = true
 sha2.workspace = true
 ureq.workspace = true
 
+# The search of `check` allocates on every worker, and musl's allocator takes one
+# lock for all threads: with 4 workers the released Linux binary took twice as long.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

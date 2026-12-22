@@ -20,8 +20,9 @@ process (`crates/anabasis/src/tla_check/runner.rs`), and `formal`, `explore` and
   from the releases below instead. A model that extends another one (`Json`,
   `CSV`, `CBOR`, `GraphViz`, `Statistics`, ...) runs on upstream's binary and is
   refused here.
-- `src/main.rs`, the command-line binary, with its `mimalloc` allocator, and
-  `src/suite.rs`, the runner of `everystate test`, which starts that binary.
+- `src/main.rs`, the command-line binary, and `src/suite.rs`, the runner of `everystate test`, which starts that binary. Upstream's binary always uses the `mimalloc`
+  allocator; anabasis's does on musl, where the system's allocator holds back
+  several workers (`crates/anabasis/Cargo.toml`).
 - The `cdylib` build (for WebAssembly) and the optional `sqlite` feature.
 
 ## Changed

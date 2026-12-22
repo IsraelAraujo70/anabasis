@@ -48,6 +48,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
   - Also the `anabasis_check` MCP tool (13 tools now) and `command: check` in `action.yml`.
   - `examples/python-wallet/checks.yaml`: one model that holds and one that is caught, run in CI.
 - **A check uses every core.** `--workers N` sets the workers in all (default: the cores of the machine) and the checks that `--jobs` runs at the same time share them; `workers` in `checks.yaml` caps one model. The number of workers changes the duration only: the violated name, the counterexample and the state counts are the same with any number. Time and state limits stop a search with several workers too, with exit `2`.
+  - The Linux binaries (musl) use the mimalloc allocator: musl's own takes one lock for all threads.
 
 **Changed**
 
