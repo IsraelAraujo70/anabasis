@@ -2752,8 +2752,10 @@ impl Par {
             match event {
                 Some(Event::Fallback(why)) => self.strike(ck, events, &why),
                 // anabasis: the workers stopped for the limit of states (`Overrun`). The sequential search
-                // passes it, or finishes the level, and they have the next one.
+                // passes it, or finishes the level, and new workers have the next one (as in `strike`: one
+                // of these may have given up an evaluation behind the stop).
                 None => {
+                    self.engine = None;
                     self.next = None;
                     self.hand_over(ck);
                 }
