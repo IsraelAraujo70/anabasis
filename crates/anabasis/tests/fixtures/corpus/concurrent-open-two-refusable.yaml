@@ -28,7 +28,7 @@ steps:
     requests:
       - { service: wallet, method: POST, path: /tx/open, body: { tx: t1 } }
       - { service: wallet, method: POST, path: /tx/open, body: { tx: t2 } }
-    expect: { status: { one_of: [200, 4xx] } }
+    expect: { status: { one_of: [200, 409] } }
     observe:
       burst:
         - { action: OpenAndDebit, params: [t1] }
