@@ -319,6 +319,7 @@ services:
         concurrency: 0.35,
         max_bugs: 1,
         shrink_budget: 10,
+        interleave: 0,
         out_dir: None,
     };
     assert!(validate_explore_options(&wb, &base).is_ok());

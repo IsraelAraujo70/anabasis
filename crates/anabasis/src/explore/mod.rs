@@ -29,15 +29,18 @@ use anyhow::{Context, Result, bail};
 
 use crate::containers::{self, RunningContainers};
 use crate::formal::FormalStatus;
+use crate::interleave;
 use crate::lifecycle::{
     RunOnceOptions, SlotContext, SlotReservation, Workbench, attach_run_replay,
 };
 use crate::runner::{Outcome, RunResult};
 use crate::spec::ReproductionSpec;
-use crate::synthesize::{ActionMap, build_probe_formal_spec, display_path, slugify};
+use crate::synthesize::{
+    ActionMap, build_probe_formal_spec, display_path, render_and_validate_spec, slugify,
+};
 
 pub use self::driver::SplitMix64;
-pub use self::report::{ExploreReport, ShrunkRepro, serialize_redacted_json};
+pub use self::report::{ExploreReport, InterleaveTotals, ShrunkRepro, serialize_redacted_json};
 
 #[allow(unused_imports)]
 pub(crate) use self::compile::CompiledCandidate;
@@ -84,7 +87,16 @@ pub struct ExploreOptions<'a> {
     pub concurrency: f64,
     pub max_bugs: usize,
     pub shrink_budget: usize,
+    /// Schedules to try per run with a concurrent burst; 0 leaves the order to chance.
+    pub interleave: usize,
     pub out_dir: Option<&'a Path>,
+}
+
+/// The search `--interleave` asks of every burst.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InterleaveSearch {
+    schedules: usize,
+    seed: u64,
 }
 
 /// RAII session state holding optional `scope: suite` containers and Level 2
@@ -96,10 +108,15 @@ pub(super) struct ExploreSession {
     suite_containers: Option<RunningContainers>,
     reservation: Option<Arc<SlotReservation>>,
     startup_err: Option<String>,
+    interleave: Option<InterleaveSearch>,
 }
 
 impl ExploreSession {
-    fn start(workbench: &Workbench, sha_ref: Option<&str>) -> Self {
+    fn start(
+        workbench: &Workbench,
+        sha_ref: Option<&str>,
+        interleave: Option<InterleaveSearch>,
+    ) -> Self {
         let use_suite_containers = containers::has_suite_scoped_containers(&workbench.config);
         let is_level2 = workbench.config.is_level2() || sha_ref.is_some();
 
@@ -161,6 +178,7 @@ impl ExploreSession {
             suite_containers,
             reservation,
             startup_err,
+            interleave,
         }
     }
 }
@@ -173,8 +191,13 @@ pub(super) fn execute_candidate(
     evidence_dir: &Path,
     spec_dir: &Path,
 ) -> Result<RunResult> {
+    let searching = session.interleave.as_ref().map(|search| {
+        let mut spec = spec.clone();
+        interleave::request_search(&mut spec, search.schedules, search.seed);
+        spec
+    });
     workbench.run_once(
-        spec,
+        searching.as_ref().unwrap_or(spec),
         RunOnceOptions {
             sha: sha_ref,
             reservation: session.reservation.as_deref(),
@@ -237,7 +260,12 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     };
 
     let started = Instant::now();
-    let session = ExploreSession::start(workbench, sha_ref);
+    let search = (opts.interleave > 0).then_some(InterleaveSearch {
+        schedules: opts.interleave,
+        seed: 0,
+    });
+    let mut interleaved = search.as_ref().map(|_| InterleaveTotals::default());
+    let mut session = ExploreSession::start(workbench, sha_ref, search);
 
     let declared_actions = driver.info.declared_actions.clone();
     let total_actions = declared_actions.len();
@@ -282,6 +310,12 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
 
         let iter_id = format!("{}-iter-{iter_idx}", slugify(&action_map.id_prefix));
         executed_iterations += 1;
+        if let Some(search) = &mut session.interleave
+            && iter_idx > 1
+        {
+            // A long request has more switches than the budget: each iteration starts elsewhere.
+            search.seed = opts.seed.wrapping_add(iter_idx as u64).max(1);
+        }
         let (compiled, result) = loop {
             let compiled = compile_candidate_trace(
                 &trace,
@@ -322,6 +356,9 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             trace = shorter;
         };
 
+        if let (Some(totals), Some(summary)) = (&mut interleaved, &result.interleave) {
+            totals.add(summary);
+        }
         if result.outcome != Outcome::Inconclusive {
             forbidden_calls += trace.forbidden_calls();
         }
@@ -375,7 +412,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                     forbidden.as_ref().map(|(call, _)| call.as_str()),
                     next_bug_idx,
                 );
-                let final_compiled = compile_candidate_trace(
+                let mut final_compiled = compile_candidate_trace(
                     &shrunk.trace,
                     &action_map,
                     &final_spec_id,
@@ -383,6 +420,11 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                     Some(&out_dir),
                     &output_search_roots,
                 )?;
+
+                if let Some(summary) = &shrunk.result.interleave {
+                    interleave::pin_orders(&mut final_compiled.spec, summary);
+                    final_compiled.yaml = render_and_validate_spec(&final_compiled.spec)?;
+                }
 
                 let yaml_filename = format!("repro-{next_bug_idx}.yaml");
                 let yaml_dest = out_dir.join(&yaml_filename);
@@ -423,7 +465,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         }
     }
 
-    let report = build_explore_report(
+    let mut report = build_explore_report(
         spec_display,
         opts.seed,
         executed_iterations,
@@ -438,6 +480,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         shrunk_repros,
         out_dir.clone(),
     );
+    report.interleave = interleaved;
 
     debug_assert_eq!(report.total_actions, total_actions);
     write_explore_outputs(&out_dir, &report)?;
@@ -462,6 +505,16 @@ pub(super) fn validate_explore_options(
     }
     if opts.max_bugs == 0 {
         bail!("--max-bugs must be at least 1");
+    }
+    if opts.interleave > interleave::MAX_SCHEDULES {
+        bail!(
+            "--interleave must be 0..={}, got {}",
+            interleave::MAX_SCHEDULES,
+            opts.interleave
+        );
+    }
+    if opts.interleave > 0 && workbench.config.database.is_none() {
+        bail!("--interleave needs 'database' in anabasis.yaml");
     }
     if let Some(sha_ref) = opts.sha
         && workbench.repo.is_none()

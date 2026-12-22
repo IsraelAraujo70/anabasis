@@ -386,6 +386,7 @@ fn build_concurrent_step(
             body: Vec::new(),
             responses: Vec::new(),
         },
+        interleave: None,
         observe,
     }
 }

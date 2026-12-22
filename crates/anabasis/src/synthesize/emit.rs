@@ -354,6 +354,7 @@ fn merge_http_steps_into_concurrent(
             body,
             responses: Vec::new(),
         },
+        interleave: None,
         observe,
     }
 }

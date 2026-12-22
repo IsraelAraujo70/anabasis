@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use serde_json::json;
 
 use crate::containers::RunningContainers;
+use crate::interleave;
 use crate::runner;
 use crate::spec::ReproductionSpec;
 
@@ -125,6 +126,8 @@ pub(super) fn environment_key_for(
         "env": spec.requires.env,
         "providers": spec.requires.providers,
         "chaos_providers": spec.requires.chaos_providers,
+        // Keeps a spec whose services talk to the proxy apart from the ones that can share.
+        "interleave": interleave::is_used(spec),
     })
     .to_string()
 }

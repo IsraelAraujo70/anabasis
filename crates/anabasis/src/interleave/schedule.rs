@@ -1,0 +1,332 @@
+//! Which request goes next: following a given order, or searching with few switches.
+//!
+//! Requests are numbered from 1, as the user sees them.
+
+use std::collections::BTreeSet;
+
+use crate::explore::SplitMix64;
+
+/// What the burst is asked to do.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Plan {
+    /// Release the commands in this order, one request number per command.
+    Follow(Vec<usize>),
+    /// Run `start` until it ends, then the others. Each switch hands over to another request before
+    /// the command of that position (counted from 0 in the whole burst).
+    Switch {
+        start: usize,
+        switches: Vec<(usize, usize)>,
+    },
+}
+
+/// How a request stands when the next command is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// It has a command waiting to be released.
+    Ready,
+    /// Its command waits in the database for a lock of another connection.
+    Blocked,
+    /// It was answered.
+    Finished,
+    /// It has not come to the database: it may be waiting for something else.
+    Away,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Choice {
+    Release(usize),
+    /// The order asks for this request, which is away.
+    Missing(usize),
+    /// Nobody is ready.
+    Nobody,
+}
+
+pub(super) struct Chooser {
+    plan: Plan,
+    current: usize,
+    released: usize,
+    /// Entries of a followed order that no command matched, and commands past its end.
+    pub(super) unmatched: usize,
+}
+
+impl Chooser {
+    pub(super) fn new(plan: Plan) -> Self {
+        let current = match &plan {
+            Plan::Follow(order) => order.first().copied().unwrap_or(1),
+            Plan::Switch { start, .. } => *start,
+        };
+        Self {
+            plan,
+            current,
+            released: 0,
+            unmatched: 0,
+        }
+    }
+
+    /// `standing[k]` is how request `k + 1` stands.
+    pub(super) fn choose(&mut self, standing: &[Standing]) -> Choice {
+        let of = |k: usize| standing.get(k - 1).copied().unwrap_or(Standing::Finished);
+        if !standing.contains(&Standing::Ready) {
+            return Choice::Nobody;
+        }
+        let mut wanted = self.current;
+        match &mut self.plan {
+            Plan::Follow(order) => {
+                let before = order.len();
+                order.retain(|k| of(*k) != Standing::Finished);
+                self.unmatched += before - order.len();
+                let mut found = None;
+                for (at, k) in order.iter().enumerate() {
+                    match of(*k) {
+                        Standing::Ready => {
+                            found = Some(at);
+                            break;
+                        }
+                        Standing::Away => return Choice::Missing(*k),
+                        _ => {}
+                    }
+                }
+                match found {
+                    Some(at) => {
+                        let k = order.remove(at);
+                        return self.release(k);
+                    }
+                    None => self.unmatched += 1,
+                }
+            }
+            Plan::Switch { switches, .. } => {
+                if let Some((_, to)) = switches.iter().find(|(at, _)| *at == self.released) {
+                    wanted = *to;
+                }
+            }
+        }
+        // The wanted one, or else the next one, in a circle.
+        let n = standing.len();
+        let next = (0..n)
+            .map(|i| (wanted - 1 + i) % n + 1)
+            .find(|k| of(*k) == Standing::Ready);
+        let Some(k) = next else {
+            return Choice::Nobody;
+        };
+        self.release(k)
+    }
+
+    fn release(&mut self, k: usize) -> Choice {
+        self.current = k;
+        self.released += 1;
+        Choice::Release(k)
+    }
+
+    /// Entries of a followed order that were never used.
+    pub(super) fn left_over(&self) -> usize {
+        match &self.plan {
+            Plan::Follow(order) => self.unmatched + order.len(),
+            Plan::Switch { .. } => 0,
+        }
+    }
+}
+
+/// Chooses the plans of a search, fewest switches first: each request running alone, then every
+/// single switch, then random pairs of switches.
+///
+/// Most races need one switch: one request stops between its read and its write, and another one
+/// runs to the end. There are only as many of those as commands, so a small budget covers them.
+pub struct Planner {
+    requests: usize,
+    /// All requests are the same, so it does not matter which one goes first.
+    identical: bool,
+    rng: SplitMix64,
+    /// Requests not yet run first, in order.
+    starts: Vec<usize>,
+    queue: Vec<Plan>,
+    tried: BTreeSet<Plan>,
+    /// The request that ran first in the last plan without switches.
+    measuring: Option<usize>,
+    longest: usize,
+    seed: u64,
+}
+
+impl Planner {
+    pub fn new(requests: usize, identical: bool, seed: u64) -> Self {
+        let mut rng = SplitMix64::new(seed);
+        let mut starts: Vec<usize> = (1..=if identical { 1 } else { requests }).collect();
+        if seed != 0 {
+            shuffle(&mut rng, &mut starts);
+        }
+        starts.reverse();
+        Self {
+            requests,
+            identical,
+            rng,
+            starts,
+            queue: Vec::new(),
+            tried: BTreeSet::new(),
+            measuring: None,
+            longest: 0,
+            seed,
+        }
+    }
+
+    /// The next plan, given the order in which the last one released its commands. `None` when
+    /// there is nothing new to try.
+    pub fn next(&mut self, last_order: &[usize]) -> Option<Plan> {
+        self.longest = self.longest.max(last_order.len());
+        if let Some(start) = self.measuring.take() {
+            self.queue = self.single_switches(start, last_order);
+        }
+        let plan = match self.queue.pop() {
+            Some(plan) => plan,
+            None => match self.starts.pop() {
+                Some(start) => {
+                    self.measuring = Some(start);
+                    Plan::Switch {
+                        start,
+                        switches: Vec::new(),
+                    }
+                }
+                None => self.random_pair()?,
+            },
+        };
+        self.tried.insert(plan.clone());
+        Some(plan)
+    }
+
+    /// Stops `start` before each of its commands but the first, for each of the others.
+    fn single_switches(&mut self, start: usize, order: &[usize]) -> Vec<Plan> {
+        let own = order.iter().filter(|k| **k == start).count();
+        let others: Vec<usize> = (1..=self.requests).filter(|k| *k != start).collect();
+        let others = if self.identical {
+            &others[..1]
+        } else {
+            &others
+        };
+        let mut plans: Vec<Plan> = Vec::new();
+        for at in 1..own {
+            for to in others {
+                plans.push(Plan::Switch {
+                    start,
+                    switches: vec![(at, *to)],
+                });
+            }
+        }
+        if self.seed != 0 {
+            shuffle(&mut self.rng, &mut plans);
+        }
+        plans.reverse();
+        plans
+    }
+
+    fn random_pair(&mut self) -> Option<Plan> {
+        if self.longest < 3 {
+            return None;
+        }
+        for _ in 0..64 {
+            let start = 1 + self.rng.gen_range(self.requests);
+            let first = 1 + self.rng.gen_range(self.longest - 2);
+            let second = first + 1 + self.rng.gen_range(self.longest - first - 1);
+            let other = |rng: &mut SplitMix64, not: usize| {
+                let k = 1 + rng.gen_range(self.requests - 1);
+                if k >= not { k + 1 } else { k }
+            };
+            let to = other(&mut self.rng, start);
+            let back = other(&mut self.rng, to);
+            let plan = Plan::Switch {
+                start,
+                switches: vec![(first, to), (second, back)],
+            };
+            if !self.tried.contains(&plan) {
+                return Some(plan);
+            }
+        }
+        None
+    }
+}
+
+fn shuffle<T>(rng: &mut SplitMix64, items: &mut [T]) {
+    for i in (1..items.len()).rev() {
+        items.swap(i, rng.gen_range(i + 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Standing::{Away, Blocked, Finished, Ready};
+    use super::*;
+
+    /// Runs `plan` on requests with these many commands and no locks.
+    fn run(plan: Plan, commands: &[usize]) -> Vec<usize> {
+        let mut left = commands.to_vec();
+        let mut chooser = Chooser::new(plan);
+        let mut order = Vec::new();
+        loop {
+            let standing: Vec<Standing> = left
+                .iter()
+                .map(|n| if *n > 0 { Ready } else { Finished })
+                .collect();
+            let Choice::Release(k) = chooser.choose(&standing) else {
+                return order;
+            };
+            left[k - 1] -= 1;
+            order.push(k);
+        }
+    }
+
+    fn orders(requests: &[usize], identical: bool, seed: u64, budget: usize) -> Vec<Vec<usize>> {
+        let mut planner = Planner::new(requests.len(), identical, seed);
+        let mut orders: Vec<Vec<usize>> = Vec::new();
+        while orders.len() < budget {
+            let last = orders.last().cloned().unwrap_or_default();
+            let Some(plan) = planner.next(&last) else {
+                break;
+            };
+            orders.push(run(plan, requests));
+        }
+        orders
+    }
+
+    #[test]
+    fn a_search_starts_with_every_single_switch() {
+        let first = orders(&[3, 3], true, 0, 3);
+        let expected = [[1, 1, 1, 2, 2, 2], [1, 2, 2, 2, 1, 1], [1, 1, 2, 2, 2, 1]];
+        assert_eq!(first, expected);
+        // Different requests: each of them gets to be the one that is stopped.
+        let both = orders(&[3, 2], false, 0, 5);
+        let expected = [
+            [1, 1, 1, 2, 2],
+            [1, 2, 2, 1, 1],
+            [1, 1, 2, 2, 1],
+            [2, 2, 1, 1, 1],
+            [2, 1, 1, 1, 2],
+        ];
+        assert_eq!(both, expected);
+    }
+
+    #[test]
+    fn a_seed_gives_the_same_search_and_another_one_a_different_one() {
+        let search = |seed| orders(&[9, 9], false, seed, 40);
+        assert_eq!(search(7), search(7));
+        assert_ne!(search(7), search(8));
+        // Requests of one command have two orders, and the search ends there.
+        assert_eq!(orders(&[1, 1], false, 0, 40), [[1, 2], [2, 1]]);
+    }
+
+    #[test]
+    fn an_order_is_followed_as_far_as_the_database_allows() {
+        let mut chooser = Chooser::new(Plan::Follow(vec![2, 1, 1, 2]));
+        assert_eq!(chooser.choose(&[Ready, Blocked]), Choice::Release(1));
+        // Request 1 ended early: its other entry is dropped.
+        assert_eq!(chooser.choose(&[Finished, Ready]), Choice::Release(2));
+        assert_eq!(chooser.choose(&[Finished, Ready]), Choice::Release(2));
+        // One command more than the order has.
+        assert_eq!(chooser.choose(&[Finished, Ready]), Choice::Release(2));
+        assert_eq!(chooser.left_over(), 2);
+    }
+
+    #[test]
+    fn an_order_waits_for_the_request_it_asks_for() {
+        let mut chooser = Chooser::new(Plan::Follow(vec![2, 1]));
+        assert_eq!(chooser.choose(&[Ready, Away]), Choice::Missing(2));
+        assert_eq!(chooser.choose(&[Ready, Ready]), Choice::Release(2));
+        assert_eq!(chooser.choose(&[Away, Away]), Choice::Nobody);
+    }
+}

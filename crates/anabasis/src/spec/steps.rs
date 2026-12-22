@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::chaos::{ChaosCallback, ChaosFault};
+use crate::interleave::InterleaveSpec;
 
 use super::formal::{default_empty_object, default_true_spec};
 use super::{Condition, DEFAULT_EXEC_TIMEOUT_S, ObserveSpec, SaveSpec};
@@ -376,6 +377,9 @@ pub struct HttpConcurrentStep {
     pub role: Role,
     pub requests: Vec<HttpRequest>,
     pub expect: HttpConcurrentExpect,
+    /// Controls the order of the requests in Postgres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interleave: Option<InterleaveSpec>,
     #[serde(default)]
     pub observe: Option<ObserveSpec>,
 }
