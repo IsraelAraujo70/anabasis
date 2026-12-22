@@ -86,6 +86,7 @@ fn make_run_result(
         forged_ip: false,
         formal: formal_summary,
         replay: None,
+        interleave: None,
         formal_report,
         observations: Vec::new(),
         secrets: Vec::new(),

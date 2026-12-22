@@ -21,6 +21,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -33,6 +34,7 @@ use crate::chaos::ChaosProviderHandle;
 use crate::config::ProjectConfig;
 use crate::env_guard;
 use crate::formal::{self, FormalReport, FormalStatus, VerdictEffect};
+use crate::interleave::{BurstReport, InterleaveSummary, PgProxy, StepBurst};
 use crate::json_match::{describe_with, interpolate};
 use crate::provider::{self, ProviderRecord};
 use crate::redact::{self, EvidenceWriter, redact_value};
@@ -156,6 +158,9 @@ pub struct RunResult {
     /// Path to generated `replay.html` inside `evidence_dir` (omitted if generation failed or skipped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<PathBuf>,
+    /// The order the requests of `interleave` steps went in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interleave: Option<InterleaveSummary>,
     /// Full redacted formal conformance report (internal; written to `formal.json`).
     #[serde(skip_serializing)]
     pub formal_report: Option<FormalReport>,
@@ -172,6 +177,9 @@ impl RunResult {
         self.summary = redact::text(&self.summary, secrets);
         for detail in self.proofs.values_mut() {
             *detail = redact::text(detail, secrets);
+        }
+        if let Some(interleave) = &mut self.interleave {
+            interleave.redact(secrets);
         }
         self
     }
@@ -230,6 +238,17 @@ pub struct RunTarget {
     pub require_git_tracked_files: bool,
     /// When `true`, skip formal probe execution (`--no-formal`).
     pub skip_formal: bool,
+    /// The proxy between the services and Postgres, when a step has `interleave`.
+    pub pg_proxy: Option<Arc<PgProxy>>,
+}
+
+impl RunTarget {
+    /// Tells the Postgres proxy, if there is one, that the run starts to use the services.
+    pub(super) fn request_sent(&self) {
+        if let Some(proxy) = &self.pg_proxy {
+            proxy.request_sent();
+        }
+    }
 }
 
 /// Internal outcome of executing a single step before applying `step.role()`.
@@ -262,6 +281,8 @@ pub(super) struct EvidenceLine<'a> {
     pub(super) duration_ms: u128,
     pub(super) verdict: &'a str,
     pub(super) detail: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) interleave: Option<&'a BurstReport>,
 }
 
 pub(super) struct ExecCtx<'a> {
@@ -275,6 +296,7 @@ pub(super) struct ExecCtx<'a> {
     pub(super) clock_offset_s: i64,
     /// Set by `prepare_http_request` when a persona login reached the service and failed.
     pub(super) persona_failure: Option<template::LoginKind>,
+    pub(super) bursts: Vec<StepBurst>,
 }
 
 impl<'a> ExecCtx<'a> {
@@ -289,6 +311,7 @@ impl<'a> ExecCtx<'a> {
             clock_fixed_ms: None,
             clock_offset_s: 0,
             persona_failure: None,
+            bursts: Vec::new(),
         }
     }
 
@@ -343,6 +366,7 @@ pub fn execute(
     let mut observations = Vec::new();
     let mut secrets = Vec::new();
     let mut probes_ms = 0u64;
+    let mut bursts = Vec::new();
 
     let run_res = run_steps(
         spec,
@@ -353,6 +377,7 @@ pub fn execute(
         &mut observations,
         &mut secrets,
         &mut probes_ms,
+        &mut bursts,
     )
     .and_then(|(mut outcome, mut summary, mut cause)| {
         let mut formal_summary = None;
@@ -415,6 +440,23 @@ pub fn execute(
             phases.formal_ms = millis(formal_started.elapsed());
         }
 
+        let interleave = InterleaveSummary::of(bursts);
+        if outcome == Outcome::Pass
+            && let Some((step, why)) = interleave.as_ref().and_then(|i| i.uncontrolled())
+        {
+            outcome = Outcome::Inconclusive;
+            cause = interleave.as_ref().and_then(|i| i.cause());
+            summary = format!(
+                "'{step}': the answers were as expected, but the order was not controlled: {why}"
+            );
+        }
+
+        if outcome == Outcome::Fail
+            && let Some(interleave) = &interleave
+        {
+            summary.push_str(&interleave.describe_orders(&summary));
+        }
+
         Ok(RunResult {
             spec_id: spec.id.clone(),
             outcome,
@@ -431,6 +473,7 @@ pub fn execute(
             forged_ip: spec.requires.forge_origin_ip,
             formal: formal_summary,
             replay: None,
+            interleave,
             formal_report,
             observations,
             secrets: secrets.clone(),
@@ -453,6 +496,7 @@ fn run_steps(
     observations: &mut Vec<CapturedObservation>,
     secrets: &mut Vec<String>,
     probes_ms: &mut u64,
+    bursts: &mut Vec<StepBurst>,
 ) -> Result<StepsVerdict> {
     // Step 0a: environment, fake providers, and dead-proxy verification.
     let t = Instant::now();
@@ -490,6 +534,7 @@ fn run_steps(
             duration_ms: t.elapsed().as_millis(),
             verdict,
             detail: &detail,
+            interleave: None,
         },
         &[],
     )?;
@@ -536,6 +581,7 @@ fn run_steps(
                 duration_ms: t.elapsed().as_millis(),
                 verdict: if res.is_ok() { "match" } else { "error" },
                 detail: &detail,
+                interleave: None,
             },
             &ctx.secrets,
         )?;
@@ -575,6 +621,7 @@ fn run_steps(
                 duration_ms: t.elapsed().as_millis(),
                 verdict: if res.is_ok() { "match" } else { "error" },
                 detail: &detail,
+                interleave: None,
             },
             &ctx.secrets,
         )?;
@@ -619,6 +666,7 @@ fn run_steps(
                         duration_ms: t.elapsed().as_millis(),
                         verdict: "match",
                         detail: "captured initial formal observation",
+                        interleave: None,
                     },
                     &ctx.secrets,
                 )?;
@@ -638,6 +686,7 @@ fn run_steps(
                         duration_ms: t.elapsed().as_millis(),
                         verdict: "error",
                         detail: &detail,
+                        interleave: None,
                     },
                     &ctx.secrets,
                 )?;
@@ -655,6 +704,7 @@ fn run_steps(
         let step_num = idx + 1;
         let step_res = run_step(&mut ctx, step, step_num, writer);
         secrets.clone_from(&ctx.secrets);
+        bursts.clone_from(&ctx.bursts);
         let (outcome, step_output, statuses) = step_res?;
 
         match outcome {
@@ -697,6 +747,7 @@ fn run_steps(
                                     duration_ms: 0,
                                     verdict: "error",
                                     detail: &detail,
+                                    interleave: None,
                                 },
                                 &ctx.secrets,
                             )?;
@@ -846,6 +897,7 @@ fn run_step(
     writer: &mut EvidenceWriter,
 ) -> Result<(StepOutcome, Value, Vec<u16>)> {
     let t = Instant::now();
+    let bursts_before = ctx.bursts.len();
     let (outcome, sent, received, raw_output) = execute_step_inner(ctx, step);
     let statuses = http_statuses(step, &received);
     let (verdict, detail) = match &outcome {
@@ -867,6 +919,7 @@ fn run_step(
             duration_ms: t.elapsed().as_millis(),
             verdict,
             detail,
+            interleave: ctx.bursts.get(bursts_before).map(|b| &b.report),
         },
         &ctx.secrets,
     )?;

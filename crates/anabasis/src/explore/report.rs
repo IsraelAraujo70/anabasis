@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::formal::FormalStatus;
+use crate::interleave::InterleaveSummary;
 use crate::redact;
 use crate::runner::RunResult;
 
@@ -58,6 +59,32 @@ impl ShrunkRepro {
     }
 }
 
+/// Totals of `anabasis explore --interleave`, over the iterations with a concurrent burst.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InterleaveTotals {
+    /// Clean runs made, one per schedule.
+    pub schedules: usize,
+    /// Iterations in which every burst had its order controlled.
+    pub controlled: usize,
+    pub uncontrolled: usize,
+    /// Why the order was not controlled, the last time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl InterleaveTotals {
+    pub(super) fn add(&mut self, summary: &InterleaveSummary) {
+        self.schedules += summary.schedules;
+        match summary.uncontrolled() {
+            None => self.controlled += 1,
+            Some((_, why)) => {
+                self.uncontrolled += 1;
+                self.reason = Some(why.to_string());
+            }
+        }
+    }
+}
+
 /// Complete redacted report emitted to `explore.json` and stdout by `anabasis explore`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExploreReport {
@@ -76,6 +103,9 @@ pub struct ExploreReport {
     pub forbidden_calls: usize,
     pub duration_ms: u64,
     pub shrunk_repros: Vec<ShrunkRepro>,
+    /// What `--interleave` did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interleave: Option<InterleaveTotals>,
     /// Number of iterations that completed with `Outcome::Pass` (used for exit code).
     #[serde(skip)]
     pub(crate) passed_runs: usize,
@@ -92,11 +122,16 @@ impl ExploreReport {
     pub fn exit_code(&self) -> u8 {
         if self.bugs_found > 0 {
             crate::cli::EXIT_FAIL
-        } else if self.passed_runs > 0 {
+        } else if self.passed_runs > 0 && !self.never_controlled() {
             crate::cli::EXIT_OK
         } else {
             crate::cli::EXIT_INCONCLUSIVE
         }
+    }
+
+    /// `--interleave` was asked for, and no burst had its order controlled.
+    fn never_controlled(&self) -> bool {
+        self.interleave.as_ref().is_some_and(|i| i.controlled == 0)
     }
 
     /// Returns a copy with all dynamic strings scrubbed through [`crate::redact`].
@@ -127,6 +162,10 @@ impl ExploreReport {
                 .iter()
                 .map(ShrunkRepro::redacted)
                 .collect(),
+            interleave: self.interleave.as_ref().map(|i| InterleaveTotals {
+                reason: i.reason.as_deref().map(|r| redact::text(r, &[])),
+                ..i.clone()
+            }),
             passed_runs: self.passed_runs,
             out_dir: self.out_dir.clone(),
         }
@@ -140,6 +179,8 @@ impl ExploreReport {
 
         let verdict = if clean.bugs_found > 0 {
             format!("FAIL ({} bug(s) discovered)", clean.bugs_found)
+        } else if clean.passed_runs > 0 && clean.never_controlled() {
+            "INCONCLUSIVE (no concurrent burst had its order controlled)".to_string()
         } else if clean.passed_runs > 0 {
             "PASS (no bugs discovered)".to_string()
         } else {
@@ -168,6 +209,16 @@ impl ExploreReport {
             "| Forbidden Calls Tried | {} |\n",
             clean.forbidden_calls
         ));
+        if let Some(i) = &clean.interleave {
+            let reason = i.reason.as_deref().map(|r| format!(" ({})", md_cell(r)));
+            md.push_str(&format!(
+                "| Interleaving | {} schedules; order controlled in {} runs, not controlled in {}{} |\n",
+                i.schedules,
+                i.controlled,
+                i.uncontrolled,
+                reason.unwrap_or_default()
+            ));
+        }
         md.push_str(&format!(
             "| Duration | {} |\n\n",
             format_duration_ms(clean.duration_ms)
@@ -290,6 +341,7 @@ pub(super) fn build_explore_report(
         forbidden_calls,
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         shrunk_repros,
+        interleave: None,
         passed_runs,
         out_dir,
     }

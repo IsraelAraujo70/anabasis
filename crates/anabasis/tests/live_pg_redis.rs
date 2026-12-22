@@ -562,6 +562,7 @@ database:
         slot: 0,
         require_git_tracked_files: false,
         skip_formal: true,
+        pg_proxy: None,
     };
 
     let evidence_dir = tmp.path().join("evidence-pg-pass");
@@ -655,6 +656,7 @@ fn live_redis_seed_read_write_bullmq_queue_and_flushall() {
         slot: 0,
         require_git_tracked_files: false,
         skip_formal: true,
+        pg_proxy: None,
     };
 
     let evidence_dir = tmp.path().join("evidence-redis");
