@@ -396,7 +396,7 @@ actions:
     .unwrap();
 
     let defaults = FormalDefaults::default();
-    let report = synthesize(&SynthesizeOptions {
+    let options = SynthesizeOptions {
         spec: Some(&tla_path),
         cfg: Some(&cfg_path),
         map: &map_path,
@@ -409,8 +409,8 @@ actions:
         concurrent: false,
         formal_defaults: &defaults,
         search_roots: &[],
-    })
-    .unwrap();
+    };
+    let report = synthesize(&options).unwrap();
 
     assert_eq!(report.status, SynthesizeStatus::Synthesized);
     assert_eq!(report.specs[0].steps, 1);
@@ -438,6 +438,13 @@ actions:
     assert!(debits_obj.contains_key("t1"));
     assert!(debits_obj.contains_key("t2"));
     assert!(debits_obj.contains_key(everystate::conform::REST_KEY));
+    assert!(!yaml.contains("hidden_actions"), "{yaml}");
+
+    // A template that observes only the action is enough for a burst.
+    let map = std::fs::read_to_string(&map_path).unwrap();
+    let (bare, _) = map.split_once("          probes: [wallet_state]").unwrap();
+    std::fs::write(&map_path, bare).unwrap();
+    synthesize(&options).unwrap();
 }
 
 #[test]

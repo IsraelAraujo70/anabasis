@@ -82,7 +82,8 @@ impl WalletState {
 struct RaceWindow {
     /// How long the first request waits for a second one.
     wait: Duration,
-    mu: Mutex<usize>,
+    /// Requests in the window, and how many times two of them met.
+    mu: Mutex<(usize, usize)>,
     cv: Condvar,
 }
 
@@ -90,7 +91,7 @@ impl RaceWindow {
     fn new(wait: Duration) -> Self {
         Self {
             wait,
-            mu: Mutex::new(0),
+            mu: Mutex::new((0, 0)),
             cv: Condvar::new(),
         }
     }
@@ -99,13 +100,15 @@ impl RaceWindow {
     /// critical check window; wakes immediately as soon as 2+ threads overlap.
     fn overlap_briefly(&self) {
         let mut in_flight = self.mu.lock().unwrap();
-        *in_flight += 1;
-        if *in_flight >= 2 {
+        in_flight.0 += 1;
+        if in_flight.0 >= 2 {
+            in_flight.1 += 1;
             self.cv.notify_all();
         } else {
+            let met = in_flight.1;
             let (guard, _) = self
                 .cv
-                .wait_timeout_while(in_flight, self.wait, |n| *n < 2)
+                .wait_timeout_while(in_flight, self.wait, |n| n.1 == met)
                 .unwrap();
             in_flight = guard;
         }
@@ -113,7 +116,7 @@ impl RaceWindow {
         // Brief yield so both racing threads complete their pre-check before mutating.
         thread::sleep(Duration::from_millis(2));
         let mut in_flight = self.mu.lock().unwrap();
-        *in_flight = in_flight.saturating_sub(1);
+        in_flight.0 -= 1;
     }
 }
 

@@ -49,7 +49,7 @@ pub struct FormalSpec {
     pub hidden: Option<u32>,
     /// The model's actions that may happen without being observed. Maps to
     /// `everystate::conform::ConformOptions.hidden_actions`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_actions: Vec<String>,
     /// Maps to `everystate::conform::ConformOptions.stutter`.
     #[serde(default)]

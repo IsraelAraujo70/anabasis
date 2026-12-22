@@ -506,8 +506,8 @@ pub(super) fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result
     }
     validate_observe_state(&obs.state)?;
     let resolved = obs.resolve_with_defaults(formal.observe_defaults.as_ref());
-    if resolved.action.is_none() && resolved.state.is_empty() {
-        bail!("observe must declare at least action or a non-empty state map");
+    if resolved.action.is_none() && resolved.burst.is_empty() && resolved.state.is_empty() {
+        bail!("observe must declare at least action, burst, or a non-empty state map");
     }
     Ok(())
 }

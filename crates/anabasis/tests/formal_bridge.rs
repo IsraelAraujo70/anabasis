@@ -353,6 +353,72 @@ fn a_burst_allows_each_of_its_actions_once_and_only_in_its_step() {
 }
 
 #[test]
+fn a_burst_needs_no_state_or_initial_observation() {
+    let open_t1 = "burst: [{ action: OpenAndDebit, params: [t1] }]";
+    let approve =
+        r#"{ action: Approve, params: [t1], state: { status: { t1: "APPROVED", "...": 0 } } }"#;
+    // Without a state, the next observation tells what the burst did.
+    let report = check_wallet(0, &[], &[open_t1, approve]);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(report.observations, 2);
+    assert_eq!(report.covered_actions, ["Approve", "OpenAndDebit"]);
+
+    // Without stuttering, one of its actions has to take effect, first observation or not.
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    formal.stutter = Some(false);
+    let no_effect = project(
+        &format!("{{ {open_t1}, {WALLET_INIT} }}"),
+        None,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        Some(1),
+        None,
+    );
+    let init = project(
+        WALLET_INIT,
+        None,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+        None,
+    );
+    for trace in [vec![no_effect.clone()], vec![init, no_effect]] {
+        let report =
+            check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap();
+        assert_eq!(report.status, FormalStatus::Mismatch);
+        assert!(
+            report.message.contains("concurrent actions of the burst"),
+            "{}",
+            report.message
+        );
+    }
+}
+
+#[test]
+fn the_hint_of_a_burst_names_only_steps_outside_it() {
+    let refund = |hidden, actions: &[&str]| {
+        let trace = [
+            WALLET_INIT,
+            r#"{ action: OpenAndDebit, params: [t1] }"#,
+            r#"{ burst: [{ action: Refund, params: [t1] }], state: { status: { t1: "REFUNDED", "...": 0 } } }"#,
+        ];
+        check_wallet(hidden, actions, &trace)
+    };
+    let hints = refund(0, &[]).diagnostics.unwrap().hints.join("\n");
+    assert!(hints.contains("if Approve(t1) had happened"), "{hints}");
+    assert!(hints.contains("hidden: 1"), "{hints}");
+    assert_eq!(refund(1, &["Approve"]).status, FormalStatus::Conforms);
+
+    // No unobserved step explains a state that no action of the burst leads to.
+    let failed = r#"{ burst: [{ action: Refund, params: [t1] }], state: { status: { t1: "PROCESSING", "...": 0 } } }"#;
+    let hints = check_wallet(0, &[], &[WALLET_INIT, failed])
+        .diagnostics
+        .unwrap()
+        .hints;
+    assert!(hints.is_empty(), "{hints:?}");
+}
+
+#[test]
 fn an_inferred_action_is_not_coverage() {
     let report = check_wallet(
         1,

@@ -647,7 +647,8 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
             Some(Json::Obj(o)) => Some(o),
             Some(_) => return Err(bad("\"state\" must be a JSON object mapping variable names to values".into())),
         };
-        if action.is_none() && st.is_none() {
+        let burst = read_burst(model, &j).map_err(bad)?;
+        if action.is_none() && st.is_none() && burst.is_empty() {
             ignored += 1;
             continue;
         }
@@ -679,7 +680,6 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
         } else if params.is_some() {
             return Err(bad("\"params\" needs an \"action\"".into()));
         }
-        let burst = read_burst(model, &j).map_err(bad)?;
         if !burst.is_empty() && action.is_some() {
             return Err(bad("an observation has either an \"action\" or a \"burst\", not both".into()));
         }
@@ -1098,7 +1098,7 @@ impl<'a> Engine<'a> {
     /// Explains why observation `oi` matches no step from `frontier`.
     fn diagnose(&mut self, frontier: &[u32], oi: usize, rep: &mut Report) -> R<()> {
         let o = &self.obs[oi];
-        let first_state = oi == 0 && o.action.is_none();
+        let first_state = oi == 0 && o.action.is_none() && o.burst.is_empty();
         let mask = self.action_mask(oi);
         // every step the spec allows here: (action, state after it)
         let mut cands: Vec<(Option<usize>, StateRef)> = vec![];
@@ -1239,18 +1239,24 @@ impl<'a> Engine<'a> {
         self.opts.limit = saved_limit.min(20_000);
         // anabasis: the search is over every action, and names the ones that would have to go
         // unobserved, instead of proposing to raise the number of hidden steps for all of them.
-        // Before the first observation and in a burst, the last step is one of them too.
-        let whole = first_state || !self.obs[oi].burst.is_empty();
+        let burst = !self.obs[oi].burst.is_empty();
+        let saved_hidden = self.opts.hidden;
         let allowed = self.opts.hidden_actions.take();
-        for h in 1..=self.opts.hidden.min(3) + 3 {
-            let steps = if whole { Some(h - 1) } else { Some(h) };
-            let Ok(adv) = self.advance(frontier, oi, Zero::No, steps) else { break };
+        for h in 1..=saved_hidden.min(3) + 3 {
+            self.opts.hidden = h;
+            let steps = if first_state { Some(h - 1) } else { Some(h) };
+            let found = if burst { self.advance_burst(frontier, oi, Zero::No) } else { self.advance(frontier, oi, Zero::No, steps) };
+            let Ok(adv) = found else { break };
             let path = adv.next.first().map(|&id| {
                 let mut names = vec![];
-                let mut i = if whole { id } else { self.nodes[id as usize].parent };
+                let mut i = id;
                 while i as usize >= keep && i != NONE {
-                    names.push(self.label(self.nodes[i as usize].action as usize));
-                    i = self.nodes[i as usize].parent;
+                    let nd = &self.nodes[i as usize];
+                    // the step into the first observation is unobserved too
+                    if nd.obs == NONE || first_state {
+                        names.push(self.label(nd.action as usize));
+                    }
+                    i = nd.parent;
                 }
                 names.reverse();
                 names
@@ -1266,6 +1272,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.opts.hidden_actions = allowed;
+        self.opts.hidden = saved_hidden;
         self.opts.limit = saved_limit;
         self.cut = cut;
         self.cut_name = cut_name;
@@ -1338,7 +1345,7 @@ fn run(eng: &mut Engine) -> R<Report> {
         let (index, line) = (eng.obs[oi].index, eng.obs[oi].line);
         let plain = eng.obs[oi].action.is_none();
         let burst = !eng.obs[oi].burst.is_empty();
-        let (zero, steps) = if oi == 0 && plain {
+        let (zero, steps) = if oi == 0 && plain && !burst {
             (Zero::Tag, eng.opts.hidden.checked_sub(1))
         } else {
             (if eng.opts.stutter && plain { Zero::Stutter } else { Zero::No }, Some(eng.opts.hidden))
