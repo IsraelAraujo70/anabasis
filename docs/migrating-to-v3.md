@@ -179,7 +179,7 @@ Next == \/ Reserve
 With `hidden_actions: [Next]`, `validate` answers (exit `3`):
 
 ```text
-formal.hidden_actions: 'Next' stands for every step of the model without a name of its own
+formal.hidden_actions ('internal' in an action map): 'Next' stands for every step of the model without a name of its own
 ```
 
 Give the step a name, and list it with `hidden_actions: [Release]`:
@@ -190,6 +190,40 @@ Release == held = 1 /\ held' = 0
 Next == \/ Reserve
         \/ Release
 ```
+
+## The name of a group cannot be a hidden action
+
+An operator that puts actions together is not one of them. Some of its steps may
+be reported by its name: those written in place, and those under an `\E` over a set
+that depends on the state.
+
+```tla
+Drop == held > 0 /\ held' = held - 1
+System == \/ \E i \in 1..held : Drop
+          \/ (held = 1 /\ held' = 5)
+Next == \/ Reserve
+        \/ System
+```
+
+With `hidden_actions: [System]`, `validate` answers (exit `3`):
+
+```text
+formal.hidden_actions ('internal' in an action map): 'System' groups actions: Drop, steps without a name (line 8)
+```
+
+Give each one an operator, with the `\E` inside, and list the internal ones, here
+with `hidden_actions: [AnyDrop]`:
+
+```tla
+Drop == held > 0 /\ held' = held - 1
+AnyDrop == \E i \in 1..held : Drop
+Refill == held = 1 /\ held' = 5
+System == AnyDrop \/ Refill
+Next == \/ Reserve
+        \/ System
+```
+
+Section 5.1 of the [contract](contract.md) has the whole rule.
 
 ## Concurrent requests say what each one does
 

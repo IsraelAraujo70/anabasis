@@ -200,7 +200,17 @@ fn guide_hidden_without_the_list() {
 
 #[test]
 fn guide_next_is_not_a_hidden_action() {
-    let [old, error, new] = &guide_blocks("`Next` cannot be a hidden action")[..] else {
+    hidden_action_is_refused("`Next` cannot be a hidden action", "Next", "Release");
+}
+
+#[test]
+fn guide_a_group_is_not_a_hidden_action() {
+    let heading = "The name of a group cannot be a hidden action";
+    hidden_action_is_refused(heading, "System", "AnyDrop");
+}
+
+fn hidden_action_is_refused(heading: &str, refused: &str, accepted: &str) {
+    let [old, error, new] = &guide_blocks(heading)[..] else {
         panic!("blocks");
     };
     let wallet = Wallet::new();
@@ -223,9 +233,9 @@ fn guide_next_is_not_a_hidden_action() {
             ),
         );
     };
-    write(old, "Next");
+    write(old, refused);
     wallet.expect("anabasis validate stock.yaml", 3, error);
-    write(new, "Release");
+    write(new, accepted);
     wallet.expect("anabasis validate stock.yaml", 0, "");
 }
 

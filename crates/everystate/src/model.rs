@@ -173,6 +173,8 @@ pub struct Model {
     pub actions: Vec<Action>,
     // anabasis: the name of the steps of Next that are not an operator of their own (see `split`).
     pub next_name: String,
+    // anabasis: the next-state relation before `split` takes it apart.
+    pub next: Option<(N, C)>,
     pub invariants: Vec<Pred>,
     pub implied_inits: Vec<Pred>,
     pub implied_actions: Vec<Pred>,
@@ -711,6 +713,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
             init_labels: vec![],
             actions: vec![],
             next_name: String::new(),
+            next: None,
             invariants: vec![],
             implied_inits: vec![],
             implied_actions: vec![],
@@ -1025,6 +1028,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
 
     // ---- split Next into actions ----
     let mut next_name = String::new();
+    let next = b.next_pred.as_ref().map(|(e, ctx, _)| (*e, ctx.clone()));
     if let Some((e, ctx, nm)) = b.next_pred.take() {
         let nm = if nm.is_empty() { "Action".to_string() } else { nm };
         let held = b.next_subs.take().map(|(loc, m)| (e as *const Node as usize, loc, m));
@@ -1152,6 +1156,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
         init_labels: b.init_labels,
         actions: b.actions,
         next_name,
+        next,
         invariants: b.invariants,
         implied_inits: b.implied_inits,
         implied_actions: b.implied_actions,

@@ -103,7 +103,8 @@ thread-local read at each of these points.
   action properties along the candidate behaviours; the burst search does too.
 - `src/model.rs`: `Model::next_name` is the name that every step of `Next`
   without an operator of its own gets, which `hidden_actions` refuses because it
-  stands for any of them.
+  stands for any of them. `Model::next` is the next-state relation as written,
+  which anabasis reads to refuse the name of any other group of actions.
 
 ### To refuse what SANY refuses
 

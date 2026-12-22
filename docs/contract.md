@@ -910,9 +910,10 @@ formal:
 - List only internal steps, such as the read half of a read-then-write. Do not
   list an action that a request, a job or a webhook performs: observe it.
 - `validate` refuses (exit `3`) `hidden` or `formal.default_hidden` above `0`
-  without `hidden_actions`, and a name that is not an action of the model.
-  There is no way to allow every action: `Next` itself, the name of the steps
-  that have no operator of their own, is refused too.
+  without `hidden_actions`, a name that is not an action of the model, and a
+  name that does not stand for one action (below). There is no way to allow
+  every action: `Next` itself, the name of the steps that have no operator of
+  their own, is refused too.
 - An inferred step has `inferred: true` in `formal.json` and is not coverage
   (Section 5.3).
 - The service does not wait for the test to look, so a listed step may also come
@@ -926,6 +927,48 @@ formal:
   covered (Section 5.3).
 - The first observation, when it names no `action` (usually `formal.initial`),
   has to match an initial state of the model. Steps before it are unobserved.
+
+**A name has to stand for one action.** The checker calls a step by the
+innermost operator it can take apart. A step it cannot take apart, or one
+written in place, gets the name of the group around it:
+
+```tla
+System == \/ \E i \in 1..Len(q) : Post(i)          \* called System, not Post
+          \/ paid > 5 /\ paid' = 0 /\ UNCHANGED q   \* called System
+```
+
+To list `System` would let both go unobserved, so it is refused, and the message
+says what is inside. Conditions on the current state, `\E` and `LET` do not
+count. What is left of the definition is a group when:
+
+- a `\/` has the step of another named operator as an alternative, next to
+  anything else: another operator, or a step written in place. This also holds
+  when the `\/` stands next to other changes, as in `(A \/ B) /\ x' = 1`;
+- an `IF` or a `CASE` chooses between the steps of two or more named operators;
+- all it does is to apply an operator that is a group;
+- different operators have that name, in two `LET`s or two modules.
+
+These stand for one action, and are accepted:
+
+- `Settle(i) == Guard /\ DoSettle(i)`, and `AnyPost == \E i \in 1..Len(q) : Post(i)`:
+  one operator does all of it. With a second one next to it, `AnyPost` is a group;
+- `Approve(t) == \/ ... \/ ...`, with alternatives that have no names. The checker
+  cannot tell whether they are cases of one action, so what is written in place
+  under a name is what the name allows;
+- `IF c THEN Reject(i) ELSE x' = 1 /\ ...`: one case is left to an operator, and the
+  others are written in place;
+- `x' = 1 /\ IF c THEN SetA ELSE SetB`: the operators say how some of the variables
+  change, next to other changes. They are helpers, not steps.
+
+A group whose actions the checker takes apart is not needed in the list: each
+action has its own name there. To list one that lost its name, move the `\E` into
+an operator of its own (`AnyPost`), and give a step written in place an operator.
+If a name is an operator of the model but not the name of a step, the message says
+which name its steps have, and why.
+
+To observe a group (`observe.action`, or a key of `calls`) is allowed. It says that
+one of its actions happened and not which, and coverage counts all of them as one
+action. `validate` warns about each such name in `formal_models[].model.warnings`.
 
 #### Concurrent requests (`observe.burst`)
 
@@ -1212,7 +1255,8 @@ also takes `effect_optional`, `refused` and `try_forbidden` (Section 5.1).
 **`internal`.** A consumer, a job, the part of a request that comes after the one
 the test sees. This list is the only place to say it: it becomes
 `formal.hidden_actions` in every generated spec, and `formal.hidden_actions` in a
-map is refused. `Next` is refused, as in a spec.
+map is refused. `Next` and the names of groups are refused, as in a spec
+(Section 5.1).
 
 - `explore` and `synthesize` never send anything for an internal action. They go
   through it in the model to reach what comes next.

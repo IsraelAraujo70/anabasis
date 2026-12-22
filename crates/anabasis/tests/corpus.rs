@@ -70,6 +70,21 @@ const CORPUS: &[Row] = &[
         1,
         "mismatch",
     ),
+    // The approval that never came, hidden behind the name of a group that has it. The name is
+    // refused, in a spec and in a map; with only what is internal listed, the bug is found.
+    row(RefundWithoutApproval, Run("approve-grouped"), 2, "error"),
+    row(
+        RefundWithoutApproval,
+        ExploreMap("approve-grouped"),
+        3,
+        "null",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("approve-grouped-named"),
+        1,
+        "mismatch",
+    ),
     row(LostUpdate, Run("concurrent-open-two"), 1, "mismatch"),
     row(DoubleDebitRace, Run("concurrent-open-same"), 1, "mismatch"),
     // An answer that does not agree with what happened.
@@ -129,6 +144,11 @@ fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
     for file in ["WalletLedger.tla", "WalletLedger.cfg", "action-map.yaml"] {
         std::fs::copy(example.join(file), dir.join(file)).unwrap();
     }
+    std::fs::copy(
+        tests.join("fixtures/corpus/WalletSystem.tla"),
+        dir.join("WalletSystem.tla"),
+    )
+    .unwrap();
     // Every corpus spec sends the two racing requests, so the first one can wait long for its
     // rival; explore also opens transactions alone.
     // A refund alone waits too, so there the rival, which comes with it, gets less.
@@ -162,7 +182,12 @@ fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
                 let map = map.replace("expect: 200 }", "expect: 200, effect_optional: true }");
                 std::fs::write(dir.join("action-map.yaml"), map).unwrap();
             }
-            cmd.args(["explore", "--spec", "WalletLedger.tla", "--map"]);
+            let model = match row.cmd {
+                ExploreMap("approve-grouped") => "WalletSystem.tla",
+                _ => "WalletLedger.tla",
+            };
+            cmd.args(["explore", "--spec", model, "--cfg", "WalletLedger.cfg"]);
+            cmd.arg("--map");
             cmd.args(["action-map.yaml", "--seed", &seed.to_string()]);
             cmd.args(["--iterations", &iterations.to_string()]);
             cmd.args(["--max-depth", "8", "--concurrency", "0.35", "--out", "out"]);

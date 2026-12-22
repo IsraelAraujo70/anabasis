@@ -1,0 +1,19 @@
+# "System" is everything the service does by itself, the approval included.
+requires: { services: [wallet] }
+formal:
+  init: Init
+  next: SystemNext
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      status:
+        t1: { from: probe.wallet_state.status.t1 }
+        t2: { from: probe.wallet_state.status.t2 }
+  initial: {}
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, body: { tx: "{{param.0}}" }, expect: 200 }
+  Refund: { POST: wallet/tx/refund, body: { tx: "{{param.0}}" }, expect: 200 }
+internal: [System]

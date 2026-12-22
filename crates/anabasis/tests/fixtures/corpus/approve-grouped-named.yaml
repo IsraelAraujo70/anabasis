@@ -1,0 +1,45 @@
+id: approve-grouped-named
+title: The same, with only the internal action listed
+source: planted-bug corpus
+requires:
+  services: [wallet]
+formal:
+  spec: WalletSystem.tla
+  cfg: WalletLedger.cfg
+  init: Init
+  next: NamedNext
+  hidden: 1
+  hidden_actions: [Fail]
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      status:
+        t1: { from: probe.wallet_state.status.t1 }
+        t2: { from: probe.wallet_state.status.t2 }
+      debits:
+        t1: { from: probe.wallet_state.debits.t1, as: int }
+        t2: { from: probe.wallet_state.debits.t2, as: int }
+      refunds:
+        t1: { from: probe.wallet_state.refunds.t1, as: int }
+        t2: { from: probe.wallet_state.refunds.t2, as: int }
+  initial: {}
+steps:
+  - type: http
+    name: open-t1
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+  - type: http
+    name: refund-t1
+    service: wallet
+    method: POST
+    path: /tx/refund
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: Refund, params: [t1] }
