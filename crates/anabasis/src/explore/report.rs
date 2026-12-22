@@ -1,7 +1,6 @@
 //! Exploration report schema (`ShrunkRepro`, `ExploreReport`), redaction,
 //! JSON/Markdown rendering, bounded dual-track replay copying, and filesystem helpers.
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,9 @@ use crate::formal::FormalStatus;
 use crate::interleave::InterleaveSummary;
 use crate::redact;
 use crate::runner::RunResult;
+use crate::synthesize::ActionMap;
 
+use super::SeenActions;
 use super::compile::FORBIDDEN_STEP_PREFIX;
 use super::driver::{CandidateEvent, CandidateTrace};
 use super::shrink::FailureKind;
@@ -59,6 +60,13 @@ impl ShrunkRepro {
     }
 }
 
+/// An action of the model that no run saw the service do.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoverageGap {
+    pub action: String,
+    pub reason: String,
+}
+
 /// Totals of `anabasis explore --interleave`, over the iterations with a concurrent burst.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InterleaveTotals {
@@ -96,6 +104,12 @@ pub struct ExploreReport {
     pub covered_actions: Vec<String>,
     pub uncovered_actions: Vec<String>,
     pub coverage_pct: f64,
+    /// Actions only the test did, in place of something outside the service. Not covered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulated_actions: Vec<String>,
+    /// Why each action of `uncovered_actions` is there, and what would cover it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<CoverageGap>,
     pub bugs_found: usize,
     pub inconclusive_runs: usize,
     /// Requests for an action the model forbids in the state they were sent in.
@@ -153,6 +167,19 @@ impl ExploreReport {
                 .map(|a| redact::text(a, &[]))
                 .collect(),
             coverage_pct: self.coverage_pct,
+            simulated_actions: self
+                .simulated_actions
+                .iter()
+                .map(|a| redact::text(a, &[]))
+                .collect(),
+            gaps: self
+                .gaps
+                .iter()
+                .map(|gap| CoverageGap {
+                    action: redact::text(&gap.action, &[]),
+                    reason: redact::text(&gap.reason, &[]),
+                })
+                .collect(),
             bugs_found: self.bugs_found,
             inconclusive_runs: self.inconclusive_runs,
             forbidden_calls: self.forbidden_calls,
@@ -235,15 +262,18 @@ impl ExploreReport {
                 .collect();
             md.push_str(&format!("- **Covered:** {}\n", list.join(", ")));
         }
-        if clean.uncovered_actions.is_empty() {
+        if clean.gaps.is_empty() {
             md.push_str("- **Uncovered:** _none_\n\n");
         } else {
-            let list: Vec<String> = clean
-                .uncovered_actions
-                .iter()
-                .map(|a| format!("`{}`", md_cell(a)))
-                .collect();
-            md.push_str(&format!("- **Uncovered:** {}\n\n", list.join(", ")));
+            md.push_str("\n| Uncovered | Why |\n| --- | --- |\n");
+            for gap in &clean.gaps {
+                md.push_str(&format!(
+                    "| `{}` | {} |\n",
+                    md_cell(&gap.action),
+                    md_cell(&gap.reason)
+                ));
+            }
+            md.push('\n');
         }
 
         md.push_str("## Discovered Bugs\n\n");
@@ -295,6 +325,13 @@ pub fn serialize_redacted_json(report: &ExploreReport) -> Result<String> {
     serde_json::to_string_pretty(&clean).context("failed to format explore.json")
 }
 
+fn times(n: usize) -> String {
+    match n {
+        1 => "once".to_string(),
+        n => format!("{n} times"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_explore_report(
     spec: String,
@@ -302,7 +339,8 @@ pub(super) fn build_explore_report(
     iterations: usize,
     unique_states: usize,
     declared_actions: &[String],
-    covered_set: &BTreeSet<String>,
+    action_map: &ActionMap,
+    seen: &SeenActions,
     passed_runs: usize,
     inconclusive_runs: usize,
     forbidden_calls: usize,
@@ -312,14 +350,46 @@ pub(super) fn build_explore_report(
 ) -> ExploreReport {
     let covered_actions: Vec<String> = declared_actions
         .iter()
-        .filter(|a| covered_set.contains(*a))
+        .filter(|a| seen.covered.contains(*a))
         .cloned()
         .collect();
     let uncovered_actions: Vec<String> = declared_actions
         .iter()
-        .filter(|a| !covered_set.contains(*a))
+        .filter(|a| !seen.covered.contains(*a))
         .cloned()
         .collect();
+    let simulated_actions = uncovered_actions
+        .iter()
+        .filter(|a| seen.simulated.contains(*a))
+        .cloned()
+        .collect();
+    let gap = |action: &String| {
+        let (answered, refused) = seen.answers.get(action).copied().unwrap_or_default();
+        let reason = if let Some(why) = action_map.cannot_exercise(action) {
+            why.to_string()
+        } else if answered > 0 && refused == answered {
+            format!(
+                "called {}, refused every time: see why the service refuses it",
+                times(answered)
+            )
+        } else if seen.inferred.contains(action) {
+            "only inferred: no value read shows what it did".to_string()
+        } else if answered > 0 {
+            format!(
+                "called {}, refused {refused}, and no run that conforms shows it happened",
+                times(answered)
+            )
+        } else {
+            "no walk that conforms got to it: raise --iterations or --max-depth (a call of several \
+             steps is not made while an internal action may disable it)"
+                .to_string()
+        };
+        CoverageGap {
+            action: action.clone(),
+            reason,
+        }
+    };
+    let gaps = uncovered_actions.iter().map(gap).collect();
     let total_actions = declared_actions.len();
     let coverage_pct = if total_actions == 0 {
         100.0
@@ -336,6 +406,8 @@ pub(super) fn build_explore_report(
         covered_actions,
         uncovered_actions,
         coverage_pct,
+        simulated_actions,
+        gaps,
         bugs_found: shrunk_repros.len(),
         inconclusive_runs,
         forbidden_calls,

@@ -416,17 +416,24 @@ impl SuiteOutput {
                     }
                 }
 
-                if !rep.inferred_actions.is_empty() {
-                    let names = rep
-                        .inferred_actions
-                        .iter()
-                        .map(|a| md_inline_code(&a.action, 80))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    md.push_str(&format!(
-                        "\nInferred, never observed ({}, not counted as covered): {names}\n",
-                        rep.inferred_actions.len(),
-                    ));
+                for (actions, what) in [
+                    (&rep.inferred_actions, "Inferred, never observed"),
+                    (
+                        &rep.simulated_actions,
+                        "Simulated by the test, never done by the service",
+                    ),
+                ] {
+                    if !actions.is_empty() {
+                        let names: Vec<String> = actions
+                            .iter()
+                            .map(|a| md_inline_code(&a.action, 80))
+                            .collect();
+                        md.push_str(&format!(
+                            "\n{what} ({}, not counted as covered): {}\n",
+                            actions.len(),
+                            names.join(", "),
+                        ));
+                    }
                 }
 
                 if !rep.uncovered_actions.is_empty() {

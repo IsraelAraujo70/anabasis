@@ -863,6 +863,7 @@ fn extract_failed_step_handles_formal_violations() {
         declared_actions: vec!["OpenAndDebit".into()],
         covered_actions: vec!["OpenAndDebit".into()],
         inferred_actions: Vec::new(),
+        simulated_actions: Vec::new(),
         behavior: Vec::new(),
         diagnostics: Some(formal::FormalDiagnostics {
             step_index: Some(1),

@@ -14,9 +14,9 @@ use crate::spec::{
 };
 
 use super::SynthesizeOptions;
-use super::action_map::{
-    ActionMap, ActionTemplate, ConcurrencyConfig, interpolate_initial_observe, render_yaml_value,
-};
+use super::action_map::{ActionMap, ConcurrencyConfig, MappedAction};
+use super::observe::Observer;
+use super::placeholders::{interpolate_initial_observe, render_yaml_value};
 use super::trace::{ExtractedTrace, TraceKind, TraceTransition};
 
 #[derive(Debug, Clone)]
@@ -26,6 +26,8 @@ pub(super) struct CompiledSpec {
     pub(super) trace_len: usize,
     pub(super) concurrent_groups: usize,
     pub(super) actions: Vec<String>,
+    /// Actions of the trace that no step runs or waits for.
+    pub(super) not_driven: Vec<String>,
 }
 
 struct ExpandedTransition {
@@ -48,65 +50,73 @@ pub(super) fn compile_trace_to_spec(
     let mut trace_actions: Vec<String> = Vec::new();
 
     if trace.transitions.is_empty() {
-        if let Some(init_tpl) = action_map.actions.get("Init") {
-            let synthetic = TraceTransition {
-                action: "Init".to_string(),
-                action_label: Some("Init".to_string()),
-                params: Vec::new(),
-                named_params: BTreeMap::new(),
-                prev_state: trace.initial_state.clone(),
-                state: trace.initial_state.clone(),
-            };
-            let steps = expand_transition_steps(1, &synthetic, init_tpl)?;
-            trace_actions.push("Init".to_string());
-            expanded.push(ExpandedTransition {
-                step_index: 1,
-                action: "Init".to_string(),
-                burst: None,
-                steps,
-            });
-        } else {
-            bail!(
-                "counterexample occurred in Init with 0 transitions and action_map has no 'Init' action template"
-            );
+        bail!(
+            "the counterexample is an initial state of the model: no request leads to it, so \
+             there is no spec to write. Fix Init, or the property"
+        );
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    for tr in &trace.transitions {
+        if !action_map.actions.contains_key(&tr.action) && !missing.contains(&&*tr.action) {
+            missing.push(&tr.action);
         }
-    } else {
-        for (i, tr) in trace.transitions.iter().enumerate() {
-            let step_index = i + 1;
-            let tpl = action_map.actions.get(&tr.action).ok_or_else(|| {
-                let mapped: Vec<&str> = action_map.actions.keys().map(String::as_str).collect();
-                anyhow!(
-                    "TLA+ trace step {step_index} executes action '{}', which has no entry in action_map.actions (mapped actions: [{}])",
-                    tr.action,
-                    mapped.join(", ")
-                )
-            })?;
-            let steps = expand_transition_steps(step_index, tr, tpl)?;
-            trace_actions.push(tr.action.clone());
-            expanded.push(ExpandedTransition {
-                step_index,
-                action: tr.action.clone(),
-                burst: match steps.as_slice() {
-                    [Step::Http(h)] => Some(tr.burst_action(tpl, &h.expect.status)),
-                    _ => None,
-                },
-                steps,
-            });
+    }
+    if !missing.is_empty() {
+        bail!(
+            "the trace needs [{}], not in the action map: say in calls, internal or simulated how \
+             each one happens",
+            missing.join(", ")
+        );
+    }
+
+    let mut observer = Observer::new(action_map);
+    // Internal actions with nothing to show them, in a row since the last step.
+    let (mut silent_run, mut longest_silent_run) = (0, 0);
+    for (i, tr) in trace.transitions.iter().enumerate() {
+        let step_index = i + 1;
+        let action = &action_map.actions[&tr.action];
+        let steps = observer.steps(step_index, tr)?;
+        trace_actions.push(tr.action.clone());
+        if steps.is_empty() {
+            silent_run += 1;
+            longest_silent_run = longest_silent_run.max(silent_run);
+            continue;
         }
+        silent_run = 0;
+        expanded.push(ExpandedTransition {
+            step_index,
+            action: tr.action.clone(),
+            burst: match steps.as_slice() {
+                [Step::Http(h)] if action.single_request().is_some() => {
+                    Some(tr.burst_action(action, &h.expect.status))
+                }
+                _ => None,
+            },
+            steps,
+        });
     }
 
     let (steps, concurrent_groups) =
         apply_concurrency_grouping(expanded, &action_map.concurrency, concurrency_enabled);
 
     if steps.is_empty() {
-        bail!("synthesized trace produced 0 steps after mapping actions");
+        bail!(
+            "no step to run: the service does every action of the trace by itself ([{}])",
+            trace_actions.join(", ")
+        );
     }
 
     let base_id = build_spec_id(&action_map.id_prefix, &trace.kind);
     let id = deduplicate_id(base_id, used_ids);
     let title = build_spec_title(&trace.root_name, &trace.kind);
     let source = build_spec_source(action_map, trace);
-    let mut formal = build_output_formal_spec(action_map, trace, out_hint, search_roots)?;
+    let mut formal = build_output_formal_spec(
+        action_map,
+        trace,
+        longest_silent_run,
+        out_hint,
+        search_roots,
+    )?;
 
     // Allow `formal.initial` to reference `{{state.<var>}}` from the TLA+ Init state.
     if let Some(init_obs) = &formal.initial {
@@ -122,13 +132,18 @@ pub(super) fn compile_trace_to_spec(
         formal: Some(formal),
         steps,
     };
-    compact_spec_observations(&mut spec);
+    observer.finish(&mut spec)?;
 
     let yaml = render_and_validate_spec(&spec)?;
     let validated = ReproductionSpec::parse_str(&yaml)
         .context("internal error: synthesized YAML failed spec::parse_str validation")?;
 
+    let not_driven: BTreeSet<&String> = trace_actions
+        .iter()
+        .filter(|a| action_map.is_silent(a))
+        .collect();
     Ok(CompiledSpec {
+        not_driven: not_driven.into_iter().cloned().collect(),
         spec: validated,
         yaml,
         trace_len: trace.transitions.len(),
@@ -140,7 +155,7 @@ pub(super) fn compile_trace_to_spec(
 pub(crate) fn expand_transition_steps(
     step_index: usize,
     tr: &TraceTransition,
-    tpl: &ActionTemplate,
+    tpl: &MappedAction,
 ) -> Result<Vec<Step>> {
     let mut steps = Vec::with_capacity(tpl.steps.len());
     for (sub_idx, raw_step) in tpl.steps.iter().enumerate() {
@@ -164,7 +179,15 @@ pub(crate) fn expand_transition_steps(
                 } else {
                     format!("step-{step_index}-{}-{}", sub_idx + 1, slugify(&tr.action))
                 };
-                map.insert(name_key, serde_yaml::Value::String(auto_name));
+                map.insert(name_key.clone(), serde_yaml::Value::String(auto_name));
+            }
+            // The read inside a wait needs a name too.
+            let name = map[&name_key].clone();
+            if let Some(read) = map
+                .get_mut("step")
+                .and_then(serde_yaml::Value::as_mapping_mut)
+            {
+                read.entry(name_key).or_insert(name);
             }
         }
 
@@ -199,6 +222,8 @@ fn apply_concurrency_grouping(
             let mut end = idx + 1;
             while end < expanded.len()
                 && expanded[end].action == *group_action
+                // An internal action came between them.
+                && expanded[end].step_index == expanded[end - 1].step_index + 1
                 && is_concurrent_groupable(&expanded[end], cfg)
             {
                 end += 1;
@@ -387,7 +412,7 @@ pub(crate) fn merge_observations<'a>(
 /// Strips redundant `probes` and `state` entries from `formal.initial` and every
 /// step's `observe:` whenever `formal.observe_defaults` is declared, keeping
 /// synthesized and explored YAML specs DRY without changing resolved semantics.
-pub(crate) fn compact_spec_observations(spec: &mut ReproductionSpec) {
+pub(super) fn compact_spec_observations(spec: &mut ReproductionSpec) {
     let Some(defaults) = spec
         .formal
         .as_ref()
@@ -425,11 +450,28 @@ fn compact_step_observations(step: &mut Step, defaults: &ObserveDefaults) {
 /// and validates the result with [`ReproductionSpec::parse_str`].
 pub(crate) fn render_and_validate_spec(spec: &ReproductionSpec) -> Result<String> {
     let mut root = serde_yaml::to_value(spec).context("failed to serialize ReproductionSpec")?;
+    untag(&mut root);
     prune_spec_defaults(&mut root);
     let yaml = serde_yaml::to_string(&root).context("failed to render ReproductionSpec YAML")?;
     ReproductionSpec::parse_str(&yaml)
         .context("synthesized YAML failed ReproductionSpec::parse_str validation")?;
     Ok(yaml)
+}
+
+/// `serde_yaml` writes an enum with data as a YAML tag (`!advance`), which the loader of specs does
+/// not read. It reads a mapping with the name as its key.
+fn untag(value: &mut serde_yaml::Value) {
+    match value {
+        serde_yaml::Value::Tagged(tagged) => {
+            let name = tagged.tag.to_string().trim_start_matches('!').to_string();
+            let mut inner = std::mem::take(&mut tagged.value);
+            untag(&mut inner);
+            *value = serde_yaml::Mapping::from_iter([(name.into(), inner)]).into();
+        }
+        serde_yaml::Value::Mapping(map) => map.values_mut().for_each(untag),
+        serde_yaml::Value::Sequence(items) => items.iter_mut().for_each(untag),
+        _ => {}
+    }
 }
 
 fn prune_spec_defaults(root: &mut serde_yaml::Value) {
@@ -586,38 +628,23 @@ pub(crate) fn build_probe_formal_spec(
     cfg_path: Option<&Path>,
     action_map: &ActionMap,
 ) -> Result<FormalSpec> {
-    let tpl = action_map.formal.clone().unwrap_or_default();
-    let cfg = cfg_path.map(display_path).or(tpl.cfg);
-    Ok(FormalSpec {
-        spec: display_path(spec_path),
-        cfg,
-        specification: tpl.specification,
-        init: tpl.init,
-        next: tpl.next,
-        constants: tpl.constants,
-        invariants: tpl.invariants,
-        hidden: tpl.hidden,
-        hidden_actions: tpl.hidden_actions,
-        stutter: tpl.stutter,
-        limit: tpl.limit,
-        constraints: tpl.constraints,
-        mode: tpl.mode,
-        probes: tpl.probes,
-        observe_defaults: tpl.observe_defaults,
-        initial: tpl.initial,
-    })
+    let cfg = cfg_path
+        .map(display_path)
+        .or_else(|| action_map.formal.cfg.clone());
+    Ok(action_map.formal_spec(display_path(spec_path), cfg, 0))
 }
 
 fn build_output_formal_spec(
     action_map: &ActionMap,
     trace: &ExtractedTrace,
+    silent_run: usize,
     out_hint: Option<&Path>,
     search_roots: &[PathBuf],
 ) -> Result<FormalSpec> {
-    let tpl = action_map.formal.clone().unwrap_or_default();
+    let tpl = &action_map.formal;
 
-    let spec = match tpl.spec {
-        Some(explicit) if !explicit.trim().is_empty() => normalize_formal_ref(&explicit),
+    let spec = match &tpl.spec {
+        Some(explicit) if !explicit.trim().is_empty() => normalize_formal_ref(explicit),
         _ => {
             let path = trace.spec_path.as_deref().ok_or_else(|| {
                 anyhow!(
@@ -628,32 +655,15 @@ fn build_output_formal_spec(
         }
     };
 
-    let cfg = match tpl.cfg {
-        Some(explicit) if !explicit.trim().is_empty() => Some(normalize_formal_ref(&explicit)),
+    let cfg = match &tpl.cfg {
+        Some(explicit) if !explicit.trim().is_empty() => Some(normalize_formal_ref(explicit)),
         _ => trace
             .cfg_path
             .as_deref()
             .map(|p| format_output_formal_path(p, out_hint, search_roots)),
     };
 
-    Ok(FormalSpec {
-        spec,
-        cfg,
-        specification: tpl.specification,
-        init: tpl.init,
-        next: tpl.next,
-        constants: tpl.constants,
-        invariants: tpl.invariants,
-        hidden: tpl.hidden,
-        hidden_actions: tpl.hidden_actions,
-        stutter: tpl.stutter,
-        limit: tpl.limit,
-        constraints: tpl.constraints,
-        mode: tpl.mode,
-        probes: tpl.probes,
-        observe_defaults: tpl.observe_defaults,
-        initial: tpl.initial,
-    })
+    Ok(action_map.formal_spec(spec, cfg, silent_run))
 }
 
 fn normalize_formal_ref(raw: &str) -> String {

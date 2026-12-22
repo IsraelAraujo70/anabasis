@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use everystate::conform::{
-    BehaviorStep, ConformOptions, Json as EverystateJson, Report as EverystateReport, check_trace,
-    to_json,
+    BehaviorStep, ConformOptions, Json as EverystateJson, MAX_BURST, Report as EverystateReport,
+    check_trace, to_json,
 };
 use everystate::eval::StateRef;
 use everystate::model::{Action, Model};
@@ -15,7 +15,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::config::FormalDefaults;
 use crate::redact;
-use crate::spec::{FormalMode, FormalSpec};
+use crate::spec::{Actor, FormalMode, FormalSpec};
 
 use super::model::{FormalLoadError, FormalLoadErrorKind, LoadedModel, display_path, load_model};
 use super::projection::{ObservedBurstAction, ProjectedObservation};
@@ -101,6 +101,9 @@ pub struct FormalBehaviorStep {
     /// `true` for a step the checker inferred: no observation shows it happened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inferred: bool,
+    /// `true` for a step that the test took in place of something outside the service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simulated: bool,
     /// 1-based observation index matched by this state (`None` for hidden steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_index: Option<usize>,
@@ -188,6 +191,10 @@ pub struct FormalReport {
     /// Actions that appear in `behavior` only as inferred steps. They are not coverage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inferred_actions: Vec<String>,
+    /// Actions that only the test itself did, standing in for something outside the service. They
+    /// are not coverage either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulated_actions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub behavior: Vec<FormalBehaviorStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +229,7 @@ impl FormalReport {
             declared_actions: Vec::new(),
             covered_actions: Vec::new(),
             inferred_actions: Vec::new(),
+            simulated_actions: Vec::new(),
             behavior: Vec::new(),
             diagnostics: None,
             trace_jsonl: Vec::new(),
@@ -256,6 +264,11 @@ impl FormalReport {
                 .iter()
                 .map(|a| redact::text(a, secrets))
                 .collect(),
+            simulated_actions: self
+                .simulated_actions
+                .iter()
+                .map(|a| redact::text(a, secrets))
+                .collect(),
             behavior: self
                 .behavior
                 .iter()
@@ -268,6 +281,7 @@ impl FormalReport {
                         .map(|a| redact::text(a, secrets)),
                     stutter: step.stutter,
                     inferred: step.inferred,
+                    simulated: step.simulated,
                     observation_index: step.observation_index,
                     step_index: step.step_index,
                     step_name: step.step_name.as_deref().map(|n| redact::text(n, secrets)),
@@ -384,6 +398,15 @@ pub fn check_formal_trace_on_model(
     let jsonl = trace_lines.join("\n");
     let opts = effective_conform_options(formal, defaults);
     let mut raw_report = check_trace(&loaded.model, &jsonl, &opts);
+    let mut observations = observations.to_vec();
+    while raw_report.status == "mismatch"
+        && let Some((index, _, _)) = &raw_report.failed
+        && let Some((earlier, report)) =
+            already_happened(&loaded.model, &observations, *index - 1, &opts)?
+    {
+        observations = earlier;
+        raw_report = report;
+    }
     if raw_report.status == "mismatch"
         && let Some((index, _, _)) = &raw_report.failed
         && let Some((message, hint)) =
@@ -395,10 +418,70 @@ pub fn check_formal_trace_on_model(
     Ok(build_formal_report(
         loaded,
         formal.mode,
-        observations,
+        &observations,
         trace_lines,
         &raw_report,
     ))
+}
+
+/// An internal action does not wait for the read that names it: the service may have done it before
+/// an earlier observation, unobserved. When `trace` fails at `at` because of that, returns it with
+/// the action in the latest observation where it fits, and the report of the check. The action
+/// still has to have happened.
+fn already_happened(
+    model: &Model,
+    trace: &[ProjectedObservation],
+    at: usize,
+    opts: &ConformOptions,
+) -> Result<Option<(Vec<ProjectedObservation>, EverystateReport)>> {
+    let Some(action) = &trace[at].action else {
+        return Ok(None);
+    };
+    let internal = opts.hidden_actions.iter().flatten().any(|a| a == action);
+    if !internal || opts.hidden == 0 || trace[at].actors != [Actor::Reader] {
+        return Ok(None);
+    }
+    let entry = |action: &str, params: &Option<Value>, happened| {
+        Some(ObservedBurstAction {
+            action: action.to_string(),
+            params: params.clone(),
+            happened: Some(happened),
+            when_disabled: false,
+            answer: None,
+            named_at: None,
+        })
+    };
+    let mut done = entry(action, &trace[at].params, true);
+    if let Some(done) = &mut done {
+        done.named_at = Some(at + 1);
+    }
+    let mut moved = trace.to_vec();
+    moved[at].burst = vec![entry(action, &trace[at].params, false)];
+    moved[at].action = None;
+    moved[at].params = None;
+    for earlier in (0..at).rev() {
+        let mut candidate = moved.clone();
+        let obs = &mut candidate[earlier];
+        if let Some(own) = obs.action.take() {
+            obs.burst = vec![entry(&own, &obs.params.take(), true)];
+        }
+        // (the first observation, when it names nothing, is the initial state)
+        if (earlier == 0 && obs.burst.is_empty()) || obs.burst.len() >= MAX_BURST {
+            continue;
+        }
+        obs.actors.resize(obs.burst.len(), Actor::Service);
+        obs.burst.push(done.clone());
+        obs.actors.push(Actor::Reader);
+        let lines: Vec<String> = candidate
+            .iter()
+            .map(ProjectedObservation::to_jsonl_line)
+            .collect::<Result<_>>()?;
+        let report = check_trace(model, &lines.join("\n"), opts);
+        if report.matched > at {
+            return Ok(Some((candidate, report)));
+        }
+    }
+    Ok(None)
 }
 
 /// Names the requests whose answer does not agree with what happened, when the last observation of
@@ -443,6 +526,44 @@ fn explain_answers(
             }),
             _ => None,
         });
+    }
+
+    // Refused for no reason the model knows.
+    let mut unfounded = last.clone();
+    for entry in unfounded.burst.iter_mut().flatten() {
+        entry.when_disabled = false;
+    }
+    if unfounded != *last && conforms(&unfounded)? {
+        let mut calls = Vec::new();
+        for (i, entry) in last.burst.iter().enumerate() {
+            let Some(entry) = entry.as_ref().filter(|b| b.when_disabled) else {
+                continue;
+            };
+            let mut alone = unfounded.clone();
+            alone.burst[i] = Some(entry.clone());
+            if let Some((_, status)) = entry.answer
+                && !conforms(&alone)?
+            {
+                calls.push(format!("{} answered {status}", entry.label()));
+            }
+        }
+        if calls.is_empty() {
+            let refused = last.burst.iter().flatten().filter(|b| b.when_disabled);
+            let labels: Vec<String> = refused
+                .filter(|b| b.happened == Some(false))
+                .map(ObservedBurstAction::label)
+                .collect();
+            let message = format!(
+                "Wrong answer: {} were all refused. The spec may have had each one disabled, but not all of them on the way to what was observed.",
+                labels.join(", ")
+            );
+            return Ok(Some((message, None)));
+        }
+        let message = format!(
+            "Wrong answer: {}, but the spec allows it in every state the service can have been in since the observation before: nothing observed explains the refusal.",
+            calls.join("; ")
+        );
+        return Ok(Some((message, None)));
     }
 
     let mut wrong = Vec::new();
@@ -550,7 +671,7 @@ fn build_formal_report(
     let status = FormalStatus::from_everystate(raw.status);
     let declared_actions = collect_declared_actions(model);
 
-    let behavior: Vec<FormalBehaviorStep> = raw
+    let mut behavior: Vec<FormalBehaviorStep> = raw
         .behavior
         .as_deref()
         .unwrap_or(&[])
@@ -559,15 +680,16 @@ fn build_formal_report(
         .map(|(idx, step)| convert_behavior_step(idx + 1, step, model, observations))
         .collect();
 
-    let actions_where = |inferred: bool| -> BTreeSet<String> {
-        behavior
-            .iter()
-            .filter(|step| step.inferred == inferred)
-            .filter_map(|step| step.action.clone())
-            .collect()
+    credit_actions(&mut behavior, observations);
+
+    let actions_where = |wanted: &dyn Fn(&FormalBehaviorStep) -> bool| -> BTreeSet<String> {
+        let steps = behavior.iter().filter(|step| wanted(step));
+        steps.filter_map(|step| step.action.clone()).collect()
     };
-    let covered = actions_where(false);
-    let inferred_actions = actions_where(true).difference(&covered).cloned().collect();
+    let covered = actions_where(&|step| !step.inferred && !step.simulated);
+    let apart = |actions: BTreeSet<String>| actions.difference(&covered).cloned().collect();
+    let inferred_actions = apart(actions_where(&|step| step.inferred));
+    let simulated_actions = apart(actions_where(&|step| step.simulated));
     let covered_actions = covered.into_iter().collect();
 
     let diagnostics = build_diagnostics(status, raw, observations);
@@ -594,9 +716,50 @@ fn build_formal_report(
         declared_actions,
         covered_actions,
         inferred_actions,
+        simulated_actions,
         behavior,
         diagnostics,
         trace_jsonl,
+    }
+}
+
+/// Says which observed steps show something the service did. A step the test took itself does not.
+/// One named by a read does only if a value read is new and is what the action made it: a `SELECT`
+/// that would have given the same answer without the action shows nothing. One the service was
+/// asked for does, by its answer, unless it takes unobserved steps, which undo it or which it undoes,
+/// to explain that nothing it changes looks different.
+fn credit_actions(behavior: &mut [FormalBehaviorStep], observations: &[ProjectedObservation]) {
+    // Where the behavior is at each observation.
+    let mut at = vec![0; observations.len() + 1];
+    for (i, step) in behavior.iter().enumerate() {
+        if let Some(observation) = step.observation_index {
+            at[observation] = i;
+        }
+    }
+    for i in 1..behavior.len() {
+        let step = &behavior[i];
+        let (Some(label), Some(first), false) =
+            (&step.action_label, step.observation_index, step.inferred)
+        else {
+            continue;
+        };
+        let state = |i: usize| &behavior[i].state;
+        let last = state(at[first - 1]);
+        let (actor, named_at) = observations[first - 1].credit(label);
+        let inferred = match actor {
+            Actor::Test => {
+                behavior[i].simulated = true;
+                continue;
+            }
+            Actor::Reader => !(first..=named_at.unwrap_or(first))
+                .any(|m| observations[m - 1].shows(last, state(i - 1), state(i), state(at[m]))),
+            Actor::Service => {
+                let mut others = behavior[at[first - 1] + 1..=at[first].max(i)].iter();
+                others.any(|s| s.action.is_some() && s.observation_index.is_none())
+                    && observations[first - 1].hides(last, state(i - 1), state(i), state(at[first]))
+            }
+        };
+        behavior[i].inferred = inferred;
     }
 }
 
@@ -638,6 +801,7 @@ fn convert_behavior_step(
     FormalBehaviorStep {
         index,
         inferred: action.is_some() && (observation_index.is_none() || before_first),
+        simulated: false,
         action,
         action_label,
         stutter: step.stutter,
@@ -773,7 +937,7 @@ fn everystate_json_to_serde(j: &EverystateJson) -> Value {
     }
 }
 
-pub(super) fn collect_declared_actions(model: &Model) -> Vec<String> {
+pub(crate) fn collect_declared_actions(model: &Model) -> Vec<String> {
     model
         .actions
         .iter()

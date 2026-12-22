@@ -17,6 +17,10 @@
 
 mod action_map;
 mod emit;
+mod observe;
+mod placeholders;
+mod short_form;
+mod step_check;
 mod suite_uncovered;
 #[cfg(test)]
 mod tests;
@@ -31,15 +35,18 @@ use serde::{Deserialize, Serialize};
 use crate::config::FormalDefaults;
 use crate::formal::{DEFAULT_WITNESS_MAX_DEPTH, DEFAULT_WITNESS_MAX_STATES};
 
-pub use self::action_map::{ActionMap, ActionTemplate, ConcurrencyConfig, FormalTemplate};
+pub use self::action_map::{ActionMap, ConcurrencyConfig, FormalTemplate, How, MappedAction};
 
-pub(crate) use self::action_map::interpolate_initial_observe;
-#[allow(unused_imports)]
-pub(crate) use self::action_map::parse_action_label_params;
+pub(crate) use self::action_map::refuse;
 pub(crate) use self::emit::{
-    build_probe_formal_spec, compact_spec_observations, display_path, expand_transition_steps,
-    format_output_formal_path, merge_observations, render_and_validate_spec, slugify,
+    build_probe_formal_spec, display_path, expand_transition_steps, format_output_formal_path,
+    merge_observations, render_and_validate_spec, slugify,
 };
+pub(crate) use self::observe::{Observer, saved_vars};
+pub(crate) use self::placeholders::interpolate_initial_observe;
+#[allow(unused_imports)]
+pub(crate) use self::placeholders::parse_action_label_params;
+pub(crate) use self::step_check::step_problems;
 #[allow(unused_imports)]
 pub(crate) use self::trace::run_in_everystate_thread;
 pub(crate) use self::trace::{
@@ -108,6 +115,10 @@ pub struct SynthesizedSpecSummary {
     pub trace_len: usize,
     pub concurrent_groups: usize,
     pub actions: Vec<String>,
+    /// Actions of the trace that no step of the spec runs or waits for: the service does them by
+    /// itself, and the action map does not say how to see them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_driven: Vec<String>,
     /// Populated when `--out` is omitted so callers still receive the validated YAML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yaml: Option<String>,

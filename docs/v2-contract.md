@@ -72,7 +72,7 @@ sequential implementation slices:
 | `replay.rs` | Offline single-file `replay.html` (CSP-locked, dual-track concrete + formal, side-by-side diff), `replay.md` (≤ 60,000 chars), `replay.json`, `anabasis replay <dir>` | Slice 6 |
 | `containers.rs` | Isolated per-run / per-suite-worker Docker containers (`anabasis.managed=true`, `127.0.0.1` ports, `scope: run \| suite`, `env_clear()` setup hooks) and Compose stacks with RAII `Drop` cleanup | Slice 8B / 10 |
 | `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) | Slice 8B |
-| `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
+| `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `short_form.rs`, `observe.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
 | `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
 | `interleave/` | Order of concurrent requests in Postgres (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`, `wire.rs`): loopback Postgres proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) | v3 |
 | `pr_proof/` | Tamper-evident Proof-Carrying PR Bundle compiler & verifier (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
@@ -908,6 +908,15 @@ formal:
   that have no operator of their own, is refused too.
 - An inferred step has `inferred: true` in `formal.json` and is not coverage
   (Section 5.3).
+- The service does not wait for the test to look, so a listed step may also come
+  after the observed action: `observe: { action: OpenAndDebit }` matches a state
+  in which an internal step already followed the debit.
+- For the same reason, a step that only reads (`sql`, `wait_until`, a `GET`, ...)
+  and names a listed action in `observe.action` matches also when the action
+  happened before an earlier observation. It must have happened by then.
+- If a listed action undoes an observed one, a state that never changed conforms
+  as "it happened and was undone". The report then does not count the action as
+  covered (Section 5.3).
 - The first observation, when it names no `action` (usually `formal.initial`),
   has to match an initial state of the model. Steps before it are unobserved.
 
@@ -951,6 +960,13 @@ Each entry takes these optional fields:
   work. A refusal is still a refusal.
 - `refused: [409, 5xx]`: the statuses that mean a refusal, instead of any 4xx.
   `[]` means that no status does. A 2xx cannot be listed.
+- `refused_when_disabled: true`: a refusal is right only if the model had the
+  action disabled at some point between the previous observation and this one,
+  the end included. The checker looks for a way from one to the other, through
+  the `hidden_actions` and the other requests of the burst, that passes through
+  such a state. Without one, the refusal is a mismatch. If `hidden_actions` can
+  disable the action and enable it again, that way always exists. `explore`
+  writes this for the calls an internal action may disable (Section 5.4).
 
 Write `null` as the entry of a request that is no action of the model, such as a
 read: `burst: [null, { action: Refund, params: [t1] }]`. It may have no effect.
@@ -994,16 +1010,18 @@ refuse it and change nothing. It is a bug if the observed state changes, if the
 answer is a 2xx (unless the action is `effect_optional`), or if it is any other
 status that is not a refusal, such as a 5xx.
 
-It applies to actions mapped to a single `http` step. In the action map, each
-action takes:
+It applies to the `calls` of the action map (Section 5.4) that are a single
+request. Each one takes:
 
 ```yaml
-actions:
+calls:
   Refund:
+    POST: wallet/tx/refund
+    body: { tx: "{{param.0}}" }
+    expect: 200
     effect_optional: true   # default false; also used in the bursts
     refused: [409, 422]     # default: any 4xx; also used in the bursts
     try_forbidden: false    # default true
-    steps: [...]
 ```
 
 - Use `try_forbidden: false` when the model disables the action only to stay
@@ -1011,11 +1029,13 @@ actions:
 - A call is not made when its request is also the request of an action the model
   enables in that state (two outcomes of one request), or when it needs a
   variable that no earlier step saved. With `refused: []` it is never made.
+- Nor is it made when the model would allow it after some `internal` actions,
+  which the service may have done by the time the request arrives.
 - The state is read through the probes of `formal.observe_defaults`,
   `formal.initial` and the action's own `observe`. Values taken from the
   response (`step.*`) and constants are left out, since they describe a success.
-- If an earlier step of the trace has no `observe`, the checker does not know
-  the state, and the call is judged by its status alone.
+- What needs a variable that no earlier step saved is not read. When nothing can
+  be read, the call is judged by its status alone.
 - The calls do not count toward `--max-depth` or action coverage.
   `forbidden_calls` in `explore.json` says how many were made.
 
@@ -1109,7 +1129,7 @@ Projection rules:
     `ObserveSpec.state`. `formal.initial: {}` and `observe: {}` are accepted
     when the resolved `ObserveSpec` has a non-empty `state` (or `action`), and
     remain rejected when no effective `state` or `action` is present.
-  - **Synthesis & Exploration**: When `action_map.yaml` declares
+  - **Synthesis & Exploration**: When the action map declares
     `formal.observe_defaults`, `anabasis synthesize` and `anabasis explore`
     preserve `observe_defaults` and compact redundant `probes`/`state` entries
     from `formal.initial` and generated steps while preserving exact resolved
@@ -1132,10 +1152,128 @@ Projection rules:
 | `pair` | Formal conformance participates in every run's `Pass`/`Fail`/`Inconclusive` verdict. A bug that breaks a TLA+ transition or invariant fails on `before` and passes on `after` → `Valid` (exit `0`). |
 | `mutant` | **A mutant is killed (`Fail`) if it breaks EITHER a concrete step assertion OR formal conformance (`mismatch` / `invariant`).** Formal `limit`/`error`/`trace-error` yields `Inconclusive`, never `Kills`. |
 | `mutant-suite` | Evaluates every `*.diff` in `--mutants` (2× clean + 2× mutated per patch), separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`, `Flaky`, `Inconclusive`, `NotRun`) to compute `combined_score_pct`, `concrete_score_pct`, and `formal_score_pct`, enforcing optional `--min-score` / `--min-formal-score` gates. |
-| `suite` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only the actions of observed steps of conforming runs are covered. Actions that were only inferred are listed apart in `inferred_actions`, and stay in `uncovered_actions` with their witness. |
-| `explore` | Uses `everystate` to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API (strict formal conformance always active), automatically delta-debug shrinking any `FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure into minimal `repro-<n>.yaml` + dual-track `repro-<n>-replay.{html,md}`. |
-| `pr-proof` | Aggregates formal action coverage from `suite.json` (observed actions only, `inferred_actions` apart, with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into a SHA-256 signed, secret-audited `pr-proof.json` + `pr-proof.md`. |
+| `suite` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only what the service was seen to do in conforming runs is covered (see below). `inferred_actions` and `simulated_actions` are listed apart, and stay in `uncovered_actions` with their witness. |
+| `explore` | Uses `everystate` to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API (strict formal conformance always active), automatically delta-debug shrinking any `FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure into minimal `repro-<n>.yaml` + dual-track `repro-<n>-replay.{html,md}`. `gaps` in `explore.json` says why each uncovered action is uncovered. |
+| `pr-proof` | Aggregates formal action coverage from `suite.json` (covered actions only, `inferred_actions` and `simulated_actions` apart, with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into a SHA-256 signed, secret-audited `pr-proof.json` + `pr-proof.md`. |
 | `replay` | Renders **two synchronized tracks** in `replay.html` and `replay.md`: (1) concrete execution steps (`steps.jsonl`) and (2) formal conformance trace (`formal.json`, showing matched observations, inferred hidden/stuttering steps, and full mismatch/invariant diagnostics `before`/`nearest`/`enabled`/`hints`). |
+
+**What counts as covered.** An action is covered when a conforming run saw the
+service do it. That depends on the step that observes it:
+
+| The step | Its action is |
+|---|---|
+| asks the service: `http` to a service (not a `GET`), `exec`, `sqs` `send_message`, `chaos` `deliver` and `flush` | covered; in `inferred_actions` if nothing it changes looks different and the checker had to add steps that undo it, or that it undoes |
+| only reads: `sql`, `redis`, `log`, a `GET`, `wait_until`, DynamoDB and SQS reads, `chaos` `inspect` | covered if a value read is new, and is what the action made it; otherwise in `inferred_actions` |
+| is done by the test in place of something outside the service: `sql_write`, `redis_write`, `clock`, a request to a `provider`, DynamoDB writes, `sqs` `purge_queue`, `chaos` `set_fault` and `reset` | in `simulated_actions` |
+| none: the checker placed it between two observations | in `inferred_actions` |
+
+Inferred and simulated actions stay in the total and in `uncovered_actions`, so
+they lower the percentage, and `--no-formal-regression` does not count them. An
+action that one run covers is covered, whatever the others did.
+
+### 5.4 Action Maps
+
+`explore` and `synthesize` read an action map: for each action of the model, how
+it happens when a test drives the service. An action goes in one of three
+sections, by who does it:
+
+```yaml
+base: specs/withdrawal.yaml    # optional: takes `requires` and `formal` from this spec
+
+calls:                         # the test asks the service
+  OpenAndDebit:
+    POST: api/withdrawal
+    persona: merchant
+    body: { amount: 1 }
+    expect: 201
+
+internal:                      # the service does it by itself
+  - ReadBalance                # nothing shows it
+  - Settle:                    # this read shows it, repeated until it matches
+      sql: SELECT status FROM withdrawal WHERE id = 1
+      expect: [{ path: 0.status, equals: SETTLED }]
+
+simulated:                     # the test does it, in place of something outside
+  BankPays:
+    sql_write: UPDATE bank_transfer SET paid = true WHERE id = 1
+```
+
+**`calls`.** At least one step has to ask the service for something. A call that
+only reads is refused: nothing in it makes the action happen. If a `GET` does
+change the service, such as a confirmation link, add `has_effect: true`; it is
+still covered only when a value read shows the change. A call
+also takes `effect_optional`, `refused` and `try_forbidden` (Section 5.1).
+
+**`internal`.** A consumer, a job, the part of a request that comes after the one
+the test sees. This list is the only place to say it: it becomes
+`formal.hidden_actions` in every generated spec, and `formal.hidden_actions` in a
+map is refused. `Next` is refused, as in a spec.
+
+- `explore` and `synthesize` never send anything for an internal action. They go
+  through it in the model to reach what comes next.
+- Give a wait to an action that is not done yet when the previous request is
+  answered. Without it the next call may come too early, and be refused by a
+  service that is right.
+- When an internal action may disable a call before it arrives, `explore` accepts
+  a refusal too, but only if the state read after it shows that the call may have
+  been disabled (`refused_when_disabled`, Section 5.1). If the call was refused
+  and a later step fails, the walk is run again up to the call, and judged by
+  that. A call that saves a variable ends the walk, and one of several steps is
+  not made in that state.
+- A wait is a step that reads, with an `expect` or a `save`. It is repeated every
+  `interval_s` (default `1`) up to `timeout_s` (default `30`), and takes both next
+  to the read. It fails if the action never shows.
+- `formal.hidden` (default `16` in a map) bounds how many internal steps may come
+  between two observations.
+
+**`simulated`.** What a provider, a person or the clock would do. No step may
+ask the service. It is reported apart and is never coverage (Section 5.3).
+
+**Steps.** An action is one step, or a list under `steps`. A step is written as in
+a reproduction spec (Section 4.6), or in a short form in which one key gives its
+type and main field:
+
+| Short | Long |
+|---|---|
+| `POST: api/orders` (and `GET`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) | `type: http`, `method: POST`, `service: api`, `path: /orders`. With a leading `/` it is only the path, next to `service` or `provider` |
+| `expect: 201`, `expect: [201, 409]` on a request | `expect: { status: 201 }`, `expect: { status: { one_of: [201, 409] } }` |
+| `sql: SELECT ...` | `type: sql`, `query: SELECT ...` |
+| `sql_write: UPDATE ...` | `type: sql_write`, `statement: UPDATE ...` |
+| `wait: { sql: ..., expect: [...], timeout_s: 60 }` | `type: wait_until` around that read |
+
+`name` is optional, and `role: setup` is the default of `sql_write` and
+`redis_write`. `{{param.0}}`, `{{param.<name>}}`, `{{state.<path>}}`,
+`{{prev_state.<path>}}`, `{{action}}` and `{{step_index}}` come from the model;
+any other `{{var}}` is a variable that a step saved.
+
+**Observation.** The map writes `observe` itself, with the action and its
+parameters, on the step after which the action has happened: the last request
+of a call, or the wait after it; the wait of an internal action; and the last write of a simulated one.
+It reads what `formal.observe_defaults` and `formal.initial` read, except the
+constants of `formal.initial` and what needs a variable not saved yet. To read
+something else, give that step an `observe` with `probes` and `state` only. A map
+in which nothing reads the state is refused: any service would pass.
+
+**`base`.** The path of a reproduction spec, relative to the map. The map starts
+from its `requires` and `formal`, without `hidden` and `hidden_actions`. What the
+map writes in these blocks goes on top: mappings merge key by key, lists,
+probes and projections are replaced, and a key set to `null` is taken out.
+
+**Other fields.** `id_prefix` (default: the file name), `source`, and
+`concurrency: { enabled, same_action_groups }`, which lets `synthesize` send
+consecutive calls of one action at the same time.
+
+**What the map leaves out** is reported. `explore` lists every uncovered action
+in `gaps` with the reason: not in the map, internal without a wait, simulated,
+refused every time it was called (and how many), or never reached. `synthesize`
+lists in `not_driven` the internal actions of a trace that no step shows, in `skipped` the uncovered actions no spec could cover, and
+stops when the trace needs an action that is not in the map. A name that the model
+does not have is refused (exit `3`).
+
+**Errors in a map** are all reported at once, each with its action, before a
+service starts (exit `3`): every step is read when the map is loaded, and
+`explore` checks it against `anabasis.yaml`. An error that may be about a value
+the model gives waits until the model gives it.
 
 ---
 
@@ -1230,9 +1368,9 @@ anabasis mcp
 - `down`: Stops running services and fake providers and tears down idle slot
   infrastructure (or a single `--slot N`) plus managed Docker containers (`anabasis.managed=true`).
 - `doctor`: Read-only environment health check (config, git repo, Docker daemon/images/compose, loopback ports, services) emitting structured JSON (`0` healthy, `1` unhealthy, `3` invalid config).
-- `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using `action_map.yaml`. In `suite-uncovered` mode, uncovered witnesses containing actions absent from `action_map.actions` are recorded in `skipped` while remaining mappable actions continue synthesizing.
+- `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using an action map (Section 5.4). In `suite-uncovered` mode, actions that no spec made from the map could cover, and witnesses with an action that is not in it, are recorded in `skipped` while the others continue synthesizing.
 - `explore`: Coverage-guided concurrency fuzzer driven directly by `everystate`
-  over `--spec`/`--cfg` and `--map` (`action_map.yaml`). Uses deterministic
+  over `--spec`/`--cfg` and `--map` (Section 5.4). Uses deterministic
   SplitMix64 PRNG (`--seed`, default `42`), injects commuting and competing
   `http_concurrent` bursts (`--concurrency`, default `0.35`), asks for actions the
   model forbids (Section 5.1), and on any real

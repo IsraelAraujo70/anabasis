@@ -337,49 +337,26 @@ formal:
         t1: { from: probe.wallet_state.refunds.t1, as: int }
         t2: { from: probe.wallet_state.refunds.t2, as: int }
   initial: {}
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: 200
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available: { from: probe.wallet_state.available, as: int }
-            status:
-              t1: { from: probe.wallet_state.status.t1 }
-              t2: { from: probe.wallet_state.status.t2 }
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect: 200
+    observe:
+      probes: [wallet_state]
+      state:
+        available: { from: probe.wallet_state.available, as: int }
+        status:
+          t1: { from: probe.wallet_state.status.t1 }
+          t2: { from: probe.wallet_state.status.t2 }
   Refund:
-    steps:
-      - type: http
-        name: "refund-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/refund
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
+    POST: wallet/tx/refund
+    body: { tx: "{{param.0}}" }
+    expect: 200
 "#,
     )
     .unwrap();
@@ -494,55 +471,23 @@ formal:
         t1: { from: probe.wallet_state.refunds.t1, as: int }
         t2: { from: probe.wallet_state.refunds.t2, as: int }
   initial: {}
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: 200
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect: 200
   FailAndReverse:
-    steps:
-      - type: http
-        name: "fail-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/fail
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
+    POST: wallet/tx/fail
+    body: { tx: "{{param.0}}" }
+    expect: 200
   Refund:
-    steps:
-      - type: http
-        name: "refund-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/refund
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
+    POST: wallet/tx/refund
+    body: { tx: "{{param.0}}" }
+    expect: 200
 "#,
     )
     .unwrap();

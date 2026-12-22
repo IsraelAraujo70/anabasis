@@ -59,112 +59,38 @@ formal:
         t2:
           from: probe.wallet_state.refunds.t2
           as: int
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            debits:
-              "{{param.0}}":
-                from: "probe.wallet_state.debits.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: 200
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect: 200
   FailAndReverse:
-    steps:
-      - type: http
-        name: "fail-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/fail
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
+    POST: wallet/tx/fail
+    body: { tx: "{{param.0}}" }
+    expect: 200
   Refund:
-    steps:
-      - type: http
-        name: "refund-{{param.0}}-step-{{step_index}}"
-        service: wallet
-        method: POST
-        path: /tx/refund
-        body:
-          tx: "{{param.0}}"
-        expect:
-          status: 200
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available:
-              from: probe.wallet_state.available
-              as: int
-            status:
-              "{{param.0}}":
-                from: "probe.wallet_state.status.{{param.0}}"
-              "...": 0
-            refunds:
-              "{{param.0}}":
-                from: "probe.wallet_state.refunds.{{param.0}}"
-                as: int
-              "...": 0
+    POST: wallet/tx/refund
+    body: { tx: "{{param.0}}" }
+    expect: 200
 "#,
     )
     .unwrap()
+}
+
+/// The actions the events of `trace` run, without the forbidden calls.
+fn called_actions(trace: &CandidateTrace) -> Vec<String> {
+    let of = |event: &CandidateEvent| match event {
+        CandidateEvent::Sequential { transition, .. } => vec![transition.action.clone()],
+        CandidateEvent::ConcurrentBurst { transitions, .. } => {
+            transitions.iter().map(|t| t.action.clone()).collect()
+        }
+        CandidateEvent::Forbidden { .. } => vec![],
+    };
+    trace.events.iter().flat_map(of).collect()
 }
 
 #[test]
@@ -222,9 +148,7 @@ fn coverage_guided_selection_reaches_all_wallet_ledger_actions() {
                 saw_concurrent = true;
             }
         }
-        for act in trace.executed_action_names() {
-            covered.insert(act);
-        }
+        covered.extend(called_actions(&trace));
 
         // Every generated trace must compile to a valid ReproductionSpec YAML!
         let compiled = compile_candidate_trace(
@@ -261,7 +185,11 @@ fn explore_report_json_markdown_and_exit_codes() {
         "OpenAndDebit".to_string(),
         "Refund".to_string(),
     ];
-    let covered: BTreeSet<String> = declared.iter().cloned().collect();
+    let map = wallet_action_map();
+    let seen = SeenActions {
+        covered: declared.iter().cloned().collect(),
+        ..SeenActions::default()
+    };
 
     // Clean pass -> exit 0
     let pass_report = build_explore_report(
@@ -270,7 +198,8 @@ fn explore_report_json_markdown_and_exit_codes() {
         12,
         19,
         &declared,
-        &covered,
+        &map,
+        &seen,
         12,
         0,
         9,
@@ -289,7 +218,8 @@ fn explore_report_json_markdown_and_exit_codes() {
             4,
             11,
             &declared,
-            &covered,
+            &map,
+            &seen,
             3,
             0,
             0,
@@ -345,6 +275,40 @@ fn explore_report_json_markdown_and_exit_codes() {
     assert!(md.contains("repro-1-replay.html"));
     assert!(!md.contains("eyJhbGci"));
 
+    // What a call was answered says why it is not covered.
+    let refused = SeenActions {
+        answers: [
+            ("Approve".to_string(), (8, 8)),
+            ("Refund".to_string(), (3, 1)),
+            ("OpenAndDebit".to_string(), (1, 1)),
+        ]
+        .into(),
+        ..SeenActions::default()
+    };
+    let out = tmp.path().to_path_buf();
+    let time = Duration::from_millis(1);
+    let gaps = build_explore_report(
+        "W.tla".to_string(),
+        1,
+        8,
+        0,
+        &declared,
+        &map,
+        &refused,
+        8,
+        0,
+        0,
+        time,
+        Vec::new(),
+        out,
+    )
+    .gaps;
+    let reason = |action: &str| &gaps.iter().find(|g| g.action == action).unwrap().reason;
+    assert!(reason("Approve").starts_with("called 8 times, refused every time"));
+    assert!(reason("OpenAndDebit").starts_with("called once, refused every time"));
+    assert!(reason("Refund").starts_with("called 3 times, refused 1,"));
+    assert!(reason("FailAndReverse").contains("raise --iterations"));
+
     // All inconclusive -> exit 2
     let inc_report = build_explore_report(
         "WalletLedger.tla".to_string(),
@@ -352,7 +316,8 @@ fn explore_report_json_markdown_and_exit_codes() {
         3,
         0,
         &declared,
-        &BTreeSet::new(),
+        &map,
+        &SeenActions::default(),
         0,
         3,
         0,
@@ -443,9 +408,7 @@ fn reground_trace_recalculates_states_and_rejects_invalid_deletions() {
     let mut chosen = None;
     for _ in 0..10 {
         let tr = driver.generate_trace(6, 0.0, &covered).unwrap();
-        for act in tr.executed_action_names() {
-            covered.insert(act);
-        }
+        covered.extend(called_actions(&tr));
         if tr.events.len() >= 3 {
             chosen = Some(tr);
             break;
@@ -507,34 +470,19 @@ formal:
     probes: [wallet_state]
     state:
       available: { from: probe.wallet_state.available, as: int }
-actions:
+calls:
   OpenAndDebit:
-    steps:
-      - type: http
-        name: "open-{{param.0}}"
-        service: wallet
-        method: POST
-        path: /tx/open
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
-          probes: [wallet_state]
-          state:
-            available: { from: probe.wallet_state.available, as: int }
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: 200
+    observe:
+      probes: [wallet_state]
+      state:
+        available: { from: probe.wallet_state.available, as: int }
   Approve:
-    steps:
-      - type: http
-        name: "approve-{{param.0}}"
-        service: wallet
-        method: POST
-        path: /tx/approve
-        body: { tx: "{{param.0}}" }
-        expect: { status: 200 }
-        observe:
-          action: "{{action}}"
-          params: ["{{param.0}}"]
+    POST: wallet/tx/approve
+    body: { tx: "{{param.0}}" }
+    expect: 200
 "#,
     )
     .unwrap();
@@ -642,39 +590,26 @@ formal:
   initial:
     probes: [booking]
     state: { free: { from: probe.booking.free } }
-actions:
-  Release:
-    try_forbidden: false
-    steps:
-      - { type: http, service: api, method: POST, path: /release, expect: { status: 200 }, observe: { action: Release } }
+calls:
+  Release: { POST: api/release, expect: 200, try_forbidden: false }
   Book:
     refused: [409, 423]
-    steps:
-      - type: http
-        service: api
-        method: POST
-        path: /book
-        expect: { status: 201, body: [{ path: id, exists: true }] }
-        save: { id: id }
-        observe:
-          action: Book
-          probes: [booking]
-          state: { state: { from: probe.booking.state }, free: 0 }
+    POST: api/book
+    expect: { status: 201, body: [{ path: id, exists: true }] }
+    save: { id: id }
+    observe:
+      probes: [booking]
+      state: { state: { from: probe.booking.state }, free: 0 }
   Reject:
-    steps:
-      - { type: http, service: api, method: POST, path: /book, expect: { status: 409, body: [{ path: was, equals: "{{state.reason.REJECTED}}" }] }, observe: { action: Reject } }
+    POST: api/book
+    expect: { status: 409, body: [{ path: was, equals: "{{state.reason.REJECTED}}" }] }
   Cancel:
     effect_optional: true
-    steps:
-      - type: http
-        service: api
-        method: DELETE
-        path: "/book/{{id}}"
-        expect: { status: 200 }
-        observe:
-          action: Cancel
-          probes: [receipt]
-          state: { state: { from: "probe.receipt.{{id}}.state" } }
+    DELETE: "api/book/{{id}}"
+    expect: 200
+    observe:
+      probes: [receipt]
+      state: { state: { from: "probe.receipt.{{id}}.state" } }
 "#;
 
 #[test]
@@ -753,38 +688,6 @@ fn a_forbidden_call_is_one_the_api_has_to_refuse() {
 }
 
 #[test]
-fn a_forbidden_call_after_an_unobserved_step_is_judged_by_its_status_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let tla = dir.path().join("Booking.tla");
-    std::fs::write(&tla, BOOKING_TLA).unwrap();
-    std::fs::write(tla.with_extension("cfg"), "SPECIFICATION Spec\n").unwrap();
-    let map = BOOKING_MAP.replace(", observe: { action: Release }", "");
-    let map = ActionMap::parse_str(&map).unwrap();
-    let roots = vec![dir.path().to_path_buf()];
-    let formal = build_probe_formal_spec(&tla, None, &map).unwrap();
-    let driver =
-        ModelDriver::spawn(formal, FormalDefaults::default(), roots.clone(), &map, 3).unwrap();
-    let mut seen = 0;
-    for _ in 0..40 {
-        let trace = driver.generate_trace(5, 0.0, &BTreeSet::new()).unwrap();
-        let compiled = compile_candidate_trace(&trace, &map, "booking", "t", None, &roots).unwrap();
-        let mut released = false;
-        for step in &compiled.spec.steps {
-            let Step::Http(http) = step else { continue };
-            released |= http.path == "/release";
-            if http.name.starts_with("forbidden-") && released {
-                assert!(http.observe.is_none());
-                // Only an action that declares it may answer a 2xx without its effect.
-                let optional = http.path != "/book";
-                assert_eq!(http.expect.status.accepts(200), optional);
-                seen += 1;
-            }
-        }
-    }
-    assert!(seen > 0);
-}
-
-#[test]
 fn no_call_is_made_when_no_status_is_a_refusal() {
     let map = |refused: &str| {
         let mut map = wallet_action_map();
@@ -807,4 +710,131 @@ fn no_call_is_made_when_no_status_is_a_refusal() {
     };
     assert!(calls(&map("[409]")) > 0);
     assert_eq!(calls(&map("[]")), 0);
+}
+
+#[test]
+fn a_walk_goes_through_internal_actions_and_forbids_nothing_they_may_allow() {
+    let tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+    let map = r#"
+requires: { services: [wallet] }
+formal:
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  initial: { probes: [wallet_state], state: { available: { from: probe.wallet_state.available } } }
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, body: { tx: "{{param.0}}" }, expect: 200 }
+  Refund: { POST: wallet/tx/refund, body: { tx: "{{param.0}}" }, expect: 200 }
+internal: [Approve]
+"#;
+    let map = ActionMap::parse_str(map).unwrap();
+    let formal = build_probe_formal_spec(&tla, None, &map).unwrap();
+    let roots = vec![tla.parent().unwrap().to_path_buf()];
+    let driver =
+        ModelDriver::spawn(formal, FormalDefaults::default(), roots.clone(), &map, 5).unwrap();
+    let (mut refunds, mut forbidden) = (0, BTreeSet::new());
+    for _ in 0..40 {
+        let trace = driver.generate_trace(6, 0.3, &BTreeSet::new()).unwrap();
+        let called = called_actions(&trace);
+        assert!(called.last().is_none_or(|a| a != "Approve"), "{called:?}");
+        refunds += called.iter().filter(|a| *a == "Refund").count();
+        for pair in trace.events.windows(2) {
+            if let [
+                CandidateEvent::Sequential { transition, .. },
+                CandidateEvent::Forbidden { .. },
+            ] = pair
+            {
+                assert_ne!(transition.action, "Approve", "it may not have happened yet");
+            }
+        }
+        for event in &trace.events {
+            if let CandidateEvent::Forbidden { transition, .. } = event {
+                let status = &transition.state["status"][transition.params[0].as_str().unwrap()];
+                forbidden.insert(format!(
+                    "{} {}",
+                    transition.action,
+                    status.as_str().unwrap()
+                ));
+            }
+        }
+        let compiled = compile_candidate_trace(&trace, &map, "x", "t", None, &roots).unwrap();
+        for step in &compiled.spec.steps {
+            assert!(!step.name().contains("approve"), "{}", step.name());
+        }
+        let formal = compiled.spec.formal.unwrap();
+        assert_eq!(formal.hidden_actions, ["Approve"]);
+    }
+    assert!(refunds > 0, "only reachable through the approval");
+    // The service may have approved a `PROCESSING` transaction by the time a refund is asked for,
+    // and nothing shows it `APPROVED`.
+    let expected = [
+        "OpenAndDebit PROCESSING",
+        "OpenAndDebit REFUNDED",
+        "Refund NONE",
+        "Refund REFUNDED",
+    ];
+    assert_eq!(forbidden.iter().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_call_that_an_internal_action_may_disable_is_judged_by_its_answer() {
+    let tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+    let map = r#"
+requires: { services: [wallet] }
+formal:
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  initial: { probes: [wallet_state], state: { available: { from: probe.wallet_state.available } } }
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, body: { tx: "{{param.0}}" }, expect: 200 }
+  FailAndReverse:
+    POST: wallet/tx/fail
+    body: { tx: "{{param.0}}" }
+    expect: 200
+    observe:
+      probes: [wallet_state]
+      state:
+        available: { from: probe.wallet_state.available }
+        status: { "{{param.0}}": FAILED, "...": 0 }
+        refunds: { from: step.refunds }
+internal: [Approve]
+"#;
+    let map = ActionMap::parse_str(map).unwrap();
+    let formal = build_probe_formal_spec(&tla, None, &map).unwrap();
+    let roots = vec![tla.parent().unwrap().to_path_buf()];
+    let driver =
+        ModelDriver::spawn(formal, FormalDefaults::default(), roots.clone(), &map, 5).unwrap();
+    let mut seen = 0;
+    for _ in 0..40 {
+        let trace = driver.generate_trace(6, 0.3, &BTreeSet::new()).unwrap();
+        let compiled = compile_candidate_trace(&trace, &map, "x", "t", None, &roots).unwrap();
+        for step in &compiled.spec.steps {
+            if !step.name().contains("fail") || step.name().starts_with("forbidden") {
+                continue;
+            }
+            seen += 1;
+            let status = match step {
+                Step::Http(http) => &http.expect.status,
+                Step::HttpConcurrent(burst) => &burst.expect.status,
+                other => panic!("{other:?}"),
+            };
+            assert!(status.accepts(200) && status.accepts(409) && !status.accepts(500));
+            let observe = step.observe().unwrap();
+            if let Step::Http(_) = step {
+                // The rest describes a success.
+                assert_eq!(observe.state.keys().collect::<Vec<_>>(), ["available"]);
+            }
+            let burst = &observe.burst;
+            assert!(
+                burst
+                    .iter()
+                    .flatten()
+                    .all(|b| b.happened(409) == Some(false))
+            );
+        }
+        let again = driver
+            .reground_trace(trace.init_index, trace.event_plans())
+            .unwrap();
+        assert_eq!(again.unwrap().events.len(), trace.events.len());
+    }
+    assert!(seen > 0);
 }

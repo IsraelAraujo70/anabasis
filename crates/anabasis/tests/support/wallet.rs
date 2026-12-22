@@ -42,7 +42,18 @@ pub enum WalletMode {
     ApproveRevivesFailed,
     /// Faithful, and answers a repeated request with 200 instead of 409: an idempotent replay.
     IdempotentReplay,
+    /// Faithful, and approves each transaction by itself a moment after opening it.
+    ApprovesByItself,
+    /// Faithful, and fails by itself, a moment later, a transaction nobody approved.
+    FailsByItself,
+    /// `POST /tx/approve` answers 409 to every transaction.
+    RefusesApproval,
 }
+
+/// How long the service takes to approve by itself: longer than the next request.
+const APPROVAL_DELAY: Duration = Duration::from_millis(60);
+/// How long it takes to fail by itself: about as long as the next request.
+const FAILURE_DELAY: Duration = Duration::from_millis(3);
 
 struct WalletState {
     initial_balance: i64,
@@ -50,6 +61,8 @@ struct WalletState {
     status: BTreeMap<String, String>,
     debits: BTreeMap<String, i64>,
     refunds: BTreeMap<String, i64>,
+    /// Counts the resets, so that a late approval does not reach the next run.
+    epoch: u64,
 }
 
 impl WalletState {
@@ -60,12 +73,14 @@ impl WalletState {
             status: BTreeMap::new(),
             debits: BTreeMap::new(),
             refunds: BTreeMap::new(),
+            epoch: 0,
         };
         s.reset();
         s
     }
 
     fn reset(&mut self) {
+        self.epoch += 1;
         self.available = self.initial_balance;
         self.status.clear();
         self.debits.clear();
@@ -192,10 +207,28 @@ impl Drop for WalletServer {
     }
 }
 
+fn settle_later(
+    tx: String,
+    status: &'static str,
+    back: i64,
+    delay: Duration,
+    state: Arc<Mutex<WalletState>>,
+) {
+    let epoch = state.lock().unwrap().epoch;
+    thread::spawn(move || {
+        thread::sleep(delay);
+        let mut st = state.lock().unwrap();
+        if st.epoch == epoch && st.status[&tx] == "PROCESSING" {
+            st.status.insert(tx, status.to_string());
+            st.available += back;
+        }
+    });
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     mode: WalletMode,
-    state: &Mutex<WalletState>,
+    state: &Arc<Mutex<WalletState>>,
     race_window: &RaceWindow,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -264,7 +297,16 @@ fn handle_connection(
                 write_json(&mut stream, 400, &json!({"error": "missing tx"}));
                 return;
             };
-            handle_open(tx, mode, state, race_window)
+            let answer = handle_open(tx, mode, state, race_window);
+            let own = match mode {
+                WalletMode::ApprovesByItself => Some(("APPROVED", 0, APPROVAL_DELAY)),
+                WalletMode::FailsByItself => Some(("FAILED", 4, FAILURE_DELAY)),
+                _ => None,
+            };
+            if let Some((status, back, delay)) = own.filter(|_| answer.0 == 200) {
+                settle_later(tx.to_string(), status, back, delay, Arc::clone(state));
+            }
+            answer
         }
         ("POST", "/tx/approve") => {
             let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
@@ -276,7 +318,7 @@ fn handle_connection(
             let status = st.status.get(tx).cloned().unwrap_or_default();
             if mode == WalletMode::IdempotentReplay && status == "APPROVED" {
                 (200, st.snapshot())
-            } else if status != "PROCESSING"
+            } else if (mode == WalletMode::RefusesApproval || status != "PROCESSING")
                 // BUG: approves a transaction that already failed.
                 && !(mode == WalletMode::ApproveRevivesFailed && status == "FAILED")
             {

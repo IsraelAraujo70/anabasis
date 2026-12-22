@@ -91,12 +91,14 @@ struct NormalizedModelCoverage {
     total_actions: usize,
     covered_actions: BTreeSet<String>,
     inferred_actions: BTreeSet<String>,
+    simulated_actions: BTreeSet<String>,
     uncovered_witnesses: Vec<RemainingWitness>,
 }
 
 impl NormalizedModelCoverage {
-    fn inferred_only(&self) -> Vec<String> {
-        self.inferred_actions
+    /// The ones of `actions` that no configuration of the model covers.
+    fn uncovered(&self, actions: &BTreeSet<String>) -> Vec<String> {
+        actions
             .difference(&self.covered_actions)
             .map(|a| redact::text(a, &[]))
             .collect()
@@ -133,6 +135,7 @@ fn index_formal_coverage(
             total_actions: cov.report.total_actions,
             covered_actions: BTreeSet::new(),
             inferred_actions: BTreeSet::new(),
+            simulated_actions: BTreeSet::new(),
             uncovered_witnesses: Vec::new(),
         });
         entry.total_actions = entry.total_actions.max(cov.report.total_actions);
@@ -141,6 +144,10 @@ fn index_formal_coverage(
         entry
             .inferred_actions
             .extend(inferred.map(|a| a.action.clone()));
+        let simulated = cov.report.simulated_actions.iter();
+        entry
+            .simulated_actions
+            .extend(simulated.map(|a| a.action.clone()));
         if entry.uncovered_witnesses.is_empty() {
             entry.uncovered_witnesses = witnesses;
         }
@@ -219,7 +226,8 @@ pub fn compute_formal_coverage_deltas(
                     delta_pp: Some(delta_pp),
                     newly_covered_actions: newly_covered,
                     lost_actions: lost,
-                    inferred_actions: c.inferred_only(),
+                    inferred_actions: c.uncovered(&c.inferred_actions),
+                    simulated_actions: c.uncovered(&c.simulated_actions),
                     remaining_uncovered,
                     remaining_witnesses: c.uncovered_witnesses.clone(),
                     regressed,
@@ -252,7 +260,8 @@ pub fn compute_formal_coverage_deltas(
                     delta_pp: None,
                     newly_covered_actions: newly_covered,
                     lost_actions: Vec::new(),
-                    inferred_actions: c.inferred_only(),
+                    inferred_actions: c.uncovered(&c.inferred_actions),
+                    simulated_actions: c.uncovered(&c.simulated_actions),
                     remaining_uncovered,
                     remaining_witnesses: c.uncovered_witnesses.clone(),
                     regressed: false,
@@ -281,6 +290,7 @@ pub fn compute_formal_coverage_deltas(
                     newly_covered_actions: Vec::new(),
                     lost_actions: lost,
                     inferred_actions: Vec::new(),
+                    simulated_actions: Vec::new(),
                     remaining_uncovered: b.total_actions,
                     remaining_witnesses: Vec::new(),
                     regressed,
