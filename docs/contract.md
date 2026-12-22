@@ -841,7 +841,8 @@ answered after (`before_answer`):
 ```
 
 An `order` recorded from an old bug can stop reaching the point of the race and
-pass without testing anything. The result and the exit code do not change.
+pass without testing anything. The result and the exit code do not change. The same warning shows up in the repro of `explore` when its
+`order` was written from a switch after the answer: that switch interrupts nothing.
 
 **Report.** `interleave` in the result of `run` and in the line of the step in
 `steps.jsonl`:

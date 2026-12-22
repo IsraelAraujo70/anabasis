@@ -362,7 +362,12 @@ pub(crate) fn search(
             result = run(&spec)?;
             phases.add(&result.phases);
         }
-        warnings.extend(result.warning.take());
+        // A step with `order` says the same at every schedule: once is enough.
+        if let Some(note) = result.warning.take()
+            && !warnings.contains(&note)
+        {
+            warnings.push(note);
+        }
         result.phases = phases;
         result.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         if let Some(summary) = &mut result.interleave {
@@ -614,7 +619,7 @@ mod tests {
         commands: &[(&str, &[usize])],
         fails_at: Option<usize>,
     ) -> RunResult {
-        searched_after(spec, commands, &[], fails_at)
+        searched_after(spec, commands, &[], fails_at, None)
     }
 
     /// The same, when the requests of a step were answered after `answered` of their commands.
@@ -623,6 +628,7 @@ mod tests {
         commands: &[(&str, &[usize])],
         answered: &[(&str, &[usize])],
         fails_at: Option<usize>,
+        warning: Option<&str>,
     ) -> RunResult {
         let mut runs = 0;
         search(spec, |spec| {
@@ -648,7 +654,9 @@ mod tests {
             } else {
                 Outcome::Pass
             };
-            Ok(result(outcome, bursts))
+            let mut result = result(outcome, bursts);
+            result.warning = warning.map(str::to_string);
+            Ok(result)
         })
         .expect("search")
     }
@@ -749,7 +757,7 @@ mod tests {
         let spec = spec(&[("both", &["/a", "/a"], 6)]);
         // 55 commands in the burst, 32 of them before the answer.
         let commands: &[(&str, &[usize])] = &[("both", &[55, 55])];
-        let out = searched_after(&spec, commands, &[("both", &[32, 32])], None);
+        let out = searched_after(&spec, commands, &[("both", &[32, 32])], None, None);
         assert_eq!(reach(&out), [("both".to_string(), 5, 31, false)]);
         let warning = out.warning.expect("warning");
         assert!(
@@ -766,7 +774,7 @@ mod tests {
         // The budget that covers what is before the answer has nothing to say.
         let spec = spec_with_budget(4);
         let commands: &[(&str, &[usize])] = &[("both", &[10, 10])];
-        let out = searched_after(&spec, commands, &[("both", &[4, 4])], None);
+        let out = searched_after(&spec, commands, &[("both", &[4, 4])], None, None);
         assert_eq!(reach(&out), [("both".to_string(), 3, 3, false)]);
         assert_eq!(out.warning, None);
     }
@@ -851,6 +859,16 @@ mod tests {
             unfollowed(&once, &stretches(&[(1, 4), (2, 4)]), &[4, 4], 0),
             None
         );
+    }
+
+    #[test]
+    fn a_warning_that_every_schedule_repeats_is_said_once() {
+        // A spec with a step that repeats an `order` and another that searches.
+        let spec = spec(&[("both", &["/a", "/a"], 5)]);
+        let note = "'fixed': the order interrupts request 1 after its command 51";
+        let out = searched_after(&spec, &[("both", &[3, 3])], &[], None, Some(note));
+        assert!(out.interleave.is_some_and(|i| i.schedules > 2));
+        assert_eq!(out.warning.as_deref(), Some(note));
     }
 
     #[test]
