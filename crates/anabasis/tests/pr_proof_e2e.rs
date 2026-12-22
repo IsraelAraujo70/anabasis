@@ -123,6 +123,8 @@ fn make_suite_output(
         flaky: count(SuiteStatus::Flaky),
         inconclusive: count(SuiteStatus::Inconclusive),
         not_run: count(SuiteStatus::NotRun),
+        causes: Default::default(),
+        phase_totals: Default::default(),
         skipped_subdirs: vec![],
         forged_ip_specs: vec![],
         items,

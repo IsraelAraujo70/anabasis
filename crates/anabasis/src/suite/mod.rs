@@ -22,7 +22,8 @@ use anyhow::{Context, Result};
 
 use crate::containers::{self, RunningContainers};
 use crate::lifecycle::{
-    RunOnceOptions, SlotContext, SlotReservation, Workbench, create_unique_dir, utc_timestamp,
+    RunOnceOptions, SlotContext, SlotReservation, WarmEnvironment, Workbench, create_unique_dir,
+    utc_timestamp,
 };
 
 pub use self::discovery::{
@@ -36,8 +37,26 @@ pub use self::report::{
     write_suite_outputs,
 };
 pub use self::scheduler::{
-    Attempt, SuiteStatus, classify_attempts, execute_queue, execute_queue_with_state,
+    Attempt, SuiteStatus, classify_attempts, execute_queue, execute_queue_ordered,
+    execute_queue_with_state,
 };
+
+/// Start order that runs specs sharing an environment back to back: specs are grouped by
+/// `keys[i]` (groups ordered by their first spec), keeping file order inside a group. Reports
+/// stay in file order; only the start order changes.
+pub fn group_by_environment(keys: &[String]) -> Vec<usize> {
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (idx, key) in keys.iter().enumerate() {
+        match groups.iter_mut().find(|(k, _)| *k == key.as_str()) {
+            Some((_, members)) => members.push(idx),
+            None => groups.push((key.as_str(), vec![idx])),
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|(_, members)| members)
+        .collect()
+}
 
 use self::formal_coverage::compute_suite_formal_coverage;
 use self::report::short_sha;
@@ -108,11 +127,24 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
     let sha_ref = resolved_sha.as_deref();
     let skip_formal = opts.skip_formal;
     let use_suite_containers = containers::has_suite_scoped_containers(&workbench.config);
+    // `lifecycle.reuse_environment`: each worker keeps its services up between specs that need
+    // the same environment, so specs that share one are started back to back.
+    let reuse_environment = workbench.reuse_environment_enabled();
+    let start_order = reuse_environment.then(|| {
+        let keys: Vec<String> = specs
+            .iter()
+            .map(|loaded| workbench.environment_key(&loaded.spec, sha_ref.unwrap_or("")))
+            .collect();
+        group_by_environment(&keys)
+    });
 
     // Per-worker RAII state for `scope: suite` containers.
     // Field declaration order guarantees `suite_containers` drops (removing Docker containers)
     // BEFORE `reservation` drops (releasing the slot lock).
     struct SuiteWorkerState {
+        // Field order is drop order: the reusable environment goes first, then suite-scoped
+        // containers, then the slot lock.
+        warm: Option<WarmEnvironment>,
         initialized: bool,
         suite_containers: Option<RunningContainers>,
         startup_err: Option<String>,
@@ -172,18 +204,22 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
         }
     }
 
-    let mut items = execute_queue_with_state(
+    let mut items = execute_queue_ordered(
         &specs,
+        start_order.as_deref(),
         usize::from(opts.parallel),
         budget,
         || SuiteWorkerState {
+            warm: reuse_environment.then(WarmEnvironment::new),
             initialized: false,
             suite_containers: None,
             startup_err: None,
             reservation: None,
         },
         |state, loaded| {
-            if use_suite_containers {
+            if use_suite_containers || reuse_environment {
+                // A reusing worker holds one slot for its whole life: the services it keeps
+                // running live on that slot's ports.
                 state.ensure_started(workbench, sha_ref);
                 if let Some(err) = &state.startup_err {
                     return Attempt::inconclusive(format!("suite containers startup: {err}"));
@@ -214,6 +250,7 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
                     sha: sha_ref,
                     reservation: state.reservation.as_deref(),
                     reused_containers: state.suite_containers.as_ref(),
+                    warm: state.warm.as_ref(),
                     out_dir: Some(&attempt_dir),
                     spec_dir: Some(spec_dir),
                     skip_formal,

@@ -5,6 +5,7 @@
 //! reproduction YAML specs, `formal:` trace projections, and CLI exit codes.
 
 pub mod aws;
+pub mod cause;
 pub mod chaos;
 pub mod cli;
 pub mod config;

@@ -308,7 +308,7 @@ fn check_raw_expect(bytes: &[u8], raw: &RawExpect) -> Option<String> {
 pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Value, Value, Value) {
     let prepared = match prepare_http_request(ctx, &h.as_request()) {
         Ok(p) => p,
-        Err((e, sent)) => return (StepOutcome::Error(e), sent, Value::Null, Value::Null),
+        Err((e, sent)) => return (StepOutcome::SpecError(e), sent, Value::Null, Value::Null),
     };
     if ctx.config.http_delay_ms > 0 {
         sleep(Duration::from_millis(ctx.config.http_delay_ms));
@@ -358,7 +358,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
         Ok(c) => c,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("condition: {e:#}")),
+                StepOutcome::SpecError(format!("condition: {e:#}")),
                 sent,
                 received,
                 raw_output,
@@ -369,7 +369,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
         Ok(c) => c,
         Err(e) => {
             return (
-                StepOutcome::Error(format!("header condition: {e:#}")),
+                StepOutcome::SpecError(format!("header condition: {e:#}")),
                 sent,
                 received,
                 raw_output,
@@ -383,7 +383,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
                 Some(alg) => Some((alg, interpolated)),
                 None => {
                     return (
-                        StepOutcome::Error(
+                        StepOutcome::SpecError(
                             "expect.raw.integrity after interpolation is not a valid SRI hash"
                                 .into(),
                         ),
@@ -395,7 +395,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
             },
             Err(e) => {
                 return (
-                    StepOutcome::Error(format!("expect.raw.integrity: {e:#}")),
+                    StepOutcome::SpecError(format!("expect.raw.integrity: {e:#}")),
                     sent,
                     received,
                     raw_output,

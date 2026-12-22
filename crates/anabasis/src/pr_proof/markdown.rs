@@ -159,8 +159,13 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
     }
 
     if let Some(suite) = &bundle.suite {
+        let by_cause = if suite.causes.is_empty() {
+            String::new()
+        } else {
+            format!("; by cause: {}", suite.causes.describe())
+        };
         md.push_str(&format!(
-            "| Suite | `{}` | {}/{} passed ({} failed, {} flaky, {} inconclusive, {} not run) |\n",
+            "| Suite | `{}` | {}/{} passed ({} failed, {} flaky, {} inconclusive, {} not run){by_cause} |\n",
             suite.status.as_str(),
             suite.passed,
             suite.total,

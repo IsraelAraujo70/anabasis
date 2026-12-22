@@ -22,9 +22,11 @@
 mod context;
 mod database;
 mod process;
+mod retry;
 mod run;
 mod state;
 mod util;
+mod warm;
 mod worktree;
 
 #[cfg(test)]
@@ -54,6 +56,7 @@ pub(crate) use process::run_command_with_timeout;
 pub use state::{MutantSlotGuard, SlotInstance, SlotReservation};
 pub(crate) use util::attach_run_replay;
 pub use util::{absolutize_path, create_unique_dir, random_hex_32, utc_timestamp};
+pub use warm::WarmEnvironment;
 pub use worktree::{git, git_with_stdin, verify_clean_worktree};
 
 use util::resolve_under;
@@ -90,6 +93,10 @@ pub struct RunOnceOptions<'a> {
     /// Standalone `anabasis run` leaves this `true`; `pair` and `mutant` set this `false`
     /// so they emit one combined replay at the parent evidence directory.
     pub generate_replay: bool,
+    /// Reusable environment of a suite worker (`lifecycle.reuse_environment`). Only `suite`
+    /// sets it; `run`, `pair`, `mutant`, and `mutant-suite` always start from scratch, and a
+    /// run inside a mutant worktree (`worktree_override`) ignores it.
+    pub warm: Option<&'a WarmEnvironment>,
 }
 
 impl Default for RunOnceOptions<'_> {
@@ -105,6 +112,7 @@ impl Default for RunOnceOptions<'_> {
             skip_formal: false,
             run_build: false,
             generate_replay: true,
+            warm: None,
         }
     }
 }

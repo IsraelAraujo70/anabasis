@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::aws::ResolvedAwsConfig;
+use crate::cause::{Cause, PhaseTimings, millis};
 use crate::chaos::ChaosProviderHandle;
 use crate::config::ProjectConfig;
 use crate::env_guard;
@@ -133,6 +134,15 @@ pub struct RunResult {
     pub steps_dir: PathBuf,
     pub steps_file: PathBuf,
     pub duration_ms: u128,
+    /// Why the run did not pass (`None` for `Pass`). Never changes the exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+    /// Wall-clock time per phase (teardown, database, startup, steps, probes, formal).
+    #[serde(default)]
+    pub phases: PhaseTimings,
+    /// Non-fatal note, e.g. a run that failed in a reused environment but not in a fresh one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Proof steps that matched: step name -> redacted detail.
     pub proofs: BTreeMap<String, String>,
     pub forged_ip: bool,
@@ -222,9 +232,16 @@ pub struct RunTarget {
 pub(super) enum StepOutcome {
     Match(String),
     Mismatch(String),
-    /// Environment, transport, SQL/Redis, or undefined variable error -> always `Inconclusive`.
+    /// Environment, transport, or SQL/Redis connectivity error -> always `Inconclusive`
+    /// (cause: environment).
     Error(String),
+    /// The spec itself is invalid or stale (undefined variable, SQL the database rejected,
+    /// invalid condition) -> always `Inconclusive` (cause: spec).
+    SpecError(String),
 }
+
+/// `(outcome, summary, cause)`; `cause` is `None` exactly when `outcome` is `Pass`.
+type StepsVerdict = (Outcome, String, Option<Cause>);
 
 #[derive(Serialize)]
 pub(super) struct EvidenceLine<'a> {
@@ -315,6 +332,7 @@ pub fn execute(
     let mut proofs = BTreeMap::new();
     let mut observations = Vec::new();
     let mut secrets = Vec::new();
+    let mut probes_ms = 0u64;
 
     let run_res = run_steps(
         spec,
@@ -324,10 +342,17 @@ pub fn execute(
         &mut proofs,
         &mut observations,
         &mut secrets,
+        &mut probes_ms,
     )
-    .and_then(|(mut outcome, mut summary)| {
+    .and_then(|(mut outcome, mut summary, mut cause)| {
         let mut formal_summary = None;
         let mut formal_report = None;
+        let mut phases = PhaseTimings {
+            steps_ms: millis(started.elapsed()).saturating_sub(probes_ms),
+            probes_ms,
+            ..PhaseTimings::default()
+        };
+        let formal_started = Instant::now();
 
         if !target.skip_formal
             && let Some(formal_spec) = &spec.formal
@@ -347,6 +372,7 @@ pub fn execute(
                     }
                     VerdictEffect::Fail => {
                         outcome = Outcome::Fail;
+                        cause = Some(Cause::Product);
                         summary = format!(
                             "formal {}: {}",
                             formal_status_label(redacted_report.status),
@@ -355,6 +381,7 @@ pub fn execute(
                     }
                     VerdictEffect::Inconclusive => {
                         outcome = Outcome::Inconclusive;
+                        cause = Some(formal_inconclusive_cause(redacted_report.status));
                         summary = format!(
                             "formal {}: {}",
                             formal_status_label(redacted_report.status),
@@ -375,6 +402,7 @@ pub fn execute(
                 report_path: formal_path,
             });
             formal_report = Some(redacted_report);
+            phases.formal_ms = millis(formal_started.elapsed());
         }
 
         Ok(RunResult {
@@ -385,6 +413,9 @@ pub fn execute(
             steps_dir: evidence_dir.to_path_buf(),
             steps_file,
             duration_ms: started.elapsed().as_millis(),
+            cause,
+            phases,
+            warning: None,
             proofs,
             forged_ip: spec.requires.forge_origin_ip,
             formal: formal_summary,
@@ -401,6 +432,7 @@ pub fn execute(
     Ok(result.finalize_redacted(&secrets))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_steps(
     spec: &ReproductionSpec,
     config: &ProjectConfig,
@@ -409,7 +441,8 @@ fn run_steps(
     proofs: &mut BTreeMap<String, String>,
     observations: &mut Vec<CapturedObservation>,
     secrets: &mut Vec<String>,
-) -> Result<(Outcome, String)> {
+    probes_ms: &mut u64,
+) -> Result<StepsVerdict> {
     // Step 0a: environment, fake providers, and dead-proxy verification.
     let t = Instant::now();
     let env_check = verify_environment(config, target);
@@ -450,7 +483,11 @@ fn run_steps(
         &[],
     )?;
     if verdict != "match" {
-        return Ok((Outcome::Inconclusive, format!("environment: {detail}")));
+        return Ok((
+            Outcome::Inconclusive,
+            format!("environment: {detail}"),
+            Some(Cause::Environment),
+        ));
     }
 
     let mut ctx = ExecCtx::new(config, target);
@@ -495,6 +532,11 @@ fn run_steps(
             return Ok((
                 Outcome::Inconclusive,
                 format!("redis seed '{}': {detail}", seed.key),
+                Some(if target.redis.is_none() {
+                    Cause::Spec
+                } else {
+                    Cause::Environment
+                }),
             ));
         }
     }
@@ -504,6 +546,7 @@ fn run_steps(
         let t = Instant::now();
         let res = interpolate(&fixture.sql, &BTreeMap::new())
             .and_then(|sql| execute_sql_fixture(target.database_url.as_deref(), &sql));
+        let fixture_cause = res.as_ref().err().map(Cause::of_error);
         let detail = res
             .as_ref()
             .err()
@@ -528,6 +571,7 @@ fn run_steps(
             return Ok((
                 Outcome::Inconclusive,
                 format!("fixture '{}': {detail}", fixture.name),
+                fixture_cause.or(Some(Cause::Environment)),
             ));
         }
     }
@@ -548,6 +592,7 @@ fn run_steps(
             Vec::new(),
             &formal.probes,
         );
+        *probes_ms += millis(t.elapsed());
         secrets.clone_from(&ctx.secrets);
         match cap {
             Ok(obs) => {
@@ -588,6 +633,7 @@ fn run_steps(
                 return Ok((
                     Outcome::Inconclusive,
                     format!("formal.initial probe error: {detail}"),
+                    Some(Cause::of_error(&e)),
                 ));
             }
         }
@@ -612,6 +658,7 @@ fn run_steps(
                 {
                     let resolved_obs =
                         obs_spec.resolve_with_defaults(formal.observe_defaults.as_ref());
+                    let probe_started = Instant::now();
                     let cap = capture_observation(
                         &mut ctx,
                         step_num,
@@ -621,6 +668,7 @@ fn run_steps(
                         statuses,
                         &formal.probes,
                     );
+                    *probes_ms += millis(probe_started.elapsed());
                     secrets.clone_from(&ctx.secrets);
                     match cap {
                         Ok(obs) => observations.push(obs),
@@ -644,6 +692,7 @@ fn run_steps(
                             return Ok((
                                 Outcome::Inconclusive,
                                 format!("'{}': formal probe error: {detail}", step.name()),
+                                Some(Cause::of_error(&e)),
                             ));
                         }
                     }
@@ -652,20 +701,42 @@ fn run_steps(
             StepOutcome::Mismatch(detail) => {
                 let summary = format!("'{}': {detail}", step.name());
                 return Ok(match step.role() {
-                    Role::Proof => (Outcome::Fail, summary),
-                    Role::Setup => (Outcome::Inconclusive, format!("setup {summary}")),
+                    Role::Proof => (Outcome::Fail, summary, Some(Cause::Product)),
+                    // A setup precondition that no longer holds means the spec is stale.
+                    Role::Setup => (
+                        Outcome::Inconclusive,
+                        format!("setup {summary}"),
+                        Some(Cause::Spec),
+                    ),
                 });
             }
             StepOutcome::Error(detail) => {
                 return Ok((
                     Outcome::Inconclusive,
                     format!("'{}': {detail}", step.name()),
+                    Some(Cause::Environment),
+                ));
+            }
+            StepOutcome::SpecError(detail) => {
+                return Ok((
+                    Outcome::Inconclusive,
+                    format!("'{}': {detail}", step.name()),
+                    Some(Cause::Spec),
                 ));
             }
         }
     }
 
-    Ok((Outcome::Pass, last_proof))
+    Ok((Outcome::Pass, last_proof, None))
+}
+
+/// Cause of an inconclusive formal check: the checker's bounds are a limit; an invalid
+/// projection, assumption, or model that could not be loaded points at the spec.
+fn formal_inconclusive_cause(status: FormalStatus) -> Cause {
+    match status {
+        FormalStatus::Limit => Cause::Limit,
+        _ => Cause::Spec,
+    }
 }
 
 fn verify_environment(config: &ProjectConfig, target: &RunTarget) -> Result<(String, Value)> {
@@ -752,7 +823,7 @@ fn run_step(
     let (verdict, detail) = match &outcome {
         StepOutcome::Match(d) => ("match", d.as_str()),
         StepOutcome::Mismatch(d) => ("mismatch", d.as_str()),
-        StepOutcome::Error(d) => ("error", d.as_str()),
+        StepOutcome::Error(d) | StepOutcome::SpecError(d) => ("error", d.as_str()),
     };
     write_evidence(
         writer,

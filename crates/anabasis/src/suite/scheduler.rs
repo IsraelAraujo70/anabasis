@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cause::{Cause, PhaseTimings};
 use crate::formal::FormalReport;
 use crate::redact;
 use crate::runner::{FormalSummary, Outcome, RunResult};
@@ -50,6 +51,10 @@ pub struct Attempt {
     pub replay_html: Option<PathBuf>,
     pub formal: Option<FormalSummary>,
     pub formal_report: Option<FormalReport>,
+    /// Why this attempt did not pass (`None` for `Pass`).
+    pub cause: Option<Cause>,
+    pub phases: PhaseTimings,
+    pub warning: Option<String>,
 }
 
 impl Attempt {
@@ -62,9 +67,14 @@ impl Attempt {
             replay_html: res.replay,
             formal: res.formal,
             formal_report: res.formal_report,
+            cause: res.cause,
+            phases: res.phases,
+            warning: res.warning,
         }
     }
 
+    /// An attempt that never produced a run: the environment (containers, slot, evidence
+    /// directory, startup) failed before the spec could execute.
     pub fn inconclusive(summary: impl Into<String>) -> Self {
         Self {
             outcome: Outcome::Inconclusive,
@@ -74,6 +84,9 @@ impl Attempt {
             replay_html: None,
             formal: None,
             formal_report: None,
+            cause: Some(Cause::Environment),
+            phases: PhaseTimings::default(),
+            warning: None,
         }
     }
 }
@@ -206,8 +219,29 @@ where
     Init: Fn() -> S + Sync,
     F: Fn(&mut S, &LoadedSpec) -> Attempt + Sync,
 {
+    execute_queue_ordered(specs, None, parallel, budget, init_worker, run_attempt)
+}
+
+/// Like [`execute_queue_with_state`], starting specs in `order` (indexes into `specs`; every
+/// index exactly once) instead of file order. The returned items are always in `specs` order.
+/// The suite uses it to run specs that share an environment back to back.
+pub fn execute_queue_ordered<S, Init, F>(
+    specs: &[LoadedSpec],
+    order: Option<&[usize]>,
+    parallel: usize,
+    budget: Option<Duration>,
+    init_worker: Init,
+    run_attempt: F,
+) -> Vec<SuiteItem>
+where
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &LoadedSpec) -> Attempt + Sync,
+{
     let suite_start = Instant::now();
-    let queue: Mutex<VecDeque<usize>> = Mutex::new((0..specs.len()).collect());
+    let queue: Mutex<VecDeque<usize>> = Mutex::new(match order {
+        Some(order) => order.iter().copied().collect(),
+        None => (0..specs.len()).collect(),
+    });
     let results: Mutex<Vec<Option<SuiteItem>>> = Mutex::new(vec![None; specs.len()]);
     let workers = parallel.max(1).min(specs.len().max(1));
 
@@ -244,6 +278,29 @@ where
                     let attempt_replay_html = cited_attempt.and_then(|a| a.replay_html.clone());
                     let formal = cited_attempt.and_then(|a| a.formal.clone());
                     let attempt_formal_report = cited_attempt.and_then(|a| a.formal_report.clone());
+                    let cause = match status {
+                        SuiteStatus::Pass => None,
+                        // The time budget ran out before the spec started.
+                        SuiteStatus::NotRun => Some(Cause::Limit),
+                        SuiteStatus::Fail | SuiteStatus::Flaky => Some(
+                            cited_attempt
+                                .and_then(|a| a.cause)
+                                .unwrap_or(Cause::Product),
+                        ),
+                        SuiteStatus::Inconclusive => Some(
+                            cited_attempt
+                                .and_then(|a| a.cause)
+                                .unwrap_or(Cause::Environment),
+                        ),
+                    };
+                    let mut phases = PhaseTimings::default();
+                    for attempt in &attempts {
+                        phases.add(&attempt.phases);
+                    }
+                    let warning = match (warning, cited_attempt.and_then(|a| a.warning.clone())) {
+                        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                        (a, b) => a.or(b),
+                    };
 
                     let item = SuiteItem {
                         id: loaded.id.clone(),
@@ -259,6 +316,8 @@ where
                         retried_after_inconclusive,
                         warning,
                         formal,
+                        cause,
+                        phases,
                         attempts: attempts.len(),
                         duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                         attempt_evidence_dir,

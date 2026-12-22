@@ -1,0 +1,29 @@
+version: 2
+
+services:
+  api:
+    port: 18110
+    log_file: "{{workdir}}/slots/slot-{{slot}}-api.log"
+    pid_file: "{{workdir}}/slots/slot-{{slot}}-api.pid"
+    healthcheck:
+      path: /health
+      status: 200
+      timeout_s: 30
+      interval_ms: 100
+
+slots:
+  default: 1
+  max: 1
+  port_offset: { base: 20, step: 10 }
+  env:
+    API_PORT: "{{services.api.port}}"
+    API_PID_FILE: "{{workdir}}/slots/slot-{{slot}}-api.pid"
+    API_LOG_FILE: "{{workdir}}/slots/slot-{{slot}}-api.log"
+
+lifecycle:
+  up: 'node "{{worktree}}/hooks/up.mjs"'
+  down: 'node "{{worktree}}/hooks/down.mjs"'
+  # Keep the service up between specs that ask for the same environment. Database, Redis,
+  # service logs, and fake providers still go back to clean between specs; memory inside the
+  # service does not, so this is opt-in. A spec can opt out with `requires.fresh_environment`.
+  reuse_environment: true

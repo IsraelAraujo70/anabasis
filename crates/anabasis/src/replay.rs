@@ -153,6 +153,9 @@ pub struct ReplayExecution {
     /// Optional path to `formal.json` (`FormalReport`), relative to the evidence directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formal: Option<String>,
+    /// Why a non-passing execution did not pass (`product`, `environment`, `spec`, `limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// Top-level replay index serialized to `replay.json`.
@@ -248,6 +251,7 @@ impl ReplayIndex {
                     duration_ms: e.duration_ms,
                     steps: e.steps.clone(),
                     formal: e.formal.clone(),
+                    cause: e.cause.clone(),
                 })
                 .collect(),
         }
@@ -1367,8 +1371,13 @@ fn render_markdown(index: &ReplayIndex, loaded: &[LoadedExecution]) -> String {
                 )
             })
             .unwrap_or_default();
+        let cause_part = exec
+            .cause
+            .as_deref()
+            .map(|c| format!(" (cause: {})", md_inline_code(c, 20)))
+            .unwrap_or_default();
         md.push_str(&format!(
-            "- {}{sha_part}: {} in {}{formal_part}. {}\n",
+            "- {}{sha_part}: {}{cause_part} in {}{formal_part}. {}\n",
             md_prose(&exec.label, 40),
             md_prose(&exec.outcome, 40),
             format_duration_ms(exec.duration_ms),

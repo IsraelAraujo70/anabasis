@@ -103,6 +103,7 @@ fn sample_exec(
         duration_ms: 1234,
         steps: steps.map(str::to_string),
         formal: formal.map(str::to_string),
+        cause: None,
     }
 }
 
@@ -898,6 +899,7 @@ fn markdown_stays_under_60000_chars_under_giant_and_expanding_payloads() {
             duration_ms: 10,
             steps: None,
             formal: None,
+            cause: None,
         })
         .collect();
     let out2 = write_replay_files(dir2.path(), &huge_idx).unwrap();

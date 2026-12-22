@@ -111,6 +111,10 @@ pub struct Requires {
     pub fixtures: Vec<SqlFixture>,
     #[serde(default)]
     pub forge_origin_ip: bool,
+    /// Ask for a brand-new environment even when `lifecycle.reuse_environment` is on:
+    /// the spec never runs on a reused one and nothing reuses its environment afterwards.
+    #[serde(default)]
+    pub fresh_environment: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

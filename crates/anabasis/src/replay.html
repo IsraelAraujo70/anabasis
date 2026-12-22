@@ -550,7 +550,7 @@ function renderExecutions() {
     .filter((i) => i !== null && D.executions[i])
     .map((i) => D.executions[i])
     .filter((ex) => ex.summary)
-    .map((ex) => ex.label + ": " + ex.summary)
+    .map((ex) => ex.label + (ex.cause ? " [cause: " + ex.cause + "]" : "") + ": " + ex.summary)
     .join("\n");
 }
 
@@ -771,7 +771,7 @@ function renderSide(side, key, isTwo, skipSent) {
       el(
         "div",
         "check-box warn",
-        "No steps ran in this execution: " + (side.ex.summary || "no summary provided")
+        "No steps ran in this execution" + (side.ex.cause ? " (cause: " + side.ex.cause + ")" : "") + ": " + (side.ex.summary || "no summary provided")
       )
     );
     return box;
@@ -810,7 +810,7 @@ function renderStage() {
     stage.append(el("h2", null, "No steps ran"));
     for (const s of sides) {
       stage.append(
-        el("div", "check-box warn", s.ex.label + ": " + (s.ex.summary || "no summary provided"))
+        el("div", "check-box warn", s.ex.label + (s.ex.cause ? " [cause: " + s.ex.cause + "]" : "") + ": " + (s.ex.summary || "no summary provided"))
       );
     }
     return;

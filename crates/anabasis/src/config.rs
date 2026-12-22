@@ -622,6 +622,17 @@ pub struct LifecycleConfig {
     pub reset: Option<HookSpec>,
     #[serde(default)]
     pub teardown: Option<HookSpec>,
+    /// Keep services (and per-run containers) up between consecutive `suite` specs that ask
+    /// for exactly the same environment (services, env, flags, providers). Database, Redis,
+    /// service logs, and fake providers still go back to clean between specs; process memory
+    /// and caches inside the services do not. Off by default. A spec can opt out with
+    /// `requires.fresh_environment: true`. `pair`, `mutant`, and `mutant-suite` never reuse.
+    #[serde(default)]
+    pub reuse_environment: bool,
+    /// Longest total wait, in seconds, when a transient environment error (port still in
+    /// use, slow service) is retried before giving up. Default 20; `0` disables retries.
+    #[serde(default)]
+    pub transient_retry_s: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

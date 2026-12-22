@@ -311,6 +311,8 @@ pub(crate) fn execute_side_run(
             skip_formal: false,
             run_build,
             generate_replay: false,
+            // Both sides of a pair always start from scratch: state must never leak across them.
+            warm: None,
         },
     ) {
         Ok(res) => res,
@@ -326,6 +328,9 @@ pub(crate) fn execute_side_run(
                 steps_dir: sub_dir.clone(),
                 steps_file: env_file,
                 duration_ms: 0,
+                cause: Some(crate::cause::Cause::Environment),
+                phases: Default::default(),
+                warning: None,
                 proofs: BTreeMap::new(),
                 forged_ip: spec.requires.forge_origin_ip,
                 formal: None,
@@ -366,6 +371,7 @@ pub(crate) fn run_to_replay_execution(run: &PairRun, evidence_dir: &Path) -> Rep
         duration_ms: u64::try_from(run.run.duration_ms).unwrap_or(u64::MAX),
         steps,
         formal,
+        cause: run.run.cause.map(|c| c.as_str().to_string()),
     }
 }
 
@@ -530,6 +536,9 @@ steps:
                 steps_dir: PathBuf::from("/ev/sub"),
                 steps_file: PathBuf::from("/ev/sub/steps.jsonl"),
                 duration_ms: 42,
+                cause: None,
+                phases: Default::default(),
+                warning: None,
                 proofs: BTreeMap::from([("check scope".to_string(), "status 404".to_string())]),
                 forged_ip: false,
                 formal,

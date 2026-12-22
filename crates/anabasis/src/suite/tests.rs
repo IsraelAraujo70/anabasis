@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::cause::Cause;
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::config::ProjectConfig;
 use crate::formal::{self, FormalReport, FormalStatus};
@@ -88,6 +89,13 @@ fn attempt(outcome: Outcome, summary: &str) -> Attempt {
         replay_html: None,
         formal: None,
         formal_report: None,
+        cause: match outcome {
+            Outcome::Pass => None,
+            Outcome::Fail => Some(Cause::Product),
+            Outcome::Inconclusive => Some(Cause::Environment),
+        },
+        phases: Default::default(),
+        warning: None,
     }
 }
 
@@ -526,6 +534,8 @@ fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
             retried_after_inconclusive: false,
             warning: None,
             formal: None,
+            cause: None,
+            phases: Default::default(),
             attempts: 1,
             duration_ms: 10,
             attempt_evidence_dir: Some(ev_pass),
@@ -546,6 +556,8 @@ fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
             retried_after_inconclusive: false,
             warning: None,
             formal: None,
+            cause: None,
+            phases: Default::default(),
             attempts: 2,
             duration_ms: 20,
             attempt_evidence_dir: Some(ev_fail),
@@ -566,6 +578,8 @@ fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
             retried_after_inconclusive: false,
             warning: None,
             formal: None,
+            cause: None,
+            phases: Default::default(),
             attempts: 2,
             duration_ms: 20,
             attempt_evidence_dir: Some(ev_nomd),
@@ -630,6 +644,8 @@ fn collect_failed_replays_refuses_symlinks_escaping_evidence() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev.path().to_path_buf()),
@@ -661,6 +677,8 @@ fn collect_failed_replays_refuses_symlinks_escaping_evidence() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev2.path().to_path_buf()),
@@ -772,6 +790,8 @@ fn collect_failed_replays_refuses_symlink_dirs_in_source_and_destination() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev.path().to_path_buf()),
@@ -805,6 +825,8 @@ fn collect_failed_replays_refuses_symlink_dirs_in_source_and_destination() {
         retried_after_inconclusive: false,
         warning: None,
         formal: None,
+        cause: None,
+        phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
         attempt_evidence_dir: Some(ev_good.path().to_path_buf()),
@@ -886,6 +908,9 @@ steps:
                 replay_html: None,
                 formal: None,
                 formal_report: None,
+                cause: None,
+                phases: Default::default(),
+                warning: None,
             }
         },
     );
