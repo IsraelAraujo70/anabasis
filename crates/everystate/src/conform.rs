@@ -1046,7 +1046,11 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                     for (u, hd) in ways {
-                        if !visited.insert((h, u, hd)) {
+                        // apart, as in `advance`: the state may have been reached first by an
+                        // order that does not end with an action of the burst
+                        let want_match = u != used && self.obs_match(oi, t) && matched.insert(h);
+                        let want_expand = visited.insert((h, u, hd));
+                        if !want_match && !want_expand {
                             continue;
                         }
                         let id = self.nodes.len() as u32;
@@ -1054,13 +1058,15 @@ impl<'a> Engine<'a> {
                         let obs = if u != used { oi as u32 } else { NONE };
                         self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs });
                         created += 1;
-                        if u != used && self.obs_match(oi, t) && matched.insert(h) {
+                        if want_match {
                             next.push(id);
                         }
                         if created > self.opts.limit {
                             return Ok(Advance { next, over_limit: true });
                         }
-                        new_level.push((id, u, hd));
+                        if want_expand {
+                            new_level.push((id, u, hd));
+                        }
                     }
                 }
             }

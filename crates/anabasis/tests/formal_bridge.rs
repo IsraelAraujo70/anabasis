@@ -419,6 +419,24 @@ fn the_hint_of_a_burst_names_only_steps_outside_it() {
 }
 
 #[test]
+fn a_burst_conforms_when_an_unobserved_step_commutes_with_it() {
+    // OpenAndDebit(t1) then Approve(t2) reaches the same state first, and does not end the burst.
+    let trace = [
+        WALLET_INIT,
+        r#"{ action: OpenAndDebit, params: [t2], state: { available: 3 } }"#,
+        r#"{ burst: [{ action: OpenAndDebit, params: [t1] }], state: { available: 1, status: { t1: "PROCESSING", t2: "APPROVED" } } }"#,
+    ];
+    let listed = check_wallet(1, &["Approve"], &trace);
+    assert_eq!(listed.status, FormalStatus::Conforms, "{}", listed.message);
+    assert_eq!(listed.inferred_actions, ["Approve"]);
+
+    let strict = check_wallet(0, &[], &trace);
+    assert_eq!(strict.status, FormalStatus::Mismatch);
+    let hints = strict.diagnostics.unwrap().hints.join("\n");
+    assert!(hints.contains("if Approve(t2) had happened"), "{hints}");
+}
+
+#[test]
 fn an_inferred_action_is_not_coverage() {
     let report = check_wallet(
         1,
