@@ -6,7 +6,13 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
-## Unreleased
+## 3.0.0 - 2026-12-22
+
+The TLA+ model is now the center: `anabasis check` finds the bug in the design, and `run` and
+`explore` compare the running service with the same model. Every step of the model has to be observed
+or listed as internal, so a service that does something the model forbids no longer passes because
+the checker filled in the missing step. Expect specs that were green in v2 to need changes, and some
+of them to have been hiding something.
 
 How to move from v2, with each error and what to do: [`docs/migrating-to-v3.md`](docs/migrating-to-v3.md).
 
