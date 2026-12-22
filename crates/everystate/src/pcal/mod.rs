@@ -83,7 +83,6 @@ pub struct Ctx {
     pub myspec_option: bool,
     pub spec2_option: bool,
     pub myspec2_option: bool,
-    pub spec_file: String,
     pub label_flag: bool,
     pub report_labels_flag: bool,
     pub label_root: String,
@@ -127,7 +126,6 @@ pub struct Ctx {
     pub(crate) cur_tok_line: [i32; 10],
     pub(crate) last_tok_col: i32,
     pub(crate) last_tok_line: i32,
-    pub(crate) last_tok_string: String,
 }
 
 impl Ctx {
@@ -140,7 +138,6 @@ impl Ctx {
             myspec_option: false,
             spec2_option: false,
             myspec2_option: false,
-            spec_file: String::new(),
             label_flag: false,
             report_labels_flag: false,
             label_root: "Lbl_".to_string(),
@@ -182,7 +179,6 @@ impl Ctx {
             cur_tok_line: [0; 10],
             last_tok_col: 0,
             last_tok_line: 0,
-            last_tok_string: String::new(),
         }
     }
     pub fn tlc_translation(&self) -> bool {

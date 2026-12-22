@@ -14,6 +14,7 @@
 mod manifest;
 mod report;
 mod runner;
+mod workers;
 
 #[cfg(test)]
 mod tests;
@@ -35,8 +36,11 @@ pub use self::runner::{Actual, BudgetKind, Limits, RunResult, TraceStep, run_mod
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptions {
     pub selection: Selection,
-    /// Checks running at the same time (each on one thread of its own).
+    /// Checks running at the same time.
     pub jobs: usize,
+    /// Workers in all, shared by the checks running at the same time, each of
+    /// which has at least one (default: the cores of the machine).
+    pub workers: Option<usize>,
     /// Ceiling for every check, in seconds (an entry may ask for less).
     pub timeout_s: Option<u64>,
     /// Ceiling of distinct states for every check (an entry may ask for less).
@@ -91,6 +95,7 @@ pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Re
         timeout: None,
         max_states: None,
         deadlock: false,
+        workers: None,
     };
     execute(vec![check], "single", None, options)
 }
@@ -113,6 +118,9 @@ fn execute(
             bail!("{flag} must be at least 1");
         }
     }
+    if options.workers == Some(0) {
+        bail!("--workers must be at least 1");
+    }
     let started = Instant::now();
     let deadline = options
         .budget_override
@@ -123,10 +131,12 @@ fn execute(
     let full_trace = mode == "single";
     let slots: Vec<Mutex<Option<CheckItem>>> = checks.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
-    let workers = options.jobs.min(checks.len()).max(1);
+    let jobs = options.jobs.min(checks.len()).max(1);
+    let total = options.workers.unwrap_or_else(workers::cores);
+    let pool = workers::Pool::new(total, jobs, checks.len());
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
+        for _ in 0..jobs {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
@@ -134,7 +144,8 @@ fn execute(
                     let item = if deadline.is_some_and(|d| Instant::now() >= d) {
                         report::not_run(check)
                     } else {
-                        run_check(check, options, full_trace)
+                        let mine = pool.take(check.workers);
+                        run_check(check, options, mine.count(), full_trace)
                     };
                     if options.progress {
                         eprintln!("{}", report::progress_line(&item));
@@ -153,19 +164,21 @@ fn execute(
         mode,
         manifest,
         options,
+        total,
         items,
         started.elapsed(),
     ))
 }
 
-fn run_check(check: &Check, options: &CheckOptions, full_trace: bool) -> CheckItem {
+fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: bool) -> CheckItem {
     let limits = Limits {
         timeout: tighter(check.timeout.map(|t| t.as_secs()), options.timeout_s)
             .map(Duration::from_secs),
         max_states: tighter(check.max_states, options.max_states),
         check_deadlock: check.deadlock || options.deadlock,
+        workers,
     };
     let started = Instant::now();
     let result = run_model(&check.spec, &check.cfg, limits);
-    report::item_of(check, result, started.elapsed(), full_trace)
+    report::item_of(check, result, workers, started.elapsed(), full_trace)
 }

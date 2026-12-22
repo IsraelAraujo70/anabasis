@@ -112,12 +112,18 @@ impl RunResult {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Limits {
     pub timeout: Option<Duration>,
+    /// The search may reach this many distinct states and no more.
     pub max_states: Option<u64>,
     pub check_deadlock: bool,
+    /// Threads the search may use (`0` counts as 1). They change how long a
+    /// check takes, never what it finds: the checker expands states in the same
+    /// order with any number of them.
+    pub workers: usize,
 }
 
 /// The checker's host: the real file system, output kept in memory, and the
-/// limits asked for through `cancelled` (the checker polls it while it runs).
+/// limits asked for through `cancelled` (the checker polls it while it runs, and
+/// passes the answer on to its workers).
 struct CheckHost {
     inner: NativeHost,
     out: Rc<RefCell<String>>,
@@ -168,12 +174,15 @@ impl Host for CheckHost {
         }
         if let Some(max) = self.max_states {
             let distinct = everystate::eval::ev().stats.distinct.get();
-            if distinct > 0 && distinct as u64 >= max {
+            if u64::try_from(distinct).is_ok_and(|d| d > max) {
                 self.tripped.set(Some(BudgetKind::MaxStates));
                 return true;
             }
         }
         false
+    }
+    fn state_limit(&self) -> Option<u64> {
+        self.max_states
     }
     fn has_cancel(&self) -> bool {
         self.deadline.is_some() || self.max_states.is_some()
@@ -234,10 +243,13 @@ fn run_in_arena(spec: &str, cfg: &str, limits: Limits) -> RunResult {
     if !limits.check_deadlock {
         argv.push("-deadlock".to_string());
     }
+    if limits.workers > 1 {
+        argv.extend(["-workers".to_string(), limits.workers.to_string()]);
+    }
     argv.push(spec.to_string());
     let code = everystate::cli::run_cli(&argv, host, &[]);
     let text = out.borrow().clone();
-    interpret(&text, code, tripped.get())
+    interpret(&text, code, tripped.get(), limits.max_states)
 }
 
 /// The checker's `-json` result line.
@@ -257,7 +269,18 @@ struct RawResult {
 }
 
 /// Reads the checker's `-json` line. `tripped` is the limit that stopped the run, if any.
-pub(super) fn interpret(output: &str, exit_code: i32, tripped: Option<BudgetKind>) -> RunResult {
+///
+/// A run past a limit has no verdict, whatever it printed: evaluations fail once
+/// it is stopped, and an operator that catches errors could turn that into a
+/// violation or a pass. The state limit is also held against the final count,
+/// as the checker only polls it now and then, and how often depends on the
+/// number of workers.
+pub(super) fn interpret(
+    output: &str,
+    exit_code: i32,
+    tripped: Option<BudgetKind>,
+    max_states: Option<u64>,
+) -> RunResult {
     let Some(line) = output
         .lines()
         .rev()
@@ -284,7 +307,10 @@ pub(super) fn interpret(output: &str, exit_code: i32, tripped: Option<BudgetKind
         kind: kind.to_string(),
         name: raw.name.clone().unwrap_or_else(|| status.clone()),
     };
+    let over = max_states.is_some_and(|max| raw.distinct > max);
+    let stopped = tripped.or(over.then_some(BudgetKind::MaxStates));
     let actual = match status.as_str() {
+        _ if stopped.is_some() => Actual::Budget(stopped.expect("checked")),
         "ok" => Actual::Pass,
         "invariant" | "invariant-init" => violation("invariant"),
         "liveness" | "action-property" | "implied-init" => violation("property"),
@@ -292,8 +318,6 @@ pub(super) fn interpret(output: &str, exit_code: i32, tripped: Option<BudgetKind
             kind: "deadlock".into(),
             name: "Deadlock".into(),
         },
-        // A limit that fires while the model is still being built surfaces as a setup error.
-        _ if tripped.is_some() => Actual::Budget(tripped.expect("checked")),
         "setup-error" => Actual::Invalid(message),
         "cancelled" => Actual::Budget(BudgetKind::Timeout),
         other => Actual::Error(if message.is_empty() {
@@ -307,6 +331,10 @@ pub(super) fn interpret(output: &str, exit_code: i32, tripped: Option<BudgetKind
         distinct: raw.distinct,
         generated: raw.generated,
         depth: raw.depth,
-        trace: raw.trace,
+        trace: if stopped.is_some() {
+            Vec::new()
+        } else {
+            raw.trace
+        },
     }
 }

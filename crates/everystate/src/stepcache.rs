@@ -27,11 +27,12 @@
 //! evaluation that failed, used the tree-walker (whose reads are not noted), whose changes could not be
 //! expressed, or that involves a value that cannot be interned.
 //!
-//! Memory: one table of a fixed number of slots in buckets of `WAYS` (set-associative: two entries used
-//! by every state whose hashes meet in a slot would otherwise replace each other on every state, and a
-//! replaced template takes all its leaves with it); a full bucket gives up its oldest leaf for a new
-//! entry. Every entry is charged its own size plus that of the changes it holds, and an entry that
-//! would take the table over its budget (EVERYSTATE_STEP_CACHE_MB, default 32) is not stored.
+//! Memory: one table of slots in buckets of `WAYS` (set-associative: two entries used by every state
+//! whose hashes meet in a slot would otherwise replace each other on every state, and a replaced
+//! template takes all its leaves with it), which starts small and grows up to a size set by the budget
+//! (`Table::new`); a full bucket gives up its oldest leaf for a new entry. Every entry is charged its
+//! own size plus that of the changes it holds, and an entry that would take the table over its budget
+//! (EVERYSTATE_STEP_CACHE_MB, default 32) is not stored.
 use crate::hashcons::{self as hc, Id, NOT_INTERNED};
 use crate::value::*;
 use std::cell::RefCell;
@@ -76,10 +77,13 @@ pub enum LocKind {
     Member,
 }
 /// What `locate` finds when the key is not in the domain, and whether a value is a member: outside the
-/// range of ids.
+/// range of ids. A set and a bag answer with different ids: `c \in var` is an error where `var` is not a
+/// set and `BagIn(c, var)` where it is one, so what was read of the one says nothing about the other.
 pub const ABSENT: Id = u32::MAX;
 pub const IN: Id = u32::MAX - 1;
 pub const OUT: Id = u32::MAX - 2;
+pub const IN_BAG: Id = u32::MAX - 3;
+pub const OUT_BAG: Id = u32::MAX - 4;
 
 /// The new value of a variable a successor changes.
 pub enum Put {
@@ -106,7 +110,7 @@ fn id_op(op: &DOp) -> Option<IdOp> {
     })
 }
 pub struct Tmpl {
-    pub unit: u32,
+    pub unit: u64,
     pub bound: Box<[Id]>,
     pub locs: Box<[LocId]>,
     pub version: u64,
@@ -184,8 +188,6 @@ fn entry_size(e: &Entry) -> usize {
 
 #[derive(Default, Clone, Copy)]
 pub struct CacheStats {
-    pub lookups: u64,
-    pub hits: u64,
     pub stored: u64,
     pub replaced: u64,
     /// not stored: the entry alone, or the table with it, would exceed the budget
@@ -206,17 +208,22 @@ fn fresh() -> u64 {
     })
 }
 
-/// A direct-mapped memo of fixed size: (a u64, an id) -> a value; a newer value replaces the older one
-/// in its slot. (Slots are cells: a lookup is a load, with no borrow to check.)
+/// A direct-mapped memo: (a u64, an id) -> a value; a newer value replaces the older one in its slot.
+/// (Slots are cells: a lookup is a load, with no borrow to check.) It starts small and grows: a run
+/// that puts little in it does not pay for zeroing the largest size (see `Table::new`).
 pub struct Memo<T: Copy> {
-    slots: Box<[std::cell::Cell<(u64, Id, T)>]>,
-    mask: usize,
+    /// (replaced only by `grow`, which `put` calls, with no reference into the slots left)
+    slots: std::cell::UnsafeCell<Box<[std::cell::Cell<(u64, Id, T)>]>>,
+    mask: std::cell::Cell<usize>,
+    /// the values put so far, and the most slots the memo grows to
+    puts: std::cell::Cell<usize>,
+    max: usize,
 }
 /// A type whose all-zero bits are a value (`zeroed`).
 ///
 /// # Safety
 /// The all-zero bit pattern must be a valid value of the type.
-unsafe trait Zeroable {}
+pub(crate) unsafe trait Zeroable {}
 unsafe impl Zeroable for u32 {}
 unsafe impl Zeroable for u64 {}
 unsafe impl<T: Zeroable> Zeroable for std::cell::Cell<T> {}
@@ -251,23 +258,55 @@ fn zeroed<T: Zeroable>(n: usize) -> Box<[T]> {
         Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n))
     }
 }
-impl<T: Copy + Default> Memo<T> {
-    fn new(n: usize) -> Memo<T>
-    where
-        T: Zeroable,
-    {
+impl<T: Copy + Default + Zeroable> Memo<T> {
+    /// A memo of `n` slots that grows to at most `max` (powers of two).
+    fn new(n: usize, max: usize) -> Memo<T> {
+        let n = n.min(max);
         // (zeroed slots are empty: a key is never 0)
-        Memo { slots: zeroed(n), mask: n - 1 }
+        Memo { slots: std::cell::UnsafeCell::new(zeroed(n)), mask: std::cell::Cell::new(n - 1), puts: std::cell::Cell::new(0), max }
+    }
+    fn slots(&self) -> &[std::cell::Cell<(u64, Id, T)>] {
+        // SAFETY: the slots are replaced only by `grow`, from `put`, and no reference returned here
+        // outlives the call of `get`, `put` or `grow` that asked for it
+        unsafe { &*self.slots.get() }
+    }
+    #[inline(always)]
+    fn slot(&self, a: u64, b: Id) -> &std::cell::Cell<(u64, Id, T)> {
+        &self.slots()[(mix(a, b as u64) as usize) & self.mask.get()]
     }
     /// The value at (a, b); `a` is never 0 (an empty slot).
     #[inline]
     fn get(&self, a: u64, b: Id) -> Option<T> {
-        let s = self.slots[(mix(a, b as u64) as usize) & self.mask].get();
+        let s = self.slot(a, b).get();
         (s.0 == a && s.1 == b).then_some(s.2)
     }
     #[inline]
     fn put(&self, a: u64, b: Id, v: T) {
-        self.slots[(mix(a, b as u64) as usize) & self.mask].set((a, b, v));
+        let n = self.puts.get() + 1;
+        self.puts.set(n);
+        // more values put than twice the slots: what the memo holds is pushed out before it is found
+        // again, so it grows (four times larger), up to `max`
+        if n > 2 * (self.mask.get() + 1) && self.mask.get() + 1 < self.max {
+            self.grow();
+        }
+        self.slot(a, b).set((a, b, v));
+    }
+    #[cold]
+    #[inline(never)]
+    fn grow(&self) {
+        let n = ((self.mask.get() + 1) * 4).min(self.max);
+        let new: Box<[std::cell::Cell<(u64, Id, T)>]> = zeroed(n);
+        for s in self.slots().iter() {
+            let s = s.get();
+            if s.0 != 0 {
+                new[(mix(s.0, s.1 as u64) as usize) & (n - 1)].set(s);
+            }
+        }
+        // SAFETY: no reference into the old slots is left (see `slots`)
+        unsafe {
+            *self.slots.get() = new;
+        }
+        self.mask.set(n - 1);
     }
 }
 /// What a stored list of changes made of a given parent: (list, parent id) -> result id. Sound because
@@ -279,7 +318,7 @@ pub type Applied = Memo<Id>;
 pub type Words = Memo<u64>;
 
 /// What is at (value id, key id, kind of location): the element of a function (or `ABSENT`), or whether
-/// a value is in a set or bag (`IN` / `OUT`). Finding it again costs a binary search with full
+/// a value is in a set (`IN` / `OUT`) or a bag (`IN_BAG` / `OUT_BAG`). Finding it again costs a binary search with full
 /// comparisons of the keys (records, for a bag of messages), while the same value and key recur in many
 /// states. With identities for keys (see `Applied`): ((value id << 32 | key id) + 1, kind) -> what is there.
 pub type Located = Memo<Id>;
@@ -302,6 +341,8 @@ struct Bucket {
 pub struct Table {
     buckets: Box<[Bucket]>,
     mask: usize,
+    /// the most buckets the table grows to (`grow`)
+    max_buckets: usize,
     pub applied: Applied,
     /// the word of what a list of changes makes of a value (`delta_word`), as `Applied`
     pub words: Words,
@@ -320,21 +361,26 @@ pub struct Table {
 }
 
 impl Table {
+    /// The table and its memos start small and grow as they fill (`put`, `Memo::put`): zeroing them at
+    /// their largest size (about 7 MB) took most of the time and memory of a run of a small model.
     pub fn new(budget_bytes: usize) -> Table {
-        // about one slot per 512 bytes of budget; the slot array is part of the budget
+        // about one slot per 512 bytes of budget; the slot array is part of the budget, charged at the
+        // size it may grow to from the start (what is stored does not depend on how far it grew)
         let mut slots = (budget_bytes / 512).max(16 * WAYS);
         if !slots.is_power_of_two() {
             slots = slots.next_power_of_two() / 2;
         }
-        let v = zeroed::<Bucket>(slots / WAYS);
         let used = slots / WAYS * std::mem::size_of::<Bucket>();
+        // (256 buckets, 16 KB: a few hundred entries do not push each other out while the units warm up)
+        let start = (slots / WAYS).min(256);
         Table {
-            buckets: v,
-            mask: slots / WAYS - 1,
-            applied: Applied::new(1 << 18),
-            words: Words::new(1 << 15),
+            buckets: zeroed::<Bucket>(start),
+            mask: start - 1,
+            max_buckets: slots / WAYS,
+            applied: Applied::new(1 << 12, 1 << 18),
+            words: Words::new(1 << 10, 1 << 15),
             doms: RefCell::new(vec![(0, None); DOMS]),
-            located: Located::new(1 << 16),
+            located: Located::new(1 << 12, 1 << 16),
             used,
             budget: budget_bytes.max(used),
             peak: used,
@@ -342,6 +388,26 @@ impl Table {
             memo: Default::default(),
             lists: Default::default(),
         }
+    }
+    /// Four times the buckets (up to `max_buckets`), with the entries moved over: the entries of a bucket
+    /// go to buckets that only they go to, in the same order.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let n = (self.buckets.len() * 4).min(self.max_buckets);
+        let mut new = zeroed::<Bucket>(n);
+        for b in self.buckets.iter_mut() {
+            for w in 0..WAYS {
+                if let Some(e) = b.e[w].take() {
+                    let nb = &mut new[(b.h[w] as usize) & (n - 1)];
+                    let free = (0..WAYS).find(|&v| nb.e[v].is_none()).expect("a bucket takes the entries of one bucket");
+                    nb.h[free] = b.h[w];
+                    nb.e[free] = Some(e);
+                }
+            }
+        }
+        self.buckets = new;
+        self.mask = n - 1;
     }
     /// The slot whose hash is `h`.
     #[inline]
@@ -354,6 +420,10 @@ impl Table {
         self.slot(h).map(|b| &b.2)
     }
     pub fn put(&mut self, h: u64, e: Entry) {
+        // (as many entries stored as half the slots: grow before buckets fill up and give up entries)
+        if self.n.stored as usize * 2 >= self.buckets.len() * WAYS && self.buckets.len() < self.max_buckets {
+            self.grow();
+        }
         let size = entry_size(&e);
         let b = &self.buckets[(h as usize) & self.mask];
         // the way it goes to: the entry with the same hash, else an empty way, else the oldest leaf (a
@@ -414,17 +484,9 @@ impl Table {
 
     /// The template for (unit, bound ids).
     #[inline]
-    pub fn template(&self, h0: u64, unit: u32, bound: &[Id]) -> Option<&Tmpl> {
+    pub fn template(&self, h0: u64, unit: u64, bound: &[Id]) -> Option<&Tmpl> {
         match self.get(h0) {
             Some(Entry::Tmpl(t)) if t.unit == unit && same_ids(&t.bound, bound) => Some(t),
-            _ => None,
-        }
-    }
-    /// The leaf of template version `version` whose key is `key`.
-    #[inline]
-    pub fn leaf(&self, version: u64, key: &[Id]) -> Option<&Leaf> {
-        match self.get(leaf_hash(version, key)) {
-            Some(Entry::Leaf(l)) if l.version == version && same_ids(&l.key, key) => Some(l),
             _ => None,
         }
     }
@@ -453,7 +515,8 @@ impl Table {
         }
         self.locate_in(c, loc.kind, loc.key)
     }
-    /// What is at `key` (`Elem`: the element, or `ABSENT`; `Member`: `IN` or `OUT`) in the value `c`.
+    /// What is at `key` (`Elem`: the element, or `ABSENT`; `Member`: `IN` or `OUT` of a set, `IN_BAG` or
+    /// `OUT_BAG` of a bag) in the value `c`.
     #[inline(always)]
     pub fn locate_in(&self, c: Id, kind: LocKind, key: Id) -> Option<Id> {
         let k = (((c as u64) << 32) | key as u64) + 1;
@@ -659,6 +722,12 @@ fn exc_word(t: &Table, ids: hc::Local, f: Id, w: u64, path: &[(Id, u64)], wv: u6
 
 #[cold]
 fn locate_slow(c: Id, loc: LocId) -> Option<Id> {
+    // (a record in a set of records, the messages sent so far: found by its node, without a comparison)
+    if loc.kind == LocKind::Member {
+        if let Some(b) = hc::in_regular(c, loc.key) {
+            return Some(if b { IN } else { OUT });
+        }
+    }
     let (v, k) = (hc::value(c), hc::value(loc.key));
     match loc.kind {
         // (a key that cannot be compared with the domain's: not something an entry can say)
@@ -666,7 +735,12 @@ fn locate_slow(c: Id, loc: LocId) -> Option<Id> {
             Some(x) => hc::id(&x),
             None => Some(ABSENT),
         },
-        LocKind::Member => member_of(&v, &k).map(|b| if b { IN } else { OUT }),
+        LocKind::Member => member_of(&v, &k).map(|b| match (&v, b) {
+            (Value::Set(_), true) => IN,
+            (Value::Set(_), false) => OUT,
+            (_, true) => IN_BAG,
+            (_, false) => OUT_BAG,
+        }),
         LocKind::Whole => unreachable!(),
     }
 }
@@ -678,8 +752,8 @@ pub fn mix(h: u64, x: u64) -> u64 {
 }
 /// Where a template is found: the unit and the bound ids.
 #[inline]
-pub fn template_hash(unit: u32, bound: &[Id]) -> u64 {
-    let mut h = mix(0x5EED, unit as u64);
+pub fn template_hash(unit: u64, bound: &[Id]) -> u64 {
+    let mut h = mix(0x5EED, unit);
     for &b in bound {
         h = mix(h, b as u64);
     }
@@ -738,18 +812,17 @@ pub fn elem_at(f: &Value, k: &Value) -> Option<Value> {
         _ => None,
     }
 }
-/// Whether `e` is in the set `v`, or in the domain of the function (bag) `v`. None when that cannot be told.
+/// Whether `e` is in the set `v`, or in the bag `v` as BagIn says it: a function in which `e` has a
+/// count above 0 (the read of `BagIn(e, var)` is of this kind, so the two must agree). None when that
+/// cannot be told, as for a count that is not a number, which BagIn refuses. (Which of the two kinds
+/// `v` is belongs to the answer: `locate_slow`.)
 pub fn member_of(v: &Value, e: &Value) -> Option<bool> {
     match v {
         Value::Set(s) => s.contains(e).ok(),
-        Value::Fcn(f) => bsearch(&f.dom, e).ok().map(|x| x.is_some()),
-        Value::Tuple(t) => match e {
-            Value::Int(i) => Some(*i >= 1 && *i as usize <= t.len()),
-            _ => None,
-        },
-        Value::Record(r) => match e {
-            Value::Str(s) => Some(r.get(*s).is_some()),
-            _ => None,
+        Value::Fcn(_) | Value::Tuple(_) | Value::Record(_) => match elem_at_checked(v, e)? {
+            Some(Value::Int(n)) => Some(n > 0),
+            Some(_) => None,
+            None => Some(false),
         },
         _ => None,
     }
@@ -766,7 +839,7 @@ fn loc_id(l: &Loc) -> Option<LocId> {
 
 /// A recorded evaluation of a unit, to be stored.
 pub struct Recorded<'a> {
-    pub unit: u32,
+    pub unit: u64,
     pub bound: &'a [Id],
     pub reads: &'a [(Loc, Value)],
     /// per successor, one write per variable
@@ -974,6 +1047,19 @@ impl Rows {
             self.ids.push(x);
         }
         self.meta.added(0);
+    }
+    /// The row of successor `i` with the values that `push_values` kept as they were interned, where
+    /// they can be: for a new state, whose values are interned anyway when its row is kept, and about
+    /// which a memo can only be asked by ids (`stepmemo`). False, and `out` is not the row, when the
+    /// successor has no such value.
+    pub fn interned(&self, i: usize, nv: usize, out: &mut Vec<Id>) -> bool {
+        let Some(row) = self.row(i, nv) else { return false };
+        if row.iter().all(|&x| x < NOT_INTERNED) {
+            return false;
+        }
+        out.clear();
+        out.extend(row.iter().map(|&x| if x < NOT_INTERNED { x } else { hc::id(&self.opaque[(x - NOT_INTERNED) as usize]).unwrap_or(x) }));
+        true
     }
     /// The value of a row's entry.
     pub fn value(&self, x: Id) -> Value {

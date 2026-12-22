@@ -61,6 +61,7 @@ pub struct Param {
 pub struct Bound {
     pub names: Option<Vec<Name>>,
     pub tuple: Option<Vec<Name>>,
+    /// None only in a quantifier or CHOOSE over names alone (`\A x, y : P`): the parser refuses it elsewhere
     pub set: Option<Box<Node>>,
 }
 
@@ -83,10 +84,12 @@ pub enum SelK {
 }
 
 /// What stands in front of an expression without being a node of its own: a label `lab(x, y)::` or the bullet of a
-/// junction list with one item. Only subexpression selectors look at them.
+/// junction list with one item (whether it is `\/`, and where the list is: from the bullet to the end of the
+/// item, with the parenthesis that closes it). Only subexpression selectors, the coverage report and the
+/// location of an assumption look at them.
 pub enum Wrap {
     Label(Name, Vec<Name>),
-    Bullet,
+    Bullet(bool, Loc),
 }
 
 pub struct DefNode {
@@ -97,15 +100,19 @@ pub struct DefNode {
     pub loc: Loc,
     // anabasis: RECURSIVE forward declarations preceding this definition in a LET block
     pub let_rec: Vec<Param>,
+    /// the left-hand side: the name with its parameters (what TLC's coverage report names an action by)
+    pub head: Loc,
     /// LET definitions: modules::let_closed (-1 not computed) and the value of a closed constant one
     pub closed: Cell<i8>,
     pub cval: std::cell::RefCell<Option<crate::value::Value>>,
+    /// LET definitions: the end (line, column) of the RECURSIVE declaration of the same LET that names
+    /// this operator, if there is one. From there on the name can be used before its definition.
+    pub rec: Option<(u32, u32)>,
 }
 
 pub struct InstSubst {
     pub name: Name,
     pub e: N,
-    pub arity: usize,
 }
 
 pub struct InstNode {
@@ -117,6 +124,8 @@ pub struct InstNode {
     pub loc: Loc,
     // anabasis: RECURSIVE forward declarations preceding this instance in a LET block
     pub let_rec: Vec<Param>,
+    /// the left-hand side of `I(x) == INSTANCE ...`; the whole statement when it has no name
+    pub head: Loc,
     // filled in by name resolution when the instance appears in a LET
     pub inst_defs: OnceCell<Vec<&'static Def>>,
     pub inst_substs: OnceCell<Rc<Vec<InstSubst>>>,
@@ -146,7 +155,7 @@ pub enum E {
     StepRef,
     AssumeProve(Vec<AssumeItem>, Box<Node>),
     /// `sel` is what the parser saw when the name has a `!`; name resolution turns it into `r`, nothing else reads it.
-    App { name: Name, args: Vec<Node>, sel: Option<Vec<Sel>>, r: Cell<Res>, implicit: bool },
+    App { name: Name, args: Vec<Node>, sel: Option<Vec<Sel>>, r: Cell<Res> },
     Op(K, Vec<Node>),
     Case { arms: Vec<(Node, Node)>, other: Option<Box<Node>> },
     Let { defs: &'static [LetDef], body: N },
@@ -176,17 +185,20 @@ pub struct Node {
     pub module: Cell<Option<Name>>,
     pub lvl: Cell<i8>,
     pub tf: Cell<i8>,                    // cache of modules::tail_fn (-1 unknown)
+    pub closed: Cell<i8>,                // cache of modules::closed (-1 unknown; 2: closed, and its set is not kept)
+    pub kept: OnceCell<Rc<crate::value::SetV>>, // the set of a closed constant on the right of \in (Evaluator::member_set)
     pub op_arg: Cell<bool>,              // a bare operator name where an operator argument is expected
     pub ld: Cell<Option<LocalDef>>,      // App resolved to a local definition
     pub junction: bool, // a junction list of two or more items
-    pub paren: bool,
+    /// in parentheses: where the outermost opening one is (line, column)
+    pub paren: Option<(u32, u32)>,
     pub wraps: Vec<Wrap>, // outermost first
     pub e: E,
 }
 
 impl Node {
     pub fn new(loc: Loc, e: E) -> Node {
-        Node { loc, module: Cell::new(None), lvl: Cell::new(-1), tf: Cell::new(-1), op_arg: Cell::new(false), ld: Cell::new(None), junction: false, paren: false, wraps: Vec::new(), e }
+        Node { loc, module: Cell::new(None), lvl: Cell::new(-1), tf: Cell::new(-1), closed: Cell::new(-1), kept: OnceCell::new(), op_arg: Cell::new(false), ld: Cell::new(None), junction: false, paren: None, wraps: Vec::new(), e }
     }
     pub fn is_k(&self, k: K) -> bool {
         matches!(&self.e, E::Op(k2, _) if *k2 == k)
@@ -218,10 +230,12 @@ pub enum ProofStep {
 }
 
 pub enum Unit {
-    Variables(Vec<Name>),
-    Constants(Vec<Param>),
-    // anabasis: keep RECURSIVE names and arities for SANY textual-order scope checking
-    Recursive(Vec<Param>),
+    /// (with where the declaration is: a name can be used only after it)
+    Variables(Vec<Name>, Loc),
+    Constants(Vec<Param>, Loc),
+    /// RECURSIVE: the operators declared
+    // anabasis: with their arities, for SANY textual-order scope checking
+    Recursive(Vec<Param>, Loc),
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },
@@ -236,4 +250,10 @@ pub struct ModuleNode {
     pub extends: Vec<Name>,
     pub units: Vec<Unit>,
     pub strings: Vec<Rc<str>>,
+    /// The modules named after EXTENDS and after INSTANCE (`parser::relatives`).
+    pub rel: (Vec<Name>, Vec<Name>),
+    /// The numerals TLC refuses, as written: those above 2^31 - 1 and the decimals. In the order TLC
+    /// comes to them: definitions, inner modules, assumptions, theorems. Not those of proofs, which it
+    /// does not look at.
+    pub refused: Vec<Rc<str>>,
 }

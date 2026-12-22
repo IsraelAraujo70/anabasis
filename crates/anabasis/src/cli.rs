@@ -344,6 +344,10 @@ pub enum Command {
         /// Checks to run at the same time.
         #[arg(long, default_value_t = 1)]
         jobs: usize,
+        /// Workers in all, shared by the checks running at the same time (default: the
+        /// cores of the machine). They change how long a check takes, not its result.
+        #[arg(long)]
+        workers: Option<usize>,
         /// Seconds one check may take (a manifest entry may ask for less).
         #[arg(long)]
         timeout_s: Option<u64>,
@@ -782,6 +786,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             dirs,
             shard,
             jobs,
+            workers,
             timeout_s,
             max_states,
             budget_min,
@@ -800,6 +805,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                         .transpose()?,
                 },
                 jobs,
+                workers,
                 timeout_s,
                 max_states,
                 deadlock,

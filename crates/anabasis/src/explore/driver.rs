@@ -375,6 +375,8 @@ fn run_model_worker(
             lncheck: LnCheck::Off,
             par: None,
             store: None,
+            continuation: false,
+            coverage: false,
         },
     );
 
@@ -389,7 +391,7 @@ fn run_model_worker(
     let declared_actions: Vec<String> = model
         .actions
         .iter()
-        .map(|a| a.name.clone())
+        .map(|a| a.part_name().to_string())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();

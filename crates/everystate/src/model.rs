@@ -24,26 +24,152 @@ pub struct Action {
     pub module: String,
     pub e: N,
     pub ctx: C,
+    pub cover: Cover,
+    /// What this part of the next-state relation is by itself, where the fields above are those of
+    /// something TLC does not take apart (`Builder::hold`).
+    pub part: Option<Box<Part>>,
 }
-// anabasis: defer invalid POSTCONDITION (undefined, parameterized, or constant-folded) until
-// postcondition evaluation so behavior matches TLC 1.8.0 (#158).
-pub enum PostCondKind {
-    Valid(Pred),
-    Invalid(String),
+/// An action's own name, parameters with their values, and position.
+pub struct Part {
+    pub name: String,
+    pub params: String,
+    pub param_vals: Vec<(String, Value)>,
+    pub loc: Loc,
+    pub module: String,
+}
+impl Action {
+    /// What `conform` knows the action by: its own name and parameters, also inside something that is
+    /// one action to TLC.
+    pub fn part_name(&self) -> &str {
+        self.part.as_ref().map_or(&self.name, |p| &p.name)
+    }
+    pub fn part_params(&self) -> &str {
+        self.part.as_ref().map_or(&self.params, |p| &p.params)
+    }
+    pub fn part_vals(&self) -> &[(String, Value)] {
+        self.part.as_ref().map_or(&self.param_vals, |p| &p.param_vals)
+    }
+    /// The parameters as TLC's record of the action has them (its context, by name): of two with one
+    /// name, a parameter of an instance and one of its operator, the first.
+    pub fn context(&self) -> Vec<&(String, Value)> {
+        let mut out: Vec<&(String, Value)> = vec![];
+        for p in &self.param_vals {
+            if !out.iter().any(|q| q.0 == p.0) {
+                out.push(p);
+            }
+        }
+        out
+    }
+    /// The line of a behaviour for a step by the action alone (`conform -behavior`).
+    pub fn part_label(&self) -> String {
+        let (loc, module) = self.part.as_ref().map_or((&self.loc, &self.module), |p| (&p.loc, &p.module));
+        format!("<{}{} line {}, col {} to line {}, col {} of module {}>", self.part_name(), self.part_params(), loc[0], loc[1], loc[2], loc[3], module)
+    }
+}
+/// What TLC's coverage report (`-coverage`) knows an action or an initial predicate by. TLC does not
+/// always cut the next-state relation where `split` does: an operator of an instance with substitutions
+/// is one action to it. (Nothing here is allocated: a check without `-coverage` pays for no labels.)
+#[derive(Clone, Copy)]
+pub struct Cover {
+    /// the definition it is in: its name, its left-hand side and its module; None: in no definition
+    pub def: Option<(Name, Loc, Name)>,
+    /// where TLC's action is written (module, position): the report is in this order
+    pub at: (Name, Loc),
+    /// whether it is all of the definition, not a part of it
+    pub whole: bool,
+    /// the line of TLC's report: actions with the same key are counted together
+    pub key: usize,
+    /// whether it is a part of something TLC does not take apart: those with the same key are one
+    /// action to TLC
+    pub held: bool,
+}
+impl Cover {
+    /// `<Name line ... of module M>`: the name and left-hand side of the definition, then, for a part
+    /// of the definition, where the part is, in parentheses. Without a definition, `<Action ...>` and
+    /// where it is written.
+    pub fn label(&self) -> String {
+        let (m, at) = (name_str(self.at.0), self.at.1);
+        match self.def {
+            None => format!("<Action {}>", loc_str(&at, &m)),
+            Some((n, h, hm)) if self.whole => format!("<{} {}>", n, loc_str(&h, &name_str(hm))),
+            Some((n, h, hm)) => format!("<{} {} ({} {} {} {})>", n, loc_str(&h, &name_str(hm)), at[0], at[1], at[2], at[3]),
+        }
+    }
+}
+/// The definition TLC has an action in, while `split` goes down the next-state relation.
+#[derive(Clone, Copy, Default)]
+struct InDef {
+    /// its name, its left-hand side and its module; None outside any definition (`[][x' = 1]_x`)
+    def: Option<(Name, Loc, Name)>,
+    body: Option<(Name, Loc)>,
+    /// what TLC does not take apart (an instance with substitutions, a conjunction with one item): its
+    /// key and where it is
+    held: Option<(usize, Loc, Name)>,
+}
+impl InDef {
+    /// Inside `d`. (What TLC does not take apart stays one action of the definition it is in.)
+    fn of(d: &'static Def, within: &InDef) -> InDef {
+        if within.held.is_some() {
+            return *within;
+        }
+        let m = d.module;
+        let held = d.inst.as_ref().filter(|i| !i.substs.is_empty()).map(|i| (d as *const Def as usize, i.loc, m));
+        let body = match &d.inst {
+            Some(i) => Some((m, i.loc)),
+            None => d.body.get().map(|b| (m, b.loc)),
+        };
+        InDef { def: Some((d.name, d.head, m)), body, held }
+    }
+    /// Past what stands in front of `e`. TLC goes through a label and the bullet of a disjunction with one
+    /// item, and what follows is then a part of the definition; a conjunction with one item is one action
+    /// to it, bullet included.
+    fn through(&self, e: N, module: &str) -> InDef {
+        let mut w = *self;
+        if w.held.is_some() || e.wraps.is_empty() {
+            return w;
+        }
+        let m = name(module);
+        let mut whole = w.body == Some((m, e.loc));
+        w.body = None;
+        for x in &e.wraps {
+            if let Wrap::Bullet(false, loc) = x {
+                let loc = *loc;
+                w.held = Some((e as *const Node as usize, loc, m));
+                if whole {
+                    w.body = Some((m, loc));
+                }
+                break;
+            }
+            whole = false;
+        }
+        w
+    }
+    fn cover(&self, e: N, module: &str) -> Cover {
+        let (key, at) = match self.held {
+            Some((k, loc, m)) => (k, (m, loc)),
+            None => (e as *const Node as usize, (name(module), e.loc)),
+        };
+        Cover { def: self.def, at, whole: self.body == Some(at), key, held: self.held.is_some() }
+    }
 }
 pub struct PostCond {
     pub possible: bool,
-    pub kind: PostCondKind,
+    pub pred: Pred,
     pub loc: Loc,
     pub module: String,
 }
 pub struct Model {
+    /// A numeral of the specification that TLC cannot handle: the model is not to be checked
+    /// (`build_model` fails with it; the command line says it where TLC does, after "Starting...").
+    pub refused: Option<TlaError>,
     pub root_name: String,
     pub root: Rc<ModuleInfo>,
     pub loader: Loader,
     pub ev: &'static Evaluator,
     pub vars: Vec<&'static Decl>,
     pub inits: Vec<Pred>,
+    /// what TLC's coverage report calls each of `inits`
+    pub init_labels: Vec<Cover>,
     pub actions: Vec<Action>,
     // anabasis: the name of the steps of Next that are not an operator of their own (see `split`).
     pub next_name: String,
@@ -56,9 +182,7 @@ pub struct Model {
     pub live_props: Vec<Pred>,
     pub symmetry: Option<Vec<HashMap<StrId, StrId>>>,
     pub view: Option<Pred>,
-    // anabasis: TLC 1.8.0 does not fail setup on an undefined ALIAS; it runs and prints each trace
-    // state with `_ALIASEvalError = "..."`.
-    pub alias: Option<Result<Pred, String>>,
+    pub alias: Option<Pred>,
     pub postconditions: Vec<PostCond>,
     pub check_deadlock: bool,
 }
@@ -95,24 +219,73 @@ fn mk_app(nm: &str, sym: Sym) -> N {
         Sym::Def(d) => (d.loc, Res::Def(d)),
         Sym::Decl(d) => ([0; 4], Res::Decl(d)),
     };
-    leak(Node::new(loc, E::App { name: name(nm), args: vec![], sel: None, r: Cell::new(r), implicit: false }))
+    leak(Node::new(loc, E::App { name: name(nm), args: vec![], sel: None, r: Cell::new(r) }))
 }
 
 struct Builder {
     ev: &'static Evaluator,
     inits: Vec<Pred>,
+    init_labels: Vec<Cover>,
     actions: Vec<Action>,
     invariants: Vec<Pred>,
     implied_inits: Vec<Pred>,
     implied_actions: Vec<Pred>,
     fairness: Vec<Pred>,
     live_props: Vec<Pred>,
+    /// the PROPERTY entry being taken apart: what TLC calls each of its temporal parts
+    prop: String,
     next_pred: Option<(N, C, String)>,
+    next_subs: Subs,
+    /// what `tlc_value` found for each definition
+    consts: HashMap<usize, Option<Value>>,
+}
+
+/// Is `n` constant to TLC's Spec.getLevelBound: no variable, prime, ENABLED or temporal operator in it or in
+/// the definitions it reaches? (Each definition is followed once. The levels cached on the nodes are not
+/// used: computed from inside a recursive definition, they can be too low for its recursive calls.)
+fn constant_bound(n: N, seen: &mut HashSet<usize>) -> bool {
+    match &n.e {
+        E::Op(K::Prime | K::Unchanged | K::BoxAct | K::AngleAct | K::Cdot | K::Enabled | K::Always | K::Eventually | K::LeadsTo | K::Guarantee | K::Wf | K::Sf, _) | E::TQuant { .. } => return false,
+        E::App { r, .. } => {
+            let d = match r.get() {
+                Res::Decl(d) if d.is_var => return false,
+                Res::Decl(d) => d.subst.get(),
+                Res::Def(d) => Some(d),
+                _ => None,
+            };
+            if let Some(d) = d.map(|d| d.over.get().unwrap_or(d)) {
+                if d.inst.is_some() {
+                    if def_level(d) > 0 {
+                        return false;
+                    }
+                } else if seen.insert(d as *const Def as usize) && d.body.get().is_some_and(|b| !constant_bound(b, seen)) {
+                    return false;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    for_children(n, &mut |c| ok = ok && constant_bound(c, seen));
+    ok
 }
 
 fn is_tla(e: &Fail) -> bool {
     matches!(e, Fail::Tla(_))
 }
+
+/// An initial predicate in no definition, to TLC's coverage report: where it is written, or the instance
+/// statement the specification came through (`subs`).
+fn unnamed(e: N, subs: &Subs) -> Cover {
+    let at = match subs {
+        Some((loc, m)) => (*m, *loc),
+        None => (e.module.get().unwrap_or_else(|| name("")), e.loc),
+    };
+    Cover { def: None, at, whole: false, key: 0, held: false }
+}
+/// The outermost instance with substitutions that the specification is an operator of: TLC keeps what
+/// is inside under the INSTANCE statement (its position, the module it is in).
+type Subs = Option<(Loc, Name)>;
 
 fn app_parts(e: N) -> Option<(Name, &'static [Node], Res)> {
     match &e.e {
@@ -126,24 +299,33 @@ impl Builder {
         expr_level(self.ev, e, ctx)
     }
 
-    fn process_spec(&mut self, e: N, ctx: &C, nm: &str) -> R<()> {
+    fn process_spec(&mut self, e: N, ctx: &C, nm: &str, subs: &Subs) -> R<()> {
         let ev = self.ev;
         match &e.e {
-            E::Let { defs, body } => return self.process_spec(body, &ev.bind_let(defs, ctx), nm),
+            E::Let { defs, body } => return self.process_spec(body, &ev.bind_let(defs, ctx), nm, subs),
             E::App { .. } => {
                 if let Some((b, c)) = ev.expand_app(e, ctx)? {
                     let (an, args, r) = app_parts(e).unwrap();
                     let nm2 = if args.is_empty() && !matches!(r, Res::Local) { an.to_string() } else { nm.to_string() };
                     if self.lvl(b, &c) <= 1 {
+                        self.init_labels.push(match (r, subs) {
+                            (Res::Def(d), None) if args.is_empty() => Cover { def: Some((an, d.head, d.module)), at: (d.module, d.loc), whole: true, key: 0, held: false },
+                            (Res::Def(d), Some((at, m))) if args.is_empty() => Cover { def: Some((an, d.head, d.module)), at: (*m, *at), whole: false, key: 0, held: false },
+                            _ => unnamed(e, subs),
+                        });
                         self.inits.push(Pred { name: nm2, e: b, ctx: c });
                         return Ok(());
                     }
-                    return self.process_spec(b, &c, &nm2);
+                    let inst = match r {
+                        Res::Def(d) => d.resolved().inst.as_ref().filter(|i| !i.substs.is_empty()).map(|i| (i.loc, d.resolved().module)),
+                        _ => None,
+                    };
+                    return self.process_spec(b, &c, &nm2, &subs.clone().or(inst));
                 }
             }
             E::Op(K::And, a) => {
                 for c in a {
-                    self.process_spec(c, ctx, nm)?;
+                    self.process_spec(c, ctx, nm, subs)?;
                 }
                 return Ok(());
             }
@@ -154,6 +336,7 @@ impl Builder {
                         return config_err("TLC cannot handle a specification with more than one next-state relation ([][Next]_v conjunct).".into());
                     }
                     self.next_pred = Some((&ba[0], ctx.clone(), String::new()));
+                    self.next_subs = subs.clone();
                     return Ok(());
                 }
                 if self.lvl(arg, ctx) <= 1 {
@@ -169,6 +352,7 @@ impl Builder {
         }
         let l = self.lvl(e, ctx);
         if l <= 1 {
+            self.init_labels.push(unnamed(e, subs));
             self.inits.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
         } else if l == 3 {
             self.fairness.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
@@ -178,14 +362,13 @@ impl Builder {
         Ok(())
     }
 
-    fn param_str(&self, def: Option<&'static Def>, ctx: &C) -> (String, Vec<(String, Value)>) {
-        let def = match def {
-            Some(d) if !d.params.is_empty() => d,
-            _ => return (String::new(), vec![]),
-        };
+    fn param_str(&self, params: &[Param], ctx: &C) -> (String, Vec<(String, Value)>) {
+        if params.is_empty() {
+            return (String::new(), vec![]);
+        }
         let mut vals = vec![];
         let mut pairs = vec![];
-        for p in &def.params {
+        for p in params {
             let v = self.ev.lookup_value(ctx, p.name, None).and_then(|b| self.ev.unthunk(&b));
             vals.push(v.as_ref().map(fmt).unwrap_or_else(|_| "?".to_string()));
             pairs.push((p.name.to_string(), v.unwrap_or(Value::Undef)));
@@ -193,12 +376,67 @@ impl Builder {
         (format!("({})", vals.join(",")), pairs)
     }
 
-    fn split(&mut self, e: N, ctx: &C, nm: &str, def: Option<&'static Def>, module: &str) -> R<()> {
+    /// What TLC does not take apart (`InDef::held`) is one action to it: an operator of an instance with
+    /// substitutions, named after the operator and located at the INSTANCE statement, and a conjunction
+    /// with one item, an action of the definition it is in, from its bullet (Tool.getActions). The
+    /// actions made of it, those from `from` on, are shown as that one; `part` keeps what they are.
+    fn hold(&mut self, from: usize, name: &str, params: (String, Vec<(String, Value)>), loc: Loc, module: Name) {
+        for a in &mut self.actions[from..] {
+            let own = Part {
+                name: std::mem::replace(&mut a.name, name.to_string()),
+                params: std::mem::replace(&mut a.params, params.0.clone()),
+                param_vals: std::mem::replace(&mut a.param_vals, params.1.clone()),
+                loc: std::mem::replace(&mut a.loc, loc),
+                module: std::mem::replace(&mut a.module, name_str(module).to_string()),
+            };
+            // (inside something held that is itself inside something held: what it was first)
+            a.part.get_or_insert_with(|| Box::new(own));
+        }
+    }
+
+    /// `nm` and `params`: the definition `e` is in, as TLC names an action of it.
+    fn split(&mut self, e: N, ctx: &C, nm: &str, params: &'static [Param], module: &str, within: &InDef) -> R<()> {
+        let inner = within.through(e, module);
+        let from = self.actions.len();
+        self.parts(e, ctx, nm, params, module, &inner)?;
+        if let (None, Some((_, loc, m))) = (within.held, inner.held) {
+            let shown = self.param_str(params, ctx);
+            self.hold(from, nm, shown, loc, m);
+        }
+        Ok(())
+    }
+    /// `split`, past what stands in front of `e`.
+    fn parts(&mut self, e: N, ctx: &C, nm: &str, params: &'static [Param], module: &str, within: &InDef) -> R<()> {
         let ev = self.ev;
         match &e.e {
-            E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, def, module),
+            E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, params, module, within),
             E::App { .. } => {
                 let (an, args, r) = app_parts(e).unwrap();
+                // An operator of a LET is a definition to TLC like any other: taken apart when its
+                // arguments are constants, and otherwise an action named after it, where it is applied.
+                // (Not inside what TLC does not take apart.)
+                if let (Res::Local, None, Some(d)) = (r, within.held, ev.let_def(ctx, an)) {
+                    let m = name(module);
+                    let inner = InDef { def: Some((d.name, d.head, m)), body: Some((m, d.body.loc)), held: None };
+                    if args.iter().all(|a| self.lvl(a, ctx) == 0) {
+                        let attempt: R<bool> = (|| {
+                            if let Some((b, c)) = ev.expand_app(e, ctx)? {
+                                self.split(b, &c, &an.to_string(), &d.params, module, &inner)?;
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        })();
+                        match attempt {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(x) if is_tla(&x) => {}
+                            Err(x) => return Err(x),
+                        }
+                    }
+                    let cover = InDef { body: None, ..inner }.cover(e, module);
+                    self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover, part: None });
+                    return Ok(());
+                }
                 if let Res::Def(rd) = r {
                     let d = rd.resolved();
                     if d.builtin.get().is_none() {
@@ -209,7 +447,20 @@ impl Builder {
                                     while let Some(inst) = &orig.inst {
                                         orig = inst.orig;
                                     }
-                                    self.split(b, &c, &an.to_string(), Some(orig), &orig.module.to_string())?;
+                                    let inner = InDef::of(d, within);
+                                    let from = self.actions.len();
+                                    self.split(b, &c, &an.to_string(), &orig.params, &orig.module.to_string(), &inner)?;
+                                    if let (None, Some((_, loc, m))) = (within.held, inner.held) {
+                                        // (the parameters of the instances come first: `J(k)!Op(a)` is `J!Op(k,a)`)
+                                        let mut vals = vec![];
+                                        for (p, a) in d.params.iter().zip(args).take(d.params.len() - orig.params.len()) {
+                                            vals.push((p.name.to_string(), ev.eval(a, ctx).unwrap_or(Value::Undef)));
+                                        }
+                                        vals.extend(self.param_str(&orig.params, &c).1);
+                                        let shown: Vec<String> = vals.iter().map(|(_, v)| if matches!(v, Value::Undef) { "?".to_string() } else { fmt(v) }).collect();
+                                        let text = if shown.is_empty() { String::new() } else { format!("({})", shown.join(",")) };
+                                        self.hold(from, &an.to_string(), (text, vals), loc, m);
+                                    }
                                     return Ok(true);
                                 }
                                 Ok(false)
@@ -221,7 +472,9 @@ impl Builder {
                                 Err(x) => return Err(x),
                             }
                         }
-                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone() });
+                        // (to TLC this is a part of the definition it is written in, named after the operator applied)
+                        let cover = if within.held.is_some() { within.cover(e, module) } else { InDef { body: None, ..InDef::of(rd, within) }.cover(e, module) };
+                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover, part: None });
                         return Ok(());
                     }
                 }
@@ -235,7 +488,7 @@ impl Builder {
                     })?;
                     if !ctxs.is_empty() {
                         for c in &ctxs {
-                            self.split(body, c, nm, def, module)?;
+                            self.split(body, c, nm, params, module, within)?;
                         }
                         return Ok(true);
                     }
@@ -250,51 +503,134 @@ impl Builder {
             }
             E::Op(K::Or, a) => {
                 for d in a {
-                    self.split(d, ctx, nm, def, module)?;
+                    self.split(d, ctx, nm, params, module, within)?;
                 }
                 return Ok(());
             }
             _ => {}
         }
-        let (params, param_vals) = self.param_str(def, ctx);
-        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone() });
+        let (params, param_vals) = self.param_str(params, ctx);
+        // The definition a constant operator is replaced by (`Op <- MyOp`) is a definition to TLC.
+        let replaced = match app_parts(e) {
+            Some((_, args, Res::Decl(dc))) if within.held.is_none() => dc.subst.get().map(|d| (d, args)),
+            _ => None,
+        };
+        let cover = match replaced {
+            Some((d, args)) => match d.body.get() {
+                Some(b) if args.iter().all(|a| self.lvl(a, ctx) == 0) => InDef::of(d, within).cover(b, &d.module.to_string()),
+                _ => InDef { body: None, ..InDef::of(d, within) }.cover(e, module),
+            },
+            None => within.cover(e, module),
+        };
+        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover, part: None });
         Ok(())
     }
 
+    /// The value TLC has for a name before it reads the configuration (SpecProcessor.processConstantDefns):
+    /// a constant's value, a value the configuration gives a definition, and the value of a definition
+    /// without parameters that is constant to TLC (Spec.getLevelBound), evaluated once. None where TLC
+    /// keeps the definition: it has parameters, the configuration replaces it by another one, it reads a
+    /// variable or an operator TLC puts at the level of a state (TLCGet, Trace), it comes from an
+    /// instance, or evaluating it fails (the error then comes when a state is checked). A body that is a
+    /// number or a string TLC has made a value already, which the names of the configuration do not
+    /// look past and a name inside a property does (`literal`).
+    fn tlc_value(&mut self, s: Sym, literal: bool) -> Option<Value> {
+        let d = match s {
+            Sym::Decl(d) if !d.is_var => return d.value.borrow().clone(),
+            Sym::Decl(_) => return None,
+            Sym::Def(d) => d,
+        };
+        if let Some(o) = d.over.get() {
+            return match o.builtin.get().map(|b| &b.f) {
+                Some(BFn::Const(v)) => Some(v.clone()),
+                _ => None,
+            };
+        }
+        if !d.params.is_empty() || d.builtin.get().is_some() || d.inst.is_some() {
+            return None;
+        }
+        let b = d.body.get()?;
+        if !literal && matches!(b.e, E::Num(_) | E::Str(..)) {
+            return None;
+        }
+        let key = d as *const Def as usize;
+        if let Some(v) = self.consts.get(&key) {
+            return v.clone();
+        }
+        let v = if !constant_bound(b, &mut HashSet::new()) || crate::compile::reads_tlc_state(b, &None) {
+            None
+        } else {
+            let ev = self.ev;
+            ev.set_state(&StateData::blank(0), None);
+            ev.init_mode.set(false);
+            // (TLC normalizes the value, which fails for a set of values it cannot compare)
+            ev.eval(b, &None).ok().filter(|v| matches!(v, Value::Bool(_)) || value_word(v).is_ok())
+        };
+        self.consts.insert(key, v.clone());
+        v
+    }
+
+    /// The name of a conjunct of a property, or of the body of a quantified one, in TLC's messages: where
+    /// it is written. (A conjunct that is the name of a definition is then called by that name.)
+    fn part_name(&self, e: N) -> String {
+        loc_str(&e.loc, &e.module_str().unwrap_or_default())
+    }
     fn process_prop(&mut self, e: N, ctx: &C, nm: &str) -> R<()> {
         let ev = self.ev;
         match &e.e {
             E::Let { defs, body } => return self.process_prop(body, &ev.bind_let(defs, ctx), nm),
             E::App { .. } => {
+                let (an, args, r) = app_parts(e).unwrap();
+                // a name TLC has a value for: TRUE says nothing, FALSE makes the specification false, and
+                // anything else is no property (SpecProcessor.processConfigProps)
+                if args.is_empty() && matches!(e.e, E::App { sel: None, .. }) {
+                    let v = match r {
+                        Res::Def(d) if base_of(ctx).is_none() => self.tlc_value(Sym::Def(d), true),
+                        Res::Decl(d) => self.tlc_value(Sym::Decl(d), true),
+                        // (a bound variable of a quantifier; an operator's parameter TLC takes apart)
+                        Res::Local if ev.let_def(ctx, an).is_none() => ev.lookup_value(ctx, an, None).ok().filter(|v| !matches!(v, Value::Thunk(_) | Value::Closure(_) | Value::DefRef(_))),
+                        _ => None,
+                    };
+                    match v {
+                        Some(Value::Bool(true)) => return Ok(()),
+                        Some(Value::Bool(false)) => return config_err(format!("The spec is trivially false because {} is false.", an)),
+                        Some(v) => return config_err(format!("The operator {}, which equals {},\ncannot be used as a property", an, fmt(&v))),
+                        None => {}
+                    }
+                }
                 if let Some((b, c)) = ev.expand_app(e, ctx)? {
-                    let (an, args, r) = app_parts(e).unwrap();
                     let nm2 = if args.is_empty() && !matches!(r, Res::Local) { an.to_string() } else { nm.to_string() };
                     return self.process_prop(b, &c, &nm2);
                 }
             }
             E::Quant { forall: true, bounds, body } => {
-                if self.lvl(e, ctx) == 3 {
-                    let attempt: R<()> = (|| {
-                        let mut ctxs: Vec<C> = vec![];
-                        ev.for_bindings(bounds, ctx, &mut |c| {
-                            ctxs.push(c.clone());
-                            Ok(false)
-                        })?;
+                // TLC takes apart a quantifier whose bounds it can enumerate, whatever its level, and
+                // refuses one over nothing (SpecProcessor.processConfigProps)
+                let mut ctxs: Vec<C> = vec![];
+                let listed = ev.for_bindings(bounds, ctx, &mut |c| {
+                    ctxs.push(c.clone());
+                    Ok(false)
+                });
+                match listed {
+                    Ok(_) if ctxs.is_empty() => return err("tautology", "Temporal formula is a tautology (its negation is unsatisfiable).".into()),
+                    Ok(_) => {
+                        // (TLC names a part that has no name of its own by where it is written)
+                        let part = self.part_name(body);
                         for c in &ctxs {
-                            self.process_prop(body, c, nm)?;
+                            self.process_prop(body, c, &part)?;
                         }
-                        Ok(())
-                    })();
-                    match attempt {
-                        Ok(()) => return Ok(()),
-                        Err(x) if is_tla(&x) => {}
-                        Err(x) => return Err(x),
+                        return Ok(());
                     }
+                    Err(x) if is_tla(&x) => {}
+                    Err(x) => return Err(x),
                 }
             }
+            // a Boolean written out: TLC's operator TRUE or FALSE, which it has the value of
+            E::Bool(true) => return Ok(()),
+            E::Bool(false) => return config_err("The spec is trivially false because FALSE is false.".into()),
             E::Op(K::And, a) => {
                 for c in a {
-                    self.process_prop(c, ctx, nm)?;
+                    self.process_prop(c, ctx, &self.part_name(c))?;
                 }
                 return Ok(());
             }
@@ -307,12 +643,14 @@ impl Builder {
                 if self.lvl(arg, ctx) < 2 {
                     let nm2 = match app_parts(arg) {
                         Some((an, args, r)) if args.is_empty() && !matches!(r, Res::Local) => an.to_string(),
+                        // (TRUE and FALSE are operators without arguments to TLC)
+                        None if matches!(arg.e, E::Bool(_)) => (if matches!(arg.e, E::Bool(true)) { "TRUE" } else { "FALSE" }).to_string(),
                         _ => nm.to_string(),
                     };
                     self.invariants.push(Pred { name: nm2, e: arg, ctx: ctx.clone() });
                     return Ok(());
                 }
-                self.live_props.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
+                self.live_props.push(Pred { name: self.prop.clone(), e, ctx: ctx.clone() });
                 return Ok(());
             }
             _ => {}
@@ -321,7 +659,7 @@ impl Builder {
         if l <= 1 {
             self.implied_inits.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
         } else if l == 3 {
-            self.live_props.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
+            self.live_props.push(Pred { name: self.prop.clone(), e, ctx: ctx.clone() });
         } else {
             return config_err(format!("The property {} is an action-level formula; TLC can only check action properties of the form [][A]_v.", nm));
         }
@@ -330,16 +668,63 @@ impl Builder {
 }
 
 pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host: crate::host::HostRef) -> R<Model> {
+    let mut m = build_model_unchecked(root_name, resolve, cfg, host)?;
+    match m.refused.take() {
+        Some(e) => Err(Box::new(Fail::Tla(e))),
+        None => Ok(m),
+    }
+}
+
+/// TLC's two errors for a numeral (SpecProcessor.processConstants): it has 32-bit integers and no
+/// reals, and says so for a numeral anywhere in the modules, used or not.
+fn refused_numeral(image: &str) -> TlaError {
+    let (kind, msg) = if image.contains('.') { ("real", "TLC can't handle real numbers.") } else { ("number", "TLC can't handle a number this big.") };
+    TlaError { msg: format!("{}\n{}", msg, image), loc: None, module: None, kind, in_fcn: false }
+}
+
+/// `build_model`, but a model with a numeral TLC refuses is returned, with `refused` set.
+pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Config, host: crate::host::HostRef) -> R<Model> {
     let mut loader = Loader::new(resolve, build_stdlib());
     loader.globals = global_defs();
-    // anabasis: use SANY's two-phase BFS loader so standard modules and pre-module built-ins
-    // are interned in TLC's order before the spec's string literals (#156).
-    let root = loader.load_root(name(root_name))?;
+    // the strings in TLC's order: its own, the modules' tokens, the modules' strings, its own again
+    crate::tlcstrings::before_parsing();
+    loader.parse_ahead(name(root_name));
+    let root = loader.load(name(root_name), None);
+    crate::tlcstrings::before_evaluation();
+    let root = root?;
     // native overrides for bundled modules
     apply_overrides(&loader);
     let ev = Evaluator::create();
     // anabasis: enable periodic Host::cancelled checks only when the host has a deadline
     crate::eval::set_cancel_enabled(host.has_cancel());
+    // TLC stops at such a numeral before it looks at what the configuration names
+    if let Some(i) = loader.refused.first() {
+        let refused = Some(refused_numeral(i));
+        return Ok(Model {
+            refused,
+            root_name: root_name.to_string(),
+            root,
+            loader,
+            ev,
+            vars: vec![],
+            inits: vec![],
+            init_labels: vec![],
+            actions: vec![],
+            next_name: String::new(),
+            invariants: vec![],
+            implied_inits: vec![],
+            implied_actions: vec![],
+            constraints: vec![],
+            action_constraints: vec![],
+            fairness: vec![],
+            live_props: vec![],
+            symmetry: None,
+            view: None,
+            alias: None,
+            postconditions: vec![],
+            check_deadlock: true,
+        });
+    }
     *ev.host.borrow_mut() = host;
     let vars = tlc_variable_order(&root);
     for (i, v) in vars.iter().enumerate() {
@@ -389,8 +774,8 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                 }
                 None => {
                     let params = (0..args.len()).map(|i| Param { name: name(&format!("p{}", i)), arity: 0 }).collect();
-                    let def = Def::new(d.name, params, None, d.module, false, [0; 4]);
-                    let bi: &'static Builtin = leak(Builtin { f: BFn::Table(RefCell::new(vec![]), d.name), ops: 0, lazy: false, arith: 0 });
+                    let def = Def::new(d.name, params, None, d.module, [0; 4]);
+                    let bi: &'static Builtin = leak(Builtin { f: BFn::Table(RefCell::new(vec![]), d.name), ops: 0, lazy: false, raw: false, arith: 0 });
                     def.builtin.set(Some(bi));
                     d.subst.set(Some(leak(def)));
                     match &bi.f {
@@ -421,8 +806,8 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                     *d.value.borrow_mut() = c.value.clone();
                 }
                 Sym::Def(d) => {
-                    let o = Def::new(d.name, vec![], None, d.module, false, d.loc);
-                    o.builtin.set(Some(leak(Builtin { f: BFn::Const(c.value.clone().unwrap()), ops: 0, lazy: false, arith: 0 })));
+                    let o = Def::new(d.name, vec![], None, d.module, d.loc);
+                    o.builtin.set(Some(leak(Builtin { f: BFn::Const(c.value.clone().unwrap()), ops: 0, lazy: false, raw: false, arith: 0 })));
                     d.over.set(Some(leak(o)));
                 }
                 _ => {}
@@ -501,160 +886,72 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                 loc: None,
                 module: Some(root_name.to_string()),
                 kind: "semantic",
+                in_fcn: false,
             })));
         }
     }
 
-    let mut b = Builder { ev, inits: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], next_pred: None };
+    let mut b = Builder { ev, inits: vec![], init_labels: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], prop: String::new(), next_pred: None, next_subs: None, consts: HashMap::new() };
     let mut constraints = vec![];
     let mut action_constraints = vec![];
     let mut postconditions = vec![];
 
     // ---- invariants / constraints ----
+    // (TLC refuses an operator with parameters for these before it computes a state: an invariant
+    // at once, a constraint, an action constraint and the view after INIT, NEXT and the properties)
+    let with_args = |d: Sym, what: &str, n: &str| -> Option<String> {
+        let takes = match d {
+            Sym::Def(dd) => !dd.params.is_empty(),
+            Sym::Decl(dd) => dd.arity > 0,
+        };
+        takes.then(|| format!("TLC requires {} not to take any argument, but one was given: {}", what, n))
+    };
+    let mut late_args: Option<String> = None;
     for n in &cfg.invariants {
         let d = get_def(n, "invariant")?;
-        // anabasis: evaluate constant-level invariants during setup, as TLC's SpecProcessor does,
-        // so a constant invariant that is FALSE (or a non-boolean config constant / non-literal
-        // constant expression) stops with exit 151 instead of exit 12 / 75 / false pass.
-        let (is_const, is_literal_nonbool) = match d {
-            Sym::Def(dd) => {
-                if !dd.params.is_empty() {
-                    return config_err(format!("The invariant {} cannot take arguments.", n));
-                }
-                if def_level(dd) >= 2 {
-                    return config_err(format!("The invariant {} is not a state predicate (it has primed variables or temporal operators).", n));
-                }
-                // anabasis: TLC 1.8.0 skips constant-folding defs that syntactically reference
-                // dynamic TLC ops (e.g. lazy `IF FALSE THEN TLCGet(...) ELSE FALSE`), whereas
-                // TLC 1.7.4 only skips them if evaluation actually touches impure state (#158).
-                let skip_dynamic = crate::intern::tlc_180_order() && def_has_tlc_dynamic_op(dd);
-                let is_const = def_level(dd) == 0 && !skip_dynamic && dd.over.get().map_or(true, |o| o.builtin.get().is_some());
-                let is_lit = dd.over.get().is_none() && {
-                    let mut orig = dd;
-                    while let Some(inst) = &orig.inst {
-                        orig = inst.orig;
-                    }
-                    matches!(orig.body.get().map(|b| &b.e), Some(E::Num(_) | E::Str(..)))
-                };
-                (is_const, is_lit)
-            }
-            Sym::Decl(dc) => {
-                if dc.arity > 0 {
-                    return config_err(format!("The invariant {} cannot take arguments.", n));
-                }
-                (dc.subst.get().is_none(), false)
-            }
-        };
-        let pred_e = mk_app(n, d);
-        if is_const && !is_worker() {
-            let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
-            let saved_regs = ev.registers.borrow().clone();
-            ev.set_state(&StateData::blank(0), None);
-            ev.init_mode.set(false);
-            let probe = ev.eval(pred_e, &None);
-            // anabasis: discard any TLCSet side effects from probing a constant-level invariant
-            // during setup so they cannot leak into ASSUME evaluation (#158).
-            *ev.registers.borrow_mut() = saved_regs;
-            match probe {
-                Ok(Value::Bool(true)) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 => {
-                    continue;
-                }
-                Ok(v) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 && !is_literal_nonbool => {
-                    return config_err(format!("The invariant of {} is equal to {}", n, fmt(&v)));
-                }
-                Err(e) if matches!(&*e, Fail::Tla(t) if t.msg == crate::host::CANCELLED) => {
-                    return Err(e);
-                }
-                _ => {}
+        if let Some(m) = with_args(d, "invariant", n) {
+            return config_err(m);
+        }
+        if let Sym::Def(dd) = d {
+            if def_level(dd) >= 2 {
+                return config_err(format!("The invariant {} is not a state predicate (it has primed variables or temporal operators).", n));
             }
         }
-        b.invariants.push(Pred { name: n.clone(), e: pred_e, ctx: None });
+        // TLC decides an invariant it has a value for before it computes a state: TRUE it does not
+        // check, anything else it refuses (SpecProcessor.processConfigInvariants)
+        match b.tlc_value(d, false) {
+            Some(Value::Bool(true)) => continue,
+            Some(v) => return config_err(format!("The invariant of {} is equal to {}", n, fmt(&v))),
+            None => {}
+        }
+        b.invariants.push(Pred { name: n.clone(), e: mk_app(n, d), ctx: None });
     }
     for n in &cfg.constraints {
-        constraints.push(Pred { name: n.clone(), e: mk_app(n, get_def(n, "constraint")?), ctx: None });
+        let d = get_def(n, "constraint")?;
+        late_args = late_args.or_else(|| with_args(d, "constraint", n));
+        constraints.push(Pred { name: n.clone(), e: mk_app(n, d), ctx: None });
     }
     for n in &cfg.action_constraints {
-        action_constraints.push(Pred { name: n.clone(), e: mk_app(n, get_def(n, "action constraint")?), ctx: None });
+        let d = get_def(n, "action constraint")?;
+        late_args = late_args.or_else(|| with_args(d, "action constraint", n));
+        action_constraints.push(Pred { name: n.clone(), e: mk_app(n, d), ctx: None });
     }
     let view = match &cfg.view {
-        Some(v) => Some(Pred { name: v.clone(), e: mk_app(v, get_def(v, "view")?), ctx: None }),
-        None => None,
-    };
-    // anabasis: TLC 1.8.0 keeps running on an undefined ALIAS and prints `_ALIASEvalError` on each
-    // trace state instead of exiting 151 during setup.
-    let alias = match &cfg.alias {
-        Some(a) => Some(match get_def(a, "alias") {
-            Ok(sym) => Ok(Pred { name: a.clone(), e: mk_app(a, sym), ctx: None }),
-            Err(e) => match *e {
-                Fail::Tla(t) => Err(t.msg),
-                other => return Err(Box::new(other)),
-            },
-        }),
-        None => None,
-    };
-    // anabasis: TLC 1.8.0 validates POSTCONDITION after model checking (not during setup):
-    // undefined, parameterized, and constant-folded postconditions raise a RuntimeException at
-    // postcondition time (exit 255 on a passing run, 1 after a liveness violation, 151 after an
-    // initial-state invariant violation, ignored after non-initial safety/deadlock) (#158).
-    for n in &cfg.postconditions {
-        let mut pc_kind = None;
-        let mut pc_loc = ([0; 4], root_name.to_string());
-        match root.syms.get(name(n)) {
-            None => {
-                pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} specified in the configuration file\nis not defined in the specification.", n)));
-            }
-            Some(sym) => {
-                let d_opt: Option<&'static Def> = match sym {
-                    Sym::Def(d) => Some(d),
-                    Sym::Decl(dc) => {
-                        if dc.is_var {
-                            pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} specified in the configuration file\nis not defined in the specification.", n)));
-                            None
-                        } else if dc.arity > 0 {
-                            pc_kind = Some(PostCondKind::Invalid(format!("TLC requires post condition not to take any argument, but one was given: {}", n)));
-                            None
-                        } else if let Some(sd) = dc.subst.get() {
-                            Some(sd)
-                        } else {
-                            pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} cannot be a constant.", n)));
-                            None
-                        }
-                    }
-                };
-                if let Some(d) = d_opt {
-                    let d = d.over.get().unwrap_or(d);
-                    if !d.params.is_empty() {
-                        pc_kind = Some(PostCondKind::Invalid(format!("TLC requires post condition not to take any argument, but one was given: {}", n)));
-                    } else {
-                        pc_loc = body_loc(Sym::Def(d));
-                        let pred_e = mk_app(n, Sym::Def(d));
-                        let is_const_folded = if def_level(d) == 0 && !def_has_tlc_dynamic_op(d) && !is_worker() {
-                            let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
-                            let saved_regs = ev.registers.borrow().clone();
-                            ev.set_state(&StateData::blank(0), None);
-                            ev.init_mode.set(false);
-                            ev.prime_depth.set(0);
-                            ev.call_depth.set(0);
-                            let probe = ev.eval(pred_e, &None);
-                            *ev.registers.borrow_mut() = saved_regs;
-                            match probe {
-                                Ok(_) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 => true,
-                                Err(e) if matches!(&*e, Fail::Tla(t) if t.msg == crate::host::CANCELLED) => return Err(e),
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        };
-                        if is_const_folded {
-                            pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} cannot be a constant.", n)));
-                        } else {
-                            pc_kind = Some(PostCondKind::Valid(Pred { name: n.clone(), e: pred_e, ctx: None }));
-                        }
-                    }
-                }
-            }
+        Some(v) => {
+            let d = get_def(v, "view")?;
+            late_args = late_args.or_else(|| with_args(d, "view function", v));
+            Some(Pred { name: v.clone(), e: mk_app(v, d), ctx: None })
         }
-        postconditions.push(PostCond { possible: false, kind: pc_kind.unwrap(), loc: pc_loc.0, module: pc_loc.1 });
+        None => None,
+    };
+    let alias = match &cfg.alias {
+        Some(a) => Some(Pred { name: a.clone(), e: mk_app(a, get_def(a, "alias")?), ctx: None }),
+        None => None,
+    };
+    for n in &cfg.postconditions {
+        let d = get_def(n, "post condition")?;
+        let (loc, module) = body_loc(d);
+        postconditions.push(PostCond { possible: false, pred: Pred { name: n.clone(), e: mk_app(n, d), ctx: None }, loc, module });
     }
     // _POSSIBLE P: count how often P holds (state predicates: per generated state; actions: per transition) and
     // require a non-zero count once model checking has finished.
@@ -679,17 +976,17 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                 return config_err(format!("The possible {} specified in the configuration file\nis a temporal formula; only state- and action-level predicates are supported.", n));
             }
             str_id(n);
-            let arg0 = Node::new(sd.loc, E::App { name: name(n), args: vec![], sel: None, r: Cell::new(Res::Def(sd)), implicit: false });
-            let e: N = leak(Node::new(sd.loc, E::App { name: name("_Track"), args: vec![arg0, strn(n)], sel: None, r: Cell::new(Res::Def(track)), implicit: false }));
+            let arg0 = Node::new(sd.loc, E::App { name: name(n), args: vec![], sel: None, r: Cell::new(Res::Def(sd)) });
+            let e: N = leak(Node::new(sd.loc, E::App { name: name("_Track"), args: vec![arg0, strn(n)], sel: None, r: Cell::new(Res::Def(track)) }));
             let p = Pred { name: n.clone(), e, ctx: None };
             if lv <= 1 {
                 constraints.push(p);
             } else {
                 action_constraints.push(p);
             }
-            let ce: N = leak(Node::new(sd.loc, E::App { name: name("_CheckName"), args: vec![strn(n)], sel: None, r: Cell::new(Res::Def(check)), implicit: false }));
+            let ce: N = leak(Node::new(sd.loc, E::App { name: name("_CheckName"), args: vec![strn(n)], sel: None, r: Cell::new(Res::Def(check)) }));
             let (loc, module) = body_loc(Sym::Def(sd));
-            postconditions.push(PostCond { possible: true, kind: PostCondKind::Valid(Pred { name: n.clone(), e: ce, ctx: None }), loc, module });
+            postconditions.push(PostCond { possible: true, pred: Pred { name: n.clone(), e: ce, ctx: None }, loc, module });
         }
     }
 
@@ -699,10 +996,14 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
             return config_err("The configuration file cannot specify both INIT/NEXT and SPECIFICATION fields.".into());
         }
         let d = get_def(spec, "specification")?;
-        b.process_spec(mk_app(spec, d), &None, spec)?;
+        b.process_spec(mk_app(spec, d), &None, spec, &None)?;
     } else {
         if let Some(i) = &cfg.init {
             let d = get_def(i, "initial predicate")?;
+            b.init_labels.push(match d {
+                Sym::Def(dd) => Cover { def: Some((name(i), dd.head, dd.module)), at: (dd.module, dd.loc), whole: true, key: 0, held: false },
+                Sym::Decl(dd) => Cover { def: None, at: (dd.module, [0; 4]), whole: false, key: 0, held: false },
+            });
             b.inits.push(Pred { name: i.clone(), e: mk_app(i, d), ctx: None });
         }
         if let Some(nx) = &cfg.next {
@@ -713,21 +1014,27 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     // a specification without variables has no behaviours to explore: TLC only checks the assumptions
     if vars.is_empty() {
         b.inits.clear();
+        b.init_labels.clear();
         b.next_pred = None;
     }
-    let no_behavior = (cfg.spec.is_none() && cfg.init.is_none() && cfg.next.is_none()) || vars.is_empty();
+    let no_behavior = vars.is_empty();
     if b.inits.is_empty() && !no_behavior {
         return config_err("The configuration file did not specify the initial state predicate.".into());
     }
-    if b.next_pred.is_none() && cfg.spec.is_none() && !no_behavior {
-        return config_err("The configuration file did not specify the next state predicate.".into());
-    }
+    let no_next = b.next_pred.is_none() && !no_behavior;
 
     // ---- split Next into actions ----
     let mut next_name = String::new();
     if let Some((e, ctx, nm)) = b.next_pred.take() {
         let nm = if nm.is_empty() { "Action".to_string() } else { nm };
-        b.split(e, &ctx, &nm, None, root_name)?;
+        let held = b.next_subs.take().map(|(loc, m)| (e as *const Node as usize, loc, m));
+        // (a step written in the specification is in the module that defines it, which the root module
+        // may extend; NEXT names a definition, which says where it is)
+        let module = e.module_str().unwrap_or_else(|| root_name.to_string());
+        b.split(e, &ctx, &nm, &[], &module, &InDef { held, ..InDef::default() })?;
+        if let Some((_, loc, m)) = held {
+            b.hold(0, &nm, (String::new(), vec![]), loc, m);
+        }
         next_name = match app_parts(e) {
             Some((an, _, Res::Def(_))) => an.to_string(),
             _ => nm,
@@ -736,7 +1043,23 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
 
     // ---- properties ----
     for n in &cfg.properties {
-        b.process_prop(mk_app(n, get_def(n, "property")?), &None, n)?;
+        b.prop = n.to_string();
+        let d = get_def(n, "property")?;
+        // as an invariant (SpecProcessor.processConfig)
+        match b.tlc_value(d, false) {
+            Some(Value::Bool(true)) => continue,
+            Some(v) => return config_err(format!("The property of {} is equal to {}", n, fmt(&v))),
+            None => {}
+        }
+        b.process_prop(mk_app(n, d), &None, n)?;
+    }
+    // TLC asks for NEXT only when something is checked on the steps or on every state; without it
+    // the search stops at the first state it has to expand (SpecProcessor.processConfig)
+    if no_next && !(b.invariants.is_empty() && b.implied_actions.is_empty() && b.live_props.is_empty()) {
+        return config_err("The configuration file did not specify the next state predicate.".into());
+    }
+    if let Some(m) = late_args {
+        return config_err(m);
     }
 
     // ---- symmetry ----
@@ -819,12 +1142,14 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     }
 
     Ok(Model {
+        refused: None,
         root_name: root_name.to_string(),
         root,
         loader,
         ev,
         vars,
         inits: b.inits,
+        init_labels: b.init_labels,
         actions: b.actions,
         next_name,
         invariants: b.invariants,
@@ -977,85 +1302,4 @@ pub fn tlc_variable_order(root: &ModuleInfo) -> Vec<&'static Decl> {
         }
     }
     v
-}
-
-// anabasis: whether `d` syntactically/transitively references a dynamic TLC operator that
-// TLC 1.8.0's SpecProcessor keeps out of constant folding (so POSTCONDITION does not reject it
-// as "cannot be a constant") (#158).
-fn def_has_tlc_dynamic_op(d: &'static Def) -> bool {
-    fn visit_def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
-        let d = d.over.get().unwrap_or(d);
-        if !seen.insert(d as *const Def as usize) {
-            return false;
-        }
-        if d.builtin.get().is_some() {
-            let nm = name_str(d.name);
-            if matches!(
-                &*nm,
-                "TLCGet" | "TLCSet" | "TLCGetOrDefault" | "TLCGetAndSet" | "TLCDefer" | "JavaTime" | "RandomElement" | "TLCCache" | "_CheckName" | "_Track"
-            ) {
-                return true;
-            }
-        }
-        if let Some(inst) = &d.inst {
-            if visit_def(inst.orig, seen) || inst.substs.iter().any(|s| visit_node(s.e, seen)) {
-                return true;
-            }
-        }
-        d.body.get().is_some_and(|b| visit_node(b, seen))
-    }
-    fn visit_bounds(bounds: &[Bound], seen: &mut HashSet<usize>) -> bool {
-        bounds.iter().any(|b| b.set.as_ref().is_some_and(|s| visit_node(s, seen)))
-    }
-    fn visit_node(n: &Node, seen: &mut HashSet<usize>) -> bool {
-        match &n.e {
-            E::Num(_) | E::Str(_, _) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve(..) => false,
-            E::App { args, r, .. } => {
-                let target = match r.get() {
-                    Res::Def(d) => visit_def(d, seen),
-                    Res::Decl(dc) => dc.subst.get().is_some_and(|sd| visit_def(sd, seen)),
-                    Res::Local | Res::None => false,
-                };
-                target || args.iter().any(|a| visit_node(a, seen))
-            }
-            E::Op(_, args) => args.iter().any(|a| visit_node(a, seen)),
-            E::Case { arms, other } => {
-                arms.iter().any(|(c, e)| visit_node(c, seen) || visit_node(e, seen))
-                    || other.as_ref().is_some_and(|o| visit_node(o, seen))
-            }
-            E::Let { defs, body } => {
-                defs.iter().any(|d| match d {
-                    LetDef::Def(def) => visit_node(&def.body, seen),
-                    LetDef::Inst(inst) => {
-                        let defs_hit = inst.inst_defs.get().is_some_and(|ds| ds.iter().any(|d| visit_def(d, seen)));
-                        let substs_hit = match inst.inst_substs.get() {
-                            Some(ss) => ss.iter().any(|s| visit_node(s.e, seen)),
-                            None => inst.substs.iter().any(|(_, e)| visit_node(e, seen)),
-                        };
-                        defs_hit || substs_hit
-                    }
-                }) || visit_node(body, seen)
-            }
-            E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
-                visit_bounds(bounds, seen) || visit_node(body, seen)
-            }
-            E::Choose { bound, body } => {
-                bound.set.as_ref().is_some_and(|s| visit_node(s, seen)) || visit_node(body, seen)
-            }
-            E::SetFilter { bound, pred } => {
-                bound.set.as_ref().is_some_and(|s| visit_node(s, seen)) || visit_node(pred, seen)
-            }
-            E::SetMap { e, bounds } => visit_node(e, seen) || visit_bounds(bounds, seen),
-            E::Rec(fields, _) | E::RecSet(fields) => fields.iter().any(|(_, e)| visit_node(e, seen)),
-            E::Except { base, updates } => {
-                visit_node(base, seen)
-                    || updates.iter().any(|(path, val)| {
-                        path.iter().any(|p| visit_node(p, seen)) || visit_node(val, seen)
-                    })
-            }
-            E::FnApp { f, args } => visit_node(f, seen) || args.iter().any(|a| visit_node(a, seen)),
-            E::Dot { e, .. } | E::Lambda { body: e, .. } | E::TQuant { body: e, .. } => visit_node(e, seen),
-        }
-    }
-    visit_def(d, &mut HashSet::new())
 }

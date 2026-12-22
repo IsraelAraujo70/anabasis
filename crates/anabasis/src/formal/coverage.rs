@@ -332,6 +332,8 @@ fn search_minimal_witnesses(
             lncheck: LnCheck::Final,
             par: None,
             store: None,
+            continuation: false,
+            coverage: false,
         },
     );
 
@@ -407,7 +409,7 @@ fn search_minimal_witnesses(
             }
 
             let act_idx = act_raw as usize;
-            let act_name = &model.actions[act_idx].name;
+            let act_name = model.actions[act_idx].part_name();
 
             // Check target match BEFORE visited-set dedup so transitions into
             // already-visited states (e.g. idempotent/self-loop actions) still
@@ -415,7 +417,7 @@ fn search_minimal_witnesses(
             if remaining.remove(act_name) {
                 let steps = reconstruct_witness(model, &nodes, cur_idx, act_idx, succ_state);
                 found.insert(
-                    act_name.clone(),
+                    act_name.to_string(),
                     FoundWitness {
                         steps,
                         states_explored: nodes.len(),
@@ -494,7 +496,7 @@ fn reconstruct_witness(
         let node = &nodes[idx];
         let (action, action_label) = match node.action_idx {
             Some(ai) => (
-                Some(model.actions[ai].name.clone()),
+                Some(model.actions[ai].part_name().to_string()),
                 Some(format_action_label(&model.actions[ai])),
             ),
             None => (None, None),
@@ -510,7 +512,7 @@ fn reconstruct_witness(
 
     let act = &model.actions[final_act_idx];
     chain.push(WitnessStep {
-        action: Some(act.name.clone()),
+        action: Some(act.part_name().to_string()),
         action_label: Some(format_action_label(act)),
         state: state_to_json_map(model, final_state),
     });

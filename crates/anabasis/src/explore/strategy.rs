@@ -596,7 +596,7 @@ fn enumerate_mapped_enabled(
     for (succ_state, &act_raw) in succs.into_iter().zip(acts.iter()) {
         let act_idx = act_raw as usize;
         let act = &model.actions[act_idx];
-        if !mapped_actions.contains(&act.name) {
+        if !mapped_actions.contains(act.part_name()) {
             continue;
         }
         if respect_constraints
@@ -608,13 +608,13 @@ fn enumerate_mapped_enabled(
         let succ_hash =
             hash_state(&succ_state, nvars).map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
         let action_label = if act.params.is_empty() {
-            act.name.clone()
+            act.part_name().to_string()
         } else {
-            format!("{}{}", act.name, act.params)
+            format!("{}{}", act.part_name(), act.part_params())
         };
         out.push(EnabledTransition {
             act_idx,
-            action_name: act.name.clone(),
+            action_name: act.part_name().to_string(),
             action_label,
             succ_state,
             succ_hash,

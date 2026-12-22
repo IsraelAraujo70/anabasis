@@ -47,9 +47,7 @@ impl Ctx {
             self.rd().peek();
             self.last_tok_col = self.rd().column_number() + 1;
             self.last_tok_line = self.rd().line_number() + 1;
-            let t = self.next_token_from_reader()?;
-            self.last_tok_string = t.clone();
-            return Ok(t);
+            return self.next_token_from_reader();
         }
         self.last_tok_col = self.cur_tok_col[0] + 1;
         self.last_tok_line = self.cur_tok_line[0] + 1;
@@ -58,7 +56,6 @@ impl Ctx {
             self.cur_tok_col[i - 1] = self.cur_tok_col[i];
             self.cur_tok_line[i - 1] = self.cur_tok_line[i];
         }
-        self.last_tok_string = result.clone();
         Ok(result)
     }
     fn peek_at_alg_token(&mut self, n: usize) -> PR<String> {
@@ -181,30 +178,13 @@ impl Ctx {
         }
     }
 
+    /// The rest of the parser's state is as `Ctx::new` made it: a `Ctx` parses one algorithm.
     fn init(&mut self, reader: CharReader) {
-        self.added_labels = vec![];
-        self.added_labels_locs = vec![];
-        self.next_label_num = 1;
         self.reader = Some(reader);
-        self.all_labels.clear();
-        self.has_label = false;
-        self.has_default_initialization = false;
-        self.current_procedure = None;
-        self.procedures = V::new();
-        self.p_syntax = false;
-        self.c_syntax = false;
-        self.plus_labels = V::new();
-        self.minus_labels = V::new();
-        self.procedures_called = V::new();
-        self.goto_used = false;
-        self.goto_done_used = false;
-        self.omit_pc = true;
-        self.omit_stuttering_when_done = true;
         if self.input_version_number < version_to_number("1.5") {
             self.omit_pc = false;
             self.omit_stuttering_when_done = false;
         }
-        self.lat.clear();
     }
 
     fn get_algorithm_inner(&mut self, reader: CharReader, fair_algorithm: bool) -> PR<Ast> {
@@ -258,7 +238,6 @@ impl Ctx {
             multiproc.set_name(&name);
             multiproc.set_decls(vdecls);
             multiproc.set_defs(defs);
-            multiproc.set_macros(macros.clone());
             multiproc.set_prcds(self.procedures.clone());
             multiproc.set_procs(V::new());
             while self.peek_is("fair")? || self.peek_is("process")? {
@@ -329,7 +308,6 @@ impl Ctx {
             uniproc.set_name(&name);
             uniproc.set_decls(vdecls);
             uniproc.set_defs(defs);
-            uniproc.set_macros(macros.clone());
             uniproc.set_prcds(self.procedures.clone());
             if self.input_version_number == version_to_number("1.5") && self.peek_is("fair")? {
                 self.gobble_this("fair")?;
@@ -1290,7 +1268,7 @@ impl Ctx {
                     result = 1;
                 }
                 K::Goto | K::CallGoto => result = 1,
-                K::Assign | K::When | K::PrintS | K::Assert | K::Skip | K::MacroCall => {}
+                K::Assign | K::When | K::PrintS | K::Assert | K::Skip => {}
                 _ => return Err(PErr::Bug(format!("ParseAlgorithm.ClassifyStmtSeq encountered the unexpected statement type {:?}", node.k))),
             }
             if result > 0 {
@@ -1487,18 +1465,6 @@ fn expand_macro_call(call: &Ast, macros: &V<Ast>) -> PR<V<Ast>> {
     Ok(result)
 }
 
-fn substitute_in_labeled_stmt_seq(stmts: &V<Ast>, args: &[Expr], params: &[String]) -> PR<V<Ast>> {
-    let result = V::new();
-    for s in stmts.to_vec() {
-        let r = new_node(K::LabeledStmt);
-        r.set_name(&s.name());
-        r.set_stmts(substitute_in_stmt_seq(&s.stmts(), args, params, -1, 0)?);
-        r.has_origin.set(s.has_origin.get());
-        result.push(r);
-    }
-    Ok(result)
-}
-
 fn substitute_in_stmt_seq(stmts: &V<Ast>, args: &[Expr], params: &[String], macro_line: i32, macro_col: i32) -> PR<V<Ast>> {
     let result = V::new();
     for s in stmts.to_vec() {
@@ -1534,7 +1500,6 @@ fn substitute_in_stmt(stmt: &Ast, args: &[Expr], params: &[String], macro_line: 
         result.macro_col.set(macro_col);
     }
     let seq = |v: V<Ast>| substitute_in_stmt_seq(&v, args, params, macro_line, macro_col);
-    let lseq = |v: V<Ast>| substitute_in_labeled_stmt_seq(&v, args, params);
     match stmt.k {
         K::Assign => {
             let ass = V::new();
@@ -1542,18 +1507,6 @@ fn substitute_in_stmt(stmt: &Ast, args: &[Expr], params: &[String], macro_line: 
                 ass.push(substitute_in_single_assign(&a, args, params, macro_line, macro_col)?);
             }
             result.set_ass(ass);
-        }
-        K::If => {
-            result.set_e(subst_expr(&stmt.e(), args, params)?);
-            result.set_then(seq(stmt.then())?);
-            result.set_els(seq(stmt.els())?);
-        }
-        K::Either => {
-            let ors = V::new();
-            for o in stmt.ors().to_vec() {
-                ors.push(seq(o)?);
-            }
-            result.set_ors(ors);
         }
         K::With => {
             result.set_name(&stmt.name());
@@ -1566,21 +1519,22 @@ fn substitute_in_stmt(stmt: &Ast, args: &[Expr], params: &[String], macro_line: 
         K::While => {
             result.set_e(subst_expr(&stmt.e(), args, params)?);
             result.set_unlab_do(seq(stmt.unlab_do())?);
-            result.set_lab_do(lseq(stmt.lab_do())?);
+            // (the body of a macro is not grouped into labeled statements: here and below there are none to copy)
+            result.set_lab_do(V::new());
         }
         K::LabelIf => {
             result.set_e(subst_expr(&stmt.e(), args, params)?);
             result.set_unlab_then(seq(stmt.unlab_then())?);
-            result.set_lab_then(lseq(stmt.lab_then())?);
+            result.set_lab_then(V::new());
             result.set_unlab_else(seq(stmt.unlab_else())?);
-            result.set_lab_else(lseq(stmt.lab_else())?);
+            result.set_lab_else(V::new());
         }
         K::LabelEither => {
             let clauses = V::new();
             for old in stmt.clauses().to_vec() {
                 let c = new_node(K::Clause);
                 c.has_origin.set(old.has_origin.get());
-                c.set_lab_or(lseq(old.lab_or())?);
+                c.set_lab_or(V::new());
                 c.set_unlab_or(seq(old.unlab_or())?);
                 clauses.push(c);
             }

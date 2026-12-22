@@ -202,6 +202,9 @@ impl P {
     fn is_sym(&self, v: &str) -> bool {
         self.t().t == CT::Sym && self.t().v == v
     }
+    fn is_id(&self, v: &str) -> bool {
+        self.t().t == CT::Id && self.t().v == v
+    }
     fn is_sec(&self) -> bool {
         self.t().t == CT::Id && is_section(&self.t().v)
     }
@@ -209,7 +212,16 @@ impl P {
         let (t, v) = (self.t().t, self.t().v.clone());
         self.p += 1;
         match t {
-            CT::Num => return Ok(Value::Int(v.parse().unwrap_or(0))),
+            // (TLC reads it with Integer.parseInt, before it reads the modules)
+            CT::Num => {
+                return match v.parse::<i32>() {
+                    Ok(n) => Ok(Value::Int(n as i64)),
+                    Err(_) => err(
+                        "number",
+                        format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{}\"", v),
+                    ),
+                }
+            }
             CT::Str => return Ok(Value::Str(str_id(&v))),
             CT::Id => {
                 return Ok(match v.as_str() {
@@ -256,14 +268,27 @@ impl P {
         self.p += 1;
         Ok(v)
     }
-    fn module_opt(&mut self) -> Option<String> {
+    /// The name after a keyword that may be given once (ModelConfig.parse; the line is the keyword's).
+    fn once(&mut self, slot: &mut Option<String>, kw: &str) -> R<()> {
+        let at = self.p - 1;
+        if slot.replace(self.one(kw)?).is_some() {
+            self.p = at;
+            return self.fail(format!("The keyword {} appeared twice.", kw));
+        }
+        Ok(())
+    }
+    fn module_opt(&mut self) -> R<Option<String>> {
         if self.is_sym("[") {
             self.p += 1;
             let m = self.t().v.clone();
-            self.p += 2;
-            return Some(m);
+            self.p += 1;
+            if !self.is_sym("]") {
+                return self.fail("It was expecting ], but did not find it.".into());
+            }
+            self.p += 1;
+            return Ok(Some(m));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -300,12 +325,12 @@ pub fn parse_config(src: &str) -> R<Config> {
                     }
                     if p.is_sym("=") {
                         p.p += 1;
-                        let module = p.module_opt();
+                        let module = p.module_opt()?;
                         let value = p.parse_value()?;
                         cfg.constants.push(ConstDef { name, value: Some(value), subst: None, module, args });
                     } else if p.is_sym("<-") {
                         p.p += 1;
-                        let module = p.module_opt();
+                        let module = p.module_opt()?;
                         let subst = p.t().v.clone();
                         p.p += 1;
                         cfg.constants.push(ConstDef { name, value: None, subst: Some(subst), module, args: None });
@@ -314,21 +339,29 @@ pub fn parse_config(src: &str) -> R<Config> {
                     }
                 }
             }
-            "INIT" => cfg.init = Some(p.one("INIT")?),
-            "NEXT" => cfg.next = Some(p.one("NEXT")?),
-            "SPECIFICATION" => cfg.spec = Some(p.one("SPECIFICATION")?),
+            "INIT" => p.once(&mut cfg.init, "INIT")?,
+            "NEXT" => p.once(&mut cfg.next, "NEXT")?,
+            "SPECIFICATION" => p.once(&mut cfg.spec, "SPECIFICATION")?,
             "INVARIANT" | "INVARIANTS" => p.names(&mut cfg.invariants),
             "PROPERTY" | "PROPERTIES" => p.names(&mut cfg.properties),
             "CONSTRAINT" | "CONSTRAINTS" => p.names(&mut cfg.constraints),
             "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => p.names(&mut cfg.action_constraints),
-            "SYMMETRY" => cfg.symmetry = Some(p.one("SYMMETRY")?),
-            "VIEW" => cfg.view = Some(p.one("VIEW")?),
-            "ALIAS" => cfg.alias = Some(p.one("ALIAS")?),
+            "SYMMETRY" => p.once(&mut cfg.symmetry, "SYMMETRY")?,
+            "VIEW" => p.once(&mut cfg.view, "VIEW")?,
+            "ALIAS" => p.once(&mut cfg.alias, "ALIAS")?,
             "POSTCONDITION" | "POSTCONDITIONS" => p.names(&mut cfg.postconditions),
             "_POSSIBLE" => p.names(&mut cfg.possible),
             "CHECK_DEADLOCK" => {
-                let v = p.one("CHECK_DEADLOCK")?;
-                cfg.check_deadlock = Some(v == "TRUE");
+                let at = p.p - 1;
+                let on = p.is_id("TRUE");
+                if !on && !p.is_id("FALSE") && p.t().t != CT::Eof {
+                    return p.fail("It was expecting TRUE or FALSE, but did not find it.".into());
+                }
+                p.one("CHECK_DEADLOCK")?;
+                if cfg.check_deadlock.replace(on).is_some() {
+                    p.p = at;
+                    return p.fail("The keyword CHECK_DEADLOCK appeared twice.".into());
+                }
             }
             _ => p.names(&mut vec![]),
         }

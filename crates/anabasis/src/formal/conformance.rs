@@ -49,7 +49,9 @@ impl FormalStatus {
         match status {
             "conforms" => Self::Conforms,
             "mismatch" => Self::Mismatch,
-            "invariant" => Self::Invariant,
+            // "property": a `PROPERTY` of the configuration about one step
+            // (`[][A]_v`) or the initial state; the report names it.
+            "invariant" | "property" => Self::Invariant,
             "limit" => Self::Limit,
             "trace-error" => Self::TraceError,
             "assumption" => Self::Assumption,
@@ -607,7 +609,10 @@ fn convert_behavior_step(
     let (action, action_label) = match step.action {
         Some(ai) => {
             let act = &model.actions[ai];
-            (Some(act.name.clone()), Some(format_action_label(act)))
+            (
+                Some(act.part_name().to_string()),
+                Some(format_action_label(act)),
+            )
         }
         None => (None, None),
     };
@@ -772,12 +777,12 @@ pub(super) fn collect_declared_actions(model: &Model) -> Vec<String> {
     model
         .actions
         .iter()
-        .map(|a| a.name.clone())
+        .map(|a| a.part_name().to_string())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
 }
 
 pub(super) fn format_action_label(action: &Action) -> String {
-    format!("{}{}", action.name, action.params)
+    format!("{}{}", action.part_name(), action.part_params())
 }

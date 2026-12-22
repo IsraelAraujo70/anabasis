@@ -29,12 +29,17 @@ pub struct Builtin {
     pub f: BFn,
     pub ops: u32,   // bit i set: argument i is operator-valued
     pub lazy: bool, // receives unevaluated thunks
+    /// with `lazy`: each thunk is the argument as written, never what a name in it is bound to (TLCCache
+    /// scopes its cache by the level of the expression it is given)
+    pub raw: bool,
     /// integer operators the evaluator computes inline: 1 +, 2 -, 3 <, 4 >, 5 <=, 6 >= (0: none)
     pub arith: u8,
 }
 
 pub struct Inst {
     pub orig: &'static Def,
+    /// the INSTANCE statement this operator comes from
+    pub loc: Loc,
     pub substs: Rc<Vec<InstSubst>>,
     pub nparams: usize,
     pub env_cache: RefCell<Option<Option<Rc<Ctx>>>>,
@@ -45,29 +50,33 @@ pub struct Def {
     pub params: Vec<Param>,
     pub body: Cell<Option<N>>,
     pub module: Name,
-    pub local: bool,
     pub loc: Loc,
+    /// The left-hand side of the definition: for an operator of an INSTANCE, that of the instance
+    /// (the statement, when it has no name). TLC's coverage report names an action by it.
+    pub head: Loc,
     pub builtin: Cell<Option<&'static Builtin>>,
     pub inst: Option<Inst>,
     pub cache: RefCell<Option<Value>>,
     pub level: Cell<i8>,
+    pub constant: Cell<i8>, // cache of def_constant (-1 unknown)
     pub over: Cell<Option<&'static Def>>, // config replacement (Op <- Other)
-    pub refs: RefCell<Option<Rc<RefCell<HashSet<Name>>>>>,
+    refs: RefCell<Option<(Refs, usize)>>, // cache of def_refs
     pub enabled_only: RefCell<Vec<Option<bool>>>,
 }
 impl Def {
-    pub fn new(name: Name, params: Vec<Param>, body: Option<N>, module: Name, local: bool, loc: Loc) -> Def {
+    pub fn new(name: Name, params: Vec<Param>, body: Option<N>, module: Name, loc: Loc) -> Def {
         Def {
             name,
             params,
             body: Cell::new(body),
             module,
-            local,
             loc,
+            head: loc,
             builtin: Cell::new(None),
             inst: None,
             cache: RefCell::new(None),
             level: Cell::new(-1),
+            constant: Cell::new(-1),
             over: Cell::new(None),
             refs: RefCell::new(None),
             enabled_only: RefCell::new(Vec::new()),
@@ -113,7 +122,7 @@ impl Sym {
 /// Insertion-ordered map (JS Map semantics: re-setting a key keeps its position).
 #[derive(Default, Clone)]
 pub struct OrdMap {
-    idx: HashMap<Name, usize>,
+    idx: FxHashMap<Name, usize>,
     pub items: Vec<(Name, Sym)>,
 }
 impl OrdMap {
@@ -133,7 +142,6 @@ impl OrdMap {
 
 pub struct Assume {
     pub e: N,
-    pub name: Option<Name>,
     pub module: Name,
     /// AXIOM: parsed and resolved like ASSUME, but TLC does not evaluate it (SpecProcessor.assumptionIsAxiom).
     pub axiom: bool,
@@ -154,6 +162,10 @@ pub struct ModuleInfo {
     pub vars: Vec<&'static Decl>,
     pub assumes: Vec<&'static Assume>,
     pub own_defs: Vec<&'static Def>,
+    /// The names the module's own text introduces, with the position (line, column) where that ends:
+    /// SANY reads a module from top to bottom, and a name can be used only after its declaration, its
+    /// definition or a RECURSIVE declaration of it.
+    pub usable: FxHashMap<Name, (u32, u32)>,
 }
 
 pub type SourceResolver = Box<dyn Fn(&str) -> Option<String>>;
@@ -161,22 +173,35 @@ pub type SourceResolver = Box<dyn Fn(&str) -> Option<String>>;
 type Scope = Vec<(Name, bool, Option<LocalDef>)>;
 
 pub struct Loader {
+    /// name resolution: the entries of the scope that cannot be used where it is now (see `E::Let`)
+    hidden: Vec<usize>,
     pub modules: HashMap<Name, Rc<ModuleInfo>>,
     pub builtins: HashMap<Name, Rc<ModuleInfo>>,
     pub resolve_source: SourceResolver,
     pub load_order: Vec<Name>,
+    /// the numerals TLC refuses, of the modules loaded, in that order (`ModuleNode.refused`)
+    pub refused: Vec<Rc<str>>,
     loading: HashSet<Name>,
     pub globals: OrdMap,
     extra_sources: HashMap<String, String>,
-    // anabasis: pre-parsed AST cache and deferred-string set for SANY two-phase interning (#156)
-    parsed: HashMap<Name, &'static ModuleNode>,
-    deferred_strings: HashSet<Name>,
     /// name resolution: the identifiers bound and the labels met since the enclosing definition or label
     lab: (Vec<Name>, Vec<Name>),
+    /// Modules `parse_ahead` read and `load` has not asked for yet (None: no source was found).
+    ahead: HashMap<Name, Option<R<&'static ModuleNode>>>,
+    /// Of every module read so far: the modules it extends and those it instantiates, and its strings.
+    rel: HashMap<Name, (Vec<Name>, Vec<Name>, Vec<Rc<str>>)>,
+    /// The names of the theorems read so far that are an ASSUME ... PROVE: the parser dropped what they
+    /// state, so `T!1` cannot be resolved.
+    assume_prove: HashSet<Name>,
 }
 
 fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
-    Err(Box::new(Fail::Tla(TlaError { msg, loc, module: Some(name_str(module).to_string()), kind: "semantic" })))
+    Err(Box::new(Fail::Tla(TlaError { msg, loc, module: Some(name_str(module).to_string()), kind: "semantic", in_fcn: false })))
+}
+
+/// Where the name of an application at `l` is: SANY points at the name alone, not at its arguments.
+fn name_loc(l: Loc, nm: Name) -> Loc {
+    [l[0], l[1], l[0], l[1] + (name_str(nm).chars().count() as u32).max(1) - 1]
 }
 
 // anabasis: module context and lexical scope stack for SANY proof-body checking (#172).
@@ -430,416 +455,9 @@ fn contains_ptr<T>(v: &[&'static T], x: &'static T) -> bool {
     v.iter().any(|y| std::ptr::eq(*y, x))
 }
 
-// anabasis: collect module references (EXTENDS, INSTANCE, LET INSTANCE) in textual order
-// for SANY's Phase 1 BFS parse/token-interning pass (#156).
-fn collect_expr_insts(n: &Node, insts: &mut Vec<Name>) {
-    match &n.e {
-        E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef => {}
-        E::AssumeProve(assumes, prove) => {
-            for a in assumes {
-                match a {
-                    AssumeItem::New(_, Some(e)) | AssumeItem::Expr(e) => collect_expr_insts(e, insts),
-                    AssumeItem::New(_, None) => {}
-                }
-            }
-            collect_expr_insts(prove, insts);
-        }
-        E::App { args, .. } | E::Op(_, args) => {
-            for a in args {
-                collect_expr_insts(a, insts);
-            }
-        }
-        E::Case { arms, other } => {
-            for (c, e) in arms {
-                collect_expr_insts(c, insts);
-                collect_expr_insts(e, insts);
-            }
-            if let Some(o) = other {
-                collect_expr_insts(o, insts);
-            }
-        }
-        E::Let { defs, body } => {
-            for d in *defs {
-                match d {
-                    LetDef::Def(def) => collect_expr_insts(&def.body, insts),
-                    LetDef::Inst(u) => {
-                        insts.push(u.module);
-                        for (_, se) in &u.substs {
-                            collect_expr_insts(se, insts);
-                        }
-                    }
-                }
-            }
-            collect_expr_insts(body, insts);
-        }
-        E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
-            for b in bounds {
-                if let Some(s) = &b.set {
-                    collect_expr_insts(s, insts);
-                }
-            }
-            collect_expr_insts(body, insts);
-        }
-        E::Choose { bound, body } => {
-            if let Some(s) = &bound.set {
-                collect_expr_insts(s, insts);
-            }
-            collect_expr_insts(body, insts);
-        }
-        E::SetFilter { bound, pred } => {
-            if let Some(s) = &bound.set {
-                collect_expr_insts(s, insts);
-            }
-            collect_expr_insts(pred, insts);
-        }
-        E::SetMap { e, bounds } => {
-            collect_expr_insts(e, insts);
-            for b in bounds {
-                if let Some(s) = &b.set {
-                    collect_expr_insts(s, insts);
-                }
-            }
-        }
-        E::Rec(fs, _) | E::RecSet(fs) => {
-            for (_, e) in fs {
-                collect_expr_insts(e, insts);
-            }
-        }
-        E::Except { base, updates } => {
-            collect_expr_insts(base, insts);
-            for (path, val) in updates {
-                for p in path {
-                    collect_expr_insts(p, insts);
-                }
-                collect_expr_insts(val, insts);
-            }
-        }
-        E::FnApp { f, args } => {
-            collect_expr_insts(f, insts);
-            for a in args {
-                collect_expr_insts(a, insts);
-            }
-        }
-        E::Dot { e, .. } | E::Lambda { body: e, .. } | E::TQuant { body: e, .. } => {
-            collect_expr_insts(e, insts);
-        }
-    }
-}
-
-fn collect_proof_insts(p: &Proof, insts: &mut Vec<Name>) {
-    match p {
-        Proof::Leaf(exprs) => {
-            for e in exprs {
-                collect_expr_insts(e, insts);
-            }
-        }
-        Proof::Steps(steps) => {
-            for step in steps {
-                match step {
-                    ProofStep::Use(es) | ProofStep::Witness(es) => {
-                        for e in es {
-                            collect_expr_insts(e, insts);
-                        }
-                    }
-                    ProofStep::Define(defs) => {
-                        for d in defs {
-                            match d {
-                                LetDef::Def(dn) => collect_expr_insts(&dn.body, insts),
-                                LetDef::Inst(u) => {
-                                    insts.push(u.module);
-                                    for (_, se) in &u.substs {
-                                        collect_expr_insts(se, insts);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ProofStep::Take(bounds, _) => {
-                        for b in bounds {
-                            if let Some(s) = &b.set {
-                                collect_expr_insts(s, insts);
-                            }
-                        }
-                    }
-                    ProofStep::Pick { bounds, body, proof, .. } => {
-                        for b in bounds {
-                            if let Some(s) = &b.set {
-                                collect_expr_insts(s, insts);
-                            }
-                        }
-                        collect_expr_insts(body, insts);
-                        if let Some(p) = proof {
-                            collect_proof_insts(p, insts);
-                        }
-                    }
-                    ProofStep::Have(e) => collect_expr_insts(e, insts),
-                    ProofStep::Case(e, proof)
-                    | ProofStep::Claim(e, proof)
-                    | ProofStep::Suffices { e, proof }
-                    | ProofStep::AssumeProve { e, proof } => {
-                        collect_expr_insts(e, insts);
-                        if let Some(p) = proof {
-                            collect_proof_insts(p, insts);
-                        }
-                    }
-                    ProofStep::Instance(u) => {
-                        insts.push(u.module);
-                        for (_, se) in &u.substs {
-                            collect_expr_insts(se, insts);
-                        }
-                    }
-                    ProofStep::Qed(proof) => {
-                        if let Some(p) = proof {
-                            collect_proof_insts(p, insts);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn collect_module_refs(ast: &ModuleNode, exts: &mut Vec<Name>, insts: &mut Vec<Name>, inner: &mut HashSet<Name>) {
-    exts.extend(ast.extends.iter().copied());
-    for u in &ast.units {
-        match u {
-            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) => {}
-            Unit::Def(d) => collect_expr_insts(&d.body, insts),
-            Unit::Assume { e, .. } => collect_expr_insts(e, insts),
-            Unit::Theorem { e, proof, .. } => {
-                collect_expr_insts(e, insts);
-                if let Some(p) = proof {
-                    collect_proof_insts(p, insts);
-                }
-            }
-            Unit::Use(exprs) => {
-                for e in exprs {
-                    collect_expr_insts(e, insts);
-                }
-            }
-            Unit::Instance(u) => {
-                insts.push(u.module);
-                for (_, se) in &u.substs {
-                    collect_expr_insts(se, insts);
-                }
-            }
-            Unit::Module(m) => {
-                inner.insert(m.name);
-                collect_module_refs(m, exts, insts, inner);
-            }
-        }
-    }
-}
-
 impl Loader {
     pub fn new(resolve_source: SourceResolver, builtins: HashMap<Name, Rc<ModuleInfo>>) -> Loader {
-        Loader { modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), parsed: HashMap::new(), deferred_strings: HashSet::new(), lab: Default::default() }
-    }
-
-    // anabasis: load the root specification using SANY's two-phase interning order (#156):
-    // 1. Pre-module SANY built-ins.
-    // 2. SANY's EXTENDS-first DFS parse pass (`findNextUnresolvedExtention ||
-    //    findNextUnresolvedInstantiation`), including standard modules and TLC 1.8.0's `_TLCTrace`
-    //    when `tlc_180_order()` is enabled, caching parsed ASTs.
-    // 3. Semantic processing, followed by SANY's post-order topological unquoted string-literal
-    //    interning (EXTENDS before INSTANCE, textual order for Unit::Instance / LET INSTANCE,
-    //    `_TLCTrace` / `TLCExt` after root's EXTENDS and before root's INSTANCEs) and TLC's
-    //    post-SANY startup strings.
-    pub fn load_root(&mut self, root: Name) -> R<Rc<ModuleInfo>> {
-        struct ParsedDeps {
-            extends: Vec<Name>,
-            instances: Vec<Name>,
-            inner_mods: HashSet<Name>,
-        }
-
-        fn find_next_ext(
-            m: Name,
-            graph: &HashMap<Name, ParsedDeps>,
-            vis: &mut HashSet<Name>,
-        ) -> Option<(Name, Name)> {
-            if !vis.insert(m) {
-                return None;
-            }
-            let deps = graph.get(&m)?;
-            for &e in &deps.extends {
-                if !graph.contains_key(&e) {
-                    return Some((e, m));
-                }
-            }
-            for &e in &deps.extends {
-                if let Some(found) = find_next_ext(e, graph, vis) {
-                    return Some(found);
-                }
-            }
-            for &inst in &deps.instances {
-                if !deps.inner_mods.contains(&inst) && graph.contains_key(&inst) {
-                    if let Some(found) = find_next_ext(inst, graph, vis) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        }
-
-        fn find_next_inst(
-            m: Name,
-            graph: &HashMap<Name, ParsedDeps>,
-            vis: &mut HashSet<Name>,
-        ) -> Option<(Name, Name)> {
-            if !vis.insert(m) {
-                return None;
-            }
-            let deps = graph.get(&m)?;
-            for &inst in &deps.instances {
-                if !deps.inner_mods.contains(&inst) && !graph.contains_key(&inst) {
-                    return Some((inst, m));
-                }
-            }
-            for &e in &deps.extends {
-                if let Some(found) = find_next_inst(e, graph, vis) {
-                    return Some(found);
-                }
-            }
-            for &inst in &deps.instances {
-                if !deps.inner_mods.contains(&inst) && graph.contains_key(&inst) {
-                    if let Some(found) = find_next_inst(inst, graph, vis) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        }
-
-        fn intern_strings_dfs(
-            m: Name,
-            graph: &HashMap<Name, ParsedDeps>,
-            parsed_strings: &HashMap<Name, Vec<Rc<str>>>,
-            done: &mut HashSet<Name>,
-            tlc_180: bool,
-        ) {
-            if !done.insert(m) {
-                return;
-            }
-            if let Some(deps) = graph.get(&m) {
-                for &e in &deps.extends {
-                    intern_strings_dfs(e, graph, parsed_strings, done, tlc_180);
-                }
-                for &inst in &deps.instances {
-                    if !deps.inner_mods.contains(&inst) {
-                        intern_strings_dfs(inst, graph, parsed_strings, done, tlc_180);
-                    }
-                }
-            }
-            if tlc_180 {
-                let ms = name_str(m);
-                if &*ms == "TLCExt" {
-                    crate::tlc_order::intern_tlcext_180_strings();
-                } else if &*ms == "_TLCTrace" {
-                    crate::tlc_order::intern_tlctrace_180_strings();
-                }
-            }
-            if let Some(strs) = parsed_strings.get(&m) {
-                for s in strs {
-                    str_id(s);
-                }
-            }
-        }
-
-        let tlc_180 = tlc_180_order();
-        crate::tlc_order::intern_pre_sany(tlc_180);
-
-        let mut graph: HashMap<Name, ParsedDeps> = HashMap::new();
-        let mut parsed_strings: HashMap<Name, Vec<Rc<str>>> = HashMap::new();
-        let mut loaded_builtins: Vec<&'static str> = Vec::new();
-
-        fn parse_one(
-            loader: &mut Loader,
-            graph: &mut HashMap<Name, ParsedDeps>,
-            parsed_strings: &mut HashMap<Name, Vec<Rc<str>>>,
-            loaded_builtins: &mut Vec<&'static str>,
-            mname: Name,
-            from: Option<Name>,
-            is_root: bool,
-            tlc_180: bool,
-        ) -> R<()> {
-            let mstr = name_str(mname);
-            if let Some(bi) = crate::tlc_order::builtin_module(&mstr, tlc_180) {
-                for tok in bi.tokens {
-                    str_id(tok);
-                }
-                loaded_builtins.push(bi.name);
-                graph.insert(
-                    mname,
-                    ParsedDeps {
-                        extends: bi.extends.iter().map(|s| name(s)).collect(),
-                        instances: bi.instances.iter().map(|s| name(s)).collect(),
-                        inner_mods: HashSet::new(),
-                    },
-                );
-                return Ok(());
-            }
-            if loader.builtins.contains_key(&mname) {
-                graph.insert(mname, ParsedDeps { extends: vec![], instances: vec![], inner_mods: HashSet::new() });
-                return Ok(());
-            }
-            let mut src = (loader.resolve_source)(&mstr);
-            match &src {
-                None => src = loader.extra_sources.get(&*mstr).cloned(),
-                Some(s) => {
-                    let s = s.clone();
-                    loader.scan_extra_modules(&s);
-                }
-            }
-            let src = match src {
-                Some(s) => s,
-                None => {
-                    let msg = format!(
-                        "Cannot find source file for module {}{}.",
-                        mname,
-                        from.map(|f| format!(" imported in module {}", f)).unwrap_or_default()
-                    );
-                    return Err(Box::new(Fail::Tla(TlaError {
-                        msg,
-                        loc: None,
-                        module: from.map(|f| name_str(f).to_string()),
-                        kind: "semantic",
-                    })));
-                }
-            };
-            let ast: &'static ModuleNode = leak(parse_module(&src, &mstr)?);
-            loader.parsed.insert(mname, ast);
-            if ast.name != mname {
-                graph.insert(mname, ParsedDeps { extends: vec![], instances: vec![], inner_mods: HashSet::new() });
-                return Ok(());
-            }
-            parsed_strings.insert(mname, ast.strings.clone());
-            loader.deferred_strings.insert(ast.name);
-            let mut exts = Vec::new();
-            let mut insts = Vec::new();
-            let mut inner_mods = HashSet::new();
-            collect_module_refs(ast, &mut exts, &mut insts, &mut inner_mods);
-            if is_root && tlc_180 {
-                exts.push(name("_TLCTrace"));
-            }
-            graph.insert(mname, ParsedDeps { extends: exts, instances: insts, inner_mods });
-            Ok(())
-        }
-
-        parse_one(self, &mut graph, &mut parsed_strings, &mut loaded_builtins, root, None, true, tlc_180)?;
-        // anabasis: SANY interns `--unknown--` as `ParseUnit.parseFile` finishes the root module,
-        // before parsing any `EXTENDS`/`INSTANCE` dependency (including standard modules, #156).
-        str_id("--unknown--");
-        while let Some((next, from)) = find_next_ext(root, &graph, &mut HashSet::new())
-            .or_else(|| find_next_inst(root, &graph, &mut HashSet::new()))
-        {
-            parse_one(self, &mut graph, &mut parsed_strings, &mut loaded_builtins, next, Some(from), false, tlc_180)?;
-        }
-
-        let res = self.load(root, None)?;
-        crate::tlc_order::intern_pre_semantic(tlc_180);
-        intern_strings_dfs(root, &graph, &parsed_strings, &mut HashSet::new(), tlc_180);
-        crate::tlc_order::intern_post_sany(&loaded_builtins, tlc_180);
-        Ok(res)
+        Loader { hidden: vec![], modules: HashMap::new(), builtins, resolve_source, load_order: vec![], refused: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default(), ahead: HashMap::new(), rel: HashMap::new(), assume_prove: HashSet::new() }
     }
 
     fn scan_extra_modules(&mut self, src: &str) {
@@ -897,6 +515,90 @@ impl Loader {
         }
     }
 
+    /// Finds the source of a module and parses it (None: there is no source).
+    fn parse(&mut self, name: Name) -> Option<R<&'static ModuleNode>> {
+        let mut src = (self.resolve_source)(&name_str(name));
+        // A file may hold several top-level modules; the later ones are found by name when no file exists.
+        match &src {
+            None => src = self.extra_sources.get(&*name_str(name)).cloned(),
+            Some(s) => {
+                let s = s.clone();
+                self.scan_extra_modules(&s)
+            }
+        }
+        Some(parse_module(&src?, &name_str(name)).map(|m| &*leak(m)))
+    }
+
+    /// Reads every module the root module depends on, in the order SANY does (SpecObj.loadSpec), and
+    /// then interns their strings in the order of SANY's semantic analysis: the order of TLC's strings
+    /// follows from both (see "String order" in ARCHITECTURE.md). Nothing is reported here: `load`
+    /// takes the modules from `ahead` and reports what is wrong with them where it always did.
+    pub fn parse_ahead(&mut self, root: Name) {
+        if !self.read(root) {
+            return;
+        }
+        // TLC makes every root module extend this one
+        self.rel.get_mut(&root).unwrap().0.push(name(crate::tlcstrings::TRACE_MODULE));
+        // One module at a time: the first unread one named after EXTENDS, looking from the root down;
+        // when there is none, the first one named after INSTANCE.
+        while let Some(m) = self.unread(root, false, &mut HashSet::new()).or_else(|| self.unread(root, true, &mut HashSet::new())) {
+            // SANY stops at a module it cannot find or parse
+            if !self.read(m) {
+                return;
+            }
+        }
+        crate::tlcstrings::before_semantics();
+        self.intern_strings(root, &mut HashSet::new());
+    }
+    fn read(&mut self, m: Name) -> bool {
+        let mut rel = (vec![], vec![], vec![]);
+        let mut ok = true;
+        let std = if self.builtins.contains_key(&m) || &*name_str(m) == crate::tlcstrings::TRACE_MODULE { crate::tlcstrings::std_module(&name_str(m)) } else { None };
+        if let Some(std) = std {
+            // a module implemented in Rust: its tokens are those of TLC's module
+            for t in std.tokens {
+                str_id(t);
+            }
+            rel = (std.extends.iter().map(|x| name(x)).collect(), std.insts.iter().map(|x| name(x)).collect(), std.strings.iter().map(|x| Rc::from(*x)).collect());
+        } else if !self.builtins.contains_key(&m) {
+            let p = self.parse(m);
+            match &p {
+                Some(Ok(ast)) => rel = (ast.rel.0.clone(), ast.rel.1.clone(), ast.strings.clone()),
+                _ => ok = false,
+            }
+            self.ahead.insert(m, p);
+        }
+        self.rel.insert(m, rel);
+        ok
+    }
+    /// SANY's findNextUnresolvedExtention (`inst` false) and findNextUnresolvedInstantiation.
+    fn unread(&self, m: Name, inst: bool, seen: &mut HashSet<Name>) -> Option<Name> {
+        if !seen.insert(m) {
+            return None;
+        }
+        let (exts, insts, _) = self.rel.get(&m)?;
+        let own = if inst { insts } else { exts };
+        if let Some(x) = own.iter().find(|x| !self.rel.contains_key(x)) {
+            return Some(*x);
+        }
+        exts.iter().chain(insts.iter()).find_map(|x| self.unread(*x, inst, seen))
+    }
+    /// The order of SANY's semantic analysis (SpecObj.calculateDependencies): what a module extends,
+    /// what it instantiates, then the module.
+    fn intern_strings(&self, m: Name, seen: &mut HashSet<Name>) {
+        if !seen.insert(m) {
+            return;
+        }
+        if let Some((exts, insts, strs)) = self.rel.get(&m) {
+            for x in exts.iter().chain(insts.iter()) {
+                self.intern_strings(*x, seen);
+            }
+            for s in strs {
+                str_id(s);
+            }
+        }
+    }
+
     pub fn load(&mut self, name: Name, from: Option<Name>) -> R<Rc<ModuleInfo>> {
         if let Some(m) = self.modules.get(&name) {
             return Ok(m.clone());
@@ -909,29 +611,19 @@ impl Loader {
         if self.loading.contains(&name) {
             return sem_err(format!("Circular dependency among modules involving {}", name), None, name);
         }
-        let ast: &'static ModuleNode = if let Some(cached) = self.parsed.remove(&name) {
-            self.loading.insert(name);
-            cached
-        } else {
-            let mut src = (self.resolve_source)(&name_str(name));
-            // A file may hold several top-level modules; the later ones are found by name when no file exists.
-            match &src {
-                None => src = self.extra_sources.get(&*name_str(name)).cloned(),
-                Some(s) => {
-                    let s = s.clone();
-                    self.scan_extra_modules(&s)
-                }
-            }
-            let src = match src {
-                Some(s) => s,
-                None => {
-                    let msg = format!("Cannot find source file for module {}{}.", name, from.map(|f| format!(" imported in module {}", f)).unwrap_or_default());
-                    return Err(Box::new(Fail::Tla(TlaError { msg, loc: None, module: from.map(|f| name_str(f).to_string()), kind: "semantic" })));
-                }
-            };
-            self.loading.insert(name);
-            leak(parse_module(&src, &name_str(name))?)
+        let parsed = match self.ahead.remove(&name) {
+            Some(p) => p,
+            None => self.parse(name),
         };
+        let ast = match parsed {
+            Some(a) => a,
+            None => {
+                let msg = format!("Cannot find source file for module {}{}.", name, from.map(|f| format!(" imported in module {}", f)).unwrap_or_default());
+                return Err(Box::new(Fail::Tla(TlaError { msg, loc: None, module: from.map(|f| name_str(f).to_string()), kind: "semantic", in_fcn: false })));
+            }
+        };
+        self.loading.insert(name);
+        let ast = ast?;
         if ast.name != name {
             return sem_err(format!("File name '{}' does not match the name '{}' of the top level module it contains.", name, ast.name), None, name);
         }
@@ -939,6 +631,7 @@ impl Loader {
         self.loading.remove(&name);
         self.modules.insert(name, info.clone());
         self.load_order.push(name);
+        self.refused.extend(ast.refused.iter().cloned());
         Ok(info)
     }
 
@@ -1033,9 +726,12 @@ impl Loader {
         }
         let mut resolve_later: Vec<(&'static InstNode, Rc<Vec<InstSubst>>)> = vec![];
         let mut theorem_defs: Vec<&'static Def> = vec![];
+        // the statements of the theorems without a name
+        let mut theorems: Vec<N> = vec![];
+        let mut recursive: HashSet<Name> = HashSet::new();
         for u in &ast.units {
             match u {
-                Unit::Variables(names) => {
+                Unit::Variables(names, loc) => {
                     for n in names {
                         // anabasis: re-declaring an EXTENDS VARIABLE reuses the inherited decl;
                         // shadowing anything else or declaring twice in one module is a SANY error
@@ -1048,12 +744,13 @@ impl Loader {
                         }
                         visible.insert(*n);
                         own_decls.insert(*n);
+                        info.usable.insert(*n, (loc[2], loc[3]));
                         let d = leak(Decl { is_var: true, name: *n, arity: 0, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.vars.push(d);
                         add(&mut info, outer, me, *n, Sym::Decl(d), false, [0; 4])?;
                     }
                 }
-                Unit::Constants(decls) => {
+                Unit::Constants(decls, loc) => {
                     for p in decls {
                         // anabasis: re-declaring an EXTENDS CONSTANT reuses the inherited decl;
                         // shadowing anything else or declaring twice in one module is a SANY error
@@ -1066,6 +763,7 @@ impl Loader {
                         }
                         visible.insert(p.name);
                         own_decls.insert(p.name);
+                        info.usable.insert(p.name, (loc[2], loc[3]));
                         let d = leak(Decl { is_var: false, name: p.name, arity: p.arity, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.consts.push(d);
                         add(&mut info, outer, me, p.name, Sym::Decl(d), false, [0; 4])?;
@@ -1090,9 +788,16 @@ impl Loader {
                     check_expr_scope(&dn.body, &visible, &mut local, me)?;
                     rec_decls.remove(&dn.name);
                     visible.insert(dn.name);
-                    let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
-                    add(&mut info, outer, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
+                    // SANY makes the operator when it reads RECURSIVE, never LOCAL, and the definition
+                    // only fills it in: a LOCAL on the definition is ignored
+                    let local = dn.local && !recursive.contains(&dn.name);
+                    let mut def = Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.loc);
+                    def.head = dn.head;
+                    let def = leak(def);
+                    add(&mut info, outer, me, dn.name, Sym::Def(def), local, dn.loc)?;
                     info.own_defs.push(def);
+                    // (usable after the definition, or already after a RECURSIVE declaration)
+                    info.usable.entry(dn.name).or_insert((dn.loc[2], dn.loc[3]));
                 }
                 Unit::Instance(u) => {
                     // anabasis: reject shadowing in named instance name, parameters, or substitution bodies
@@ -1127,9 +832,9 @@ impl Loader {
                     for d in m.consts.iter().chain(m.vars.iter()) {
                         let e: N = match explicit.get(&d.name) {
                             Some(e) => e,
-                            None => leak(Node::new(u.loc, E::App { name: d.name, args: vec![], sel: None, r: Cell::new(Res::None), implicit: true })),
+                            None => leak(Node::new(u.loc, E::App { name: d.name, args: vec![], sel: None, r: Cell::new(Res::None) })),
                         };
-                        substs.push(InstSubst { name: d.name, e, arity: d.arity });
+                        substs.push(InstSubst { name: d.name, e });
                     }
                     let substs = Rc::new(substs);
                     let prefix = u.name;
@@ -1159,6 +864,15 @@ impl Loader {
                                 }
                             }
                         }
+                        let dname = match prefix {
+                            Some(p) => name(&format!("{}!{}", p, nm)),
+                            None => *nm,
+                        };
+                        // (a name the module has already, such as an operator of a module it extends
+                        // too, could be used before the instance)
+                        if info.syms.get(dname).is_none() {
+                            info.usable.entry(dname).or_insert((u.loc[2], u.loc[3]));
+                        }
                         if sd.builtin.get().is_some() && prefix.is_none() {
                             add(&mut info, outer, me, *nm, *sym, u.local, sd.loc)?;
                             continue;
@@ -1167,14 +881,11 @@ impl Loader {
                             add(&mut info, outer, me, *nm, *sym, u.local, sd.loc)?;
                             continue;
                         }
-                        let dname = match prefix {
-                            Some(p) => name(&format!("{}!{}", p, nm)),
-                            None => *nm,
-                        };
                         let mut params = u.params.clone();
                         params.extend(sd.params.iter().cloned());
-                        let mut def = Def::new(dname, params, None, me, u.local, sd.loc);
-                        def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: u.params.len(), env_cache: RefCell::new(None) });
+                        let mut def = Def::new(dname, params, None, me, sd.loc);
+                        def.head = u.head;
+                        def.inst = Some(Inst { orig: sd, loc: u.loc, substs: substs.clone(), nparams: u.params.len(), env_cache: RefCell::new(None) });
                         let def = leak(def);
                         add(&mut info, outer, me, dname, Sym::Def(def), u.local, sd.loc)?;
                     }
@@ -1220,10 +931,11 @@ impl Loader {
                         facts.insert(*nm, me);
                         info.exported_facts.insert(*nm, me);
                     }
-                    info.assumes.push(leak(Assume { e, name: *nm, module: me, axiom: *axiom }));
+                    info.assumes.push(leak(Assume { e, module: me, axiom: *axiom }));
                     if let Some(nm) = nm {
-                        let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
+                        let def = leak(Def::new(*nm, vec![], Some(e), me, *loc));
                         add(&mut info, outer, me, *nm, Sym::Def(def), false, *loc)?;
+                        info.usable.entry(*nm).or_insert((loc[2], loc[3]));
                     }
                 }
                 Unit::Theorem { name: nm, e, proof, loc } => {
@@ -1240,12 +952,16 @@ impl Loader {
                             if !info.exported_theorems.iter().any(|(n, _)| n == nm) {
                                 info.exported_theorems.push((*nm, me));
                             }
+                            self.assume_prove.insert(*nm);
                         } else {
-                            let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
+                            let def = leak(Def::new(*nm, vec![], Some(e), me, *loc));
                             add(&mut info, outer, me, *nm, Sym::Def(def), false, *loc)?;
+                            info.usable.entry(*nm).or_insert((loc[2], loc[3]));
                             info.own_defs.push(def);
                             theorem_defs.push(def);
                         }
+                    } else {
+                        theorems.push(e);
                     }
                     if let Some(proof) = proof {
                         let mut ps = ProofScope::default();
@@ -1277,7 +993,7 @@ impl Loader {
                     let i = self.process(m, Some(&info), Some(&visible))?;
                     inner.insert(m.name, Rc::new(i));
                 }
-                Unit::Recursive(decls) => {
+                Unit::Recursive(decls, loc) => {
                     // anabasis: RECURSIVE puts names (and arities) in scope immediately in textual order
                     for p in decls {
                         if visible.contains(&p.name) {
@@ -1285,6 +1001,8 @@ impl Loader {
                         }
                         visible.insert(p.name);
                         rec_decls.insert(p.name, p.arity);
+                        recursive.insert(p.name);
+                        info.usable.entry(p.name).or_insert((loc[2], loc[3]));
                     }
                 }
             }
@@ -1299,11 +1017,22 @@ impl Loader {
             let body = d.body.get().unwrap();
             self.lab = Default::default();
             if let Err(e) = self.resolve(body, &mut scope, &info) {
-                // Theorems may mention things we do not model (proof-only constructs); ignore them.
-                if !matches!(*e, Fail::Tla(_)) || !contains_ptr(&theorem_defs, d) {
+                // (a statement that names a part of an ASSUME ... PROVE, `T!1`, cannot be resolved: it is let
+                // through as before)
+                if !matches!(*e, Fail::Tla(_)) || !contains_ptr(&theorem_defs, d) || !mentions(body, &self.assume_prove) {
                     return Err(e);
                 }
                 d.body.set(Some(leak(Node::new(d.loc, E::Bool(true)))));
+            }
+        }
+        // (the statement of a theorem is an expression like another to SANY: a name it does not know is an
+        // error there too. What is in an ASSUME ... PROVE or in a proof is parsed and dropped.)
+        for e in theorems {
+            self.lab = Default::default();
+            if let Err(x) = self.resolve(e, &mut vec![], &info) {
+                if !matches!(*x, Fail::Tla(_)) || !mentions(e, &self.assume_prove) {
+                    return Err(x);
+                }
             }
         }
         for a in info.assumes.clone() {
@@ -1322,12 +1051,8 @@ impl Loader {
                 self.resolve(s.e, &mut scope, &info)?;
             }
         }
-        // anabasis: modules pre-parsed by `load_root` have their unquoted string literals interned
-        // in SANY's post-order topological dependency order after `self.load` finishes (#156).
-        if !self.deferred_strings.contains(&ast.name) {
-            for s in &ast.strings {
-                str_id(s);
-            }
+        for s in &ast.strings {
+            str_id(s);
         }
         Ok(info)
     }
@@ -1608,7 +1333,12 @@ impl Loader {
             E::App { name: nm, args, sel, r, .. } => {
                 let l = n.loc;
                 let me = m.name.unwrap();
-                if let Some(e) = scope.iter_mut().rev().find(|e| e.0 == *nm) {
+                if let Some(at) = scope.iter().rposition(|e| e.0 == *nm) {
+                    // (a later definition of the LET being read, and not declared RECURSIVE)
+                    if self.hidden.contains(&at) {
+                        return sem_err(format!("Unknown operator: `{}'.", nm), Some(name_loc(l, *nm)), me);
+                    }
+                    let e = &mut scope[at];
                     if sel.as_ref().map_or(false, |s| s.iter().any(|p| !matches!(p.k, SelK::Name(_)))) {
                         return sem_err(format!("Cannot take subexpression of `{}'.", nm), Some(l), me);
                     }
@@ -1634,9 +1364,30 @@ impl Loader {
                             }
                         }
                     }
+                    // a name of this module, used before the module has it
+                    let own = match (found.0, sel) {
+                        (Some(_), Some(parts)) => name(&parts[..parts.len() - found.1.len()].iter().map(|p| match p.k { SelK::Name(x) => x.to_string(), _ => String::new() }).collect::<Vec<_>>().join("!")),
+                        _ => *nm,
+                    };
+                    if found.0.is_some() && m.usable.get(&own).is_some_and(|at| (l[0], l[1]) <= *at) {
+                        return sem_err(format!("Unknown operator: `{}'.", own), Some(name_loc(l, own)), me);
+                    }
                     let (sym, rest, given) = match found {
                         (Some(s), rest, given) => (s, rest, given),
-                        _ => return sem_err(format!("Unknown operator: `{}'.", nm), Some(l), me),
+                        // (a prefix minus without Integers: SANY reports the symbol, then its use)
+                        _ if name_str(*nm).as_ref() == "-." && args.len() == 1 => {
+                            let at = |c: u32| format!("line {}, col {} to line {}, col {} of module {}", l[0], l[1], if c == l[1] { l[0] } else { l[2] }, c, me);
+                            return sem_err(
+                                format!(
+                                    "Semantic errors:\n\n*** Errors: 2\n\n{}\n\nCould not find declaration or definition of symbol '-.'.\n\n\n{}\n\nCouldn't resolve prefix operator symbol `-.'.\n\n",
+                                    at(l[1]),
+                                    at(l[3])
+                                ),
+                                Some(l),
+                                me,
+                            );
+                        }
+                        _ => return sem_err(format!("Unknown operator: `{}'.", nm), Some(name_loc(l, *nm)), me),
                     };
                     let (want, base) = match sym {
                         Sym::Decl(d) => {
@@ -1651,8 +1402,10 @@ impl Loader {
                     // arity check (a bare operator name is fine where an operator argument is expected)
                     let exact = !(args.is_empty() && n.op_arg.get());
                     if given != want && exact {
+                        // (SANY points at the arguments, when there are some)
+                        let from = if !args.is_empty() && sel.is_none() { l[1] + name_str(*nm).chars().count() as u32 } else { l[1] };
                         return sem_err(
-                            format!("line {}, col {} to line {}, col {} of module {}\n\nThe operator {} requires {} arguments.", l[0], l[1], l[2], l[3], me, nm, want),
+                            format!("line {}, col {} to line {}, col {} of module {}\n\nThe operator {} requires {} arguments.", l[0], from, l[2], l[3], me, nm, want),
                             Some(l),
                             me,
                         );
@@ -1744,9 +1497,9 @@ impl Loader {
                                 for c in im.consts.iter().chain(im.vars.iter()) {
                                     let e: N = match d.substs.iter().find(|x| x.0 == c.name) {
                                         Some(x) => &x.1,
-                                        None => leak(Node::new(d.loc, E::App { name: c.name, args: vec![], sel: None, r: Cell::new(Res::None), implicit: true })),
+                                        None => leak(Node::new(d.loc, E::App { name: c.name, args: vec![], sel: None, r: Cell::new(Res::None) })),
                                     };
-                                    substs.push(InstSubst { name: c.name, arity: c.arity, e });
+                                    substs.push(InstSubst { name: c.name, e });
                                 }
                                 let substs = Rc::new(substs);
                                 let mut idefs: Vec<&'static Def> = vec![];
@@ -1755,8 +1508,9 @@ impl Loader {
                                     if let Sym::Def(sd) = sym {
                                         let mut params = d.params.clone();
                                         params.extend(sd.params.iter().cloned());
-                                        let mut def = Def::new(name(&format!("{}!{}", prefix, nm)), params, None, m.name.unwrap(), true, sd.loc);
-                                        def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
+                                        let mut def = Def::new(name(&format!("{}!{}", prefix, nm)), params, None, m.name.unwrap(), sd.loc);
+                                        def.head = d.head;
+                                        def.inst = Some(Inst { orig: sd, loc: d.loc, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
                                         idefs.push(leak(def));
                                     }
                                 }
@@ -1781,7 +1535,30 @@ impl Loader {
                     }
                 }
                 let s = scope.len();
-                for d in defs.iter() {
+                // A definition of a LET sees the ones before it, and of itself and the later ones those
+                // that a RECURSIVE before it declares: the rest are hidden while it is read.
+                let names_of = |d: &'static LetDef| -> Vec<Name> {
+                    match d {
+                        LetDef::Def(d) => vec![d.name],
+                        LetDef::Inst(d) => d.inst_defs.get().unwrap().iter().map(|x| x.name).collect(),
+                    }
+                };
+                let hidden0 = self.hidden.len();
+                for (i, d) in defs.iter().enumerate() {
+                    let from = match d {
+                        LetDef::Def(d) => (d.loc[0], d.loc[1]),
+                        LetDef::Inst(d) => (d.loc[0], d.loc[1]),
+                    };
+                    for later in &defs[i..] {
+                        if matches!(later, LetDef::Def(x) if x.rec.is_some_and(|at| at < from)) {
+                            continue;
+                        }
+                        for nm in names_of(later) {
+                            if let Some(at) = scope[let_start..s].iter().rposition(|e| e.0 == nm) {
+                                self.hidden.push(let_start + at);
+                            }
+                        }
+                    }
                     match d {
                         LetDef::Inst(d) => {
                             scope.extend(d.params.iter().map(|p| (p.name, false, None)));
@@ -1802,6 +1579,7 @@ impl Loader {
                             scope.truncate(s);
                         }
                     }
+                    self.hidden.truncate(hidden0);
                 }
                 self.resolve(body, scope, m)?;
             }
@@ -1897,8 +1675,9 @@ fn find_label(at: (N, usize), x: Name, lets: &mut Vec<&'static [LetDef]>) -> Opt
 fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> Result<&'static Def, String> {
     if let Some(inst) = &d.inst {
         let o = sub_def(full, inst.orig, parts, exact)?;
-        let mut def = Def::new(full, [&d.params[..inst.nparams], &o.params[..]].concat(), None, d.module, true, d.loc);
-        def.inst = Some(Inst { orig: o, substs: inst.substs.clone(), nparams: inst.nparams, env_cache: RefCell::new(None) });
+        let mut def = Def::new(full, [&d.params[..inst.nparams], &o.params[..]].concat(), None, d.module, d.loc);
+        def.head = d.head;
+        def.inst = Some(Inst { orig: o, loc: inst.loc, substs: inst.substs.clone(), nparams: inst.nparams, env_cache: RefCell::new(None) });
         return Ok(leak(def));
     }
     let Some(body) = d.body.get() else { return Err(format!("Cannot take subexpression of `{}'.", d.name)) };
@@ -1944,7 +1723,7 @@ fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> R
             }
             SelK::Name(x) => {
                 let defs = match &n.e {
-                    E::Let { defs, .. } if !n.wraps[depth..].iter().any(|w| matches!(w, Wrap::Bullet)) => *defs,
+                    E::Let { defs, .. } if !n.wraps[depth..].iter().any(|w| matches!(w, Wrap::Bullet(..))) => *defs,
                     _ => return Err("A name selector here must be from a LET clause.".into()),
                 };
                 let ld = defs.iter().find_map(|ld| match ld {
@@ -2057,7 +1836,7 @@ fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> R
         e = leak(Node::new(e.loc, E::Let { defs, body: e }));
         e.module.set(module);
     }
-    Ok(leak(Def::new(full, params, Some(e), d.module, true, d.loc)))
+    Ok(leak(Def::new(full, params, Some(e), d.module, d.loc)))
 }
 
 // ---- expression levels: 0 constant, 1 state, 2 action, 3 temporal ----
@@ -2067,6 +1846,7 @@ pub fn level_of(n: N) -> i8 {
         return c;
     }
     let mut l: i8 = 0;
+    let early = EARLY.get();
     macro_rules! up {
         ($x:expr) => {{
             let v = level_of($x);
@@ -2180,10 +1960,42 @@ pub fn level_of(n: N) -> i8 {
         }
         E::Dot { e, .. } => up!(e),
     }
-    n.lvl.set(l);
+    // (a level that counts a definition of a cycle still open is not kept: it may be too low)
+    if EARLY.get() == early {
+        n.lvl.set(l);
+    }
     l
 }
 
+/// Is `d` a constant as TLC takes one, which it evaluates once: of constant level and reaching no
+/// operator that TLC gives the level of a state (TLCGet, Trace, ...: `compile::reads_tlc_state`)? What
+/// such an operator reads changes during the search, and the value of a definition that reaches one
+/// may hold the part that reads it, to be evaluated later (a lazy filter): kept, it would answer in
+/// every state with what it read in the first. This is the one test of every value kept as a constant:
+/// that of a definition (`Def::cache`) and, through `closed` and `let_closed`, that of a LET
+/// definition and the set on the right of `\in`.
+pub fn def_constant(d: &'static Def) -> bool {
+    let d = d.resolved();
+    if d.constant.get() < 0 {
+        let c = def_level(d) == 0 && !d.body.get().is_some_and(|b| crate::compile::reads_tlc_state(b, &None));
+        d.constant.set(c as i8);
+    }
+    d.constant.get() == 1
+}
+
+thread_local! {
+    /// The definitions whose level is being computed, with the level found for each so far: those
+    /// still open, and above each of them those that are done but belong to its cycle.
+    static OPEN: RefCell<Vec<(&'static Def, i8)>> = const { RefCell::new(Vec::new()) };
+    /// The lowest place in `OPEN` that the definition being computed has reached.
+    static LOW: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// How many levels were handed out before they were final.
+    static EARLY: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The level of a definition. Definitions that reach one another (RECURSIVE) all have the level of the
+/// highest of them, whichever is asked first: one met while it is still open counts for what is known of
+/// it, and gets its level when the first of its cycle is done.
 pub fn def_level(d: &'static Def) -> i8 {
     if let Some(o) = d.over.get() {
         return def_level(o);
@@ -2191,7 +2003,16 @@ pub fn def_level(d: &'static Def) -> i8 {
     if d.level.get() >= 0 {
         return d.level.get();
     }
-    d.level.set(0); // recursion guard
+    if let Some((k, l)) = OPEN.with(|o| o.borrow().iter().enumerate().find(|(_, e)| std::ptr::eq(e.0, d)).map(|(k, e)| (k, e.1))) {
+        LOW.set(LOW.get().min(k));
+        EARLY.set(EARLY.get() + 1);
+        return l;
+    }
+    let me = OPEN.with(|o| {
+        o.borrow_mut().push((d, 0));
+        o.borrow().len() - 1
+    });
+    let below = LOW.replace(usize::MAX);
     let mut l = 0;
     if let Some(inst) = &d.inst {
         l = def_level(inst.orig);
@@ -2205,35 +2026,66 @@ pub fn def_level(d: &'static Def) -> i8 {
     } else if let Some(b) = d.body.get() {
         l = level_of(b);
     }
-    d.level.set(l);
+    let low = LOW.get();
+    LOW.set(low.min(below));
+    if low < me {
+        // in the cycle of a definition that is still open
+        OPEN.with(|o| o.borrow_mut()[me].1 = l);
+        EARLY.set(EARLY.get() + 1);
+        return l;
+    }
+    LOW.set(below);
+    OPEN.with(|o| {
+        for (x, _) in o.borrow_mut().drain(me..) {
+            x.level.set(l);
+        }
+    });
     l
 }
 
+type Refs = Rc<RefCell<HashSet<Name>>>;
+
 /// Names of CONSTANT/VARIABLE declarations a definition (transitively) depends on.
-pub fn decl_refs(d: &'static Def) -> Rc<RefCell<HashSet<Name>>> {
+pub fn decl_refs(d: &'static Def) -> Refs {
+    def_refs(d, &mut Vec::new()).0
+}
+
+/// The names found for `d` so far, and the lowest place in `open` that it reaches (`usize::MAX`: none).
+/// `open` has the definitions whose names are not complete. As in `def_level`, those that reach one
+/// another (RECURSIVE) stay there until the first of their cycle is done, and then get its names.
+fn def_refs(d: &'static Def, open: &mut Vec<&'static Def>) -> (Refs, usize) {
     if let Some(r) = d.refs.borrow().as_ref() {
         return r.clone();
     }
-    let out = Rc::new(RefCell::new(HashSet::new()));
-    *d.refs.borrow_mut() = Some(out.clone());
+    let (out, me) = (Refs::default(), open.len());
+    *d.refs.borrow_mut() = Some((out.clone(), me));
+    open.push(d);
+    let mut low = me;
     if let Some(inst) = &d.inst {
         let inner = decl_refs(inst.orig).borrow().clone();
         for s in inst.substs.iter() {
             if inner.contains(&s.name) {
-                collect_refs(s.e, &out);
+                collect_refs(s.e, &out, open, &mut low);
             }
         }
     } else if let Some(b) = d.body.get() {
-        collect_refs(b, &out);
+        collect_refs(b, &out, open, &mut low);
     }
-    out
+    if low == me {
+        low = usize::MAX;
+        for x in open.drain(me..) {
+            *x.refs.borrow_mut() = Some((out.clone(), low));
+        }
+    }
+    (out, low)
 }
 
-fn collect_refs(n: N, out: &Rc<RefCell<HashSet<Name>>>) {
+fn collect_refs(n: N, out: &Refs, open: &mut Vec<&'static Def>, low: &mut usize) {
     if let E::App { r, .. } = &n.e {
         match r.get() {
             Res::Def(d) => {
-                let inner = decl_refs(d);
+                let (inner, reached) = def_refs(d, open);
+                *low = reached.min(*low);
                 if !Rc::ptr_eq(&inner, out) {
                     let items: Vec<Name> = inner.borrow().iter().copied().collect();
                     out.borrow_mut().extend(items);
@@ -2245,12 +2097,24 @@ fn collect_refs(n: N, out: &Rc<RefCell<HashSet<Name>>>) {
             _ => {}
         }
     }
-    for_children(n, &mut |c| collect_refs(c, out));
+    for_children(n, &mut |c| collect_refs(c, out, open, low));
+}
+
+/// Does `n` use one of `names`, alone or in a path (`T!1`, `I!T!2`)?
+fn mentions(n: N, names: &HashSet<Name>) -> bool {
+    if let E::App { name, sel, .. } = &n.e {
+        if names.contains(name) || sel.iter().flatten().any(|s| matches!(s.k, SelK::Name(x) if names.contains(&x))) {
+            return true;
+        }
+    }
+    let mut found = false;
+    for_children(n, &mut |c| found = found || mentions(c, names));
+    found
 }
 
 /// Calls `f` on every direct child expression of `n` (including LET definitions and instance substitutions).
 pub fn for_children(n: N, f: &mut dyn FnMut(N)) {
-    let mut bounds = |bs: &'static [Bound], f: &mut dyn FnMut(N)| {
+    let bounds = |bs: &'static [Bound], f: &mut dyn FnMut(N)| {
         for b in bs {
             if let Some(s) = &b.set {
                 f(s);
@@ -2351,92 +2215,124 @@ pub fn let_closed(d: &'static DefNode) -> bool {
     if c >= 0 {
         return c == 1;
     }
-    fn names(b: &'static Bound, bound: &mut Vec<Name>) {
-        if let Some(ns) = &b.names {
-            bound.extend(ns.iter().copied());
-        }
-        if let Some(ns) = &b.tuple {
-            bound.extend(ns.iter().copied());
-        }
-    }
-    // true: `n` is fine
-    fn ok(n: N, bound: &mut Vec<Name>) -> bool {
-        let mark = bound.len();
-        let r = match &n.e {
-            E::At | E::StepRef | E::AssumeProve(..) | E::TQuant { .. } => false,
-            E::App { name, args, r, .. } => {
-                (match r.get() {
-                    Res::Local => bound.contains(name),
-                    Res::Decl(dc) => !dc.is_var && dc.subst.get().is_none() && dc.arity == 0,
-                    Res::Def(x) => {
-                        let x = x.resolved();
-                        if x.inst.is_some() {
-                            false
-                        } else if x.builtin.get().is_some() {
-                            // standard modules whose operators are pure functions of their arguments
-                            matches!(&*x.module.to_string(), "Naturals" | "Integers" | "Reals" | "Sequences" | "FiniteSets" | "Bags")
-                        } else {
-                            // a user constant: evaluated once anyway
-                            x.params.is_empty() && def_level(x) == 0
-                        }
-                    }
-                    Res::None => false,
-                }) && args.iter().all(|a| ok(a, bound))
-            }
-            E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
-                let sets = bounds.iter().all(|b| b.set.as_ref().map_or(false, |s| ok(s, bound)));
-                if let E::FnDef { recname: Some(rn), .. } = &n.e {
-                    bound.push(*rn);
-                }
-                for b in bounds {
-                    names(b, bound);
-                }
-                sets && ok(body, bound)
-            }
-            E::SetMap { e, bounds } => {
-                let sets = bounds.iter().all(|b| b.set.as_ref().map_or(false, |s| ok(s, bound)));
-                for b in bounds {
-                    names(b, bound);
-                }
-                sets && ok(e, bound)
-            }
-            E::Choose { bound: b, body } | E::SetFilter { bound: b, pred: body } => {
-                let set = b.set.as_ref().map_or(false, |s| ok(s, bound));
-                names(b, bound);
-                set && ok(body, bound)
-            }
-            E::Lambda { params, body } => {
-                bound.extend(params.iter().map(|p| p.name));
-                ok(body, bound)
-            }
-            E::Let { defs, body } => {
-                let mut all = true;
-                for d in defs.iter() {
-                    match d {
-                        LetDef::Inst(_) => all = false,
-                        LetDef::Def(d) => {
-                            bound.push(d.name); // recursive LET operators refer to themselves
-                            let m2 = bound.len();
-                            bound.extend(d.params.iter().map(|p| p.name));
-                            all = all && ok(&d.body, bound);
-                            bound.truncate(m2);
-                        }
-                    }
-                }
-                all && ok(body, bound)
-            }
-            _ => {
-                let mut all = true;
-                for_children(n, &mut |c| all = all && ok(c, bound));
-                all
-            }
-        };
-        bound.truncate(mark);
-        r
-    }
-    let r = d.params.is_empty() && level_of(&d.body) == 0 && ok(&d.body, &mut Vec::new());
+    let r = let_free(d, false).is_some();
     d.closed.set(r as i8);
     r
+}
+fn bound_names(b: &'static Bound, bound: &mut Vec<Name>) {
+    if let Some(ns) = &b.names {
+        bound.extend(ns.iter().copied());
+    }
+    if let Some(ns) = &b.tuple {
+        bound.extend(ns.iter().copied());
+    }
+}
+/// The walk of `let_free` and `closed`: is `n` fine? `bound` are the names bound inside what is asked
+/// about so far, `free` the names from outside met (None: there may be none).
+fn free_ok(n: N, bound: &mut Vec<Name>, free: &mut Option<Vec<Name>>) -> bool {
+    let mark = bound.len();
+    let r = match &n.e {
+        E::At | E::StepRef | E::AssumeProve(..) | E::TQuant { .. } => false,
+        E::App { name, args, r, .. } => {
+            (match r.get() {
+                Res::Local if bound.contains(name) => true,
+                // (an operator from outside, with arguments: not a value)
+                Res::Local => match free {
+                    Some(f) if args.is_empty() => {
+                        if !f.contains(name) {
+                            f.push(*name);
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                Res::Decl(dc) => !dc.is_var && dc.subst.get().is_none() && dc.arity == 0,
+                Res::Def(x) => {
+                    let x = x.resolved();
+                    if x.inst.is_some() {
+                        false
+                    } else if x.builtin.get().is_some() {
+                        // standard modules whose operators are pure functions of their arguments
+                        matches!(&*x.module.to_string(), "Naturals" | "Integers" | "Reals" | "Sequences" | "FiniteSets" | "Bags")
+                    } else {
+                        // a user constant: evaluated once anyway
+                        x.params.is_empty() && def_constant(x)
+                    }
+                }
+                Res::None => false,
+            }) && args.iter().all(|a| free_ok(a, bound, free))
+        }
+        E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
+            let sets = bounds.iter().all(|b| b.set.as_ref().map_or(false, |s| free_ok(s, bound, free)));
+            if let E::FnDef { recname: Some(rn), .. } = &n.e {
+                bound.push(*rn);
+            }
+            for b in bounds {
+                bound_names(b, bound);
+            }
+            sets && free_ok(body, bound, free)
+        }
+        E::SetMap { e, bounds } => {
+            let sets = bounds.iter().all(|b| b.set.as_ref().map_or(false, |s| free_ok(s, bound, free)));
+            for b in bounds {
+                bound_names(b, bound);
+            }
+            sets && free_ok(e, bound, free)
+        }
+        E::Choose { bound: b, body } | E::SetFilter { bound: b, pred: body } => {
+            let set = b.set.as_ref().map_or(false, |s| free_ok(s, bound, free));
+            bound_names(b, bound);
+            set && free_ok(body, bound, free)
+        }
+        E::Lambda { params, body } => {
+            bound.extend(params.iter().map(|p| p.name));
+            free_ok(body, bound, free)
+        }
+        E::Let { defs, body } => {
+            let mut all = true;
+            for d in defs.iter() {
+                match d {
+                    LetDef::Inst(_) => all = false,
+                    LetDef::Def(d) => {
+                        bound.push(d.name); // recursive LET operators refer to themselves
+                        let m2 = bound.len();
+                        bound.extend(d.params.iter().map(|p| p.name));
+                        all = all && free_ok(&d.body, bound, free);
+                        bound.truncate(m2);
+                    }
+                }
+            }
+            all && free_ok(body, bound, free)
+        }
+        _ => {
+            let mut all = true;
+            for_children(n, &mut |c| all = all && free_ok(c, bound, free));
+            all
+        }
+    };
+    bound.truncate(mark);
+    r
+}
+/// Is the expression `n` a closed constant, as `let_closed` asks of a LET definition: no state, no name
+/// bound around it and only operators without side effects? Its value is then the same wherever and
+/// whenever it is evaluated. (Kept on the node.)
+pub fn closed(n: N) -> bool {
+    let c = n.closed.get();
+    if c >= 0 {
+        return c >= 1;
+    }
+    let r = level_of(n) == 0 && free_ok(n, &mut Vec::new(), &mut None);
+    n.closed.set(r as i8);
+    r
+}
+/// As `let_closed`, except that with `free` a local identifier from outside the definition (a
+/// parameter, a bound variable, an outer LET definition) is allowed: the value of `d` is then a
+/// function of their values. Those names, each once, in the order they occur; None when `d` is not such
+/// a function (it reads the state, has parameters, or has an operator with an effect).
+pub fn let_free(d: &'static DefNode, free: bool) -> Option<Vec<Name>> {
+    let mut names = free.then(Vec::new);
+    let r = d.params.is_empty() && level_of(&d.body) == 0 && free_ok(&d.body, &mut Vec::new(), &mut names);
+    r.then(|| names.unwrap_or_default())
 }
 
 /// Can evaluating `n` yield a function constructor directly (through IF/CASE/LET/definitions)? TLC keeps such a

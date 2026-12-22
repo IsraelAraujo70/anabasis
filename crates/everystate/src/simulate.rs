@@ -1,6 +1,6 @@
-//! Random simulation: TLC's `-simulate` mode. Instead of enumerating every reachable state it generates
-//! random behaviours of bounded length and checks each of them, which is how models too large to
-//! enumerate are explored.
+//! Random simulation: TLC's `-simulate` and `-generate` modes. Instead of enumerating every reachable
+//! state they generate random behaviours of bounded length and check each of them, which is how models
+//! too large to enumerate are explored.
 //!
 //! One behaviour is generated the way TLC's `SimulationWorker` does it: pick an initial state at random;
 //! then repeatedly pick an action at random, compute all its successors, check every one of them
@@ -14,9 +14,16 @@
 //! makes it report deadlocks on models that exhaustive checking passes. Here a deadlock is a state
 //! without any successor, as in exhaustive checking; a behaviour that runs into the constraints just ends.
 //!
+//! `-generate` is TLC's generator (`Tool.PROBABILISTIC`), made for statistics over many behaviours: it
+//! does not compute all successors of the chosen action. The choices inside the action (a disjunct, a
+//! value for `\E`, an element for `x' \in S`) are tried in a random order (`Evaluator::gen`, eval.rs) and
+//! each successor is checked as it is made; the first one inside the constraints ends the step. So a
+//! step usually makes one state, and only the states made are checked.
+//!
 //! The random choices come from a small seeded generator (no operating-system randomness, so the
 //! WebAssembly build behaves the same): a run is reproduced by passing the seed it printed. The numbers
-//! differ from Java TLC's, whose generator is not reproduced.
+//! differ from Java TLC's, whose generator is not reproduced. The orders `-generate` tries things in
+//! are built as TLC builds them (`GenOrder` in eval.rs), since they decide what the statistics are.
 use crate::ast::{Res, E};
 use crate::checker::*;
 use crate::cli::{report, result_json_with, state_text, Reporter};
@@ -46,6 +53,10 @@ pub struct SimOptions {
     pub check_deadlock: bool,
     /// `file=PREFIX`: every behaviour is written to `PREFIX_0_<n>` as a TLA+ module.
     pub trace_file: Option<String>,
+    /// `-generate`: one successor of the chosen action is made, by random choices, instead of all.
+    pub generate: bool,
+    /// `-continue`: a violated invariant or action property, or a deadlock, ends the behaviour and not the run.
+    pub continuation: bool,
 }
 
 /// splitmix64: small, seedable and identical on every target.
@@ -108,9 +119,9 @@ pub trait SimEvents {
     fn init_computed(&mut self, _generated: u64) {}
     fn init_done(&mut self, _usable: u64) {}
     fn progress(&mut self, _stats: &SimStats) {}
+    /// `-continue`: a violation that the run goes on after.
+    fn violation(&mut self, _model: &Model, _out: SimOutcome) {}
 }
-pub struct NoSimEvents;
-impl SimEvents for NoSimEvents {}
 
 pub struct SimOutcome {
     pub result: CheckResult,
@@ -119,6 +130,21 @@ pub struct SimOutcome {
     pub summary: bool,
     /// ... and the closing progress line.
     pub final_progress: bool,
+    /// An evaluation failed while a behaviour was generated: TLC evaluates the postconditions after it
+    /// as after a violation, with the behaviour as `CounterExample`.
+    pub failed: bool,
+}
+
+impl SimOutcome {
+    /// The POSTCONDITIONs after a violation or an error that TLC's simulator evaluates them after: the
+    /// code and the message of the first that does not hold. Call it once the result has been reported.
+    pub fn postconditions(&self, model: &Model) -> Option<(u32, String)> {
+        if self.failed {
+            crate::liveness::postconditions_with(model, &self.result)
+        } else {
+            crate::liveness::postconditions_after(model, &self.result)
+        }
+    }
 }
 
 /// The label TLC's simulator prints for the first state of a trace: the initial predicate by name
@@ -184,7 +210,35 @@ impl<'a, 'o> Sim<'a, 'o> {
         // the behaviour that ends in the error counts towards the longest one
         stats.longest = stats.longest.max(result.trace.as_ref().map_or(0, |t| t.len().min(u32::MAX as usize) as u32));
         result.depth = stats.longest;
-        SimOutcome { result, stats, summary, final_progress }
+        SimOutcome { result, stats, summary, final_progress, failed: false }
+    }
+    /// The outcome for an exception of the next-state relation, a constraint or a deferred expression,
+    /// in the last state of `trace`. TLC reports the error of a module's operator (an EvalException) by
+    /// its class and with the statistics, any other without them, and evaluates the postconditions.
+    fn thrown(&self, e: &Fail, trace: &[TraceStep]) -> SimOutcome {
+        let own = matches!(e, Fail::Tla(t) if t.kind == "module" || t.kind == "assert");
+        let mut r = self.error(self.ck.describe_err(e, true), Some(self.compress(trace, None)));
+        if own {
+            r.exception = Some("tlc2.tool.EvalException");
+        }
+        // (an error TLC raises under an error code that is not a module's: Simulator.printBehavior)
+        if matches!(e, Fail::Tla(t) if t.kind == "count-coded") {
+            r.code = Some(2178);
+        }
+        // (an exception that is not TLC's own RuntimeException: its class, and the statistics)
+        let other = exception_of(e);
+        if other.is_some() {
+            r.exception = other;
+        }
+        let mut out = self.outcome(r, own || other.is_some(), true);
+        out.failed = true;
+        out
+    }
+    /// The outcome for an invariant or an action property that cannot be evaluated.
+    fn unevaluated(&self, r: CheckResult) -> SimOutcome {
+        let mut out = self.outcome(r, true, true);
+        out.failed = true;
+        out
     }
 
     /// The behaviour as TLC reports it: finite stuttering (a step that changes nothing) is left out.
@@ -202,37 +256,38 @@ impl<'a, 'o> Sim<'a, 'o> {
         out
     }
 
+    /// The error for a successor that an action leaves incompletely specified; the successor is kept
+    /// for the trace.
+    fn incomplete(&self, nxt: &StateRef, ai: usize) -> Box<Fail> {
+        let actions = &self.model.actions;
+        let missing = self.ck.missing(nxt);
+        *self.partial.borrow_mut() = Some(StateData::new(nxt.snapshot(self.nvars)));
+        let which = if actions.len() == 1 { "the next-state action".to_string() } else { format!("action {} of the next-state relation", actions[ai].name) };
+        Box::new(Fail::Check {
+            status: "incomplete",
+            message: format!(
+                "Successor state is not completely specified by {}. The following variable{} not defined: {}.",
+                which,
+                if missing.len() > 1 { "s are" } else { " is" },
+                missing.join(", ")
+            ),
+        })
+    }
+
     /// The successors of `s` by one action, in enumeration order.
     /// `defers`: for a successor that `TLCDefer` was evaluated for, its index in `out` and the expression.
     fn action_successors(&self, s: &StateRef, ai: usize, out: &mut Vec<StateRef>, defers: &mut Vec<(usize, Value)>) -> R<()> {
         let ev = self.ev;
         let n = self.nvars;
-        let actions = &self.model.actions;
-        let a = &actions[ai];
+        let a = &self.model.actions[ai];
         let nxt = StateData::blank(n);
         let nxt = &nxt;
         ev.set_state(s, Some(nxt));
-        ev.init_mode.set(false);
-        ev.prime_depth.set(0);
-        ev.call_depth.set(0);
-        ev.n_assigned.set(0);
+        ev.reset_top();
         ev.deferred.take();
         ev.enumerate(a.e, &a.ctx, &mut || {
-            for k in 0..n {
-                if nxt.is_undef(k) {
-                    let missing = self.ck.missing(nxt);
-                    *self.partial.borrow_mut() = Some(StateData::new(nxt.snapshot(n)));
-                    let which = if actions.len() == 1 { "the next-state action".to_string() } else { format!("action {} of the next-state relation", a.name) };
-                    return Err(Box::new(Fail::Check {
-                        status: "incomplete",
-                        message: format!(
-                            "Successor state is not completely specified by {}. The following variable{} not defined: {}.",
-                            which,
-                            if missing.len() > 1 { "s are" } else { " is" },
-                            missing.join(", ")
-                        ),
-                    }));
-                }
+            if (0..n).any(|k| nxt.is_undef(k)) {
+                return Err(self.incomplete(nxt, ai));
             }
             out.push(StateData::new(nxt.snapshot(n)));
             // (the next successor of the same enumeration has none unless TLCDefer is evaluated again)
@@ -241,6 +296,169 @@ impl<'a, 'o> Sim<'a, 'o> {
             }
             Ok(())
         })
+    }
+
+    /// The result for an error of the next-state relation at the last state of `trace`.
+    fn next_failed(&self, e: Box<Fail>, trace: &[TraceStep], ai: usize) -> SimOutcome {
+        match *e {
+            // TLC's generator has no CASE: the exception of its worker, which is reported with the statistics
+            Fail::Check { status: "generate-case", ref message } => {
+                let mut r = self.error(
+                    format!(
+                        "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.UnsupportedOperationException\n: {}",
+                        message
+                    ),
+                    Some(self.compress(trace, None)),
+                );
+                r.code = Some(1000);
+                self.outcome(r, true, true)
+            }
+            Fail::Check { status, message } => {
+                let mut r = self.result(status);
+                r.message = Some(message);
+                let partial = self.partial.borrow_mut().take();
+                r.trace = Some(self.compress(trace, partial.as_ref().map(|p| (p, ai))));
+                self.outcome(r, true, true)
+            }
+            ref other => self.thrown(other, trace),
+        }
+    }
+
+    /// Checks `t`, a successor of `s` (the last state of `trace`) by action `ai`, as TLC does for every
+    /// successor it generates: invariants, action properties, then the constraints. `None`: outside the
+    /// constraints; else the expression deferred (`TLCDefer`) for it, by the action (`from_action`) or by
+    /// one of the predicates, and whether by a predicate on the successor alone.
+    fn check_successor(&mut self, trace: &[TraceStep], s: &StateRef, t: &StateRef, ai: usize, from_action: Option<Value>) -> Result<Option<Option<(Value, bool)>>, SimOutcome> {
+        let m = self.model;
+        let ev = self.ev;
+        let lvl = trace.len() as i64;
+        let mut defer: Option<(Value, bool)> = from_action.map(|d| (d, false));
+        let deferred_by = |on_state: bool, defer: &mut Option<(Value, bool)>| {
+            if let Some(d) = ev.deferred.take() {
+                *defer = Some((d, on_state));
+            }
+        };
+        self.stats.generated += 1;
+        ev.stats.generated.set(self.stats.generated as i64);
+        let with = |sim: &Sim| Some(sim.compress(trace, Some((t, ai))));
+        ev.stats.level.set(lvl + 1);
+        for inv in &m.invariants {
+            match self.ck.eval_pred(inv, t, None) {
+                Err(e) => {
+                    let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.ck.describe_err(&e, false)), with(self));
+                    r.code = Some(2111);
+                    return Err(self.unevaluated(r));
+                }
+                Ok(false) => {
+                    let mut r = self.result("invariant");
+                    r.name = Some(inv.name.clone());
+                    r.trace = with(self);
+                    return Err(self.outcome(r, true, true));
+                }
+                Ok(true) => {}
+            }
+        }
+        deferred_by(true, &mut defer);
+        ev.stats.level.set(lvl);
+        for p in &m.implied_actions {
+            match self.ck.eval_pred(p, s, Some(t)) {
+                Err(e) => {
+                    let mut r = self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.ck.describe_err(&e, false)), with(self));
+                    r.code = Some(2113);
+                    r.exit = Some(13);
+                    return Err(self.unevaluated(r));
+                }
+                Ok(false) => {
+                    let mut r = self.result("action-property");
+                    r.name = Some(p.name.clone());
+                    r.trace = with(self);
+                    return Err(self.outcome(r, true, true));
+                }
+                Ok(true) => {}
+            }
+        }
+        deferred_by(false, &mut defer);
+        let admissible: R<bool> = (|| {
+            ev.stats.level.set(lvl + 1);
+            for c in &m.constraints {
+                if !self.ck.eval_pred(c, t, None)? {
+                    return Ok(false);
+                }
+            }
+            deferred_by(true, &mut defer);
+            ev.stats.level.set(lvl);
+            for c in &m.action_constraints {
+                if !self.ck.eval_pred(c, s, Some(t))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })();
+        deferred_by(false, &mut defer);
+        match admissible {
+            // (TLC's worker has not taken the step yet: the behaviour ends in the state it is in)
+            Err(e) => Err(self.thrown(&e, trace)),
+            Ok(true) => Ok(Some(defer)),
+            Ok(false) => Ok(None),
+        }
+    }
+
+    /// `-generate`: successors of `s` (the last state of `trace`) by one action, made by random choices
+    /// (`Evaluator::gen`) and checked as they come, until one is inside the constraints; that one is
+    /// put in `keep`. Returns whether the action has a successor at all.
+    fn generate_successor(&mut self, trace: &[TraceStep], s: &StateRef, ai: usize, keep: &mut Vec<StateRef>, kept_defer: &mut Vec<Option<(Value, bool)>>) -> Result<bool, SimOutcome> {
+        let ev = self.ev;
+        let n = self.nvars;
+        let a = &self.model.actions[ai];
+        let lvl = trace.len() as i64;
+        let nxt = StateData::blank(n);
+        let nxt = &nxt;
+        ev.set_state(s, Some(nxt));
+        ev.reset_top();
+        ev.deferred.take();
+        ev.gen.set(true);
+        ev.gen_found.set(false);
+        let mut any = false;
+        let mut failed: Option<SimOutcome> = None;
+        let r = ev.enumerate(a.e, &a.ctx, &mut || {
+            if (0..n).any(|k| nxt.is_undef(k)) {
+                return Err(self.incomplete(nxt, ai));
+            }
+            let t = StateData::new(nxt.snapshot(n));
+            any = true;
+            let from_action = ev.deferred.take();
+            // the predicates are evaluated in other states; the enumeration then goes on in this one
+            let at = (ev.n_assigned.get(), ev.prime_depth.get(), ev.call_depth.get());
+            ev.gen.set(false);
+            let checked = self.check_successor(trace, s, &t, ai, from_action);
+            ev.gen.set(true);
+            ev.set_state(s, Some(nxt));
+            ev.init_mode.set(false);
+            ev.n_assigned.set(at.0);
+            ev.prime_depth.set(at.1);
+            ev.call_depth.set(at.2);
+            ev.stats.level.set(lvl);
+            match checked {
+                Err(out) => {
+                    failed = Some(out);
+                    return Err(Box::new(Fail::Found));
+                }
+                Ok(Some(defer)) => {
+                    keep.push(t);
+                    kept_defer.push(defer);
+                    ev.gen_found.set(true);
+                }
+                Ok(None) => {}
+            }
+            Ok(())
+        });
+        ev.gen.set(false);
+        self.stats.generated += ev.extra_generated.replace(0);
+        match (failed, r) {
+            (Some(out), _) => Err(out),
+            (None, Err(e)) => Err(self.next_failed(e, trace, ai)),
+            (None, Ok(())) => Ok(any),
+        }
     }
 
     /// One step from the last state of `trace`: the chosen successor and its action, `None` when no
@@ -262,6 +480,10 @@ impl<'a, 'o> Sim<'a, 'o> {
             }
             pi = (pi + 1) % PRIMES.len();
         }
+        if self.opts.generate {
+            // the generator's random orders are TLC's, whose strides are larger primes (`Evaluator::gen_prime`)
+            stride = ev.gen_prime();
+        }
         let mut has_successor = false;
         for _ in 0..n {
             succs.clear();
@@ -272,93 +494,22 @@ impl<'a, 'o> Sim<'a, 'o> {
             let mut kept_defer: Vec<Option<(Value, bool)>> = vec![];
             ev.stats.level.set(lvl);
             self.partial.borrow_mut().take();
-            if let Err(e) = self.action_successors(&s, index, succs, &mut defers) {
+            if self.opts.generate {
+                has_successor |= self.generate_successor(trace, &s, index, keep, &mut kept_defer)?;
+            } else {
+                if let Err(e) = self.action_successors(&s, index, succs, &mut defers) {
+                    self.stats.generated += ev.extra_generated.replace(0);
+                    return Err(self.next_failed(e, trace, index));
+                }
                 self.stats.generated += ev.extra_generated.replace(0);
-                return Err(match *e {
-                    Fail::Check { status, message } => {
-                        let mut r = self.result(status);
-                        r.message = Some(message);
-                        let partial = self.partial.borrow_mut().take();
-                        r.trace = Some(self.compress(trace, partial.as_ref().map(|p| (p, index))));
-                        self.outcome(r, true, true)
-                    }
-                    // TLC reports an exception thrown by the next-state relation without the statistics
-                    ref other => self.outcome(self.error(self.ck.describe_err(other, true), Some(self.compress(trace, None))), false, true),
-                });
-            }
-            self.stats.generated += ev.extra_generated.replace(0);
-            has_successor |= !succs.is_empty();
-            ev.deferred.take();
-            for (ti, t) in succs.iter().enumerate() {
-                let mut defer: Option<(Value, bool)> = defers.iter().find(|d| d.0 == ti).map(|d| (d.1.clone(), false));
-                let deferred_by = |on_state: bool, defer: &mut Option<(Value, bool)>| {
-                    if let Some(d) = ev.deferred.take() {
-                        *defer = Some((d, on_state));
-                    }
-                };
-                self.stats.generated += 1;
-                ev.stats.generated.set(self.stats.generated as i64);
-                let with = |sim: &Sim| Some(sim.compress(trace, Some((t, index))));
-                ev.stats.level.set(lvl + 1);
-                for inv in &m.invariants {
-                    match self.ck.eval_pred(inv, t, None) {
-                        Err(e) => {
-                            let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.ck.describe_err(&e, false)), with(self));
-                            r.code = Some(2111);
-                            return Err(self.outcome(r, true, true));
-                        }
-                        Ok(false) => {
-                            let mut r = self.result("invariant");
-                            r.name = Some(inv.name.clone());
-                            r.trace = with(self);
-                            return Err(self.outcome(r, true, true));
-                        }
-                        Ok(true) => {}
-                    }
-                }
-                deferred_by(true, &mut defer);
-                ev.stats.level.set(lvl);
-                for p in &m.implied_actions {
-                    match self.ck.eval_pred(p, &s, Some(t)) {
-                        Err(e) => {
-                            let mut r = self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.ck.describe_err(&e, false)), with(self));
-                            r.code = Some(2113);
-                            return Err(self.outcome(r, true, true));
-                        }
-                        Ok(false) => {
-                            let mut r = self.result("action-property");
-                            r.name = Some(p.name.clone());
-                            r.trace = with(self);
-                            return Err(self.outcome(r, true, true));
-                        }
-                        Ok(true) => {}
-                    }
-                }
-                deferred_by(false, &mut defer);
-                let admissible: R<bool> = (|| {
-                    ev.stats.level.set(lvl + 1);
-                    for c in &m.constraints {
-                        if !self.ck.eval_pred(c, t, None)? {
-                            return Ok(false);
-                        }
-                    }
-                    deferred_by(true, &mut defer);
-                    ev.stats.level.set(lvl);
-                    for c in &m.action_constraints {
-                        if !self.ck.eval_pred(c, &s, Some(t))? {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })();
-                deferred_by(false, &mut defer);
-                match admissible {
-                    Err(e) => return Err(self.outcome(self.error(self.ck.describe_err(&e, true), with(self)), false, true)),
-                    Ok(true) => {
+                has_successor |= !succs.is_empty();
+                ev.deferred.take();
+                for (ti, t) in succs.iter().enumerate() {
+                    let from_action = defers.iter().find(|d| d.0 == ti).map(|d| d.1.clone());
+                    if let Some(defer) = self.check_successor(trace, &s, t, index, from_action)? {
                         keep.push(t.clone());
                         kept_defer.push(defer);
                     }
-                    Ok(false) => {}
                 }
             }
             if !keep.is_empty() {
@@ -371,10 +522,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                         ev.set_state(&s, Some(&t));
                     }
                     ev.stats.level.set(if on_state { lvl + 1 } else { lvl });
-                    ev.init_mode.set(false);
-                    ev.prime_depth.set(0);
-                    ev.call_depth.set(0);
-                    ev.n_assigned.set(0);
+                    ev.reset_top();
                     if let Err(e) = ev.unthunk(&d) {
                         return Err(self.outcome(self.error(self.ck.describe_err(&e, true), Some(self.compress(trace, Some((&t, index))))), false, true));
                     }
@@ -398,9 +546,10 @@ impl<'a, 'o> Sim<'a, 'o> {
         let tr = self.compress(trace, None);
         let n = self.nvars;
         self.ck.states.clear();
-        self.ck.succ.clear();
-        self.ck.succ_act.clear();
+        self.ck.steps.clear();
         self.ck.inits.clear();
+        // the steps of each state of the behaviour, with their actions
+        let mut succ: Vec<Vec<(u32, u32)>> = vec![];
         let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut ids: Vec<u32> = Vec::with_capacity(tr.len());
         for t in &tr {
@@ -421,8 +570,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                 None => {
                     let i = self.ck.states.len() as u32;
                     self.ck.states.push(t.state.clone());
-                    self.ck.succ.push(vec![]);
-                    self.ck.succ_act.push(vec![]);
+                    succ.push(vec![]);
                     bucket.push(i);
                     i
                 }
@@ -432,9 +580,14 @@ impl<'a, 'o> Sim<'a, 'o> {
         self.ck.inits.push(ids[0]);
         for i in 1..tr.len() {
             let (a, b) = (ids[i - 1] as usize, ids[i]);
-            if !self.ck.succ[a].contains(&b) {
-                self.ck.succ[a].push(b);
-                self.ck.succ_act[a].push(tr[i].action.unwrap_or(0) as u32);
+            if !succ[a].iter().any(|e| e.0 == b) {
+                succ[a].push((b, tr[i].action.unwrap_or(0) as u32));
+            }
+        }
+        for (a, steps) in succ.iter().enumerate() {
+            self.ck.steps.begin(a);
+            for &(b, act) in steps {
+                self.ck.steps.push(b, act);
             }
         }
         let live = self.live.as_mut().unwrap();
@@ -494,6 +647,7 @@ impl<'a, 'o> Sim<'a, 'o> {
         }
         out += "=================================================\n";
         let host = self.ev.host.borrow().clone();
+        host.make_parent(&file);
         host.write_file(&file, out.as_bytes())
     }
 }
@@ -501,11 +655,11 @@ impl<'a, 'o> Sim<'a, 'o> {
 /// Generates random behaviours of `model` and checks them.
 pub fn simulate(model: &Model, opts: &SimOptions, events: &mut dyn SimEvents) -> SimOutcome {
     let ev = model.ev;
-    let ck = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: true, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
+    let ck = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: true, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: false });
     let mut rng = Rng::new(opts.seed, opts.aril);
     // RandomElement and the Randomization module follow the seed too
     ev.rng.set(rng.next() | 1);
-    ev.stats.sim.set(Some((opts.depth.map_or(-1, |d| d as i64), opts.num.map_or(-1, |n| n.min(i64::MAX as u64) as i64), opts.seed, opts.aril)));
+    ev.stats.sim.set(Some((opts.depth.map_or(-1, |d| d as i64), opts.num.map_or(-1, |n| n.min(i64::MAX as u64) as i64), opts.seed, opts.aril, opts.generate)));
     ev.stats.traces.set(0);
     let mut sim = Sim { model, ck, ev, opts, rng, stats: SimStats::default(), nvars: model.vars.len(), partial: RefCell::new(None), live: None };
     let mut out = run(&mut sim, events);
@@ -533,11 +687,6 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
     if let Some(r) = sim.ck.check_assumptions() {
         return sim.outcome(sim.fix(r), false, false);
     }
-    if model.inits.is_empty() {
-        // a specification without behaviours: only the assumptions are checked
-        return sim.outcome(sim.result("ok"), true, false);
-    }
-
     // ---- initial states ----
     let inits = match sim.ck.init_states() {
         Ok(v) => v,
@@ -605,11 +754,6 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
         return sim.outcome(r, false, false);
     }
     events.init_done(start.len() as u64);
-    if model.actions.is_empty() {
-        let mut r = sim.error("No next state actions defined to generate successor states from.".into(), None);
-        r.code = Some(2115);
-        return sim.outcome(r, false, false);
-    }
 
     // ---- behaviours ----
     let first = init_label(model);
@@ -617,7 +761,7 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
     let mut trace: Vec<TraceStep> = vec![];
     let (mut succs, mut keep): (Vec<StateRef>, Vec<StateRef>) = (vec![], vec![]);
     let limit = opts.num.map(|n| n.max(1));
-    while limit.map_or(true, |n| sim.stats.traces < n) && !ev.stats.stop_requested.get() {
+    'behaviours: while limit.map_or(true, |n| sim.stats.traces < n) && !ev.stats.stop_requested.get() {
         sim.stats.traces += 1;
         ev.stats.traces.set(sim.stats.traces as i64);
         trace.clear();
@@ -626,6 +770,12 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
         while opts.depth.map_or(true, |d| steps < d) && !ev.stats.stop_requested.get() {
             steps = steps.saturating_add(1);
             match sim.step(&trace, &mut succs, &mut keep) {
+                Err(out) if opts.continuation && matches!(out.result.status, "invariant" | "action-property" | "deadlock") => {
+                    // (as in TLC, no temporal property is checked on this behaviour and it is not written)
+                    sim.stats.longest = out.stats.longest;
+                    events.violation(model, out);
+                    continue 'behaviours;
+                }
                 Err(out) => return out,
                 Ok(None) => break,
                 Ok(Some((t, a))) => trace.push(TraceStep { state: t, action: Some(a), id: trace.len() as i64 }),
@@ -670,6 +820,7 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
 #[derive(Default)]
 pub struct SimArgs {
     on: bool,
+    generate: bool,
     num: Option<u64>,
     file: Option<String>,
     depth: Option<i64>,
@@ -681,11 +832,9 @@ impl SimArgs {
     /// `*i` on the last argument it consumed. Errors are worded as TLC words them.
     pub fn parse(&mut self, argv: &[String], i: &mut usize) -> Result<(), String> {
         let flag = argv[*i].as_str();
-        if flag == "-generate" {
-            return Err("Error: -generate (TLC's probabilistic generation mode) is not supported by everystate; use -simulate.".into());
-        }
-        if flag == "-simulate" {
+        if flag == "-simulate" || flag == "-generate" {
             self.on = true;
+            self.generate |= flag == "-generate";
             if let Some(a) = argv.get(*i + 1) {
                 if a.contains("stats=") || a.contains("file=") || a.contains("num=") || a.contains("sched") {
                     *i += 1;
@@ -720,9 +869,9 @@ impl SimArgs {
         }
     }
 
-    /// The options of the run, or `None` without `-simulate`. A run without `num=` goes on until it
+    /// The options of the run, or `None` without `-simulate` or `-generate`. A run without `num=` goes on until it
     /// finds an error, as in TLC, except with `-json`, whose single result needs the run to end.
-    pub fn options(&self, json: bool, now_ms: f64) -> Option<SimOptions> {
+    pub fn options(&self, json: bool, continuation: bool, now_ms: f64) -> Option<SimOptions> {
         if !self.on {
             return None;
         }
@@ -737,13 +886,27 @@ impl SimArgs {
             aril: self.aril.unwrap_or(0),
             check_deadlock: true,
             trace_file: self.file.clone(),
+            generate: self.generate,
+            continuation,
         })
     }
 }
 
 struct CliSim<'r> {
     rep: &'r Reporter,
+    opts: &'r SimOptions,
     json: bool,
+    t0: f64,
+    /// `-json -continue`: the first violation
+    violation: Option<CheckResult>,
+}
+impl CliSim<'_> {
+    fn summary(&self, st: &SimStats) {
+        if self.rep.tool {
+            progress_line(self.rep, st);
+        }
+        self.rep.msg(2210, 0, &format!("The number of states generated: {}\nSimulation using seed {} and aril {}", st.generated, self.opts.seed, self.opts.aril));
+    }
 }
 fn progress_line(rep: &Reporter, st: &SimStats) {
     if rep.tool {
@@ -778,18 +941,34 @@ impl SimEvents for CliSim<'_> {
             progress_line(self.rep, stats);
         }
     }
+    fn violation(&mut self, model: &Model, out: SimOutcome) {
+        if self.json {
+            self.violation.get_or_insert(out.result);
+        } else {
+            report(self.rep, model, &out.result, self.t0);
+            self.summary(&out.stats);
+        }
+    }
 }
 
 /// The `-json` result of a simulation: the fields of a model-checking result, with `mode`, the number
 /// of behaviours and the seed added. `distinct` and `queue` do not apply and are -1 (as in TLC's
 /// `-tool` progress lines); `depth` is the number of states of the longest behaviour.
 pub fn sim_json(model: &Model, out: &SimOutcome, opts: &SimOptions, extended: bool) -> String {
-    let st = &out.stats;
-    let counts = format!(
-        ",\"mode\":\"simulate\",\"generated\":{},\"distinct\":-1,\"queue\":-1,\"depth\":{},\"traces\":{},\"seed\":{},\"aril\":{}",
-        st.generated, st.longest, st.traces, opts.seed, opts.aril
-    );
-    result_json_with(model, &out.result, extended, &counts)
+    result_json_with(model, &out.result, extended, &counts_json(&out.stats, opts))
+}
+
+/// The members a simulation has in place of the state counts of a search.
+pub(crate) fn counts_json(st: &SimStats, opts: &SimOptions) -> String {
+    format!(
+        ",\"mode\":\"{}\",\"generated\":{},\"distinct\":-1,\"queue\":-1,\"depth\":{},\"traces\":{},\"seed\":{},\"aril\":{}",
+        if opts.generate { "generate" } else { "simulate" },
+        st.generated,
+        st.longest,
+        st.traces,
+        opts.seed,
+        opts.aril
+    )
 }
 
 /// Runs a simulation for the command line and prints TLC's output; returns the exit status.
@@ -797,19 +976,19 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
     let mut opts = opts.clone();
     opts.check_deadlock = deadlock && model.check_deadlock;
     *rep.init_label.borrow_mut() = Some(init_label(model));
-    let out = simulate(model, &opts, &mut CliSim { rep, json });
+    let mut events = CliSim { rep, opts: &opts, json, t0, violation: None };
+    let mut out = simulate(model, &opts, &mut events);
+    crate::memlimit::lift();
+    if json {
+        // (a postcondition after a violation is evaluated for what it does; the result is the violation)
+        out.postconditions(model);
+        out.result = crate::cli::or_violation(out.result, events.violation);
+        rep.json(&sim_json(model, &out, &opts, false));
+        return crate::cli::exit_of(&out.result);
+    }
     let res = &out.result;
     let code = crate::cli::exit_of(res);
-    if json {
-        rep.host.print(&format!("{}\n", sim_json(model, &out, &opts, false)));
-        return code;
-    }
-    let summary = || {
-        if rep.tool {
-            progress_line(rep, &out.stats);
-        }
-        rep.msg(2210, 0, &format!("The number of states generated: {}\nSimulation using seed {} and aril {}", out.stats.generated, opts.seed, opts.aril));
-    };
+    let summary = || events.summary(&out.stats);
     if res.status == "ok" {
         if out.final_progress {
             progress_line(rep, &out.stats);
@@ -820,6 +999,10 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
     report(rep, model, res, t0);
     if out.summary {
         summary();
+    }
+    // (TLC's simulator evaluates the postconditions after a violation here, after its statistics)
+    if let Some((code, m)) = out.postconditions(model) {
+        rep.msg(code, 1, &m);
     }
     if out.final_progress {
         progress_line(rep, &out.stats);

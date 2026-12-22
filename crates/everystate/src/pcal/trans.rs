@@ -277,7 +277,7 @@ pub fn parse_and_process_arguments(ctx: &mut Ctx, args: &[String]) -> i32 {
                 let which = if name.starts_with("my") { "-myspec" } else { "-spec" };
                 return command_line_error(ctx, &format!("Specification name must follow `{}' option", which));
             }
-            ctx.spec_file = args[next_arg].clone();
+            // (the name is skipped: translate_algorithm refuses these options)
         } else if not_in_file && option == "-debug" {
             ctx.debug = true;
         } else if not_in_file && option == "-unixEOL" {
@@ -908,6 +908,7 @@ pub fn check_translations(host: &HostRef, files: &[String], root: &str) -> Trans
 // ---- entry points ----
 /// Translates the text of a module.  `options` are command-line options without the file name.
 /// Returns the new text (None on failure) and the messages of the translator.
+#[cfg(target_arch = "wasm32")]
 pub fn translate_text(source: &str, options: &[String]) -> (Option<String>, Vec<String>) {
     let mut ctx = Ctx::new();
     let mut args: Vec<String> = options.to_vec();
@@ -1022,7 +1023,7 @@ fn run_inner(ctx: &mut Ctx, args: &[String], host: &HostRef) -> i32 {
         }
         None => cfg.insert(0, CFG_FILE_DELIMITER.to_string()),
     }
-    if ctx.tlc_translation() || ctx.has_default_initialization {
+    if ctx.has_default_initialization {
         cfg.insert(0, "CONSTANT defaultInitValue = defaultInitValue".to_string());
     }
     if ctx.check_termination {
