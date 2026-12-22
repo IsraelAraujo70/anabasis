@@ -3963,7 +3963,8 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
     // search found a counterexample: TLC evaluates the temporal formulas when it has expanded a state,
     // so it stops at an error in them before, in a state expanded earlier (or in this one, for a check
     // during the search).
-    if result.status != "ok" && lncheck != LnCheck::Off && checker.live_ended != Some(usize::MAX) {
+    // anabasis: a run stopped by its host has nothing to report.
+    if result.status != "ok" && result.status != "cancelled" && lncheck != LnCheck::Off && checker.live_ended != Some(usize::MAX) {
         if let Some(p) = prepared.as_mut() {
             let mut bits = checker.bits.take();
             // (one state is being expanded: the search on kept states has begun its steps)

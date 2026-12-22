@@ -746,3 +746,38 @@ actions:
         report.skipped[0].reason
     );
 }
+
+/// To the checker `Next` is one action here; it still knows which operator took
+/// the step, and with which arguments.
+#[test]
+fn a_step_inside_a_bulleted_next_keeps_its_name_and_params() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Held.tla"),
+        "---- MODULE Held ----\nEXTENDS Naturals\nVARIABLE n\nInit == n = 0\nAdd(i) == n' = n + i\nNext == /\\ \\E i \\in {1, 2} : Add(i)\nSpec == Init /\\ [][Next]_n\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Held.cfg"), "SPECIFICATION Spec\n").unwrap();
+    let spec: crate::spec::FormalSpec = serde_yaml::from_str("spec: Held.tla").unwrap();
+    let roots = [dir.path().to_path_buf()];
+    let steps = std::thread::spawn(move || {
+        everystate::arena::run(|| {
+            let loaded = crate::formal::load_model(&spec, &FormalDefaults::default(), &roots)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let step = |act| {
+                let t = super::trace::transition_from_action(act, BTreeMap::new(), BTreeMap::new());
+                (t.action, t.action_label.unwrap(), t.params)
+            };
+            loaded.model.actions.iter().map(step).collect::<Vec<_>>()
+        })
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        steps,
+        [
+            ("Add".to_string(), "Add(1)".to_string(), vec![json!(1)]),
+            ("Add".to_string(), "Add(2)".to_string(), vec![json!(2)]),
+        ]
+    );
+}

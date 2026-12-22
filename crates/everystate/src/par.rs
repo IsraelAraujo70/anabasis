@@ -1857,11 +1857,12 @@ impl Drop for Engine {
 }
 
 /// anabasis: a limit of states (`Host::state_limit`) also bounds what the workers find in one level,
-/// which can hold many times the states before it. The candidates a worker reports are new states, all
-/// different from each other (`local` in `worker_main`), so once one worker has more of them than the
-/// limit leaves room for, the level passes the limit, unless the search ends before with a violation.
-/// The workers then finish the chunks they have and start no other, and the one-worker search goes on
-/// from there: it is what passes the limit or finds the violation, at the same state as without workers.
+/// which can hold many times the states before it. The candidates one worker reports are new states,
+/// nearly all different from each other (`local` in `worker_main`, `Firsts`), so once it has more of
+/// them than the limit leaves room for, the level is about to pass the limit. The workers then finish
+/// the chunks they have and start no other, and the one-worker search goes on from there: it is what
+/// passes the limit, finds a violation before it or finishes the level, at the same state as without
+/// workers.
 struct Overrun {
     room: Option<usize>,
     found: Vec<usize>,
@@ -2750,6 +2751,12 @@ impl Par {
         if !complete {
             match event {
                 Some(Event::Fallback(why)) => self.strike(ck, events, &why),
+                // anabasis: the workers stopped for the limit of states (`Overrun`). The sequential search
+                // passes it, or finishes the level, and they have the next one.
+                None => {
+                    self.next = None;
+                    self.hand_over(ck);
+                }
                 _ => {
                     // the sequential search re-expands state `head` and reports what the worker met
                     self.off = true;

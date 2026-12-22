@@ -773,14 +773,9 @@ pub(crate) fn transition_from_action(
         params.push(json_val.clone());
         named_params.insert(param_name.clone(), json_val);
     }
-    let action_label = if act.params.is_empty() {
-        Some(act.part_name().to_string())
-    } else {
-        Some(format!("{}{}", act.part_name(), act.part_params()))
-    };
     TraceTransition {
         action: act.part_name().to_string(),
-        action_label,
+        action_label: Some(format!("{}{}", act.part_name(), act.part_params())),
         params,
         named_params,
         prev_state,

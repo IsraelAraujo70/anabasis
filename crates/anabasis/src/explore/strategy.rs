@@ -607,11 +607,7 @@ fn enumerate_mapped_enabled(
         }
         let succ_hash =
             hash_state(&succ_state, nvars).map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
-        let action_label = if act.params.is_empty() {
-            act.part_name().to_string()
-        } else {
-            format!("{}{}", act.part_name(), act.part_params())
-        };
+        let action_label = format!("{}{}", act.part_name(), act.part_params());
         out.push(EnabledTransition {
             act_idx,
             action_name: act.part_name().to_string(),
