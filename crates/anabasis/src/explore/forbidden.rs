@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use crate::json_match;
 use crate::spec::{HttpRequest, Step};
 use crate::synthesize::{
-    ActionTemplate, TraceTransition, expand_transition_steps, transition_from_action,
+    ActionTemplate, TraceTransition, expand_transition_steps, state_to_json_map,
+    transition_from_action,
 };
 
 use super::driver::{CandidateEvent, SplitMix64};
@@ -146,6 +147,8 @@ impl<'a> ForbiddenCalls<'a> {
     fn may_try(&self, action: &Action) -> bool {
         self.templates.get(&action.name).is_some_and(|tpl| {
             tpl.try_forbidden
+                // With no status for a refusal, no answer would be right.
+                && tpl.refused.as_ref().is_none_or(|list| !list.is_empty())
                 && tpl.steps.len() == 1
                 && tpl.steps[0].get("type").and_then(|t| t.as_str()) == Some("http")
         })
@@ -160,21 +163,27 @@ impl<'a> ForbiddenCalls<'a> {
             .map_err(|e| anyhow!("{}", self.ck.describe_err(&e, true)))?;
         let mut calls = HashSet::new();
         let mut requests = Vec::new();
-        for act_idx in acts {
+        for (succ, act_idx) in succs.iter().zip(acts) {
             let action = &self.model.actions[act_idx as usize];
-            if calls.insert(call_label(action))
-                && let Some(steps) = self.render(at, action)
-            {
+            calls.insert(call_label(action));
+            // As the walk would send it, and as a forbidden call, which has no next state.
+            for next in [&state_to_json_map(self.model, succ), at.json] {
+                let steps = self.render(at, action, next).unwrap_or_default();
                 requests.extend(steps.iter().filter_map(http_request));
             }
         }
         Ok(Allowed { calls, requests })
     }
 
-    /// The steps of `action` rendered at `at`, where the action has no next state to refer to.
-    fn render(&self, at: &Position<'_>, action: &Action) -> Option<Vec<Step>> {
+    /// The steps of `action`, taken from `at` to the state `next`.
+    fn render(
+        &self,
+        at: &Position<'_>,
+        action: &Action,
+        next: &BTreeMap<String, Value>,
+    ) -> Option<Vec<Step>> {
         let tpl = self.templates.get(&action.name)?;
-        let transition = transition_from_action(action, at.json.clone(), at.json.clone());
+        let transition = transition_from_action(action, at.json.clone(), next.clone());
         expand_transition_steps(0, &transition, tpl).ok()
     }
 
@@ -187,7 +196,7 @@ impl<'a> ForbiddenCalls<'a> {
         allowed: &Allowed,
     ) -> Result<Option<CandidateEvent>> {
         let action = &self.model.actions[act_idx];
-        let steps = self.render(at, action);
+        let steps = self.render(at, action, at.json);
         let Some(request) = steps
             .as_deref()
             .and_then(<[Step]>::first)

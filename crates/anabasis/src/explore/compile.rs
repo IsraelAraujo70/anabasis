@@ -234,7 +234,10 @@ fn unchanged_state(
     }
     if let Some(defaults) = formal.and_then(|f| f.observe_defaults.as_ref())
         && !(defaults.probes.iter().all(|p| usable.contains(p.as_str()))
-            && defaults.state.values().all(|v| from_probes(v, &usable)))
+            && defaults
+                .state
+                .values()
+                .all(|v| from_probes(v, &usable, saved)))
     {
         return Ok(None);
     }
@@ -246,7 +249,7 @@ fn unchanged_state(
     let mut kept: Vec<ObserveSpec> = Vec::new();
     for mut obs in initial.into_iter().chain(http.observe.clone()) {
         obs.probes.retain(|p| usable.contains(p.as_str()));
-        obs.state.retain(|_, v| from_probes(v, &usable));
+        obs.state.retain(|_, v| from_probes(v, &usable, saved));
         kept.push(obs);
     }
     let merged = merge_observations(kept.iter()).unwrap_or_default();
@@ -257,20 +260,23 @@ fn unchanged_state(
     }))
 }
 
-/// Whether every value of a state projection is read by one of `probes`.
-fn from_probes(expr: &Value, probes: &BTreeSet<&str>) -> bool {
+/// Whether every value of a state projection is read by one of `probes`, with variables in `saved`.
+fn from_probes(expr: &Value, probes: &BTreeSet<&str>, saved: &BTreeSet<String>) -> bool {
     let Value::Object(map) = expr else {
         return false;
     };
+    if !placeholders(&expr.to_string()).is_subset(saved) {
+        return false;
+    }
     if is_projection_descriptor(map) {
         let from = map.get("from").and_then(Value::as_str).unwrap_or_default();
         let probe = from
             .strip_prefix("probe.")
-            .map(|rest| rest.split('.').next().unwrap_or(rest));
-        return probe.is_some_and(|name| probes.contains(name)) && !from.contains("{{");
+            .and_then(|p| p.split('.').next());
+        return probe.is_some_and(|name| probes.contains(name));
     }
     map.iter()
-        .all(|(key, value)| key == REST_KEY || (!key.contains("{{") && from_probes(value, probes)))
+        .all(|(key, value)| key == REST_KEY || from_probes(value, probes, saved))
 }
 
 fn build_concurrent_step(

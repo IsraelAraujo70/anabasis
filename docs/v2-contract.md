@@ -883,7 +883,7 @@ actions:
   small, such as a counter with a maximum, and the API may rightly accept it.
 - A call is not made when its request is also the request of an action the model
   enables in that state (two outcomes of one request), or when it needs a
-  variable that no earlier step saved.
+  variable that no earlier step saved. With `refused: []` it is never made.
 - The state is read through the probes of `formal.observe_defaults`,
   `formal.initial` and the action's own `observe`. Values taken from the
   response (`step.*`) and constants are left out, since they describe a success.

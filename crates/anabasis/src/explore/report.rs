@@ -362,7 +362,11 @@ pub(super) fn describe_forbidden_call(
             if failed != report.trace_jsonl.len() {
                 return None;
             }
-            let status = result.observations.last()?.statuses.first()?;
+            let last = result.observations.last()?;
+            if !last.step_name.starts_with(FORBIDDEN_STEP_PREFIX) {
+                return None;
+            }
+            let status = last.statuses.first()?;
             format!(
                 "answered {status} and {}",
                 describe_change(&report.trace_jsonl)

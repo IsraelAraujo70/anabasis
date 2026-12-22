@@ -605,22 +605,29 @@ actions:
     );
 }
 
-/// `Book` and `Reject` are the two outcomes of one request, `Cancel` needs the id that `Book`
+/// `Book` and `Reject` are the two outcomes of one request, `Reject` checks a value that only its
+/// next state has, `Cancel` needs the id that `Book`
 /// saves, and `Release` is only bounded to keep the model small.
 const BOOKING_TLA: &str = r#"---- MODULE Booking ----
 EXTENDS Naturals
-VARIABLES state, free
-Init == state = "NEW" /\ free = 0
-Release == free < 1 /\ free' = free + 1 /\ UNCHANGED state
+VARIABLES state, free, reason
+Init == state = "NEW" /\ free = 0 /\ reason = [s \in {} |-> 0]
+Release == free < 1 /\ free' = free + 1 /\ UNCHANGED <<state, reason>>
 Book ==
     /\ state = "NEW"
     /\ free > 0
     /\ state' = "BOOKED"
     /\ free' = free - 1
-Reject == state = "NEW" /\ free = 0 /\ state' = "REJECTED" /\ UNCHANGED free
-Cancel == state = "BOOKED" /\ state' = "CANCELLED" /\ UNCHANGED free
+    /\ UNCHANGED reason
+Reject ==
+    /\ state = "NEW"
+    /\ free = 0
+    /\ state' = "REJECTED"
+    /\ reason' = [s \in {"REJECTED"} |-> "full"]
+    /\ UNCHANGED free
+Cancel == state = "BOOKED" /\ state' = "CANCELLED" /\ UNCHANGED <<free, reason>>
 Next == Release \/ Book \/ Reject \/ Cancel
-Spec == Init /\ [][Next]_<<state, free>>
+Spec == Init /\ [][Next]_<<state, free, reason>>
 ====
 "#;
 
@@ -654,7 +661,7 @@ actions:
           state: { state: { from: probe.booking.state }, free: 0 }
   Reject:
     steps:
-      - { type: http, service: api, method: POST, path: /book, expect: { status: 409 }, observe: { action: Reject } }
+      - { type: http, service: api, method: POST, path: /book, expect: { status: 409, body: [{ path: was, equals: "{{state.reason.REJECTED}}" }] }, observe: { action: Reject } }
   Cancel:
     effect_optional: true
     steps:
@@ -666,7 +673,7 @@ actions:
         observe:
           action: Cancel
           probes: [receipt]
-          state: { state: { from: probe.receipt.state } }
+          state: { state: { from: "probe.receipt.{{id}}.state" } }
 "#;
 
 #[test]
@@ -724,6 +731,7 @@ fn a_forbidden_call_is_one_the_api_has_to_refuse() {
                 assert!(booked, "the id is only known after a booking");
                 assert!(entry.effect_optional);
                 assert_eq!(obs.probes, ["booking", "receipt"]);
+                assert_eq!(obs.state["state"]["from"], "probe.receipt.{{id}}.state");
             }
         }
     }
@@ -735,8 +743,6 @@ fn a_forbidden_call_is_one_the_api_has_to_refuse() {
             ("Book", "CANCELLED"),
             ("Book", "REJECTED"),
             ("Cancel", "CANCELLED"),
-            ("Reject", "BOOKED"),
-            ("Reject", "CANCELLED"),
             ("Reject", "REJECTED"),
         ],
         "never in NEW, where `Book` and `Reject` are one request"
@@ -775,4 +781,29 @@ fn a_forbidden_call_after_an_unobserved_step_is_judged_by_its_status_alone() {
         }
     }
     assert!(seen > 0);
+}
+
+#[test]
+fn no_call_is_made_when_no_status_is_a_refusal() {
+    let map = |refused: &str| {
+        let mut map = wallet_action_map();
+        let list: Vec<u16> = serde_yaml::from_str(refused).unwrap();
+        for tpl in map.actions.values_mut() {
+            tpl.refused = Some(list.clone());
+        }
+        map
+    };
+    let calls = |map: &ActionMap| {
+        let tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+        let formal = build_probe_formal_spec(&tla, None, map).unwrap();
+        let roots = vec![tla.parent().unwrap().to_path_buf()];
+        let driver = ModelDriver::spawn(formal, FormalDefaults::default(), roots, map, 1).unwrap();
+        let trace = |_| driver.generate_trace(6, 0.0, &BTreeSet::new()).unwrap();
+        (0..5)
+            .map(trace)
+            .map(|t| t.forbidden_calls())
+            .sum::<usize>()
+    };
+    assert!(calls(&map("[409]")) > 0);
+    assert_eq!(calls(&map("[]")), 0);
 }
