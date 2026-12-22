@@ -195,13 +195,65 @@ fn default_exec_probe_timeout_s() -> u64 {
     DEFAULT_EXEC_PROBE_TIMEOUT_S
 }
 
-/// The model action one request of an `http_concurrent` step performs.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// The model action one request of a step asks for, and how to read the answer to it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BurstAction {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
+    /// 1-based position of the request. Defaults to this entry's own position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<usize>,
+    /// A 2xx may come without the action's effect: an idempotent replay, or a `202` answered
+    /// before the work is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub effect_optional: bool,
+    /// Statuses that mean the action was refused. Any 4xx when left out.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::status_list::optional"
+    )]
+    pub refused: Option<Vec<u16>>,
+}
+
+/// The statuses that mean a refusal, given the declared list.
+pub(crate) fn refusal_statuses(declared: Option<&[u16]>) -> Vec<u16> {
+    declared.map_or_else(|| (400..500).collect(), <[u16]>::to_vec)
+}
+
+/// A 2xx is never a refusal: `effect_optional` is how to say it may come without the effect.
+pub(crate) fn validate_refused(refused: Option<&[u16]>) -> Result<()> {
+    if let Some(bad) = refused
+        .unwrap_or_default()
+        .iter()
+        .find(|s| !(300..600).contains(*s))
+    {
+        bail!(
+            "refused: {bad} cannot mean a refusal; list statuses from 300 to 599, and use \
+             effect_optional: true when a 2xx may come without the effect"
+        );
+    }
+    Ok(())
+}
+
+impl BurstAction {
+    /// 0-based position of the request, for the entry at `position` of the burst.
+    pub(crate) fn request_index(&self, position: usize) -> usize {
+        self.request.map_or(position, |r| r.saturating_sub(1))
+    }
+
+    /// Whether the action took effect, going by the answer. `None` when the answer does not tell.
+    pub(crate) fn happened(&self, status: u16) -> Option<bool> {
+        if refusal_statuses(self.refused.as_deref()).contains(&status) {
+            Some(false)
+        } else if (200..300).contains(&status) && !self.effect_optional {
+            Some(true)
+        } else {
+            None
+        }
+    }
 }
 
 /// One formal observation attached to `formal.initial` or a step's `observe:`.
@@ -217,8 +269,9 @@ pub struct ObserveSpec {
     pub action: Option<String>,
     #[serde(default)]
     pub params: Option<serde_json::Value>,
-    /// On an `http_concurrent` step, the action of each request. Any subset of
-    /// them, each at most once and in any order, may lead to the observed state.
+    /// The action of each request of an `http_concurrent` step, or of the one request of an
+    /// `http` step. They may happen in any order, each at most once, as the answers say: a 2xx
+    /// means the action happened, a refusal means it did not (see [`BurstAction`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub burst: Vec<BurstAction>,
     #[serde(default)]

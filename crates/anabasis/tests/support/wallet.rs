@@ -32,6 +32,16 @@ pub enum WalletMode {
     DoubleDebitRace,
     /// `POST /tx/open` answers 200 for `t2` and does nothing.
     AcksWithoutEffect,
+    /// `POST /tx/open` answers 409 for `t2` and opens it all the same.
+    RefusedOpenTakesEffect,
+    /// `POST /tx/refund` answers 409 for a `PROCESSING` transaction and refunds it all the same.
+    RefusedRefundTakesEffect,
+    /// `POST /tx/refund` answers 500 for a transaction it cannot refund.
+    RefundCrashes,
+    /// `POST /tx/approve` also accepts a `FAILED` transaction, whose debit was given back.
+    ApproveRevivesFailed,
+    /// Faithful, and answers a repeated request with 200 instead of 409: an idempotent replay.
+    IdempotentReplay,
 }
 
 struct WalletState {
@@ -263,7 +273,13 @@ fn handle_connection(
                 return;
             };
             let mut st = state.lock().unwrap();
-            if st.status.get(tx).map(String::as_str) != Some("PROCESSING") {
+            let status = st.status.get(tx).cloned().unwrap_or_default();
+            if mode == WalletMode::IdempotentReplay && status == "APPROVED" {
+                (200, st.snapshot())
+            } else if status != "PROCESSING"
+                // BUG: approves a transaction that already failed.
+                && !(mode == WalletMode::ApproveRevivesFailed && status == "FAILED")
+            {
                 (409, json!({"error": "not PROCESSING", "tx": tx}))
             } else {
                 st.status.insert(tx.to_string(), "APPROVED".to_string());
@@ -279,7 +295,10 @@ fn handle_connection(
                 return;
             };
             let mut st = state.lock().unwrap();
-            if st.status.get(tx).map(String::as_str) != Some("PROCESSING") {
+            let status = st.status.get(tx).cloned().unwrap_or_default();
+            if mode == WalletMode::IdempotentReplay && status == "FAILED" {
+                (200, st.snapshot())
+            } else if status != "PROCESSING" {
                 (409, json!({"error": "not PROCESSING", "tx": tx}))
             } else {
                 st.status.insert(tx.to_string(), "FAILED".to_string());
@@ -360,6 +379,9 @@ fn handle_open(
         return (400, json!({"error": "unknown tx", "tx": tx}));
     }
     if st.status.get(tx).map(String::as_str) != Some("NONE") {
+        if mode == WalletMode::IdempotentReplay {
+            return (200, st.snapshot());
+        }
         return (409, json!({"error": "already opened", "tx": tx}));
     }
     if st.available < REQUIRED {
@@ -368,6 +390,10 @@ fn handle_open(
     st.available -= REQUIRED;
     st.status.insert(tx.to_string(), "PROCESSING".to_string());
     *st.debits.entry(tx.to_string()).or_insert(0) += 1;
+    if mode == WalletMode::RefusedOpenTakesEffect && tx == "t2" {
+        // BUG: refusal reported for a request that was carried out.
+        return (409, json!({"error": "cannot open", "tx": tx}));
+    }
     let mut snap = st.snapshot();
     snap["tx"] = json!(tx);
     (200, snap)
@@ -404,18 +430,30 @@ fn handle_refund(
     if !st.status.contains_key(tx) {
         return (400, json!({"error": "unknown tx", "tx": tx}));
     }
-    let refundable = match st.status.get(tx).map(String::as_str) {
-        Some("APPROVED") => true,
+    let status = st.status.get(tx).cloned().unwrap_or_default();
+    let refundable = match status.as_str() {
+        "APPROVED" => true,
         // BUG: refunds a transaction nobody approved.
-        Some("PROCESSING") => mode == WalletMode::RefundWithoutApproval,
+        "PROCESSING" => matches!(
+            mode,
+            WalletMode::RefundWithoutApproval | WalletMode::RefusedRefundTakesEffect
+        ),
+        "REFUNDED" if mode == WalletMode::IdempotentReplay => return (200, st.snapshot()),
         _ => false,
     };
+    if !refundable && mode == WalletMode::RefundCrashes {
+        return (500, json!({"error": "internal error", "tx": tx}));
+    }
     if !refundable || st.refunds.get(tx).copied().unwrap_or(0) != 0 {
         return (409, json!({"error": "cannot refund", "tx": tx}));
     }
     st.status.insert(tx.to_string(), "REFUNDED".to_string());
     st.available += AMOUNT;
     st.refunds.insert(tx.to_string(), 1);
+    if status == "PROCESSING" && mode == WalletMode::RefusedRefundTakesEffect {
+        // BUG: refusal reported for a request that was carried out.
+        return (409, json!({"error": "cannot refund", "tx": tx}));
+    }
     let mut snap = st.snapshot();
     snap["tx"] = json!(tx);
     (200, snap)
@@ -427,6 +465,7 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &Value) {
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());

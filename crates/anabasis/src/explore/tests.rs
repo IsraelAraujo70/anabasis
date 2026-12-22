@@ -273,6 +273,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         &covered,
         12,
         0,
+        9,
         Duration::from_millis(840),
         Vec::new(),
         tmp.path().to_path_buf(),
@@ -290,6 +291,7 @@ fn explore_report_json_markdown_and_exit_codes() {
             &declared,
             &covered,
             3,
+            0,
             0,
             Duration::from_millis(1200),
             vec![ShrunkRepro {
@@ -353,6 +355,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         &BTreeSet::new(),
         0,
         3,
+        0,
         Duration::from_millis(50),
         Vec::new(),
         tmp.path().to_path_buf(),
@@ -600,4 +603,176 @@ actions:
         saw_concurrent,
         "expected at least one concurrent burst trace"
     );
+}
+
+/// `Book` and `Reject` are the two outcomes of one request, `Cancel` needs the id that `Book`
+/// saves, and `Release` is only bounded to keep the model small.
+const BOOKING_TLA: &str = r#"---- MODULE Booking ----
+EXTENDS Naturals
+VARIABLES state, free
+Init == state = "NEW" /\ free = 0
+Release == free < 1 /\ free' = free + 1 /\ UNCHANGED state
+Book ==
+    /\ state = "NEW"
+    /\ free > 0
+    /\ state' = "BOOKED"
+    /\ free' = free - 1
+Reject == state = "NEW" /\ free = 0 /\ state' = "REJECTED" /\ UNCHANGED free
+Cancel == state = "BOOKED" /\ state' = "CANCELLED" /\ UNCHANGED free
+Next == Release \/ Book \/ Reject \/ Cancel
+Spec == Init /\ [][Next]_<<state, free>>
+====
+"#;
+
+const BOOKING_MAP: &str = r#"
+id_prefix: booking
+requires: { services: [api] }
+formal:
+  probes:
+    booking: { type: http, service: api, method: GET, path: /state }
+    receipt: { type: http, service: api, method: GET, path: "/receipt/{{id}}" }
+  initial:
+    probes: [booking]
+    state: { free: { from: probe.booking.free } }
+actions:
+  Release:
+    try_forbidden: false
+    steps:
+      - { type: http, service: api, method: POST, path: /release, expect: { status: 200 }, observe: { action: Release } }
+  Book:
+    refused: [409, 423]
+    steps:
+      - type: http
+        service: api
+        method: POST
+        path: /book
+        expect: { status: 201, body: [{ path: id, exists: true }] }
+        save: { id: id }
+        observe:
+          action: Book
+          probes: [booking]
+          state: { state: { from: probe.booking.state }, free: 0 }
+  Reject:
+    steps:
+      - { type: http, service: api, method: POST, path: /book, expect: { status: 409 }, observe: { action: Reject } }
+  Cancel:
+    effect_optional: true
+    steps:
+      - type: http
+        service: api
+        method: DELETE
+        path: "/book/{{id}}"
+        expect: { status: 200 }
+        observe:
+          action: Cancel
+          probes: [receipt]
+          state: { state: { from: probe.receipt.state } }
+"#;
+
+#[test]
+fn a_forbidden_call_is_one_the_api_has_to_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = dir.path().join("Booking.tla");
+    std::fs::write(&tla, BOOKING_TLA).unwrap();
+    std::fs::write(tla.with_extension("cfg"), "SPECIFICATION Spec\n").unwrap();
+    let map = ActionMap::parse_str(BOOKING_MAP).unwrap();
+    let roots = vec![dir.path().to_path_buf()];
+    let formal = build_probe_formal_spec(&tla, None, &map).unwrap();
+    let driver =
+        ModelDriver::spawn(formal, FormalDefaults::default(), roots.clone(), &map, 3).unwrap();
+
+    let mut tried: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut reasons = BTreeSet::new();
+    for _ in 0..60 {
+        let trace = driver.generate_trace(5, 0.0, &BTreeSet::new()).unwrap();
+        for event in &trace.events {
+            if let CandidateEvent::Forbidden {
+                transition, reason, ..
+            } = event
+            {
+                assert_eq!(transition.state, transition.prev_state);
+                let state = transition.state["state"].as_str().unwrap();
+                tried.insert((transition.action.clone(), state.to_string()));
+                reasons.insert(reason.clone());
+            }
+        }
+
+        let compiled = compile_candidate_trace(&trace, &map, "booking", "t", None, &roots).unwrap();
+        let mut booked = false;
+        for step in &compiled.spec.steps {
+            let Step::Http(http) = step else { continue };
+            if !http.name.starts_with("forbidden-") {
+                booked |= http.path == "/book" && !http.save.is_empty();
+                continue;
+            }
+            assert!(http.save.is_empty() && http.expect.body.is_empty());
+            let obs = http.observe.as_ref().unwrap();
+            let entry = &obs.burst[0];
+            let accepts = |s: u16| http.expect.status.accepts(s);
+            assert!(accepts(200) && accepts(409) && !accepts(500));
+            // A constant says what the state is after the action, so it is not kept.
+            assert_eq!(obs.state["free"]["from"], "probe.booking.free");
+            if entry.action == "Book" {
+                assert!(!accepts(404));
+                assert_eq!(entry.refused.as_deref(), Some(&[409, 423][..]));
+                assert_eq!(obs.probes, ["booking"]);
+            } else if entry.action == "Reject" {
+                // Its own answer is the 409, which does not tell that it did not happen.
+                assert_eq!(entry.happened(409), None);
+                assert_eq!(entry.refused.as_deref(), Some(&[][..]));
+            } else {
+                assert!(booked, "the id is only known after a booking");
+                assert!(entry.effect_optional);
+                assert_eq!(obs.probes, ["booking", "receipt"]);
+            }
+        }
+    }
+    let tried: Vec<_> = tried.iter().map(|(a, s)| (&**a, &**s)).collect();
+    assert_eq!(
+        tried,
+        [
+            ("Book", "BOOKED"),
+            ("Book", "CANCELLED"),
+            ("Book", "REJECTED"),
+            ("Cancel", "CANCELLED"),
+            ("Reject", "BOOKED"),
+            ("Reject", "CANCELLED"),
+            ("Reject", "REJECTED"),
+        ],
+        "never in NEW, where `Book` and `Reject` are one request"
+    );
+    let guard = r#"with state = "REJECTED", where the model forbids it (state = "NEW" is false)"#;
+    assert!(reasons.contains(guard), "{reasons:#?}");
+}
+
+#[test]
+fn a_forbidden_call_after_an_unobserved_step_is_judged_by_its_status_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = dir.path().join("Booking.tla");
+    std::fs::write(&tla, BOOKING_TLA).unwrap();
+    std::fs::write(tla.with_extension("cfg"), "SPECIFICATION Spec\n").unwrap();
+    let map = BOOKING_MAP.replace(", observe: { action: Release }", "");
+    let map = ActionMap::parse_str(&map).unwrap();
+    let roots = vec![dir.path().to_path_buf()];
+    let formal = build_probe_formal_spec(&tla, None, &map).unwrap();
+    let driver =
+        ModelDriver::spawn(formal, FormalDefaults::default(), roots.clone(), &map, 3).unwrap();
+    let mut seen = 0;
+    for _ in 0..40 {
+        let trace = driver.generate_trace(5, 0.0, &BTreeSet::new()).unwrap();
+        let compiled = compile_candidate_trace(&trace, &map, "booking", "t", None, &roots).unwrap();
+        let mut released = false;
+        for step in &compiled.spec.steps {
+            let Step::Http(http) = step else { continue };
+            released |= http.path == "/release";
+            if http.name.starts_with("forbidden-") && released {
+                assert!(http.observe.is_none());
+                // Only an action that declares it may answer a 2xx without its effect.
+                let optional = http.path != "/book";
+                assert_eq!(http.expect.status.accepts(200), optional);
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0);
 }

@@ -2,7 +2,8 @@
 //!
 //! Uses the embedded `everystate` TLA+ engine to drive a live API through
 //! coverage-guided sequential and concurrent (`http_concurrent`) traces derived
-//! from a `.tla`/`.cfg` model and `action_map.yaml`. When a real violation
+//! from a `.tla`/`.cfg` model and `action_map.yaml`. Between the steps it also asks
+//! for actions the model forbids there, which the API has to refuse. When a real violation
 //! (`FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete `Proof`
 //! step failure) is detected, automatically shrinks the failing trace using
 //! model-grounded delta-debugging (prefix search, single-step deletion, and
@@ -12,6 +13,7 @@
 
 mod compile;
 mod driver;
+mod forbidden;
 mod report;
 mod shrink;
 mod strategy;
@@ -45,8 +47,8 @@ pub(crate) use self::driver::{CandidateEvent, CandidateTrace, ModelInitInfo};
 
 use self::report::{
     build_bug_summary, build_bug_title, build_explore_report, copy_bug_replay, create_unique_dir,
-    ensure_destination_not_symlink, formal_status_label, short_sha, utc_timestamp, write_atomic,
-    write_explore_outputs,
+    describe_forbidden_call, ensure_destination_not_symlink, formal_status_label, short_sha,
+    utc_timestamp, write_atomic, write_explore_outputs,
 };
 use self::shrink::{BugFingerprint, FailureKind, shrink_failing_trace};
 
@@ -250,6 +252,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             &BTreeSet::new(),
             0,
             1,
+            0,
             started.elapsed(),
             Vec::new(),
             out_dir.clone(),
@@ -265,6 +268,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let mut executed_iterations = 0usize;
     let mut passed_runs = 0usize;
     let mut inconclusive_runs = 0usize;
+    let mut forbidden_calls = 0usize;
 
     for iter_idx in 1..=opts.iterations {
         let trace = driver.generate_trace(opts.max_depth, opts.concurrency, &confirmed_covered)?;
@@ -306,6 +310,10 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                 continue;
             }
         };
+
+        if result.outcome != Outcome::Inconclusive {
+            forbidden_calls += trace.forbidden_calls();
+        }
 
         // Update coverage & unique states from executed runs.
         match result.outcome {
@@ -349,8 +357,13 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
 
                 let bug_id = format!("bug-{next_bug_idx}");
                 let final_spec_id = format!("{}-{bug_id}", slugify(&action_map.id_prefix));
-                let final_title =
-                    build_bug_title(&shrunk.trace.root_name, &shrunk.failure_kind, next_bug_idx);
+                let forbidden = describe_forbidden_call(&shrunk.trace, &shrunk.result);
+                let final_title = build_bug_title(
+                    &shrunk.trace.root_name,
+                    &shrunk.failure_kind,
+                    forbidden.as_ref().map(|(call, _)| call.as_str()),
+                    next_bug_idx,
+                );
                 let final_compiled = compile_candidate_trace(
                     &shrunk.trace,
                     &action_map,
@@ -375,7 +388,10 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                     .as_ref()
                     .map(|r| formal_status_label(r.status).to_string());
                 let invariant_name = shrunk.failure_kind.invariant_name();
-                let summary = build_bug_summary(&final_result);
+                let summary = match forbidden {
+                    Some((_, summary)) => summary,
+                    None => build_bug_summary(&final_result),
+                };
 
                 shrunk_repros.push(ShrunkRepro {
                     id: bug_id,
@@ -405,6 +421,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         &confirmed_covered,
         passed_runs,
         inconclusive_runs,
+        forbidden_calls,
         started.elapsed(),
         shrunk_repros,
         out_dir.clone(),

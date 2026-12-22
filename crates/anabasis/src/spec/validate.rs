@@ -451,7 +451,7 @@ impl ReproductionSpec {
         }
         if let Some(init_obs) = &formal.initial {
             if !init_obs.burst.is_empty() {
-                bail!("formal.initial: burst is only supported on http_concurrent steps");
+                bail!("formal.initial: burst is only supported on http and http_concurrent steps");
             }
             validate_observe(init_obs, formal).context("formal.initial")?;
         }

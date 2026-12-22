@@ -381,7 +381,15 @@ pub fn check_formal_trace_on_model(
         .collect::<Result<_>>()?;
     let jsonl = trace_lines.join("\n");
     let opts = effective_conform_options(formal, defaults);
-    let raw_report = check_trace(&loaded.model, &jsonl, &opts);
+    let mut raw_report = check_trace(&loaded.model, &jsonl, &opts);
+    if raw_report.status == "mismatch"
+        && let Some((index, _, _)) = &raw_report.failed
+        && let Some((message, hint)) =
+            explain_answers(&loaded.model, &observations[..*index], &opts)?
+    {
+        raw_report.message = message;
+        raw_report.hints.extend(hint.map(str::to_string));
+    }
     Ok(build_formal_report(
         loaded,
         formal.mode,
@@ -389,6 +397,73 @@ pub fn check_formal_trace_on_model(
         trace_lines,
         &raw_report,
     ))
+}
+
+/// Names the requests whose answer does not agree with what happened, when the last observation of
+/// `trace` failed because of them: the smallest set of answers found, dropping them one at a time,
+/// without which it conforms. Returns the message, and a hint when there is one to give.
+fn explain_answers(
+    model: &Model,
+    trace: &[ProjectedObservation],
+    opts: &ConformOptions,
+) -> Result<Option<(String, Option<&'static str>)>> {
+    const OPTIONAL: &str = "If a 2xx of this action may come without its effect (an idempotent replay, or a 202 answered before the work is done), declare effect_optional: true on it.";
+    let Some((last, before)) = trace.split_last() else {
+        return Ok(None);
+    };
+    if last.burst.iter().all(|b| b.happened.is_none()) {
+        return Ok(None);
+    }
+    let mut lines: Vec<String> = before
+        .iter()
+        .map(ProjectedObservation::to_jsonl_line)
+        .collect::<Result<_>>()?;
+    let mut conforms = |obs: &ProjectedObservation| -> Result<bool> {
+        lines.push(obs.to_jsonl_line()?);
+        let matched = check_trace(model, &lines.join("\n"), opts).matched;
+        lines.pop();
+        Ok(matched == trace.len())
+    };
+
+    let mut relaxed = last.clone();
+    relaxed.burst.iter_mut().for_each(|b| b.happened = None);
+    if !conforms(&relaxed)? {
+        // Whatever the answers, the state is wrong.
+        return Ok(match last.burst.as_slice() {
+            [only] => only.answer.map(|(_, status)| {
+                let message = format!(
+                    "The request for {} answered {status}, and the observed values are neither the ones before it nor the ones the spec allows after it.",
+                    only.label()
+                );
+                (message, None)
+            }),
+            _ => None,
+        });
+    }
+
+    let mut wrong = Vec::new();
+    let mut hint = None;
+    for (i, entry) in last.burst.iter().enumerate() {
+        relaxed.burst[i].happened = entry.happened;
+        if conforms(&relaxed)? {
+            continue;
+        }
+        relaxed.burst[i].happened = None;
+        let Some((request, status)) = entry.answer else {
+            continue;
+        };
+        let what = if entry.happened == Some(true) {
+            hint = Some(OPTIONAL);
+            "did not take effect"
+        } else {
+            "took effect"
+        };
+        wrong.push(format!(
+            "request {request} answered {status}, but its action {} {what}",
+            entry.label()
+        ));
+    }
+    Ok((!wrong.is_empty()).then(|| (format!("Wrong answer: {}.", wrong.join("; ")), hint)))
 }
 
 /// Loads the TLA+ model and checks `observations` inside a fresh, isolated

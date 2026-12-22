@@ -520,7 +520,8 @@ pub struct Observation {
     /// (variable index, observed value)
     pub state: Vec<(usize, Json)>,
     /// anabasis: the actions of requests sent at the same time and observed once, after all of them.
-    /// Any subset of them, each at most once and in any order, may lead to this observation.
+    /// Any subset of them, each at most once and in any order, may lead to this observation, as far
+    /// as each entry's `happened` allows.
     pub burst: Vec<BurstAction>,
 }
 
@@ -528,6 +529,8 @@ pub struct Observation {
 pub struct BurstAction {
     pub action: String,
     pub params: Option<Json>,
+    /// Did it take effect, going by the answer to its request? (None: the answer does not tell)
+    pub happened: Option<bool>,
 }
 
 /// anabasis: a step taken at a burst is recorded in a 32-bit mask.
@@ -546,6 +549,7 @@ impl Observation {
             let entry = |b: &BurstAction| {
                 let mut e = vec![("action".to_string(), Json::Str(b.action.clone()))];
                 e.extend(b.params.iter().map(|p| ("params".to_string(), p.clone())));
+                e.extend(b.happened.iter().map(|h| ("happened".to_string(), Json::Bool(*h))));
                 Json::Obj(e)
             };
             o.push(("burst".to_string(), Json::Arr(self.burst.iter().map(entry).collect())));
@@ -603,7 +607,7 @@ fn check_action(model: &Model, a: &str, params: Option<&Json>) -> Result<(), Str
     Ok(())
 }
 
-/// anabasis: the `"burst"` of an observation: `[{"action": "Debit", "params": [..]}, ..]`.
+/// anabasis: the `"burst"` of an observation: `[{"action": "Debit", "params": [..], "happened": true}, ..]`.
 fn read_burst(model: &Model, j: &Json) -> Result<Vec<BurstAction>, String> {
     let entries = match j.get("burst") {
         None | Some(Json::Null) => return Ok(vec![]),
@@ -621,8 +625,13 @@ fn read_burst(model: &Model, j: &Json) -> Result<Vec<BurstAction>, String> {
             Some(p @ (Json::Arr(_) | Json::Obj(_))) => Some(p.clone()),
             Some(_) => return Err("\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)".into()),
         };
+        let happened = match e.get("happened") {
+            None | Some(Json::Null) => None,
+            Some(Json::Bool(b)) => Some(*b),
+            Some(_) => return Err("\"happened\" must be true or false".into()),
+        };
         check_action(model, &action, params.as_ref())?;
-        out.push(BurstAction { action, params });
+        out.push(BurstAction { action, params, happened });
     }
     Ok(out)
 }
@@ -993,9 +1002,12 @@ impl<'a> Engine<'a> {
 
     /// anabasis: the states matching a burst observation: from `frontier`, a subset of the burst's
     /// actions, each at most once and in any order, mixed with up to `opts.hidden` unobserved steps
-    /// and ending with an action of the burst. `zero` as in `advance`.
-    fn advance_burst(&mut self, frontier: &[u32], oi: usize, zero: Zero) -> R<Advance> {
+    /// and ending with an action of the burst, if any of them took effect. The subset has every
+    /// entry that `happened`, and none that did not.
+    fn advance_burst(&mut self, frontier: &[u32], oi: usize) -> R<Advance> {
         let n = self.nvars();
+        let required = self.obs[oi].burst.iter().enumerate().filter(|(_, b)| b.happened == Some(true)).fold(0u32, |m, (e, _)| m | (1 << e));
+        let zero = if required == 0 { Zero::Stutter } else { Zero::No };
         let mut next = self.advance(frontier, oi, zero, None)?.next;
         let mut matched: HashSet<u64> = HashSet::new();
         for &m in &next {
@@ -1005,9 +1017,9 @@ impl<'a> Engine<'a> {
         // the actions each entry allows; of equal entries, the first free one is taken
         let allows: Vec<Vec<bool>> = burst
             .iter()
-            .map(|b| self.model.actions.iter().map(|a| a.name == b.action && b.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
+            .map(|b| self.model.actions.iter().map(|a| b.happened != Some(false) && a.name == b.action && b.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
             .collect();
-        let twin: Vec<Option<usize>> = (0..allows.len()).map(|e| (0..e).rev().find(|&d| allows[d] == allows[e])).collect();
+        let twin: Vec<Option<usize>> = (0..allows.len()).map(|e| (0..e).rev().find(|&d| allows[d] == allows[e] && burst[d].happened == burst[e].happened)).collect();
         // (node, burst entries used, unobserved steps used)
         let mut level: Vec<(u32, u32, u32)> = vec![];
         let mut visited: HashSet<(u64, u32, u32)> = HashSet::new();
@@ -1048,7 +1060,8 @@ impl<'a> Engine<'a> {
                     for (u, hd) in ways {
                         // apart, as in `advance`: the state may have been reached first by an
                         // order that does not end with an action of the burst
-                        let want_match = u != used && self.obs_match(oi, t) && matched.insert(h);
+                        let ends = if u == 0 { required == 0 } else { u != used && u & required == required };
+                        let want_match = ends && self.obs_match(oi, t) && matched.insert(h);
                         let want_expand = visited.insert((h, u, hd));
                         if !want_match && !want_expand {
                             continue;
@@ -1058,7 +1071,11 @@ impl<'a> Engine<'a> {
                         let obs = if u != used { oi as u32 } else { NONE };
                         self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs });
                         created += 1;
-                        if want_match {
+                        if want_match && u == 0 {
+                            // only unobserved steps happened, and the observation came after them
+                            next.push(self.nodes.len() as u32);
+                            self.nodes.push(Node { state: t.clone(), parent: id, action: ACT_STUTTER, obs: oi as u32 });
+                        } else if want_match {
                             next.push(id);
                         }
                         if created > self.opts.limit {
@@ -1251,7 +1268,7 @@ impl<'a> Engine<'a> {
         for h in 1..=saved_hidden.min(3) + 3 {
             self.opts.hidden = h;
             let steps = if first_state { Some(h - 1) } else { Some(h) };
-            let found = if burst { self.advance_burst(frontier, oi, Zero::No) } else { self.advance(frontier, oi, Zero::No, steps) };
+            let found = if burst { self.advance_burst(frontier, oi) } else { self.advance(frontier, oi, Zero::No, steps) };
             let Ok(adv) = found else { break };
             let path = adv.next.first().map(|&id| {
                 let mut names = vec![];
@@ -1357,7 +1374,7 @@ fn run(eng: &mut Engine) -> R<Report> {
             (if eng.opts.stutter && plain { Zero::Stutter } else { Zero::No }, Some(eng.opts.hidden))
         };
         eng.cut = 0;
-        let adv = if burst { eng.advance_burst(&frontier, oi, zero)? } else { eng.advance(&frontier, oi, zero, steps)? };
+        let adv = if burst { eng.advance_burst(&frontier, oi)? } else { eng.advance(&frontier, oi, zero, steps)? };
         if adv.over_limit {
             let mut r = Report::new(
                 "limit",

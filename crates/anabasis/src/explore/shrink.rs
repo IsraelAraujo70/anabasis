@@ -196,6 +196,20 @@ pub(super) fn shrink_failing_trace(
         }
     }
 
+    // The forbidden calls before the failing event change nothing, so most often none is needed.
+    let plans = best_trace.event_plans();
+    if let Some((last, before)) = plans.split_last() {
+        let steps = before
+            .iter()
+            .filter(|p| !matches!(p, EventPlan::Forbidden { .. }));
+        let plan = steps.chain([last]).cloned().collect();
+        if let Some((t, r, k)) = try_plan(best_trace.init_index, plan, &mut remaining)? {
+            best_trace = t;
+            best_result = r;
+            best_kind = k;
+        }
+    }
+
     // Fixed-point loop combining Phase 2 (chunk & single-step deletion) and
     // Phase 3 (concurrent burst reduction), since reducing a commuting burst
     // like `[Approve(t1), Approve(t2)] -> Approve(t1)` can unlock deletion of

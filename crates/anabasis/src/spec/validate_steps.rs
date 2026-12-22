@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -13,7 +14,7 @@ use super::{
     MAX_BASE64_DECODED_BYTES, MAX_BODY_TEXT_BYTES, MAX_CONCURRENT_REQUESTS, MAX_EXEC_TIMEOUT_S,
     MAX_HMAC_MESSAGE_BYTES, MAX_REDIS_DELETE_KEYS, MAX_SLEEP_S, MAX_WAIT_TIMEOUT_S,
     ORIGIN_IP_HEADERS, PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role, SqsAction, StatusExpect,
-    Step, VAR_NAME,
+    Step, VAR_NAME, validate_refused,
 };
 
 impl ReproductionSpec {
@@ -29,16 +30,30 @@ impl ReproductionSpec {
             validate_observe(obs, formal).with_context(|| format!("{}: observe", ctx()))?;
             // One entry per request at most: more would let a transition no request asked for
             // pass as one of the burst's.
-            let max_burst = match step {
+            let requests = match step {
                 Step::HttpConcurrent(s) => s.requests.len(),
+                Step::Http(_) => 1,
                 _ => 0,
             };
-            if obs.burst.len() > max_burst {
+            if obs.burst.len() > requests {
                 bail!(
-                    "{}: observe.burst has {} action(s), but the step sends {max_burst} concurrent request(s); list at most one action per request of an http_concurrent step",
+                    "{}: observe.burst has {} action(s), but the step sends {requests} HTTP request(s); list at most one action per request of an http or http_concurrent step",
                     ctx(),
                     obs.burst.len()
                 );
+            }
+            let mut asked = BTreeSet::new();
+            for (position, entry) in obs.burst.iter().enumerate() {
+                validate_refused(entry.refused.as_deref())
+                    .with_context(|| format!("{}: observe.burst[{position}]", ctx()))?;
+                let request = entry.request_index(position);
+                if entry.request == Some(0) || request >= requests || !asked.insert(request) {
+                    bail!(
+                        "{}: observe.burst[{position}] is about request {}, which is not one of the {requests} the step sends or already has an action",
+                        ctx(),
+                        entry.request.unwrap_or(position + 1)
+                    );
+                }
             }
         }
 

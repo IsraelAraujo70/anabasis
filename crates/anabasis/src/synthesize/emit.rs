@@ -31,7 +31,8 @@ pub(super) struct CompiledSpec {
 struct ExpandedTransition {
     step_index: usize,
     action: String,
-    burst: BurstAction,
+    /// Set when the action is one HTTP request, which may go into an `http_concurrent` step.
+    burst: Option<BurstAction>,
     steps: Vec<Step>,
 }
 
@@ -61,7 +62,7 @@ pub(super) fn compile_trace_to_spec(
             expanded.push(ExpandedTransition {
                 step_index: 1,
                 action: "Init".to_string(),
-                burst: synthetic.burst_action(),
+                burst: None,
                 steps,
             });
         } else {
@@ -85,7 +86,10 @@ pub(super) fn compile_trace_to_spec(
             expanded.push(ExpandedTransition {
                 step_index,
                 action: tr.action.clone(),
-                burst: tr.burst_action(),
+                burst: match steps.as_slice() {
+                    [Step::Http(h)] => Some(tr.burst_action(tpl, &h.expect.status)),
+                    _ => None,
+                },
                 steps,
             });
         }
@@ -232,7 +236,7 @@ fn apply_concurrency_grouping(
 fn is_concurrent_groupable(item: &ExpandedTransition, cfg: &ConcurrencyConfig) -> bool {
     let action_allowed = cfg.same_action_groups.is_empty()
         || cfg.same_action_groups.iter().any(|a| a == &item.action);
-    if !action_allowed || item.steps.len() != 1 {
+    if !action_allowed || item.burst.is_none() {
         return false;
     }
     matches!(
@@ -312,7 +316,7 @@ fn merge_http_steps_into_concurrent(
     if let Some(obs) = &mut observe {
         obs.action = None;
         obs.params = None;
-        obs.burst = chunk.iter().map(|item| item.burst.clone()).collect();
+        obs.burst = chunk.iter().filter_map(|item| item.burst.clone()).collect();
     }
 
     HttpConcurrentStep {

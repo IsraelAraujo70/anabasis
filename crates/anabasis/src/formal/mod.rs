@@ -52,7 +52,7 @@ pub use model::{
     format_tla_constant, load_model, resolve_formal_paths, validate_model,
 };
 pub use projection::{
-    ProjectedObservation, ProjectionContext, project_observation,
+    ObservedBurstAction, ProjectedObservation, ProjectionContext, project_observation,
     project_observation_with_defaults, serialize_trace_jsonl,
 };
 
