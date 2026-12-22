@@ -446,6 +446,7 @@ fn already_happened(
             action: action.to_string(),
             params: params.clone(),
             happened: Some(happened),
+            when_disabled: false,
             answer: None,
             named_at: None,
         })
@@ -525,6 +526,44 @@ fn explain_answers(
             }),
             _ => None,
         });
+    }
+
+    // Refused for no reason the model knows.
+    let mut unfounded = last.clone();
+    for entry in unfounded.burst.iter_mut().flatten() {
+        entry.when_disabled = false;
+    }
+    if unfounded != *last && conforms(&unfounded)? {
+        let mut calls = Vec::new();
+        for (i, entry) in last.burst.iter().enumerate() {
+            let Some(entry) = entry.as_ref().filter(|b| b.when_disabled) else {
+                continue;
+            };
+            let mut alone = unfounded.clone();
+            alone.burst[i] = Some(entry.clone());
+            if let Some((_, status)) = entry.answer
+                && !conforms(&alone)?
+            {
+                calls.push(format!("{} answered {status}", entry.label()));
+            }
+        }
+        if calls.is_empty() {
+            let refused = last.burst.iter().flatten().filter(|b| b.when_disabled);
+            let labels: Vec<String> = refused
+                .filter(|b| b.happened == Some(false))
+                .map(ObservedBurstAction::label)
+                .collect();
+            let message = format!(
+                "Wrong answer: {} were all refused. The spec may have had each one disabled, but not all of them on the way to what was observed.",
+                labels.join(", ")
+            );
+            return Ok(Some((message, None)));
+        }
+        let message = format!(
+            "Wrong answer: {}, but the spec allows it in every state the service can have been in since the observation before: nothing observed explains the refusal.",
+            calls.join("; ")
+        );
+        return Ok(Some((message, None)));
     }
 
     let mut wrong = Vec::new();

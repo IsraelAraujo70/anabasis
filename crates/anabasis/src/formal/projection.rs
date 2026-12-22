@@ -36,6 +36,9 @@ pub struct ObservedBurstAction {
     /// Whether the action took effect, going by the answer. `None` when the answer does not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub happened: Option<bool>,
+    /// As `observe.burst[].refused_when_disabled`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub when_disabled: bool,
     /// 1-based request of the step, and the status it was answered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<(usize, u16)>,
@@ -170,6 +173,9 @@ impl ProjectedObservation {
                 }
                 if let Some(happened) = b.happened {
                     entry.insert("happened".to_string(), Value::Bool(happened));
+                }
+                if b.when_disabled {
+                    entry.insert("when_disabled".to_string(), Value::Bool(true));
                 }
                 // Not read by the checker: it tells the reader of `formal.json` why.
                 if let Some((_, status)) = b.answer {
@@ -314,6 +320,7 @@ pub fn project_observation(
             let Some(b) = b else { return Ok(None) };
             Ok(Some(ObservedBurstAction {
                 happened: None,
+                when_disabled: b.refused_when_disabled,
                 answer: None,
                 named_at: None,
                 action: project_action(&b.action, ctx)?,

@@ -53,8 +53,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - `base` in a map: it starts from the `requires` and `formal` of a reproduction spec, instead of repeating them.
 - A short form for the steps of a map: `POST: api/orders`, `expect: 201`, `sql: SELECT ...`, `sql_write: ...` and `wait: { ... }`. `name` and `id_prefix` have defaults.
-- `gaps` in `explore.json` and `explore.md`: why each uncovered action is uncovered. `not_driven` for each spec of `synthesize`.
-- `explore` takes into account that the service may have done some of its internal actions by itself: it does not ask for a forbidden action they may allow, and accepts the refusal of a call they may disable.
+- `gaps` in `explore.json` and `explore.md`: why each uncovered action is uncovered, and how many times it was called and refused. `not_driven` for each spec of `synthesize`.
+- `explore` takes into account that the service may have done some of its internal actions by itself: it does not ask for a forbidden action they may allow, and accepts the refusal of a call they may have disabled. A refusal that nothing explains is a bug.
+- `refused_when_disabled` in `observe.burst`: a refusal is right only if the model may have had the action disabled since the previous observation.
+- Errors in a map are all reported at once, with the action each one is in, before a service starts.
 
 **Fixed**
 

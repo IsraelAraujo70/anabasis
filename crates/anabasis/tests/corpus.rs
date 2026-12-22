@@ -43,7 +43,7 @@ use Cmd::{Explore, ExploreIdempotent, ExploreMap, Run};
 use WalletMode::{
     AcksWithoutEffect, ApproveRevivesFailed, ApprovesByItself, Clean, DoubleDebitRace,
     DoubleRefundRace, FailsByItself, IdempotentReplay, LostUpdate, RefundCrashes,
-    RefundWithoutApproval, RefusedOpenTakesEffect, RefusedRefundTakesEffect,
+    RefundWithoutApproval, RefusedOpenTakesEffect, RefusedRefundTakesEffect, RefusesApproval,
 };
 
 const CORPUS: &[Row] = &[
@@ -108,7 +108,16 @@ const CORPUS: &[Row] = &[
     row(ApprovesByItself, ExploreMap("approve-internal"), 0, "0"),
     // An approval may find the transaction already failed. What comes after one is still explored.
     row(FailsByItself, ExploreMap("fail-internal"), 0, "0"),
+    row(FailsByItself, ExploreMap("fail-internal-refusable"), 0, "0"),
     row(DoubleRefundRace, ExploreMap("fail-internal"), 1, "1"),
+    // A refusal is right only when something may have disabled the approval, and nothing did.
+    row(RefusesApproval, ExploreMap("fail-internal"), 1, "1"),
+    row(
+        RefusesApproval,
+        ExploreMap("fail-internal-refusable"),
+        1,
+        "1",
+    ),
 ];
 
 /// Runs one row against a fresh service and returns what the command answered.
@@ -299,13 +308,14 @@ fn a_concurrent_step_observed_without_a_burst_is_refused() {
 
 /// Slow, so not part of the suite: `cargo test --test corpus -- --ignored`.
 #[test]
-#[ignore = "runs explore 80 times"]
+#[ignore = "runs explore 100 times"]
 fn a_clean_service_raises_no_alarm_with_any_seed() {
     let clean = [
         row(Clean, Explore, 0, "0"),
         row(IdempotentReplay, ExploreIdempotent, 0, "0"),
         row(ApprovesByItself, ExploreMap("approve-internal"), 0, "0"),
         row(FailsByItself, ExploreMap("fail-internal"), 0, "0"),
+        row(FailsByItself, ExploreMap("fail-internal-refusable"), 0, "0"),
     ];
     for row in &clean {
         // Waiting for the service takes a second each time.

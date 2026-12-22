@@ -70,6 +70,7 @@ impl TraceTransition {
             params: self.params_json(),
             effect_optional: tpl.effect_optional,
             refused,
+            refused_when_disabled: false,
         }
     }
 }

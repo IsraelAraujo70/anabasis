@@ -541,7 +541,7 @@ pub(super) fn validate_saves(
     Ok(())
 }
 
-fn step_forges_origin_ip(step: &Step) -> bool {
+pub(crate) fn step_forges_origin_ip(step: &Step) -> bool {
     let has_ip = |headers: &BTreeMap<String, String>| {
         ORIGIN_IP_HEADERS.iter().any(|h| headers.contains_key(*h))
     };

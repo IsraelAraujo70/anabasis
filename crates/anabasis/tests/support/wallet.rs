@@ -46,6 +46,8 @@ pub enum WalletMode {
     ApprovesByItself,
     /// Faithful, and fails by itself, a moment later, a transaction nobody approved.
     FailsByItself,
+    /// `POST /tx/approve` answers 409 to every transaction.
+    RefusesApproval,
 }
 
 /// How long the service takes to approve by itself: longer than the next request.
@@ -316,7 +318,7 @@ fn handle_connection(
             let status = st.status.get(tx).cloned().unwrap_or_default();
             if mode == WalletMode::IdempotentReplay && status == "APPROVED" {
                 (200, st.snapshot())
-            } else if status != "PROCESSING"
+            } else if (mode == WalletMode::RefusesApproval || status != "PROCESSING")
                 // BUG: approves a transaction that already failed.
                 && !(mode == WalletMode::ApproveRevivesFailed && status == "FAILED")
             {

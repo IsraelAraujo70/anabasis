@@ -851,3 +851,61 @@ calls:
     assert_eq!(rjson["outcome"], "fail");
     assert_eq!(rjson["formal"]["status"], "invariant");
 }
+
+/// The service of this project says on disk when it starts.
+#[test]
+fn an_action_map_with_errors_is_refused_with_all_of_them_before_a_service_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let example = repo_root().join("examples/python-wallet");
+    let map = r#"
+requires: { services: [wallet] }
+formal:
+  probes: { s: { type: http, service: wallet, method: GET, path: /state } }
+  initial: { probes: [s], state: { available: { from: probe.s.available } } }
+calls:
+  OpenAndDebit: { POST: wallet/tx/open, expect: { json: { ok: true } } }
+  Refund: { POST: wallet/tx/refund, persona: PERSONA, expect: 200 }
+internal:
+  - Approve: { GET: wallet/state, expect: 200, interval_s: 0.05 }
+  - FailAndReverse: { GET: wallet/state, expect: { body: [{ path: a, exists: true }] } }
+"#;
+    let started = tmp.path().join("started");
+    let config = format!(
+        "version: 2\nservices:\n  wallet:\n    start: \"touch {}\"\n    port: 1\n    healthcheck: {{ path: /health, timeout_s: 1 }}\n",
+        started.display()
+    );
+    let (config_path, map_path) = (
+        tmp.path().join("anabasis.yaml"),
+        tmp.path().join("map.yaml"),
+    );
+    std::fs::write(&config_path, config).unwrap();
+    let explore = |map: &str| {
+        std::fs::write(&map_path, map).unwrap();
+        let tla = example.join("WalletLedger.tla");
+        let [config, map, tla] = [&config_path, &map_path, &tla].map(|p| p.to_str().unwrap());
+        let (code, _, _, stderr) =
+            run_bin(&["--config", config, "explore", "--spec", tla, "--map", map]);
+        assert_eq!(code, 3, "{stderr}");
+        assert!(!started.exists(), "a service was started");
+        stderr
+    };
+    let stderr = explore(&map.replace("persona: PERSONA, ", ""));
+    for part in [
+        "3 problems",
+        "calls.OpenAndDebit: unknown field `json`",
+        "internal.Approve: invalid type: floating point `0.05`",
+        "internal.FailAndReverse: missing field `status`",
+    ] {
+        assert!(stderr.contains(part), "{part}\n{stderr}");
+    }
+    // What does not agree with `anabasis.yaml` is found then too.
+    let map = map
+        .replace("{ json: { ok: true } }", "200")
+        .replace("0.05", "1");
+    let map = map.replace("expect: { body", "expect: { status: 200, body");
+    let stderr = explore(&map.replace("PERSONA", "nobody"));
+    assert!(
+        stderr.contains("calls.Refund: ") && stderr.contains("nobody"),
+        "{stderr}"
+    );
+}

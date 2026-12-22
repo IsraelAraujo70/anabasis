@@ -325,6 +325,13 @@ pub fn serialize_redacted_json(report: &ExploreReport) -> Result<String> {
     serde_json::to_string_pretty(&clean).context("failed to format explore.json")
 }
 
+fn times(n: usize) -> String {
+    match n {
+        1 => "once".to_string(),
+        n => format!("{n} times"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_explore_report(
     spec: String,
@@ -357,16 +364,29 @@ pub(super) fn build_explore_report(
         .cloned()
         .collect();
     let gap = |action: &String| {
-        let reason = action_map.cannot_exercise(action);
-        let reason = reason.unwrap_or(if seen.inferred.contains(action) {
-            "only inferred: no value read after it changed"
+        let (answered, refused) = seen.answers.get(action).copied().unwrap_or_default();
+        let reason = if let Some(why) = action_map.cannot_exercise(action) {
+            why.to_string()
+        } else if answered > 0 && refused == answered {
+            format!(
+                "called {}, refused every time: see why the service refuses it",
+                times(answered)
+            )
+        } else if seen.inferred.contains(action) {
+            "only inferred: no value read shows what it did".to_string()
+        } else if answered > 0 {
+            format!(
+                "called {}, refused {refused}, and no run that conforms shows it happened",
+                times(answered)
+            )
         } else {
             "no walk that conforms got to it: raise --iterations or --max-depth (a call of several \
              steps is not made while an internal action may disable it)"
-        });
+                .to_string()
+        };
         CoverageGap {
             action: action.clone(),
-            reason: reason.to_string(),
+            reason,
         }
     };
     let gaps = uncovered_actions.iter().map(gap).collect();

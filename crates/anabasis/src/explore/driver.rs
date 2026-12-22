@@ -119,6 +119,9 @@ pub(crate) enum CandidateEvent {
         act_indices: Vec<usize>,
         transitions: Vec<TraceTransition>,
         commuting: bool,
+        /// The requests do not get in each other's way, but the service may have disabled one by
+        /// itself.
+        contested: bool,
     },
     /// A call the model does not allow in this state. `transition` leads to the same state.
     Forbidden {
@@ -562,22 +565,9 @@ fn reground_plan(
                     return Ok(None);
                 }
                 after_silent = false;
-                let mut contested = false;
-                for act_idx in act_indices {
-                    contested |= forbidden.is_contested(&cur_state, *act_idx)?;
-                }
                 let unique_set: HashSet<usize> = act_indices.iter().copied().collect();
-                let all_distinct = unique_set.len() == act_indices.len();
-
-                if all_distinct
-                    && !contested
-                    && let Some((
-                        transitions,
-                        intermediate_hashes,
-                        final_state,
-                        final_json,
-                        final_hash,
-                    )) = execute_commuting_sequence(
+                let joint = if unique_set.len() == act_indices.len() {
+                    execute_commuting_sequence(
                         model,
                         ck,
                         &cur_state,
@@ -586,6 +576,22 @@ fn reground_plan(
                         respect_constraints,
                         act_indices,
                     )?
+                } else {
+                    None
+                };
+                let mut contested = false;
+                for act_idx in act_indices {
+                    contested |= joint.is_some() && forbidden.is_contested(&cur_state, *act_idx)?;
+                }
+
+                if !contested
+                    && let Some((
+                        transitions,
+                        intermediate_hashes,
+                        final_state,
+                        final_json,
+                        final_hash,
+                    )) = joint
                 {
                     visited_state_hashes.extend(intermediate_hashes);
                     visited_state_hashes.push(final_hash);
@@ -593,6 +599,7 @@ fn reground_plan(
                         act_indices: act_indices.clone(),
                         transitions,
                         commuting: true,
+                        contested: false,
                     });
                     cur_state = final_state;
                     cur_json = final_json;
@@ -626,6 +633,7 @@ fn reground_plan(
                         act_indices: act_indices.clone(),
                         transitions,
                         commuting: false,
+                        contested,
                     });
                 }
             }

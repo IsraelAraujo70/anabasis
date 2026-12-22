@@ -275,6 +275,40 @@ fn explore_report_json_markdown_and_exit_codes() {
     assert!(md.contains("repro-1-replay.html"));
     assert!(!md.contains("eyJhbGci"));
 
+    // What a call was answered says why it is not covered.
+    let refused = SeenActions {
+        answers: [
+            ("Approve".to_string(), (8, 8)),
+            ("Refund".to_string(), (3, 1)),
+            ("OpenAndDebit".to_string(), (1, 1)),
+        ]
+        .into(),
+        ..SeenActions::default()
+    };
+    let out = tmp.path().to_path_buf();
+    let time = Duration::from_millis(1);
+    let gaps = build_explore_report(
+        "W.tla".to_string(),
+        1,
+        8,
+        0,
+        &declared,
+        &map,
+        &refused,
+        8,
+        0,
+        0,
+        time,
+        Vec::new(),
+        out,
+    )
+    .gaps;
+    let reason = |action: &str| &gaps.iter().find(|g| g.action == action).unwrap().reason;
+    assert!(reason("Approve").starts_with("called 8 times, refused every time"));
+    assert!(reason("OpenAndDebit").starts_with("called once, refused every time"));
+    assert!(reason("Refund").starts_with("called 3 times, refused 1,"));
+    assert!(reason("FailAndReverse").contains("raise --iterations"));
+
     // All inconclusive -> exit 2
     let inc_report = build_explore_report(
         "WalletLedger.tla".to_string(),

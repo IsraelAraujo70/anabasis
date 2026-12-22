@@ -179,6 +179,7 @@ pub(super) fn generate_guided_trace(
                             act_indices,
                             transitions,
                             candidate_hashes,
+                            contested: true,
                         }
                     }
                     other => other,
@@ -212,6 +213,7 @@ pub(super) fn generate_guided_trace(
                             act_indices,
                             transitions,
                             commuting: true,
+                            contested: false,
                         });
                         cur_state = final_state;
                         cur_json = final_json;
@@ -224,6 +226,7 @@ pub(super) fn generate_guided_trace(
                         act_indices,
                         transitions,
                         candidate_hashes,
+                        contested,
                     } => {
                         for h in candidate_hashes {
                             visited_state_hashes.push(h);
@@ -240,6 +243,7 @@ pub(super) fn generate_guided_trace(
                             act_indices,
                             transitions,
                             commuting: false,
+                            contested,
                         });
                         // Winner is nondeterministic on a clean API, so end the walk cleanly here.
                         break;
@@ -347,6 +351,8 @@ enum ChosenBurst {
         act_indices: Vec<usize>,
         transitions: Vec<TraceTransition>,
         candidate_hashes: Vec<u64>,
+        /// They commute, and an internal action may disable one of them.
+        contested: bool,
     },
 }
 
@@ -507,6 +513,7 @@ fn choose_concurrent_burst(
                 act_indices,
                 transitions,
                 candidate_hashes,
+                contested: false,
             }))
         }
         BurstOption::Duplicate(idx, count) => {
@@ -518,6 +525,7 @@ fn choose_concurrent_burst(
                 act_indices: vec![e.act_idx; n],
                 transitions: vec![tr; n],
                 candidate_hashes: vec![e.succ_hash],
+                contested: false,
             }))
         }
     }

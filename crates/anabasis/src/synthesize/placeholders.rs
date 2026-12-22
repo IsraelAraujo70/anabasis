@@ -53,6 +53,19 @@ const STRING_ONLY_KEYS: &[&str] = &[
     "role",
 ];
 
+/// Whether what a placeholder gives under `key` is written as text.
+pub(super) fn is_text(key: Option<&str>) -> bool {
+    key.is_some_and(|k| STRING_ONLY_KEYS.contains(&k))
+}
+
+/// Whether the model gives the value of the placeholder `expr`, and not a step that saved it.
+pub(super) fn is_from_model(expr: &str) -> bool {
+    matches!(expr, "action" | "action_label" | "step_index")
+        || ["param.", "state.", "prev_state."]
+            .iter()
+            .any(|p| expr.starts_with(p))
+}
+
 pub(super) fn render_yaml_value(
     val: &serde_yaml::Value,
     step_index: usize,
@@ -61,7 +74,7 @@ pub(super) fn render_yaml_value(
 ) -> Result<serde_yaml::Value> {
     match val {
         serde_yaml::Value::String(s) => {
-            let prefer_typed = parent_key.is_none_or(|k| !STRING_ONLY_KEYS.contains(&k));
+            let prefer_typed = !is_text(parent_key);
             render_yaml_string(s, step_index, tr, prefer_typed)
         }
         serde_yaml::Value::Sequence(items) => {
@@ -104,7 +117,7 @@ pub(super) fn render_yaml_string(
 
     for _ in 0..MAX_PLACEHOLDER_PASSES {
         if prefer_typed
-            && let Some(inner) = single_outer_placeholder(&current)
+            && let Some(inner) = whole_placeholder(&current)
             && !inner.contains("{{")
         {
             if let Some(resolved) = resolve_synth_expr(inner, step_index, tr)? {
@@ -124,7 +137,7 @@ pub(super) fn render_yaml_string(
     Ok(serde_yaml::Value::String(current))
 }
 
-fn single_outer_placeholder(s: &str) -> Option<&str> {
+pub(super) fn whole_placeholder(s: &str) -> Option<&str> {
     let inner = s.strip_prefix("{{")?.strip_suffix("}}")?;
     // Ensure there is no closing `}}` before the end (i.e. not `"{{a}}-{{b}}"`).
     let mut depth = 0usize;

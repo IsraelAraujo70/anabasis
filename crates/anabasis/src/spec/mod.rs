@@ -60,6 +60,7 @@ pub use steps::{
     ResponseGroup, Role, SleepStep, SqlStep, SqlWriteStep, SqsAction, SqsStep, StatusExpect,
     StatusOneOf, Step, TotpSpec, WaitUntilStep, default_exec_inherit_env,
 };
+pub(crate) use validate::step_forges_origin_ip;
 
 pub(super) static VAR_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());

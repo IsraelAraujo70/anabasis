@@ -16,6 +16,7 @@ use crate::spec::{
 
 use super::observe::reads_something;
 use super::short_form::{full_step, wait_step};
+use super::step_check::step_problems;
 
 /// Internal steps the checker may place between two observations, unless `formal.hidden` says
 /// another number. What makes them safe is the list of names; the number only bounds the search.
@@ -176,20 +177,35 @@ impl ActionMap {
             concurrency: file.concurrency,
             actions: BTreeMap::new(),
         };
-        for (name, body) in file.calls {
-            let name = action_name(name, "calls")?;
-            let action = call(body).with_context(|| format!("action map calls.{name}"))?;
-            map.add(name, action)?;
+        // Everything that is wrong at once: each error found one run at a time costs a run.
+        let mut problems = Vec::new();
+        for (section, bodies, read) in [
+            (
+                "calls",
+                file.calls,
+                call as fn(Yaml) -> Result<MappedAction>,
+            ),
+            ("simulated", file.simulated, simulated),
+        ] {
+            for (name, body) in bodies {
+                let name = action_name(name, section)?;
+                match read(body) {
+                    Ok(action) => {
+                        problems.extend(map.add(name, action).err().map(|e| e.to_string()))
+                    }
+                    Err(e) => problems.push(format!("{section}.{name}: {e:#}")),
+                }
+            }
         }
         for item in file.internal {
-            let (name, action) = internal(item)?;
-            map.add(name, action)?;
+            let added = internal(item).and_then(|(name, action)| map.add(name, action));
+            problems.extend(added.err().map(|e| format!("{e:#}")));
         }
-        for (name, body) in file.simulated {
-            let name = action_name(name, "simulated")?;
-            let action = simulated(body).with_context(|| format!("action map simulated.{name}"))?;
-            map.add(name, action)?;
+        match map.check_hidden() {
+            Ok(()) => problems.extend(step_problems(&map, None)),
+            Err(e) => problems.push(e.to_string()),
         }
+        refuse(&problems)?;
         map.validate()?;
         Ok(map)
     }
@@ -197,7 +213,7 @@ impl ActionMap {
     fn add(&mut self, name: String, action: MappedAction) -> Result<()> {
         if self.actions.insert(name.clone(), action).is_some() {
             bail!(
-                "action map declares '{name}' twice: an action is in one of calls, internal and \
+                "'{name}' is there twice: an action is in one of calls, internal and \
                  simulated, once"
             );
         }
@@ -211,6 +227,21 @@ impl ActionMap {
         if self.actions.values().all(|a| a.steps.is_empty()) {
             bail!("action map must declare at least one action under 'calls' or 'simulated'");
         }
+        self.check_reads_state()?;
+        if let Some(defaults) = &self.formal.observe_defaults {
+            for probe in &defaults.probes {
+                if !self.formal.probes.contains_key(probe) {
+                    bail!(
+                        "action map formal.observe_defaults.probes references unknown probe '{probe}'"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `formal.hidden` only makes sense with actions to hide.
+    fn check_hidden(&self) -> Result<()> {
         let internal = self.actions.values().any(|a| a.how == How::Internal);
         match self.formal.hidden {
             Some(0) if internal => bail!(
@@ -225,16 +256,6 @@ impl ActionMap {
                 bail!("action map formal.hidden is {hidden}; the most is {MAX_FORMAL_HIDDEN}")
             }
             _ => {}
-        }
-        self.check_reads_state()?;
-        if let Some(defaults) = &self.formal.observe_defaults {
-            for probe in &defaults.probes {
-                if !self.formal.probes.contains_key(probe) {
-                    bail!(
-                        "action map formal.observe_defaults.probes references unknown probe '{probe}'"
-                    );
-                }
-            }
         }
         Ok(())
     }
@@ -332,6 +353,15 @@ impl ActionMap {
             observe_defaults: tpl.observe_defaults,
             initial: tpl.initial,
         }
+    }
+}
+
+/// The error for all that is wrong with a map, one line each.
+pub(crate) fn refuse(problems: &[String]) -> Result<()> {
+    match problems {
+        [] => Ok(()),
+        [only] => bail!("{only}"),
+        all => bail!("{} problems:\n  {}", all.len(), all.join("\n  ")),
     }
 }
 
@@ -505,16 +535,16 @@ fn internal(item: Yaml) -> Result<(String, MappedAction)> {
             (action_name(name, "internal")?, Some(wait))
         }
         _ => bail!(
-            "action map internal: every item is the name of an action, or 'Name: {{ <read> }}' \
+            "internal: every item is the name of an action, or 'Name: {{ <read> }}' \
              with the read that shows it"
         ),
     };
     let steps = match wait {
         None => Vec::new(),
         Some(wait) => {
-            let step = wait_step(wait).with_context(|| format!("action map internal.{name}"))?;
+            let step = wait_step(wait).with_context(|| format!("internal.{name}"))?;
             observed_step(std::slice::from_ref(&step), 0, |_| true)
-                .with_context(|| format!("action map internal.{name}"))?;
+                .with_context(|| format!("internal.{name}"))?;
             vec![step]
         }
     };

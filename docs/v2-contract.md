@@ -960,6 +960,13 @@ Each entry takes these optional fields:
   work. A refusal is still a refusal.
 - `refused: [409, 5xx]`: the statuses that mean a refusal, instead of any 4xx.
   `[]` means that no status does. A 2xx cannot be listed.
+- `refused_when_disabled: true`: a refusal is right only if the model had the
+  action disabled at some point between the previous observation and this one,
+  the end included. The checker looks for a way from one to the other, through
+  the `hidden_actions` and the other requests of the burst, that passes through
+  such a state. Without one, the refusal is a mismatch. If `hidden_actions` can
+  disable the action and enable it again, that way always exists. `explore`
+  writes this for the calls an internal action may disable (Section 5.4).
 
 Write `null` as the entry of a request that is no action of the model, such as a
 read: `burst: [null, { action: Refund, params: [t1] }]`. It may have no effect.
@@ -1208,7 +1215,8 @@ map is refused. `Next` is refused, as in a spec.
   answered. Without it the next call may come too early, and be refused by a
   service that is right.
 - When an internal action may disable a call before it arrives, `explore` accepts
-  a refusal too, and checks the answer against the state. If the call was refused
+  a refusal too, but only if the state read after it shows that the call may have
+  been disabled (`refused_when_disabled`, Section 5.1). If the call was refused
   and a later step fails, the walk is run again up to the call, and judged by
   that. A call that saves a variable ends the walk, and one of several steps is
   not made in that state.
@@ -1256,11 +1264,16 @@ probes and projections are replaced, and a key set to `null` is taken out.
 consecutive calls of one action at the same time.
 
 **What the map leaves out** is reported. `explore` lists every uncovered action
-in `gaps` with the reason: not in the map, internal without a wait, simulated, or
-never reached. `synthesize` lists in `not_driven` the internal actions of a trace
-that no step shows, in `skipped` the uncovered actions no spec could cover, and
+in `gaps` with the reason: not in the map, internal without a wait, simulated,
+refused every time it was called (and how many), or never reached. `synthesize`
+lists in `not_driven` the internal actions of a trace that no step shows, in `skipped` the uncovered actions no spec could cover, and
 stops when the trace needs an action that is not in the map. A name that the model
 does not have is refused (exit `3`).
+
+**Errors in a map** are all reported at once, each with its action, before a
+service starts (exit `3`): every step is read when the map is loaded, and
+`explore` checks it against `anabasis.yaml`. An error that may be about a value
+the model gives waits until the model gives it.
 
 ---
 

@@ -20,7 +20,7 @@ mod strategy;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,7 +36,8 @@ use crate::lifecycle::{
 use crate::runner::{Outcome, RunResult};
 use crate::spec::ReproductionSpec;
 use crate::synthesize::{
-    ActionMap, build_probe_formal_spec, display_path, render_and_validate_spec, slugify,
+    ActionMap, build_probe_formal_spec, display_path, refuse, render_and_validate_spec, slugify,
+    step_problems,
 };
 
 pub use self::driver::SplitMix64;
@@ -44,6 +45,7 @@ pub use self::report::{ExploreReport, InterleaveTotals, ShrunkRepro, serialize_r
 
 #[allow(unused_imports)]
 pub(crate) use self::compile::CompiledCandidate;
+use self::compile::FORBIDDEN_STEP_PREFIX;
 pub(crate) use self::compile::compile_candidate_trace;
 pub(crate) use self::driver::ModelDriver;
 #[allow(unused_imports)]
@@ -355,6 +357,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             };
             trace = shorter;
         };
+        seen.count_answers(&compiled.spec, &result);
 
         if let (Some(totals), Some(summary)) = (&mut interleaved, &result.interleave) {
             totals.add(summary);
@@ -540,7 +543,8 @@ fn validate_action_map_against_config(action_map: &ActionMap, workbench: &Workbe
             );
         }
     }
-    Ok(())
+    refuse(&step_problems(action_map, Some(&workbench.config)))
+        .context("the action map does not agree with anabasis.yaml")
 }
 
 fn build_output_search_roots(workbench: &Workbench) -> Vec<PathBuf> {
@@ -589,6 +593,8 @@ pub(super) struct SeenActions {
     /// Done by the test, in place of something outside the service.
     pub(super) simulated: BTreeSet<String>,
     pub(super) inferred: BTreeSet<String>,
+    /// How many times each call was answered, and refused.
+    pub(super) answers: BTreeMap<String, (usize, usize)>,
 }
 
 impl SeenActions {
@@ -604,6 +610,31 @@ impl SeenActions {
             .extend(report.simulated_actions.iter().cloned());
         self.inferred
             .extend(report.inferred_actions.iter().cloned());
+    }
+
+    /// Counts the answers to the calls of `spec`, leaving out the forbidden ones.
+    fn count_answers(&mut self, spec: &ReproductionSpec, result: &RunResult) {
+        for seen in &result.observations {
+            let step = seen
+                .step_index
+                .checked_sub(1)
+                .and_then(|i| spec.steps.get(i));
+            if step.is_none_or(|s| s.name().starts_with(FORBIDDEN_STEP_PREFIX)) {
+                continue;
+            }
+            // A step that names its action passed only with a status that accepts it.
+            let named = seen.observe.action.iter().map(|action| (action, false));
+            let entries = seen.observe.burst.iter().zip(&seen.statuses);
+            let tied = entries.filter_map(|(entry, status)| {
+                let entry = entry.as_ref()?;
+                Some((&entry.action, entry.happened(*status) == Some(false)))
+            });
+            for (action, refused) in named.take(seen.statuses.len()).chain(tied) {
+                let (answered, no) = self.answers.entry(action.clone()).or_default();
+                *answered += 1;
+                *no += usize::from(refused);
+            }
+        }
     }
 
     /// The actions the walks need not look for any more.

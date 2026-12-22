@@ -912,7 +912,7 @@ fn an_action_map_says_what_is_wrong_and_what_to_write() {
         // One list, one place for each action.
         (
             "calls: { A: { POST: api/a, expect: 200 } }\ninternal: [A]",
-            "'A' twice",
+            "'A' is there twice",
         ),
         (
             "calls: { A: { POST: api/a, expect: 200 } }\nformal: { hidden_actions: [B] }",
@@ -992,7 +992,7 @@ fn an_action_map_says_what_is_wrong_and_what_to_write() {
     for yaml in [
         "calls: { A: { GET: api/confirm, expect: 200, has_effect: true } }",
         "calls: { A: { type: sqs, action: send_message, queue: q } }",
-        "calls: { A: { type: chaos, action: deliver, provider: bank } }",
+        "calls: { A: { type: chaos, action: flush, provider: bank } }",
         "calls: { A: { steps: [{ sql_write: DELETE FROM a }, { POST: api/a, expect: 201 }, { wait: { sql: SELECT 1, expect: [{ path: 0.a, equals: 1 }] } }] } }",
         "calls: { A: { POST: api/a, expect: 200 } }\ninternal: [B, { C: { sql: SELECT 1, save: { id: 0.id } } }]",
         "simulated: { A: { type: clock, action: { advance: { seconds: 60 } } } }",
@@ -1261,5 +1261,126 @@ fn suite_uncovered_checks_the_names_in_the_map() {
         .unwrap_err()
         .to_string();
         assert!(err.contains(part), "{err}");
+    }
+}
+
+#[test]
+fn a_map_is_read_whole_before_anything_runs() {
+    let map = |steps: &str| {
+        let reads = "formal:\n  probes: { p: { type: http, service: api, method: GET, path: /s } }\n  initial: { probes: [p], state: { x: { from: probe.p.x } } }\n";
+        ActionMap::parse_str(&format!("requires: {{ services: [api] }}\n{reads}{steps}"))
+    };
+    // Every error, each with its action.
+    let err = map(r#"
+calls:
+  Open: { POST: api/open, expect: 201 }
+  Pay: { POST: api/pay, expect: { json: { ok: true } } }
+  Ship: { steps: [{ POST: api/ship, expect: 200 }, { sql: "SELECT 1; SELECT 2" }] }
+  Track: { GET: api/track, expect: 200 }
+  Bill: { POST: other/bill, expect: "{{state.code}}", timeout: 3 }
+internal:
+  - Settle: { GET: api/state, expect: 200, interval_s: 0.05 }
+  - Expire: { GET: api/state, expect: { body: [] } }
+  - Refund: { sql: SELECT 1, expect: [{ path: a, equals: 1 }], interval_s: 5, timeout_s: 1 }
+"#)
+    .unwrap_err()
+    .to_string();
+    assert!(err.starts_with("7 problems"), "{err}");
+    for part in [
+        "calls.Pay: unknown field `json`",
+        "calls.Ship, step 2: ",
+        "calls.Track: it only reads",
+        "calls.Bill: unknown field `timeout`",
+        "internal.Settle: ",
+        "internal.Expire: ",
+        "missing field `status`",
+        "internal.Refund: ",
+    ] {
+        assert!(err.contains(part), "{part}\n{err}");
+    }
+    assert!(!err.contains("Open"), "{err}");
+
+    // What only the model can tell is left for when it does.
+    map(r#"
+calls:
+  A: { POST: "api/{{param.0}}/x", expect: "{{state.code}}", body: { n: "{{param.0}}" } }
+  B: { POST: api/x, expect: { status: { one_of: "{{state.codes}}" } } }
+  C: { type: http, service: "{{param.0}}", method: POST, path: /x, expect: 200 }
+  D: { POST: api/x, expect: 200, save: { "id_{{param.0}}": id } }
+  E: { steps: [{ type: sleep, seconds: "{{state.wait}}" }, { POST: "api/x/{{D_id}}", expect: 200 }] }
+simulated:
+  F: { sql_write: "UPDATE a SET b = {{state.b.{{param.0}}}}", rows: "{{state.rows}}" }
+  G: { type: clock, action: { advance: { seconds: "{{param.0}}" } } }
+"#)
+    .unwrap();
+    // A variable that a step saves is a text, and the model does not change that.
+    let err = map("simulated: { F: { sql_write: DELETE FROM a, rows: \"{{n}}\" } }").unwrap_err();
+    assert!(
+        err.to_string().contains("simulated.F: invalid type"),
+        "{err}"
+    );
+}
+
+/// Where a value comes from the model, a guard on that value says nothing about the map.
+#[test]
+fn a_right_map_is_never_refused_for_what_the_model_fills() {
+    let config = crate::config::ProjectConfig::parse_str(
+        r#"
+version: 2
+services: { api: { url: "http://127.0.0.1:1" } }
+personas:
+  t1: { service: api, auth: { type: http_login, path: /login, body: { u: a }, token_path: t } }
+"#,
+    )
+    .unwrap();
+    let problems = |action: &str| {
+        let yaml = format!(
+            "requires: {{ services: [api] }}\nformal:\n  spec: ../elsewhere/M.tla\n  cfg: ../M.cfg\n  probes: {{ p: {{ type: http, service: api, method: GET, path: /s }} }}\n  initial: {{ probes: [p], state: {{ x: {{ from: probe.p.x }} }} }}\ncalls:\n  Ok: {{ POST: api/ok, expect: 200 }}\n{action}\n"
+        );
+        match ActionMap::parse_str(&yaml) {
+            Ok(map) => step_problems(&map, Some(&config)).join("; "),
+            Err(e) => format!("{e:#}"),
+        }
+    };
+    for right in [
+        r#"  A: { POST: api/a, persona: "{{param.0}}", body: { t: "{{param.0}}" }, expect: 200 }"#,
+        r#"  A: { type: http, service: "{{param.0}}", method: POST, path: /a, body: { t: "{{param.0}}" }, expect: 200 }"#,
+        r#"  A: { POST: "{{param.0}}/pay", body: { t: "{{param.1}}" }, expect: 200 }"#,
+        r#"  A: { type: http, service: api, method: POST, path: "{{param.0}}", body: { t: "{{param.1}}" }, expect: 200 }"#,
+        r#"  A: { POST: api/a, headers: { authorization: "Bearer {{param.0}}" }, expect: 200 }"#,
+        r#"  A: { POST: api/a, basic: { username: "{{param.0}}", password: "{{param.1}}" }, expect: 200 }"#,
+        r#"  A: { POST: api/a, expect: 200, save: { id: { path: a, regex: "{{param.0}}" } } }"#,
+        r#"  A: { POST: api/a, expect: { status: 200, raw: { integrity: "{{param.0}}" } } }"#,
+        r#"  A: { type: exec, command: echo, args: "{{state.args}}", timeout_s: "{{param.0}}" }"#,
+        r#"  A: { POST: api/a, expect: { status: 200, body: [{ path: a, equals: "{{param.0}}" }, { path: b, one_of: ["{{param.0}}"] }, { path: c, length: "{{param.1}}" }] } }"#,
+        r#"internal: [{ A: { GET: api/a, expect: 200, timeout_s: 2, interval_s: "{{param.0}}" } }]"#,
+    ] {
+        assert_eq!(problems(right), "", "{right}");
+    }
+    // The rest of the same steps is still read.
+    for (wrong, part) in [
+        (
+            r#"  A: { POST: api/a, body: { t: "{{param.0}}" }, expect: OK }"#,
+            "calls.A: data did not match",
+        ),
+        (
+            r#"  A: { POST: api/a, body: { a: "{{param.0}}", b: "{{param.1}}", c: "{{param.2}}", d: "{{param.3}}" }, expect: { json: 1 } }"#,
+            "unknown field `json`",
+        ),
+        (
+            r#"  A: { POST: api/a, name: "pay-{{param.0}}", persona: nobody, expect: 200 }"#,
+            "nobody",
+        ),
+        (
+            r#"  A: { POST: api/a, body: { t: "{{param.0}}" }, expect: 200, save: { a-b: id } }"#,
+            "a-b",
+        ),
+        (
+            r#"internal: [{ A: { sql: "SELECT '{{param.0}}'", expect: [{ path: a, equals: 1 }], timeout_s: 2, interval_s: 5 } }]"#,
+            "interval_s must be",
+        ),
+    ] {
+        let found = problems(wrong);
+        assert!(found.contains(part), "{wrong}\n{found}");
     }
 }

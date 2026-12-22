@@ -37,9 +37,10 @@ pub(crate) struct CompiledCandidate {
 /// A call of the trace that the service may refuse, though the walk went on as if it had not.
 pub(super) struct Contested {
     event: usize,
-    /// 1-based step of the spec, and the statuses that say it was accepted.
+    /// 1-based step of the spec.
     step: usize,
-    accepted: StatusExpect,
+    /// What its answer says.
+    entry: BurstAction,
 }
 
 impl CompiledCandidate {
@@ -69,7 +70,7 @@ impl CompiledCandidate {
                 .and_then(|o| o.statuses.first());
             c.step < self.spec.steps.len()
                 && failed.is_none_or(|step| step > c.step)
-                && status.is_some_and(|s| !c.accepted.accepts(*s))
+                && status.is_some_and(|s| c.entry.happened(*s) == Some(false))
         };
         self.contested.iter().find(refused).map(|c| c.event)
     }
@@ -133,13 +134,15 @@ pub(crate) fn compile_candidate_trace(
                         bail!("contested call '{}' is not a request", transition.action);
                     };
                     let observe = observer.after_refusal(&http, &transition.state)?;
-                    let accepted = http.expect.status.clone();
-                    let entry = transition.burst_action(action, &accepted);
-                    steps.push(Step::Http(contested_step(http, entry, observe)));
+                    let entry = BurstAction {
+                        refused_when_disabled: true,
+                        ..transition.burst_action(action, &http.expect.status)
+                    };
+                    steps.push(Step::Http(contested_step(http, entry.clone(), observe)));
                     contested_calls.push(Contested {
                         event: position,
                         step: steps.len(),
-                        accepted,
+                        entry,
                     });
                     silent_run = 0;
                     continue;
@@ -152,6 +155,7 @@ pub(crate) fn compile_candidate_trace(
             CandidateEvent::ConcurrentBurst {
                 transitions,
                 commuting,
+                contested,
                 ..
             } => {
                 silent_run = 0;
@@ -165,7 +169,10 @@ pub(crate) fn compile_candidate_trace(
                     if expanded.len() == 1
                         && let Step::Http(h) = expanded.into_iter().next().unwrap()
                     {
-                        burst.push(tr.burst_action(tpl, &h.expect.status));
+                        burst.push(BurstAction {
+                            refused_when_disabled: *contested,
+                            ..tr.burst_action(tpl, &h.expect.status)
+                        });
                         http_steps.push(h);
                     } else {
                         bail!(
@@ -269,8 +276,9 @@ fn forbidden_step(
     }
 }
 
-/// A call that one of the service's internal actions may have disabled by now, so a refusal is right
-/// too. The checker still ties the answer to what happened.
+/// A call that one of the service's internal actions may have disabled by now, so a refusal may be
+/// right too. The checker still ties the answer to what happened, and a refusal to a state in which
+/// the call was disabled.
 fn contested_step(http: HttpStep, entry: BurstAction, observe: Option<ObserveSpec>) -> HttpStep {
     let mut one_of = match &http.expect.status {
         StatusExpect::Single(status) => vec![*status],
@@ -355,6 +363,8 @@ fn build_concurrent_step(
         // Competing burst: winners return template status(es), losers return 4xx conflict/rejection
         // or a status their action declares as a refusal.
         all_statuses.extend(burst.iter().flat_map(|b| b.refused.iter().flatten()));
+        let contested = burst.iter().filter(|b| b.refused_when_disabled);
+        all_statuses.extend(contested.flat_map(|b| refusal_statuses(b.refused.as_deref())));
         for &code in COMPETING_BURST_CLIENT_STATUSES {
             all_statuses.insert(code);
         }

@@ -357,25 +357,31 @@ fn a_read_may_find_an_internal_action_already_done() {
     );
 }
 
-/// Checks a trace against a model of one variable, `v`, written as its `Init`, `Next` and actions.
-fn check_small(
-    model: &str,
-    hidden: &[&str],
-    trace: &[(anabasis::spec::Actor, &str)],
-) -> FormalReport {
+/// Writes a model of one variable, `v`, from its `Init`, `Next` and actions, and points `formal` to it.
+fn small_model(model: &str, formal: &mut FormalSpec, hidden: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let module = format!(
         "---- MODULE Small ----\nEXTENDS Integers\nVARIABLE v\n{model}\nSpec == Init /\\ [][Next]_v\n===="
     );
     std::fs::write(dir.path().join("Small.tla"), module).unwrap();
     std::fs::write(dir.path().join("Small.cfg"), "SPECIFICATION Spec\n").unwrap();
-    let mut formal = wallet_formal_spec(FormalMode::Strict);
     formal.spec = "Small.tla".to_string();
     formal.cfg = None;
     formal.constants = BTreeMap::new();
     formal.invariants = Vec::new();
     formal.hidden = Some(if hidden.is_empty() { 0 } else { 4 });
     formal.hidden_actions = hidden.iter().map(|a| a.to_string()).collect();
+    dir
+}
+
+/// Checks a trace against a model of one variable, `v`, written as its `Init`, `Next` and actions.
+fn check_small(
+    model: &str,
+    hidden: &[&str],
+    trace: &[(anabasis::spec::Actor, &str)],
+) -> FormalReport {
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    let dir = small_model(model, &mut formal, hidden);
     let (none, vars) = (BTreeMap::new(), BTreeMap::new());
     let trace: Vec<_> = trace
         .iter()
@@ -466,6 +472,96 @@ Next == Lock \/ Expire \/ Approve"#;
     };
     assert!(run("free").is_empty());
     assert_eq!(run("held"), ["Lock"]);
+}
+
+/// `Pay` was refused in each trace, by a service that says nothing about why.
+#[test]
+fn a_refusal_needs_a_state_that_disables_the_call() {
+    let model = r#"Init == v = "open"
+Pay == v = "open" /\ v' = "paid"
+Expire == v = "open" /\ v' = "expired"
+Renew == v = "expired" /\ v' = "open"
+Close == v = "expired" /\ v' = "closed"
+Next == Pay \/ Expire \/ Renew \/ Close"#;
+    let refused = |hidden: &[&str], after: &str| {
+        let mut formal = wallet_formal_spec(FormalMode::Strict);
+        let dir = small_model(model, &mut formal, hidden);
+        let burst = "burst: [{ action: Pay, refused_when_disabled: true }]";
+        let spec: ObserveSpec =
+            serde_yaml::from_str(&format!("{{ {burst}, state: {{ v: {after} }} }}")).unwrap();
+        let (none, vars) = (BTreeMap::new(), BTreeMap::new());
+        let start = project("state: { v: open }", None, &none, &vars, Some(1), None);
+        let mut pay = project(
+            &serde_yaml::to_string(&spec).unwrap(),
+            None,
+            &none,
+            &vars,
+            Some(2),
+            None,
+        );
+        let entry = pay.burst[0].as_mut().unwrap();
+        (entry.happened, entry.answer) = (Some(false), Some((1, 409)));
+        check_formal_trace(
+            &formal,
+            &wallet_defaults(),
+            &[dir.path().to_path_buf()],
+            &[start, pay],
+        )
+        .unwrap()
+    };
+    // It expired before the request, whatever came later.
+    for (hidden, after) in [
+        (&["Expire"][..], "expired"),
+        (&["Expire", "Close"], "closed"),
+        (&["Expire", "Renew"], "open"),
+    ] {
+        let report = refused(hidden, after);
+        assert_eq!(
+            report.status,
+            FormalStatus::Conforms,
+            "{after}: {}",
+            report.message
+        );
+    }
+    // Nothing that may have happened explains it.
+    for hidden in [&[][..], &["Expire"], &["Renew", "Close"]] {
+        let report = refused(hidden, "open");
+        assert_eq!(report.status, FormalStatus::Mismatch, "{hidden:?}");
+        assert!(
+            report
+                .message
+                .contains("Pay answered 409, but the spec allows it"),
+            "{}",
+            report.message
+        );
+    }
+}
+
+#[test]
+fn refusals_that_exclude_each_other_are_all_named() {
+    let model = r#"Init == v = "open"
+A == v \in {"open", "b"} /\ v' = "done"
+B == v \in {"open", "a"} /\ v' = "done"
+StopA == v = "open" /\ v' = "a"
+StopB == v = "open" /\ v' = "b"
+Next == A \/ B \/ StopA \/ StopB"#;
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    let dir = small_model(model, &mut formal, &["StopA", "StopB"]);
+    let (none, vars) = (BTreeMap::new(), BTreeMap::new());
+    let start = project("state: { v: open }", None, &none, &vars, Some(1), None);
+    let both = "burst: [{ action: A, refused_when_disabled: true }, { action: B, refused_when_disabled: true }]";
+    let mut burst = project(both, None, &none, &vars, Some(2), None);
+    for (i, entry) in burst.burst.iter_mut().flatten().enumerate() {
+        (entry.happened, entry.answer) = (Some(false), Some((i + 1, 409)));
+    }
+    let roots = [dir.path().to_path_buf()];
+    let report = check_formal_trace(&formal, &wallet_defaults(), &roots, &[start, burst]).unwrap();
+    assert_eq!(report.status, FormalStatus::Mismatch);
+    assert!(
+        report.message.contains("A, B were all refused"),
+        "{}",
+        report.message
+    );
 }
 
 #[test]
