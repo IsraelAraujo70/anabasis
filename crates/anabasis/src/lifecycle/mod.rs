@@ -97,6 +97,10 @@ pub struct RunOnceOptions<'a> {
     /// sets it; `run`, `pair`, `mutant`, and `mutant-suite` always start from scratch, and a
     /// run inside a mutant worktree (`worktree_override`) ignores it.
     pub warm: Option<&'a WarmEnvironment>,
+    /// With `warm`: start a brand-new environment instead of reusing the kept one. The suite
+    /// sets it on the repeat of a failed first attempt, so a failure seen in a reused
+    /// environment is checked in a clean one and the two results are classified together.
+    pub fresh_environment: bool,
 }
 
 impl Default for RunOnceOptions<'_> {
@@ -113,6 +117,7 @@ impl Default for RunOnceOptions<'_> {
             run_build: false,
             generate_replay: true,
             warm: None,
+            fresh_environment: false,
         }
     }
 }

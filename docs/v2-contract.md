@@ -1100,7 +1100,11 @@ anabasis mcp
   - `Fail + Fail` → `Fail`
   - `Fail + Pass` → `Flaky`
   - `Inconclusive + Inconclusive` or `Fail + Inconclusive` → `Inconclusive`
-  - `Inconclusive + Pass` → `Pass` (with warning in summary)
+  - `Inconclusive + Pass` → `Pass` (with warning in summary), **unless** the
+    inconclusive attempt has cause `product` (a request took the service down, a
+    `setup` step got a 5xx): that is `Flaky`, like `Fail + Pass`, because a product
+    bug that shows once must not turn green on the second try. Cause `environment`,
+    `spec`, or `limit` keeps the `Pass` with warning
   - Unstarted after `--budget-min` → `NotRun`
   Writes `suite.json`, `suite.md`, and copies replays of non-passing specs into
   `<out>/replays/<id>.{html,md}`. Every non-passing item carries a `cause` and
@@ -1249,7 +1253,7 @@ even when the checker had printed one.
 **Environment reuse (`lifecycle.reuse_environment: true`, Level 2, `suite` only).** A suite worker keeps the services started for one spec, and the per-run containers, for the next spec that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). Between specs it still: truncates service logs, runs `lifecycle.reset`, recreates the database from its template, flushes Redis, and stops and starts fake providers again. It does **not** reset memory or caches inside the services, and a pool that does not reconnect after its database is recreated will fail the next spec, which is why reuse is off by default.
 
 - Reuse is checked with the services' healthchecks first; a service that died is replaced, never reused.
-- A spec that does not pass on a reused environment is repeated once on a new one and the second result stands. When the two results differ in verdict or cause, the result carries a `warning` naming the reused attempt (kept under `fresh-environment/` of the attempt's evidence directory), because state may be leaking between specs.
+- A spec that does not pass on a reused environment is repeated once, as its second attempt, on a brand-new one (the same single retry every failing spec gets, so no third execution), and the two attempts are classified as in [6.2](#62-subcommands): `Fail`/`Inconclusive` with cause `product` followed by `Pass` is `Flaky` (exit `1`, the failing attempt's evidence and cause cited), never `Pass`. The summary names both explanations, intermittent product behavior or state another spec left inside the service, and the remedy for the second: `requires.fresh_environment: true`. `Fail` on both is `Fail`. A reused attempt that was inconclusive for `environment`, `spec`, or `limit` reasons followed by `Pass` stays `Pass` with a warning. `attempts` is `2` and both attempts' evidence is kept. Reuse on or off never changes the status or exit code of an intermittent bug.
 - A passing run keeps its environment for the next spec; any other run tears it down. So does a run that leaves state anabasis cannot put back: a spec with a `clock` step, a chaos provider in play, or per-run containers/compose (suite-scoped containers are kept and their `setup` hooks re-run on every spec).
 - `pair`, `mutant`, and `mutant-suite` never reuse (neither across their sides nor between runs), and `run` always starts from scratch.
 

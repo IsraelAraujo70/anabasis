@@ -141,9 +141,12 @@ pub struct RunResult {
     /// Wall-clock time per phase (teardown, database, startup, steps, probes, formal).
     #[serde(default)]
     pub phases: PhaseTimings,
-    /// Non-fatal note, e.g. a run that failed in a reused environment but not in a fresh one.
+    /// Non-fatal note, e.g. a transient error that was retried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// The run used an environment kept from a previous spec (`lifecycle.reuse_environment`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused_environment: bool,
     /// Proof steps that matched: step name -> redacted detail.
     pub proofs: BTreeMap<String, String>,
     pub forged_ip: bool,
@@ -423,6 +426,7 @@ pub fn execute(
             cause,
             phases,
             warning: None,
+            reused_environment: false,
             proofs,
             forged_ip: spec.requires.forge_origin_ip,
             formal: formal_summary,

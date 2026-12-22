@@ -82,14 +82,6 @@ impl PhaseClock {
     }
 }
 
-fn outcome_word(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Pass => "passed",
-        Outcome::Fail => "failed",
-        Outcome::Inconclusive => "was inconclusive",
-    }
-}
-
 impl Workbench {
     // -------------------------------------------------------------------------
     // Lifecycle hook runner
@@ -381,9 +373,9 @@ impl Workbench {
         Ok(result)
     }
 
-    /// Runs one spec in `ctx`. With a [`WarmEnvironment`] in `opts` (suite workers only) a spec
-    /// that failed on a *reused* environment is repeated once on a brand-new one, and the second
-    /// result stands, with a warning when the two disagree.
+    /// Runs one spec in `ctx`. With a [`WarmEnvironment`] in `opts` (suite workers only) the
+    /// run takes the environment kept from the previous spec when it matches; the suite repeats
+    /// a failure in a brand-new one (`opts.fresh_environment`) and classifies both runs.
     fn run_once_in_context(
         &self,
         spec: &ReproductionSpec,
@@ -393,53 +385,19 @@ impl Workbench {
         let warm = opts
             .warm
             .filter(|_| opts.worktree_override.is_none() && self.reuse_environment_enabled());
-        let Some(warm) = warm else {
-            return self
-                .run_once_attempt(spec, ctx, opts, WarmMode::Off)
-                .map(|(result, _)| result);
-        };
-
-        let mode = if spec.requires.fresh_environment {
-            WarmMode::Fresh {
+        let mode = match warm {
+            None => WarmMode::Off,
+            // The spec opted out: never reuse, never keep.
+            Some(warm) if spec.requires.fresh_environment => WarmMode::Fresh {
                 warm,
                 retain: false,
-            }
-        } else {
-            WarmMode::Reuse(warm)
+            },
+            Some(warm) if opts.fresh_environment => WarmMode::Fresh { warm, retain: true },
+            Some(warm) => WarmMode::Reuse(warm),
         };
-        let (first, reused) = self.run_once_attempt(spec, ctx, opts, mode)?;
-        if !reused || first.outcome == Outcome::Pass {
-            return Ok(first);
-        }
-
-        // Failed on a reused environment: never trust it. Repeat on a new one.
-        warm.discard();
-        let fresh_dir = opts.out_dir.map(|dir| dir.join("fresh-environment"));
-        let mut retry_opts = opts.clone();
-        retry_opts.out_dir = fresh_dir.as_deref();
-        let (mut second, _) = self.run_once_attempt(
-            spec,
-            &ctx.fresh_run(),
-            &retry_opts,
-            WarmMode::Fresh { warm, retain: true },
-        )?;
-        // The reused attempt's time was spent too.
-        second.phases.add(&first.phases);
-        if first.outcome != second.outcome || first.cause != second.cause {
-            let note = format!(
-                "failed in a reused environment ({}: {}) but {} in a fresh one; the fresh result stands. \
-                 State may be leaking between specs (reused-environment evidence: {})",
-                outcome_word(first.outcome),
-                first.summary,
-                outcome_word(second.outcome),
-                first.evidence_dir.display()
-            );
-            second.warning = Some(match second.warning.take() {
-                Some(prev) => format!("{prev}; {note}"),
-                None => note,
-            });
-        }
-        Ok(second)
+        let (mut result, reused) = self.run_once_attempt(spec, ctx, opts, mode)?;
+        result.reused_environment = reused;
+        Ok(result)
     }
 
     /// One attempt. Returns the result and whether a reused environment served it.

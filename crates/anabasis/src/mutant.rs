@@ -1411,6 +1411,7 @@ steps:
                     cause: None,
                     phases: Default::default(),
                     warning: None,
+                    reused_environment: false,
                     proofs: BTreeMap::new(),
                     forged_ip: true,
                     formal: Some(FormalSummary {

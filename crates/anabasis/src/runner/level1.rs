@@ -445,6 +445,7 @@ pub(crate) fn early_inconclusive_stage(
         cause: Some(Cause::Environment),
         phases: PhaseTimings::default(),
         warning: None,
+        reused_environment: false,
         proofs: BTreeMap::new(),
         forged_ip: spec.requires.forge_origin_ip,
         formal: None,

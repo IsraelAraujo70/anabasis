@@ -26,6 +26,9 @@ Measured on one machine (debug build, 3 s boot):
 | `reuse_environment: true` | 3.4 s | 3 203 | 56 | 28 | 1 |
 
 Reuse does not reset memory inside the service: `GET /hits` counts across specs. A spec that needs
-a pristine process sets `requires.fresh_environment: true`; a spec that only fails because the
-process was reused is repeated on a new environment and the second result stands, with a
-`warning` saying so.
+a pristine process sets `requires.fresh_environment: true`. A spec that fails on a reused
+environment is repeated on a new one as its second attempt; if it then passes, the result is
+`Flaky` (exit 1), never `Pass`, and the summary says the cause is either intermittent behavior or
+state another spec left in the service (the remedy for the latter is `requires.fresh_environment`).
+`GET /coin` and `GET /crash-once` (used by the tests) fail on the first call ever and work after
+that, like an intermittent product bug: the result is `Flaky` with reuse on or off.

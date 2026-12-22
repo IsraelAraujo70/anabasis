@@ -313,6 +313,7 @@ pub(crate) fn execute_side_run(
             generate_replay: false,
             // Both sides of a pair always start from scratch: state must never leak across them.
             warm: None,
+            fresh_environment: false,
         },
     ) {
         Ok(res) => res,
@@ -331,6 +332,7 @@ pub(crate) fn execute_side_run(
                 cause: Some(crate::cause::Cause::Environment),
                 phases: Default::default(),
                 warning: None,
+                reused_environment: false,
                 proofs: BTreeMap::new(),
                 forged_ip: spec.requires.forge_origin_ip,
                 formal: None,
@@ -539,6 +541,7 @@ steps:
                 cause: None,
                 phases: Default::default(),
                 warning: None,
+                reused_environment: false,
                 proofs: BTreeMap::from([("check scope".to_string(), "status 404".to_string())]),
                 forged_ip: false,
                 formal,

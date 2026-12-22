@@ -22,11 +22,7 @@ pub(super) enum Liveness {
 }
 
 /// Looks at `service` once: the process first, then its configured healthcheck.
-pub(super) fn probe_service(
-    config: &ProjectConfig,
-    target: &RunTarget,
-    service: &ResolvedService,
-) -> Liveness {
+pub(super) fn probe_service(config: &ProjectConfig, service: &ResolvedService) -> Liveness {
     let pid = service.pid.or_else(|| {
         service.pid_file.as_ref().and_then(|p| {
             std::fs::read_to_string(p)
@@ -34,7 +30,6 @@ pub(super) fn probe_service(
                 .and_then(|s| s.trim().parse::<u32>().ok())
         })
     });
-    let _ = target;
     let pid_alive = pid.and_then(provider::pid_alive);
     if pid_alive == Some(false) {
         return Liveness::Down(format!("its process (pid {}) is gone", pid.unwrap_or(0)));
@@ -117,7 +112,7 @@ pub(super) fn diagnose_transport_error(
 
     let mut unknown = Vec::new();
     for svc in &services {
-        match probe_service(config, target, svc) {
+        match probe_service(config, svc) {
             Liveness::Down(why) => {
                 return (
                     Cause::Product,

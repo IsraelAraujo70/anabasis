@@ -501,37 +501,121 @@ fn without_reuse_every_spec_starts_its_own_environment() {
 }
 
 #[test]
-fn a_spec_that_only_fails_because_of_reuse_is_repeated_fresh_and_the_second_result_stands() {
+fn a_spec_that_only_fails_because_of_reuse_is_repeated_fresh_and_reported_flaky() {
     let fx = Fixture::new(|y| y, false);
     fx.spec("a-hits.yaml", HITS_SPEC);
     fx.spec("c-pristine.yaml", PRISTINE_SPEC);
 
     let out = fx.suite();
     let c = out.items.iter().find(|i| i.id == "c-pristine").unwrap();
+    // Reuse never turns a failure into a pass: it failed in the reused environment, passed
+    // in the fresh one, and that is Flaky, exit 1, with the failure's evidence cited.
+    assert_eq!(c.status, SuiteStatus::Flaky, "{}", c.summary);
+    assert_eq!(c.cause, Some(Cause::Product));
     assert_eq!(
-        c.status,
-        SuiteStatus::Pass,
-        "passes in a fresh environment: {}",
-        c.summary
+        c.attempts, 2,
+        "the reused run and the fresh one, nothing more"
     );
-    let warning = c.warning.as_deref().expect("the disagreement is reported");
-    assert!(warning.contains("reused environment"), "{warning}");
-    assert!(warning.contains("the fresh result stands"), "{warning}");
+    assert_eq!(out.exit_code(), 1);
+    for hint in [
+        "reused environment",
+        "intermittent",
+        "another spec",
+        "requires.fresh_environment: true",
+    ] {
+        assert!(c.summary.contains(hint), "{hint}: {}", c.summary);
+    }
     assert_eq!(fx.starts(), 2, "first environment, then the fresh repeat");
-    // The reused attempt's evidence is kept next to the fresh one.
-    let evidence = c.evidence.as_ref().expect("cited evidence");
-    assert!(
-        evidence.to_string_lossy().contains("fresh-environment"),
-        "{evidence:?}"
-    );
+    assert!(out.items.iter().find(|i| i.id == "a-hits").unwrap().status == SuiteStatus::Pass);
 
-    // Control: with reuse off the same two specs pass with no warning at all.
-    let cold = Fixture::new(reuse_off, false);
-    cold.spec("a-hits.yaml", HITS_SPEC);
-    cold.spec("c-pristine.yaml", PRISTINE_SPEC);
-    let cold_out = cold.suite();
-    assert!(cold_out.items.iter().all(|i| i.status == SuiteStatus::Pass));
-    assert!(cold_out.items.iter().all(|i| i.warning.is_none()));
+    // The spec's own remedy works: asking for a fresh environment makes it pass for real.
+    let fixed = Fixture::new(|y| y, false);
+    fixed.spec("a-hits.yaml", HITS_SPEC);
+    fixed.spec(
+        "c-pristine.yaml",
+        &PRISTINE_SPEC.replace(
+            "requires: { services: [api] }",
+            "requires: { services: [api], fresh_environment: true }",
+        ),
+    );
+    let fixed_out = fixed.suite();
+    assert!(
+        fixed_out
+            .items
+            .iter()
+            .all(|i| i.status == SuiteStatus::Pass)
+    );
+    assert_eq!(fixed_out.exit_code(), 0);
+}
+
+const COIN_SPEC: &str = r#"id: ID
+title: an endpoint that fails once and then works
+source: warm-e2e
+requires: { services: [api] }
+steps:
+  - type: http
+    name: flip
+    role: proof
+    service: api
+    method: GET
+    path: PATH
+    expect: { status: 200 }
+"#;
+
+fn coin_spec(id: &str, path: &str) -> String {
+    COIN_SPEC.replace("ID", id).replace("PATH", path)
+}
+
+#[test]
+fn an_intermittent_product_bug_is_flaky_with_and_without_reuse() {
+    let run = |config: fn(String) -> String| {
+        let fx = Fixture::new(config, false);
+        fx.spec("s0.yaml", &get_spec("s0", "proof", "/info", None));
+        fx.spec("s1.yaml", &coin_spec("s1", "/coin"));
+        let out = fx.suite();
+        let s1 = out.items.iter().find(|i| i.id == "s1").unwrap().clone();
+        let s0 = out.items.iter().find(|i| i.id == "s0").unwrap().clone();
+        (s0, s1, out.exit_code())
+    };
+    let (on_s0, on_s1, on_exit) = run(|y| y);
+    let (off_s0, off_s1, off_exit) = run(reuse_off);
+
+    for (label, s0, s1, exit) in [
+        ("reuse on", on_s0, on_s1.clone(), on_exit),
+        ("reuse off", off_s0, off_s1.clone(), off_exit),
+    ] {
+        assert_eq!(s0.status, SuiteStatus::Pass, "{label}");
+        assert_eq!(s1.status, SuiteStatus::Flaky, "{label}: {}", s1.summary);
+        assert_eq!(s1.cause, Some(Cause::Product), "{label}");
+        assert_eq!(s1.attempts, 2, "{label}");
+        assert_eq!(exit, 1, "{label}");
+        assert!(s1.summary.contains("500"), "{label}: {}", s1.summary);
+    }
+    // Only the reused run can wonder whether leftover state is to blame.
+    assert!(on_s1_mentions_reuse(&on_s1), "{}", on_s1.summary);
+    assert!(!off_s1.summary.contains("reused environment"));
+}
+
+fn on_s1_mentions_reuse(item: &anabasis::suite::SuiteItem) -> bool {
+    item.summary.contains("reused environment")
+        && item.summary.contains("requires.fresh_environment: true")
+}
+
+#[test]
+fn a_service_that_dies_once_is_flaky_not_green_with_and_without_reuse() {
+    for config in [(|y| y) as fn(String) -> String, reuse_off] {
+        let fx = Fixture::new(config, false);
+        fx.spec("s0.yaml", &get_spec("s0", "proof", "/info", None));
+        fx.spec("s1.yaml", &get_spec("s1", "setup", "/crash-once", None));
+        let out = fx.suite();
+        let s1 = out.items.iter().find(|i| i.id == "s1").unwrap();
+        assert_eq!(s1.status, SuiteStatus::Flaky, "{}", s1.summary);
+        assert_eq!(s1.cause, Some(Cause::Product), "{}", s1.summary);
+        assert!(!s1.retried_after_inconclusive);
+        assert_eq!(s1.attempts, 2);
+        assert!(s1.summary.contains("went down"), "{}", s1.summary);
+        assert_eq!(out.exit_code(), 1);
+    }
 }
 
 #[test]

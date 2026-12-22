@@ -216,7 +216,7 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
             startup_err: None,
             reservation: None,
         },
-        |state, loaded| {
+        |state, loaded, repeat| {
             if use_suite_containers || reuse_environment {
                 // A reusing worker holds one slot for its whole life: the services it keeps
                 // running live on that slot's ports.
@@ -251,6 +251,7 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
                     reservation: state.reservation.as_deref(),
                     reused_containers: state.suite_containers.as_ref(),
                     warm: state.warm.as_ref(),
+                    fresh_environment: repeat,
                     out_dir: Some(&attempt_dir),
                     spec_dir: Some(spec_dir),
                     skip_formal,

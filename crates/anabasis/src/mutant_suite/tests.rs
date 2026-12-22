@@ -81,6 +81,7 @@ fn make_run_result(
         cause: None,
         phases: Default::default(),
         warning: None,
+        reused_environment: false,
         proofs: BTreeMap::new(),
         forged_ip: false,
         formal: formal_summary,
