@@ -861,9 +861,35 @@ Reports from before it have no `reach`.
 
 The summary of a failure has the order. `together` is the most requests that were
 at the database at the same time: with 5 requests and a pool of 2 it is 2, and
-that is all that was ordered. `background` lists the commands the
-service sends by itself (a worker, a health check): they are recognized because
-they were also seen before the first request of the run, and they are not held.
+that is all that was ordered. `background` lists the commands that belong to no
+request, and were not held.
+
+**Whose a command is.** Only one request runs in the service at a time, so a
+command that comes is of the request that is running, or of one that was silent
+for so long that another one went, unless the service sent it by itself (a cron, a
+worker, a health check). The words do not tell, because with an ORM a cron and a
+request send the same ones. So a command whose words were also seen before the
+first request of the run waits, and two things tell:
+
+- *The connection.* When the service had sent these words on this connection, and
+  no request ever used it, it is most likely a worker's: it passes as soon as the
+  request goes on without it (another command, or its answer).
+- *The time.* On any other connection it is held as of the request when it came
+  within 10 ms of something the request did (sent a command, got an answer, opened
+  a connection), or on a connection opened during the burst, because a request may
+  use two connections at once. Otherwise it passes when the request goes on without
+  it.
+
+When the request stays silent instead, for 30 ms right after it moved and for
+200 ms otherwise, the command is its own, and is held as any other one. All this
+is about the first command of a transaction, and the others follow it. In a
+transaction taken for the service's, a command the service never sent before is
+held all the same. A transaction that was open when the requests were sent is the
+service's.
+
+A command that is only likely to be of a request counts for `together` once the
+request goes on right after it. So a worker does not stand in for a request that
+waits for a lock in memory.
 
 **When the order was not controlled**, `uncontrolled` says why, and a run whose
 answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
@@ -874,10 +900,10 @@ answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
   lock and not answered;
 - the service asks for TLS: the proxy has none, use `sslmode=disable`;
 - the hold may have changed an answer (`disturbed: true`): a request was held for
-  1.5 s, the database ended a command or a connection by a timeout, the service
-  cancelled a command, or a connection closed in the middle of one. Then a wrong
-  answer does not count as a failure either. A search tries such a schedule once
-  more.
+  1.5 s, also one that was already answered, the database ended a command or a
+  connection by a timeout, the service cancelled a command, or a connection
+  closed in the middle of one. Then a wrong answer does not count as a failure
+  either. A search tries such a schedule once more.
 
 A failure without `disturbed` stays a failure, controlled or not.
 
@@ -909,6 +935,39 @@ proxy that ends with the run. It behaves as with `requires.fresh_environment`.
 a queue or in memory runs when it runs. A lease or lock that expires in less than
 1.5 s can expire because of the hold. A connection pooler between the service and
 Postgres hides which connection waits for which.
+
+Whose a command is comes from what is seen. These are not held, and only
+`background` shows them:
+
+- a command that a request sends together with another one, when its words and its
+  connection were used by the service before the first request and by no request
+  since;
+- a command whose words the service also sends by itself, when a request sends it
+  on a second connection more than 10 ms after it last did something;
+- a command that begins after its request was answered.
+
+These are held, but may be counted for the wrong request, which adds to its
+switches or makes a recorded `order` match less:
+
+- a command of a cron that uses the connections of the requests, when it comes
+  within 10 ms of something the request did, or while it computes. On a busy
+  machine it may stand in for the request, and the search then ends without control
+  (exit `2`), with the reason. On a connection of its own it adds nothing;
+- a command of a worker that the service had not sent before the first request,
+  such as the update of an outbox that was empty until then. When it comes while a
+  request waits for a lock in memory, `together` counts it too;
+- a command of a request that was silent for more than 250 ms, as when it waits
+  for another service, if the one that went instead is not at the database either.
+  A race right after such a pause can be missed.
+
+An `order` says which request goes, not which command. When a request uses two
+connections at once, the one that comes first is up to the service, so a recorded
+`order` may stand for other commands the next time, and a repeat of it may pass
+with the bug still there. For such a request keep `schedules`. Its search may also
+end without control (exit `2`), with the reason.
+
+A part of the service that reaches the database by another address (a replica, a
+Unix socket, a URL built from parts) is not seen at all.
 
 ---
 
