@@ -149,6 +149,8 @@ How to move from v2, with each error and what to do: [`docs/migrating-to-v3.md`]
   - `anabasis explore --interleave N` does it for every burst, and the repro carries the order.
   - Nothing changes for specs without it: no proxy is started.
   - `examples/pg-race`: a Node service with two races and no sleep.
+  - **A green says how far the search went.** A request may have dozens of commands, and a small `schedules` switches only at the first ones (a login, a permission check), never at the write. A passing search that did not try every single switch now says `only 5 of 54 single switches were tried` and what to do (more `schedules`, or another `seed`), in the `summary` and in the `warning` (so a suite shows it). If some request has not run first, the total is `at least`. Nothing is said when all were tried, or on a failure. `interleave.reach` in the result has `switches_tried` and `switches_total` for each step, and `explore.json` adds them over all runs; reports from before have no `reach`. The order of the search does not change.
+  - Action maps: the contract (Section 5.4) names two false alarms that come from the map, an id that the server gives and a fixture that fixes a choice the model leaves open.
 
 ## 2.2.2 - 2026-12-18
 

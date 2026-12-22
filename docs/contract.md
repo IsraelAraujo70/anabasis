@@ -791,7 +791,26 @@ request sends the next one, is answered, or waits for a lock. The search first
 runs one request after the other, then stops a request before each of its
 commands and lets another one run to its end, and then tries pairs of switches.
 One switch is enough for most races, so a budget as large as the number of
-commands of a request covers them.
+commands of a request covers them. A real request may have dozens of commands
+(a login, a permission check, then the write), so a small budget may never switch
+at the one where the race is: with `seed: 0` the search goes from the earliest
+command on, and `schedules: 6` on a request of 55 commands switches only at the
+first five, which are rarely the write.
+
+**What a green covers.** A *single switch* stops one request before one of its
+commands and lets another run to its end. A search that passes without having
+tried all of them says so, in the `summary` and in the `warning` of the result
+(which a suite shows too), and names the step:
+
+```text
+'charge-twice': only 5 of 54 single switches were tried, so a race at a command that was never switched was not looked for; raise schedules to 55 or more to try them all, or change seed to try others
+```
+
+When some request has not yet run first, the total is not known: the note says
+`only 5 of at least 20 single switches` and asks for more `schedules`, with no
+number to reach. With every single switch tried there is no note. A failure has
+none either. `schedules` is at most `500`: for a request with more commands than
+that, `seed` is the way to try others.
 
 **Locks.** When a command waits for a lock (`pg_blocking_pids`, asked on a
 connection of its own), the request that holds it goes on. `lock_waits` counts
@@ -805,8 +824,14 @@ possible. Entries for a request that was already answered are skipped, and
 
 ```json
 { "schedules": 2, "orders": 2,
-  "bursts": [{ "step": "charge-twice", "order": [1, 2, 2, 1], "connections": 2, "together": 2, "lock_waits": 0 }] }
+  "bursts": [{ "step": "charge-twice", "order": [1, 2, 2, 1], "connections": 2, "together": 2, "lock_waits": 0 }],
+  "reach": [{ "step": "charge-twice", "switches_tried": 1, "switches_total": 3 }] }
 ```
+
+`reach` has one entry for each step that searches, never added across steps:
+`switches_tried` of `switches_total` single switches (see *What a green covers*).
+`total_at_least: true` appears when `switches_total` is only what is known so far.
+Reports from before it have no `reach`.
 
 The summary of a failure has the order. `together` is the most requests that were
 at the database at the same time: with 5 requests and a pool of 2 it is 2, and
@@ -1382,6 +1407,22 @@ probes and projections are replaced, and a key set to `null` is taken out.
 `concurrency: { enabled, same_action_groups }`, which lets `synthesize` send
 consecutive calls of one action at the same time.
 
+**Two false alarms that come from the map.** Neither is a bug of the service:
+
+- *The id is born on the server.* A probe names the first thing created `t1`,
+  while the path of the walk may begin with `t2`, so the row read is not the one
+  the call made. Recognize each item by a value the test chose, such as the
+  amount (`WHERE amount = {{param.1}}`), and not by its position or its id.
+- *The fixture fixes a choice that the model leaves open.* If the fixture makes
+  every account approve, a path in which one is refused never happens, and a map
+  that expects its effect fails on a run that is right. Expect only the effect
+  of a path the fixture can take, and leave the other to the model.
+
+**Read `gaps` before trusting an `explore` with no bugs.** No bug only says that
+the walks that ran conformed; `gaps` says which actions no walk showed the
+service doing. A map has passed green without ever running its main action, and
+only `gaps` showed it.
+
 **What the map leaves out** is reported. `explore` lists every uncovered action
 in `gaps` with the reason: not in the map, internal without a wait, simulated,
 refused every time it was called (and how many), or never reached. `synthesize`
@@ -1501,8 +1542,10 @@ the command to run instead, with the arguments they were given.
   failure) automatically shrinks the trace via model-grounded delta debugging
   (`--shrink-budget`, default `20`). `--interleave N` puts
   `interleave: { schedules: N }` on every burst (Section 4.7), and each repro has
-  the `order` that failed; `interleave` in `explore.json` counts the runs, and when
-  no burst was controlled the exit code is `2`. Writes `explore.json`, `explore.md`,
+  the `order` that failed; `interleave` in `explore.json` counts the runs and adds
+  `switches_tried` and `switches_total` over all of them (`total_at_least` when the
+  total is only what is known), and `explore.md` says once, not per run, when not
+  every single switch was tried. When no burst was controlled the exit code is `2`. Writes `explore.json`, `explore.md`,
   `repro-<n>.yaml`, and dual-track `repro-<n>-replay.{html,md}`.
 - `check`: Model-checks TLA+ on the embedded `everystate`, without an
   `anabasis.yaml` or any service. `check <MODEL.tla> [--cfg <FILE>]` checks one

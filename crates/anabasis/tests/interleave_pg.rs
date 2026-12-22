@@ -298,6 +298,39 @@ fn rate_by_chance() {
     }
 }
 
+/// A green that did not switch at every command says so, and one that did says nothing.
+#[test]
+fn a_pass_that_did_not_try_every_single_switch_says_so() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+
+    let small = project.run(&CHARGE, "{ schedules: 2 }");
+    small.expect(0, "a small budget on the fixed version");
+    let reach = &small.json["interleave"]["reach"][0];
+    let (tried, total) = (&reach["switches_tried"], &reach["switches_total"]);
+    assert_eq!(reach["step"], "both", "{}", small.log);
+    assert_eq!(tried, 1, "{}", small.log);
+    let total = total.as_u64().expect("total");
+    assert!(total > 1, "{}", small.log);
+    assert_eq!(reach["total_at_least"], Value::Null, "{}", small.log);
+    let note = format!("only 1 of {total} single switches were tried");
+    for text in ["warning", "summary"] {
+        let text = small.json[text].as_str().unwrap_or_default();
+        assert!(text.contains(&note), "{note}: {}", small.log);
+        assert!(text.contains("raise schedules to"), "{}", small.log);
+    }
+
+    // As many schedules as it takes: the one that runs a request alone, and every switch.
+    let all = project.run(&CHARGE, &format!("{{ schedules: {} }}", total + 1));
+    all.expect(0, "a budget that covers every single switch");
+    let reach = &all.json["interleave"]["reach"][0];
+    assert_eq!(reach["switches_tried"], total, "{}", all.log);
+    assert_eq!(reach["switches_total"], total, "{}", all.log);
+    assert_eq!(all.json["warning"], Value::Null, "{}", all.log);
+    let summary = all.json["summary"].as_str().unwrap_or_default();
+    assert!(!summary.contains("single switch"), "{}", all.log);
+}
+
 #[test]
 fn a_pool_of_one_connection_is_not_controlled() {
     let Some(db) = Db::create() else { return };

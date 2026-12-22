@@ -24,7 +24,7 @@ use crate::spec::{HttpConcurrentStep, ReproductionSpec, Step};
 
 pub use burst::{Burst, BurstReport};
 pub use proxy::PgProxy;
-pub use schedule::{Plan, Planner};
+pub use schedule::{Plan, Planner, Reach};
 
 /// Most schedules one step may ask for.
 pub const MAX_SCHEDULES: usize = 500;
@@ -89,6 +89,70 @@ pub struct InterleaveSummary {
     pub orders: usize,
     /// The bursts of the run this result describes: the one that failed, or else the last one.
     pub bursts: Vec<StepBurst>,
+    /// For each step that searches, how many of its single switches were tried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reach: Vec<StepReach>,
+}
+
+/// How far the search of one step went. A single switch stops a request before one of its
+/// commands and lets another request run to its end: most races need only that.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StepReach {
+    pub step: String,
+    /// Single switches tried.
+    pub switches_tried: usize,
+    /// Single switches there are. At least this many when `total_at_least` is set: some request
+    /// has not run first yet, and its switches are not counted.
+    pub switches_total: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub total_at_least: bool,
+}
+
+impl StepReach {
+    fn of(step: &str, reach: Reach) -> Self {
+        Self {
+            step: step.to_string(),
+            switches_tried: reach.tried,
+            switches_total: reach.total,
+            total_at_least: !reach.exact,
+        }
+    }
+
+    /// Every single switch was tried.
+    pub fn complete(&self) -> bool {
+        !self.total_at_least && self.switches_tried == self.switches_total
+    }
+
+    /// What a search that did not try them all leaves unsaid, and what to do about it.
+    /// `cover` is how many schedules it takes to try them all, when that is known.
+    fn note(&self, cover: Option<usize>) -> Option<String> {
+        if self.complete() {
+            return None;
+        }
+        let (tried, total) = (self.switches_tried, self.switches_total);
+        let tried_of = match (self.total_at_least, tried) {
+            (true, 0) => "no single switch was tried (not every request has run first yet)".into(),
+            (true, _) => format!(
+                "only {tried} of at least {total} single switches were tried (not every request has run first yet)"
+            ),
+            (false, _) => format!("only {tried} of {total} single switches were tried"),
+        };
+        let what_to_do = match cover {
+            Some(n) if n <= MAX_SCHEDULES => {
+                format!(
+                    "raise schedules to {n} or more to try them all, or change seed to try others"
+                )
+            }
+            Some(_) => format!(
+                "they take more than {MAX_SCHEDULES} schedules, which is the most there is, so change seed to try others"
+            ),
+            None => "raise schedules to try more, or change seed to try others".into(),
+        };
+        Some(format!(
+            "'{}': {tried_of}, so a race at a command that was never switched was not looked for; {what_to_do}",
+            self.step
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +168,7 @@ impl InterleaveSummary {
             schedules: 1,
             orders: 1,
             bursts,
+            reach: Vec::new(),
         })
     }
 
@@ -248,6 +313,7 @@ pub(crate) fn search(
             }
             summary.schedules = done;
             summary.orders = seen.len();
+            summary.reach = reach_of(&searches);
         }
         match result.outcome {
             Outcome::Fail => return Ok(result),
@@ -271,12 +337,29 @@ pub(crate) fn search(
     if let Some(summary) = &mut result.interleave {
         summary.schedules = done;
         summary.orders = seen.len();
+        summary.reach = reach_of(&searches);
+    }
+    // A green that did not try every single switch says so, in both places a reader looks.
+    let mut left_out: Vec<String> = Vec::new();
+    if result.outcome == Outcome::Pass {
+        left_out = searches
+            .iter()
+            .filter_map(|(step, (_, planner))| {
+                StepReach::of(step, planner.reach()).note(planner.schedules_to_cover())
+            })
+            .collect();
+        warnings.extend(left_out.iter().cloned());
     }
     // What was counted when this result was made may not be all.
     result.phases = phases;
     result.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     let orders = seen.len();
     result.summary = match result.outcome {
+        Outcome::Pass if !left_out.is_empty() => format!(
+            "{} ({done} schedules, {orders} different orders; {})",
+            result.summary,
+            left_out.join("; ")
+        ),
         Outcome::Pass => format!(
             "{} ({done} schedules, {orders} different orders)",
             result.summary
@@ -287,6 +370,14 @@ pub(crate) fn search(
         ),
     };
     Ok(result)
+}
+
+/// How far each searching step got.
+fn reach_of(searches: &BTreeMap<String, (usize, Planner)>) -> Vec<StepReach> {
+    searches
+        .iter()
+        .map(|(step, (_, planner))| StepReach::of(step, planner.reach()))
+        .collect()
 }
 
 /// Why this run counts for nothing. A service that went down is another matter: that is the
@@ -363,4 +454,226 @@ pub(crate) fn check_redirected(proxy: Option<&Arc<PgProxy>>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::schedule::{Choice, Chooser, Standing};
+    use super::*;
+
+    /// A spec with one `http_concurrent` step per entry: its name, the paths of its requests and
+    /// `schedules`.
+    fn spec(steps: &[(&str, &[&str], usize)]) -> ReproductionSpec {
+        let mut yaml = String::from("id: reach\ntitle: Reach\nsource: unit test\nsteps:\n");
+        for (name, paths, schedules) in steps {
+            yaml.push_str(&format!(
+                "  - type: http_concurrent\n    name: {name}\n    interleave: {{ schedules: {schedules} }}\n    requests:\n"
+            ));
+            for path in *paths {
+                yaml.push_str(&format!(
+                    "      - {{ service: api, method: POST, path: {path} }}\n"
+                ));
+            }
+            yaml.push_str("    expect:\n      status: { one_of: [201] }\n");
+        }
+        ReproductionSpec::parse_str(&yaml).expect("spec")
+    }
+
+    /// The order in which `plan` releases the commands of requests with these many commands.
+    fn released(plan: Plan, commands: &[usize]) -> Vec<usize> {
+        let mut left = commands.to_vec();
+        let mut chooser = Chooser::new(plan);
+        let mut order = Vec::new();
+        loop {
+            let standing: Vec<Standing> = left
+                .iter()
+                .map(|n| {
+                    if *n > 0 {
+                        Standing::Ready
+                    } else {
+                        Standing::Finished
+                    }
+                })
+                .collect();
+            let Choice::Release(k) = chooser.choose(&standing) else {
+                return order;
+            };
+            left[k - 1] -= 1;
+            order.push(k);
+        }
+    }
+
+    fn result(outcome: Outcome, bursts: Vec<StepBurst>) -> RunResult {
+        RunResult {
+            spec_id: "reach".into(),
+            outcome,
+            summary: "all steps as expected".into(),
+            evidence_dir: PathBuf::new(),
+            steps_dir: PathBuf::new(),
+            steps_file: PathBuf::new(),
+            duration_ms: 0,
+            cause: None,
+            phases: PhaseTimings::default(),
+            warning: None,
+            reused_environment: false,
+            proofs: BTreeMap::new(),
+            forged_ip: false,
+            formal: None,
+            replay: None,
+            interleave: InterleaveSummary::of(bursts),
+            formal_report: None,
+            observations: Vec::new(),
+            secrets: Vec::new(),
+        }
+    }
+
+    /// Searches `spec`, whose steps have requests with `commands` database commands each. The run
+    /// number `fails_at` (from 1) is a `Fail`, when there is one.
+    fn searched(
+        spec: &ReproductionSpec,
+        commands: &[(&str, &[usize])],
+        fails_at: Option<usize>,
+    ) -> RunResult {
+        let mut runs = 0;
+        search(spec, |spec| {
+            runs += 1;
+            let bursts = super::steps(spec)
+                .map(|(step, interleave)| {
+                    let commands = commands.iter().find(|(name, _)| *name == step.name);
+                    StepBurst {
+                        step: step.name.clone(),
+                        report: BurstReport {
+                            order: released(interleave.plan(), commands.expect("step").1),
+                            connections: 2,
+                            together: 2,
+                            lock_waits: 0,
+                            unmatched: 0,
+                            background: Vec::new(),
+                            uncontrolled: None,
+                            cause: None,
+                            disturbed: false,
+                        },
+                    }
+                })
+                .collect();
+            let outcome = if fails_at == Some(runs) {
+                Outcome::Fail
+            } else {
+                Outcome::Pass
+            };
+            Ok(result(outcome, bursts))
+        })
+        .expect("search")
+    }
+
+    fn reach(result: &RunResult) -> Vec<(String, usize, usize, bool)> {
+        let summary = result.interleave.as_ref().expect("interleave");
+        let steps = summary.reach.iter();
+        steps
+            .map(|r| {
+                (
+                    r.step.clone(),
+                    r.switches_tried,
+                    r.switches_total,
+                    r.total_at_least,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_search_that_tried_every_single_switch_has_no_warning() {
+        let spec = spec(&[("both", &["/a", "/a"], 10)]);
+        let out = searched(&spec, &[("both", &[4, 4])], None);
+        assert_eq!(out.outcome, Outcome::Pass);
+        assert_eq!(out.warning, None);
+        assert!(
+            out.summary
+                .starts_with("all steps as expected (10 schedules, "),
+            "{}",
+            out.summary
+        );
+        assert!(!out.summary.contains("single switch"), "{}", out.summary);
+        assert_eq!(reach(&out), [("both".to_string(), 3, 3, false)]);
+    }
+
+    #[test]
+    fn a_pass_that_stopped_early_says_how_many_single_switches_it_tried() {
+        let spec = spec(&[("both", &["/a", "/a"], 6)]);
+        let out = searched(&spec, &[("both", &[20, 20])], None);
+        assert_eq!(out.outcome, Outcome::Pass);
+        assert_eq!(reach(&out), [("both".to_string(), 5, 19, false)]);
+        let note = "'both': only 5 of 19 single switches were tried, so a race at a command that was never switched was not looked for; raise schedules to 20 or more to try them all, or change seed to try others";
+        assert_eq!(out.warning.as_deref(), Some(note));
+        assert_eq!(
+            out.summary,
+            format!("all steps as expected (6 schedules, 6 different orders; {note})")
+        );
+    }
+
+    #[test]
+    fn the_total_is_at_least_what_is_known_while_a_request_has_not_run_first() {
+        let spec = spec(&[("both", &["/a", "/b"], 3)]);
+        let out = searched(&spec, &[("both", &[10, 5])], None);
+        assert_eq!(reach(&out), [("both".to_string(), 2, 9, true)]);
+        let warning = out.warning.expect("warning");
+        assert!(
+            warning.contains("only 2 of at least 9 single switches"),
+            "{warning}"
+        );
+        assert!(warning.contains("raise schedules to try more"), "{warning}");
+        assert!(!warning.contains("raise schedules to 1"), "{warning}");
+    }
+
+    #[test]
+    fn more_switches_than_schedules_can_hold_leave_only_the_seed() {
+        let spec = spec(&[("both", &["/a", "/a"], 6)]);
+        let out = searched(&spec, &[("both", &[700, 700])], None);
+        let warning = out.warning.expect("warning");
+        assert!(
+            warning.contains("only 5 of 699 single switches"),
+            "{warning}"
+        );
+        assert!(warning.contains("change seed"), "{warning}");
+        assert!(!warning.contains("raise schedules to 7"), "{warning}");
+    }
+
+    #[test]
+    fn each_step_has_its_numbers_and_the_warning_names_the_one_left_out() {
+        let spec = spec(&[("short", &["/a", "/a"], 6), ("long", &["/b", "/b"], 6)]);
+        let commands: &[(&str, &[usize])] = &[("short", &[3, 3]), ("long", &[20, 20])];
+        let out = searched(&spec, commands, None);
+        let mut steps = reach(&out);
+        steps.sort();
+        assert_eq!(
+            steps,
+            [
+                ("long".to_string(), 5, 19, false),
+                ("short".to_string(), 2, 2, false)
+            ]
+        );
+        let warning = out.warning.expect("warning");
+        assert!(warning.contains("'long': only 5 of 19"), "{warning}");
+        assert!(!warning.contains("short"), "{warning}");
+    }
+
+    #[test]
+    fn a_failure_is_a_failure_with_no_warning_about_the_search() {
+        let spec = spec(&[("both", &["/a", "/a"], 6)]);
+        let out = searched(&spec, &[("both", &[20, 20])], Some(3));
+        assert_eq!(out.outcome, Outcome::Fail);
+        assert_eq!(out.warning, None);
+        assert_eq!(reach(&out), [("both".to_string(), 2, 19, false)]);
+    }
+
+    #[test]
+    fn an_old_report_without_reach_still_reads() {
+        let old = r#"{"schedules":2,"orders":2,"bursts":[]}"#;
+        let summary: InterleaveSummary = serde_json::from_str(old).expect("old report");
+        assert!(summary.reach.is_empty());
+        let json = serde_json::to_string(&summary).expect("json");
+        assert!(!json.contains("reach"), "{json}");
+    }
 }

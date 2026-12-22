@@ -72,6 +72,15 @@ pub struct CoverageGap {
 pub struct InterleaveTotals {
     /// Clean runs made, one per schedule.
     pub schedules: usize,
+    /// Single switches tried, added over all searches. A single switch stops a request before one
+    /// of its commands and lets another run to its end.
+    #[serde(default)]
+    pub switches_tried: usize,
+    /// Single switches there are, added the same way; at least this many when `total_at_least`.
+    #[serde(default)]
+    pub switches_total: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub total_at_least: bool,
     /// Iterations in which every burst had its order controlled.
     pub controlled: usize,
     pub uncontrolled: usize,
@@ -81,8 +90,18 @@ pub struct InterleaveTotals {
 }
 
 impl InterleaveTotals {
+    /// Every single switch of every search was tried.
+    pub fn complete(&self) -> bool {
+        !self.total_at_least && self.switches_tried == self.switches_total
+    }
+
     pub(super) fn add(&mut self, summary: &InterleaveSummary) {
         self.schedules += summary.schedules;
+        for reach in &summary.reach {
+            self.switches_tried += reach.switches_tried;
+            self.switches_total += reach.switches_total;
+            self.total_at_least |= reach.total_at_least;
+        }
         match summary.uncontrolled() {
             None => self.controlled += 1,
             Some((_, why)) => {
@@ -238,8 +257,18 @@ impl ExploreReport {
         ));
         if let Some(i) = &clean.interleave {
             let reason = i.reason.as_deref().map(|r| format!(" ({})", md_cell(r)));
+            let reach = if i.schedules == 0 || i.complete() {
+                String::new()
+            } else {
+                // Said once for the whole exploration, not once per run.
+                let at_least = if i.total_at_least { "at least " } else { "" };
+                format!(
+                    "; only {} of {at_least}{} single switches were tried, so a race at a command that was never switched may be missed: raise `--interleave` to try more",
+                    i.switches_tried, i.switches_total
+                )
+            };
             md.push_str(&format!(
-                "| Interleaving | {} schedules; order controlled in {} runs, not controlled in {}{} |\n",
+                "| Interleaving | {} schedules; order controlled in {} runs, not controlled in {}{}{reach} |\n",
                 i.schedules,
                 i.controlled,
                 i.uncontrolled,

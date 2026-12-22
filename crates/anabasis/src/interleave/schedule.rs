@@ -144,6 +144,29 @@ pub struct Planner {
     measuring: Option<usize>,
     longest: usize,
     seed: u64,
+    /// How many requests have to run first, each alone, before every single switch is known.
+    start_runs: usize,
+    /// Single switches known so far (of the requests that already ran first), and handed out.
+    known: usize,
+    handed_out: usize,
+}
+
+/// How much of the single switches a search covered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reach {
+    /// Single switches tried.
+    pub tried: usize,
+    /// Single switches there are, or the ones known so far when `exact` is false.
+    pub total: usize,
+    /// False while some request has not run first: its switches are not counted yet.
+    pub exact: bool,
+}
+
+impl Reach {
+    /// Every single switch was tried.
+    pub fn complete(&self) -> bool {
+        self.exact && self.tried == self.total
+    }
 }
 
 impl Planner {
@@ -158,13 +181,31 @@ impl Planner {
             requests,
             identical,
             rng,
+            start_runs: starts.len(),
             starts,
             queue: Vec::new(),
             tried: BTreeSet::new(),
             measuring: None,
             longest: 0,
             seed,
+            known: 0,
+            handed_out: 0,
         }
+    }
+
+    /// How many of the single switches the plans handed out so far tried, and of how many.
+    pub fn reach(&self) -> Reach {
+        Reach {
+            tried: self.handed_out,
+            total: self.known,
+            exact: self.starts.is_empty() && self.measuring.is_none(),
+        }
+    }
+
+    /// Schedules that try every single switch, once the total is known.
+    pub fn schedules_to_cover(&self) -> Option<usize> {
+        let reach = self.reach();
+        reach.exact.then_some(self.start_runs + reach.total)
     }
 
     /// The next plan, given the order in which the last one released its commands. `None` when
@@ -175,7 +216,10 @@ impl Planner {
             self.queue = self.single_switches(start, last_order);
         }
         let plan = match self.queue.pop() {
-            Some(plan) => plan,
+            Some(plan) => {
+                self.handed_out += 1;
+                plan
+            }
             None => match self.starts.pop() {
                 Some(start) => {
                     self.measuring = Some(start);
@@ -213,6 +257,7 @@ impl Planner {
             shuffle(&mut self.rng, &mut plans);
         }
         plans.reverse();
+        self.known += plans.len();
         plans
     }
 
@@ -308,6 +353,74 @@ mod tests {
         assert_ne!(search(7), search(8));
         // Requests of one command have two orders, and the search ends there.
         assert_eq!(orders(&[1, 1], false, 0, 40), [[1, 2], [2, 1]]);
+    }
+
+    /// Runs the planner for `budget` schedules and says how much of the single switches it reached.
+    fn reached(
+        requests: &[usize],
+        identical: bool,
+        seed: u64,
+        budget: usize,
+    ) -> (Reach, Option<usize>) {
+        let mut planner = Planner::new(requests.len(), identical, seed);
+        let mut last: Vec<usize> = Vec::new();
+        for _ in 0..budget {
+            let Some(plan) = planner.next(&last) else {
+                break;
+            };
+            last = run(plan, requests);
+        }
+        (planner.reach(), planner.schedules_to_cover())
+    }
+
+    fn reach(tried: usize, total: usize, exact: bool) -> Reach {
+        Reach {
+            tried,
+            total,
+            exact,
+        }
+    }
+
+    #[test]
+    fn a_search_that_tried_every_single_switch_says_so() {
+        // 3 commands each, the same request: 2 switches, and one run to count them.
+        let (done, cover) = reached(&[3, 3], true, 0, 3);
+        assert_eq!(done, reach(2, 2, true));
+        assert!(done.complete());
+        assert_eq!(cover, Some(3));
+        // More budget than there is to try changes nothing.
+        assert_eq!(reached(&[3, 3], true, 0, 40).0, done);
+    }
+
+    #[test]
+    fn a_search_that_stopped_early_says_how_far_it_got() {
+        let (done, cover) = reached(&[10, 10], true, 0, 4);
+        assert_eq!(done, reach(3, 9, true));
+        assert!(!done.complete());
+        assert_eq!(cover, Some(10));
+    }
+
+    #[test]
+    fn the_total_is_not_known_before_every_request_ran_first() {
+        // Request 1 ran and was counted, request 2 has not run first.
+        let (done, cover) = reached(&[10, 5], false, 0, 3);
+        assert_eq!(done, reach(2, 9, false));
+        assert!(!done.complete());
+        assert_eq!(cover, None);
+        // Request 2 is running first, and its switches are not known until the run ends.
+        assert_eq!(reached(&[3, 3], false, 0, 4).0, reach(2, 2, false));
+        // Nothing was counted yet.
+        assert_eq!(reached(&[3, 3], false, 0, 1).0, reach(0, 0, false));
+        let (done, cover) = reached(&[3, 3], false, 0, 8);
+        assert_eq!(done, reach(4, 4, true));
+        assert_eq!(cover, Some(6));
+    }
+
+    #[test]
+    fn requests_of_one_command_have_nothing_to_switch() {
+        let (done, _) = reached(&[1, 1], false, 0, 40);
+        assert_eq!(done, reach(0, 0, true));
+        assert!(done.complete());
     }
 
     #[test]
