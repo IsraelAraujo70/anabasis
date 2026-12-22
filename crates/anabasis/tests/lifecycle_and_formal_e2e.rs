@@ -605,7 +605,7 @@ services:
   wallet: {{ url: "http://127.0.0.1:{port}" }}
 formal:
   library_paths: ["{lib_str}"]
-  default_hidden: 2
+  default_hidden: 0
   default_stutter: true
   default_limit: 50000
 "#

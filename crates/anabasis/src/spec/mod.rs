@@ -42,7 +42,8 @@ pub use conditions::{
     Condition, ExtractSave, IntegritySave, Occurrences, Operator, SaveSpec, SriAlgorithm,
 };
 pub use formal::{
-    DynamodbReadAction, FormalMode, FormalProbe, FormalSpec, ObserveDefaults, ObserveSpec,
+    BurstAction, DynamodbReadAction, FormalMode, FormalProbe, FormalSpec, ObserveDefaults,
+    ObserveSpec,
 };
 pub(crate) use formal::{deep_merge_state_value, is_projection_descriptor};
 pub use sql::count_sql_statements;

@@ -219,7 +219,7 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
         md.push_str("| --- | --- | ---: | --- | --- | --- |\n");
 
         for model in &fc.models {
-            let cov_cell = match (
+            let mut cov_cell = match (
                 model.baseline_covered,
                 model.baseline_total,
                 model.baseline_pct,
@@ -233,6 +233,12 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
                     model.current_covered, model.current_total, model.current_pct
                 ),
             };
+            if !model.inferred_actions.is_empty() {
+                cov_cell.push_str(&format!(
+                    " + {} only inferred",
+                    model.inferred_actions.len()
+                ));
+            }
             let delta_cell = match model.delta_pp {
                 Some(d) => {
                     let flag = if model.regressed { " (regressed)" } else { "" };

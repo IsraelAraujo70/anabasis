@@ -151,6 +151,7 @@ Use Anabasis v2 to verify backend services with executable YAML reproduction spe
 ## Anabasis v2.2 Authoring & Tooling Tips
 
 - **Keep formal specs DRY with `formal.observe_defaults`:** Declare shared `probes` and `state` projections once under `formal.observe_defaults` (in specs and action maps) so `formal.initial` and step `observe:` blocks only declare overrides; `anabasis synthesize` and `anabasis explore` preserve `observe_defaults` and emit compact specs automatically.
+- **Observe every step (`formal.hidden` is `0`):** To let an internal action go unobserved, set `hidden: N` and name it in `formal.hidden_actions`. Never list an action a request, job or webhook performs: the checker would infer it and hide a real bug. On `http_concurrent` steps, name the action of each request in `observe.burst`.
 - **Native MCP server (`anabasis mcp`):** When `.mcp.json` is configured, prefer the in-process `anabasis_*` MCP tools for structured, single-exit redacted outputs without shell parsing.
 
 ## Safety & Verification Rules
@@ -232,6 +233,7 @@ Use Anabasis v2 to verify backend services with executable YAML reproduction spe
 ## Anabasis v2.2 Authoring & Tooling Tips
 
 - **Keep formal specs DRY with `formal.observe_defaults`:** Declare shared `probes` and `state` projections once under `formal.observe_defaults` (in specs and action maps) so `formal.initial` and step `observe:` blocks only declare overrides; `anabasis synthesize` and `anabasis explore` preserve `observe_defaults` and emit compact specs automatically.
+- **Observe every step (`formal.hidden` is `0`):** To let an internal action go unobserved, set `hidden: N` and name it in `formal.hidden_actions`. Never list an action a request, job or webhook performs: the checker would infer it and hide a real bug. On `http_concurrent` steps, name the action of each request in `observe.burst`.
 - **Native MCP server (`anabasis mcp`):** When `.mcp.json` is configured, prefer the in-process `anabasis_*` MCP tools for structured, single-exit redacted outputs without shell parsing.
 
 ## Safety & Verification Rules
@@ -1002,7 +1004,7 @@ services:
             r#"
 formal:
   library_paths: ["formal"]
-  default_hidden: 4
+  default_hidden: 0
   default_stutter: true
   default_limit: 100000
 "#,
@@ -1013,7 +1015,7 @@ formal:
 # Optional: TLA+ formal conformance defaults:
 # formal:
 #   library_paths: ["formal"]
-#   default_hidden: 4
+#   default_hidden: 0
 #   default_stutter: true
 #   default_limit: 100000
 "#,
@@ -1040,7 +1042,7 @@ fn render_level2_config_yaml(stack_header: &str, detected: &DetectedRepo) -> Str
         r#"
 formal:
   library_paths: ["formal"]
-  default_hidden: 4
+  default_hidden: 0
   default_stutter: true
   default_limit: 100000
 "#
@@ -1048,7 +1050,7 @@ formal:
         r#"
 formal:
   # library_paths: ["formal"]
-  default_hidden: 4
+  default_hidden: 0
   default_stutter: true
   default_limit: 100000
 "#

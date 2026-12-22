@@ -112,6 +112,9 @@ pub struct FormalSummary {
     pub matched: usize,
     pub observations: usize,
     pub covered_actions: usize,
+    /// Actions the checker only inferred, never observed. Not part of `covered_actions`.
+    #[serde(default)]
+    pub inferred_actions: usize,
     pub total_actions: usize,
     pub report_path: PathBuf,
 }
@@ -363,6 +366,7 @@ pub fn execute(
                 matched: redacted_report.matched,
                 observations: redacted_report.observations,
                 covered_actions: redacted_report.covered_actions.len(),
+                inferred_actions: redacted_report.inferred_actions.len(),
                 total_actions: redacted_report.declared_actions.len(),
                 report_path: formal_path,
             });

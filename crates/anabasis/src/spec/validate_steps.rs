@@ -27,6 +27,19 @@ impl ReproductionSpec {
                 bail!("{}: observe requires top-level formal: block", ctx());
             };
             validate_observe(obs, formal).with_context(|| format!("{}: observe", ctx()))?;
+            // One entry per request at most: more would let a transition no request asked for
+            // pass as one of the burst's.
+            let max_burst = match step {
+                Step::HttpConcurrent(s) => s.requests.len(),
+                _ => 0,
+            };
+            if obs.burst.len() > max_burst {
+                bail!(
+                    "{}: observe.burst has {} action(s), but the step sends {max_burst} concurrent request(s); list at most one action per request of an http_concurrent step",
+                    ctx(),
+                    obs.burst.len()
+                );
+            }
         }
 
         let conditions: &[Condition] = match step {

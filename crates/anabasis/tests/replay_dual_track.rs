@@ -32,7 +32,8 @@ fn wallet_formal_spec(constants: BTreeMap<String, Value>) -> FormalSpec {
         next: None,
         constants,
         invariants: Vec::new(),
-        hidden: Some(4),
+        hidden: Some(1),
+        hidden_actions: vec!["OpenAndDebit".to_string()],
         stutter: Some(true),
         limit: Some(50_000),
         constraints: Some(true),
@@ -46,7 +47,7 @@ fn wallet_formal_spec(constants: BTreeMap<String, Value>) -> FormalSpec {
 fn wallet_defaults() -> FormalDefaults {
     FormalDefaults {
         library_paths: vec!["lib".to_string()],
-        default_hidden: 4,
+        default_hidden: 0,
         default_stutter: true,
         default_limit: 50_000,
     }
@@ -926,6 +927,7 @@ fn dual_track_conforming_trace_with_hidden_and_stutter_steps() {
         ProjectedObservation {
             action: None,
             params: None,
+            burst: Vec::new(),
             state: BTreeMap::from([
                 ("available".into(), json!(5)),
                 ("status".into(), json!({"t1": "NONE", "...": 0})),
@@ -937,6 +939,7 @@ fn dual_track_conforming_trace_with_hidden_and_stutter_steps() {
         ProjectedObservation {
             action: Some("Approve".into()),
             params: Some(json!(["t1"])),
+            burst: Vec::new(),
             state: BTreeMap::from([
                 ("available".into(), json!(3)),
                 ("status".into(), json!({"t1": "APPROVED", "...": 0})),
@@ -948,6 +951,7 @@ fn dual_track_conforming_trace_with_hidden_and_stutter_steps() {
         ProjectedObservation {
             action: None,
             params: None,
+            burst: Vec::new(),
             state: BTreeMap::from([
                 ("available".into(), json!(3)),
                 ("status".into(), json!({"t1": "APPROVED", "...": 0})),
@@ -1094,6 +1098,7 @@ fn dual_track_mismatch_includes_nearest_enabled_and_step_link() {
         ProjectedObservation {
             action: None,
             params: None,
+            burst: Vec::new(),
             state: BTreeMap::from([
                 ("available".into(), json!(5)),
                 ("status".into(), json!({"t1": "NONE", "...": 0})),
@@ -1104,6 +1109,7 @@ fn dual_track_mismatch_includes_nearest_enabled_and_step_link() {
         ProjectedObservation {
             action: Some("OpenAndDebit".into()),
             params: Some(json!(["t1"])),
+            burst: Vec::new(),
             state: BTreeMap::from([
                 ("available".into(), json!(99)),
                 ("status".into(), json!({"t1": "PROCESSING", "...": 0})),
@@ -1198,6 +1204,7 @@ fn dual_track_invariant_violation_links_counterexample_behavior() {
         ProjectedObservation {
             action: None,
             params: None,
+            burst: Vec::new(),
             state: BTreeMap::from([
                 ("available".into(), json!(1)),
                 ("status".into(), json!({"t1": "NONE", "...": 0})),
@@ -1208,6 +1215,7 @@ fn dual_track_invariant_violation_links_counterexample_behavior() {
         ProjectedObservation {
             action: Some("OpenAndDebit".into()),
             params: Some(json!(["t1"])),
+            burst: Vec::new(),
             state: BTreeMap::from([
                 ("available".into(), json!(-1)),
                 ("status".into(), json!({"t1": "PROCESSING", "...": 0})),
@@ -1290,6 +1298,7 @@ fn dual_track_pair_compares_before_mismatch_against_after_conforms() {
     let init_obs = ProjectedObservation {
         action: None,
         params: None,
+        burst: Vec::new(),
         state: BTreeMap::from([
             ("available".into(), json!(5)),
             ("status".into(), json!({"t1": "NONE", "...": 0})),
@@ -1308,6 +1317,7 @@ fn dual_track_pair_compares_before_mismatch_against_after_conforms() {
             ProjectedObservation {
                 action: Some("OpenAndDebit".into()),
                 params: Some(json!(["t1"])),
+                burst: Vec::new(),
                 state: BTreeMap::from([
                     ("available".into(), json!(5)), // forgot to debit!
                     ("status".into(), json!({"t1": "PROCESSING", "...": 0})),
@@ -1330,6 +1340,7 @@ fn dual_track_pair_compares_before_mismatch_against_after_conforms() {
             ProjectedObservation {
                 action: Some("OpenAndDebit".into()),
                 params: Some(json!(["t1"])),
+                burst: Vec::new(),
                 state: BTreeMap::from([
                     ("available".into(), json!(3)),
                     ("status".into(), json!({"t1": "PROCESSING", "...": 0})),

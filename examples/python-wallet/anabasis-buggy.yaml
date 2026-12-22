@@ -12,6 +12,6 @@ services:
 reset: "python3 server.py --reset --port 18091"
 
 formal:
-  default_hidden: 2
+  default_hidden: 0
   default_stutter: true
   default_limit: 50000

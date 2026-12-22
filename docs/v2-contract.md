@@ -335,7 +335,7 @@ any hidden path segment (`.*`), and any `*.env` file.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `library_paths` | `Vec<String>` | `[]` | Extra TLA+ module search directories passed to `everystate`. |
-| `default_hidden` | `u32` | `4` | Default unobserved TLA+ steps allowed before each observation (`0..=64`). |
+| `default_hidden` | `u32` | `0` | `formal.hidden` of the specs that do not set it (`0..=64`). Above `0`, every formal spec needs `hidden_actions` (Section 5.1). |
 | `default_stutter` | `bool` | `true` | Default `ConformOptions.stutter`. |
 | `default_limit` | `usize` | `100000` | Default `ConformOptions.limit`. |
 
@@ -498,7 +498,7 @@ mutant:
 
 formal:
   library_paths: ["formal"]
-  default_hidden: 4
+  default_hidden: 0
   default_stutter: true
   default_limit: 100000
 ```
@@ -751,7 +751,8 @@ observations to a TLA+ specification checked directly in-process via
 | `init` / `next` | Inline `INIT` / `NEXT` overrides (mutually exclusive with `specification`) | from `.cfg` |
 | `constants` | Inline `CONSTANTS` map (`BTreeMap<String, Value>`), merged on top of `.cfg` | `{}` |
 | `invariants` | Additional `INVARIANT` names checked on every matched frontier state | from `.cfg` |
-| `hidden` | `ConformOptions.hidden` (`0..=64`) — max unobserved TLA+ steps before each observation | `4` |
+| `hidden` | `ConformOptions.hidden` (`0..=64`) — max unobserved TLA+ steps before each observation. Above `0` it requires `hidden_actions` | `0` |
+| `hidden_actions` | `ConformOptions.hidden_actions` — the actions of the model such an unobserved step may be | `[]` |
 | `stutter` | `ConformOptions.stutter` — action-less observations may match unchanged state | `true` |
 | `limit` | `ConformOptions.limit` (`1..=1_000_000`) — max candidate spec states per observation | `100_000` |
 | `constraints` | `ConformOptions.constraints` — enforce `CONSTRAINT` / `ACTION_CONSTRAINT` from `.cfg` | `true` |
@@ -763,6 +764,60 @@ observations to a TLA+ specification checked directly in-process via
 `ConformOptions.behavior` is always enabled (`true`) so every conforming run (or
 invariant counterexample) yields a concrete `Vec<everystate::conform::BehaviorStep>`
 witness for replay and suite action coverage.
+
+#### Unobserved steps (`hidden` and `hidden_actions`)
+
+By default every step the model takes has to be observed. If the system does
+something the model forbids, the trace does not conform.
+
+`hidden: N` lets the checker insert up to `N` unobserved steps before each
+observation. That can hide a bug: a wallet that refunds a transaction nobody
+approved conforms if the checker may insert the missing approval. So the
+actions that may go unobserved are named, one by one:
+
+```yaml
+formal:
+  hidden: 1
+  hidden_actions: [ReadBalance]   # internal: no request or probe shows it
+```
+
+- List only internal steps, such as the read half of a read-then-write. Do not
+  list an action that a request, a job or a webhook performs: observe it.
+- `validate` refuses (exit `3`) `hidden` or `formal.default_hidden` above `0`
+  without `hidden_actions`, and a name that is not an action of the model.
+  There is no way to allow every action: `Next` itself, the name of the steps
+  that have no operator of their own, is refused too.
+- An inferred step has `inferred: true` in `formal.json` and is not coverage
+  (Section 5.3).
+- The first observation, when it names no `action` (usually `formal.initial`),
+  has to match an initial state of the model. Steps before it are unobserved.
+
+#### Concurrent requests (`observe.burst`)
+
+An `http_concurrent` step is observed once, after all of its requests. Its
+`observe.burst` names the action of each request, at most one per request:
+
+```yaml
+- type: http_concurrent
+  name: open both
+  requests:
+    - { service: wallet, method: POST, path: /tx/open, body: { tx: t1 } }
+    - { service: wallet, method: POST, path: /tx/open, body: { tx: t2 } }
+  expect: { status: 200 }
+  observe:
+    burst:
+      - { action: OpenAndDebit, params: [t1] }
+      - { action: OpenAndDebit, params: [t2] }
+```
+
+Any subset of these actions, each at most once and in any order, may lead to
+the observed state. A request may have been refused, so it does not have to
+take effect. The allowance ends with the step, needs no `hidden`, and its
+actions count as observed. `burst` replaces `action` and `params`. `explore`
+and `synthesize` write it for the bursts they generate.
+
+Responses are not tied to actions yet: two `200`s with a single effect conform.
+Assert the effect in `observe.state` or in a `sql` step.
 
 ### 5.2 Probes & State Projection
 
@@ -778,6 +833,7 @@ one JSON observation line for `everystate::conform::read_observations`:
 observe:
   action: OpenAndDebit               # optional TLA+ action name
   params: ["t1"]                     # optional array or { param_name: value }
+                                     # http_concurrent steps use `burst` instead (Section 5.1)
   probes: [wallet, tx]               # optional probe names to execute immediately after this step
   state:                             # TLA+ variable name -> projected JSON value
     available:
@@ -872,9 +928,9 @@ Projection rules:
 | `pair` | Formal conformance participates in every run's `Pass`/`Fail`/`Inconclusive` verdict. A bug that breaks a TLA+ transition or invariant fails on `before` and passes on `after` → `Valid` (exit `0`). |
 | `mutant` | **A mutant is killed (`Fail`) if it breaks EITHER a concrete step assertion OR formal conformance (`mismatch` / `invariant`).** Formal `limit`/`error`/`trace-error` yields `Inconclusive`, never `Kills`. |
 | `mutant-suite` | Evaluates every `*.diff` in `--mutants` (2× clean + 2× mutated per patch), separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`, `Flaky`, `Inconclusive`, `NotRun`) to compute `combined_score_pct`, `concrete_score_pct`, and `formal_score_pct`, enforcing optional `--min-score` / `--min-formal-score` gates. |
-| `suite` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`, derived from `BehaviorStep.action` across all conforming runs) in `suite.json` and `suite.md`. |
+| `suite` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only the actions of observed steps of conforming runs are covered. Actions that were only inferred are listed apart in `inferred_actions`, and stay in `uncovered_actions` with their witness. |
 | `explore` | Uses `everystate` to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API (strict formal conformance always active), automatically delta-debug shrinking any `FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure into minimal `repro-<n>.yaml` + dual-track `repro-<n>-replay.{html,md}`. |
-| `pr-proof` | Aggregates formal action coverage from `suite.json` (with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into a SHA-256 signed, secret-audited `pr-proof.json` + `pr-proof.md`. |
+| `pr-proof` | Aggregates formal action coverage from `suite.json` (observed actions only, `inferred_actions` apart, with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into a SHA-256 signed, secret-audited `pr-proof.json` + `pr-proof.md`. |
 | `replay` | Renders **two synchronized tracks** in `replay.html` and `replay.md`: (1) concrete execution steps (`steps.jsonl`) and (2) formal conformance trace (`formal.json`, showing matched observations, inferred hidden/stuttering steps, and full mismatch/invariant diagnostics `before`/`nearest`/`enabled`/`hints`). |
 
 ---

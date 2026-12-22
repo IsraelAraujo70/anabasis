@@ -745,7 +745,7 @@ mutant:
   allow_paths: ["apps/"]
 formal:
   library_paths: ["{lib_slash}"]
-  default_hidden: 2
+  default_hidden: 0
   default_stutter: true
   default_limit: 50000
 "#

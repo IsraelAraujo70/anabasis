@@ -519,7 +519,19 @@ pub struct Observation {
     pub params: Option<Json>,
     /// (variable index, observed value)
     pub state: Vec<(usize, Json)>,
+    /// anabasis: the actions of requests sent at the same time and observed once, after all of them.
+    /// Any subset of them, each at most once and in any order, may lead to this observation.
+    pub burst: Vec<BurstAction>,
 }
+
+/// anabasis: one action of a burst (see `Observation::burst`).
+pub struct BurstAction {
+    pub action: String,
+    pub params: Option<Json>,
+}
+
+/// anabasis: a step taken at a burst is recorded in a 32-bit mask.
+pub const MAX_BURST: usize = 32;
 
 impl Observation {
     fn json(&self, model: &Model) -> Json {
@@ -529,6 +541,14 @@ impl Observation {
         }
         if let Some(p) = &self.params {
             o.push(("params".to_string(), p.clone()));
+        }
+        if !self.burst.is_empty() {
+            let entry = |b: &BurstAction| {
+                let mut e = vec![("action".to_string(), Json::Str(b.action.clone()))];
+                e.extend(b.params.iter().map(|p| ("params".to_string(), p.clone())));
+                Json::Obj(e)
+            };
+            o.push(("burst".to_string(), Json::Arr(self.burst.iter().map(entry).collect())));
         }
         if !self.state.is_empty() || self.action.is_none() {
             o.push(("state".to_string(), Json::Obj(self.state.iter().map(|(i, j)| (model.vars[*i].name.to_string(), j.clone())).collect())));
@@ -547,6 +567,64 @@ fn names_list(mut names: Vec<String>) -> String {
     names.sort();
     names.dedup();
     names.join(", ")
+}
+
+/// anabasis: split out of `read_observations`, which also checks the entries of a burst with it.
+fn check_action(model: &Model, a: &str, params: Option<&Json>) -> Result<(), String> {
+    let named: Vec<&Action> = model.actions.iter().filter(|x| x.name == a).collect();
+    if named.is_empty() {
+        return Err(format!(
+            "\"{}\" is not an action of {}. Its actions are: {}.",
+            a,
+            model.root_name,
+            names_list(model.actions.iter().map(|x| x.name.clone()).collect())
+        ));
+    }
+    if let Some(p) = params {
+        if named.iter().all(|x| x.param_vals.is_empty()) {
+            return Err(format!(
+                "\"params\" cannot be checked for action {}: in the model it has no parameters with fixed values (it is not an operator with parameters, or its arguments depend on the state). Remove \"params\" and observe the affected variables instead.",
+                a
+            ));
+        }
+        if let Json::Obj(o) = p {
+            for (k, _) in o {
+                if !named.iter().any(|x| x.param_vals.iter().any(|(n, _)| n == k)) {
+                    return Err(format!(
+                        "\"{}\" is not a parameter of action {}. Its parameters are: {}.",
+                        k,
+                        a,
+                        named.iter().flat_map(|x| x.param_vals.iter().map(|(n, _)| n.clone())).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// anabasis: the `"burst"` of an observation: `[{"action": "Debit", "params": [..]}, ..]`.
+fn read_burst(model: &Model, j: &Json) -> Result<Vec<BurstAction>, String> {
+    let entries = match j.get("burst") {
+        None | Some(Json::Null) => return Ok(vec![]),
+        Some(Json::Arr(a)) if !a.is_empty() && a.len() <= MAX_BURST => a,
+        Some(_) => return Err(format!("\"burst\" must be an array of 1 to {} objects such as {{\"action\": \"Send\"}}", MAX_BURST)),
+    };
+    let mut out = vec![];
+    for e in entries {
+        let action = match e.get("action") {
+            Some(Json::Str(s)) => s.clone(),
+            _ => return Err("every entry of \"burst\" needs an \"action\" (the name of an action of the spec)".into()),
+        };
+        let params = match e.get("params") {
+            None | Some(Json::Null) => None,
+            Some(p @ (Json::Arr(_) | Json::Obj(_))) => Some(p.clone()),
+            Some(_) => return Err("\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)".into()),
+        };
+        check_action(model, &action, params.as_ref())?;
+        out.push(BurstAction { action, params });
+    }
+    Ok(out)
 }
 
 /// Reads the observations of a trace. Entries without `action` and `state` are counted as ignored.
@@ -597,39 +675,15 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
             Some(_) => return Err(bad("\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)".into())),
         };
         if let Some(a) = &action {
-            let named: Vec<&Action> = model.actions.iter().filter(|x| &x.name == a).collect();
-            if named.is_empty() {
-                return Err(bad(format!(
-                    "\"{}\" is not an action of {}. Its actions are: {}.",
-                    a,
-                    model.root_name,
-                    names_list(model.actions.iter().map(|x| x.name.clone()).collect())
-                )));
-            }
-            if let Some(p) = &params {
-                if named.iter().all(|x| x.param_vals.is_empty()) {
-                    return Err(bad(format!(
-                        "\"params\" cannot be checked for action {}: in the model it has no parameters with fixed values (it is not an operator with parameters, or its arguments depend on the state). Remove \"params\" and observe the affected variables instead.",
-                        a
-                    )));
-                }
-                if let Json::Obj(o) = p {
-                    for (k, _) in o {
-                        if !named.iter().any(|x| x.param_vals.iter().any(|(n, _)| n == k)) {
-                            return Err(bad(format!(
-                                "\"{}\" is not a parameter of action {}. Its parameters are: {}.",
-                                k,
-                                a,
-                                named.iter().flat_map(|x| x.param_vals.iter().map(|(n, _)| n.clone())).collect::<Vec<_>>().join(", ")
-                            )));
-                        }
-                    }
-                }
-            }
+            check_action(model, a, params.as_ref()).map_err(bad)?;
         } else if params.is_some() {
             return Err(bad("\"params\" needs an \"action\"".into()));
         }
-        out.push(Observation { index: out.len() + 1, line, action, params, state });
+        let burst = read_burst(model, &j).map_err(bad)?;
+        if !burst.is_empty() && action.is_some() {
+            return Err(bad("an observation has either an \"action\" or a \"burst\", not both".into()));
+        }
+        out.push(Observation { index: out.len() + 1, line, action, params, state, burst });
     }
     Ok((out, ignored))
 }
@@ -650,6 +704,8 @@ fn params_match(p: &Json, a: &Action) -> bool {
 pub struct ConformOptions {
     /// Up to this many unobserved steps may happen before each observation.
     pub hidden: u32,
+    /// anabasis: the actions such an unobserved step may be (None: any action, as upstream).
+    pub hidden_actions: Option<Vec<String>>,
     /// An observation without an action may also be matched by no step at all.
     pub stutter: bool,
     /// Maximum number of spec states tracked for one observation.
@@ -661,7 +717,7 @@ pub struct ConformOptions {
 }
 impl Default for ConformOptions {
     fn default() -> Self {
-        ConformOptions { hidden: 0, stutter: false, limit: 100_000, behavior: false, constraints: true }
+        ConformOptions { hidden: 0, hidden_actions: None, stutter: false, limit: 100_000, behavior: false, constraints: true }
     }
 }
 
@@ -826,6 +882,10 @@ impl<'a> Engine<'a> {
         let name = o.action.as_ref()?;
         Some(self.model.actions.iter().map(|a| &a.name == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
     }
+    /// anabasis: may an unobserved step be the action `ai`?
+    fn may_hide(&self, ai: u32) -> bool {
+        self.opts.hidden_actions.as_ref().map_or(true, |l| l.contains(&self.model.actions[ai as usize].name))
+    }
     /// The name of a CONSTRAINT / ACTION_CONSTRAINT that excludes the state (or the step into it).
     fn constraint_violated(&self, s: Option<&StateRef>, t: &StateRef) -> R<Option<String>> {
         if !self.opts.constraints {
@@ -851,6 +911,8 @@ impl<'a> Engine<'a> {
     fn advance(&mut self, frontier: &[u32], oi: usize, zero: Zero, steps: Option<u32>) -> R<Advance> {
         let n = self.nvars();
         let mask = self.action_mask(oi);
+        // anabasis: a step before the first observation is unobserved, the last one included.
+        let start = matches!(zero, Zero::Tag);
         let mut next: Vec<u32> = vec![];
         let mut matched: HashSet<u64> = HashSet::new();
         let mut visited: HashSet<u64> = HashSet::new();
@@ -891,8 +953,9 @@ impl<'a> Engine<'a> {
                 self.ck.successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     let h = state_hash(t, n)?;
-                    let want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && !matched.contains(&h) && self.obs_match(oi, t);
-                    let want_hidden = depth < hidden && !visited.contains(&h);
+                    let may_hide = self.may_hide(ai);
+                    let want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && (!start || may_hide) && !matched.contains(&h) && self.obs_match(oi, t);
+                    let want_hidden = depth < hidden && may_hide && !visited.contains(&h);
                     if !want_match && !want_hidden {
                         continue;
                     }
@@ -922,6 +985,84 @@ impl<'a> Engine<'a> {
             }
             if new_level.is_empty() {
                 break;
+            }
+            level = new_level;
+        }
+        Ok(Advance { next, over_limit: false })
+    }
+
+    /// anabasis: the states matching a burst observation: from `frontier`, a subset of the burst's
+    /// actions, each at most once and in any order, mixed with up to `opts.hidden` unobserved steps
+    /// and ending with an action of the burst. `zero` as in `advance`.
+    fn advance_burst(&mut self, frontier: &[u32], oi: usize, zero: Zero) -> R<Advance> {
+        let n = self.nvars();
+        let mut next = self.advance(frontier, oi, zero, None)?.next;
+        let mut matched: HashSet<u64> = HashSet::new();
+        for &m in &next {
+            matched.insert(state_hash(&self.nodes[m as usize].state, n)?);
+        }
+        let burst = &self.obs[oi].burst;
+        // the actions each entry allows; of equal entries, the first free one is taken
+        let allows: Vec<Vec<bool>> = burst
+            .iter()
+            .map(|b| self.model.actions.iter().map(|a| a.name == b.action && b.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
+            .collect();
+        let twin: Vec<Option<usize>> = (0..allows.len()).map(|e| (0..e).rev().find(|&d| allows[d] == allows[e])).collect();
+        // (node, burst entries used, unobserved steps used)
+        let mut level: Vec<(u32, u32, u32)> = vec![];
+        let mut visited: HashSet<(u64, u32, u32)> = HashSet::new();
+        for &f in frontier {
+            if visited.insert((state_hash(&self.nodes[f as usize].state, n)?, 0, 0)) {
+                level.push((f, 0, 0));
+            }
+        }
+        let mut created = 0usize;
+        let (mut succs, mut acts): (Vec<StateRef>, Vec<u32>) = (vec![], vec![]);
+        while !level.is_empty() {
+            let mut new_level = vec![];
+            for &(f, used, hid) in &level {
+                let s = self.nodes[f as usize].state.clone();
+                succs.clear();
+                acts.clear();
+                self.ck.successors(&s, &mut succs, &mut acts)?;
+                for (t, &ai) in succs.iter().zip(acts.iter()) {
+                    let free = |e: usize| used & (1 << e) == 0;
+                    let mut ways: Vec<(u32, u32)> = (0..allows.len())
+                        .filter(|&e| free(e) && allows[e][ai as usize] && twin[e].map_or(true, |d| !free(d)))
+                        .map(|e| (used | (1 << e), hid))
+                        .collect();
+                    if hid < self.opts.hidden && self.may_hide(ai) {
+                        ways.push((used, hid + 1));
+                    }
+                    if ways.is_empty() {
+                        continue;
+                    }
+                    let h = state_hash(t, n)?;
+                    if let Some(c) = self.constraint_violated(Some(&s), t)? {
+                        if self.obs_match(oi, t) {
+                            self.cut += 1;
+                            self.cut_name = Some(c);
+                        }
+                        continue;
+                    }
+                    for (u, hd) in ways {
+                        if !visited.insert((h, u, hd)) {
+                            continue;
+                        }
+                        let id = self.nodes.len() as u32;
+                        // a burst action belongs to the observation even when others follow it
+                        let obs = if u != used { oi as u32 } else { NONE };
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs });
+                        created += 1;
+                        if u != used && self.obs_match(oi, t) && matched.insert(h) {
+                            next.push(id);
+                        }
+                        if created > self.opts.limit {
+                            return Ok(Advance { next, over_limit: true });
+                        }
+                        new_level.push((id, u, hd));
+                    }
+                }
             }
             level = new_level;
         }
@@ -1033,6 +1174,8 @@ impl<'a> Engine<'a> {
             }
         } else if o.action.is_some() {
             format!("{} can happen here, but it does not produce the observed values.", act)
+        } else if !o.burst.is_empty() {
+            format!("No order of the {} concurrent actions of the burst produces the observed values.", o.burst.len())
         } else {
             "No step the spec allows here produces the observed values.".to_string()
         };
@@ -1094,21 +1237,35 @@ impl<'a> Engine<'a> {
         let (cut, cut_name) = (self.cut, self.cut_name.clone());
         let saved_limit = self.opts.limit;
         self.opts.limit = saved_limit.min(20_000);
-        for extra in 1..=3u32 {
-            let h = self.opts.hidden + extra;
-            let steps = if first_state { Some(h - 1) } else { Some(h) };
-            let found = matches!(self.advance(frontier, oi, Zero::No, steps), Ok(a) if !a.next.is_empty());
+        // anabasis: the search is over every action, and names the ones that would have to go
+        // unobserved, instead of proposing to raise the number of hidden steps for all of them.
+        // Before the first observation and in a burst, the last step is one of them too.
+        let whole = first_state || !self.obs[oi].burst.is_empty();
+        let allowed = self.opts.hidden_actions.take();
+        for h in 1..=self.opts.hidden.min(3) + 3 {
+            let steps = if whole { Some(h - 1) } else { Some(h) };
+            let Ok(adv) = self.advance(frontier, oi, Zero::No, steps) else { break };
+            let path = adv.next.first().map(|&id| {
+                let mut names = vec![];
+                let mut i = if whole { id } else { self.nodes[id as usize].parent };
+                while i as usize >= keep && i != NONE {
+                    names.push(self.label(self.nodes[i as usize].action as usize));
+                    i = self.nodes[i as usize].parent;
+                }
+                names.reverse();
+                names
+            });
             self.nodes.truncate(keep);
-            if found {
+            if let Some(names) = path {
                 rep.hints.push(format!(
-                    "The observation can be matched if {} step{} went unlogged before it. If the log does not record every step, rerun with -hidden {}.",
-                    h,
-                    if h == 1 { "" } else { "s" },
+                    "The observation would match if {} had happened unobserved before it. If the system must not do that here, this is a bug. If it is an internal step, observe it, or allow it with hidden: {} and its name in hidden_actions.",
+                    names.join(", "),
                     h
                 ));
                 break;
             }
         }
+        self.opts.hidden_actions = allowed;
         self.opts.limit = saved_limit;
         self.cut = cut;
         self.cut_name = cut_name;
@@ -1180,13 +1337,14 @@ fn run(eng: &mut Engine) -> R<Report> {
     for oi in 0..eng.obs.len() {
         let (index, line) = (eng.obs[oi].index, eng.obs[oi].line);
         let plain = eng.obs[oi].action.is_none();
+        let burst = !eng.obs[oi].burst.is_empty();
         let (zero, steps) = if oi == 0 && plain {
             (Zero::Tag, eng.opts.hidden.checked_sub(1))
         } else {
             (if eng.opts.stutter && plain { Zero::Stutter } else { Zero::No }, Some(eng.opts.hidden))
         };
         eng.cut = 0;
-        let adv = eng.advance(&frontier, oi, zero, steps)?;
+        let adv = if burst { eng.advance_burst(&frontier, oi, zero)? } else { eng.advance(&frontier, oi, zero, steps)? };
         if adv.over_limit {
             let mut r = Report::new(
                 "limit",

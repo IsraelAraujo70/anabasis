@@ -647,7 +647,7 @@ pub fn build_formal_track(report: &FormalReport, steps: &[Value]) -> FormalTrack
 
     for (idx, bstep) in report.behavior.iter().enumerate() {
         let is_init = idx == 0 && bstep.action.is_none() && !bstep.stutter;
-        let is_hidden = bstep.observation_index.is_none();
+        let is_hidden = bstep.inferred || bstep.observation_index.is_none();
         let kind = if is_init {
             FormalEntryKind::Init
         } else if bstep.stutter {
@@ -1201,11 +1201,11 @@ fn render_formal_section(label: &str, report: &FormalReport) -> String {
         report.observations,
     ));
 
-    let covered_list = if report.covered_actions.is_empty() {
-        "none".to_string()
-    } else {
-        report
-            .covered_actions
+    let list = |actions: &[String]| {
+        if actions.is_empty() {
+            return "none".to_string();
+        }
+        actions
             .iter()
             .take(20)
             .map(|a| md_inline_code(a, 50))
@@ -1213,10 +1213,18 @@ fn render_formal_section(label: &str, report: &FormalReport) -> String {
             .join(", ")
     };
     out.push_str(&format!(
-        "- Covered actions ({}/{}): {covered_list}\n",
+        "- Covered actions ({}/{}): {}\n",
         report.covered_actions.len(),
-        report.declared_actions.len()
+        report.declared_actions.len(),
+        list(&report.covered_actions)
     ));
+    if !report.inferred_actions.is_empty() {
+        out.push_str(&format!(
+            "- Inferred actions, never observed ({}): {}\n",
+            report.inferred_actions.len(),
+            list(&report.inferred_actions)
+        ));
+    }
 
     if !report.message.is_empty() {
         out.push_str(&format!("- Summary: {}\n", md_prose(&report.message, 260)));
@@ -1248,7 +1256,7 @@ fn format_behavior_chain(behavior: &[FormalBehaviorStep]) -> String {
                     .as_deref()
                     .or(b.action.as_deref())
                     .unwrap_or("step");
-                if b.observation_index.is_none() {
+                if b.inferred || b.observation_index.is_none() {
                     format!("{name} [hidden]")
                 } else {
                     name.to_string()

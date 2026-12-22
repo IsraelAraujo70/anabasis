@@ -426,11 +426,13 @@ actions:
     assert_eq!(conc.expect.status, StatusExpect::Single(200));
     assert_eq!(conc.expect.counts.get(&200), Some(&2));
     let obs = conc.observe.as_ref().expect("merged observe preserved");
-    assert_eq!(obs.action.as_deref(), Some("OpenAndDebit"));
-    assert!(
-        obs.params.is_none(),
-        "distinct params cleared for race order independence"
+    assert!(obs.action.is_none() && obs.params.is_none());
+    let burst: Vec<_> = obs.burst.iter().map(|b| (&*b.action, &b.params)).collect();
+    let (t1, t2) = (
+        Some(serde_json::json!(["t1"])),
+        Some(serde_json::json!(["t2"])),
     );
+    assert_eq!(burst, [("OpenAndDebit", &t1), ("OpenAndDebit", &t2)]);
     assert_eq!(obs.probes, vec!["wallet_state"]);
     let debits_obj = obs.state["debits"].as_object().unwrap();
     assert!(debits_obj.contains_key("t1"));

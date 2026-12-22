@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{DEFAULT_EXEC_PROBE_TIMEOUT_S, HttpMethod};
@@ -42,9 +43,14 @@ pub struct FormalSpec {
     /// Additional `INVARIANT` predicates checked on matched frontier states.
     #[serde(default)]
     pub invariants: Vec<String>,
-    /// Maps to `everystate::conform::ConformOptions.hidden`.
+    /// Maps to `everystate::conform::ConformOptions.hidden`. Above 0 it requires
+    /// `hidden_actions` (see [`FormalSpec::check_hidden_actions`]).
     #[serde(default)]
     pub hidden: Option<u32>,
+    /// The model's actions that may happen without being observed. Maps to
+    /// `everystate::conform::ConformOptions.hidden_actions`.
+    #[serde(default)]
+    pub hidden_actions: Vec<String>,
     /// Maps to `everystate::conform::ConformOptions.stutter`.
     #[serde(default)]
     pub stutter: Option<bool>,
@@ -72,6 +78,26 @@ impl FormalSpec {
     /// Resolves `obs` against `self.observe_defaults`, when configured.
     pub fn resolve_observe(&self, obs: &ObserveSpec) -> ObserveSpec {
         obs.resolve_with_defaults(self.observe_defaults.as_ref())
+    }
+
+    /// Requires `hidden_actions` when unobserved steps are allowed, by this
+    /// spec's `hidden` or by the project's `formal.default_hidden`.
+    pub fn check_hidden_actions(&self, default_hidden: u32) -> Result<()> {
+        let hidden = self.hidden.unwrap_or(default_hidden);
+        if hidden == 0 || !self.hidden_actions.is_empty() {
+            return Ok(());
+        }
+        let origin = match self.hidden {
+            Some(_) => "formal.hidden",
+            None => "formal.default_hidden in anabasis.yaml",
+        };
+        bail!(
+            "{origin} is {hidden}, but formal.hidden_actions is missing. An unobserved step can \
+             hide a transition the system must not make, so the actions that may happen \
+             unobserved have to be named. Set hidden: 0 to observe every step (the default since \
+             v3), or list the internal actions: hidden: {hidden} with hidden_actions: \
+             [SomeInternalAction]. For concurrent requests, use observe.burst instead."
+        );
     }
 }
 
@@ -169,6 +195,15 @@ fn default_exec_probe_timeout_s() -> u64 {
     DEFAULT_EXEC_PROBE_TIMEOUT_S
 }
 
+/// The model action one request of an `http_concurrent` step performs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BurstAction {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+}
+
 /// One formal observation attached to `formal.initial` or a step's `observe:`.
 ///
 /// Emits `{"action": ..., "params": ..., "state": {...}}` for
@@ -182,6 +217,10 @@ pub struct ObserveSpec {
     pub action: Option<String>,
     #[serde(default)]
     pub params: Option<serde_json::Value>,
+    /// On an `http_concurrent` step, the action of each request. Any subset of
+    /// them, each at most once and in any order, may lead to the observed state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub burst: Vec<BurstAction>,
     #[serde(default)]
     pub probes: Vec<String>,
     #[serde(default)]
@@ -220,6 +259,7 @@ impl ObserveSpec {
         ObserveSpec {
             action: self.action.clone(),
             params: self.params.clone(),
+            burst: self.burst.clone(),
             probes,
             state,
         }
@@ -255,6 +295,7 @@ impl ObserveSpec {
         ObserveSpec {
             action: self.action.clone(),
             params: self.params.clone(),
+            burst: self.burst.clone(),
             probes,
             state,
         }

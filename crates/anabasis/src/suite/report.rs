@@ -363,6 +363,19 @@ impl SuiteOutput {
                     }
                 }
 
+                if !rep.inferred_actions.is_empty() {
+                    let names = rep
+                        .inferred_actions
+                        .iter()
+                        .map(|a| md_inline_code(&a.action, 80))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    md.push_str(&format!(
+                        "\nInferred, never observed ({}, not counted as covered): {names}\n",
+                        rep.inferred_actions.len(),
+                    ));
+                }
+
                 if !rep.uncovered_actions.is_empty() {
                     md.push_str("\n#### Uncovered Actions & Minimal Witnesses\n\n");
                     md.push_str(

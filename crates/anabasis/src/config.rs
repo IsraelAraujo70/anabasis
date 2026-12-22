@@ -713,7 +713,9 @@ fn default_max_patch_bytes() -> usize {
 pub struct FormalDefaults {
     #[serde(default)]
     pub library_paths: Vec<String>,
-    #[serde(default = "default_formal_hidden")]
+    /// `formal.hidden` of the specs that do not set it. Above 0, each of them
+    /// has to list its `formal.hidden_actions`.
+    #[serde(default)]
     pub default_hidden: u32,
     #[serde(default = "default_true")]
     pub default_stutter: bool,
@@ -725,15 +727,11 @@ impl Default for FormalDefaults {
     fn default() -> Self {
         Self {
             library_paths: Vec::new(),
-            default_hidden: default_formal_hidden(),
+            default_hidden: 0,
             default_stutter: true,
             default_limit: default_formal_limit(),
         }
     }
-}
-
-fn default_formal_hidden() -> u32 {
-    4
 }
 
 fn default_formal_limit() -> usize {
@@ -1638,7 +1636,7 @@ mutant:
   deny_paths: ["libs/verify-cli/"]
 formal:
   library_paths: ["formal"]
-  default_hidden: 4
+  default_hidden: 0
   default_stutter: true
   default_limit: 100000
 "#;

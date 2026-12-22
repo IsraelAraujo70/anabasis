@@ -66,6 +66,17 @@ Each change is marked with an `anabasis:` comment.
   `a_configuration_that_does_not_parse_exits_255` in anabasis's
   `tests/tla.rs`).
 
+- `src/conform.rs`: `ConformOptions::hidden_actions` limits which actions an
+  unobserved step may be; upstream lets any action happen unobserved, so a
+  transition the system must not make conforms once `hidden` is large enough to
+  insert the missing step. An observation may carry a `"burst"`, the actions of
+  requests sent at the same time: any subset of them, each at most once and in
+  any order, leads to that observation, and to no other. The hint of a mismatch
+  names the actions that would have to go unobserved instead of proposing a
+  larger `-hidden`. `Model::next_name` (`src/model.rs`) is the name that every
+  step of `Next` without an operator of its own gets, which `hidden_actions`
+  refuses because it stands for any of them.
+
 - `src/stdlib.rs`: `SubSeq` of a string with bounds outside it fails as
   for a sequence, as in TLC 1.7.4; upstream clamped them and went on (#145,
   `a_substring_out_of_bounds_is_an_error_as_in_tlc` in anabasis's

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::json_match;
-use crate::spec::{ObserveDefaults, ObserveSpec, is_projection_descriptor};
+use crate::spec::{BurstAction, ObserveDefaults, ObserveSpec, is_projection_descriptor};
 
 // -----------------------------------------------------------------------------
 // State projection engine (Section 5.2 of docs/v2-contract.md)
@@ -35,6 +35,8 @@ pub struct ProjectedObservation {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub burst: Vec<BurstAction>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub state: BTreeMap<String, Value>,
     /// 1-based concrete step index (`None` for `formal.initial`).
@@ -55,6 +57,17 @@ impl ProjectedObservation {
         }
         if let Some(params) = &self.params {
             obj.insert("params".to_string(), params.clone());
+        }
+        if !self.burst.is_empty() {
+            let entries = self.burst.iter().map(|b| {
+                let mut entry = Map::new();
+                entry.insert("action".to_string(), Value::String(b.action.clone()));
+                if let Some(params) = &b.params {
+                    entry.insert("params".to_string(), params.clone());
+                }
+                Value::Object(entry)
+            });
+            obj.insert("burst".to_string(), Value::Array(entries.collect()));
         }
         if !self.state.is_empty() || self.action.is_none() {
             let state_obj: Map<String, Value> = self
@@ -137,24 +150,28 @@ pub fn project_observation(
     let action = obs
         .action
         .as_deref()
-        .map(|a| json_match::interpolate(a, ctx.vars))
-        .transpose()
-        .context("observe.action interpolation failed")?;
-
-    let params = match &obs.params {
-        Some(p) => match project_value(p, ctx).context("observe.params projection failed")? {
-            ProjectedField::Value(v) => {
-                if !matches!(v, Value::Array(_) | Value::Object(_)) {
-                    bail!("observe.params must project to a JSON array or object");
-                }
-                Some(v)
-            }
-            ProjectedField::Omit => {
-                bail!("observe.params cannot be omitted via omit_if_null");
-            }
-        },
-        None => None,
-    };
+        .map(|a| project_action(a, ctx))
+        .transpose()?;
+    let params = obs
+        .params
+        .as_ref()
+        .map(|p| project_params(p, ctx))
+        .transpose()?;
+    let burst = obs
+        .burst
+        .iter()
+        .map(|b| {
+            Ok(BurstAction {
+                action: project_action(&b.action, ctx)?,
+                params: b
+                    .params
+                    .as_ref()
+                    .map(|p| project_params(p, ctx))
+                    .transpose()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+        .context("observe.burst projection failed")?;
 
     let mut state = BTreeMap::new();
     for (var_name, expr) in &obs.state {
@@ -176,10 +193,25 @@ pub fn project_observation(
     Ok(ProjectedObservation {
         action,
         params,
+        burst,
         state,
         step_index: ctx.step_index,
         step_name: ctx.step_name.map(str::to_string),
     })
+}
+
+fn project_action(action: &str, ctx: &ProjectionContext<'_>) -> Result<String> {
+    json_match::interpolate(action, ctx.vars).context("observe.action interpolation failed")
+}
+
+fn project_params(params: &Value, ctx: &ProjectionContext<'_>) -> Result<Value> {
+    match project_value(params, ctx).context("observe.params projection failed")? {
+        ProjectedField::Value(v @ (Value::Array(_) | Value::Object(_))) => Ok(v),
+        ProjectedField::Value(_) => {
+            bail!("observe.params must project to a JSON array or object")
+        }
+        ProjectedField::Omit => bail!("observe.params cannot be omitted via omit_if_null"),
+    }
 }
 
 /// Resolves `obs` against optional [`ObserveDefaults`] and projects the

@@ -96,6 +96,9 @@ pub struct FormalBehaviorStep {
     pub action_label: Option<String>,
     /// `true` when matched via stuttering (unchanged state, no action taken).
     pub stutter: bool,
+    /// `true` for a step the checker inferred: no observation shows it happened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred: bool,
     /// 1-based observation index matched by this state (`None` for hidden steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_index: Option<usize>,
@@ -178,7 +181,11 @@ pub struct FormalReport {
     pub matched: usize,
     pub candidates: usize,
     pub declared_actions: Vec<String>,
+    /// Actions of the observed steps in `behavior`.
     pub covered_actions: Vec<String>,
+    /// Actions that appear in `behavior` only as inferred steps. They are not coverage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_actions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub behavior: Vec<FormalBehaviorStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +219,7 @@ impl FormalReport {
             candidates: 0,
             declared_actions: Vec::new(),
             covered_actions: Vec::new(),
+            inferred_actions: Vec::new(),
             behavior: Vec::new(),
             diagnostics: None,
             trace_jsonl: Vec::new(),
@@ -241,6 +249,11 @@ impl FormalReport {
                 .iter()
                 .map(|a| redact::text(a, secrets))
                 .collect(),
+            inferred_actions: self
+                .inferred_actions
+                .iter()
+                .map(|a| redact::text(a, secrets))
+                .collect(),
             behavior: self
                 .behavior
                 .iter()
@@ -252,6 +265,7 @@ impl FormalReport {
                         .as_deref()
                         .map(|a| redact::text(a, secrets)),
                     stutter: step.stutter,
+                    inferred: step.inferred,
                     observation_index: step.observation_index,
                     step_index: step.step_index,
                     step_name: step.step_name.as_deref().map(|n| redact::text(n, secrets)),
@@ -345,6 +359,7 @@ fn redact_jsonl_line(line: &str, secrets: &[String]) -> String {
 pub fn effective_conform_options(formal: &FormalSpec, defaults: &FormalDefaults) -> ConformOptions {
     ConformOptions {
         hidden: formal.hidden.unwrap_or(defaults.default_hidden),
+        hidden_actions: Some(formal.hidden_actions.clone()),
         stutter: formal.stutter.unwrap_or(defaults.default_stutter),
         limit: formal.limit.unwrap_or(defaults.default_limit),
         behavior: true,
@@ -461,12 +476,16 @@ fn build_formal_report(
         .map(|(idx, step)| convert_behavior_step(idx + 1, step, model, observations))
         .collect();
 
-    let covered_actions: Vec<String> = behavior
-        .iter()
-        .filter_map(|step| step.action.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let actions_where = |inferred: bool| -> BTreeSet<String> {
+        behavior
+            .iter()
+            .filter(|step| step.inferred == inferred)
+            .filter_map(|step| step.action.clone())
+            .collect()
+    };
+    let covered = actions_where(false);
+    let inferred_actions = actions_where(true).difference(&covered).cloned().collect();
+    let covered_actions = covered.into_iter().collect();
 
     let diagnostics = build_diagnostics(status, raw, observations);
 
@@ -491,6 +510,7 @@ fn build_formal_report(
         candidates: raw.candidates,
         declared_actions,
         covered_actions,
+        inferred_actions,
         behavior,
         diagnostics,
         trace_jsonl,
@@ -522,8 +542,16 @@ fn convert_behavior_step(
         None => (None, None, None),
     };
 
+    // A step that leads to the first observation happened before anything was observed, unless
+    // that observation names what happened.
+    let before_first = observation_index == Some(1)
+        && observations
+            .first()
+            .is_some_and(|o| o.action.is_none() && o.burst.is_empty());
+
     FormalBehaviorStep {
         index,
+        inferred: action.is_some() && (observation_index.is_none() || before_first),
         action,
         action_label,
         stutter: step.stutter,
