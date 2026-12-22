@@ -1,0 +1,14 @@
+version: 2
+
+services:
+  api:
+    start: "node server.mjs"
+    port: 18095
+    healthcheck: { path: /health, interval_ms: 50 }
+    env:
+      # `interleave` replaces the address of the database here with the address of its proxy.
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:55470/postgres
+      FIXED: "0"
+
+database:
+  url: postgres://postgres:postgres@127.0.0.1:55470/postgres

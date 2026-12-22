@@ -118,6 +118,9 @@ impl ReproductionSpec {
                         .with_context(|| format!("{}: request {}", ctx(), i + 1))?;
                 }
                 s.expect.status.validate().with_context(ctx)?;
+                if let Some(interleave) = &s.interleave {
+                    interleave.validate(s.requests.len()).with_context(ctx)?;
+                }
                 let mut total = 0usize;
                 for (&st, &n) in &s.expect.counts {
                     if !s.expect.status.accepts(st) {

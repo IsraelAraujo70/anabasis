@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
 use crate::env_guard;
+use crate::interleave::{BurstReport, InterleaveSpec, PgProxy, StepBurst};
 use crate::json_match::{
     self, check_with, extract_saves, interpolate, interpolate_conditions, interpolate_json,
 };
@@ -320,6 +321,7 @@ fn prepare_failure_outcome(ctx: &mut ExecCtx<'_>, detail: String) -> StepOutcome
 }
 
 pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Value, Value, Value) {
+    ctx.target.request_sent();
     let prepared = match prepare_http_request(ctx, &h.as_request()) {
         Ok(p) => p,
         Err((e, sent)) => {
@@ -580,6 +582,7 @@ pub(super) fn step_http_concurrent(
     ctx: &mut ExecCtx<'_>,
     s: &HttpConcurrentStep,
 ) -> (StepOutcome, Value, Value, Value) {
+    ctx.target.request_sent();
     let prevalidated = match prevalidate_concurrent(ctx, s) {
         Ok(p) => p,
         Err(e) => {
@@ -612,6 +615,25 @@ pub(super) fn step_http_concurrent(
         sleep(Duration::from_millis(ctx.config.http_delay_ms));
     }
 
+    if let Some(interleave) = &s.interleave {
+        let Some(proxy) = &ctx.target.pg_proxy else {
+            let why = "interleave: no Postgres proxy was started".to_string();
+            return (StepOutcome::Error(why), sent, Value::Null, Value::Null);
+        };
+        let (shots, report) = send_interleaved(ctx, &prepared, proxy, interleave);
+        let answers = check_shots(ctx, s, &prevalidated, sent, shots);
+        ctx.bursts.push(StepBurst {
+            step: s.name.clone(),
+            report: report.clone(),
+        });
+        return (
+            with_order(answers.0, &report),
+            answers.1,
+            answers.2,
+            answers.3,
+        );
+    }
+
     let barrier = std::sync::Barrier::new(prepared.len());
     let launch = Instant::now();
     let shots: Vec<ConcurrentShot> = std::thread::scope(|scope| {
@@ -633,7 +655,71 @@ pub(super) fn step_http_concurrent(
             .map(|h| h.join().expect("concurrent http worker panicked"))
             .collect()
     });
+    check_shots(ctx, s, &prevalidated, sent, shots)
+}
 
+/// Sends the requests one after the other, each one once the one before is at the database, and
+/// lets their commands go in the order of the schedule.
+fn send_interleaved(
+    ctx: &ExecCtx<'_>,
+    prepared: &[PreparedRequest],
+    proxy: &PgProxy,
+    interleave: &InterleaveSpec,
+) -> (Vec<ConcurrentShot>, BurstReport) {
+    let burst = proxy.begin(prepared.len());
+    let launch = Instant::now();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..)
+            .zip(prepared)
+            .map(|(k, req)| {
+                let (agent, burst) = (&ctx.agent, &burst);
+                scope.spawn(move || {
+                    burst.wait_launch(k);
+                    let sent_ms = launch.elapsed().as_millis();
+                    let resp = send_http(agent, req);
+                    let recv_ms = launch.elapsed().as_millis();
+                    burst.finished(k);
+                    (resp, sent_ms, recv_ms)
+                })
+            })
+            .collect();
+        let database_url = ctx.target.database_url.as_deref().unwrap_or_default();
+        let report = burst.drive(interleave.plan(), database_url);
+        let join = |h: std::thread::ScopedJoinHandle<'_, ConcurrentShot>| {
+            h.join().expect("concurrent http worker panicked")
+        };
+        (handles.into_iter().map(join).collect(), report)
+    })
+}
+
+/// Adds the order to what the step says. An answer that the hold may have caused counts for
+/// nothing.
+fn with_order(outcome: StepOutcome, report: &BurstReport) -> StepOutcome {
+    let order = report.describe_order();
+    match (outcome, &report.uncontrolled) {
+        (StepOutcome::Match(d) | StepOutcome::Mismatch(d), Some(why)) if report.disturbed => {
+            StepOutcome::Error(format!("the order was not controlled: {why} ({d})"))
+        }
+        (StepOutcome::Match(d), None) => StepOutcome::Match(format!("{d}; order {order}")),
+        (StepOutcome::Mismatch(d), None) => StepOutcome::Mismatch(format!("{d}; order {order}")),
+        (StepOutcome::Match(d), Some(why)) => {
+            StepOutcome::Match(format!("{d}; order not controlled: {why}"))
+        }
+        (StepOutcome::Mismatch(d), Some(why)) => {
+            StepOutcome::Mismatch(format!("{d}; order not controlled: {why}"))
+        }
+        (error, _) => error,
+    }
+}
+
+/// Checks the answers of a concurrent step.
+fn check_shots(
+    ctx: &mut ExecCtx<'_>,
+    s: &HttpConcurrentStep,
+    prevalidated: &PrevalidatedConcurrent<'_>,
+    sent: Value,
+    shots: Vec<ConcurrentShot>,
+) -> (StepOutcome, Value, Value, Value) {
     let received = Value::Array(
         shots
             .iter()
@@ -708,7 +794,7 @@ pub(super) fn step_http_concurrent(
         }
     }
 
-    match check_concurrent_bodies(ctx, &prevalidated, &responses, &status_list) {
+    match check_concurrent_bodies(ctx, prevalidated, &responses, &status_list) {
         Err(e) => (
             StepOutcome::Error(format!("{e:#}")),
             sent,

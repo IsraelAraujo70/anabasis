@@ -640,6 +640,8 @@ struct ExploreArgs {
     #[serde(default = "default_explore_shrink_budget")]
     shrink_budget: usize,
     #[serde(default)]
+    interleave: usize,
+    #[serde(default)]
     out: Option<PathBuf>,
 }
 
@@ -1013,6 +1015,7 @@ fn exec_explore(args: ExploreArgs) -> Result<(u8, Value)> {
             concurrency: args.concurrency,
             max_bugs: args.max_bugs,
             shrink_budget: args.shrink_budget,
+            interleave: args.interleave,
             out_dir: args.out.as_deref(),
         },
     )?;
@@ -1319,6 +1322,7 @@ pub fn list_tools() -> Vec<Value> {
                     "concurrency": { "type": "number", "minimum": 0, "maximum": 1 },
                     "max_bugs": { "type": "integer", "minimum": 1 },
                     "shrink_budget": { "type": "integer", "minimum": 0 },
+                    "interleave": { "type": "integer", "minimum": 0, "description": "Schedules to try per run, controlling the order of each concurrent burst in Postgres (0 = off)." },
                     "out": { "type": "string" },
                     "config": { "type": "string" },
                     "workdir": { "type": "string" },

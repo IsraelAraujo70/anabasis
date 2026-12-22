@@ -170,6 +170,7 @@ fn execute_probe(ctx: &mut ExecCtx<'_>, probe: &FormalProbe) -> Result<Value> {
             };
             let prepared =
                 prepare_http_request(ctx, &req).map_err(|(e, _)| anyhow::anyhow!("{e}"))?;
+            ctx.target.request_sent();
             let resp = send_http(&ctx.agent, &prepared).map_err(|e| anyhow::anyhow!("{e}"))?;
             if !(200..300).contains(&resp.status) {
                 bail!("http probe returned non-2xx status {}", resp.status);

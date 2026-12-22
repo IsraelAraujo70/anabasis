@@ -1,0 +1,17 @@
+id: charge-or-cancel
+title: An order is charged or cancelled, never both
+source: examples/pg-race
+requires:
+  fixtures:
+    - name: one open order
+      sql: "TRUNCATE orders, charges; INSERT INTO orders VALUES (1, 'open')"
+steps:
+  - type: http_concurrent
+    name: charge-and-cancel
+    interleave: { schedules: 8 }
+    requests:
+      - { service: api, method: POST, path: /charge }
+      - { service: api, method: POST, path: /cancel }
+    expect:
+      status: { one_of: [201, 409] }
+      counts: { 201: 1 }
