@@ -5,85 +5,97 @@
 //! Listing that name in `hidden_actions` would let everything in the group go unobserved, so a name
 //! is accepted only when it stands for one action (see "Unobserved steps" in `docs/contract.md`).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::rc::Rc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use everystate::ast::{E, K, LetDef, N, Node, Param, Res};
-use everystate::eval::C;
+use everystate::ast::{Bound, E, K, N, Node, Res};
+use everystate::eval::{Bind, C, Evaluator, base_of, cons};
 use everystate::intern::{Name, name_str};
 use everystate::model::{Action, Model, expr_level};
-use everystate::modules::{for_children, level_of};
+use everystate::modules::{def_level, for_children, level_of};
+use everystate::value::Value;
 
 use super::conformance::collect_declared_actions;
 
 /// How many names a message lists.
 const MAX_LISTED: usize = 12;
 
-/// How deep operators that take an action as an argument are followed, and how many uses are kept.
-const MAX_DEPTH: usize = 50;
+/// Limits for operators that take actions as arguments, which are followed again in each use. What
+/// passes them is not told apart, and refused.
+const MAX_DEPTH: usize = 100;
+const MAX_STEPS: usize = 20_000;
 
-/// What the parameters and the `LET` operators around an expression are.
-type Env = Option<Rc<Bind>>;
-
-struct Bind {
-    name: Name,
-    to: Bound,
-    next: Env,
+/// What is written next to an expression in the same step.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Beside {
+    /// Nothing, or conditions on the current state.
+    Nothing,
+    /// Only `UNCHANGED`.
+    Unchanged,
+    /// Other changes. An operator may be a helper that says how some of the variables change.
+    Changes,
 }
 
-#[derive(Clone)]
-enum Bound {
-    /// The argument given to a parameter, with what surrounds it where it is written.
-    Arg(N, Env),
-    /// An operator of a `LET`: its parameters and its body.
-    Let(&'static [Param], N),
+/// What an action may do.
+#[derive(Clone, Default)]
+struct Steps {
+    /// The operators that make a step by themselves, by their body.
+    named: BTreeMap<*const Node, String>,
+    /// Where the steps without a name of their own are.
+    unnamed: BTreeSet<String>,
+    /// It is a choice between different actions.
+    group: bool,
+    /// It is one named operator, with nothing around it that could make it a case of something else.
+    bare: bool,
 }
 
-/// An operator, as applied somewhere.
-#[derive(Clone)]
-struct Op {
-    name: Name,
-    body: N,
-    env: Env,
-}
-
-enum Applied {
-    Op(Op),
-    /// A parameter: what was given for it.
-    Arg(N, Env),
-}
-
-/// One of the alternatives of an action, guards aside.
-enum Step {
-    /// All of it is the step of another operator.
-    Op(Op),
-    /// Written in place, without a name of its own.
-    Unnamed(N),
-}
-
-impl Step {
-    /// Equal for the steps of one operator, and for the unnamed ones, which are of the operator
-    /// they are written in.
-    fn key(&self) -> Option<*const Node> {
-        match self {
-            Step::Op(op) => Some(op.body),
-            Step::Unnamed(_) => None,
+impl Steps {
+    fn unnamed(place: String) -> Self {
+        let unnamed = BTreeSet::from([place]);
+        Self {
+            unnamed,
+            ..Self::default()
         }
+    }
+
+    /// The alternatives of an `IF` or a `CASE`. One of the cases may be left to an operator.
+    fn cases(all: Vec<Self>) -> Self {
+        let mut out = Self {
+            bare: all.iter().all(|s| s.bare),
+            ..Self::default()
+        };
+        for steps in all {
+            out.named.extend(steps.named);
+            out.unnamed.extend(steps.unnamed);
+            out.group |= steps.group;
+        }
+        out.group |= out.named.len() > 1;
+        out.bare &= !out.group;
+        out
+    }
+
+    /// The alternatives of a `\/`. A named operator is one action, and what is next to it another,
+    /// unless it may be a helper.
+    fn choice(all: Vec<Self>, beside: Beside) -> Self {
+        let bare = beside != Beside::Changes && all.iter().any(|s| s.bare);
+        let mut out = Self::cases(all);
+        out.group |= bare && !out.unnamed.is_empty();
+        out.bare &= !out.group;
+        out
+    }
+
+    /// The operator that does all of it, if one does.
+    fn only(&self) -> Option<&String> {
+        let one = !self.group && self.named.len() == 1 && self.unnamed.is_empty();
+        one.then(|| self.named.values().next()).flatten()
     }
 }
 
-/// Whether `steps` offer the step of a named operator or something else.
-fn is_choice(steps: &[Step]) -> bool {
-    steps.iter().any(|step| step.key() != steps[0].key())
-}
-
-/// The operators that the next-state relation offers as steps, by name.
+/// The operators that the next-state relation reaches as steps, by name: their bodies, and the
+/// values of their parameters.
 pub(super) struct ActionNames<'a> {
     model: &'a Model,
     declared: Vec<String>,
-    /// The `LET`s around the next-state relation.
-    ctx: C,
-    uses: BTreeMap<String, Vec<Op>>,
+    uses: BTreeMap<String, Vec<(N, C)>>,
 }
 
 impl<'a> ActionNames<'a> {
@@ -91,32 +103,12 @@ impl<'a> ActionNames<'a> {
         let mut names = Self {
             model,
             declared: collect_declared_actions(model),
-            ctx: None,
             uses: BTreeMap::new(),
         };
         if let Some((next, ctx)) = &model.next {
-            names.ctx = ctx.clone();
-            let steps = names.steps_of(next, &None);
-            names.collect(steps, 0);
+            names.uses = Walk::over(&names, next, ctx).uses;
         }
         names
-    }
-
-    fn collect(&mut self, steps: Vec<Step>, depth: usize) {
-        for step in steps {
-            let Step::Op(op) = step else { continue };
-            // An operator that is given an action does something else in each use.
-            let takes_action = self.has_action_argument(&op.env);
-            let uses = self.uses.entry(name_str(op.name).to_string());
-            let uses = uses.or_default();
-            let known = uses.iter().any(|u| std::ptr::eq(u.body, op.body));
-            if known && (!takes_action || depth > MAX_DEPTH || uses.len() > MAX_DEPTH) {
-                continue;
-            }
-            uses.push(op.clone());
-            let inner = self.steps_of(op.body, &op.env);
-            self.collect(inner, depth + 1);
-        }
     }
 
     /// Why `name` cannot be listed as an action that may go unobserved, if it cannot.
@@ -171,104 +163,47 @@ impl<'a> ActionNames<'a> {
         .collect()
     }
 
+    /// What the operator `name` may do, in all of its uses.
+    fn steps(&self, name: &str) -> Steps {
+        let uses = self.uses.get(name).into_iter().flatten();
+        let all = uses.map(|(body, ctx)| Walk::new(self).steps(body, ctx, Beside::Nothing));
+        Steps::choice(all.collect(), Beside::Nothing)
+    }
+
     /// What `name` groups, if it does not stand for one action.
     fn group(&self, name: &str) -> Option<String> {
         let uses = self.uses.get(name)?;
-        let mut places: Vec<String> = uses.iter().map(|op| self.place(op.body)).collect();
-        places.sort();
-        places.dedup();
-        if uses.iter().any(|op| !std::ptr::eq(op.body, uses[0].body)) {
-            let places = places.join(", ");
+        if uses.iter().any(|(body, _)| !std::ptr::eq(*body, uses[0].0)) {
+            let places = uses.iter().map(|(body, _)| self.place(body));
+            let places = Vec::from_iter(places.collect::<BTreeSet<_>>()).join(", ");
             return Some(format!(
                 "'{name}' is the name of different operators ({places})"
             ));
         }
-        let (mut names, mut unnamed) = (BTreeSet::new(), BTreeSet::new());
-        let mut seen = HashSet::new();
-        if !self.contents(uses.clone(), &mut seen, &mut names, &mut unnamed) {
+        let steps = self.steps(name);
+        if !steps.group {
             return None;
         }
-        let mut parts: Vec<String> = names.into_iter().collect();
+        let names: BTreeSet<String> = steps.named.into_values().collect();
+        let mut parts = Vec::from_iter(names);
         if parts.len() > MAX_LISTED {
             let more = parts.len() - MAX_LISTED;
             parts.truncate(MAX_LISTED);
             parts.push(format!("{more} more"));
         }
-        if !unnamed.is_empty() {
-            let unnamed: Vec<String> = unnamed.into_iter().collect();
-            parts.push(format!("steps without a name ({})", unnamed.join(", ")));
+        if !steps.unnamed.is_empty() {
+            let unnamed = Vec::from_iter(steps.unnamed).join(", ");
+            parts.push(format!("steps without a name ({unnamed})"));
         }
         Some(format!("'{name}' groups actions: {}", parts.join(", ")))
     }
 
-    /// Adds what `ops`, uses of one operator, offer. Returns whether that is a choice between the
-    /// step of a named operator and something else. An operator that only wraps another one, with a
-    /// guard or an `\E`, is not a choice; what the other one offers may be.
-    fn contents(
-        &self,
-        mut ops: Vec<Op>,
-        seen: &mut HashSet<*const Node>,
-        names: &mut BTreeSet<String>,
-        unnamed: &mut BTreeSet<String>,
-    ) -> bool {
-        loop {
-            seen.extend(ops.iter().map(|op| op.body as *const Node));
-            let steps = ops.iter().flat_map(|op| self.steps_of(op.body, &op.env));
-            // A recursive operator is not one of its own alternatives.
-            let steps: Vec<Step> = steps
-                .filter(|step| step.key().is_none_or(|key| !seen.contains(&key)))
-                .collect();
-            if is_choice(&steps) {
-                for step in steps {
-                    match step {
-                        Step::Unnamed(e) => {
-                            unnamed.insert(self.place(e));
-                        }
-                        Step::Op(op) => {
-                            let name = name_str(op.name).to_string();
-                            if !self.contents(vec![op.clone()], &mut seen.clone(), names, unnamed) {
-                                names.insert(self.called(op).unwrap_or(name));
-                            }
-                        }
-                    }
-                }
-                return true;
-            }
-            ops = steps
-                .into_iter()
-                .filter_map(|step| match step {
-                    Step::Op(op) => Some(op),
-                    Step::Unnamed(_) => None,
-                })
-                .collect();
-            if ops.is_empty() {
-                return false;
-            }
-        }
-    }
-
-    /// The action of the model that the steps of `op` are, when `op` is not a choice.
-    fn called(&self, mut op: Op) -> Option<String> {
-        for _ in 0..MAX_DEPTH {
-            let name = name_str(op.name).to_string();
-            if self.declared.contains(&name) {
-                return Some(name);
-            }
-            match self.steps_of(op.body, &op.env).into_iter().next() {
-                Some(Step::Op(inner)) => op = inner,
-                _ => break,
-            }
-        }
-        None
-    }
-
     /// How to give a name to what is in the group `name` and does not have one.
     fn lost_in_group(&self, name: &str) -> String {
-        let (mut names, mut unnamed) = (BTreeSet::new(), BTreeSet::new());
-        let uses = self.uses.get(name).cloned().unwrap_or_default();
-        self.contents(uses, &mut HashSet::new(), &mut names, &mut unnamed);
+        let steps = self.steps(name);
+        let names: BTreeSet<String> = steps.named.into_values().collect();
         let mut out = String::new();
-        if !unnamed.is_empty() {
+        if !steps.unnamed.is_empty() {
             out += " Give each step without a name an operator of its own.";
         }
         let mut lost = names.iter().filter(|name| !self.declared.contains(name));
@@ -285,8 +220,8 @@ impl<'a> ActionNames<'a> {
 
     /// Why `name`, an operator that takes part in the steps, is not the name of an action.
     fn lost(&self, name: &str) -> Option<String> {
-        if let Some(op) = self.uses.get(name).and_then(|uses| uses.first())
-            && let Some(called) = self.called(op.clone())
+        if let Some(called) = self.steps(name).only()
+            && self.declared.contains(called)
         {
             return Some(format!(
                 "'{name}' is not an action of {}: the steps of '{name}' are called '{called}'.",
@@ -295,7 +230,7 @@ impl<'a> ActionNames<'a> {
         }
         let actions = self.model.actions.iter();
         let holders: Vec<&Action> = actions
-            .filter(|a| self.reaches(a.e, &None, name, &mut HashSet::new()))
+            .filter(|a| Walk::over(self, a.e, &a.ctx).uses.contains_key(name))
             .collect();
         let holder = holders.first()?;
         let within = holders.iter().map(|a| format!("'{}'", a.part_name()));
@@ -337,214 +272,6 @@ impl<'a> ActionNames<'a> {
         ))
     }
 
-    /// Whether the action `e` applies the operator `name`, itself or through another one.
-    fn reaches(&self, e: N, env: &Env, name: &str, seen: &mut HashSet<*const Node>) -> bool {
-        if !self.is_action(e, env) {
-            return false;
-        }
-        if let E::App { name: applied, .. } = &e.e {
-            if &*name_str(*applied) == name {
-                return true;
-            }
-            let found = match self.apply(e, env) {
-                Some(Applied::Op(op)) => {
-                    seen.insert(op.body) && self.reaches(op.body, &op.env, name, seen)
-                }
-                Some(Applied::Arg(e, env)) => seen.insert(e) && self.reaches(e, &env, name, seen),
-                None => false,
-            };
-            if found {
-                return true;
-            }
-        }
-        let env = match &e.e {
-            E::Let { defs, .. } => bind_let(defs, env),
-            _ => env.clone(),
-        };
-        let mut found = false;
-        for_children(e, &mut |c| {
-            found = found || self.reaches(c, &env, name, seen);
-        });
-        found
-    }
-
-    /// The alternatives of the action `e`, with the guards left out.
-    fn steps_of(&self, e: N, env: &Env) -> Vec<Step> {
-        self.alternatives(e, env, true)
-    }
-
-    /// `whole`: `e` is all of the step. Otherwise other changes are written next to it, and an
-    /// operator under a guard or an `IF` is a helper that says how some of the variables change.
-    /// One that is itself an alternative of a `\/` is an action all the same.
-    fn alternatives(&self, e: N, env: &Env, whole: bool) -> Vec<Step> {
-        let all = |items: Vec<N>| -> Vec<Step> {
-            let steps = items.iter().map(|e| self.alternatives(e, env, whole));
-            steps.flatten().collect()
-        };
-        // One action may leave one of its cases to an operator. Two of them are two actions.
-        let cases = |items: Vec<N>| -> Vec<Step> {
-            let cases = items.iter().map(|e| self.alternatives(e, env, whole));
-            let cases: Vec<Vec<Step>> = cases.collect();
-            let inner = cases.iter().any(|steps| is_choice(steps));
-            let steps: Vec<Step> = cases.into_iter().flatten().collect();
-            let named: HashSet<_> = steps.iter().filter_map(Step::key).collect();
-            if !inner && named.len() < 2 && is_choice(&steps) {
-                vec![Step::Unnamed(e)]
-            } else {
-                steps
-            }
-        };
-        if !self.is_action(e, env) {
-            return Vec::new();
-        }
-        match &e.e {
-            E::Let { defs, body } => self.alternatives(body, &bind_let(defs, env), whole),
-            E::Lambda { body, .. } => self.alternatives(body, env, whole),
-            E::Quant {
-                forall: false,
-                body,
-                ..
-            } => self.alternatives(body, env, whole),
-            E::Op(K::Or, items) => all(items.iter().collect()),
-            E::Op(K::If, items) if whole => cases(vec![&items[1], &items[2]]),
-            E::Case { arms, other } if whole => {
-                let arms = arms.iter().map(|(_, e)| e);
-                cases(arms.chain(other.as_deref()).collect())
-            }
-            E::Op(K::And, items) => {
-                let parts = items.iter().filter(|e| self.is_action(e, env));
-                let parts: Vec<N> = parts.collect();
-                if let ([only], true) = (&parts[..], whole) {
-                    return self.alternatives(only, env, true);
-                }
-                let choices = parts.iter().flat_map(|e| self.choice_beside(e, env));
-                let choices: Vec<Step> = choices.collect();
-                if choices.is_empty() {
-                    vec![Step::Unnamed(e)]
-                } else {
-                    choices
-                }
-            }
-            E::App { .. } => match self.apply(e, env) {
-                Some(Applied::Op(op)) => vec![Step::Op(op)],
-                Some(Applied::Arg(e, env)) => self.alternatives(e, &env, whole),
-                None => vec![Step::Unnamed(e)],
-            },
-            _ => vec![Step::Unnamed(e)],
-        }
-    }
-
-    /// The alternatives of `e`, which has other changes next to it, if they are a choice of actions.
-    /// The choice may be written in the operator that `e` applies.
-    fn choice_beside(&self, e: N, env: &Env) -> Vec<Step> {
-        let mut steps = self.alternatives(e, env, false);
-        for _ in 0..MAX_DEPTH {
-            if is_choice(&steps) {
-                return steps;
-            }
-            let Some(Step::Op(op)) = steps.first() else {
-                break;
-            };
-            steps = self.alternatives(op.body, &op.env, false);
-        }
-        Vec::new()
-    }
-
-    /// What the application `e` stands for. None: a builtin operator, a variable or a bound value.
-    fn apply(&self, e: N, env: &Env) -> Option<Applied> {
-        let E::App { name, args, r, .. } = &e.e else {
-            return None;
-        };
-        let (params, body, base): (&'static [Param], N, Env) = match r.get() {
-            Res::Local => match self.bound(*name, env)? {
-                (Bound::Arg(e, env), _) => return Some(Applied::Arg(e, env)),
-                (Bound::Let(params, body), at) => (params, body, at),
-            },
-            Res::None => return None,
-            Res::Def(_) | Res::Decl(_) => {
-                let mut def = match r.get() {
-                    Res::Decl(decl) => decl.subst.get()?,
-                    Res::Def(def) => def,
-                    _ => return None,
-                }
-                .resolved();
-                while let Some(inst) = &def.inst {
-                    def = inst.orig;
-                }
-                (&def.params, def.body.get()?, None)
-            }
-        };
-        // The parameters of an instance come before those of its operator.
-        let args = &args[args.len().saturating_sub(params.len())..];
-        let env = params.iter().zip(args).fold(base, |next, (param, arg)| {
-            let to = match (&arg.e, self.apply(arg, env)) {
-                (E::App { args, .. }, Some(Applied::Arg(e, env))) if args.is_empty() => {
-                    Bound::Arg(e, env)
-                }
-                _ => Bound::Arg(arg, env.clone()),
-            };
-            let name = param.name;
-            Some(Rc::new(Bind { name, to, next }))
-        });
-        let name = *name;
-        Some(Applied::Op(Op { name, body, env }))
-    }
-
-    /// What the local `name` is, and the scope in which its body is read.
-    fn bound(&self, name: Name, env: &Env) -> Option<(Bound, Env)> {
-        let mut at = env;
-        while let Some(bind) = at {
-            if bind.name == name {
-                return Some((bind.to.clone(), at.clone()));
-            }
-            at = &bind.next;
-        }
-        let def = self.model.ev.let_def(&self.ctx, name)?;
-        Some((Bound::Let(&def.params, &def.body), None))
-    }
-
-    /// Whether `e` says something about the next state, also through its parameters.
-    fn is_action(&self, e: N, env: &Env) -> bool {
-        fn go(names: &ActionNames, e: N, env: &Env, seen: &mut HashSet<*const Node>) -> bool {
-            if level_of(e) >= 2 {
-                return true;
-            }
-            if let E::App { name, r, .. } = &e.e
-                && matches!(r.get(), Res::Local)
-            {
-                let found = match names.bound(*name, env) {
-                    Some((Bound::Arg(e, env), _)) => seen.insert(e) && go(names, e, &env, seen),
-                    Some((Bound::Let(_, e), at)) => seen.insert(e) && go(names, e, &at, seen),
-                    // An operator of an INSTANCE in a LET, which is not followed.
-                    None => name_str(*name).contains('!'),
-                };
-                if found {
-                    return true;
-                }
-            }
-            if e.is_k(K::Enabled) {
-                return false;
-            }
-            let mut found = false;
-            for_children(e, &mut |c| found = found || go(names, c, env, seen));
-            found
-        }
-        go(self, e, env, &mut HashSet::new())
-    }
-
-    fn has_action_argument(&self, env: &Env) -> bool {
-        let mut at = env;
-        while let Some(bind) = at {
-            if let Bound::Arg(e, env) = &bind.to
-                && self.is_action(e, env)
-            {
-                return true;
-            }
-            at = &bind.next;
-        }
-        false
-    }
-
     fn place(&self, e: N) -> String {
         let line = e.loc[0];
         match e.module_str() {
@@ -554,12 +281,267 @@ impl<'a> ActionNames<'a> {
     }
 }
 
-fn bind_let(defs: &'static [LetDef], env: &Env) -> Env {
-    defs.iter().fold(env.clone(), |next, def| match def {
-        LetDef::Def(def) => {
-            let (name, to) = (def.name, Bound::Let(&def.params, &def.body));
-            Some(Rc::new(Bind { name, to, next }))
+/// One pass over an action. The engine says what each name stands for (`Evaluator::expand_app`), as
+/// it does when it takes the next-state relation apart.
+struct Walk<'a> {
+    names: &'a ActionNames<'a>,
+    ev: &'static Evaluator,
+    uses: BTreeMap<String, Vec<(N, C)>>,
+    /// What is known of the operators that are given no action, by body and by what is beside them.
+    known: HashMap<(*const Node, Beside), Steps>,
+    /// Those being looked at, and which of them were met again inside (`RECURSIVE`).
+    open: HashSet<(*const Node, Beside)>,
+    again: HashSet<(*const Node, Beside)>,
+    depth: usize,
+    left: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(names: &'a ActionNames<'a>) -> Self {
+        Self {
+            names,
+            ev: names.model.ev,
+            uses: BTreeMap::new(),
+            known: HashMap::new(),
+            open: HashSet::new(),
+            again: HashSet::new(),
+            depth: 0,
+            left: MAX_STEPS,
         }
-        LetDef::Inst(_) => next,
-    })
+    }
+
+    fn over(names: &'a ActionNames<'a>, e: N, ctx: &C) -> Self {
+        let mut walk = Self::new(names);
+        walk.steps(e, ctx, Beside::Nothing);
+        walk
+    }
+
+    /// What the action `e` may do. Conditions on the current state, `\E` and `LET` do not count.
+    ///
+    /// `beside` something else, what an `IF` chooses or a condition guards may be a helper too.
+    fn steps(&mut self, e: N, ctx: &C, beside: Beside) -> Steps {
+        if !self.is_action(e, ctx, &mut MAX_DEPTH.clone()) {
+            return Steps::default();
+        }
+        let mut each = |items: Vec<N>| -> Vec<Steps> {
+            let items = items.into_iter();
+            let items = items.filter(|e| self.is_action(e, ctx, &mut MAX_DEPTH.clone()));
+            let items: Vec<N> = items.collect();
+            let steps = items.into_iter().map(|e| self.steps(e, ctx, beside));
+            steps.collect()
+        };
+        // Parts of one step: it is a group only if one of them is.
+        let any_group = |parts: Vec<Steps>| -> Option<Steps> {
+            let groups: Vec<Steps> = parts.into_iter().filter(|s| s.group).collect();
+            (!groups.is_empty()).then(|| Steps::cases(groups))
+        };
+        let in_place = |names: &ActionNames| Steps::unnamed(names.place(e));
+        match &e.e {
+            E::Let { defs, body } => self.steps(body, &self.ev.bind_let(defs, ctx), beside),
+            E::Lambda { body, .. } => self.steps(body, ctx, beside),
+            E::Quant {
+                forall,
+                bounds,
+                body,
+            } => {
+                let ctx = bind_names(bounds, ctx);
+                let beside = if *forall { Beside::Changes } else { beside };
+                let steps = self.steps(body, &ctx, beside);
+                if *forall && !steps.group {
+                    return in_place(self.names);
+                }
+                steps
+            }
+            E::Op(K::Or, items) => Steps::choice(each(items.iter().collect()), beside),
+            E::Op(K::If, _) | E::Case { .. } => {
+                let cases: Vec<N> = match &e.e {
+                    E::Op(_, items) => items[1..].iter().collect(),
+                    E::Case { arms, other } => {
+                        let arms = arms.iter().map(|(_, e)| e);
+                        arms.chain(other.as_deref()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let cases = each(cases);
+                if beside == Beside::Nothing {
+                    return Steps::cases(cases);
+                }
+                any_group(cases).unwrap_or_else(|| in_place(self.names))
+            }
+            E::Op(K::And, items) => {
+                let parts = items.iter();
+                let parts = parts.filter(|e| self.is_action(e, ctx, &mut MAX_DEPTH.clone()));
+                let parts: Vec<N> = parts.collect();
+                if let [only] = parts[..] {
+                    let mut steps = self.steps(only, ctx, beside);
+                    steps.bare &= beside != Beside::Changes;
+                    return steps;
+                }
+                // With one part that is not `UNCHANGED`, that part is what the step does.
+                let changes = parts.iter().filter(|e| !e.is_k(K::Unchanged)).count();
+                let beside = match beside {
+                    Beside::Changes => Beside::Changes,
+                    _ if changes > 1 => Beside::Changes,
+                    _ => Beside::Unchanged,
+                };
+                let parts = parts.into_iter().map(|e| self.steps(e, ctx, beside));
+                any_group(parts.collect()).unwrap_or_else(|| in_place(self.names))
+            }
+            E::App { .. } => match self.ev.expand_app(e, ctx) {
+                Ok(Some((body, inner))) => match self.operator(e, ctx) {
+                    Some(name) => self.applied(&name, body, &inner, beside),
+                    None => self.steps(body, &inner, beside),
+                },
+                _ => in_place(self.names),
+            },
+            _ => in_place(self.names),
+        }
+    }
+
+    /// The steps of the operator `name`, whose own name stands for them unless it is a group or
+    /// only wraps another operator.
+    fn applied(&mut self, name: &str, body: N, ctx: &C, beside: Beside) -> Steps {
+        let takes_action = self.takes_action(ctx);
+        let uses = self.uses.entry(name.to_string()).or_default();
+        if takes_action || !uses.iter().any(|(b, _)| std::ptr::eq(*b, body)) {
+            uses.push((body, ctx.clone()));
+        }
+        let key = (body as *const Node, beside);
+        if !takes_action {
+            if let Some(steps) = self.known.get(&key) {
+                return steps.clone();
+            }
+            if !self.open.insert(key) {
+                self.again.insert(key);
+                return Steps::default();
+            }
+        }
+        if self.depth == MAX_DEPTH || self.left == 0 {
+            let group = true;
+            return Steps {
+                group,
+                ..Steps::unnamed(self.names.place(body))
+            };
+        }
+        self.depth += 1;
+        self.left -= 1;
+        let mut steps = self.steps(body, ctx, beside);
+        self.depth -= 1;
+        let declared = |name: &str| self.names.declared.iter().any(|d| d == name);
+        if steps.only().is_some() {
+            for inner in steps.named.values_mut() {
+                if declared(name) && !declared(inner) {
+                    *inner = name.to_string();
+                }
+            }
+            steps.bare = true;
+        } else if !steps.group && !steps.unnamed.is_empty() {
+            steps = Steps {
+                named: BTreeMap::from([(body as *const Node, name.to_string())]),
+                bare: true,
+                ..Steps::default()
+            };
+        }
+        if !takes_action {
+            self.open.remove(&key);
+            self.again.remove(&key);
+            // Inside a cycle that is still open, some of the alternatives are missing.
+            if self.again.is_empty() {
+                self.known.insert(key, steps.clone());
+            }
+        }
+        steps
+    }
+
+    /// The name of the operator that `e` applies. None: a parameter that stands for an expression.
+    fn operator(&self, e: N, ctx: &C) -> Option<String> {
+        let E::App { name, r, .. } = &e.e else {
+            return None;
+        };
+        let value = match r.get() {
+            Res::Local if self.ev.let_def(ctx, *name).is_some() => return Some(text(*name)),
+            Res::Local => self.ev.lookup_value(ctx, *name, None).ok(),
+            Res::Decl(_) => self.ev.env_lookup(&base_of(ctx), *name),
+            _ => None,
+        };
+        match value {
+            Some(Value::DefRef(d)) => Some(text(d.def.name)),
+            Some(_) => None,
+            None => Some(text(*name)),
+        }
+    }
+
+    /// Whether `e` says something about the next state. `ENABLED A` does not. `left` bounds how
+    /// many operators are looked into; past it, the answer is yes.
+    fn is_action(&self, e: N, ctx: &C, left: &mut usize) -> bool {
+        match &e.e {
+            E::Op(K::Enabled, _) => false,
+            E::Op(K::Prime | K::Unchanged | K::BoxAct | K::AngleAct | K::Cdot, _) => true,
+            E::Let { defs, body } => self.is_action(body, &self.ev.bind_let(defs, ctx), left),
+            E::Quant { bounds, body, .. } => self.is_action(body, &bind_names(bounds, ctx), left),
+            E::App { args, r, .. } => {
+                let by_itself = match r.get() {
+                    Res::Def(d) => def_level(d) >= 2,
+                    Res::Decl(d) => !d.is_var,
+                    _ => true,
+                };
+                if !by_itself && !args.iter().any(|a| self.is_action(a, ctx, left)) {
+                    return false;
+                }
+                if *left == 0 {
+                    return true;
+                }
+                *left -= 1;
+                match self.ev.expand_app(e, ctx) {
+                    Ok(Some((body, inner))) => self.is_action(body, &inner, left),
+                    _ => level_of(e) >= 2,
+                }
+            }
+            _ => {
+                let mut found = false;
+                for_children(e, &mut |c| found = found || self.is_action(c, ctx, left));
+                found
+            }
+        }
+    }
+
+    /// Whether an operator with the parameters in `ctx` was given an action.
+    fn takes_action(&self, ctx: &C) -> bool {
+        let (mut at, base) = (ctx.clone(), base_of(ctx));
+        let mut in_base = false;
+        loop {
+            while let Some(node) = at {
+                let found = match &node.val {
+                    Bind::Val(Value::Thunk(t)) => {
+                        self.is_action(t.e, &t.ctx, &mut MAX_DEPTH.clone())
+                    }
+                    Bind::Val(Value::DefRef(d)) => def_level(d.def) >= 2,
+                    Bind::Val(Value::Closure(c)) => {
+                        self.is_action(c.body, &c.ctx, &mut MAX_DEPTH.clone())
+                    }
+                    _ => false,
+                };
+                if found {
+                    return true;
+                }
+                at = node.next.clone();
+            }
+            if in_base {
+                return false;
+            }
+            in_base = true;
+            at = base.clone();
+        }
+    }
+}
+
+/// The names that a quantifier binds are there, but have no value.
+fn bind_names(bounds: &'static [Bound], ctx: &C) -> C {
+    let names = bounds.iter().flat_map(|b| [&b.names, &b.tuple]);
+    let names = names.flatten().flatten();
+    names.fold(ctx.clone(), |ctx, name| cons(*name, Value::Undef, &ctx))
+}
+
+fn text(name: Name) -> String {
+    name_str(name).to_string()
 }

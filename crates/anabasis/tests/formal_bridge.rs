@@ -1087,6 +1087,7 @@ fn a_name_that_groups_actions_cannot_be_hidden() {
         })
     };
 
+    let instance = "---- MODULE I ----\nCONSTANTS A, B\nVARIABLES a, b\nGo == a' = 1 /\\ UNCHANGED b\nBoth == A \\/ B\n====";
     let one_action = [
         // Another operator does all of it, behind a guard or an `\E`.
         format!("System == {any_post}"),
@@ -1097,8 +1098,13 @@ fn a_name_that_groups_actions_cannot_be_hidden() {
         "Zero == paid' = 0\nKeep == UNCHANGED q\nSystem == IF paid > 5 THEN Zero /\\ Keep ELSE paid' = 9 /\\ Keep".to_string(),
         format!("System == IF paid > 5 THEN Pay ELSE {loose}"),
         "Zero == paid' = 0\nOne == paid' = 1\nSystem == q' = <<>> /\\ IF paid > 5 THEN Zero ELSE One".to_string(),
+        "Zero == paid' = 0\nSystem == q' = <<>> /\\ (Zero \\/ paid' = 1)".to_string(),
+        "Zero == paid' = 0\nOne == paid' = 1\nSystem == (IF paid > 5 THEN Zero ELSE One) /\\ UNCHANGED q".to_string(),
         "Zero == paid' = 0\nSystem == q' = <<>> /\\ ((paid > 5 /\\ Zero) \\/ (paid <= 5 /\\ paid' = 1))".to_string(),
         "RECURSIVE System(_)\nSystem(n) == IF n = 0 THEN paid' = 1 /\\ UNCHANGED q ELSE System(n - 1)\nNext == System(paid) \\/ Ask".to_string(),
+        "RECURSIVE System(_), Odd(_)\nSystem(n) == IF n = 0 THEN Pay ELSE Odd(n - 1)\nOdd(n) == IF n = 0 THEN Pay ELSE System(n - 1)\nAnyPay == System(paid)\nNext == AnyPay \\/ Ask".to_string(),
+        // `ENABLED` is a condition.
+        format!("Can(A) == ENABLED A\nCannot == LET A == Pay IN ~ENABLED A\nSystem == (Can(Pay) \\/ Cannot) /\\ {loose}"),
     ];
     for system in &one_action {
         let ok = check(system, "System").map(|m| m.warnings);
@@ -1124,10 +1130,26 @@ fn a_name_that_groups_actions_cannot_be_hidden() {
         ("Inner == Pay \\/ Ask\nSystem == Inner /\\ paid' < 9".to_string(), "Ask, Pay"),
         ("System == paid' < 9 /\\ (/\\ paid = 1\n  /\\ (Pay \\/ Ask))".to_string(), "Ask, Pay"),
         (format!("System == IF paid > 5 THEN Pay \\/ {loose} ELSE UNCHANGED <<q, paid>>"), "Pay, steps"),
-        ("---- MODULE I ----\nVARIABLES a, b\nGo == a' = 1 /\\ UNCHANGED b\n====\nSystem == Pay \\/ LET J == INSTANCE I WITH a <- paid, b <- q IN J!Go".to_string(), "Pay, steps"),
+        // `UNCHANGED` next to it changes nothing.
+        ("Zero == paid' = 0\nSystem == (Zero \\/ paid' = 7) /\\ UNCHANGED q".to_string(), "Zero, steps"),
+        // Cases of cases, and a case that is a group.
+        ("System == IF paid = 0 THEN Ask ELSE IF paid = 1 THEN paid' = 0 /\\ UNCHANGED q ELSE Pay".to_string(), "Ask, Pay, steps"),
+        (format!("Inner == Pay \\/ Ask\nSystem == IF paid = 1 THEN Inner ELSE {loose}"), "Ask, Pay, steps"),
+        (format!("System == (IF paid = 1 THEN Pay ELSE {loose}) \\/ (IF paid = 2 THEN Ask ELSE {loose})"), "Ask, Pay, steps"),
+        ("System == ((paid = 0 /\\ Ask) \\/ (paid > 0 /\\ Pay)) /\\ paid' < 9".to_string(), "Ask, Pay"),
+        ("System == \\A i \\in {1} : Pay \\/ Ask".to_string(), "Ask, Pay"),
+        ("Can(A) == ENABLED A\nInner == Pay \\/ Ask\nSystem == Can(Pay) /\\ Inner".to_string(), "Ask, Pay"),
+        (format!("{instance}\nSystem == Pay \\/ LET J == INSTANCE I WITH A <- Ask, B <- Pay, a <- paid, b <- q IN J!Go"), "J!Go, Pay"),
+        (format!("{instance}\nJ == INSTANCE I WITH A <- Ask, B <- Pay, a <- paid, b <- q\nSystem == paid < 5 /\\ J!Both"), "Ask, Pay"),
         // An operator that is given the action.
         ("System(A) == paid < 9 /\\ A\nNext == System(Pay) \\/ System(Ask)".to_string(), "Ask, Pay"),
         ("System(A(_)) == \\E i \\in 1..Len(q) : A(i)\nOther(i) == q' = <<i>> /\\ UNCHANGED paid\nNext == System(Post) \\/ System(Other)".to_string(), "Other, Post"),
+        ("Id(X) == X\nApply(Op(_)) == Op(Pay) \\/ Op(Ask)\nSystem == paid < 5 /\\ Apply(Id)".to_string(), "Ask, Pay"),
+        ("Wrap(A) == paid < 5 /\\ A\nSystem == paid' < 9 /\\ (Wrap(Wrap(Pay)) \\/ Wrap(Ask))".to_string(), "Ask, Pay"),
+        // Shared by many paths.
+        (format!("G0 == Pay \\/ Ask\n{}System == paid < 5 /\\ G40", (1..=40).map(|i| format!("G{i} == G{0} \\/ G{0}\n", i - 1)).collect::<String>()), "Ask, Pay"),
+        // Without an end.
+        ("RECURSIVE Loop(_)\nLoop(A) == A \\/ Loop(A /\\ paid < 9)\nSystem == paid < 5 /\\ Loop(Pay)".to_string(), ""),
     ];
     for (system, inside) in &groups {
         let err = check(system, "System").unwrap_err();

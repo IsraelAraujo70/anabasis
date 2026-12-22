@@ -942,9 +942,11 @@ says what is inside. Conditions on the current state, `\E` and `LET` do not
 count. What is left of the definition is a group when:
 
 - a `\/` has the step of another named operator as an alternative, next to
-  anything else: another operator, or a step written in place. This also holds
-  when the `\/` stands next to other changes, as in `(A \/ B) /\ x' = 1`;
-- an `IF` or a `CASE` chooses between the steps of two or more named operators;
+  anything else: another operator, or a step written in place. When other
+  changes stand next to the `\/`, as in `(A \/ B) /\ x' = 1`, it takes two named
+  operators, because a single one may be a helper. `UNCHANGED` is not a change;
+- an `IF` or a `CASE` that is all of the step chooses between the steps of two or
+  more named operators;
 - all it does is to apply an operator that is a group;
 - different operators have that name, in two `LET`s or two modules.
 
@@ -958,7 +960,7 @@ These stand for one action, and are accepted:
 - `IF c THEN Reject(i) ELSE x' = 1 /\ ...`: one case is left to an operator, and the
   others are written in place;
 - `x' = 1 /\ IF c THEN SetA ELSE SetB`: the operators say how some of the variables
-  change, next to other changes. They are helpers, not steps.
+  change, next to `x' = 1` or to an `UNCHANGED`. They are helpers, not steps.
 
 A group whose actions the checker takes apart is not needed in the list: each
 action has its own name there. To list one that lost its name, move the `\E` into
