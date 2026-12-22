@@ -524,6 +524,13 @@ impl Workbench {
                 clock.lap(Phase::Teardown);
                 return fail_early(format!("pre-run down: {e:#}"), clock.phases, &warnings);
             }
+            // `down` only signals the services; their ports may stay bound for a moment. Give
+            // them the retry budget to close so the next `up` does not race a dying process.
+            for name in &required_services {
+                if let Some(port) = ctx.service_ports.get(name) {
+                    let _ = provider::wait_port_free(*port, retry_budget);
+                }
+            }
             if let Err(e) = self.clear_service_logs(ctx) {
                 clock.lap(Phase::Teardown);
                 return fail_early(

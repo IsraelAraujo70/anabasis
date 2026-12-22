@@ -1237,9 +1237,9 @@ even when the checker had printed one.
 
 | `cause` | Meaning |
 |---|---|
-| `product` | A `proof` step's assertion mismatched, or formal conformance failed (`mismatch`, `invariant`). |
-| `environment` | The environment did not come up or stayed unhealthy: containers, database template or clone, Redis, build/`reset`/`up` hooks (including a refused variable), fake providers and their ports, healthchecks, dead-proxy, or a transport/connection error during a step. |
-| `spec` | The spec is wrong or stale: a fixture or SQL the database rejected (syntax, data, or integrity error), an undefined variable, an invalid condition or projection, a `setup` step whose precondition no longer holds, a formal model that cannot be loaded. |
+| `product` | A `proof` step's assertion mismatched, or formal conformance failed (`mismatch`, `invariant`); a `setup` request or persona login the service answered with a 5xx; a request after which a service that was healthy is down (its process gone, or its healthcheck no longer answers). The verdict of the last three stays `Inconclusive`. |
+| `environment` | The environment did not come up or stayed unhealthy: containers, database template or clone, Redis, build/`reset`/`up` hooks (including a refused variable), fake providers and their ports, healthchecks, dead-proxy, or a transport/connection error during a step while the service is still healthy (when the service cannot be checked, because it has no pid and no healthcheck, the message says so). |
+| `spec` | The spec is wrong or stale: a fixture or SQL the database rejected (syntax, data, or integrity error), an undefined variable, an invalid condition or projection, a `setup` step whose precondition no longer holds (a 4xx or unexpected value, never a 5xx), a formal model that cannot be loaded. |
 | `limit` | A bound was hit: the formal checker's limits, or `--budget-min` (`NotRun`). |
 
 `suite.json` has `causes` (counts) and `suite.md` opens with `Not passed, by cause: ...`. A `Flaky` result carries the cause of its failing attempt.

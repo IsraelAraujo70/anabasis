@@ -17,6 +17,29 @@ use super::encoding::base64_encode;
 use super::level1::run_shell_command;
 use super::{ExecCtx, RunTarget, method_name};
 
+/// How a persona `http_login` failed when it reached the service at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginKind {
+    /// No response: connection refused, reset, closed, or timed out.
+    Transport,
+    /// The service answered with a 5xx.
+    ServerError,
+}
+
+#[derive(Debug)]
+pub(super) struct LoginFailure {
+    pub(super) kind: LoginKind,
+    message: String,
+}
+
+impl std::fmt::Display for LoginFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LoginFailure {}
+
 static FIXTURE_PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{fixtures\.([A-Za-z0-9_.-]+)\}\}").unwrap());
 static RUNTIME_PLACEHOLDER: LazyLock<Regex> =
@@ -278,17 +301,31 @@ pub(super) fn resolve_persona_headers(
             };
             let response = match response {
                 Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-                Err(e) => bail!("login request to {url} failed: {e}"),
+                Err(e) => {
+                    return Err(LoginFailure {
+                        kind: LoginKind::Transport,
+                        message: format!("login request to {url} failed: {e}"),
+                    }
+                    .into());
+                }
             };
             let status = response.status();
             let text = response
                 .into_string()
                 .context("failed to read login response body")?;
             if status != *expect_status {
-                bail!(
+                let message = format!(
                     "{resolved_path} returned status {status} (expected {expect_status}): {}",
                     redact::redact_text(&text)
                 );
+                if status >= 500 {
+                    return Err(LoginFailure {
+                        kind: LoginKind::ServerError,
+                        message,
+                    }
+                    .into());
+                }
+                bail!("{message}");
             }
             let json_body: Value =
                 serde_json::from_str(&text).context("login response was not valid JSON")?;

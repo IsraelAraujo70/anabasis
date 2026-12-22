@@ -329,6 +329,121 @@ fn a_transient_port_error_is_retried_and_the_spec_passes_with_a_note() {
     );
 }
 
+fn get_spec(id: &str, role: &str, path: &str, persona: Option<&str>) -> String {
+    let persona = persona.map_or(String::new(), |p| format!("    persona: {p}\n"));
+    format!(
+        r#"id: {id}
+title: {id}
+source: warm-e2e
+requires: {{ services: [api] }}
+steps:
+  - type: http
+    name: the request
+    role: {role}
+    service: api
+    method: GET
+    path: {path}
+{persona}    expect: {{ status: 200 }}
+  - type: http
+    name: proof
+    role: proof
+    service: api
+    method: GET
+    path: /info
+    expect: {{ status: 200 }}
+"#
+    )
+}
+
+#[test]
+fn the_service_dying_in_a_step_is_the_products_fault_but_the_verdict_does_not_move() {
+    let fx = Fixture::new(
+        |y| {
+            reuse_off(y)
+                + "personas:\n  boom:\n    service: api\n    auth: { type: http_login, path: /boom, token_path: token }\n  hangup:\n    service: api\n    auth: { type: http_login, path: /hangup, token_path: token }\n"
+        },
+        false,
+    );
+    // The request takes the service down.
+    fx.spec(
+        "1.yaml",
+        &get_spec("kills-service", "setup", "/crash", None),
+    );
+    // The connection is dropped but the service stays healthy.
+    fx.spec(
+        "2.yaml",
+        &get_spec("drops-connection", "setup", "/hangup", None),
+    );
+    // Setup answered with a 5xx / with a 404.
+    fx.spec("3.yaml", &get_spec("setup-5xx", "setup", "/boom", None));
+    fx.spec("4.yaml", &get_spec("setup-404", "setup", "/missing", None));
+    // Persona login: 5xx from the service, and a dropped connection.
+    fx.spec(
+        "5.yaml",
+        &get_spec("login-5xx", "proof", "/info", Some("boom")),
+    );
+    fx.spec(
+        "6.yaml",
+        &get_spec("login-dropped", "proof", "/info", Some("hangup")),
+    );
+
+    let out = fx.suite();
+    let item = |id: &str| out.items.iter().find(|i| i.id == id).unwrap();
+    for id in [
+        "kills-service",
+        "drops-connection",
+        "setup-5xx",
+        "setup-404",
+        "login-5xx",
+        "login-dropped",
+    ] {
+        assert_eq!(
+            item(id).status,
+            SuiteStatus::Inconclusive,
+            "{id}: verdict stays Inconclusive"
+        );
+    }
+    assert_eq!(
+        item("kills-service").cause,
+        Some(Cause::Product),
+        "{}",
+        item("kills-service").summary
+    );
+    assert!(
+        item("kills-service")
+            .summary
+            .contains("went down during step 'the request' (GET /crash)"),
+        "{}",
+        item("kills-service").summary
+    );
+    assert_eq!(
+        item("drops-connection").cause,
+        Some(Cause::Environment),
+        "{}",
+        item("drops-connection").summary
+    );
+    assert!(!item("drops-connection").summary.contains("went down"));
+    assert_eq!(item("setup-5xx").cause, Some(Cause::Product));
+    assert_eq!(item("setup-404").cause, Some(Cause::Spec));
+    assert_eq!(
+        item("login-5xx").cause,
+        Some(Cause::Product),
+        "{}",
+        item("login-5xx").summary
+    );
+    assert_eq!(
+        item("login-dropped").cause,
+        Some(Cause::Environment),
+        "{}",
+        item("login-dropped").summary
+    );
+    assert_eq!(
+        out.exit_code(),
+        2,
+        "exit code unchanged: only inconclusive results"
+    );
+}
+
 #[test]
 fn the_time_budget_is_a_limit() {
     let fx = Fixture::new(reuse_off, false);

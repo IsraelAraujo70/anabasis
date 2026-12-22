@@ -25,6 +25,16 @@ setTimeout(() => {
       } else if (req.url === '/hits') {
         hits += 1;
         res.end(JSON.stringify({ hits }));
+      } else if (req.url === '/crash') {
+        // A request that takes the whole service down (used by the cause tests).
+        req.socket.destroy();
+        process.exit(1);
+      } else if (req.url === '/hangup') {
+        // Drops this one connection and keeps running.
+        req.socket.destroy();
+      } else if (req.url === '/boom') {
+        res.statusCode = 500;
+        res.end('{"error":"internal"}');
       } else if (req.url.startsWith('/mark/')) {
         log(`marker:${req.url.slice('/mark/'.length)}`);
         res.end('{"ok":true}');

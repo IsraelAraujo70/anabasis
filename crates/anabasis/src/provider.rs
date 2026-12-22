@@ -594,6 +594,19 @@ fn cleanup_pid_if_provider(_pid: u32, _marker: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Whether `pid` is a live (non-zombie) process. `None` where this cannot be checked.
+pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        Some(is_pid_alive(pid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn is_pid_alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))

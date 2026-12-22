@@ -223,7 +223,11 @@ fn suite_summary_counts_non_passing_specs_by_cause() {
     let items = vec![
         item("ok", SuiteStatus::Pass, None),
         item("bug", SuiteStatus::Fail, Some(Cause::Product)),
-        item("broker", SuiteStatus::Inconclusive, Some(Cause::Environment)),
+        item(
+            "broker",
+            SuiteStatus::Inconclusive,
+            Some(Cause::Environment),
+        ),
         item("late", SuiteStatus::NotRun, Some(Cause::Limit)),
     ];
     let suite: SuiteOutput = serde_json::from_value(json!({

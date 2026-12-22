@@ -855,3 +855,128 @@ fn sleep_records_slept_ms_and_redis_write_revalidates_after_interpolation() {
     let (outcome, _, _, _) = step_redis_write(&mut ctx, &bad_set);
     assert!(matches!(outcome, StepOutcome::Error(ref m) if m.contains("URL")));
 }
+
+// -----------------------------------------------------------------------------
+// Cause of a setup failure or transport error (product vs spec vs environment)
+// -----------------------------------------------------------------------------
+
+/// Answers every request with `status` and an empty JSON object.
+fn serve_status(status: u16) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+        }
+    });
+    port
+}
+
+fn run_setup_get(port: u16, healthcheck: bool) -> RunResult {
+    let dir = tempfile::tempdir().unwrap();
+    let hc = if healthcheck {
+        ", healthcheck: { path: /health, status: 200 }"
+    } else {
+        ""
+    };
+    let cfg = ProjectConfig::parse_str(&format!(
+        "services:\n  api: {{ url: \"http://127.0.0.1:{port}\"{hc} }}\n"
+    ))
+    .unwrap();
+    let target = minimal_target(port, dir.path());
+    let spec = ReproductionSpec::parse_str(
+        r#"
+id: setup-cause
+title: setup request
+source: unit-test
+steps:
+  - type: http
+    name: prepare data
+    role: setup
+    service: api
+    method: POST
+    path: /seed
+    expect:
+      status: 200
+  - type: http
+    name: check
+    role: proof
+    service: api
+    method: GET
+    path: /check
+    expect:
+      status: 200
+"#,
+    )
+    .unwrap();
+    spec.validate_against_config(&cfg).unwrap();
+    execute(&spec, &cfg, &target, &dir.path().join("ev")).unwrap()
+}
+
+#[test]
+fn a_setup_step_answered_with_a_5xx_blames_the_product() {
+    let res = run_setup_get(serve_status(503), false);
+    assert_eq!(res.outcome, Outcome::Inconclusive, "verdict does not move");
+    assert_eq!(res.cause, Some(Cause::Product), "{}", res.summary);
+    assert!(res.summary.contains("server error"), "{}", res.summary);
+}
+
+#[test]
+fn a_setup_step_with_an_unexpected_4xx_still_blames_the_spec() {
+    let res = run_setup_get(serve_status(404), false);
+    assert_eq!(res.outcome, Outcome::Inconclusive);
+    assert_eq!(res.cause, Some(Cause::Spec), "{}", res.summary);
+}
+
+#[test]
+fn a_transport_error_to_a_service_that_cannot_be_checked_is_environment_and_says_so() {
+    // Nothing listens on the port and the service has no pid and no healthcheck: it is
+    // reached by `url`, so there is no way to tell whether the request took it down.
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let res = run_setup_get(port, false);
+    assert_eq!(res.outcome, Outcome::Inconclusive);
+    assert_eq!(res.cause, Some(Cause::Environment), "{}", res.summary);
+    assert!(
+        res.summary
+            .contains("could not verify whether service 'api' is still up"),
+        "{}",
+        res.summary
+    );
+}
+
+#[test]
+fn a_transport_error_with_a_healthy_service_stays_environment() {
+    // The service answers its healthcheck (200) but drops the actual request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            while reader.read_line(&mut String::new()).unwrap_or(0) > 2 {}
+            if line.starts_with("GET /health") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+            } // anything else: close without a response
+        }
+    });
+    let res = run_setup_get(port, true);
+    assert_eq!(res.cause, Some(Cause::Environment), "{}", res.summary);
+    assert!(!res.summary.contains("went down"), "{}", res.summary);
+}

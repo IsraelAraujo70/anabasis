@@ -13,6 +13,7 @@ mod exec;
 mod formal_capture;
 mod http;
 mod level1;
+mod liveness;
 mod template;
 
 #[cfg(test)]
@@ -238,6 +239,9 @@ pub(super) enum StepOutcome {
     /// The spec itself is invalid or stale (undefined variable, SQL the database rejected,
     /// invalid condition) -> always `Inconclusive` (cause: spec).
     SpecError(String),
+    /// The service under test answered with a 5xx where the step needed it to work (a setup
+    /// request, a persona login) -> always `Inconclusive` (cause: product).
+    ServerError(String),
 }
 
 /// `(outcome, summary, cause)`; `cause` is `None` exactly when `outcome` is `Pass`.
@@ -266,6 +270,8 @@ pub(super) struct ExecCtx<'a> {
     pub(super) secrets: Vec<String>,
     pub(super) clock_fixed_ms: Option<i64>,
     pub(super) clock_offset_s: i64,
+    /// Set by `prepare_http_request` when a persona login reached the service and failed.
+    pub(super) persona_failure: Option<template::LoginKind>,
 }
 
 impl<'a> ExecCtx<'a> {
@@ -279,6 +285,7 @@ impl<'a> ExecCtx<'a> {
             secrets: Vec::new(),
             clock_fixed_ms: None,
             clock_offset_s: 0,
+            persona_failure: None,
         }
     }
 
@@ -702,7 +709,14 @@ fn run_steps(
                 let summary = format!("'{}': {detail}", step.name());
                 return Ok(match step.role() {
                     Role::Proof => (Outcome::Fail, summary, Some(Cause::Product)),
-                    // A setup precondition that no longer holds means the spec is stale.
+                    // The server answered a setup request with an internal error: the product
+                    // failed, whatever the spec expected.
+                    Role::Setup if statuses.iter().any(|s| *s >= 500) => (
+                        Outcome::Inconclusive,
+                        format!("setup {summary} (the service answered with a server error)"),
+                        Some(Cause::Product),
+                    ),
+                    // Any other setup precondition that no longer holds means the spec is stale.
                     Role::Setup => (
                         Outcome::Inconclusive,
                         format!("setup {summary}"),
@@ -711,10 +725,20 @@ fn run_steps(
                 });
             }
             StepOutcome::Error(detail) => {
+                // A transport error is the product's when the request took the service down.
+                let (cause, detail) =
+                    liveness::diagnose_transport_error(config, target, step, &detail);
                 return Ok((
                     Outcome::Inconclusive,
                     format!("'{}': {detail}", step.name()),
-                    Some(Cause::Environment),
+                    Some(cause),
+                ));
+            }
+            StepOutcome::ServerError(detail) => {
+                return Ok((
+                    Outcome::Inconclusive,
+                    format!("'{}': {detail}", step.name()),
+                    Some(Cause::Product),
                 ));
             }
             StepOutcome::SpecError(detail) => {
@@ -823,7 +847,9 @@ fn run_step(
     let (verdict, detail) = match &outcome {
         StepOutcome::Match(d) => ("match", d.as_str()),
         StepOutcome::Mismatch(d) => ("mismatch", d.as_str()),
-        StepOutcome::Error(d) | StepOutcome::SpecError(d) => ("error", d.as_str()),
+        StepOutcome::Error(d) | StepOutcome::SpecError(d) | StepOutcome::ServerError(d) => {
+            ("error", d.as_str())
+        }
     };
     write_evidence(
         writer,

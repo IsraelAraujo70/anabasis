@@ -604,6 +604,10 @@ pub(super) fn step_wait_until(
                         "{d} (timeout {}s exhausted after {attempts} attempts)",
                         w.timeout_s
                     )),
+                    StepOutcome::ServerError(d) => StepOutcome::ServerError(format!(
+                        "{d} (timeout {}s exhausted after {attempts} attempts)",
+                        w.timeout_s
+                    )),
                     StepOutcome::SpecError(d) => StepOutcome::SpecError(format!(
                         "{d} (timeout {}s exhausted after {attempts} attempts)",
                         w.timeout_s
