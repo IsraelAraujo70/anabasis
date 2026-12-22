@@ -73,7 +73,7 @@ Each change is marked with an `anabasis:` comment.
   requests sent at the same time: any subset of them, each at most once and in
   any order, leads to that observation, and to no other. An entry's `"happened"`,
   taken from the answer to its request, says that the subset has it (`true`) or
-  does not (`false`). A burst with no effect needs no `stutter`. The hint of a mismatch
+  does not (`false`), and a `null` entry is a request that is no action. A burst with no effect needs no `stutter`. The hint of a mismatch
   names the actions that would have to go unobserved instead of proposing a
   larger `-hidden`. `Model::next_name` (`src/model.rs`) is the name that every
   step of `Next` without an operator of its own gets, which `hidden_actions`

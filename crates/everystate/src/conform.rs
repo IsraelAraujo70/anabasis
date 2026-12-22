@@ -547,6 +547,9 @@ impl Observation {
         }
         if !self.burst.is_empty() {
             let entry = |b: &BurstAction| {
+                if b.action.is_empty() {
+                    return Json::Null;
+                }
                 let mut e = vec![("action".to_string(), Json::Str(b.action.clone()))];
                 e.extend(b.params.iter().map(|p| ("params".to_string(), p.clone())));
                 e.extend(b.happened.iter().map(|h| ("happened".to_string(), Json::Bool(*h))));
@@ -616,6 +619,11 @@ fn read_burst(model: &Model, j: &Json) -> Result<Vec<BurstAction>, String> {
     };
     let mut out = vec![];
     for e in entries {
+        if matches!(e, Json::Null) {
+            // a request that is no action of the model: it may have no effect
+            out.push(BurstAction { action: String::new(), params: None, happened: Some(false) });
+            continue;
+        }
         let action = match e.get("action") {
             Some(Json::Str(s)) => s.clone(),
             _ => return Err("every entry of \"burst\" needs an \"action\" (the name of an action of the spec)".into()),

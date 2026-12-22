@@ -18,7 +18,7 @@ use crate::redact;
 use crate::spec::{FormalMode, FormalSpec};
 
 use super::model::{FormalLoadError, FormalLoadErrorKind, LoadedModel, display_path, load_model};
-use super::projection::ProjectedObservation;
+use super::projection::{ObservedBurstAction, ProjectedObservation};
 use super::run_in_everystate_thread;
 
 // -----------------------------------------------------------------------------
@@ -411,7 +411,7 @@ fn explain_answers(
     let Some((last, before)) = trace.split_last() else {
         return Ok(None);
     };
-    if last.burst.iter().all(|b| b.happened.is_none()) {
+    if last.burst.iter().flatten().all(|b| b.happened.is_none()) {
         return Ok(None);
     }
     let mut lines: Vec<String> = before
@@ -426,11 +426,13 @@ fn explain_answers(
     };
 
     let mut relaxed = last.clone();
-    relaxed.burst.iter_mut().for_each(|b| b.happened = None);
+    for entry in relaxed.burst.iter_mut().flatten() {
+        entry.happened = None;
+    }
     if !conforms(&relaxed)? {
         // Whatever the answers, the state is wrong.
         return Ok(match last.burst.as_slice() {
-            [only] => only.answer.map(|(_, status)| {
+            [Some(only)] => only.answer.map(|(_, status)| {
                 let message = format!(
                     "The request for {} answered {status}, and the observed values are neither the ones before it nor the ones the spec allows after it.",
                     only.label()
@@ -444,11 +446,15 @@ fn explain_answers(
     let mut wrong = Vec::new();
     let mut hint = None;
     for (i, entry) in last.burst.iter().enumerate() {
-        relaxed.burst[i].happened = entry.happened;
+        let Some(entry) = entry else { continue };
+        relaxed.burst[i] = Some(entry.clone());
         if conforms(&relaxed)? {
             continue;
         }
-        relaxed.burst[i].happened = None;
+        relaxed.burst[i] = Some(ObservedBurstAction {
+            happened: None,
+            ..entry.clone()
+        });
         let Some((request, status)) = entry.answer else {
             continue;
         };

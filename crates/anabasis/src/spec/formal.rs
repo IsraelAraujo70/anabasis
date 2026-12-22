@@ -202,9 +202,6 @@ pub struct BurstAction {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
-    /// 1-based position of the request. Defaults to this entry's own position.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request: Option<usize>,
     /// A 2xx may come without the action's effect: an idempotent replay, or a `202` answered
     /// before the work is done.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -239,11 +236,6 @@ pub(crate) fn validate_refused(refused: Option<&[u16]>) -> Result<()> {
 }
 
 impl BurstAction {
-    /// 0-based position of the request, for the entry at `position` of the burst.
-    pub(crate) fn request_index(&self, position: usize) -> usize {
-        self.request.map_or(position, |r| r.saturating_sub(1))
-    }
-
     /// Whether the action took effect, going by the answer. `None` when the answer does not tell.
     pub(crate) fn happened(&self, status: u16) -> Option<bool> {
         if refusal_statuses(self.refused.as_deref()).contains(&status) {
@@ -272,8 +264,11 @@ pub struct ObserveSpec {
     /// The action of each request of an `http_concurrent` step, or of the one request of an
     /// `http` step. They may happen in any order, each at most once, as the answers say: a 2xx
     /// means the action happened, a refusal means it did not (see [`BurstAction`]).
+    ///
+    /// One entry per request, in their order; `null` for a request that is no action of the
+    /// model, which may then have no effect. An `http_concurrent` step cannot do without it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub burst: Vec<BurstAction>,
+    pub burst: Vec<Option<BurstAction>>,
     #[serde(default)]
     pub probes: Vec<String>,
     #[serde(default)]

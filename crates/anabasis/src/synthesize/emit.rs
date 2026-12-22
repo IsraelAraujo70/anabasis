@@ -316,7 +316,7 @@ fn merge_http_steps_into_concurrent(
     if let Some(obs) = &mut observe {
         obs.action = None;
         obs.params = None;
-        obs.burst = chunk.iter().filter_map(|item| item.burst.clone()).collect();
+        obs.burst = chunk.iter().map(|item| item.burst.clone()).collect();
     }
 
     HttpConcurrentStep {

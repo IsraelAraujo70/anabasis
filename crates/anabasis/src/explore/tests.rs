@@ -714,7 +714,7 @@ fn a_forbidden_call_is_one_the_api_has_to_refuse() {
             }
             assert!(http.save.is_empty() && http.expect.body.is_empty());
             let obs = http.observe.as_ref().unwrap();
-            let entry = &obs.burst[0];
+            let entry = obs.burst[0].as_ref().unwrap();
             let accepts = |s: u16| http.expect.status.accepts(s);
             assert!(accepts(200) && accepts(409) && !accepts(500));
             // A constant says what the state is after the action, so it is not kept.

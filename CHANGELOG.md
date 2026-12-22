@@ -27,7 +27,9 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 **Changed (breaking)**
 
 - **The answer to a request is tied to its action in `observe.burst`.** A 2xx means that the action happened, a refusal (any 4xx, or the statuses in `refused`) that it did not. Two `200`s with one effect used to conform, and so did a `409` for a request that took effect. The message names the request.
-  - To migrate, add `effect_optional: true` to the entry, or to the action in the action map, when a 2xx may come without the effect: an idempotent replay, or a `202` answered before the work is done. An entry is about the request at its own position; use `request` to name another.
+  - To migrate, add `effect_optional: true` to the entry, or to the action in the action map, when a 2xx may come without the effect: an idempotent replay, or a `202` answered before the work is done.
+- **`observe` on an `http_concurrent` step requires `burst`, with one entry per request.** With `observe: {}` or `observe.action`, two `200`s with one effect conformed and the correct service failed. `validate` and `run` now refuse it (exit `3`), and the message shows the `burst` to write.
+  - A request that is no action of the model, such as a read, has the entry `null`.
 - **`explore` asks for what the model forbids.** Between the steps of a walk it calls actions that are not enabled there, and expects a refusal and an unchanged state. A state that changes, a 2xx or a 5xx is a bug, reported with the state, the guard that is false and what the API did.
   - To migrate, set `try_forbidden: false` on an action that the model disables only to stay small.
 

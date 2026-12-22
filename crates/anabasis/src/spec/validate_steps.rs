@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -17,6 +16,20 @@ use super::{
     Step, VAR_NAME, validate_refused,
 };
 
+/// What is missing from the `observe` of an `http_concurrent` step, and how to write it.
+fn burst_to_write(requests: &[HttpRequest]) -> String {
+    let mut text = "observe on an http_concurrent step needs burst, with one entry per request and no observe.action: without it, a request answered 200 with no effect goes unnoticed. Write\n  observe:\n    burst:".to_string();
+    for (i, request) in requests.iter().enumerate() {
+        text.push_str(&format!(
+            "\n      - {{ action: <Action>, params: [<value>] }}  # request {}: {} {}",
+            i + 1,
+            format!("{:?}", request.method).to_uppercase(),
+            request.path
+        ));
+    }
+    text + "\nand use null as the entry of a request that is no action of the model, such as a read."
+}
+
 impl ReproductionSpec {
     pub(super) fn validate_step(&self, step: &Step) -> Result<()> {
         let ctx = || format!("step '{}'", step.name());
@@ -27,34 +40,26 @@ impl ReproductionSpec {
             let Some(formal) = &self.formal else {
                 bail!("{}: observe requires top-level formal: block", ctx());
             };
-            validate_observe(obs, formal).with_context(|| format!("{}: observe", ctx()))?;
-            // One entry per request at most: more would let a transition no request asked for
-            // pass as one of the burst's.
-            let requests = match step {
-                Step::HttpConcurrent(s) => s.requests.len(),
-                Step::Http(_) => 1,
-                _ => 0,
-            };
-            if obs.burst.len() > requests {
+            if let Step::HttpConcurrent(s) = step
+                && (obs.burst.len() != s.requests.len() || obs.action.is_some())
+            {
+                bail!("{}: {}", ctx(), burst_to_write(&s.requests));
+            }
+            if !obs.burst.is_empty()
+                && !matches!(step, Step::HttpConcurrent(_))
+                && !(matches!(step, Step::Http(_)) && obs.burst.len() == 1)
+            {
                 bail!(
-                    "{}: observe.burst has {} action(s), but the step sends {requests} HTTP request(s); list at most one action per request of an http or http_concurrent step",
+                    "{}: observe.burst has {} entries, one per request; only an http_concurrent step, or an http step with one entry, may have it",
                     ctx(),
                     obs.burst.len()
                 );
             }
-            let mut asked = BTreeSet::new();
-            for (position, entry) in obs.burst.iter().enumerate() {
+            for entry in obs.burst.iter().flatten() {
                 validate_refused(entry.refused.as_deref())
-                    .with_context(|| format!("{}: observe.burst[{position}]", ctx()))?;
-                let request = entry.request_index(position);
-                if entry.request == Some(0) || request >= requests || !asked.insert(request) {
-                    bail!(
-                        "{}: observe.burst[{position}] is about request {}, which is not one of the {requests} the step sends or already has an action",
-                        ctx(),
-                        entry.request.unwrap_or(position + 1)
-                    );
-                }
+                    .with_context(|| format!("{}: observe.burst", ctx()))?;
             }
+            validate_observe(obs, formal).with_context(|| format!("{}: observe", ctx()))?;
         }
 
         let conditions: &[Condition] = match step {

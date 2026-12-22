@@ -64,7 +64,6 @@ impl TraceTransition {
         BurstAction {
             action: self.action.clone(),
             params: (!self.params.is_empty()).then(|| Value::Array(self.params.clone())),
-            request: None,
             effect_optional: tpl.effect_optional,
             refused,
         }

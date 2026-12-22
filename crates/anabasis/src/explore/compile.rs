@@ -195,7 +195,7 @@ fn forbidden_step(
     tpl: &ActionTemplate,
     observe: Option<ObserveSpec>,
 ) -> HttpStep {
-    let burst = vec![transition.burst_action(tpl, &http.expect.status)];
+    let burst = transition.burst_action(tpl, &http.expect.status);
     let mut one_of = refusal_statuses(tpl.refused.as_deref());
     // With an observation, the checker judges a 2xx together with the state after it.
     if observe.is_some() || tpl.effect_optional {
@@ -211,7 +211,10 @@ fn forbidden_step(
             body: Vec::new(),
         },
         save: BTreeMap::new(),
-        observe: observe.map(|obs| ObserveSpec { burst, ..obs }),
+        observe: observe.map(|obs| ObserveSpec {
+            burst: vec![Some(burst)],
+            ..obs
+        }),
         ..http
     }
 }
@@ -355,7 +358,7 @@ fn build_concurrent_step(
     if let Some(obs) = &mut observe {
         obs.action = None;
         obs.params = None;
-        obs.burst = burst;
+        obs.burst = burst.into_iter().map(Some).collect();
     }
 
     HttpConcurrentStep {

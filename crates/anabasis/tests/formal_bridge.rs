@@ -388,8 +388,9 @@ fn a_burst_needs_no_state_or_initial_observation() {
         (true, FormalStatus::Mismatch),
         (false, FormalStatus::Conforms),
     ] {
-        no_effect.burst[0].happened = Some(happened);
-        no_effect.burst[0].answer = Some((1, if happened { 200 } else { 409 }));
+        let entry = no_effect.burst[0].as_mut().unwrap();
+        entry.happened = Some(happened);
+        entry.answer = Some((1, if happened { 200 } else { 409 }));
         for trace in [
             vec![no_effect.clone()],
             vec![init.clone(), no_effect.clone()],
@@ -417,8 +418,9 @@ fn open_both(answers: [Option<bool>; 2], hidden: &[&str], state: &str) -> Formal
         "{{ burst: [{{ action: OpenAndDebit, params: [t1] }}, {{ action: OpenAndDebit, params: [t2] }}], state: {state} }}"
     ));
     for (i, happened) in answers.into_iter().enumerate() {
-        burst.burst[i].happened = happened;
-        burst.burst[i].answer = Some((i + 1, if happened == Some(false) { 409 } else { 200 }));
+        let entry = burst.burst[i].as_mut().unwrap();
+        entry.happened = happened;
+        entry.answer = Some((i + 1, if happened == Some(false) { 409 } else { 200 }));
     }
     let mut formal = wallet_formal_spec(FormalMode::Strict);
     formal.hidden = Some(hidden.len() as u32);
@@ -485,6 +487,21 @@ fn a_burst_agrees_with_the_answer_to_each_request() {
         "{}",
         report.message
     );
+}
+
+#[test]
+fn a_request_that_is_no_action_may_have_no_effect() {
+    let trace = |burst: &str, state: &str| {
+        let observation = format!("{{ burst: {burst}, state: {state} }}");
+        check_wallet(0, &[], &[WALLET_INIT, &observation]).status
+    };
+    let opened = r#"{ available: 3, status: { t1: "PROCESSING", t2: "NONE" } }"#;
+    let (conforms, mismatch) = (FormalStatus::Conforms, FormalStatus::Mismatch);
+    assert_eq!(trace("[null, null]", WALLET_INIT_STATE), conforms);
+    assert_eq!(trace("[null, null]", opened), mismatch);
+    let open = |tx| format!("[null, {{ action: OpenAndDebit, params: [{tx}] }}]");
+    assert_eq!(trace(&open("t1"), opened), conforms);
+    assert_eq!(trace(&open("t2"), opened), mismatch);
 }
 
 #[test]

@@ -796,7 +796,8 @@ formal:
 #### Concurrent requests (`observe.burst`)
 
 An `http_concurrent` step is observed once, after all of its requests. Its
-`observe.burst` names the action of each request, at most one per request:
+`observe.burst` names the action of each request, one entry per request in the
+same order:
 
 ```yaml
 - type: http_concurrent
@@ -832,8 +833,16 @@ Each entry takes these optional fields:
   work. A refusal is still a refusal.
 - `refused: [409, 5xx]`: the statuses that mean a refusal, instead of any 4xx.
   `[]` means that no status does. A 2xx cannot be listed.
-- `request: 2`: the request the entry is about (from 1), when it is not the one
-  at the entry's own position. A request without an entry has no allowed effect.
+
+Write `null` as the entry of a request that is no action of the model, such as a
+read: `burst: [null, { action: Refund, params: [t1] }]`. It may have no effect.
+
+`burst` is mandatory in the `observe` of an `http_concurrent` step, also when the
+state comes from `observe_defaults` (`observe: {}`), and `observe.action` cannot
+take its place. Without it, the checker would accept one step of any action, or of
+the named one, and ignore what the other requests answered. `validate` and `run`
+refuse the spec (exit `3`) when `burst` is missing or does not have one entry per
+request, and the message shows the `burst` to write.
 
 A timeout or a dropped connection does not tell whether the action happened. It
 makes the run inconclusive, as in any other step.
@@ -842,7 +851,7 @@ The allowance ends with the step, needs neither `hidden` nor `stutter`, and its
 actions count as observed. `burst` replaces `action` and `params`. `explore`
 and `synthesize` write it for the bursts they generate.
 
-An `http` step may have a `burst` of one entry. It is the way to ask for
+An `http` step may also have a `burst`, of one entry. It is the way to ask for
 something that may be refused, and check that the answer is true:
 
 ```yaml

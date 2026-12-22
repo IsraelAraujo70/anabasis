@@ -1181,59 +1181,52 @@ fn observe_burst_is_one_action_per_concurrent_request() {
     let two = "burst: [{ action: A }, { action: B, params: [1] }]";
     parse(&concurrent, &format!("{{ {two}, state: {{ x: 1 }} }}")).unwrap();
 
+    let one = "burst: [{ action: A }]";
+    parse(
+        "type: http, service: api, method: POST, path: /a",
+        &format!("{{ {one} }}"),
+    )
+    .unwrap();
+    parse(&concurrent, "{ burst: [null, { action: A }] }").unwrap();
+    parse(&concurrent, "{ burst: [null, null] }").unwrap();
+
     let refused = [
+        (&*concurrent, "state: { x: 1 }", "needs burst"),
+        (&concurrent, "action: A", "needs burst"),
+        (&concurrent, one, "needs burst"),
         (
-            &*concurrent,
+            &concurrent,
             "burst: [{ action: A }, { action: A }, { action: A }]",
-            "sends 2 HTTP request(s)",
+            "needs burst",
+        ),
+        (
+            &concurrent,
+            "action: A, burst: [{ action: A }, { action: B }]",
+            "no observe.action",
         ),
         (
             "type: http, service: api, method: POST, path: /a",
             two,
-            "sends 1 HTTP request(s)",
+            "has 2 entries",
         ),
         (
             &concurrent,
-            "action: A, burst: [{ action: A }]",
-            "remove observe.action",
-        ),
-        (
-            &concurrent,
-            "burst: [{ action: A, params: 1 }]",
+            "burst: [{ action: A, params: 1 }, null]",
             "an array or an object",
         ),
-    ];
-    let about = [
-        (
-            &*concurrent,
-            "burst: [{ action: A, request: 3 }]",
-            "about request 3",
-        ),
         (
             &concurrent,
-            "burst: [{ action: A, request: 0 }]",
-            "about request 0",
-        ),
-        (
-            &concurrent,
-            "burst: [{ action: A, request: 2 }, { action: B }]",
-            "already has an action",
-        ),
-        (
-            &concurrent,
-            "burst: [{ action: A, refused: [200] }]",
+            "burst: [{ action: A, refused: [200] }, null]",
             "effect_optional: true",
         ),
     ];
-    for (step, observe, message) in refused.into_iter().chain(about) {
-        let err = parse(step, &format!("{{ {observe}, state: {{ x: 1 }} }}")).unwrap_err();
+    for (step, observe, message) in refused {
+        let err = parse(step, &format!("{{ {observe} }}")).unwrap_err();
         assert!(err.contains(message), "{observe}: {err}");
     }
-    parse(
-        &concurrent,
-        "{ burst: [{ action: A, request: 2 }, { action: B, request: 1 }] }",
-    )
-    .unwrap();
+    let err = parse(&concurrent, "{ state: { x: 1 } }").unwrap_err();
+    let entry = "- { action: <Action>, params: [<value>] }  # request 2: POST /a";
+    assert!(err.contains(entry) && err.contains("use null"), "{err}");
 }
 
 #[test]

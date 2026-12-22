@@ -171,6 +171,45 @@ fn every_planted_bug_gets_its_expected_answer() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// Without a burst, a 200 that lost its effect would conform, and the clean service would not.
+#[test]
+fn a_concurrent_step_observed_without_a_burst_is_refused() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/corpus/concurrent-open-two.yaml"
+    );
+    let yaml = std::fs::read_to_string(fixture).unwrap();
+    let (before, _) = yaml.split_once("    observe:\n      burst:").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["WalletLedger.tla", "WalletLedger.cfg"] {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python-wallet");
+        std::fs::copy(example.join(file), dir.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("anabasis.yaml"),
+        "version: 2\nservices:\n  wallet: { url: \"http://127.0.0.1:9\" }\n",
+    )
+    .unwrap();
+    // The first one inherits its state from `observe_defaults`.
+    for observe in ["{}", "{ action: OpenAndDebit, params: [t1] }"] {
+        let spec = format!("{before}    observe: {observe}\n");
+        std::fs::write(dir.path().join("spec.yaml"), spec).unwrap();
+        for command in ["validate", "run"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+                .current_dir(dir.path())
+                .args([command, "spec.yaml"])
+                .output()
+                .unwrap();
+            let log = [out.stdout, out.stderr].concat();
+            let log = String::from_utf8_lossy(&log);
+            assert_eq!(out.status.code(), Some(3), "{command} {observe}: {log}");
+            for part in ["needs burst", "request 2: POST /tx/open", "use null"] {
+                assert!(log.contains(part), "{command} {observe}: {log}");
+            }
+        }
+    }
+}
+
 /// Slow, so not part of the suite: `cargo test --test corpus -- --ignored`.
 #[test]
 #[ignore = "runs explore 40 times with 60 iterations each"]
