@@ -2,7 +2,7 @@
 """Minimal Python 3 stdlib HTTP wallet service for Anabasis v2.
 
 Zero third-party packages required. Implements a small ledger matching
-`WalletLedger.tla` so `anabasis validate` and `anabasis suite` can verify
+`WalletLedger.tla` so `anabasis validate` and `anabasis run` can verify
 both concrete HTTP behavior and TLA+ trace conformance end-to-end.
 """
 

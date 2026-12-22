@@ -1,6 +1,10 @@
-//! Proof-Carrying PR Bundle (`anabasis pr-proof`): compiles, SHA-256 hashes
-//! (tamper-evident), audits for leaked secrets, and verifies a portable PR
-//! verification bundle (`pr-proof.json` + GitHub-safe `pr-proof.md`).
+//! Pull request summary (`anabasis pr-proof`, frozen): gathers reports into
+//! `pr-proof.json` + GitHub-safe `pr-proof.md`, with the SHA-256 of each file,
+//! and audits them for leaked secrets.
+//!
+//! The hashes are not a signature. They show that the bundle and the files it
+//! lists have not changed since it was built, not who built it or that the
+//! results are true: an edited `suite.json` built again is VERIFIED.
 //!
 //! Aggregates evidence from:
 //! - `suite.json` (+ optional `baseline_suite.json` for per-model TLA+ formal
@@ -67,7 +71,7 @@ use self::schema::{ExploreEvidenceInput, MutantEvidenceInput, PairEvidenceInput}
 // Public entry points: `build_pr_proof` & `verify_pr_proof`
 // -----------------------------------------------------------------------------
 
-/// Compiles, SHA-256 signs, audits for secret leaks, and writes `pr-proof.json`
+/// Compiles, hashes, audits for secret leaks, and writes `pr-proof.json`
 /// and `pr-proof.md` into `opts.out_dir`.
 pub fn build_pr_proof(opts: &PrProofOptions) -> Result<PrProofBundle> {
     validate_options(opts)?;
@@ -483,7 +487,7 @@ pub fn build_pr_proof(opts: &PrProofOptions) -> Result<PrProofBundle> {
 /// Verifies a signed `pr-proof.json` bundle (or a directory containing `pr-proof.json`):
 /// 1. Validates JSON structure and `format_version`.
 /// 2. Recomputes canonical `bundle_sha256` (all fields except `bundle_sha256`) to
-///    detect any tampering in `pr-proof.json`.
+///    detect a change in `pr-proof.json` since it was built.
 /// 3. Re-hashes every artifact in `manifest` (size + SHA-256) to detect any
 ///    tampering, deletion, or symlink swap on disk.
 /// 4. Re-audits all manifest files for unredacted secrets and checks
@@ -634,7 +638,7 @@ pub fn verify_pr_proof(path: &Path) -> Result<PrProofVerification> {
         if actual_len != entry.bytes || actual_sha != entry.sha256 {
             manifest_valid = false;
             errors.push(format!(
-                "manifest tamper detected for '{}' ({}): expected sha256={} ({} bytes), got sha256={} ({} bytes)",
+                "file changed since the bundle was built: '{}' ({}): expected sha256={} ({} bytes), got sha256={} ({} bytes)",
                 entry.path,
                 entry.kind.as_str(),
                 entry.sha256,

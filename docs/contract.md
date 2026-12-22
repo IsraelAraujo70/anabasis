@@ -1,6 +1,7 @@
-# Anabasis v2 Contract
+# Anabasis Contract
 
-> Single source of truth for `anabasis` v2 (v2.0–v2.2). Everything in the CLI,
+> Single source of truth for `anabasis` v3. What changed since v2 is in
+> [migrating to v3](migrating-to-v3.md). Everything in the CLI,
 > `anabasis.yaml`, and reproduction YAML specs is English-only with no aliases
 > and strict field validation (`deny_unknown_fields`).
 >
@@ -11,27 +12,32 @@
 
 ## 1. Purpose & Execution Model
 
-Anabasis v2 is a declarative black-box verification and formal trace-conformance
-harness for backend services. Given a project config (`anabasis.yaml`) and one
-or more data-only reproduction specs (`*.yaml`), it executes reproducible HTTP,
-SQL, Redis, log, and cryptographic scenarios against isolated local instances,
-optionally checks observed system states against a TLA+ specification via the
-embedded `anabasis-everystate` (`everystate::conform`) engine, and produces
-redacted evidence (`steps.jsonl`, `formal.json`), short cards (`card.md`), and
-self-contained offline replays (`replay.html`, `replay.md`).
+Anabasis checks a TLA+ model of a backend, and holds the running service to it.
+`check` walks the states of the model. Given a project config (`anabasis.yaml`)
+and an action map, `explore` walks the model against the service and writes each
+difference as a reproduction spec. Given reproduction specs (`*.yaml`, data
+only), `run` executes HTTP, SQL, Redis, log and other steps against isolated
+local instances, compares the observed states with the model through the
+embedded `anabasis-everystate` (`everystate::conform`) engine, and writes
+redacted evidence (`steps.jsonl`, `formal.json`) and self-contained offline
+replays (`replay.html`, `replay.md`).
+
+**Frozen.** These keep working as described here, with no further development
+planned: `chaos_providers` and `chaos` steps, `clock` and `clock` steps, and
+`pr-proof`.
 
 Two configuration levels are supported by the same binary:
 
 - **Level 1 (Plug-and-Play):** Target already-running local services (`url`) or
   auto-started processes (`start` + `port` + `healthcheck`), optional Postgres
   and Redis, optional `reset` command, configurable `personas`, and `env_guard`.
-  Supports `run`, `suite`, `replay`, and `down`.
+  Supports `check`, `explore`, `run`, `replay`, and `down`.
 - **Level 2 (Full Isolation):** Adds a git `repo` clone, worktree management,
   concurrent `slots` with `flock` locking and deterministic port offsets,
   lifecycle hooks (`prepare`, `build`, `template`, `up`, `down`, `reset`,
   `teardown`), database template cloning with an unprivileged SQL role, and
-  `mutant` patch policies. Unlocks `--sha`, `pair`, `mutant`, and parallel
-  multi-slot `suite`.
+  `mutant` patch policies. Unlocks `--sha`, `pair`, `mutant`, and
+  `run <DIR> --parallel`.
 
 ---
 
@@ -75,10 +81,11 @@ sequential implementation slices:
 | `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
 | `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
 | `interleave/` | Order of concurrent requests in Postgres (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`, `wire.rs`): loopback Postgres proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) | v3 |
-| `pr_proof/` | Tamper-evident Proof-Carrying PR Bundle compiler & verifier (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
+| `pr_proof/` | Pull request summary, frozen (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
 | `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `workers.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, `--workers`, time/state budgets, `check.{json,md}` | v3 |
-| `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing 13 in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
-| `setup.rs` | Auto-detecting project onboarding (`anabasis setup`), starter `anabasis.yaml` & spec, `.gitignore` update, `.agents`/`.claude` `SKILL.md` installation, optional `.mcp.json` merge | Slice 14B |
+| `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing the daily commands as in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
+| `removed.rs` | Names that v3 removed from the CLI and the MCP server, and what to use instead | v3 |
+| `init.rs` | Auto-detecting project onboarding (`anabasis init`), starter `anabasis.yaml` & spec, `.gitignore` update, `.agents`/`.claude` `SKILL.md` installation, optional `.mcp.json` merge | Slice 14B |
 
 Workspace lints remain enforced on `crates/anabasis`:
 `unsafe_code = "forbid"` and `clippy::all = "warn"` (CI runs `-D warnings`).
@@ -106,8 +113,8 @@ personas: { ... }             # optional map<persona_name, PersonaConfig>
 env_guard: { ... }            # optional EnvGuardConfig (safe defaults apply when omitted)
 http_delay_ms: 0              # optional delay (ms) before each sequential HTTP request (default 0)
 providers: { ... }            # optional ProvidersConfig
-chaos_providers: [ ... ]      # optional Vec<ChaosProviderConfig> (built-in loopback HTTP chaos proxy, v2.2)
-clock: { ... }                # optional ClockConfig (virtual clock control endpoint/file, v2.2)
+chaos_providers: [ ... ]      # optional Vec<ChaosProviderConfig> (built-in loopback HTTP chaos proxy, frozen)
+clock: { ... }                # optional ClockConfig (virtual clock control endpoint/file, frozen)
 formal: { ... }               # optional FormalDefaults
 # Level 2 fields (all optional for Level 1):
 repo: "../my-api"             # optional path to git repository/clone for worktrees
@@ -146,7 +153,7 @@ Validation rules:
 - Resolved base ports across all services, `containers`, `database.port`,
   `redis.port`, and `slots.ports` must be unique (no duplicates).
 
-### 3.2b `containers`, `compose`, and `aws` (Optional, v2.1)
+### 3.2b `containers`, `compose`, and `aws` (Optional)
 
 - **`containers`**: map of container name (`^[a-z][a-z0-9_-]{0,63}$`) to
   `ContainerConfig`:
@@ -170,7 +177,7 @@ Validation rules:
 - **`aws`**: `{ endpoint, region (default "us-east-1"), access_key_id (default "test"), secret_access_key (default "test"), table_prefix? }`
   for native SigV4 `dynamodb` and `sqs` steps/probes against loopback endpoints.
 
-### 3.2c `chaos_providers` and `clock` (Optional, v2.2)
+### 3.2c `chaos_providers` and `clock` (Optional, Frozen)
 
 - **`chaos_providers`**: list of built-in loopback-only (`127.0.0.1:<port>`) HTTP/1.1 chaos/mock servers (zero external scripts, RAII `Drop` cleanup). Each entry (`ChaosProviderConfig`, also declarable per-spec in `requires.chaos_providers`, overriding by `name`):
   - `name`: `^[a-z0-9][a-z0-9-]{0,63}$` (unique).
@@ -524,13 +531,13 @@ touched (exit code `3`).
 id: duplicate-reservation-race     # ^[A-Za-z0-9._-]+$, not "." or ".."
 title: Concurrent reservations for the same item keep only one active
 source: PR #412 / CashOut.tla DebitAtMostOnce
-tags: [concurrency, ledger]        # optional tags for `suite --tag` / `--list`
+tags: [concurrency, ledger]        # optional tags for `run <DIR> --tag` / `--list`
 requires:                          # optional
   services: [public-api]
   flags: { ... }
   env: { ... }
   providers: [ ... ]
-  chaos_providers: [ ... ]         # optional per-spec ChaosProviderConfig overrides (v2.2)
+  chaos_providers: [ ... ]         # optional per-spec ChaosProviderConfig overrides
   redis: [ ... ]
   fixtures: [ ... ]
   forge_origin_ip: false
@@ -724,14 +731,14 @@ all evidence (including prior lines via final rewrite).
       determines outcome.
     - `observe`: `Option<ObserveSpec>`.
 
-11. **`exec`** (v2.1):
+11. **`exec`**:
     - Executes a local command (`command` + optional `args`, `cwd`, `env`, `inherit_env`, `timeout_s`) with `env_clear()` and `dead_proxy`.
     - Optional `parse_json: stdout | { file: <path> }` with `expect` (`exit_code`, `stdout_contains`, `stdout_not_contains`, `json` conditions including `gt`/`gte`/`lt`/`lte`), `save`, and `observe`.
 
-12. **`dynamodb` & `sqs`** (v2.1):
+12. **`dynamodb` & `sqs`**:
     - Native SigV4 HTTP JSON-RPC calls against `aws.endpoint` (loopback-only by default) with automatic `aws.table_prefix` application, DynamoDB AttributeValue unmarshaling, `expect`, `save`, and `observe`.
 
-13. **`chaos`** (v2.2):
+13. **`chaos`** (frozen):
     - Controls a declared `chaos_providers` server (`provider: <name>`) with `action`:
       - `set_fault`: installs a `ChaosFault` (`normal`, `status`, `delay` `1..=30000ms` with optional nested `inner`, `timeout_after_accept` with `hold_ms` and optional `callback`, `drop`, `duplicate` `2..=5` times with `callback`, or `reorder` `2..=10` buffer with optional `order` permutation and `callback`), optionally scoped by `route_path`, `skip_calls`, and `for_calls`.
       - `reset`: restores normal routing (optional `clear_calls: true`).
@@ -740,7 +747,7 @@ all evidence (including prior lines via final rewrite).
       - `inspect`: returns `{ count, calls: [{ index, method, path, headers, body, accepted, fault_applied, responded_status, timestamp_ms }], deliveries }` for `expect` and `save`.
     - Default `role`: `proof` for `inspect` or whenever `expect` is non-empty; `setup` otherwise. Supports `observe`.
 
-14. **`clock`** (v2.2):
+14. **`clock`** (frozen):
     - Mutates the configured virtual `clock:` target (`action`: `{ advance: { seconds } }`, `{ set: { epoch_ms } }`, or `reset`). Defaults to `role: setup`. Supports `observe`.
 
 ### 4.7 `interleave`: the order of concurrent requests in Postgres
@@ -1131,10 +1138,10 @@ Projection rules:
 | `run` | Runs `everystate::conform::check_trace` over the collected observations and writes `formal.json` (status, matched/total observations, `Report` diagnostics, witness `BehaviorStep` list, raw observed JSONL). In `strict` mode: `conforms` → ok; `mismatch` or `invariant` → `Fail` (exit `1`); `limit`, `trace-error`, `assumption`, or `error` → `Inconclusive` (exit `2`). |
 | `pair` | Formal conformance participates in every run's `Pass`/`Fail`/`Inconclusive` verdict. A bug that breaks a TLA+ transition or invariant fails on `before` and passes on `after` → `Valid` (exit `0`). |
 | `mutant` | **A mutant is killed (`Fail`) if it breaks EITHER a concrete step assertion OR formal conformance (`mismatch` / `invariant`).** Formal `limit`/`error`/`trace-error` yields `Inconclusive`, never `Kills`. |
-| `mutant-suite` | Evaluates every `*.diff` in `--mutants` (2× clean + 2× mutated per patch), separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`, `Flaky`, `Inconclusive`, `NotRun`) to compute `combined_score_pct`, `concrete_score_pct`, and `formal_score_pct`, enforcing optional `--min-score` / `--min-formal-score` gates. |
-| `suite` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only the actions of observed steps of conforming runs are covered. Actions that were only inferred are listed apart in `inferred_actions`, and stay in `uncovered_actions` with their witness. |
+| `mutant` with a folder | Evaluates every patch (2× clean + 2× mutated per patch), separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`, `Flaky`, `Inconclusive`, `NotRun`) to compute `combined_score_pct`, `concrete_score_pct`, and `formal_score_pct`, enforcing optional `--min-score` / `--min-formal-score` gates. |
+| `run <DIR>` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only the actions of observed steps of conforming runs are covered. Actions that were only inferred are listed apart in `inferred_actions`, and stay in `uncovered_actions` with their witness. |
 | `explore` | Uses `everystate` to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API (strict formal conformance always active), automatically delta-debug shrinking any `FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure into minimal `repro-<n>.yaml` + dual-track `repro-<n>-replay.{html,md}`. |
-| `pr-proof` | Aggregates formal action coverage from `suite.json` (observed actions only, `inferred_actions` apart, with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into a SHA-256 signed, secret-audited `pr-proof.json` + `pr-proof.md`. |
+| `pr-proof` | Aggregates formal action coverage from `suite.json` (observed actions only, `inferred_actions` apart, with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into `pr-proof.json` + `pr-proof.md`, with the SHA-256 of each file and a secret audit. |
 | `replay` | Renders **two synchronized tracks** in `replay.html` and `replay.md`: (1) concrete execution steps (`steps.jsonl`) and (2) formal conformance trace (`formal.json`, showing matched observations, inferred hidden/stuttering steps, and full mismatch/invariant diagnostics `before`/`nearest`/`enabled`/`hints`). |
 
 ---
@@ -1153,60 +1160,64 @@ Projection rules:
 ### 6.2 Subcommands
 
 ```text
-anabasis init [--dir <PATH>] [--level <1|2>] [--force]
-anabasis setup [--dir <PATH>] [--agents <auto|agents|claude|both|none>] [--mcp] [--level <1|2>] [--force]
-anabasis validate [TARGET] [--no-formal]
-anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
-anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
-anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>]
-anabasis mutant-suite <SPEC_OR_DIR> --mutants <DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
-anabasis suite <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
-anabasis replay <EVIDENCE_DIR>
-anabasis down [--slot <N>]
-anabasis doctor
-anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
+anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
+anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--deadlock] [--out <DIR>]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--out <DIR>]
-anabasis pr-proof [--verify <PATH>] [--suite <JSON>] [--baseline-suite <JSON>] [--pair <JSON>]... [--mutant <JSON>]... [--mutant-suite <JSON>]... [--explore <JSON>] [--sha <REF>] [--title <TEXT>] [--no-formal-regression] [--out <DIR>]
+anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
+anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
+anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
+anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
+anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>] [--out <DIR>]
+anabasis mutant <SPEC|DIR> --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
+anabasis validate [SPEC|DIR] [--no-formal]
+anabasis replay <EVIDENCE_DIR>
+anabasis init [--dir <PATH>] [--agents <auto|agents|claude|both|none>] [--mcp] [--level <1|2>] [--force]
+anabasis doctor
+anabasis down [--slot <N>]
 anabasis mcp
+anabasis pr-proof [--verify <PATH>] [--suite <JSON>] [--baseline-suite <JSON>] [--pair <JSON>]... [--mutant <JSON>]... [--mutant-suite <JSON>]... [--explore <JSON>] [--sha <REF>] [--title <TEXT>] [--no-formal-regression] [--out <DIR>]
 ```
 
-- `init`: Creates a starter `anabasis.yaml` (Level 1 by default, or Level 2
-  skeleton with `--level 2`) and minimal example `specs/health.yaml` in `--dir`
-  (default `.`). Refuses to overwrite existing files without `--force` (exit `3`).
-  Prints a JSON summary to stdout.
-- `setup`: Auto-detects the repository stack (Node/Bun/pnpm, Rust, Python, Go,
-  Docker Compose, Prisma, `formal/*.tla`), writes a tailored `anabasis.yaml` and
-  `specs/health.yaml`, adds `.anabasis/` to `.gitignore`, installs the embedded
-  coding-agent `SKILL.md` into `.agents/skills/anabasis/` and/or
-  `.claude/skills/anabasis/` (`--agents auto|agents|claude|both|none`), and with
-  `--mcp` merges the native `anabasis mcp` entry into `.mcp.json`. Refuses to
-  overwrite existing files without `--force` (exit `3`).
-- `validate`: Validates `anabasis.yaml`, plus optional `TARGET` (a single
-  `*.yaml` spec file, or a directory validated with the full `suite` directory
-  rules), and (unless `--no-formal` is set) compiles/validates every referenced
+`setup`, `suite` and `mutant-suite` were removed in v3. They exit with `3` and
+the command to run instead, with the arguments they were given.
+
+- `init`: Auto-detects the repository stack (Node/Bun/pnpm, Rust, Python, Go,
+  Docker Compose, Prisma, `formal/*.tla`), writes a tailored `anabasis.yaml`
+  (Level 1, or a Level 2 skeleton with `--level 2`) and `specs/health.yaml`, adds
+  `.anabasis/` to `.gitignore`, installs the coding-agent `SKILL.md` into
+  `.agents/skills/anabasis/` and/or `.claude/skills/anabasis/`
+  (`--agents auto|agents|claude|both|none`), and with `--mcp` merges the
+  `anabasis mcp` entry into `.mcp.json`. Refuses to overwrite existing files
+  without `--force` (exit `3`). An existing `anabasis.yaml` is kept when only the
+  skill or the MCP entry is missing. Prints a JSON summary to stdout.
+- `validate`: Validates `anabasis.yaml`, plus optional target (a single
+  `*.yaml` spec file, or a directory validated with the full rules of
+  `run <DIR>`), and (unless `--no-formal` is set) compiles/validates every referenced
   `.tla`/`.cfg` model via `everystate` without starting any service. Prints a
   JSON summary to stdout; exits `0` when valid or `3` when invalid.
-- `run`: Executes one clean run of `<SPEC>`. Prints JSON result (including
-  `replay` path and `formal` summary) to stdout.
+- `run <SPEC>`: Executes one clean run of a spec file. Prints JSON result (including
+  `replay` path and `formal` summary) to stdout. `--parallel`, `--budget-min`,
+  `--tag` and `--list` need a folder and are refused (exit `3`).
 - `pair`: Runs `<SPEC>` 2× on `--before` and 2× on `--after` from clean state.
   Verdicts: `Valid` (2× Fail before + 2× Pass after), `DoesNotFailBefore`,
   `DoesNotPassAfter`, `Flaky`, `Inconclusive`. Prints `pair.json` to stdout and
   `card.md` to stderr.
-- `mutant`: Validates `<PATCH>` strictly before touching any slot/worktree, runs
+- `mutant` with one spec and one patch: Validates `<PATCH>` strictly before touching any slot/worktree, runs
   2× on clean commit (`--sha`, default `HEAD`), and if both pass, runs 2× with
   the patch applied in an isolated mutant worktree on the same slot. Verdicts:
   `Kills` (2× Pass clean + 2× Fail mutant), `Survives`, `DoesNotPassClean`,
   `Flaky`, `Inconclusive`. Prints `mutant.json` to stdout and `card.md` to stderr.
-- `mutant-suite`: Pre-validates every `*.diff` patch in `--mutants` (non-recursive,
-  sorted) against `MutantPolicy` and thresholds (`0.0..=100.0`) before touching
+- `mutant` with a folder of specs, of patches, or both: Pre-validates every `*.diff`
+  patch of the folder (non-recursive, sorted) against `MutantPolicy` and thresholds (`0.0..=100.0`) before touching
   any slot (exit `3` on any refusal). Runs the clean baseline 2×, then evaluates
   each mutant 2× with full U1–U5 safety guarantees (`lock_mutant` before slot
   reservation, in-memory patch stdin, `allow_template_create = false`, clean
   worktree verification). Computes `combined_score_pct`, `concrete_score_pct`,
-  and `formal_score_pct`, enforces `--min-score` / `--min-formal-score`, and
-  writes `mutant_suite.json` + `mutant_suite.md`.
-- `suite`: Validates **all** `*.yaml` files in `<DIR>` (non-recursive; duplicate
-  `id`, `.yml` files, broken symlinks, or parse errors refuse the entire suite
+  and `formal_score_pct`, enforces `--min-score` / `--min-formal-score` (without
+  either, one survivor is exit `1`), and writes `mutant_suite.json` +
+  `mutant_suite.md`.
+- `run <DIR>`: Validates **all** `*.yaml` files in `<DIR>` (non-recursive; duplicate
+  `id`, `.yml` files, broken symlinks, or parse errors refuse the entire folder
   with exit `3` before running anything). Passes on first run are not retried;
   failures/inconclusives retry once:
   - `Fail + Fail` → `Fail`
@@ -1261,32 +1272,35 @@ anabasis mcp
   run. Prints `check.json` to stdout, one progress line per check and the
   Markdown summary to stderr, and with `--out` writes `check.json` +
   `check.md` (redacted like the other reports).
-- `pr-proof`: Compiles evidence artifacts (`--suite`, optional `--baseline-suite`,
-  `--pair`, `--mutant`, `--mutant-suite`, `--explore`) into a tamper-evident
+- `pr-proof` (frozen): Compiles evidence artifacts (`--suite`, optional `--baseline-suite`,
+  `--pair`, `--mutant`, `--mutant-suite`, `--explore`) into
   `pr-proof.json` (with SHA-256 `manifest` and canonical `bundle_sha256`) and
   GitHub-safe `pr-proof.md` (≤ 60,000 chars), running an automatic secret-leak
   redaction audit (JWTs, PEM private keys, Authorization Bearer tokens) and
   computing per-model TLA+ coverage deltas (`--no-formal-regression` fails on
-  regression). With `--verify <PATH>`, independently re-hashes every manifest
-  file, validates `bundle_sha256`, and re-runs the secret audit (exits `0` if
-  valid, `1` if tampered or failing audit, `3` if unreadable/invalid input).
+  regression). With `--verify <PATH>`, re-hashes every manifest file, validates
+  `bundle_sha256`, and re-runs the secret audit (exits `0` if valid, `1` if a
+  file changed or the audit fails, `3` if unreadable/invalid input). The hashes
+  are not a signature. They show that nothing changed since the bundle was built,
+  not who built it, nor that the reports came from a real run: whoever edits a
+  `suite.json` and builds it again gets `verified`.
 - `mcp`: Runs the native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
   (auto-detecting newline-delimited JSON and LSP `Content-Length` framing, zero
-  extra crates, zero shell execution). Exposes 13 in-process redacted tools:
-  `anabasis_doctor`, `anabasis_validate`, `anabasis_setup`, `anabasis_run`,
-  `anabasis_suite`, `anabasis_pair`, `anabasis_mutant`, `anabasis_mutant_suite`,
-  `anabasis_synthesize`, `anabasis_explore`, `anabasis_check`, `anabasis_pr_proof`,
-  `anabasis_down`.
+  extra crates, zero shell execution). Exposes six in-process redacted tools, with
+  the arguments of the commands: `anabasis_check`, `anabasis_explore`,
+  `anabasis_validate`, `anabasis_run` (a file or a folder in `spec`),
+  `anabasis_pair` and `anabasis_down`. A tool that v3 removed answers with the
+  JSON-RPC error `-32602` and the tool or the command to use instead.
 
 ### 6.3 Exit Codes
 
 Every command uses one consistent exit code contract (including `clap` parse
 errors, which are mapped to `3` so they are never confused with `2`):
 
-| Exit Code | Meaning | `run` / `suite` | `pair` / `mutant` / `mutant-suite` | `explore` | `pr-proof` | `doctor` | `init` / `setup` / `validate` / `synthesize` / `replay` / `down` / `mcp` |
+| Exit Code | Meaning | `run` | `pair` / `mutant` | `explore` | `pr-proof` | `doctor` | `init` / `validate` / `synthesize` / `replay` / `down` / `mcp` |
 |---|---|---|---|---|---|---|---|
-| `0` | Success / Proven | `Pass` / All `Pass` | `Valid` / `Kills` / Score gates met | No bugs found (≥1 pass) | `verified` / valid proof | `healthy: true` | Valid / Completed |
-| `1` | Behavior Failure | `Fail` / `Flaky` | Failed verdict / gate missed / `Flaky` | ≥1 real bug discovered | `failed` / `failed_audit` / tampered | `healthy: false` | — |
+| `0` | As expected | `Pass` / All `Pass` | `Valid` / `Kills` / Score gates met | No bugs found (≥1 pass) | `verified` / nothing changed | `healthy: true` | Valid / Completed |
+| `1` | Behavior Failure | `Fail` / `Flaky` | Failed verdict / gate missed / `Flaky` | ≥1 real bug discovered | `failed` / `failed_audit` / a file changed | `healthy: false` | — |
 | `2` | Inconclusive / Env Error | `Inconclusive` / `NotRun` | `Inconclusive` / budget expired | All iterations inconclusive | `inconclusive` | — | — |
 | `3` | Invalid Input / Config / Refused | CLI, config, or invalid spec | CLI, config, spec, refused patch, or bad threshold | CLI, config, bad TLA+/map/options | CLI, missing/corrupt input, invalid flag combo | Invalid config | CLI, existing files without `--force`, invalid config/spec/TLA+/evidence |
 
@@ -1365,12 +1379,12 @@ even when the checker had printed one.
 
 **Timing.** `suite.json` has `phases` per item (summed over its attempts) and `phase_totals`, in milliseconds: `teardown_ms` (`down` and stopping services/providers), `database_ms` (template check/clone, Redis flush), `startup_ms` (containers, `build`, `reset`, fake providers, `up`, health verification), `steps_ms`, `probes_ms` (formal observation probes), `formal_ms` (the conformance check). `run` prints the same `phases`. Specs may run in parallel, so totals can exceed `duration_ms`.
 
-**Environment reuse (`lifecycle.reuse_environment: true`, Level 2, `suite` only).** A suite worker keeps the services started for one spec, and the per-run containers, for the next spec that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). Between specs it still: truncates service logs, runs `lifecycle.reset`, recreates the database from its template, flushes Redis, and stops and starts fake providers again. It does **not** reset memory or caches inside the services, and a pool that does not reconnect after its database is recreated will fail the next spec, which is why reuse is off by default.
+**Environment reuse (`lifecycle.reuse_environment: true`, Level 2, `run <DIR>` only).** A worker keeps the services started for one spec, and the per-run containers, for the next spec that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). Between specs it still: truncates service logs, runs `lifecycle.reset`, recreates the database from its template, flushes Redis, and stops and starts fake providers again. It does **not** reset memory or caches inside the services, and a pool that does not reconnect after its database is recreated will fail the next spec, which is why reuse is off by default.
 
 - Reuse is checked with the services' healthchecks first; a service that died is replaced, never reused.
 - A spec that does not pass on a reused environment is repeated once, as its second attempt, on a brand-new one (the same single retry every failing spec gets, so no third execution), and the two attempts are classified as in [6.2](#62-subcommands): `Fail`/`Inconclusive` with cause `product` followed by `Pass` is `Flaky` (exit `1`, the failing attempt's evidence and cause cited), never `Pass`. The summary names both explanations, intermittent product behavior or state another spec left inside the service, and the remedy for the second: `requires.fresh_environment: true`. `Fail` on both is `Fail`. A reused attempt that was inconclusive for `environment`, `spec`, or `limit` reasons followed by `Pass` stays `Pass` with a warning. `attempts` is `2` and both attempts' evidence is kept. Reuse on or off never changes the status or exit code of an intermittent bug.
 - A passing run keeps its environment for the next spec; any other run tears it down. So does a run that leaves state anabasis cannot put back: a spec with a `clock` step, a chaos provider in play, or per-run containers/compose (suite-scoped containers are kept and their `setup` hooks re-run on every spec).
-- `pair`, `mutant`, and `mutant-suite` never reuse (neither across their sides nor between runs), and `run` always starts from scratch.
+- `pair` and `mutant` never reuse (neither across their sides nor between runs), and `run <SPEC>` always starts from scratch.
 
 ## 7. Evidence, Redaction & Replay Guarantees
 

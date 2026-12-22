@@ -2,7 +2,7 @@
 //! 1. `anabasis init` (Level 1 & Level 2, overwrite refusal exit 3, `--force`) + `anabasis validate`.
 //! 2. `anabasis validate` on single spec, suite directory, broken TLA+ model, and `--no-formal`.
 //! 3. `examples/moneria-api/anabasis.yaml` Level 2 template config validation.
-//! 4. `examples/python-wallet/` end-to-end: `anabasis validate` + `anabasis suite` against the
+//! 4. `examples/python-wallet/` end-to-end: `anabasis validate` + `anabasis run <DIR>` against the
 //!    real Python 3 stdlib wallet server verifying `Pass`, `formal_coverage`, uncovered-action
 //!    witnesses, and `replay.html`.
 
@@ -192,7 +192,7 @@ fn python_wallet_example_validates_and_passes_suite_with_formal_coverage() {
         cfg_path.to_str().unwrap(),
         "--workdir",
         workdir.to_str().unwrap(),
-        "suite",
+        "run",
         specs_dir.to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),
@@ -248,7 +248,7 @@ fn python_wallet_example_validates_and_passes_suite_with_formal_coverage() {
         );
     }
 
-    // 3. Compile and independently verify a Proof-Carrying PR Bundle from suite.json.
+    // 3. Build a pr-proof bundle and check its hashes from suite.json.
     let proof_dir = tmp.path().join("proof-out");
     let (pcode, _pout, pjson, perr) = run_bin(&[
         "--config",

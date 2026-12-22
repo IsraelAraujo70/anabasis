@@ -1,33 +1,27 @@
 # anabasis
 
-Declarative, language-agnostic black-box verification, model-guided concurrency
-fuzzing, and TLA+ trace conformance harness for backend services. Runs data-only
-YAML reproduction specs (`init`, `setup`, `validate`, `run`, `pair`, `mutant`,
-`mutant-suite`, `suite`, `synthesize`, `explore`, `pr-proof`, `replay`, `doctor`,
-`down`, `mcp`), drives built-in loopback HTTP chaos proxies and virtual clocks,
-checks observed runtime states against TLA+ specifications via the embedded
-`anabasis-everystate` engine (with reusable `formal.observe_defaults`), scores
-formal vs. concrete mutation kills, compiles tamper-evident SHA-256 PR proof
-bundles, and produces redacted evidence and self-contained offline dual-track
-replays (`replay.html` / `replay.md`).
+Check a TLA+ model of your backend, hold the running service to it, and keep what
+breaks as a YAML regression.
 
-The TLA+ model checker (`anabasis-everystate`) is compiled directly into the
-`anabasis` binary: no separate `everystate` or JVM install is needed.
-
-Quick onboarding for projects and coding agents:
+A TLA+ model lists what your backend may do, in any order. `anabasis check` walks
+every state of the model. `anabasis explore` walks the model against the running
+service, with concurrent requests and calls the model forbids, and writes each
+difference as a small YAML spec. `anabasis run` repeats those specs as
+regressions, on your machine and in CI. The service can be in any language, and
+the TLA+ checker is inside the binary: there is no Java to install.
 
 ```sh
-anabasis setup --agents both --mcp
-anabasis validate specs/
-anabasis suite specs/ --out .anabasis/suite
-anabasis pr-proof --suite .anabasis/suite/suite.json --out .anabasis/proof
+cargo install anabasis --locked
+anabasis init                                # anabasis.yaml, a first spec, a skill for coding agents
+anabasis check formal/Model.tla              # is the model right?
+anabasis explore --spec formal/Model.tla --map action-map.yaml --out found
+anabasis run specs --out report              # every spec of the folder
 ```
 
-See [`docs/v2-contract.md`](https://github.com/IsraelAraujo70/anabasis/blob/main/docs/v2-contract.md)
-in the [repository](https://github.com/IsraelAraujo70/anabasis) for the complete
-v2 contract (`anabasis.yaml`, reproduction YAML schema, `chaos`/`clock`,
-`formal:` projections, `explore`, `mutant-suite`, `pr-proof`, `mcp`, and CLI
-exit codes). Anabasis v1.x is preserved at git tag `v1.2.0` and branch
-`legacy/v1`.
+The [repository](https://github.com/IsraelAraujo70/anabasis) has a quickstart you
+can run and the limits of a green result. The
+[contract](https://github.com/IsraelAraujo70/anabasis/blob/main/docs/contract.md)
+has the configuration, the spec format and the commands. Coming from v2, see
+[migrating to v3](https://github.com/IsraelAraujo70/anabasis/blob/main/docs/migrating-to-v3.md).
 
 MIT licensed.

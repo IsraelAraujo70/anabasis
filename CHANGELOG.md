@@ -1,13 +1,36 @@
 # Changelog
 
 What changed in anabasis, newest first, grouped by milestone, with its pull
-request. The Anabasis v2 contract is in
-[`docs/v2-contract.md`](docs/v2-contract.md); historical v0/v1 docs
+request. The contract is in [`docs/contract.md`](docs/contract.md); historical v0/v1 docs
 (`formats.md`, `ir.md`, `model.md`, etc.) are archived on branch
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
+
+How to move from v2, with each error and what to do: [`docs/migrating-to-v3.md`](docs/migrating-to-v3.md).
+
+### One command per idea
+
+**Changed (breaking)**
+
+- **`setup`, `suite` and `mutant-suite` were removed.** `init` does what `setup` did, `run` takes a spec or a folder of specs, and `mutant` takes a spec or a folder and a patch or a folder of patches, in `--mutant`. A removed name exits `3` with the command to run instead, with the arguments it was given. Exit codes and reports are the same, except that the JSON of `init` is the one `setup` had.
+- **The MCP server has 6 tools instead of 13:** `anabasis_check`, `anabasis_explore`, `anabasis_validate`, `anabasis_run` (a file or a folder), `anabasis_pair` and `anabasis_down`. A removed tool answers with the tool or the command to use.
+- **GitHub Action:** `command: run` (now the default) and `command: mutant` replace `suite` and `mutant-suite`, which fail with exit code `3` and say so.
+- Library: the module `setup` is now `init`, and `run_mutant` takes an output directory.
+
+**Changed**
+
+- **`pr-proof` no longer promises what it does not do.** It is a hash and not a signature: whoever edits a `suite.json` and builds it again gets `VERIFIED`. The README, `--help`, the Action, the packages and the report say what it does guarantee: that nothing changed since the bundle was built.
+- `pr-proof` and the `chaos` and `clock` steps are frozen: they work as before, with no further development planned.
+- `anabasis --help` groups the commands by the order of the work.
+- The README is about the cycle of the model, and says what a green result does not prove. A test runs its commands and the snippets of the migration guide.
+- The skill that `init` writes teaches the same cycle.
+- `docs/v2-contract.md` is now `docs/contract.md`.
+
+**Added**
+
+- `mutant --out` with one spec and one patch, and `command: mutant` in the Action.
 
 ### Unobserved steps no longer hide bugs
 
@@ -45,11 +68,11 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`cause` on every result that did not pass:** `product` (a proof assertion or formal conformance failed), `environment` (services, ports, health, fake providers, containers, database, a refused `up`), `spec` (a fixture, SQL, or projection the database or checker rejected, an undefined variable, a stale precondition), or `limit` (formal bounds, `--budget-min`). It is in `run`, `suite.json`, `suite.md` (which now opens with the count per cause), `replay.json`/`replay.md`/`replay.html`, and `pr-proof` (`suite.causes`). Exit codes do not change: an environment failure is never a `Pass`, and a product failure is never blamed on the environment. A transport error in an HTTP step is `product` when the service that was healthy is down right after the request (process gone or healthcheck silent), `environment` when it is still healthy or cannot be checked (the message says which); a `setup` request or persona login answered with a 5xx is `product`, other setup mismatches stay `spec`.
 - **Time per phase:** `run` and every `suite.json` item carry `phases` (`teardown_ms`, `database_ms`, `startup_ms`, `steps_ms`, `probes_ms`, `formal_ms`), and `suite.json` the total per phase in `phase_totals`.
 - **Transient environment errors are retried with a bounded wait** (`lifecycle.transient_retry_s`, default 20 s, `0` turns it off): a port still held by the previous owner, an `EADDRINUSE` from `up`, a slow service. A fake provider's port is reused only after the previous process died and closed its socket. A recovered error shows up as a `warning`; one that does not recover ends `Inconclusive` with cause `environment`.
-- **`lifecycle.reuse_environment` (off by default) and `requires.fresh_environment`:** services and per-run containers stay up between consecutive `suite` specs that ask for exactly the same environment. Database, Redis, service logs, `lifecycle.reset`, and fake providers still go back to clean between specs; memory and caches inside the services do not. A spec that does not pass on a reused environment is repeated on a new one as its second attempt; `Fail` (or `Inconclusive` with cause `product`) followed by `Pass` is `Flaky`, exit 1, never `Pass`, and the summary says the failure is either intermittent behavior or state left by another spec (`requires.fresh_environment: true` rules the latter out). `pair`, `mutant`, and `mutant-suite` never reuse. `examples/warm-environment`: a service that takes 3 s to boot, 5 specs, 16.7 s without reuse and 3.4 s with it.
+- **`lifecycle.reuse_environment` (off by default) and `requires.fresh_environment`:** services and per-run containers stay up between consecutive specs of a folder that ask for exactly the same environment. Database, Redis, service logs, `lifecycle.reset`, and fake providers still go back to clean between specs; memory and caches inside the services do not. A spec that does not pass on a reused environment is repeated on a new one as its second attempt; `Fail` (or `Inconclusive` with cause `product`) followed by `Pass` is `Flaky`, exit 1, never `Pass`, and the summary says the failure is either intermittent behavior or state left by another spec (`requires.fresh_environment: true` rules the latter out). `pair` and `mutant` never reuse. `examples/warm-environment`: a service that takes 3 s to boot, 5 specs, 16.7 s without reuse and 3.4 s with it.
 
 **Changed**
 
-- **`suite`: an inconclusive first attempt that blamed the product, followed by a pass, is `Flaky` (exit 1) instead of `Pass` with a warning.** A request that took the service down, or a `setup` step that got a 5xx, is a product bug that showed once. Inconclusive attempts blamed on the environment, the spec, or a limit keep the `Pass` with a warning.
+- **`run <DIR>`: an inconclusive first attempt that blamed the product, followed by a pass, is `Flaky` (exit 1) instead of `Pass` with a warning.** A request that took the service down, or a `setup` step that got a 5xx, is a product bug that showed once. Inconclusive attempts blamed on the environment, the spec, or a limit keep the `Pass` with a warning.
 - Library: `RunResult`, `SuiteItem`, `SuiteOutput`, `ReplayExecution`, `Attempt`, and `RunOnceOptions` have new fields (`cause`, `phases`, `warning`, `causes`, `phase_totals`, `warm`, `fresh_environment`, `reused_environment`); the closure of `execute_queue_ordered` also receives whether it runs the repeat of a failed first attempt.
 
 ### `anabasis check`: TLA+ model checking on the built-in checker
@@ -59,7 +82,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`anabasis check` (`tla_check/`):** checks a TLA+ model on the embedded `everystate` and prints the counterexample step by step (`check <MODEL.tla> [--cfg <FILE>]`), or runs a `checks.yaml` manifest of `{ name, spec, cfg, tags, expect }` entries where `expect` is `pass` or `{ violates: <Invariant> }`. A model expected to be violated that passes, or is violated by another invariant, is a failure: it lost the ability to catch its bug.
   - Selection by `--name` (exact or `*`), `--tag`, `--exclude-tag` and `--dir`; deterministic `--shard K/N`; `--jobs N`; per-check `--timeout-s` and `--max-states`, and a total `--budget-min`.
   - Exit codes as the other commands: `0` as expected, `1` a result differs, `2` a limit stopped a check (never a pass), `3` invalid input. `check.json` on stdout, `check.json` + `check.md` with `--out`, both redacted.
-  - Also the `anabasis_check` MCP tool (13 tools now) and `command: check` in `action.yml`.
+  - Also the `anabasis_check` MCP tool and `command: check` in `action.yml`.
   - `examples/python-wallet/checks.yaml`: one model that holds and one that is caught, run in CI.
 - **A check uses every core.** `--workers N` sets the workers in all (default: the cores of the machine) and the checks that `--jobs` runs at the same time share them; `workers` in `checks.yaml` caps one model. The number of workers changes the duration only: the violated name, the counterexample and the state counts are the same with any number. Time and state limits stop a search with several workers too, with exit `2`.
   - The Linux binaries (musl) use the mimalloc allocator: musl's own takes one lock for all threads.

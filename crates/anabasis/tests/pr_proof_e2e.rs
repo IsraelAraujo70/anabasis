@@ -489,7 +489,7 @@ fn verify_pr_proof_detects_tampering_in_bundle_json_and_manifest_files() {
     .unwrap();
     assert_eq!(bundle.overall_status, PrProofStatus::Failed);
 
-    // Intact bundle verifies cleanly (cryptographic integrity + audit clean)
+    // Intact bundle verifies cleanly (hashes match + audit clean)
     let ok_verify = verify_pr_proof(&bundle.json_path).unwrap();
     assert!(ok_verify.valid, "{:?}", ok_verify.errors);
     assert!(ok_verify.bundle_hash_valid);
@@ -533,7 +533,7 @@ fn verify_pr_proof_detects_tampering_in_bundle_json_and_manifest_files() {
         tampered_manifest_res
             .errors
             .iter()
-            .any(|e| e.contains("manifest tamper detected")),
+            .any(|e| e.contains("file changed since the bundle was built")),
         "{:?}",
         tampered_manifest_res.errors
     );

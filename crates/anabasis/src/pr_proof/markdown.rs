@@ -339,9 +339,10 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
         }
     }
 
-    // Tamper-evident manifest footer
+    // Manifest footer
     md.push_str(&format!(
-        "\n---\n*Tamper-evident manifest: {} artifact(s) hashed · `bundle_sha256={}`*\n",
+        "\n---\n*{} file(s) hashed · `bundle_sha256={}`. The hash is not a signature: it shows a change \
+         made after this was built, not who built it or that the results are true.*\n",
         bundle.manifest.len(),
         md_code_inner(&bundle.bundle_sha256, 64)
     ));

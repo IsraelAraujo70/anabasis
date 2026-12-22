@@ -100,7 +100,7 @@ impl CleanStatus {
     }
 }
 
-/// Overall verdict of a `mutant-suite` run.
+/// Overall verdict of `mutant` with a folder.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MutantSuiteVerdict {
     Pass,

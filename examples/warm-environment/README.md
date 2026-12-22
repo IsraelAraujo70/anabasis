@@ -12,10 +12,10 @@ and five independent specs. It shows two things:
 
 ```sh
 cd examples/warm-environment
-anabasis suite specs --out .anabasis/suite           # reuse_environment: true (as committed)
+anabasis run specs --out .anabasis/suite             # reuse_environment: true (as committed)
 cat .anabasis/starts.log                              # one line: the service started once
 sed -i 's/reuse_environment: true/reuse_environment: false/' anabasis.yaml
-anabasis suite specs --out .anabasis/suite-cold       # five starts, five times the startup
+anabasis run specs --out .anabasis/suite-cold         # five starts, five times the startup
 ```
 
 Measured on one machine (debug build, 3 s boot):

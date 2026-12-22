@@ -89,7 +89,7 @@ jobs:
           ./target/debug/anabasis \
             --config examples/python-wallet/anabasis.yaml \
             --workdir "$RUNNER_TEMP/python-wallet-work" \
-            suite examples/python-wallet/specs \
+            run examples/python-wallet/specs \
             --out "$RUNNER_TEMP/python-wallet-out"
           test -f "$RUNNER_TEMP/python-wallet-out/suite.json"
           test -f "$RUNNER_TEMP/python-wallet-out/suite.md"

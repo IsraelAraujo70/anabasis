@@ -94,7 +94,7 @@ pub struct RunOnceOptions<'a> {
     /// so they emit one combined replay at the parent evidence directory.
     pub generate_replay: bool,
     /// Reusable environment of a suite worker (`lifecycle.reuse_environment`). Only `suite`
-    /// sets it; `run`, `pair`, `mutant`, and `mutant-suite` always start from scratch, and a
+    /// sets it; `run` of a file, `pair` and `mutant` always start from scratch, and a
     /// run inside a mutant worktree (`worktree_override`) ignores it.
     pub warm: Option<&'a WarmEnvironment>,
     /// With `warm`: start a brand-new environment instead of reusing the kept one. The suite

@@ -1,7 +1,7 @@
 {
   "name": "anabasis",
   "version": "2.2.2",
-  "description": "Declarative black-box verification and TLA+ trace conformance harness for backend services",
+  "description": "Check a TLA+ model of your backend, hold the running service to it, and keep what breaks as a YAML regression",
   "license": "MIT",
   "repository": {
     "type": "git",

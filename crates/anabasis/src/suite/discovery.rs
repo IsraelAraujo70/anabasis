@@ -1,4 +1,4 @@
-//! Discovery, tag filtering, listing, and total pre-validation for `anabasis suite`.
+//! Discovery, tag filtering, listing, and total pre-validation for `anabasis run <DIR>`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ pub struct LoadedSpec {
     pub spec: ReproductionSpec,
 }
 
-/// One valid spec entry emitted by `anabasis suite --list`.
+/// One valid spec entry emitted by `anabasis run <DIR> --list`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuiteListEntry {
     pub id: String,
@@ -32,7 +32,7 @@ pub struct SuiteListEntry {
     pub has_formal: bool,
 }
 
-/// JSON output emitted by `anabasis suite --list`.
+/// JSON output emitted by `anabasis run <DIR> --list`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuiteListOutput {
     pub dir: PathBuf,
@@ -291,7 +291,7 @@ pub fn validate_suite_params(workbench: &Workbench, opts: &SuiteOptions<'_>) -> 
         && workbench.repo.is_none()
     {
         bail!(
-            "'anabasis suite --sha {sha_ref}' requires Level 2 configuration with 'repo' (or --repo)"
+            "'anabasis run --sha {sha_ref}' requires Level 2 configuration with 'repo' (or --repo)"
         );
     }
     if opts.parallel > 1 && workbench.config.slots.is_none() && workbench.config.lifecycle.is_none()

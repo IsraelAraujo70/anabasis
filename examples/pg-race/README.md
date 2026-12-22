@@ -10,7 +10,7 @@ docker run -d --name pg-race -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55470:54
 cd examples/pg-race && npm install
 
 anabasis run specs/double-charge.yaml                                 # exit 1
-anabasis --config anabasis-fixed.yaml suite specs                     # exit 0
+anabasis --config anabasis-fixed.yaml run specs                       # exit 0
 
 docker rm -f pg-race
 ```

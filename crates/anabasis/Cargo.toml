@@ -1,6 +1,6 @@
 [package]
 name = "anabasis"
-description = "Declarative black-box verification and TLA+ trace conformance harness for backend services"
+description = "Check a TLA+ model of your backend, hold the running service to it, and keep what breaks as a YAML regression"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

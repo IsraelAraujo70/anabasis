@@ -1,4 +1,4 @@
-//! Formal mutation suite runner (`anabasis mutant-suite`): evaluates a directory
+//! Formal mutation suite runner (`anabasis mutant` with a folder): evaluates a directory
 //! of unified git diff patches (`*.diff`) against a reproduction spec (or a
 //! directory of specs), separating **concrete step assertion kills** from
 //! **formal TLA+ conformance kills** (`formal:` in `strict` mode) to compute
@@ -49,7 +49,7 @@ pub use self::score::{
 
 use self::discovery::load_target_specs;
 
-/// Options controlling `anabasis mutant-suite`.
+/// Options controlling `anabasis mutant` with a folder.
 #[derive(Debug, Clone, Default)]
 pub struct MutantSuiteOptions<'a> {
     pub sha: Option<&'a str>,
@@ -65,7 +65,7 @@ pub struct MutantSuiteOptions<'a> {
 // Main orchestration (`run_mutant_suite`)
 // -----------------------------------------------------------------------------
 
-/// Executes `anabasis mutant-suite`:
+/// Executes `anabasis mutant` with a folder:
 /// 1. Validates Level 2 repo, thresholds, spec(s), and EVERY `*.diff` patch strictly
 ///    before touching any slot, lock, or worktree (exit `3` on any refusal).
 /// 2. Runs the clean baseline (2× per spec). If clean fails/flakes/inconclusive, stops
@@ -82,9 +82,7 @@ pub fn run_mutant_suite(
     opts: MutantSuiteOptions<'_>,
 ) -> Result<MutantSuiteOutput> {
     let repo = workbench.repo.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "'anabasis mutant-suite' requires Level 2 configuration with 'repo' (or --repo)"
-        )
+        anyhow::anyhow!("'anabasis mutant' requires Level 2 configuration with 'repo' (or --repo)")
     })?;
 
     // Total pre-validation before touching any slot, worktree, or output dir (exit 3).
@@ -102,9 +100,8 @@ pub fn run_mutant_suite(
 
     let out_dir = match opts.out_dir {
         Some(dir) => {
-            std::fs::create_dir_all(dir).with_context(|| {
-                format!("failed to create mutant-suite output dir {}", dir.display())
-            })?;
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create mutant output dir {}", dir.display()))?;
             dir.to_path_buf()
         }
         None => create_unique_dir(

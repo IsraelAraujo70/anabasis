@@ -1,8 +1,8 @@
-//! Instant repository onboarding (`anabasis setup`): auto-detects project
-//! stack, writes a tailored `anabasis.yaml` and `specs/health.yaml`, ensures
-//! `.anabasis/` is ignored in `.gitignore`, installs the Anabasis coding-agent
-//! `SKILL.md` into `.agents/skills/anabasis/` and/or `.claude/skills/anabasis/`,
-//! and optionally merges the native MCP server entry into `.mcp.json`.
+//! `anabasis init`: detects the project stack, writes a tailored `anabasis.yaml`
+//! and `specs/health.yaml`, ensures `.anabasis/` is ignored in `.gitignore`,
+//! installs the coding-agent `SKILL.md` into `.agents/skills/anabasis/` and/or
+//! `.claude/skills/anabasis/`, and optionally merges the MCP server entry into
+//! `.mcp.json`.
 
 use std::path::{Path, PathBuf};
 
@@ -31,9 +31,9 @@ pub enum AgentsTarget {
     None,
 }
 
-/// Options controlling [`setup_project`].
+/// Options controlling [`init_project`].
 #[derive(Debug, Clone)]
-pub struct SetupOptions {
+pub struct InitOptions {
     pub dir: PathBuf,
     pub agents: AgentsTarget,
     pub mcp: bool,
@@ -41,7 +41,7 @@ pub struct SetupOptions {
     pub force: bool,
 }
 
-impl Default for SetupOptions {
+impl Default for InitOptions {
     fn default() -> Self {
         Self {
             dir: PathBuf::from("."),
@@ -53,7 +53,7 @@ impl Default for SetupOptions {
     }
 }
 
-/// Repository paths detected by `anabasis setup`, expressed as relative POSIX
+/// Repository paths detected by `anabasis init`, expressed as relative POSIX
 /// paths under the project root (or clean defaults when the repo is new).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DetectedLayout {
@@ -91,9 +91,9 @@ impl DetectedLayout {
     }
 }
 
-/// Structured JSON summary emitted by `anabasis setup`.
+/// Structured JSON summary emitted by `anabasis init`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SetupSummary {
+pub struct InitSummary {
     pub dir: PathBuf,
     pub level: u8,
     pub config_path: PathBuf,
@@ -104,68 +104,6 @@ pub struct SetupSummary {
     pub detected_layout: DetectedLayout,
     pub gitignore_updated: bool,
 }
-
-/// Embedded default high-signal `SKILL.md` installed for coding agents when no
-/// custom repository layout is detected.
-pub const ANABASIS_SKILL_MD: &str = r#"---
-name: anabasis
-description: Black-box backend verification, TLA+ trace conformance, formal mutation testing, model-guided fuzzing, and tamper-evident Proof-Carrying PR bundles with Anabasis v2.
----
-
-# Anabasis v2 Verification Skill
-
-Use Anabasis v2 to verify backend services with executable YAML reproduction specs, embedded TLA+ trace conformance, formal mutation scoring, model-guided concurrency fuzzing, and tamper-evident PR proof bundles.
-
-## Detected Repository Layout
-
-- **Config:** `anabasis.yaml`
-- **Specs:** `specs/` (example: `specs/health.yaml`)
-- **Action maps:** `action-map.yaml`
-- **Mutants:** `mutants/`
-- **TLA+ models:** `formal/` (example: `formal/Model.tla`)
-
-## Proof-Carrying PR Workflow
-
-1. **Check environment (read-only):**
-   `anabasis doctor`
-2. **Validate config, specs, and TLA+ models (offline, no services started):**
-   `anabasis validate specs/`
-3. **Run single spec or full suite with TLA+ action coverage:**
-   `anabasis run specs/health.yaml --out .anabasis/evidence/run`
-   `anabasis suite specs/ --out .anabasis/evidence/suite`
-4. **Prove bugfixes with before/after pairs (2x each side):**
-   `anabasis pair specs/health.yaml --before <bug-sha> --after <fix-sha>`
-5. **Prove specs and TLA+ models kill real mutations:**
-   `anabasis mutant specs/health.yaml --mutant mutants/<patch.diff>`
-   `anabasis mutant-suite specs/ --mutants mutants/ --out .anabasis/evidence/mutant-suite`
-6. **Synthesize missing specs or fuzz concurrency with automatic shrinking:**
-   `anabasis synthesize --spec formal/Model.tla --map action-map.yaml --out specs/synth.yaml`
-   `anabasis explore --spec formal/Model.tla --map action-map.yaml --out .anabasis/evidence/explore`
-7. **Compile and verify the tamper-evident PR proof bundle + dual-track replay:**
-   `anabasis pr-proof --suite .anabasis/evidence/suite/suite.json --out .anabasis/evidence/pr-proof`
-   `anabasis pr-proof --verify .anabasis/evidence/pr-proof/pr-proof.json`
-   Inspect `replay.html` (dual-track: concrete HTTP/DB/Redis steps synchronized with formal TLA+ states) and `pr-proof.md`.
-8. **Clean up managed services and slots:**
-   `anabasis down`
-
-## Anabasis v2.2 Authoring & Tooling Tips
-
-- **Keep formal specs DRY with `formal.observe_defaults`:** Declare shared `probes` and `state` projections once under `formal.observe_defaults` (in specs and action maps) so `formal.initial` and step `observe:` blocks only declare overrides; `anabasis synthesize` and `anabasis explore` preserve `observe_defaults` and emit compact specs automatically.
-- **Observe every step (`formal.hidden` is `0`):** To let an internal action go unobserved, set `hidden: N` and name it in `formal.hidden_actions`. Never list an action a request, job or webhook performs: the checker would infer it and hide a real bug. On `http_concurrent` steps, name the action of each request in `observe.burst`.
-- **Native MCP server (`anabasis mcp`):** When `.mcp.json` is configured, prefer the in-process `anabasis_*` MCP tools for structured, single-exit redacted outputs without shell parsing.
-
-## Safety & Verification Rules
-
-- **Loopback-only by default:** target `127.0.0.1`, `localhost`, or `[::1]` only; never point verification specs at production endpoints.
-- **Respect `env_guard`:** keep `dead_proxy: http://127.0.0.1:9` and synthetic prefixes (`qa-`, `verify-`, `test-`) enabled so outbound network leaks fail fast.
-- **Single-exit redaction:** all evidence and MCP outputs scrub secret keys and JWTs as `<redacted>` / `<redacted-jwt>`. Never echo raw secrets or bypass redaction audits.
-- **Standard exit codes:**
-  - `0` — pass / valid / verified / mutant killed
-  - `1` — behavioral failure / surviving mutant / flaky / tampered proof / unhealthy doctor
-  - `2` — inconclusive / environment error
-  - `3` — invalid input / CLI or config error / refused mutant
-- **Never fabricate results:** always run the Anabasis CLI or MCP tools (`anabasis_*`) and report actual verdicts, exit codes, and artifact paths.
-"#;
 
 /// Renders the Anabasis coding-agent `SKILL.md` tailored to the repository's
 /// detected paths (or clean defaults when the repository is new).
@@ -191,62 +129,99 @@ pub fn render_skill_md(layout: &DetectedLayout) -> String {
     format!(
         r#"---
 name: anabasis
-description: Black-box backend verification, TLA+ trace conformance, formal mutation testing, model-guided fuzzing, and tamper-evident Proof-Carrying PR bundles with Anabasis v2.
+description: Check a TLA+ model of this backend, hold the running service to it, and keep what breaks as a YAML regression. Use when changing a flow that has a model, looking for a race or a missing guard, reproducing a backend bug, or showing that a fix works with a before/after pair.
 ---
 
-# Anabasis v2 Verification Skill
+# Anabasis
 
-Use Anabasis v2 to verify backend services with executable YAML reproduction specs, embedded TLA+ trace conformance, formal mutation scoring, model-guided concurrency fuzzing, and tamper-evident PR proof bundles.
+A TLA+ model says what the service may do. `check` finds out if the model itself is right. An action
+map ties each action of the model to the service. `explore` walks the model against the running
+service and writes each difference as a small YAML spec, which stays in the repository as a
+regression.
 
-## Detected Repository Layout
+## This repository
 
-- **Config:** `{config_path}`
-- **Specs:** `{specs_dir}/` (example: `{example_spec}`)
-- **Action maps:** {action_maps_line}
-- **Mutants:** `{mutants_dir}/`
-- **TLA+ models:** `{formal_dir}/` (example: `{example_tla}`)
+- Config: `{config_path}`
+- Specs: `{specs_dir}/` (example: `{example_spec}`)
+- Action maps: {action_maps_line}
+- Mutants: `{mutants_dir}/`
+- TLA+ models: `{formal_dir}/` (example: `{example_tla}`)
 
-## Proof-Carrying PR Workflow
+## The cycle
 
-1. **Check environment (read-only):**
-   `{cli} doctor`
-2. **Validate config, specs, and TLA+ models (offline, no services started):**
-   `{cli} validate {specs_dir}/`
-3. **Run single spec or full suite with TLA+ action coverage:**
-   `{cli} run {example_spec} --out .anabasis/evidence/run`
-   `{cli} suite {specs_dir}/ --out .anabasis/evidence/suite`
-4. **Prove bugfixes with before/after pairs (2x each side):**
+1. Write the model, with an invariant for each thing that must never happen. Check it. It needs no
+   service:
+   `anabasis check {example_tla}`
+   Keep a copy of the model without the guard too, and list both in a `checks.yaml`, the second with
+   `expect: {{ violates: <Invariant> }}`. A model that no longer catches its bug then fails:
+   `anabasis check --manifest checks.yaml`
+2. Tie the model to the service in an action map (below).
+3. Look for differences:
+   `{cli} explore --spec {example_tla} --map {example_action_map} --out .anabasis/explore`
+   Read `explore.md`: the bugs, and `gaps`, which says why an action was not covered. For races in
+   Postgres add `--interleave 20`: it controls the order of the requests, and starts the services once
+   for each order.
+4. Decide who is wrong, the service or the model. Do not loosen the model to make it pass.
+5. Move `repro-1.yaml` to `{specs_dir}/`, fix the service, and run it again:
+   `{cli} run {example_spec}`
+   `{cli} run {specs_dir}/ --out .anabasis/run`
+6. Show that the spec notices the bug, with the two commits or with a patch that plants it (Level 2):
    `{cli} pair {example_spec} --before <bug-sha> --after <fix-sha>`
-5. **Prove specs and TLA+ models kill real mutations:**
-   `{cli} mutant {example_spec} --mutant {mutants_dir}/<patch.diff>`
-   `{cli} mutant-suite {specs_dir}/ --mutants {mutants_dir}/ --out .anabasis/evidence/mutant-suite`
-6. **Synthesize missing specs or fuzz concurrency with automatic shrinking:**
-   `{cli} synthesize --spec {example_tla} --map {example_action_map} --out {synth_out}`
-   `{cli} explore --spec {example_tla} --map {example_action_map} --out .anabasis/evidence/explore`
-7. **Compile and verify the tamper-evident PR proof bundle + dual-track replay:**
-   `{cli} pr-proof --suite .anabasis/evidence/suite/suite.json --out .anabasis/evidence/pr-proof`
-   `{cli} pr-proof --verify .anabasis/evidence/pr-proof/pr-proof.json`
-   Inspect `replay.html` (dual-track: concrete HTTP/DB/Redis steps synchronized with formal TLA+ states) and `pr-proof.md`.
-8. **Clean up managed services and slots:**
-   `{cli} down`
+   `{cli} mutant {specs_dir}/ --mutant {mutants_dir}/`
 
-## Anabasis v2.2 Authoring & Tooling Tips
+Also: `{cli} validate {specs_dir}/` checks files without starting anything, `{cli} doctor` says what is
+missing in the environment, `{cli} down` stops what is left running, and
+`{cli} synthesize --spec {example_tla} --map {example_action_map} --target-action <Action> --out {synth_out}`
+writes the spec that reaches an action.
 
-- **Keep formal specs DRY with `formal.observe_defaults`:** Declare shared `probes` and `state` projections once under `formal.observe_defaults` (in specs and action maps) so `formal.initial` and step `observe:` blocks only declare overrides; `anabasis synthesize` and `anabasis explore` preserve `observe_defaults` and emit compact specs automatically.
-- **Observe every step (`formal.hidden` is `0`):** To let an internal action go unobserved, set `hidden: N` and name it in `formal.hidden_actions`. Never list an action a request, job or webhook performs: the checker would infer it and hide a real bug. On `http_concurrent` steps, name the action of each request in `observe.burst`.
-- **Native MCP server (`anabasis mcp`):** When `.mcp.json` is configured, prefer the in-process `anabasis_*` MCP tools for structured, single-exit redacted outputs without shell parsing.
+## Action map
 
-## Safety & Verification Rules
+Each action of the model goes in one section, by who does it:
 
-- **Loopback-only by default:** target `127.0.0.1`, `localhost`, or `[::1]` only; never point verification specs at production endpoints.
-- **Respect `env_guard`:** keep `dead_proxy: http://127.0.0.1:9` and synthetic prefixes (`qa-`, `verify-`, `test-`) enabled so outbound network leaks fail fast.
-- **Single-exit redaction:** all evidence and MCP outputs scrub secret keys and JWTs as `<redacted>` / `<redacted-jwt>`. Never echo raw secrets or bypass redaction audits.
-- **Standard exit codes:**
-  - `0` — pass / valid / verified / mutant killed
-  - `1` — behavioral failure / surviving mutant / flaky / tampered proof / unhealthy doctor
-  - `2` — inconclusive / environment error
-  - `3` — invalid input / CLI or config error / refused mutant
-- **Never fabricate results:** always run the Anabasis CLI or MCP tools (`anabasis_*`) and report actual verdicts, exit codes, and artifact paths.
+```yaml
+base: specs/pay.yaml     # a spec, relative to the map: takes its `requires` and `formal`
+calls:                   # the test asks the service
+  Pay: {{ POST: "api/orders/{{{{param.0}}}}/pay", expect: 200 }}
+internal:                # the service does it by itself; the read shows it
+  - Settle: {{ sql: "SELECT status FROM orders", expect: [{{ path: 0.status, equals: SETTLED }}] }}
+simulated:               # the test does it, in place of a provider, a person or the clock
+  BankConfirms: {{ sql_write: "UPDATE transfer SET confirmed = true" }}
+```
+
+- `internal` is the list of what may happen without being seen. Never put there an action that a
+  request, a job or a webhook you can observe performs: the checker would assume it and hide a bug.
+- `effect_optional: true` on a call whose 2xx may come without the effect (an idempotent replay, a 202).
+- `try_forbidden: false` on a call the model forbids only to stay small.
+
+## Specs
+
+- Declare `probes` and `state` once in `formal.observe_defaults`; a step then needs only
+  `observe: {{ action: Pay, params: [o1] }}`.
+- `formal.hidden` is `0`: every step of the model has to be observed. To allow an internal one, set
+  `hidden: N` and name it in `formal.hidden_actions`.
+- An `http_concurrent` step names the action of each request in `observe.burst`, `null` for a read.
+
+## Reading a result
+
+- Exit codes: `0` as expected, `1` the service or the model is wrong (also a flaky run or a surviving
+  mutant), `2` inconclusive, `3` invalid input. `2` is not a pass.
+- A result that did not pass has a `cause`: `product`, `environment`, `spec` or `limit`. Only `product`
+  is a bug in the service. `Flaky` is a failure.
+- A green run covers the actions listed as covered, with the values and orders it tried.
+  `inferred_actions` and `simulated_actions` were not seen in the service.
+- `replay.html`, next to the evidence, shows each step beside the state of the model.
+- Report the verdict, the exit code and the path of the evidence. Never state a result you did not run.
+
+## Rules
+
+- Target loopback only (`127.0.0.1`, `localhost`, `[::1]`), never a shared or production service.
+- Keep `env_guard` on. Evidence replaces secrets with `<redacted>`; do not print them another way.
+- With `.mcp.json` configured (`anabasis mcp`), the tools `anabasis_check`, `anabasis_explore`,
+  `anabasis_validate`, `anabasis_run`, `anabasis_pair` and `anabasis_down` do the same as the commands.
+  The other commands run in the shell.
+- `chaos` and `clock` steps and `anabasis pr-proof` are frozen: they work, with no further development
+  planned. `pr-proof` is a summary with file hashes. It is not a signature and not evidence that a
+  result is true.
 "#
     )
 }
@@ -532,7 +507,7 @@ impl DetectedRepo {
 
 /// Runs repository auto-detection and sets up Anabasis config, starter spec,
 /// `.gitignore`, coding-agent skills, and optional `.mcp.json`.
-pub fn setup_project(opts: &SetupOptions) -> Result<SetupSummary> {
+pub fn init_project(opts: &InitOptions) -> Result<InitSummary> {
     if !matches!(opts.level, 1 | 2) {
         bail!("--level must be 1 or 2, got {}", opts.level);
     }
@@ -541,7 +516,7 @@ pub fn setup_project(opts: &SetupOptions) -> Result<SetupSummary> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             bail!(
-                "setup target '{}' must be a non-symlink directory",
+                "init target '{}' must be a non-symlink directory",
                 dir.display()
             );
         }
@@ -599,7 +574,7 @@ pub fn setup_project(opts: &SetupOptions) -> Result<SetupSummary> {
 
     // When `anabasis.yaml` already exists and `--force` is not passed, preserve it if the
     // caller is installing missing agent skills or adding the MCP entry (e.g.
-    // `anabasis setup --agents claude` in an already-configured repo). Otherwise refuse.
+    // `anabasis init --agents claude` in an already-configured repo). Otherwise refuse.
     let write_config = if !config_exists || opts.force {
         true
     } else if missing_skills || mcp_changed {
@@ -657,7 +632,7 @@ pub fn setup_project(opts: &SetupOptions) -> Result<SetupSummary> {
             .with_context(|| format!("failed to write '{}'", path.display()))?;
     }
 
-    Ok(SetupSummary {
+    Ok(InitSummary {
         dir: dir.to_path_buf(),
         level: opts.level,
         config_path,
@@ -923,10 +898,10 @@ fn plan_mcp_json(path: &Path, force: bool) -> Result<(String, bool)> {
 
 fn render_config_yaml(level: u8, detected: &DetectedRepo, stack_labels: &[String]) -> String {
     let stack_header = if stack_labels.is_empty() {
-        "# Generated by `anabasis setup`\n".to_string()
+        "# Generated by `anabasis init`\n".to_string()
     } else {
         format!(
-            "# Generated by `anabasis setup` (detected: {})\n",
+            "# Generated by `anabasis init` (detected: {})\n",
             stack_labels.join(", ")
         )
     };
@@ -1133,7 +1108,7 @@ mod tests {
         )
         .unwrap();
 
-        let summary = setup_project(&SetupOptions {
+        let summary = init_project(&InitOptions {
             dir: tmp.path().to_path_buf(),
             agents: AgentsTarget::Both,
             mcp: true,
@@ -1163,10 +1138,10 @@ mod tests {
     fn agents_auto_respects_existing_claude_and_agents_dirs() {
         // Clean dir -> .agents only
         let clean = tempfile::tempdir().unwrap();
-        let s1 = setup_project(&SetupOptions {
+        let s1 = init_project(&InitOptions {
             dir: clean.path().to_path_buf(),
             agents: AgentsTarget::Auto,
-            ..SetupOptions::default()
+            ..InitOptions::default()
         })
         .unwrap();
         assert_eq!(
@@ -1177,10 +1152,10 @@ mod tests {
         // Only .claude/ exists -> .claude only
         let claude_only = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(claude_only.path().join(".claude")).unwrap();
-        let s2 = setup_project(&SetupOptions {
+        let s2 = init_project(&InitOptions {
             dir: claude_only.path().to_path_buf(),
             agents: AgentsTarget::Auto,
-            ..SetupOptions::default()
+            ..InitOptions::default()
         })
         .unwrap();
         assert_eq!(
@@ -1192,10 +1167,10 @@ mod tests {
         let both = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(both.path().join(".claude")).unwrap();
         std::fs::create_dir_all(both.path().join(".agents")).unwrap();
-        let s3 = setup_project(&SetupOptions {
+        let s3 = init_project(&InitOptions {
             dir: both.path().to_path_buf(),
             agents: AgentsTarget::Auto,
-            ..SetupOptions::default()
+            ..InitOptions::default()
         })
         .unwrap();
         assert_eq!(s3.skills_written.len(), 2);
@@ -1212,10 +1187,10 @@ mod tests {
 
         // None -> writes zero skill files
         let none = tempfile::tempdir().unwrap();
-        let s4 = setup_project(&SetupOptions {
+        let s4 = init_project(&InitOptions {
             dir: none.path().to_path_buf(),
             agents: AgentsTarget::None,
-            ..SetupOptions::default()
+            ..InitOptions::default()
         })
         .unwrap();
         assert!(s4.skills_written.is_empty());
@@ -1236,7 +1211,7 @@ mod tests {
         )
         .unwrap();
 
-        let summary = setup_project(&SetupOptions {
+        let summary = init_project(&InitOptions {
             dir: tmp.path().to_path_buf(),
             agents: AgentsTarget::None,
             mcp: true,
@@ -1261,7 +1236,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = setup_project(&SetupOptions {
+        let err = init_project(&InitOptions {
             dir: tmp.path().to_path_buf(),
             agents: AgentsTarget::None,
             mcp: true,
@@ -1274,7 +1249,7 @@ mod tests {
         assert!(!tmp.path().join("anabasis.yaml").exists());
 
         // With --force it succeeds and overwrites.
-        setup_project(&SetupOptions {
+        init_project(&InitOptions {
             dir: tmp.path().to_path_buf(),
             agents: AgentsTarget::None,
             mcp: true,
@@ -1293,10 +1268,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".gitignore"), "node_modules/").unwrap();
 
-        let s1 = setup_project(&SetupOptions {
+        let s1 = init_project(&InitOptions {
             dir: tmp.path().to_path_buf(),
             agents: AgentsTarget::None,
-            ..SetupOptions::default()
+            ..InitOptions::default()
         })
         .unwrap();
         assert!(s1.gitignore_updated);
@@ -1305,11 +1280,11 @@ mod tests {
             "node_modules/\n.anabasis/\n"
         );
 
-        let s2 = setup_project(&SetupOptions {
+        let s2 = init_project(&InitOptions {
             dir: tmp.path().to_path_buf(),
             agents: AgentsTarget::None,
             force: true,
-            ..SetupOptions::default()
+            ..InitOptions::default()
         })
         .unwrap();
         assert!(!s2.gitignore_updated);
@@ -1323,7 +1298,7 @@ mod tests {
     fn generates_valid_level2_config_and_embedded_skill_has_yaml_frontmatter() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        let summary = setup_project(&SetupOptions {
+        let summary = init_project(&InitOptions {
             dir: tmp.path().to_path_buf(),
             agents: AgentsTarget::Agents,
             mcp: false,
@@ -1336,17 +1311,14 @@ mod tests {
         assert!(cfg.is_level2());
         assert!(summary.detected_stack.contains(&"rust".to_string()));
 
-        assert!(ANABASIS_SKILL_MD.starts_with("---\nname: anabasis\n"));
-        assert!(ANABASIS_SKILL_MD.contains("anabasis pr-proof"));
-        assert!(ANABASIS_SKILL_MD.contains("<redacted>"));
-        assert_eq!(
-            render_skill_md(&DetectedLayout::default()),
-            ANABASIS_SKILL_MD
-        );
+        let skill = render_skill_md(&DetectedLayout::default());
+        assert!(skill.starts_with("---\nname: anabasis\n"));
+        assert!(skill.contains("anabasis pr-proof"));
+        assert!(skill.contains("<redacted>"));
     }
 
     #[test]
-    fn detects_moneria_api_style_layout_and_preserves_existing_config() {
+    fn detects_nested_qa_layout_and_preserves_existing_config() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
@@ -1360,26 +1332,26 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            root.join("qa/anabasis/specs/formal-cash-out.yaml"),
-            "id: formal-cash-out\ntitle: Cash out\nsteps: []\n",
+            root.join("qa/anabasis/specs/formal-refund.yaml"),
+            "id: formal-refund\ntitle: Refund\nsteps: []\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join("qa/anabasis/action-maps")).unwrap();
         std::fs::write(
-            root.join("qa/anabasis/action-maps/cash-out.yaml"),
-            "spec: formal/cash-out/CashOut.tla\n",
+            root.join("qa/anabasis/action-maps/refund.yaml"),
+            "spec: formal/refund/Refund.tla\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join("qa/anabasis/mutants")).unwrap();
         std::fs::write(root.join("qa/anabasis/mutants/skip-check.diff"), "").unwrap();
-        std::fs::create_dir_all(root.join("formal/cash-out")).unwrap();
+        std::fs::create_dir_all(root.join("formal/refund")).unwrap();
         std::fs::write(
-            root.join("formal/cash-out/CashOut.tla"),
-            "---- MODULE CashOut ----\n====\n",
+            root.join("formal/refund/Refund.tla"),
+            "---- MODULE Refund ----\n====\n",
         )
         .unwrap();
 
-        let summary = setup_project(&SetupOptions {
+        let summary = init_project(&InitOptions {
             dir: root.to_path_buf(),
             agents: AgentsTarget::Claude,
             mcp: false,
@@ -1400,26 +1372,26 @@ mod tests {
             DetectedLayout {
                 config_path: "anabasis.yaml".to_string(),
                 specs_dir: "qa/anabasis/specs".to_string(),
-                example_spec: "qa/anabasis/specs/formal-cash-out.yaml".to_string(),
+                example_spec: "qa/anabasis/specs/formal-refund.yaml".to_string(),
                 action_maps_dir: Some("qa/anabasis/action-maps".to_string()),
-                example_action_map: "qa/anabasis/action-maps/cash-out.yaml".to_string(),
+                example_action_map: "qa/anabasis/action-maps/refund.yaml".to_string(),
                 mutants_dir: "qa/anabasis/mutants".to_string(),
                 formal_dir: "formal".to_string(),
-                example_tla: "formal/cash-out/CashOut.tla".to_string(),
+                example_tla: "formal/refund/Refund.tla".to_string(),
             }
         );
 
         let skill = std::fs::read_to_string(root.join(".claude/skills/anabasis/SKILL.md")).unwrap();
         assert!(skill.starts_with("---\nname: anabasis\n"));
         assert!(skill.contains("qa/anabasis/specs/"));
-        assert!(skill.contains("qa/anabasis/specs/formal-cash-out.yaml"));
-        assert!(skill.contains("qa/anabasis/action-maps/cash-out.yaml"));
+        assert!(skill.contains("qa/anabasis/specs/formal-refund.yaml"));
+        assert!(skill.contains("qa/anabasis/action-maps/refund.yaml"));
         assert!(skill.contains("qa/anabasis/mutants/"));
-        assert!(skill.contains("formal/cash-out/CashOut.tla"));
+        assert!(skill.contains("formal/refund/Refund.tla"));
         assert!(skill.contains("formal.observe_defaults"));
         assert!(skill.contains("anabasis explore"));
         assert!(skill.contains("anabasis pr-proof"));
-        assert!(skill.contains("anabasis mutant-suite"));
+        assert!(skill.contains("anabasis mutant"));
         assert!(skill.contains("anabasis mcp"));
         assert!(!skill.contains("action_map.yaml"));
         assert!(!skill.contains("specs/spec.yaml"));
@@ -1427,7 +1399,7 @@ mod tests {
         assert!(!skill.contains("formal/Model.tla"));
 
         // Re-running without --force must refuse to overwrite existing SKILL.md.
-        let err = setup_project(&SetupOptions {
+        let err = init_project(&InitOptions {
             dir: root.to_path_buf(),
             agents: AgentsTarget::Claude,
             mcp: false,
@@ -1439,30 +1411,30 @@ mod tests {
     }
 
     #[test]
-    fn detects_insiderxl_style_layout() {
+    fn detects_layout_with_specs_beside_the_models() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
         std::fs::create_dir_all(root.join("anabasis/formal")).unwrap();
         std::fs::write(
-            root.join("anabasis/formal/auction-proxy-formal.yaml"),
-            "id: auction-proxy-formal\ntitle: Auction proxy\nsteps: []\n",
+            root.join("anabasis/formal/order-payment-formal.yaml"),
+            "id: order-payment-formal\ntitle: Order payment\nsteps: []\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join("anabasis/action-maps")).unwrap();
         std::fs::write(
-            root.join("anabasis/action-maps/auction-proxy.yaml"),
-            "spec: formal/AuctionProxy.tla\n",
+            root.join("anabasis/action-maps/order-payment.yaml"),
+            "spec: formal/OrderPayment.tla\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join("formal")).unwrap();
         std::fs::write(
-            root.join("formal/AuctionProxy.tla"),
-            "---- MODULE AuctionProxy ----\n====\n",
+            root.join("formal/OrderPayment.tla"),
+            "---- MODULE OrderPayment ----\n====\n",
         )
         .unwrap();
 
-        let summary = setup_project(&SetupOptions {
+        let summary = init_project(&InitOptions {
             dir: root.to_path_buf(),
             agents: AgentsTarget::Both,
             mcp: false,
@@ -1477,12 +1449,12 @@ mod tests {
             DetectedLayout {
                 config_path: "anabasis.yaml".to_string(),
                 specs_dir: "anabasis/formal".to_string(),
-                example_spec: "anabasis/formal/auction-proxy-formal.yaml".to_string(),
+                example_spec: "anabasis/formal/order-payment-formal.yaml".to_string(),
                 action_maps_dir: Some("anabasis/action-maps".to_string()),
-                example_action_map: "anabasis/action-maps/auction-proxy.yaml".to_string(),
+                example_action_map: "anabasis/action-maps/order-payment.yaml".to_string(),
                 mutants_dir: "mutants".to_string(),
                 formal_dir: "formal".to_string(),
-                example_tla: "formal/AuctionProxy.tla".to_string(),
+                example_tla: "formal/OrderPayment.tla".to_string(),
             }
         );
 
@@ -1492,9 +1464,9 @@ mod tests {
         ] {
             let skill = std::fs::read_to_string(root.join(rel)).unwrap();
             assert!(skill.contains("anabasis/formal/"));
-            assert!(skill.contains("anabasis/formal/auction-proxy-formal.yaml"));
-            assert!(skill.contains("anabasis/action-maps/auction-proxy.yaml"));
-            assert!(skill.contains("formal/AuctionProxy.tla"));
+            assert!(skill.contains("anabasis/formal/order-payment-formal.yaml"));
+            assert!(skill.contains("anabasis/action-maps/order-payment.yaml"));
+            assert!(skill.contains("formal/OrderPayment.tla"));
             assert!(!skill.contains("action_map.yaml"));
             assert!(!skill.contains("specs/spec.yaml"));
             assert!(!skill.contains("formal/Model.tla"));
@@ -1514,7 +1486,7 @@ mod tests {
         )
         .unwrap();
 
-        let summary = setup_project(&SetupOptions {
+        let summary = init_project(&InitOptions {
             dir: root.to_path_buf(),
             agents: AgentsTarget::Agents,
             mcp: false,
@@ -1526,7 +1498,7 @@ mod tests {
         assert_eq!(summary.detected_layout, DetectedLayout::default());
         assert!(root.join("specs/health.yaml").is_file());
         let skill = std::fs::read_to_string(root.join(".agents/skills/anabasis/SKILL.md")).unwrap();
-        assert_eq!(skill, ANABASIS_SKILL_MD);
+        assert_eq!(skill, render_skill_md(&DetectedLayout::default()));
         assert!(skill.contains("specs/health.yaml"));
         assert!(skill.contains("action-map.yaml"));
         assert!(skill.contains("mutants/"));
@@ -1583,7 +1555,7 @@ mod tests {
         .unwrap();
         symlink(outside.path().join("tla"), root.join("formal/leak-sub")).unwrap();
 
-        let summary = setup_project(&SetupOptions {
+        let summary = init_project(&InitOptions {
             dir: root.to_path_buf(),
             agents: AgentsTarget::Agents,
             mcp: false,

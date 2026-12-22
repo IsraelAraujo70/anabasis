@@ -1,5 +1,5 @@
 name: anabasis
-description: Declarative black-box verification and TLA+ trace conformance harness for backend services
+description: Check a TLA+ model of your backend, hold the running service to it, and keep what breaks as a YAML regression
 author: IsraelAraujo70
 branding:
   icon: check-circle
@@ -8,14 +8,14 @@ branding:
 inputs:
   command:
     description: >-
-      Anabasis v2 subcommand to run: `suite` (default), `run`, `validate`,
-      `pr-proof`, `explore`, `mutant-suite`, `check`, or `doctor`.
-    default: suite
+      Command to run: `run` (default), `check`, `explore`, `validate`,
+      `mutant`, `doctor`, or `pr-proof` (frozen). `suite` and `mutant-suite`
+      were removed in v3: use `run` and `mutant`.
+    default: run
   target:
     description: >-
-      Path to a reproduction specs directory (for `suite`, `validate`, or
-      `mutant-suite`) or a single `*.yaml` spec file (for `run`, `validate`, or
-      `mutant-suite`), relative to `working-directory`. For `check`: a
+      A reproduction `*.yaml` or a folder of them (for `run`, `validate` and
+      `mutant`), relative to `working-directory`. For `check`: a
       `checks.yaml` manifest (`*.yaml`/`*.yml`) or one `*.tla` model. Optional
       for `validate`; omitted for `pr-proof`, `explore`, and `doctor`.
     default: ''
@@ -37,7 +37,7 @@ inputs:
   upload-replays:
     description: >-
       Upload generated `replay.html` / `replays/`, `pr-proof.{json,md}`,
-      `explore.{json,md}` / `repro-*`, `mutant_suite.{json,md}`, and `check.{json,md}` outputs as a
+      `explore.{json,md}` / `repro-*`, `mutant.json`, `mutant_suite.{json,md}`, and `check.{json,md}` outputs as a
       GitHub Actions artifact (`true` or `false`).
     default: 'true'
   artifact-name:
@@ -53,10 +53,10 @@ outputs:
       Human-readable outcome (`pass` / `valid` / `verified` / `healthy`, `fail`, `inconclusive`, or `invalid`).
     value: ${{ steps.run.outputs.outcome || steps.plan.outputs.outcome }}
   report:
-    description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant_suite.json`, `check.json`, or stdout JSON).
+    description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant.json`, `mutant_suite.json`, `check.json`, or stdout JSON).
     value: ${{ steps.run.outputs.report }}
   out-dir:
-    description: Path to the output directory containing evidence, reports, proof bundles, and replays.
+    description: Path to the output directory containing evidence, reports, and replays.
     value: ${{ steps.run.outputs.out-dir }}
 
 runs:
@@ -70,16 +70,21 @@ runs:
         UPLOAD_REPLAYS: ${{ inputs.upload-replays }}
       run: |
         case "$COMMAND" in
-          suite|run|validate|pr-proof|explore|mutant-suite|check|doctor) ;;
+          run|check|explore|validate|mutant|doctor|pr-proof) ;;
           *)
             echo "exit-code=3" >> "$GITHUB_OUTPUT"
             echo "outcome=invalid" >> "$GITHUB_OUTPUT"
-            echo "::error title=anabasis::command must be suite, run, validate, pr-proof, explore, mutant-suite, check, or doctor, not '$COMMAND'"
+            case "$COMMAND" in
+              suite) hint="'suite' was removed in v3: use 'command: run' with the same target" ;;
+              mutant-suite) hint="'mutant-suite' was removed in v3: use 'command: mutant' with the same target, and '--mutant' instead of '--mutants' in args" ;;
+              *) hint="command must be run, check, explore, validate, mutant, doctor, or pr-proof, not '$COMMAND'" ;;
+            esac
+            echo "::error title=anabasis::$hint"
             exit 3
             ;;
         esac
         case "$COMMAND" in
-          suite|run|mutant-suite|check)
+          run|mutant|check)
             if [ -z "$TARGET" ]; then
               echo "exit-code=3" >> "$GITHUB_OUTPUT"
               echo "outcome=invalid" >> "$GITHUB_OUTPUT"
@@ -146,7 +151,7 @@ runs:
         elif [ -n "$TARGET" ]; then
           cmd+=("$TARGET")
         fi
-        if [ "$COMMAND" = suite ] || [ "$COMMAND" = run ] || [ "$COMMAND" = explore ] || [ "$COMMAND" = mutant-suite ] || [ "$COMMAND" = check ]; then
+        if [ "$COMMAND" = run ] || [ "$COMMAND" = explore ] || [ "$COMMAND" = mutant ] || [ "$COMMAND" = check ]; then
           case " $EXTRA_ARGS " in
             *" --out "*|*" --out="*) ;;
             *) cmd+=(--out "$OUT_DIR") ;;
@@ -182,14 +187,16 @@ runs:
         fi
 
         report="$stdout_file"
-        if [ "$COMMAND" = suite ] && [ -f "$OUT_DIR/suite.json" ]; then
+        if [ "$COMMAND" = run ] && [ -f "$OUT_DIR/suite.json" ]; then
           report="$OUT_DIR/suite.json"
         elif [ "$COMMAND" = pr-proof ] && [ -f "$OUT_DIR/pr-proof.json" ]; then
           report="$OUT_DIR/pr-proof.json"
         elif [ "$COMMAND" = explore ] && [ -f "$OUT_DIR/explore.json" ]; then
           report="$OUT_DIR/explore.json"
-        elif [ "$COMMAND" = mutant-suite ] && [ -f "$OUT_DIR/mutant_suite.json" ]; then
+        elif [ "$COMMAND" = mutant ] && [ -f "$OUT_DIR/mutant_suite.json" ]; then
           report="$OUT_DIR/mutant_suite.json"
+        elif [ "$COMMAND" = mutant ] && [ -f "$OUT_DIR/mutant.json" ]; then
+          report="$OUT_DIR/mutant.json"
         elif [ "$COMMAND" = check ] && [ -f "$OUT_DIR/check.json" ]; then
           report="$OUT_DIR/check.json"
         fi
@@ -234,14 +241,16 @@ runs:
         {
           echo "### anabasis \`$COMMAND\` (${TARGET:-$CONFIG}): \`$outcome\` (exit \`$code\`)"
           echo
-          if [ "$COMMAND" = suite ] && [ -f "$OUT_DIR/suite.md" ]; then
+          if [ "$COMMAND" = run ] && [ -f "$OUT_DIR/suite.md" ]; then
             head -c 60000 "$OUT_DIR/suite.md"
           elif [ "$COMMAND" = pr-proof ] && [ -f "$OUT_DIR/pr-proof.md" ]; then
             head -c 60000 "$OUT_DIR/pr-proof.md"
           elif [ "$COMMAND" = explore ] && [ -f "$OUT_DIR/explore.md" ]; then
             head -c 60000 "$OUT_DIR/explore.md"
-          elif [ "$COMMAND" = mutant-suite ] && [ -f "$OUT_DIR/mutant_suite.md" ]; then
+          elif [ "$COMMAND" = mutant ] && [ -f "$OUT_DIR/mutant_suite.md" ]; then
             head -c 60000 "$OUT_DIR/mutant_suite.md"
+          elif [ "$COMMAND" = mutant ] && [ -f "$OUT_DIR/card.md" ]; then
+            head -c 60000 "$OUT_DIR/card.md"
           elif [ "$COMMAND" = check ] && [ -f "$OUT_DIR/check.md" ]; then
             head -c 60000 "$OUT_DIR/check.md"
           elif [ -s "$stdout_file" ]; then
@@ -273,6 +282,7 @@ runs:
           ${{ steps.run.outputs.out-dir }}/repro-*.yaml
           ${{ steps.run.outputs.out-dir }}/repro-*-replay.html
           ${{ steps.run.outputs.out-dir }}/repro-*-replay.md
+          ${{ steps.run.outputs.out-dir }}/mutant.json
           ${{ steps.run.outputs.out-dir }}/mutant_suite.json
           ${{ steps.run.outputs.out-dir }}/mutant_suite.md
           ${{ steps.run.outputs.out-dir }}/check.json

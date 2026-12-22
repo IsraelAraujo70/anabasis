@@ -1,4 +1,4 @@
-//! Reusable environment for `anabasis suite` when `lifecycle.reuse_environment` is on.
+//! Reusable environment for `anabasis run <DIR>` when `lifecycle.reuse_environment` is on.
 //!
 //! A suite worker keeps the services started for one spec (and the per-run containers) alive
 //! for the next spec that asks for *exactly* the same environment. Everything that carries

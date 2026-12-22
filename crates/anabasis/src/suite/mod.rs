@@ -1,4 +1,4 @@
-//! Directory suite runner (`anabasis suite <DIR>`): pre-validates all `*.yaml`
+//! Directory suite runner (`anabasis run <DIR>`): pre-validates all `*.yaml`
 //! specs before touching any service or slot, runs them concurrently across
 //! available slots with a retry-once policy and optional time budget, copies
 //! replays of non-passing specs safely (without following escaping symlinks),

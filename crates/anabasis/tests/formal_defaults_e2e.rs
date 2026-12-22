@@ -164,7 +164,7 @@ fn python_wallet_specs_use_observe_defaults_and_pass_validate_and_suite() {
         cfg_path.to_str().unwrap(),
         "--workdir",
         workdir.to_str().unwrap(),
-        "suite",
+        "run",
         specs_dir.to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),
