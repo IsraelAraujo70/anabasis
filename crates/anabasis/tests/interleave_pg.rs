@@ -408,6 +408,79 @@ fn a_worker_of_the_service_does_not_take_part() {
     assert!(background.contains("FROM jobs"), "{}", first.log);
 }
 
+/// A cron that sends the same words as a request must not let the request pass unheld: with the bug
+/// the race is found in the same schedule and the same order as without the cron.
+#[test]
+fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
+    let Some(db) = Db::create() else { return };
+    for path in ["/charge-session", "/charge-loose"] {
+        let race = Race {
+            paths: [path, path],
+            ..CHARGE
+        };
+        let mut orders = Vec::new();
+        for boot in ["", "check", "charge", "everything"] {
+            let project = Project::new(&db, &format!("FIXED: '0', BOOT: '{boot}'"));
+            let what = format!("{path}, boot '{boot}'");
+            let out = project.run(&race, "{ schedules: 8 }");
+            out.expect(1, &what);
+            assert_eq!(out.burst()["uncontrolled"], Value::Null, "{}", out.log);
+            let order = out.order();
+            let again = project.run(&race, &format!("{{ order: {order} }}"));
+            again.expect(1, &format!("{what}, repeated"));
+            orders.push(order);
+
+            project.configure(&format!("FIXED: '1', BOOT: '{boot}'"));
+            let fixed = project.run(&race, "{ schedules: 8 }");
+            fixed.expect(0, &format!("{what}, fixed"));
+        }
+        orders.dedup();
+        assert_eq!(orders.len(), 1, "{path}: {orders:?}");
+    }
+}
+
+/// Work of the service itself goes on during a race. It neither stops the race from being found nor
+/// makes the correct version fail or inconclusive.
+#[test]
+fn work_in_the_background_does_not_disturb_a_race() {
+    let Some(db) = Db::create() else { return };
+    for (worker, path) in [
+        ("poll", "/charge-session"),
+        ("outbox", "/charge-outbox"),
+        ("1", "/charge-outbox"),
+        ("open", "/charge-session"),
+    ] {
+        let race = Race {
+            paths: [path, path],
+            ..CHARGE
+        };
+        let project = Project::new(&db, &format!("FIXED: '0', WORKER: '{worker}'"));
+        let what = format!("worker '{worker}'");
+        let out = project.run(&race, "{ schedules: 10 }");
+        out.expect(1, &what);
+        project.configure(&format!("FIXED: '1', WORKER: '{worker}'"));
+        let fixed = project.run(&race, "{ schedules: 10 }");
+        fixed.expect(0, &format!("{what}, fixed"));
+    }
+}
+
+/// While request 2 waits for a lock inside the process, a worker is not taken for it: nothing was
+/// controlled.
+#[test]
+fn a_worker_is_not_taken_for_a_request_that_never_came() {
+    let Some(db) = Db::create() else { return };
+    let race = Race {
+        paths: ["/charge-alone", "/charge-alone"],
+        ..CHARGE
+    };
+    for worker in ["poll", "outbox", "1"] {
+        let project = Project::new(&db, &format!("FIXED: '0', WORKER: '{worker}'"));
+        let out = project.run(&race, "{ schedules: 8 }");
+        out.expect(2, worker);
+        assert_eq!(out.json["cause"], "spec", "{}", out.log);
+    }
+}
+
 #[test]
 fn a_service_that_does_not_use_the_database_url_is_refused() {
     let Some(db) = Db::create() else { return };

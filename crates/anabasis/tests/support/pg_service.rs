@@ -74,9 +74,79 @@ fn charge(tx: &mut Transaction, lock: &str) -> Answer {
     if status(tx, lock)? != "open" {
         return Ok(409);
     }
-    tx.execute("INSERT INTO charges (order_id) VALUES (1)", &[])?;
-    tx.execute("UPDATE orders SET status = 'paid' WHERE id = 1", &[])?;
+    tx.execute(INSERT_CHARGE, &[])?;
+    tx.execute(PAY, &[])?;
     Ok(201)
+}
+
+const SESSION: &str = "SELECT balance FROM accounts WHERE id = 2";
+const STATUS: &str = "SELECT status FROM orders WHERE id = 1";
+const INSERT_CHARGE: &str = "INSERT INTO charges (order_id) VALUES (1)";
+const PAY: &str = "UPDATE orders SET status = 'paid' WHERE id = 1";
+const PENDING_JOBS: &str = "SELECT id FROM jobs WHERE NOT done FOR UPDATE SKIP LOCKED";
+
+/// A charge without a transaction.
+fn charge_loose(client: &mut Client, fixed: bool) -> Answer {
+    client.query(SESSION, &[])?;
+    let status: String = client.query_one(STATUS, &[])?.get(0);
+    if status != "open" {
+        return Ok(409);
+    }
+    if fixed && client.execute(&format!("{PAY} AND status = 'open'"), &[])? == 0 {
+        return Ok(409);
+    }
+    client.execute(INSERT_CHARGE, &[])?;
+    client.execute(PAY, &[])?;
+    Ok(201)
+}
+
+/// What a service sends by itself while it starts, with the words its requests use later.
+fn boot(url: &str, what: &str) {
+    let mut client = Client::connect(url, NoTls).expect("connect at boot");
+    let mut tx = client.transaction().unwrap();
+    let statements: &[&str] = match what {
+        "check" => &[STATUS],
+        "charge" => &[STATUS, INSERT_CHARGE, PAY],
+        "everything" => &[SESSION, STATUS, INSERT_CHARGE, PAY],
+        _ => &[],
+    };
+    for sql in statements {
+        tx.execute(*sql, &[]).unwrap();
+    }
+    tx.rollback().unwrap();
+}
+
+/// Work that no request asked for, on a connection of its own. It has begun when this returns.
+fn start_worker(url: String, what: &'static str, every: Duration) {
+    let (begun, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut client = Client::connect(&url, NoTls).expect("connect the worker");
+        if what == "open" {
+            // One transaction that never ends.
+            let mut tx = client.transaction().unwrap();
+            loop {
+                tx.query("SELECT count(*) FROM jobs", &[]).unwrap();
+                let _ = begun.send(());
+                std::thread::sleep(every);
+            }
+        }
+        loop {
+            if what == "poll" {
+                client.query(STATUS, &[]).unwrap();
+            } else {
+                let mut tx = client.transaction().unwrap();
+                for job in tx.query(PENDING_JOBS, &[]).unwrap() {
+                    let id: i32 = job.get(0);
+                    tx.execute("UPDATE jobs SET done = true WHERE id = $1", &[&id])
+                        .unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            let _ = begun.send(());
+            std::thread::sleep(every);
+        }
+    });
+    wait.recv().expect("the worker works");
 }
 
 fn deposit(tx: &mut Transaction, fixed: bool) -> Answer {
@@ -183,6 +253,17 @@ fn answer(pool: &Pool, path: &str, fixed: bool) -> Answer {
     pool.with(|c| match path {
         "/health" => Ok(200),
         "/charge" | "/charge-alone" => in_transaction(c, ReadCommitted, |tx| charge(tx, lock)),
+        // It looks up who asks before it opens the transaction.
+        "/charge-session" => {
+            c.query(SESSION, &[])?;
+            in_transaction(c, ReadCommitted, |tx| charge(tx, lock))
+        }
+        "/charge-outbox" => in_transaction(c, ReadCommitted, |tx| {
+            let answer = charge(tx, lock)?;
+            tx.execute("INSERT INTO jobs DEFAULT VALUES", &[])?;
+            Ok(answer)
+        }),
+        "/charge-loose" => charge_loose(c, fixed),
         "/charge-impatient" => in_transaction(c, ReadCommitted, |tx| {
             tx.batch_execute("SET LOCAL lock_timeout = '1ms'")?;
             charge(tx, lock)
@@ -264,18 +345,16 @@ pub fn run() {
         stream.read_exact(&mut answer).unwrap();
         assert_eq!(&answer, b"S", "the server does not offer TLS");
     }
-    if var("WORKER") == "1" {
-        let url = var("DATABASE_URL");
-        std::thread::spawn(move || {
-            let mut client = Client::connect(&url, NoTls).expect("connect the worker");
-            loop {
-                let sql = "SELECT id FROM jobs WHERE NOT done FOR UPDATE SKIP LOCKED";
-                let mut tx = client.transaction().unwrap();
-                tx.query(sql, &[]).unwrap();
-                tx.commit().unwrap();
-                std::thread::sleep(Duration::from_millis(3));
-            }
-        });
+    if !var("BOOT").is_empty() {
+        boot(&pool.url, &var("BOOT"));
+    }
+    let every = |ms| Duration::from_millis(ms);
+    match var("WORKER").as_str() {
+        "1" => start_worker(pool.url.clone(), "outbox", every(3)),
+        "outbox" => start_worker(pool.url.clone(), "outbox", every(100)),
+        "poll" => start_worker(pool.url.clone(), "poll", every(100)),
+        "open" => start_worker(pool.url.clone(), "open", every(100)),
+        _ => {}
     }
     let port: u16 = var("PORT").parse().expect("PORT");
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
