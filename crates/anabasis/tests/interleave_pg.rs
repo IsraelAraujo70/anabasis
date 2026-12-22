@@ -505,7 +505,7 @@ fn a_worker_of_the_service_does_not_take_part() {
 #[test]
 fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
     let Some(db) = Db::create() else { return };
-    for path in ["/charge-session", "/charge-loose"] {
+    for path in ["/charge-session", "/charge-loose", "/charge-audited"] {
         let race = Race {
             paths: [path, path],
             ..CHARGE
@@ -520,14 +520,17 @@ fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
             let order = out.order();
             let again = project.run(&race, &format!("{{ order: {order} }}"));
             again.expect(1, &format!("{what}, repeated"));
-            orders.push(order);
+            // What runs on a second connection may come before or after.
+            if path != "/charge-audited" {
+                orders.push(order);
+            }
 
             project.configure(&format!("FIXED: '1', BOOT: '{boot}'"));
             let fixed = project.run(&race, "{ schedules: 8 }");
             fixed.expect(0, &format!("{what}, fixed"));
         }
         orders.dedup();
-        assert_eq!(orders.len(), 1, "{path}: {orders:?}");
+        assert!(orders.len() <= 1, "{path}: {orders:?}");
     }
 }
 
@@ -538,6 +541,8 @@ fn work_in_the_background_does_not_disturb_a_race() {
     let Some(db) = Db::create() else { return };
     for (worker, path) in [
         ("poll", "/charge-session"),
+        ("poll", "/charge"),
+        ("poll", "/charge-loose"),
         ("outbox", "/charge-outbox"),
         ("1", "/charge-outbox"),
         ("open", "/charge-session"),
@@ -560,6 +565,43 @@ fn work_in_the_background_does_not_disturb_a_race() {
         });
         assert_eq!(switches[0], switches[1], "{what}");
     }
+}
+
+/// A cron that takes a connection of the requests and sends their words cannot always be told from
+/// them, so it may add to the order. It never hides the race nor stops the correct version.
+#[test]
+fn a_cron_on_the_pool_of_the_requests_does_not_stop_the_search() {
+    let Some(db) = Db::create() else { return };
+    for path in ["/charge", "/charge-session", "/charge-slow"] {
+        let race = Race {
+            paths: [path, path],
+            ..CHARGE
+        };
+        let project = Project::new(&db, "FIXED: '0', WORKER: 'pool'");
+        project.run(&race, "{ schedules: 10 }").expect(1, path);
+        project.configure("FIXED: '1', WORKER: 'pool'");
+        for _ in 0..3 {
+            let fixed = project.run(&race, "{ schedules: 6 }");
+            fixed.expect(0, &format!("{path}, fixed"));
+        }
+    }
+}
+
+/// Request 2 waits for the row of request 1 while the worker marks a job for the first time, which
+/// is held as of request 2. The burst goes on.
+#[test]
+fn a_worker_that_is_held_next_to_a_blocked_request_does_not_stop_the_burst() {
+    let Some(db) = Db::create() else { return };
+    let race = Race {
+        paths: ["/charge-outbox", "/charge-outbox"],
+        ..CHARGE
+    };
+    let project = Project::new(&db, "FIXED: '1', WORKER: '1'");
+    db.client()
+        .batch_execute("INSERT INTO jobs DEFAULT VALUES")
+        .unwrap();
+    let out = project.run(&race, "{ order: [1, 2, 2, 1, 2, 1, 1, 2] }");
+    out.expect(0, "blocked, with a worker");
 }
 
 /// While request 2 waits for a lock inside the process or for the only connection, a worker is not taken for it: nothing was

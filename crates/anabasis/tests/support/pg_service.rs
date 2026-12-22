@@ -263,6 +263,29 @@ fn answer(pool: &Pool, path: &str, fixed: bool) -> Answer {
             tx.execute("INSERT INTO jobs DEFAULT VALUES", &[])?;
             Ok(answer)
         }),
+        // It writes who asked on another connection, and does not wait for it.
+        "/charge-audited" => std::thread::scope(|scope| {
+            scope.spawn(|| {
+                pool.with(|c| {
+                    c.execute(
+                        "INSERT INTO accounts VALUES (3, 0) ON CONFLICT DO NOTHING",
+                        &[],
+                    )
+                })
+            });
+            in_transaction(c, ReadCommitted, |tx| charge(tx, lock))
+        }),
+        // It computes something before each command.
+        "/charge-slow" => {
+            let think = || std::thread::sleep(Duration::from_millis(50));
+            think();
+            c.query(SESSION, &[])?;
+            think();
+            in_transaction(c, ReadCommitted, |tx| {
+                think();
+                charge(tx, lock)
+            })
+        }
         "/charge-loose" => charge_loose(c, fixed),
         "/charge-impatient" => in_transaction(c, ReadCommitted, |tx| {
             tx.batch_execute("SET LOCAL lock_timeout = '1ms'")?;
@@ -379,6 +402,17 @@ pub fn run() {
     match var("WORKER").as_str() {
         "1" => start_worker(pool.url.clone(), "outbox", every(3)),
         "outbox" => start_worker(pool.url.clone(), "outbox", every(100)),
+        // It takes a connection of the requests each time.
+        "pool" => {
+            let pool = Arc::clone(&pool);
+            pool.with(|c| c.query(STATUS, &[]).map(drop)).unwrap();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(every(100));
+                    let _ = pool.with(|c| c.query(STATUS, &[]).map(drop));
+                }
+            });
+        }
         "poll" => start_worker(pool.url.clone(), "poll", every(100)),
         "open" => start_worker(pool.url.clone(), "open", every(100)),
         _ => {}

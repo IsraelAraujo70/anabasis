@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::cause::Cause;
 use crate::redact;
 
-use super::proxy::{BurstState, PgProxy, Phase, SILENCE_AFTER_MOVE, Shared, State, Whose};
+use super::proxy::{
+    BurstState, Conn, PgProxy, Phase, SILENCE, SILENCE_AFTER_MOVE, Shared, State, Whose,
+};
 use super::schedule::{Choice, Chooser, Plan, Standing};
 
 /// Silence that ends a step once the request is back: a request may use two connections at once.
@@ -252,7 +254,7 @@ impl Driver<'_> {
                 state.last_activity = Some(Instant::now());
                 if let Some(burst) = &mut state.burst {
                     burst.launched[k - 1] = true;
-                    burst.run(k, None, true);
+                    burst.run(k, None, None);
                 }
             }
             self.launched_at[k - 1] = Some(Instant::now());
@@ -281,8 +283,10 @@ impl Driver<'_> {
                     // The command may just have turned out to be of a worker.
                     if self.release(k, Phase::Parked) {
                         self.order.push(k);
+                        self.wait_quiet(k, SETTLE)?;
+                    } else {
+                        self.chooser.take_back();
                     }
-                    self.wait_quiet(k, SETTLE)?;
                 }
                 Choice::Missing(k) => {
                     let since = *missing_since.get_or_insert_with(Instant::now);
@@ -365,15 +369,22 @@ impl Driver<'_> {
         if state.burst.as_ref().is_none_or(|b| b.running == Some(k)) {
             return;
         }
-        let mut silent_since = Instant::now();
-        while silent_since.elapsed() < SILENCE_AFTER_MOVE {
-            let conns = state.conns.values();
-            let of_k = conns.filter(|c| c.owner == Some(k) && c.phase != Phase::Idle);
-            let (parked, moving): (Vec<_>, Vec<_>) = of_k.partition(|c| c.phase == Phase::Parked);
-            if parked.len() != 1 || parked[0].whose != Whose::Presumed {
+        let started = Instant::now();
+        let mut silent_since = started;
+        while silent_since.elapsed() < SILENCE_AFTER_MOVE && started.elapsed() < SILENCE {
+            let of_k = || {
+                let conns = state.conns.values();
+                conns.filter(|c| c.owner == Some(k) && c.phase != Phase::Idle)
+            };
+            let opening = |c: &Conn| matches!(c.phase, Phase::Startup | Phase::Running);
+            let mut waiting = of_k().filter(|c| !opening(c));
+            let first = waiting.next();
+            let presumed =
+                first.is_some_and(|c| c.phase == Phase::Parked && c.whose == Whose::Presumed);
+            if !presumed || waiting.next().is_some() {
                 return;
             }
-            if !moving.is_empty() {
+            if of_k().any(opening) {
                 silent_since = Instant::now();
             }
             state = self.shared.wait(state, Duration::from_millis(1));
@@ -396,12 +407,9 @@ impl Driver<'_> {
         conn.phase = Phase::Running;
         conn.running_since = Instant::now();
         conn.hold_answer = false;
-        // With another one waiting, what the request does next does not tell which was its own.
-        let mut conns = state.conns.values();
-        let alone =
-            !conns.any(|c| c.owner == Some(k) && c.phase == Phase::Parked && c.arrival != arrival);
+        let arrival = (from == Phase::Parked && presumed.is_some()).then_some(arrival);
         if let Some(burst) = &mut state.burst {
-            burst.run(k, presumed, alone);
+            burst.run(k, arrival, presumed);
         }
         state.last_activity = Some(Instant::now());
         drop(state);
@@ -450,6 +458,9 @@ impl Driver<'_> {
             let quiet = state.last_activity.map_or(Duration::MAX, |t| t.elapsed());
             let back = is_back(&state, k);
             let connecting = state.conns.values().any(|c| c.phase == Phase::Startup);
+            // A command that waits to know whether it is of this request, which is never for long.
+            let doubt = |c: &Conn| c.phase == Phase::Doubt && c.owner == Some(k);
+            let connecting = connecting || !back && state.conns.values().any(doubt);
             let enough = match (connecting, back) {
                 (true, _) => ALONE_SETTLE,
                 (false, true) => LINGER,

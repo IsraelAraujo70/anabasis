@@ -117,6 +117,11 @@ impl Chooser {
         Choice::Release(k)
     }
 
+    /// The command of the last choice was not there any more.
+    pub(super) fn take_back(&mut self) {
+        self.released -= 1;
+    }
+
     /// Entries of a followed order that were never used.
     pub(super) fn left_over(&self) -> usize {
         match &self.plan {
