@@ -97,10 +97,14 @@ impl InterleaveTotals {
 
     pub(super) fn add(&mut self, summary: &InterleaveSummary) {
         self.schedules += summary.schedules;
-        for reach in &summary.reach {
-            self.switches_tried += reach.switches_tried;
-            self.switches_total += reach.switches_total;
-            self.total_at_least |= reach.total_at_least;
+        // A run whose order was not controlled stopped at its first schedule: more `--interleave`
+        // would not change it, and the line below already says why.
+        if summary.uncontrolled().is_none() {
+            for reach in &summary.reach {
+                self.switches_tried += reach.switches_tried;
+                self.switches_total += reach.switches_total;
+                self.total_at_least |= reach.total_at_least;
+            }
         }
         match summary.uncontrolled() {
             None => self.controlled += 1,

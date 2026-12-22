@@ -227,6 +227,20 @@ fn explore_report_json_markdown_and_exit_codes() {
     let mut totals = InterleaveTotals::default();
     totals.add(&reach(5, 54, false));
     totals.add(&reach(3, 10, true));
+    // A run whose order was not controlled stopped at its first schedule: it adds no reach, and
+    // no advice to raise `--interleave`.
+    let mut stopped = reach(0, 0, true);
+    stopped.bursts = vec![
+        serde_json::from_value(serde_json::json!({
+            "step": "both", "order": [1], "connections": 1, "together": 1, "lock_waits": 0,
+            "uncontrolled": "only 1 connection reached the database"
+        }))
+        .unwrap(),
+    ];
+    let mut only_stopped = InterleaveTotals::default();
+    only_stopped.add(&stopped);
+    assert_eq!(only_stopped.schedules, 6);
+    assert!(only_stopped.complete(), "{only_stopped:?}");
     assert_eq!((totals.switches_tried, totals.switches_total), (8, 64));
     assert!(totals.total_at_least && !totals.complete());
     let mut interleaved = pass_report.clone();

@@ -178,6 +178,40 @@ impl InterleaveSummary {
         bursts.find_map(|b| Some((b.step.as_str(), b.report.uncontrolled.as_deref()?)))
     }
 
+    /// The interruptions that an `order` asks for and that did not happen, with nothing that waited
+    /// for a lock to explain it. An `order` interrupts a request when it moves to another one and
+    /// asks for the first again later; if the request was already answered at that point there was
+    /// nothing to interrupt, the requests ran one after the other, and a pass says little. Commands
+    /// left over at the end of a stretch of the order are not that.
+    pub(crate) fn unfollowed(&self, spec: &ReproductionSpec) -> Option<String> {
+        let notes: Vec<String> = self
+            .bursts
+            .iter()
+            .filter(|b| b.report.lock_waits == 0)
+            .filter_map(|b| {
+                let (_, interleave) = steps(spec).find(|(s, _)| s.name == b.step)?;
+                let asked = interleave.order.as_deref()?;
+                let missed = missed_interruptions(asked, &b.report.before_answer);
+                let clauses: Vec<String> = missed
+                    .into_iter()
+                    .map(|(k, after, answered)| {
+                        format!(
+                            "the order interrupts request {k} after its command {after}, but it was answered after {answered}"
+                        )
+                    })
+                    .collect();
+                (!clauses.is_empty()).then(|| {
+                    format!(
+                        "'{}': {}, so the requests may have run one after the other and this pass may have tested nothing; search again with schedules and write down the new order",
+                        b.step,
+                        clauses.join("; ")
+                    )
+                })
+            })
+            .collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
     /// The cause of a run that is inconclusive because of [`Self::uncontrolled`].
     pub(crate) fn cause(&self) -> Option<Cause> {
         self.bursts.iter().find_map(|b| b.report.cause)
@@ -210,6 +244,28 @@ impl InterleaveSummary {
     fn orders(&self) -> Vec<Vec<usize>> {
         self.bursts.iter().map(|b| b.report.order.clone()).collect()
     }
+}
+
+/// For each request that `order` interrupts (moves to another one and asks for it again later),
+/// the first such point at which it was already answered: the request, the commands asked for up to
+/// there, and how many it was answered after. `before_answer` has one entry per request, or none.
+fn missed_interruptions(order: &[usize], before_answer: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut asked: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut missed: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, k) in order.iter().enumerate() {
+        let count = asked.entry(*k).or_default();
+        *count += 1;
+        let leaves = order.get(i + 1).is_some_and(|next| next != k);
+        if leaves
+            && order[i + 1..].contains(k)
+            && let Some(answered) = before_answer.get(k - 1)
+            && answered <= count
+            && !missed.iter().any(|(m, ..)| m == k)
+        {
+            missed.push((*k, *count, *answered));
+        }
+    }
+    missed
 }
 
 /// The steps with `interleave:`.
@@ -273,7 +329,9 @@ pub(crate) fn search(
     let mut spec = spec.clone();
     let mut done = 0;
     let mut seen: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
-    let mut last: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // The order of the last run of each step, and how many commands of each request went before it
+    // was answered.
+    let mut last: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     let mut inconclusive: Option<RunResult> = None;
     let mut latest: Option<RunResult> = None;
     let mut phases = PhaseTimings::default();
@@ -285,7 +343,8 @@ pub(crate) fn search(
                 && let Some(interleave) = &mut s.interleave
                 && let Some((schedules, planner)) = searches.get_mut(&s.name)
                 && done < *schedules
-                && let Some(plan) = planner.next(last.get(&s.name).map_or(&[], Vec::as_slice))
+                && let (order, answered) = last.get(&s.name).cloned().unwrap_or_default()
+                && let Some(plan) = planner.next(&order, &answered)
             {
                 interleave.plan = Some(plan);
                 something_new = true;
@@ -309,7 +368,11 @@ pub(crate) fn search(
         if let Some(summary) = &mut result.interleave {
             seen.insert(summary.orders());
             for burst in &summary.bursts {
-                last.insert(burst.step.clone(), burst.report.order.clone());
+                let report = &burst.report;
+                last.insert(
+                    burst.step.clone(),
+                    (report.order.clone(), report.before_answer.clone()),
+                );
             }
             summary.schedules = done;
             summary.orders = seen.len();
@@ -505,6 +568,21 @@ mod tests {
         }
     }
 
+    fn burst_report(order: Vec<usize>, before_answer: Vec<usize>) -> BurstReport {
+        BurstReport {
+            order,
+            before_answer,
+            connections: 2,
+            together: 2,
+            lock_waits: 0,
+            unmatched: 0,
+            background: Vec::new(),
+            uncontrolled: None,
+            cause: None,
+            disturbed: false,
+        }
+    }
+
     fn result(outcome: Outcome, bursts: Vec<StepBurst>) -> RunResult {
         RunResult {
             spec_id: "reach".into(),
@@ -536,25 +614,32 @@ mod tests {
         commands: &[(&str, &[usize])],
         fails_at: Option<usize>,
     ) -> RunResult {
+        searched_after(spec, commands, &[], fails_at)
+    }
+
+    /// The same, when the requests of a step were answered after `answered` of their commands.
+    fn searched_after(
+        spec: &ReproductionSpec,
+        commands: &[(&str, &[usize])],
+        answered: &[(&str, &[usize])],
+        fails_at: Option<usize>,
+    ) -> RunResult {
         let mut runs = 0;
         search(spec, |spec| {
             runs += 1;
             let bursts = super::steps(spec)
                 .map(|(step, interleave)| {
                     let commands = commands.iter().find(|(name, _)| *name == step.name);
+                    let order = released(interleave.plan(), commands.expect("step").1);
+                    let before_answer = match answered.iter().find(|(name, _)| *name == step.name) {
+                        Some((_, n)) => n.to_vec(),
+                        None => (1..=step.requests.len())
+                            .map(|k| order.iter().filter(|o| **o == k).count())
+                            .collect(),
+                    };
                     StepBurst {
                         step: step.name.clone(),
-                        report: BurstReport {
-                            order: released(interleave.plan(), commands.expect("step").1),
-                            connections: 2,
-                            together: 2,
-                            lock_waits: 0,
-                            unmatched: 0,
-                            background: Vec::new(),
-                            uncontrolled: None,
-                            cause: None,
-                            disturbed: false,
-                        },
+                        report: burst_report(order, before_answer),
                     }
                 })
                 .collect();
@@ -657,6 +742,115 @@ mod tests {
         let warning = out.warning.expect("warning");
         assert!(warning.contains("'long': only 5 of 19"), "{warning}");
         assert!(!warning.contains("short"), "{warning}");
+    }
+
+    #[test]
+    fn commands_sent_after_the_answer_are_not_single_switches() {
+        let spec = spec(&[("both", &["/a", "/a"], 6)]);
+        // 55 commands in the burst, 32 of them before the answer.
+        let commands: &[(&str, &[usize])] = &[("both", &[55, 55])];
+        let out = searched_after(&spec, commands, &[("both", &[32, 32])], None);
+        assert_eq!(reach(&out), [("both".to_string(), 5, 31, false)]);
+        let warning = out.warning.expect("warning");
+        assert!(
+            warning.contains("only 5 of 31 single switches"),
+            "{warning}"
+        );
+        // The ones after the answer are tried as well, so covering all takes all of them.
+        assert!(
+            warning.contains("raise schedules to 55 or more"),
+            "{warning}"
+        );
+        assert!(!warning.contains("54"), "{warning}");
+
+        // The budget that covers what is before the answer has nothing to say.
+        let spec = spec_with_budget(4);
+        let commands: &[(&str, &[usize])] = &[("both", &[10, 10])];
+        let out = searched_after(&spec, commands, &[("both", &[4, 4])], None);
+        assert_eq!(reach(&out), [("both".to_string(), 3, 3, false)]);
+        assert_eq!(out.warning, None);
+    }
+
+    fn spec_with_budget(schedules: usize) -> ReproductionSpec {
+        spec(&[("both", &["/a", "/a"], schedules)])
+    }
+
+    /// A spec whose only step repeats `order`.
+    fn spec_with_order(order: &[usize]) -> ReproductionSpec {
+        let order: Vec<String> = order.iter().map(usize::to_string).collect();
+        let yaml = format!(
+            "id: reach\ntitle: Reach\nsource: unit test\nsteps:\n  - type: http_concurrent\n    name: both\n    interleave: {{ order: [{}] }}\n    requests:\n      - {{ service: api, method: POST, path: /a }}\n      - {{ service: api, method: POST, path: /a }}\n    expect:\n      status: {{ one_of: [201] }}\n",
+            order.join(", ")
+        );
+        ReproductionSpec::parse_str(&yaml).expect("spec")
+    }
+
+    /// `1` repeated `a` times, then `2` `b` times, and so on: `[(1, 28), (2, 60), (1, 20)]`.
+    fn stretches(stretches: &[(usize, usize)]) -> Vec<usize> {
+        let stretch = |(k, n): &(usize, usize)| vec![*k; *n];
+        stretches.iter().flat_map(stretch).collect()
+    }
+
+    fn unfollowed(
+        asked: &[usize],
+        got: &[usize],
+        answered: &[usize],
+        locks: usize,
+    ) -> Option<String> {
+        let spec = spec_with_order(asked);
+        let report = BurstReport {
+            lock_waits: locks,
+            unmatched: asked.len() - got.len(),
+            ..burst_report(got.to_vec(), answered.to_vec())
+        };
+        let burst = StepBurst {
+            step: "both".to_string(),
+            report,
+        };
+        InterleaveSummary::of(vec![burst])
+            .expect("summary")
+            .unfollowed(&spec)
+    }
+
+    #[test]
+    fn left_over_commands_at_the_end_of_a_stretch_are_no_warning() {
+        // Asked for 1 x28, 2 x60, 1 x20; it went 1 x28, 2 x32, 1 x6: request 1 was interrupted
+        // where the order asked, and request 2 only had 32 commands.
+        let asked = stretches(&[(1, 28), (2, 60), (1, 20)]);
+        let got = stretches(&[(1, 28), (2, 32), (1, 6)]);
+        assert_eq!(asked.len() - got.len(), 42);
+        assert_eq!(unfollowed(&asked, &got, &[34, 32], 0), None);
+    }
+
+    #[test]
+    fn an_interruption_of_a_request_that_was_already_answered_is_a_warning() {
+        // 1 x51, 2 x40, 1 x10: request 1 was answered after 32 commands, so it was not interrupted.
+        let asked = stretches(&[(1, 51), (2, 40), (1, 10)]);
+        let got = stretches(&[(1, 32), (2, 30)]);
+        let note = unfollowed(&asked, &got, &[32, 30], 0).expect("warning");
+        assert_eq!(
+            note,
+            "'both': the order interrupts request 1 after its command 51, but it was answered after 32, so the requests may have run one after the other and this pass may have tested nothing; search again with schedules and write down the new order"
+        );
+        // A command that waited for a lock explains why the order was not followed.
+        assert_eq!(unfollowed(&asked, &got, &[32, 30], 1), None);
+        // An order that goes back and forth: the first interruption of a request that did not
+        // happen is named, not the ones before it that did (request 1 was answered after 5).
+        let asked = stretches(&[(1, 3), (2, 3), (1, 3), (2, 3), (1, 3)]);
+        let got = stretches(&[(1, 3), (2, 3), (1, 2)]);
+        let note = unfollowed(&asked, &got, &[5, 6], 0).expect("warning");
+        assert!(
+            note.contains("interrupts request 1 after its command 6, but it was answered after 5"),
+            "{note}"
+        );
+        assert!(!note.contains("request 2"), "{note}");
+        // Nothing to know when the answers were not seen, or when no request comes back.
+        assert_eq!(unfollowed(&asked, &got, &[], 0), None);
+        let once = stretches(&[(1, 10), (2, 10)]);
+        assert_eq!(
+            unfollowed(&once, &stretches(&[(1, 4), (2, 4)]), &[4, 4], 0),
+            None
+        );
     }
 
     #[test]

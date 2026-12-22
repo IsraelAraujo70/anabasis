@@ -806,6 +806,15 @@ tried all of them says so, in the `summary` and in the `warning` of the result
 'charge-twice': only 5 of 54 single switches were tried, so a race at a command that was never switched was not looked for; raise schedules to 55 or more to try them all, or change seed to try others
 ```
 
+Only the switches before a request is answered count, in the tried and in the
+total. A service may go on with the database after it answered (an audit trail,
+the end of a transaction it left open): those commands are in `order`, and a
+switch there hands over to the other request only because this one is already
+done, so a request that answered after 32 of 55 commands has 31 single switches,
+not 54. They are still tried, in the same place of the search, and covering all
+of them takes `schedules` for all 54. `before_answer` in the burst has, for each
+request, how many of its commands went before the answer.
+
 When some request has not yet run first, the total is not known: the note says
 `only 5 of at least 20 single switches` and asks for more `schedules`, with no
 number to reach. With every single switch tried there is no note. A failure has
@@ -817,7 +826,22 @@ connection of its own), the request that holds it goes on. `lock_waits` counts
 those commands. This is why an `order` recorded with a bug still runs once the bug
 is fixed: the database refuses the order, and the run goes on with what is
 possible. Entries for a request that was already answered are skipped, and
-`unmatched` counts the commands that did not match.
+`unmatched` counts the commands that did not match. Commands left over at the end
+of a stretch of the `order` are normal. What matters is whether each interruption
+it asks for happened: an `order` interrupts a request when it moves to another one
+and asks for the first again later (`1, 1, 1, 2, 2, 1`). If that request was
+already answered at that point, there was nothing to interrupt, and the requests
+ran one after the other. A run like that which passes, with no command that waited
+for a lock (`lock_waits` is `0`) to explain it, has a `warning` that names the
+request, the command after which the interruption was asked and the one it was
+answered after (`before_answer`):
+
+```text
+'charge-twice': the order interrupts request 1 after its command 51, but it was answered after 32, so the requests may have run one after the other and this pass may have tested nothing; search again with schedules and write down the new order
+```
+
+An `order` recorded from an old bug can stop reaching the point of the race and
+pass without testing anything. The result and the exit code do not change.
 
 **Report.** `interleave` in the result of `run` and in the line of the step in
 `steps.jsonl`:
@@ -828,6 +852,7 @@ possible. Entries for a request that was already answered are skipped, and
   "reach": [{ "step": "charge-twice", "switches_tried": 1, "switches_total": 3 }] }
 ```
 
+`before_answer` is the number of commands each request sent before it was answered.
 `reach` has one entry for each step that searches, never added across steps:
 `switches_tried` of `switches_total` single switches (see *What a green covers*).
 `total_at_least: true` appears when `switches_total` is only what is known so far.
