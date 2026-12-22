@@ -1181,30 +1181,82 @@ fn observe_burst_is_one_action_per_concurrent_request() {
     let two = "burst: [{ action: A }, { action: B, params: [1] }]";
     parse(&concurrent, &format!("{{ {two}, state: {{ x: 1 }} }}")).unwrap();
 
+    let one = "burst: [{ action: A }]";
+    parse(
+        "type: http, service: api, method: POST, path: /a",
+        &format!("{{ {one} }}"),
+    )
+    .unwrap();
+    parse(&concurrent, "{ burst: [null, { action: A }] }").unwrap();
+    parse(&concurrent, "{ burst: [null, null] }").unwrap();
+
     let refused = [
+        (&*concurrent, "state: { x: 1 }", "needs burst"),
+        (&concurrent, "action: A", "needs burst"),
+        (&concurrent, one, "needs burst"),
         (
-            &*concurrent,
+            &concurrent,
             "burst: [{ action: A }, { action: A }, { action: A }]",
-            "2 concurrent",
+            "needs burst",
+        ),
+        (
+            &concurrent,
+            "action: A, burst: [{ action: A }, { action: B }]",
+            "no observe.action",
         ),
         (
             "type: http, service: api, method: POST, path: /a",
             two,
-            "0 concurrent",
+            "has 2 entries",
         ),
         (
             &concurrent,
-            "action: A, burst: [{ action: A }]",
-            "remove observe.action",
-        ),
-        (
-            &concurrent,
-            "burst: [{ action: A, params: 1 }]",
+            "burst: [{ action: A, params: 1 }, null]",
             "an array or an object",
+        ),
+        (
+            &concurrent,
+            "burst: [{ action: A, refused: [200] }, null]",
+            "effect_optional: true",
         ),
     ];
     for (step, observe, message) in refused {
-        let err = parse(step, &format!("{{ {observe}, state: {{ x: 1 }} }}")).unwrap_err();
+        let err = parse(step, &format!("{{ {observe} }}")).unwrap_err();
         assert!(err.contains(message), "{observe}: {err}");
+    }
+    let err = parse(&concurrent, "{ state: { x: 1 } }").unwrap_err();
+    let entry = "- { action: <Action>, params: [<value>] }  # request 2: POST /a";
+    assert!(err.contains(entry) && err.contains("use null"), "{err}");
+}
+
+#[test]
+fn an_answer_says_whether_its_action_happened() {
+    let entry = |yaml: &str| serde_yaml::from_str::<BurstAction>(yaml).unwrap();
+    let plain = entry("{ action: A }");
+    let answers = |e: &BurstAction, statuses: [u16; 6]| statuses.map(|s| e.happened(s));
+    let statuses = [200, 202, 302, 409, 451, 503];
+    let (yes, no) = (Some(true), Some(false));
+    assert_eq!(answers(&plain, statuses), [yes, yes, None, no, no, None]);
+    // A refusal stays a refusal when a success may come without the effect.
+    let optional = entry("{ action: A, effect_optional: true }");
+    assert_eq!(
+        answers(&optional, statuses),
+        [None, None, None, no, no, None]
+    );
+    let declared = entry("{ action: A, refused: [409, 5xx] }");
+    assert_eq!(answers(&declared, statuses), [yes, yes, None, no, None, no]);
+}
+
+#[test]
+fn a_status_list_reads_and_writes_whole_classes() {
+    let parse = |yaml: &str| serde_yaml::from_str::<StatusExpect>(yaml);
+    let list = parse("{ one_of: [201, 4xx, 503] }").unwrap();
+    assert!([201, 400, 451, 499, 503].iter().all(|s| list.accepts(*s)));
+    assert!([200, 399, 500].iter().all(|s| !list.accepts(*s)));
+    let yaml = serde_yaml::to_string(&list).unwrap();
+    assert_eq!(yaml, "one_of:\n- 201\n- 4xx\n- 503\n");
+    assert_eq!(parse(&yaml).unwrap(), list);
+    for bad in ["{ one_of: [6xx] }", "{ one_of: [4XX] }", "{ one_of: [ok] }"] {
+        assert!(parse(bad).is_err(), "{bad}");
     }
 }

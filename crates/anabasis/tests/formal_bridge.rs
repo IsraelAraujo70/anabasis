@@ -273,6 +273,7 @@ fn check_wallet(hidden: u32, actions: &[&str], observations: &[&str]) -> FormalR
     .expect("check runs")
 }
 
+const WALLET_INIT_STATE: &str = r#"{ available: 5, status: { t1: "NONE", t2: "NONE" } }"#;
 const WALLET_INIT: &str = r#"state: { available: 5, status: { t1: "NONE", t2: "NONE" } }"#;
 
 #[test]
@@ -363,10 +364,11 @@ fn a_burst_needs_no_state_or_initial_observation() {
     assert_eq!(report.observations, 2);
     assert_eq!(report.covered_actions, ["Approve", "OpenAndDebit"]);
 
-    // Without stuttering, one of its actions has to take effect, first observation or not.
+    // An action that happened has to show, first observation or not; one that was refused does
+    // not, whatever `stutter` says.
     let mut formal = wallet_formal_spec(FormalMode::Strict);
     formal.stutter = Some(false);
-    let no_effect = project(
+    let mut no_effect = project(
         &format!("{{ {open_t1}, {WALLET_INIT} }}"),
         None,
         &BTreeMap::new(),
@@ -382,16 +384,140 @@ fn a_burst_needs_no_state_or_initial_observation() {
         None,
         None,
     );
-    for trace in [vec![no_effect.clone()], vec![init, no_effect]] {
-        let report =
-            check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap();
-        assert_eq!(report.status, FormalStatus::Mismatch);
-        assert!(
-            report.message.contains("concurrent actions of the burst"),
-            "{}",
+    for (happened, status) in [
+        (true, FormalStatus::Mismatch),
+        (false, FormalStatus::Conforms),
+    ] {
+        let entry = no_effect.burst[0].as_mut().unwrap();
+        entry.happened = Some(happened);
+        entry.answer = Some((1, if happened { 200 } else { 409 }));
+        for trace in [
+            vec![no_effect.clone()],
+            vec![init.clone(), no_effect.clone()],
+        ] {
+            let report =
+                check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace)
+                    .unwrap();
+            assert_eq!(report.status, status, "{}", report.message);
+            if happened {
+                let wrong = "request 1 answered 200, but its action OpenAndDebit(t1) did not take";
+                assert!(report.message.contains(wrong), "{}", report.message);
+            }
+        }
+    }
+}
+
+/// `WALLET_INIT`, then `OpenAndDebit(t1)` and `OpenAndDebit(t2)` at once with these answers.
+/// `None` for an answer that does not tell whether the action happened.
+fn open_both(answers: [Option<bool>; 2], hidden: &[&str], state: &str) -> FormalReport {
+    let observe = |yaml: &str| {
+        let none = (&BTreeMap::new(), &BTreeMap::new());
+        project(yaml, None, none.0, none.1, None, None)
+    };
+    let mut burst = observe(&format!(
+        "{{ burst: [{{ action: OpenAndDebit, params: [t1] }}, {{ action: OpenAndDebit, params: [t2] }}], state: {state} }}"
+    ));
+    for (i, happened) in answers.into_iter().enumerate() {
+        let entry = burst.burst[i].as_mut().unwrap();
+        entry.happened = happened;
+        entry.answer = Some((i + 1, if happened == Some(false) { 409 } else { 200 }));
+    }
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    formal.hidden = Some(hidden.len() as u32);
+    formal.hidden_actions = hidden.iter().map(|a| a.to_string()).collect();
+    let trace = [observe(WALLET_INIT), burst];
+    check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap()
+}
+
+#[test]
+fn a_burst_agrees_with_the_answer_to_each_request() {
+    let (yes, no) = (Some(true), Some(false));
+    let both = r#"{ available: 1, status: { t1: "PROCESSING", t2: "PROCESSING" } }"#;
+    let only_t1 = r#"{ available: 3, status: { t1: "PROCESSING", t2: "NONE" } }"#;
+    let none = WALLET_INIT_STATE;
+    for (answers, state) in [
+        ([yes, yes], both),
+        ([yes, no], only_t1),
+        ([no, no], none),
+        ([yes, None], both),
+        ([yes, None], only_t1),
+        ([None, None], none),
+    ] {
+        let report = open_both(answers, &[], state);
+        assert_eq!(
+            report.status,
+            FormalStatus::Conforms,
+            "{answers:?} {state}: {}",
             report.message
         );
     }
+
+    let lost = "request 2 answered 200, but its action OpenAndDebit(t2) did not take effect";
+    let kept = "request 2 answered 409, but its action OpenAndDebit(t2) took effect";
+    for (answers, state, wrong) in [
+        ([yes, yes], only_t1, vec![lost]),
+        ([yes, no], both, vec![kept]),
+        ([None, no], both, vec![kept]),
+        (
+            [no, yes],
+            only_t1,
+            vec![
+                "request 1 answered 409, but its action OpenAndDebit(t1) took effect",
+                lost,
+            ],
+        ),
+    ] {
+        let report = open_both(answers, &[], state);
+        assert_eq!(report.status, FormalStatus::Mismatch, "{answers:?} {state}");
+        let message = format!("Wrong answer: {}.", wrong.join("; "));
+        assert_eq!(report.message, message, "{answers:?} {state}");
+        let hints = report.diagnostics.unwrap().hints.join("\n");
+        assert_eq!(
+            hints.contains("effect_optional: true"),
+            wrong.contains(&lost),
+            "{hints}"
+        );
+    }
+
+    // Whatever the answers, no order of the actions explains this state.
+    let impossible = r#"{ available: 3, status: { t1: "PROCESSING", t2: "PROCESSING" } }"#;
+    let report = open_both([yes, yes], &[], impossible);
+    assert!(
+        report.message.contains("2 concurrent actions"),
+        "{}",
+        report.message
+    );
+}
+
+#[test]
+fn a_request_that_is_no_action_may_have_no_effect() {
+    let trace = |burst: &str, state: &str| {
+        let observation = format!("{{ burst: {burst}, state: {state} }}");
+        check_wallet(0, &[], &[WALLET_INIT, &observation]).status
+    };
+    let opened = r#"{ available: 3, status: { t1: "PROCESSING", t2: "NONE" } }"#;
+    let (conforms, mismatch) = (FormalStatus::Conforms, FormalStatus::Mismatch);
+    assert_eq!(trace("[null, null]", WALLET_INIT_STATE), conforms);
+    assert_eq!(trace("[null, null]", opened), mismatch);
+    let open = |tx| format!("[null, {{ action: OpenAndDebit, params: [{tx}] }}]");
+    assert_eq!(trace(&open("t1"), opened), conforms);
+    assert_eq!(trace(&open("t2"), opened), mismatch);
+}
+
+#[test]
+fn an_internal_step_may_happen_while_a_request_is_refused() {
+    // Both opens were refused, and an internal step opened `t1` before the observation.
+    let state = r#"{ available: 3, status: { t1: "PROCESSING", t2: "NONE" } }"#;
+    let no = Some(false);
+    let report = open_both([no, no], &["OpenAndDebit"], state);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+    assert_eq!(report.inferred_actions, ["OpenAndDebit"]);
+    assert!(report.covered_actions.is_empty());
+    let last = report.behavior.last().unwrap();
+    assert_eq!((last.stutter, last.observation_index), (true, Some(2)));
+    // The internal step does not stand in for the request that was answered with a success.
+    let report = open_both([Some(true), no], &["OpenAndDebit"], WALLET_INIT_STATE);
+    assert_eq!(report.status, FormalStatus::Mismatch);
 }
 
 #[test]
@@ -409,13 +535,12 @@ fn the_hint_of_a_burst_names_only_steps_outside_it() {
     assert!(hints.contains("hidden: 1"), "{hints}");
     assert_eq!(refund(1, &["Approve"]).status, FormalStatus::Conforms);
 
-    // No unobserved step explains a state that no action of the burst leads to.
-    let failed = r#"{ burst: [{ action: Refund, params: [t1] }], state: { status: { t1: "PROCESSING", "...": 0 } } }"#;
-    let hints = check_wallet(0, &[], &[WALLET_INIT, failed])
-        .diagnostics
-        .unwrap()
-        .hints;
-    assert!(hints.is_empty(), "{hints:?}");
+    // When the burst had no effect, the hint names the step that explains the state alone.
+    let opened = r#"{ burst: [{ action: Refund, params: [t1] }], state: { status: { t1: "PROCESSING", "...": 0 } } }"#;
+    let report = check_wallet(0, &[], &[WALLET_INIT, opened]);
+    assert_eq!(report.status, FormalStatus::Mismatch);
+    let hints = report.diagnostics.unwrap().hints.join("\n");
+    assert!(hints.contains("if OpenAndDebit(t1) had"), "{hints}");
 }
 
 #[test]

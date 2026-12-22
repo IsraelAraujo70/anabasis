@@ -17,9 +17,9 @@ use serde_json::{Map, Number, Value};
 
 use crate::config::FormalDefaults;
 use crate::formal::{self, FormalLoadError, FormalLoadErrorKind};
-use crate::spec::{BurstAction, FormalSpec};
+use crate::spec::{BurstAction, FormalSpec, StatusExpect, refusal_statuses};
 
-use super::action_map::ActionMap;
+use super::action_map::{ActionMap, ActionTemplate};
 use super::emit::{
     build_probe_formal_spec, build_search_roots, compile_trace_to_spec, display_path,
     write_single_output,
@@ -47,11 +47,25 @@ pub(crate) struct TraceTransition {
 }
 
 impl TraceTransition {
-    /// This transition as one entry of an `observe.burst`.
-    pub(crate) fn burst_action(&self) -> BurstAction {
+    /// This transition as one entry of an `observe.burst`, for a request with this `expect.status`.
+    ///
+    /// The model may have an action for a refusal, whose own answer is a 409. No status says that
+    /// such an action did not happen.
+    pub(crate) fn burst_action(&self, tpl: &ActionTemplate, expect: &StatusExpect) -> BurstAction {
+        let is_own_answer = |status: &u16| expect.accepts(*status);
+        let refused = if refusal_statuses(tpl.refused.as_deref())
+            .iter()
+            .any(is_own_answer)
+        {
+            Some(Vec::new())
+        } else {
+            tpl.refused.clone()
+        };
         BurstAction {
             action: self.action.clone(),
             params: (!self.params.is_empty()).then(|| Value::Array(self.params.clone())),
+            effect_optional: tpl.effect_optional,
+            refused,
         }
     }
 }

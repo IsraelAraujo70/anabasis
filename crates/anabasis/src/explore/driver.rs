@@ -20,6 +20,7 @@ use crate::synthesize::{
     state_to_json_map, transition_from_action,
 };
 
+use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position};
 use super::strategy::{
     WorkerExplorerState, execute_commuting_sequence, find_action_successor, generate_guided_trace,
 };
@@ -116,6 +117,12 @@ pub(crate) enum CandidateEvent {
         transitions: Vec<TraceTransition>,
         commuting: bool,
     },
+    /// A call the model does not allow in this state. `transition` leads to the same state.
+    Forbidden {
+        act_idx: usize,
+        transition: TraceTransition,
+        reason: String,
+    },
 }
 
 impl CandidateEvent {
@@ -132,6 +139,7 @@ impl CandidateEvent {
                 act_indices: act_indices.clone(),
                 commuting: *commuting,
             },
+            CandidateEvent::Forbidden { act_idx, .. } => EventPlan::Forbidden { act_idx: *act_idx },
         }
     }
 
@@ -142,6 +150,9 @@ impl CandidateEvent {
                 let mut names: Vec<&str> = transitions.iter().map(|t| t.action.as_str()).collect();
                 names.sort_unstable();
                 format!("concurrent({})", names.join("+"))
+            }
+            CandidateEvent::Forbidden { transition, .. } => {
+                format!("forbidden({})", transition.action)
             }
         }
     }
@@ -155,6 +166,9 @@ pub(super) enum EventPlan {
     ConcurrentBurst {
         act_indices: Vec<usize>,
         commuting: bool,
+    },
+    Forbidden {
+        act_idx: usize,
     },
 }
 
@@ -186,9 +200,15 @@ impl CandidateTrace {
                         names.push(tr.action.clone());
                     }
                 }
+                CandidateEvent::Forbidden { .. } => {}
             }
         }
         names
+    }
+
+    pub(super) fn forbidden_calls(&self) -> usize {
+        let is_forbidden = |ev: &&CandidateEvent| matches!(ev, CandidateEvent::Forbidden { .. });
+        self.events.iter().filter(is_forbidden).count()
     }
 }
 
@@ -233,6 +253,7 @@ impl ModelDriver {
         let mapped_actions: BTreeSet<String> = action_map.actions.keys().cloned().collect();
         let http_groupable_actions = detect_http_groupable_actions(action_map);
         let same_action_groups = action_map.concurrency.same_action_groups.clone();
+        let templates = action_map.actions.clone();
 
         let (init_tx, init_rx) = mpsc::channel::<Result<ModelInitInfo>>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<ModelCmd>();
@@ -249,6 +270,7 @@ impl ModelDriver {
                         mapped_actions,
                         http_groupable_actions,
                         same_action_groups,
+                        templates,
                         seed,
                         init_tx,
                         cmd_rx,
@@ -330,6 +352,7 @@ fn run_model_worker(
     mapped_actions: BTreeSet<String>,
     http_groupable_actions: BTreeSet<String>,
     same_action_groups: Vec<String>,
+    templates: BTreeMap<String, ActionTemplate>,
     seed: u64,
     init_tx: mpsc::Sender<Result<ModelInitInfo>>,
     cmd_rx: mpsc::Receiver<ModelCmd>,
@@ -437,12 +460,15 @@ fn run_model_worker(
         return;
     }
 
+    let forbidden = ForbiddenCalls::new(model, &ck, &loaded.spec_path, templates);
     let mut state = WorkerExplorerState {
         rng: SplitMix64::new(seed),
         global_visited_states: HashSet::new(),
         global_action_hits: BTreeMap::new(),
         global_label_hits: BTreeMap::new(),
         init_hits: vec![0usize; init_states.len()],
+        forbidden_rng: SplitMix64::new(!seed),
+        forbidden_hits: ForbiddenHits::default(),
     };
 
     while let Ok(cmd) = cmd_rx.recv() {
@@ -463,6 +489,7 @@ fn run_model_worker(
                     &mapped_actions,
                     &http_groupable_actions,
                     &same_action_groups,
+                    &forbidden,
                     max_depth,
                     concurrency,
                     &confirmed_covered,
@@ -482,6 +509,7 @@ fn run_model_worker(
                     loaded.cfg_path.as_deref(),
                     &init_states,
                     respect_constraints,
+                    &forbidden,
                     init_index,
                     &plan,
                 );
@@ -499,6 +527,7 @@ fn reground_plan(
     cfg_path: Option<&Path>,
     init_states: &[(StateRef, u64)],
     respect_constraints: bool,
+    forbidden: &ForbiddenCalls<'_>,
     init_index: usize,
     plan: &[EventPlan],
 ) -> Result<Option<CandidateTrace>> {
@@ -511,6 +540,7 @@ fn reground_plan(
     let mut cur_json = initial_state.clone();
     let mut visited_state_hashes = vec![init_hash];
     let mut events = Vec::with_capacity(plan.len());
+    let mut saved = BTreeSet::new();
 
     for (pos, step_plan) in plan.iter().enumerate() {
         match step_plan {
@@ -530,12 +560,24 @@ fn reground_plan(
                 let tr =
                     transition_from_action(&model.actions[*act_idx], cur_json, next_json.clone());
                 visited_state_hashes.push(next_hash);
+                forbidden.record_saved(&tr, &mut saved)?;
                 events.push(CandidateEvent::Sequential {
                     act_idx: *act_idx,
                     transition: tr,
                 });
                 cur_state = next_state;
                 cur_json = next_json;
+            }
+            EventPlan::Forbidden { act_idx } => {
+                let at = Position {
+                    state: &cur_state,
+                    json: &cur_json,
+                    saved: &saved,
+                };
+                let Some(event) = forbidden.reground(&at, *act_idx)? else {
+                    return Ok(None);
+                };
+                events.push(event);
             }
             EventPlan::ConcurrentBurst { act_indices, .. } => {
                 if act_indices.len() < 2 {

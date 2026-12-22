@@ -1,8 +1,5 @@
 //! Planted-bug corpus: a small wallet service with bugs that can be switched on, and what each
 //! `anabasis` command has to say about each of them, with the default configuration.
-//!
-//! A row marked `gap` pins today's wrong answer: the command does not see the bug. Closing the
-//! gap changes the row's expectation and removes the mark.
 
 mod support;
 
@@ -19,6 +16,8 @@ enum Cmd {
     Run(&'static str),
     /// `anabasis explore` on the wallet model, with a fixed seed.
     Explore,
+    /// The same, with an action map that declares every action idempotent.
+    ExploreIdempotent,
 }
 
 struct Row {
@@ -27,7 +26,6 @@ struct Row {
     exit: i32,
     /// `run`: the status in `formal.json`. `explore`: the number of bugs found.
     expect: &'static str,
-    gap: Option<&'static str>,
 }
 
 const fn row(bug: WalletMode, cmd: Cmd, exit: i32, expect: &'static str) -> Row {
@@ -36,12 +34,14 @@ const fn row(bug: WalletMode, cmd: Cmd, exit: i32, expect: &'static str) -> Row 
         cmd,
         exit,
         expect,
-        gap: None,
     }
 }
 
-use Cmd::{Explore, Run};
-use WalletMode::{AcksWithoutEffect, Clean, DoubleDebitRace, LostUpdate, RefundWithoutApproval};
+use Cmd::{Explore, ExploreIdempotent, Run};
+use WalletMode::{
+    AcksWithoutEffect, ApproveRevivesFailed, Clean, DoubleDebitRace, IdempotentReplay, LostUpdate,
+    RefundCrashes, RefundWithoutApproval, RefusedOpenTakesEffect, RefusedRefundTakesEffect,
+};
 
 const CORPUS: &[Row] = &[
     // The clean service raises no alarm.
@@ -49,7 +49,11 @@ const CORPUS: &[Row] = &[
     row(Clean, Run("refund-before-approval"), 0, "conforms"),
     row(Clean, Run("concurrent-open-two"), 0, "conforms"),
     row(Clean, Run("concurrent-open-same"), 0, "conforms"),
+    row(Clean, Run("concurrent-open-two-refusable"), 0, "conforms"),
+    row(Clean, Run("refund-before-approval-tied"), 0, "conforms"),
     row(Clean, Explore, 0, "0"),
+    row(Clean, ExploreIdempotent, 0, "0"),
+    row(IdempotentReplay, ExploreIdempotent, 0, "0"),
     // Each bug is found by the spec that exercises it.
     row(
         RefundWithoutApproval,
@@ -65,23 +69,38 @@ const CORPUS: &[Row] = &[
     ),
     row(LostUpdate, Run("concurrent-open-two"), 1, "mismatch"),
     row(DoubleDebitRace, Run("concurrent-open-same"), 1, "mismatch"),
-    // Known gaps.
-    Row {
-        gap: Some(
-            "explore only sends requests the model enables, so it never asks for a refund before the approval; should exit 1",
-        ),
-        ..row(RefundWithoutApproval, Explore, 0, "0")
-    },
-    Row {
-        gap: Some(
-            "responses are not tied to actions, so a 200 without its effect passes; should exit 1",
-        ),
-        ..row(AcksWithoutEffect, Run("concurrent-open-two"), 0, "conforms")
-    },
+    // An answer that does not agree with what happened.
+    row(AcksWithoutEffect, Run("concurrent-open-two"), 1, "mismatch"),
+    row(
+        RefusedOpenTakesEffect,
+        Run("concurrent-open-two-refusable"),
+        1,
+        "mismatch",
+    ),
+    row(
+        RefundWithoutApproval,
+        Run("refund-before-approval-tied"),
+        1,
+        "mismatch",
+    ),
+    row(
+        RefusedRefundTakesEffect,
+        Run("refund-before-approval-tied"),
+        1,
+        "mismatch",
+    ),
+    // `explore` asks for what the model forbids.
+    row(RefundWithoutApproval, Explore, 1, "1"),
+    row(RefundWithoutApproval, ExploreIdempotent, 1, "1"),
+    row(ApproveRevivesFailed, Explore, 1, "1"),
+    row(RefusedRefundTakesEffect, Explore, 1, "1"),
+    row(RefundCrashes, Explore, 1, "1"),
+    // A replay answered 200 is a bug until the action map says it may be.
+    row(IdempotentReplay, Explore, 1, "1"),
 ];
 
 /// Runs one row against a fresh service and returns what the command answered.
-fn answer(row: &Row) -> (i32, String, String) {
+fn answer(row: &Row, seed: u32, iterations: u32) -> (i32, String, String) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let example = tests.join("../../../examples/python-wallet");
     let tmp = tempfile::tempdir().unwrap();
@@ -106,9 +125,15 @@ fn answer(row: &Row) -> (i32, String, String) {
             std::fs::copy(tests.join("fixtures/corpus").join(&file), dir.join(&file)).unwrap();
             cmd.args(["run", &file]);
         }
-        Explore => {
+        Explore | ExploreIdempotent => {
+            if let ExploreIdempotent = row.cmd {
+                let map = std::fs::read_to_string(dir.join("action-map.yaml")).unwrap();
+                let map = map.replace("    steps:\n", "    effect_optional: true\n    steps:\n");
+                std::fs::write(dir.join("action-map.yaml"), map).unwrap();
+            }
             cmd.args(["explore", "--spec", "WalletLedger.tla", "--map"]);
-            cmd.args(["action-map.yaml", "--seed", "7", "--iterations", "12"]);
+            cmd.args(["action-map.yaml", "--seed", &seed.to_string()]);
+            cmd.args(["--iterations", &iterations.to_string()]);
             cmd.args(["--max-depth", "8", "--concurrency", "0.35", "--out", "out"]);
         }
     }
@@ -116,7 +141,7 @@ fn answer(row: &Row) -> (i32, String, String) {
     let json: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let got = match row.cmd {
         Run(_) => json["formal"]["status"].as_str().unwrap_or("").to_string(),
-        Explore => json["bugs_found"].to_string(),
+        Explore | ExploreIdempotent => json["bugs_found"].to_string(),
     };
     let log = format!(
         "{}{}",
@@ -130,23 +155,78 @@ fn answer(row: &Row) -> (i32, String, String) {
 fn every_planted_bug_gets_its_expected_answer() {
     let mut wrong = Vec::new();
     for row in CORPUS {
-        let (exit, got, log) = answer(row);
+        let (exit, got, log) = answer(row, 7, 12);
         if (exit, got.as_str()) != (row.exit, row.expect) {
             let cmd = match row.cmd {
                 Run(name) => format!("run {name}"),
                 Explore => "explore".to_string(),
+                ExploreIdempotent => "explore, idempotent".to_string(),
             };
             wrong.push(format!(
-                "{:?} / {cmd}: expected exit {} and '{}', got exit {exit} and '{got}'{}\n{log}",
-                row.bug,
-                row.exit,
-                row.expect,
-                match row.gap {
-                    Some(gap) => format!(" (known gap: {gap})"),
-                    None => String::new(),
-                }
+                "{:?} / {cmd}: expected exit {} and '{}', got exit {exit} and '{got}'\n{log}",
+                row.bug, row.exit, row.expect
             ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Without a burst, a 200 that lost its effect would conform, and the clean service would not.
+#[test]
+fn a_concurrent_step_observed_without_a_burst_is_refused() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/corpus/concurrent-open-two.yaml"
+    );
+    let yaml = std::fs::read_to_string(fixture).unwrap();
+    let (before, _) = yaml.split_once("    observe:\n      burst:").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["WalletLedger.tla", "WalletLedger.cfg"] {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python-wallet");
+        std::fs::copy(example.join(file), dir.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("anabasis.yaml"),
+        "version: 2\nservices:\n  wallet: { url: \"http://127.0.0.1:9\" }\n",
+    )
+    .unwrap();
+    // The first one inherits its state from `observe_defaults`.
+    for observe in ["{}", "{ action: OpenAndDebit, params: [t1] }"] {
+        let spec = format!("{before}    observe: {observe}\n");
+        std::fs::write(dir.path().join("spec.yaml"), spec).unwrap();
+        for command in ["validate", "run"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+                .current_dir(dir.path())
+                .args([command, "spec.yaml"])
+                .output()
+                .unwrap();
+            let log = [out.stdout, out.stderr].concat();
+            let log = String::from_utf8_lossy(&log);
+            assert_eq!(out.status.code(), Some(3), "{command} {observe}: {log}");
+            for part in ["needs burst", "request 2: POST /tx/open", "use null"] {
+                assert!(log.contains(part), "{command} {observe}: {log}");
+            }
+        }
+    }
+}
+
+/// Slow, so not part of the suite: `cargo test --test corpus -- --ignored`.
+#[test]
+#[ignore = "runs explore 40 times with 60 iterations each"]
+fn a_clean_service_raises_no_alarm_with_any_seed() {
+    let clean = [
+        row(Clean, Explore, 0, "0"),
+        row(IdempotentReplay, ExploreIdempotent, 0, "0"),
+    ];
+    for row in &clean {
+        for seed in 1..=20 {
+            let (exit, bugs, log) = answer(row, seed, 60);
+            assert_eq!(
+                (exit, &*bugs),
+                (0, "0"),
+                "{:?}, seed {seed}\n{log}",
+                row.bug
+            );
+        }
+    }
 }

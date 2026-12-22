@@ -451,7 +451,7 @@ impl ReproductionSpec {
         }
         if let Some(init_obs) = &formal.initial {
             if !init_obs.burst.is_empty() {
-                bail!("formal.initial: burst is only supported on http_concurrent steps");
+                bail!("formal.initial: burst is only supported on http and http_concurrent steps");
             }
             validate_observe(init_obs, formal).context("formal.initial")?;
         }
@@ -490,7 +490,7 @@ pub(super) fn validate_observe(obs: &ObserveSpec, formal: &FormalSpec) -> Result
     if !obs.burst.is_empty() && obs.action.is_some() {
         bail!("observe.burst already names the actions; remove observe.action");
     }
-    let burst_params = obs.burst.iter().map(|b| &b.params);
+    let burst_params = obs.burst.iter().flatten().map(|b| &b.params);
     for params in std::iter::once(&obs.params).chain(burst_params).flatten() {
         if !matches!(
             params,

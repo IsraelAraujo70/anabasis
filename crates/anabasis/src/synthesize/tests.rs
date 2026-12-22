@@ -427,7 +427,12 @@ actions:
     assert_eq!(conc.expect.counts.get(&200), Some(&2));
     let obs = conc.observe.as_ref().expect("merged observe preserved");
     assert!(obs.action.is_none() && obs.params.is_none());
-    let burst: Vec<_> = obs.burst.iter().map(|b| (&*b.action, &b.params)).collect();
+    let burst: Vec<_> = obs
+        .burst
+        .iter()
+        .flatten()
+        .map(|b| (&*b.action, &b.params))
+        .collect();
     let (t1, t2) = (
         Some(serde_json::json!(["t1"])),
         Some(serde_json::json!(["t2"])),

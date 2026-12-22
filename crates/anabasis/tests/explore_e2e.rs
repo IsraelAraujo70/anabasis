@@ -507,6 +507,78 @@ fn explore_discovers_and_shrinks_double_refund_race_and_closed_loop_run_reproduc
     assert_eq!(cjson["formal"]["status"], "conforms");
 }
 
+/// A forbidden call: the report line, and a repro that fails on its own and passes on a clean API.
+#[test]
+fn explore_asks_for_what_the_model_forbids_and_its_repro_stands_alone() {
+    let cases = [
+        (
+            WalletMode::RefundWithoutApproval,
+            "the API answered 200 and changed available from 6 to 9",
+        ),
+        (
+            WalletMode::RefusedRefundTakesEffect,
+            "the API answered 409 and changed available from 6 to 9",
+        ),
+        // Two refunds at once would find it too, so this one runs without concurrency.
+        (
+            WalletMode::RefundCrashes,
+            "the API did not refuse it: expected status one of [2xx, 4xx], got 500",
+        ),
+    ];
+    for (mode, answer) in cases {
+        let server = WalletServer::start(mode);
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = write_wallet_config(tmp.path(), server.port);
+        let map_path = tmp.path().join("action_map.yaml");
+        std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
+        let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+        let workdir = tmp.path().join("workdir");
+        let out_dir = tmp.path().join("out");
+        let run = |cfg: &Path, args: &[&str]| {
+            let global = ["--config", cfg.to_str().unwrap(), "--workdir"];
+            let workdir = [workdir.to_str().unwrap()];
+            run_bin(&[&global[..], &workdir[..], args].concat())
+        };
+        let (code, _, json, stderr) = run(
+            &cfg,
+            &[
+                "explore",
+                "--spec",
+                wallet_tla.to_str().unwrap(),
+                "--map",
+                map_path.to_str().unwrap(),
+                "--concurrency",
+                "0",
+                "--out",
+                out_dir.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 1, "{mode:?}: {json}\n{stderr}");
+        assert!(json["forbidden_calls"].as_u64().unwrap() > 0);
+        let bug = &json["shrunk_repros"][0];
+        let summary = bug["summary"].as_str().unwrap();
+        assert!(summary.starts_with("Refund(t"), "{summary}");
+        assert!(summary.contains("where the model forbids it (status[t] = "));
+        assert!(summary.contains(answer), "{summary}");
+        assert!(!summary.contains('\n'));
+        // A 500 comes in any state the refund is not possible in; the others need an open one.
+        let steps = bug["shrunk_steps"].as_u64().unwrap();
+        let crash = mode == WalletMode::RefundCrashes;
+        assert_eq!(steps, if crash { 1 } else { 2 }, "{mode:?}: {bug}");
+
+        let repro = out_dir.join("repro-1.yaml");
+        let yaml = std::fs::read_to_string(&repro).unwrap();
+        let (code, _, json, stderr) = run(&cfg, &["run", repro.to_str().unwrap()]);
+        assert_eq!(code, 1, "{mode:?}: {json}\n{stderr}\n{yaml}");
+        let clean = WalletServer::start(WalletMode::Clean);
+        let clean_dir = tmp.path().join("clean");
+        std::fs::create_dir_all(&clean_dir).unwrap();
+        let clean_cfg = write_wallet_config(&clean_dir, clean.port);
+        let (code, _, json, stderr) = run(&clean_cfg, &["run", repro.to_str().unwrap()]);
+        assert_eq!(code, 0, "{mode:?}: {json}\n{stderr}\n{yaml}");
+    }
+}
+
 // -----------------------------------------------------------------------------
 // E2E Test 3: Buggy API with concurrent OpenAndDebit overdraft (available < 0)
 // -----------------------------------------------------------------------------

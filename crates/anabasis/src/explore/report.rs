@@ -9,15 +9,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::formal::FormalStatus;
 use crate::redact;
 use crate::runner::RunResult;
 
+use super::compile::FORBIDDEN_STEP_PREFIX;
+use super::driver::{CandidateEvent, CandidateTrace};
 use super::shrink::FailureKind;
 
 /// Maximum file size copied for `replay.html` or `replay.md` (64 MiB).
 const MAX_COPIED_REPLAY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Longest bug summary: a forbidden call takes the state, the guard and what the API changed.
+const MAX_SUMMARY_CHARS: usize = 600;
 
 /// Metadata for one discovered and automatically shrunk failing reproduction.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,7 +49,7 @@ impl ShrunkRepro {
             original_steps: self.original_steps,
             shrunk_steps: self.shrunk_steps,
             kind: redact::text(&self.kind, &[]),
-            summary: redact::text(&redact::marked(&self.summary, redact::MAX_ONE_LINE), &[]),
+            summary: redact::text(&redact::marked(&self.summary, MAX_SUMMARY_CHARS), &[]),
             yaml_path: redact::text(&self.yaml_path, &[]),
             replay_path: self.replay_path.as_deref().map(|p| redact::text(p, &[])),
             formal_status: self.formal_status.as_deref().map(|s| redact::text(s, &[])),
@@ -65,6 +71,9 @@ pub struct ExploreReport {
     pub coverage_pct: f64,
     pub bugs_found: usize,
     pub inconclusive_runs: usize,
+    /// Requests for an action the model forbids in the state they were sent in.
+    #[serde(default)]
+    pub forbidden_calls: usize,
     pub duration_ms: u64,
     pub shrunk_repros: Vec<ShrunkRepro>,
     /// Number of iterations that completed with `Outcome::Pass` (used for exit code).
@@ -111,6 +120,7 @@ impl ExploreReport {
             coverage_pct: self.coverage_pct,
             bugs_found: self.bugs_found,
             inconclusive_runs: self.inconclusive_runs,
+            forbidden_calls: self.forbidden_calls,
             duration_ms: self.duration_ms,
             shrunk_repros: self
                 .shrunk_repros
@@ -153,6 +163,10 @@ impl ExploreReport {
         md.push_str(&format!(
             "| Inconclusive Runs | {} |\n",
             clean.inconclusive_runs
+        ));
+        md.push_str(&format!(
+            "| Forbidden Calls Tried | {} |\n",
+            clean.forbidden_calls
         ));
         md.push_str(&format!(
             "| Duration | {} |\n\n",
@@ -240,6 +254,7 @@ pub(super) fn build_explore_report(
     covered_set: &BTreeSet<String>,
     passed_runs: usize,
     inconclusive_runs: usize,
+    forbidden_calls: usize,
     duration: Duration,
     shrunk_repros: Vec<ShrunkRepro>,
     out_dir: PathBuf,
@@ -272,6 +287,7 @@ pub(super) fn build_explore_report(
         coverage_pct,
         bugs_found: shrunk_repros.len(),
         inconclusive_runs,
+        forbidden_calls,
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         shrunk_repros,
         passed_runs,
@@ -280,7 +296,17 @@ pub(super) fn build_explore_report(
     .redacted()
 }
 
-pub(super) fn build_bug_title(root_name: &str, kind: &FailureKind, bug_idx: usize) -> String {
+pub(super) fn build_bug_title(
+    root_name: &str,
+    kind: &FailureKind,
+    forbidden_call: Option<&str>,
+    bug_idx: usize,
+) -> String {
+    if let Some(call) = forbidden_call {
+        return format!(
+            "Explore bug #{bug_idx}: {call} not refused where the model forbids it ({root_name})"
+        );
+    }
     match kind {
         FailureKind::FormalInvariant(Some(inv)) => {
             format!("Explore bug #{bug_idx}: invariant {inv} violated ({root_name})")
@@ -310,6 +336,96 @@ pub(super) fn build_bug_summary(result: &RunResult) -> String {
         result.summary.as_str()
     };
     redact::text(&redact::marked(raw, redact::MAX_ONE_LINE), &[])
+}
+
+/// When the failing step is a forbidden call: the call, and one line with what was asked, in what
+/// state, why the model forbids it there and what the API did.
+pub(super) fn describe_forbidden_call(
+    trace: &CandidateTrace,
+    result: &RunResult,
+) -> Option<(String, String)> {
+    let Some(CandidateEvent::Forbidden {
+        transition, reason, ..
+    }) = trace.events.last()
+    else {
+        return None;
+    };
+    let answer = match &result.formal_report {
+        Some(report)
+            if matches!(
+                report.status,
+                FormalStatus::Invariant | FormalStatus::Mismatch
+            ) =>
+        {
+            // The checker stopped at the last observation, or an earlier step is the one to blame.
+            let failed = report.diagnostics.as_ref()?.failed_observation_index?;
+            if failed != report.trace_jsonl.len() {
+                return None;
+            }
+            let last = result.observations.last()?;
+            if !last.step_name.starts_with(FORBIDDEN_STEP_PREFIX) {
+                return None;
+            }
+            let status = last.statuses.first()?;
+            format!(
+                "answered {status} and {}",
+                describe_change(&report.trace_jsonl)
+            )
+        }
+        _ => {
+            let (step, detail) = result.summary.strip_prefix('\'')?.split_once("': ")?;
+            if !step.starts_with(FORBIDDEN_STEP_PREFIX) {
+                return None;
+            }
+            format!("did not refuse it: {detail}")
+        }
+    };
+    let call = transition
+        .action_label
+        .clone()
+        .unwrap_or_else(|| transition.action.clone());
+    let line = format!("{call} was requested {reason}; the API {answer}.");
+    let summary = redact::text(&redact::marked(&line, MAX_SUMMARY_CHARS), &[]);
+    Some((call, summary))
+}
+
+/// What changed between the last two observed states.
+fn describe_change(trace_jsonl: &[String]) -> String {
+    let state = |line: &String| -> Option<Value> {
+        let mut obs: Value = serde_json::from_str(line).ok()?;
+        Some(obs["state"].take())
+    };
+    let [.., before, after] = trace_jsonl else {
+        return "nothing was observed before it".to_string();
+    };
+    let (Some(before), Some(after)) = (state(before), state(after)) else {
+        return "its state could not be read".to_string();
+    };
+    let mut changes = Vec::new();
+    collect_changes("", &before, &after, &mut changes);
+    if changes.is_empty() {
+        "changed nothing that is observed".to_string()
+    } else {
+        format!("changed {}", changes.join(", "))
+    }
+}
+
+fn collect_changes(path: &str, before: &Value, after: &Value, out: &mut Vec<String>) {
+    if let (Value::Object(old), Value::Object(new)) = (before, after) {
+        for (key, value) in new {
+            // A variable that one of the two does not observe says nothing.
+            if let Some(previous) = old.get(key) {
+                let path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                collect_changes(&path, previous, value, out);
+            }
+        }
+    } else if before != after {
+        out.push(format!("{path} from {before} to {after}"));
+    }
 }
 
 pub(super) fn copy_bug_replay(

@@ -13,8 +13,22 @@ use super::{
     MAX_BASE64_DECODED_BYTES, MAX_BODY_TEXT_BYTES, MAX_CONCURRENT_REQUESTS, MAX_EXEC_TIMEOUT_S,
     MAX_HMAC_MESSAGE_BYTES, MAX_REDIS_DELETE_KEYS, MAX_SLEEP_S, MAX_WAIT_TIMEOUT_S,
     ORIGIN_IP_HEADERS, PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role, SqsAction, StatusExpect,
-    Step, VAR_NAME,
+    Step, VAR_NAME, validate_refused,
 };
+
+/// What is missing from the `observe` of an `http_concurrent` step, and how to write it.
+fn burst_to_write(requests: &[HttpRequest]) -> String {
+    let mut text = "observe on an http_concurrent step needs burst, with one entry per request and no observe.action: without it, a request answered 200 with no effect goes unnoticed. Write\n  observe:\n    burst:".to_string();
+    for (i, request) in requests.iter().enumerate() {
+        text.push_str(&format!(
+            "\n      - {{ action: <Action>, params: [<value>] }}  # request {}: {} {}",
+            i + 1,
+            format!("{:?}", request.method).to_uppercase(),
+            request.path
+        ));
+    }
+    text + "\nand use null as the entry of a request that is no action of the model, such as a read."
+}
 
 impl ReproductionSpec {
     pub(super) fn validate_step(&self, step: &Step) -> Result<()> {
@@ -26,20 +40,26 @@ impl ReproductionSpec {
             let Some(formal) = &self.formal else {
                 bail!("{}: observe requires top-level formal: block", ctx());
             };
-            validate_observe(obs, formal).with_context(|| format!("{}: observe", ctx()))?;
-            // One entry per request at most: more would let a transition no request asked for
-            // pass as one of the burst's.
-            let max_burst = match step {
-                Step::HttpConcurrent(s) => s.requests.len(),
-                _ => 0,
-            };
-            if obs.burst.len() > max_burst {
+            if let Step::HttpConcurrent(s) = step
+                && (obs.burst.len() != s.requests.len() || obs.action.is_some())
+            {
+                bail!("{}: {}", ctx(), burst_to_write(&s.requests));
+            }
+            if !obs.burst.is_empty()
+                && !matches!(step, Step::HttpConcurrent(_))
+                && !(matches!(step, Step::Http(_)) && obs.burst.len() == 1)
+            {
                 bail!(
-                    "{}: observe.burst has {} action(s), but the step sends {max_burst} concurrent request(s); list at most one action per request of an http_concurrent step",
+                    "{}: observe.burst has {} entries, one per request; only an http_concurrent step, or an http step with one entry, may have it",
                     ctx(),
                     obs.burst.len()
                 );
             }
+            for entry in obs.burst.iter().flatten() {
+                validate_refused(entry.refused.as_deref())
+                    .with_context(|| format!("{}: observe.burst", ctx()))?;
+            }
+            validate_observe(obs, formal).with_context(|| format!("{}: observe", ctx()))?;
         }
 
         let conditions: &[Condition] = match step {

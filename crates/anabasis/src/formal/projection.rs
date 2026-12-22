@@ -27,6 +27,39 @@ pub struct ProjectionContext<'a> {
     pub step_name: Option<&'a str>,
 }
 
+/// One action of a projected `observe.burst`, with what the answer to its request says.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObservedBurstAction {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    /// Whether the action took effect, going by the answer. `None` when the answer does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub happened: Option<bool>,
+    /// 1-based request of the step, and the status it was answered with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<(usize, u16)>,
+}
+
+impl ObservedBurstAction {
+    /// The action with its parameters, such as `Refund(t1)`.
+    pub(crate) fn label(&self) -> String {
+        let text = |v: &Value| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let params: Vec<String> = match &self.params {
+            Some(Value::Array(items)) => items.iter().map(text).collect(),
+            Some(Value::Object(map)) => {
+                let named = map.iter().map(|(k, v)| format!("{k}: {}", text(v)));
+                named.collect()
+            }
+            _ => return self.action.clone(),
+        };
+        format!("{}({})", self.action, params.join(", "))
+    }
+}
+
 /// One projected formal observation ready to feed into `everystate::conform`
 /// and linked back to the concrete reproduction step for dual-track replay.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -36,7 +69,8 @@ pub struct ProjectedObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub burst: Vec<BurstAction>,
+    /// As `observe.burst`: `None` for a request that is no action of the model.
+    pub burst: Vec<Option<ObservedBurstAction>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub state: BTreeMap<String, Value>,
     /// 1-based concrete step index (`None` for `formal.initial`).
@@ -48,6 +82,18 @@ pub struct ProjectedObservation {
 }
 
 impl ProjectedObservation {
+    /// Records in the burst what each answer says about its action.
+    pub(crate) fn read_answers(&mut self, burst: &[Option<BurstAction>], statuses: &[u16]) {
+        for (request, (observed, entry)) in self.burst.iter_mut().zip(burst).enumerate() {
+            if let (Some(observed), Some(entry), Some(&status)) =
+                (observed, entry, statuses.get(request))
+            {
+                observed.happened = entry.happened(status);
+                observed.answer = Some((request + 1, status));
+            }
+        }
+    }
+
     /// Builds the clean observation JSON object consumed by
     /// `everystate::conform::read_observations`.
     pub fn to_trace_value(&self) -> Value {
@@ -60,10 +106,18 @@ impl ProjectedObservation {
         }
         if !self.burst.is_empty() {
             let entries = self.burst.iter().map(|b| {
+                let Some(b) = b else { return Value::Null };
                 let mut entry = Map::new();
                 entry.insert("action".to_string(), Value::String(b.action.clone()));
                 if let Some(params) = &b.params {
                     entry.insert("params".to_string(), params.clone());
+                }
+                if let Some(happened) = b.happened {
+                    entry.insert("happened".to_string(), Value::Bool(happened));
+                }
+                // Not read by the checker: it tells the reader of `formal.json` why.
+                if let Some((_, status)) = b.answer {
+                    entry.insert("status".to_string(), status.into());
                 }
                 Value::Object(entry)
             });
@@ -161,14 +215,17 @@ pub fn project_observation(
         .burst
         .iter()
         .map(|b| {
-            Ok(BurstAction {
+            let Some(b) = b else { return Ok(None) };
+            Ok(Some(ObservedBurstAction {
+                happened: None,
+                answer: None,
                 action: project_action(&b.action, ctx)?,
                 params: b
                     .params
                     .as_ref()
                     .map(|p| project_params(p, ctx))
                     .transpose()?,
-            })
+            }))
         })
         .collect::<Result<Vec<_>>>()
         .context("observe.burst projection failed")?;

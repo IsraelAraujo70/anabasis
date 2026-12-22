@@ -17,6 +17,7 @@ use crate::synthesize::{
 };
 
 use super::driver::{CandidateEvent, CandidateTrace, SplitMix64};
+use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position};
 
 pub(super) struct WorkerExplorerState {
     pub(super) rng: SplitMix64,
@@ -24,6 +25,9 @@ pub(super) struct WorkerExplorerState {
     pub(super) global_action_hits: BTreeMap<String, usize>,
     pub(super) global_label_hits: BTreeMap<String, usize>,
     pub(super) init_hits: Vec<usize>,
+    /// Apart from `rng`, so that the forbidden calls do not change which walks a seed gives.
+    pub(super) forbidden_rng: SplitMix64,
+    pub(super) forbidden_hits: ForbiddenHits,
 }
 
 struct EnabledTransition {
@@ -45,6 +49,7 @@ pub(super) fn generate_guided_trace(
     mapped_actions: &BTreeSet<String>,
     http_groupable_actions: &BTreeSet<String>,
     same_action_groups: &[String],
+    forbidden: &ForbiddenCalls<'_>,
     max_depth: usize,
     concurrency: f64,
     confirmed_covered: &BTreeSet<String>,
@@ -73,7 +78,25 @@ pub(super) fn generate_guided_trace(
     let mut walk_actions: BTreeSet<String> = BTreeSet::new();
     let mut events: Vec<CandidateEvent> = Vec::new();
 
-    for _depth in 0..max_depth {
+    let mut saved: BTreeSet<String> = BTreeSet::new();
+
+    for depth in 0..=max_depth {
+        // A forbidden call changes nothing, so it is not a step of the walk.
+        let at = Position {
+            state: &cur_state,
+            json: &cur_json,
+            saved: &saved,
+        };
+        let cur_hash = *visited_state_hashes.last().expect("starts with Init");
+        events.extend(forbidden.pick(
+            &at,
+            cur_hash,
+            &mut st.forbidden_rng,
+            &mut st.forbidden_hits,
+        )?);
+        if depth == max_depth {
+            break;
+        }
         let enabled = enumerate_mapped_enabled(
             model,
             ck,
@@ -197,6 +220,7 @@ pub(super) fn generate_guided_trace(
         trace_visited.insert(chosen.succ_hash);
         st.global_visited_states.insert(chosen.succ_hash);
 
+        forbidden.record_saved(&tr, &mut saved)?;
         events.push(CandidateEvent::Sequential {
             act_idx: chosen.act_idx,
             transition: tr,

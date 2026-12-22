@@ -37,6 +37,7 @@ use crate::redact::{self, EvidenceWriter, redact_value};
 use crate::redis::RedisEndpoint;
 use crate::spec::{
     Condition, FormalMode, HttpMethod, ObserveSpec, ReproductionSpec, Role, StatusExpect, Step,
+    status_list,
 };
 
 pub use encoding::{
@@ -98,6 +99,9 @@ pub struct CapturedObservation {
     pub observe: ObserveSpec,
     /// Output JSON of the step that triggered this observation (`Value::Null` for `initial`).
     pub step_output: Value,
+    /// Status of each HTTP response of the step, in the order of its requests.
+    #[serde(default)]
+    pub statuses: Vec<u16>,
     /// Raw results of every probe listed in `observe.probes`.
     pub probe_outputs: BTreeMap<String, Value>,
     /// Saved variables available at the moment of observation.
@@ -541,6 +545,7 @@ fn run_steps(
             "initial",
             &resolved_obs,
             Value::Null,
+            Vec::new(),
             &formal.probes,
         );
         secrets.clone_from(&ctx.secrets);
@@ -593,7 +598,7 @@ fn run_steps(
         let step_num = idx + 1;
         let step_res = run_step(&mut ctx, step, step_num, writer);
         secrets.clone_from(&ctx.secrets);
-        let (outcome, step_output) = step_res?;
+        let (outcome, step_output, statuses) = step_res?;
 
         match outcome {
             StepOutcome::Match(detail) => {
@@ -613,6 +618,7 @@ fn run_steps(
                         step.name(),
                         &resolved_obs,
                         step_output,
+                        statuses,
                         &formal.probes,
                     );
                     secrets.clone_from(&ctx.secrets);
@@ -739,9 +745,10 @@ fn run_step(
     step: &Step,
     step_num: usize,
     writer: &mut EvidenceWriter,
-) -> Result<(StepOutcome, Value)> {
+) -> Result<(StepOutcome, Value, Vec<u16>)> {
     let t = Instant::now();
     let (outcome, sent, received, raw_output) = execute_step_inner(ctx, step);
+    let statuses = http_statuses(step, &received);
     let (verdict, detail) = match &outcome {
         StepOutcome::Match(d) => ("match", d.as_str()),
         StepOutcome::Mismatch(d) => ("mismatch", d.as_str()),
@@ -762,7 +769,18 @@ fn run_step(
         },
         &ctx.secrets,
     )?;
-    Ok((outcome, raw_output))
+    Ok((outcome, raw_output, statuses))
+}
+
+/// The status of each response of an HTTP step, from its evidence.
+fn http_statuses(step: &Step, received: &Value) -> Vec<u16> {
+    let responses = match step {
+        Step::Http(_) => std::slice::from_ref(received),
+        Step::HttpConcurrent(_) => received.as_array().map_or(&[][..], Vec::as_slice),
+        _ => &[],
+    };
+    let status = |r: &Value| r["status"].as_u64().and_then(|s| u16::try_from(s).ok());
+    responses.iter().map_while(status).collect()
 }
 
 /// Executes a step and returns `(outcome, evidence_sent, evidence_received, raw_step_output)`.
@@ -823,14 +841,9 @@ pub(super) fn method_name(method: HttpMethod) -> &'static str {
 pub(super) fn describe_status_expect(expect: &StatusExpect) -> String {
     match expect {
         StatusExpect::Single(s) => s.to_string(),
-        StatusExpect::OneOf(list) => format!(
-            "one of [{}]",
-            list.one_of
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        StatusExpect::OneOf(list) => {
+            format!("one of [{}]", status_list::describe(&list.one_of))
+        }
     }
 }
 

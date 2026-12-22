@@ -45,8 +45,11 @@ pub use formal::{
     BurstAction, DynamodbReadAction, FormalMode, FormalProbe, FormalSpec, ObserveDefaults,
     ObserveSpec,
 };
-pub(crate) use formal::{deep_merge_state_value, is_projection_descriptor};
+pub(crate) use formal::{
+    deep_merge_state_value, is_projection_descriptor, refusal_statuses, validate_refused,
+};
 pub use sql::count_sql_statements;
+pub(crate) use steps::status_list;
 pub use steps::{
     BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
     DynamodbAction, DynamodbStep, ExecExpect, ExecJsonSource, ExecStep, HmacAlgorithm, HmacSpec,

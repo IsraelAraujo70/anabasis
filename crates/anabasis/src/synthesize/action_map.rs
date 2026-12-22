@@ -9,7 +9,9 @@ use serde::Deserialize;
 use serde_json::{Number, Value};
 
 use crate::json_match;
-use crate::spec::{FormalMode, FormalProbe, ObserveDefaults, ObserveSpec, Requires};
+use crate::spec::{
+    FormalMode, FormalProbe, ObserveDefaults, ObserveSpec, Requires, validate_refused,
+};
 
 use super::trace::TraceTransition;
 
@@ -69,6 +71,8 @@ impl ActionMap {
             if action.trim().is_empty() {
                 bail!("action map contains an empty action name");
             }
+            validate_refused(tpl.refused.as_deref())
+                .with_context(|| format!("action map actions.{action}"))?;
             for (idx, step_val) in tpl.steps.iter().enumerate() {
                 if !step_val.is_mapping() {
                     bail!(
@@ -152,6 +156,21 @@ pub struct ConcurrencyConfig {
 #[serde(deny_unknown_fields)]
 pub struct ActionTemplate {
     pub steps: Vec<serde_yaml::Value>,
+    /// A 2xx may come without the action's effect: an idempotent replay, or a `202` answered
+    /// before the work is done.
+    #[serde(default)]
+    pub effect_optional: bool,
+    /// Statuses that mean the API refused the action. Any 4xx when left out.
+    #[serde(default, with = "crate::spec::status_list::optional")]
+    pub refused: Option<Vec<u16>>,
+    /// Whether `explore` also asks for the action where the model forbids it. Turn it off when
+    /// the model forbids it only to stay small, and the API may rightly accept it.
+    #[serde(default = "default_true")]
+    pub try_forbidden: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 // -----------------------------------------------------------------------------

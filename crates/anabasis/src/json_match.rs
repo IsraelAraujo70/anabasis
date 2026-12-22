@@ -255,6 +255,14 @@ pub fn strip_vars(input: &str) -> String {
     VAR_PLACEHOLDER.replace_all(input, "v").into_owned()
 }
 
+/// The names of the `{{var}}` placeholders in `input`.
+pub(crate) fn placeholders(input: &str) -> std::collections::BTreeSet<String> {
+    VAR_PLACEHOLDER
+        .captures_iter(input)
+        .map(|caps| caps[1].to_string())
+        .collect()
+}
+
 /// Returns `true` if `name` is a valid `save` / `{{var}}` identifier.
 pub fn is_valid_var_name(name: &str) -> bool {
     VAR_NAME.is_match(name)

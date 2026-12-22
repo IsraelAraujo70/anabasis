@@ -73,7 +73,7 @@ sequential implementation slices:
 | `containers.rs` | Isolated per-run / per-suite-worker Docker containers (`anabasis.managed=true`, `127.0.0.1` ports, `scope: run \| suite`, `env_clear()` setup hooks) and Compose stacks with RAII `Drop` cleanup | Slice 8B / 10 |
 | `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) | Slice 8B |
 | `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
-| `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
+| `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
 | `pr_proof/` | Tamper-evident Proof-Carrying PR Bundle compiler & verifier (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
 | `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, time/state budgets, `check.{json,md}` | v3 |
 | `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing 13 in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
@@ -796,7 +796,8 @@ formal:
 #### Concurrent requests (`observe.burst`)
 
 An `http_concurrent` step is observed once, after all of its requests. Its
-`observe.burst` names the action of each request, at most one per request:
+`observe.burst` names the action of each request, one entry per request in the
+same order:
 
 ```yaml
 - type: http_concurrent
@@ -811,14 +812,98 @@ An `http_concurrent` step is observed once, after all of its requests. Its
       - { action: OpenAndDebit, params: [t2] }
 ```
 
-Any subset of these actions, each at most once and in any order, may lead to
-the observed state. A request may have been refused, so it does not have to
-take effect. The allowance ends with the step, needs no `hidden`, and its
+The actions may happen in any order, each at most once, and only as the answers
+say:
+
+| Answer to the request | Its action |
+| --- | --- |
+| 2xx | has to have happened |
+| 4xx, or a status listed in `refused` | must not have happened |
+| 2xx, with `effect_optional: true` | either |
+| any other status (3xx, 5xx) | either |
+
+So two `200`s with a single effect are a mismatch, and so is a `409` for a
+request that took effect. The message names the request: `Wrong answer: request
+2 answered 200, but its action OpenAndDebit(t2) did not take effect.`
+
+Each entry takes these optional fields:
+
+- `effect_optional: true`: a 2xx may come without the effect, because the
+  request is an idempotent replay or the API answers `202` before doing the
+  work. A refusal is still a refusal.
+- `refused: [409, 5xx]`: the statuses that mean a refusal, instead of any 4xx.
+  `[]` means that no status does. A 2xx cannot be listed.
+
+Write `null` as the entry of a request that is no action of the model, such as a
+read: `burst: [null, { action: Refund, params: [t1] }]`. It may have no effect.
+
+`burst` is mandatory in the `observe` of an `http_concurrent` step, also when the
+state comes from `observe_defaults` (`observe: {}`), and `observe.action` cannot
+take its place. Without it, the checker would accept one step of any action, or of
+the named one, and ignore what the other requests answered. `validate` and `run`
+refuse the spec (exit `3`) when `burst` is missing or does not have one entry per
+request, and the message shows the `burst` to write.
+
+A timeout or a dropped connection does not tell whether the action happened. It
+makes the run inconclusive, as in any other step.
+
+The allowance ends with the step, needs neither `hidden` nor `stutter`, and its
 actions count as observed. `burst` replaces `action` and `params`. `explore`
 and `synthesize` write it for the bursts they generate.
 
-Responses are not tied to actions yet: two `200`s with a single effect conform.
-Assert the effect in `observe.state` or in a `sql` step.
+An `http` step may also have a `burst`, of one entry. It is the way to ask for
+something that may be refused, and check that the answer is true:
+
+```yaml
+- type: http
+  name: refund before the approval
+  service: wallet
+  method: POST
+  path: /tx/refund
+  body: { tx: t1 }
+  expect: { status: { one_of: [2xx, 4xx] } }
+  observe:
+    burst: [{ action: Refund, params: [t1] }]
+```
+
+In `one_of`, `4xx` stands for the whole class.
+
+#### Forbidden calls (`explore`)
+
+At about half of the states it visits, `explore` also asks for an action that
+the model does not enable there, with parameters the model knows. The API has to
+refuse it and change nothing. It is a bug if the observed state changes, if the
+answer is a 2xx (unless the action is `effect_optional`), or if it is any other
+status that is not a refusal, such as a 5xx.
+
+It applies to actions mapped to a single `http` step. In the action map, each
+action takes:
+
+```yaml
+actions:
+  Refund:
+    effect_optional: true   # default false; also used in the bursts
+    refused: [409, 422]     # default: any 4xx; also used in the bursts
+    try_forbidden: false    # default true
+    steps: [...]
+```
+
+- Use `try_forbidden: false` when the model disables the action only to stay
+  small, such as a counter with a maximum, and the API may rightly accept it.
+- A call is not made when its request is also the request of an action the model
+  enables in that state (two outcomes of one request), or when it needs a
+  variable that no earlier step saved. With `refused: []` it is never made.
+- The state is read through the probes of `formal.observe_defaults`,
+  `formal.initial` and the action's own `observe`. Values taken from the
+  response (`step.*`) and constants are left out, since they describe a success.
+- If an earlier step of the trace has no `observe`, the checker does not know
+  the state, and the call is judged by its status alone.
+- The calls do not count toward `--max-depth` or action coverage.
+  `forbidden_calls` in `explore.json` says how many were made.
+
+The bug's `summary` says in one line what was asked, in what state, which guard
+of the model is false there and what the API did. The generated
+`repro-<n>.yaml` fails on its own with `anabasis run`.
 
 ### 5.2 Probes & State Projection
 
@@ -834,7 +919,7 @@ one JSON observation line for `everystate::conform::read_observations`:
 observe:
   action: OpenAndDebit               # optional TLA+ action name
   params: ["t1"]                     # optional array or { param_name: value }
-                                     # http_concurrent steps use `burst` instead (Section 5.1)
+                                     # to tie the answer to it, use `burst` (Section 5.1)
   probes: [wallet, tx]               # optional probe names to execute immediately after this step
   state:                             # TLA+ variable name -> projected JSON value
     available:
@@ -1024,7 +1109,8 @@ anabasis mcp
 - `explore`: Coverage-guided concurrency fuzzer driven directly by `everystate`
   over `--spec`/`--cfg` and `--map` (`action_map.yaml`). Uses deterministic
   SplitMix64 PRNG (`--seed`, default `42`), injects commuting and competing
-  `http_concurrent` bursts (`--concurrency`, default `0.35`), and on any real
+  `http_concurrent` bursts (`--concurrency`, default `0.35`), asks for actions the
+  model forbids (Section 5.1), and on any real
   failure (`FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof
   failure) automatically shrinks the trace via model-grounded delta debugging
   (`--shrink-budget`, default `20`). Writes `explore.json`, `explore.md`,

@@ -68,7 +68,10 @@ pub(super) fn evaluate_formal_observations(
             step_name: Some(cap.step_name.as_str()),
         };
         match formal::project_observation(&cap.observe, &ctx) {
-            Ok(obs) => projected.push(obs),
+            Ok(mut obs) => {
+                obs.read_answers(&cap.observe.burst, &cap.statuses);
+                projected.push(obs);
+            }
             Err(e) => {
                 let status = FormalStatus::TraceError;
                 return FormalReport {
@@ -117,6 +120,7 @@ pub(super) fn capture_observation(
     step_name: &str,
     observe: &ObserveSpec,
     step_output: Value,
+    statuses: Vec<u16>,
     probes: &BTreeMap<String, FormalProbe>,
 ) -> Result<CapturedObservation> {
     let mut probe_outputs = BTreeMap::new();
@@ -133,6 +137,7 @@ pub(super) fn capture_observation(
         step_name: step_name.to_string(),
         observe: observe.clone(),
         step_output,
+        statuses,
         probe_outputs,
         vars: ctx.vars.clone(),
     })

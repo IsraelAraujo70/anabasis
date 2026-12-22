@@ -239,7 +239,85 @@ pub enum StatusExpect {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StatusOneOf {
+    /// Status codes. In YAML, `4xx` stands for a whole class.
+    #[serde(with = "status_list")]
     pub one_of: Vec<u16>,
+}
+
+/// A list of statuses as written in YAML: codes, and classes such as `4xx`.
+pub(crate) mod status_list {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Item {
+        Code(u16),
+        Class(String),
+    }
+
+    fn class(hundreds: u16) -> std::ops::Range<u16> {
+        hundreds * 100..(hundreds + 1) * 100
+    }
+
+    fn compact(statuses: &[u16]) -> Vec<Item> {
+        let whole = |h: u16| class(h).all(|code| statuses.contains(&code));
+        let classes: Vec<u16> = (1..=5).filter(|&h| whole(h)).collect();
+        let mut out: Vec<Item> = Vec::new();
+        let mut written = Vec::new();
+        for &code in statuses {
+            let hundreds = code / 100;
+            if !classes.contains(&hundreds) {
+                out.push(Item::Code(code));
+            } else if !written.contains(&hundreds) {
+                written.push(hundreds);
+                out.push(Item::Class(format!("{hundreds}xx")));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn describe(statuses: &[u16]) -> String {
+        let items = compact(statuses).into_iter().map(|item| match item {
+            Item::Code(code) => code.to_string(),
+            Item::Class(class) => class,
+        });
+        items.collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn serialize<S: Serializer>(statuses: &[u16], s: S) -> Result<S::Ok, S::Error> {
+        compact(statuses).serialize(s)
+    }
+
+    /// For a list that may be left out, which is not the same as an empty one.
+    pub mod optional {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(list: &Option<Vec<u16>>, s: S) -> Result<S::Ok, S::Error> {
+            list.as_deref().map(compact).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u16>>, D::Error> {
+            super::deserialize(d).map(Some)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u16>, D::Error> {
+        let mut out = Vec::new();
+        for item in Vec::<Item>::deserialize(d)? {
+            match item {
+                Item::Code(code) => out.push(code),
+                Item::Class(text) => match text.strip_suffix("xx").map(str::parse::<u16>) {
+                    Some(Ok(hundreds @ 1..=5)) => out.extend(class(hundreds)),
+                    _ => {
+                        return Err(D::Error::custom(format!(
+                            "'{text}' is not a status: use a code such as 409, or a class such as 4xx"
+                        )));
+                    }
+                },
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl StatusExpect {
