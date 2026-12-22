@@ -64,13 +64,13 @@ fn make_model_cov(
 #[test]
 fn formal_coverage_delta_calculates_exact_pp_gained_and_lost() {
     let baseline = vec![make_model_cov(
-        "CashOut.tla",
+        "Transfer.tla",
         21,
         &["InitDebit", "Reserve", "FailDebit"],
         &["Approve", "Settle"],
     )];
     let current = vec![make_model_cov(
-        "CashOut.tla",
+        "Transfer.tla",
         21,
         &[
             "InitDebit",
@@ -88,7 +88,7 @@ fn formal_coverage_delta_calculates_exact_pp_gained_and_lost() {
     let deltas = compute_formal_coverage_deltas(&current, Some(&baseline));
     assert_eq!(deltas.len(), 1);
     let d = &deltas[0];
-    assert_eq!(d.spec, "CashOut.tla");
+    assert_eq!(d.spec, "Transfer.tla");
     assert_eq!(d.baseline_covered, Some(3));
     assert_eq!(d.baseline_total, Some(21));
     assert_eq!(d.baseline_pct, Some(14.3));
@@ -112,8 +112,8 @@ fn formal_coverage_delta_calculates_exact_pp_gained_and_lost() {
 
 #[test]
 fn formal_coverage_delta_detects_regression_on_lost_action_or_drop() {
-    let baseline = vec![make_model_cov("CashOut.tla", 10, &["A", "B", "C"], &["D"])];
-    let current = vec![make_model_cov("CashOut.tla", 10, &["A", "D"], &["B", "C"])];
+    let baseline = vec![make_model_cov("Transfer.tla", 10, &["A", "B", "C"], &["D"])];
+    let current = vec![make_model_cov("Transfer.tla", 10, &["A", "D"], &["B", "C"])];
     let deltas = compute_formal_coverage_deltas(&current, Some(&baseline));
     assert_eq!(deltas.len(), 1);
     assert!(deltas[0].regressed);

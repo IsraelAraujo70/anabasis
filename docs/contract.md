@@ -199,8 +199,8 @@ Validation rules:
 | `admin_url` | `Option<String>` | Admin connection URL for Level 2 DB drop/create/template operations. |
 | `host` | `String` | Default `"127.0.0.1"`. |
 | `port` | `Option<u16>` | Base port (shifted by slot offset in Level 2). |
-| `database` | `Option<String>` | Target database name (e.g. `moneria_verify`). |
-| `template` | `Option<String>` | Clean template database name (Level 2, e.g. `moneria_qa_clean`). |
+| `database` | `Option<String>` | Target database name (e.g. `shop_verify`). |
+| `template` | `Option<String>` | Clean template database name (Level 2, e.g. `shop_qa_clean`). |
 | `role` | `Option<DatabaseRole>` | Unprivileged SQL role `{ name, password }` used for reproduction `fixtures`, `sql`, and `sql_write` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`). |
 | `schema` | `String` | Schema granted to `role` (default `"public"`). |
 
@@ -224,16 +224,16 @@ Map of persona name (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`) to `PersonaConfig`:
 
 ```yaml
 personas:
-  merchantA:
-    service: public-api              # optional affinity; validated against step service & requires.services
+  customerA:
+    service: shop-api              # optional affinity; validated against step service & requires.services
     auth:
       type: http_login               # http_login | static_header | bearer | basic | script
       method: POST                   # default POST
       path: /v1/auth/login
-      credentials_file: prisma/seeds/e2e/fixtures.json   # optional JSON file loaded from worktree/cwd
+      credentials_file: tests/fixtures/accounts.json   # optional JSON file loaded from worktree/cwd
       body:
-        email: "{{fixtures.merchants.a.email}}"
-        password: "{{fixtures.merchants.a.password}}"
+        email: "{{fixtures.customers.a.email}}"
+        password: "{{fixtures.customers.a.password}}"
       token_path: accessToken        # dotted JSON path in login response
       header: authorization          # default "authorization"
       prefix: "Bearer "              # default "Bearer "
@@ -290,7 +290,7 @@ explicitly relaxed:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `search_paths` | `Vec<String>` | `["providers"]` | Allowed root directories (or named prefixes like `verify:.claude/skills/verify`) for fake provider scripts. No `..`. |
+| `search_paths` | `Vec<String>` | `["providers"]` | Allowed root directories (or named prefixes like `verify:tools/verify`) for fake provider scripts. No `..`. |
 | `port_base` | `u16` | `59993` | First loopback port reserved for fake providers (shifted by slot offset in Level 2). |
 | `max_per_run` | `usize` | `6` | Maximum fake providers allowed in one reproduction (`1..=16`). |
 | `runtime` | `String` | `"node"` | Default interpreter for fake provider scripts (e.g. `node`, `bun`, `python3`). |
@@ -304,7 +304,7 @@ explicitly relaxed:
 | `default` | `u8` | `1` | Default slot count when `--slots` is not passed (`1..=max`). |
 | `max` | `u8` | `8` | Hard upper bound on slots (`1..=16`). |
 | `port_offset` | `PortOffset` | `{ base: 2000, step: 100 }` | Slot `0` uses offset `0`; slot `n >= 1` uses `base + step * n`. Validated so highest port + max offset `<= 65535`. |
-| `ports` | `BTreeMap<String, u16>` | `{}` | Named auxiliary ports (e.g. `kafka`, `kyc`, `pinbank`) shifted by slot offset and exposed as `{{ports.<name>}}`. |
+| `ports` | `BTreeMap<String, u16>` | `{}` | Named auxiliary ports (e.g. `kafka`, `payments`, `shipping`) shifted by slot offset and exposed as `{{ports.<name>}}`. |
 | `env` | `BTreeMap<String, String>` | `{}` | Per-slot environment templates exported to lifecycle hooks. Supports `{{slot}}`, `{{sha}}`, `{{workdir}}`, `{{worktree}}`, `{{ports.<name>}}`, `{{services.<name>.port}}`, `{{database.port}}`, `{{redis.port}}`, `{{random_hex_32}}`. |
 
 #### `lifecycle`
@@ -381,36 +381,36 @@ personas:
       token_path: token
 ```
 
-### 3.10 Example: Level 2 (Full `moneria-api` Configuration)
+### 3.10 Example: Level 2 (Every Section Filled In)
 
 ```yaml
 version: 2
 
-repo: ../moneria-api
+repo: ../shop
 workdir: .anabasis
 http_delay_ms: 400
 
 services:
-  public-api:
+  shop-api:
     port: 18080
-    log_file: .verify/logs/public-api.log
-    pid_file: .verify/public-api.pid
+    log_file: .verify/logs/shop-api.log
+    pid_file: .verify/shop-api.pid
     healthcheck: { path: /health, status: 200, timeout_s: 60 }
-  backoffice-api:
+  admin-api:
     port: 18081
-    log_file: .verify/logs/backoffice-api.log
-    pid_file: .verify/backoffice-api.pid
+    log_file: .verify/logs/admin-api.log
+    pid_file: .verify/admin-api.pid
     healthcheck: { path: /health, status: 200, timeout_s: 60 }
 
 database:
   kind: postgres
   port: 55432
-  database: moneria_verify
-  template: moneria_qa_clean
+  database: shop_verify
+  template: shop_qa_clean
   admin_url: "host=127.0.0.1 port={{database.port}} user=postgres password=postgres dbname=postgres connect_timeout=5"
   role:
-    name: moneria_qa_repro
-    password: moneria-qa-repro
+    name: shop_qa_repro
+    password: shop-qa-repro
 
 redis:
   port: 56379
@@ -418,50 +418,50 @@ redis:
   flush_on_reset: true
 
 personas:
-  merchantA:
-    service: public-api
+  customerA:
+    service: shop-api
     auth:
       type: http_login
-      path: /account/connect
+      path: /auth/login
       expect_status: 201
-      credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { identifier: "{{fixtures.publicApi.lojistaA.email}}", password: "{{fixtures.publicApi.lojistaA.password}}" }
+      credentials_file: tests/fixtures/accounts.json
+      body: { identifier: "{{fixtures.shop.customerA.email}}", password: "{{fixtures.shop.customerA.password}}" }
       token_path: accessToken
-  merchantB:
-    service: public-api
+  customerB:
+    service: shop-api
     auth:
       type: http_login
-      path: /account/connect
+      path: /auth/login
       expect_status: 201
-      credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { identifier: "{{fixtures.publicApi.lojistaB.email}}", password: "{{fixtures.publicApi.lojistaB.password}}" }
+      credentials_file: tests/fixtures/accounts.json
+      body: { identifier: "{{fixtures.shop.customerB.email}}", password: "{{fixtures.shop.customerB.password}}" }
       token_path: accessToken
   admin:
-    service: backoffice-api
+    service: admin-api
     auth:
       type: http_login
-      path: /collaborator/connect
+      path: /staff/login
       expect_status: 201
-      credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.backoffice.admin.email}}", password: "{{fixtures.backoffice.admin.password}}" }
+      credentials_file: tests/fixtures/accounts.json
+      body: { email: "{{fixtures.staff.admin.email}}", password: "{{fixtures.staff.admin.password}}" }
       token_path: accessToken
-  approver:
-    service: backoffice-api
+  reviewer:
+    service: admin-api
     auth:
       type: http_login
-      path: /collaborator/connect
+      path: /staff/login
       expect_status: 201
-      credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.backoffice.aprovador.email}}", password: "{{fixtures.backoffice.aprovador.password}}" }
+      credentials_file: tests/fixtures/accounts.json
+      body: { email: "{{fixtures.staff.reviewer.email}}", password: "{{fixtures.staff.reviewer.password}}" }
       token_path: accessToken
-  noPermission:
-    service: backoffice-api
+  readOnly:
+    service: admin-api
     auth:
       type: http_login
-      path: /collaborator/connect
+      path: /staff/login
       expect_status: 201
-      credentials_file: prisma/seeds/e2e/fixtures.json
-      body: { email: "{{fixtures.backoffice.semPermissao.email}}", password: "{{fixtures.backoffice.semPermissao.password}}" }
+      credentials_file: tests/fixtures/accounts.json
+      body: { email: "{{fixtures.staff.readOnly.email}}", password: "{{fixtures.staff.readOnly.password}}" }
       token_path: accessToken
 
 env_guard:
@@ -470,7 +470,7 @@ env_guard:
   synthetic_prefixes: [verify-, qa-]
 
 providers:
-  search_paths: [providers, "verify:.claude/skills/verify"]
+  search_paths: [providers, "verify:tools/verify"]
   port_base: 59993
   max_per_run: 6
 
@@ -480,34 +480,34 @@ slots:
   port_offset: { base: 2000, step: 100 }
   ports:
     kafka: 59092
-    kyc: 59981
-    pinbank: 59990
-    fiserv: 59991
-    fiserv_onboarding: 59992
+    identity: 59981
+    payments: 59990
+    shipping: 59991
+    shipping_events: 59992
   env:
     VERIFY_ROOT: "{{worktree}}"
-    COMPOSE_PROJECT_NAME: "moneria-qa-v{{slot}}"
+    COMPOSE_PROJECT_NAME: "shop-qa-v{{slot}}"
     VERIFY_ENCRYPTION_KEY: "{{random_hex_32}}"
-    VERIFY_PUBLIC_PORT: "{{services.public-api.port}}"
-    VERIFY_BACKOFFICE_PORT: "{{services.backoffice-api.port}}"
+    VERIFY_SHOP_PORT: "{{services.shop-api.port}}"
+    VERIFY_ADMIN_PORT: "{{services.admin-api.port}}"
     VERIFY_PG_PORT: "{{database.port}}"
     VERIFY_REDIS_PORT: "{{redis.port}}"
     VERIFY_KAFKA_PORT: "{{ports.kafka}}"
-    VERIFY_KYC_PORT: "{{ports.kyc}}"
-    VERIFY_PINBANK_JWKS_PORT: "{{ports.pinbank}}"
-    VERIFY_FISERV_PORT: "{{ports.fiserv}}"
-    VERIFY_FISERV_ONBOARDING_PORT: "{{ports.fiserv_onboarding}}"
+    VERIFY_IDENTITY_PORT: "{{ports.identity}}"
+    VERIFY_PAYMENTS_PORT: "{{ports.payments}}"
+    VERIFY_SHIPPING_PORT: "{{ports.shipping}}"
+    VERIFY_SHIPPING_EVENTS_PORT: "{{ports.shipping_events}}"
 
 lifecycle:
   prepare: "bun install --frozen-lockfile && bunx prisma generate"
-  up: "bash .claude/skills/verify/scripts/up.sh {{services}}"
-  down: "bash .claude/skills/verify/scripts/down.sh"
-  reset: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} rm -s -f -v kafka zookeeper"
-  teardown: "docker compose -f .claude/skills/verify/docker-compose.verify.yml -p moneria-qa-v{{slot}} down -v --remove-orphans"
+  up: "bash tools/verify/scripts/up.sh {{services}}"
+  down: "bash tools/verify/scripts/down.sh"
+  reset: "docker compose -f tools/verify/docker-compose.verify.yml -p shop-qa-v{{slot}} rm -s -f -v kafka zookeeper"
+  teardown: "docker compose -f tools/verify/docker-compose.verify.yml -p shop-qa-v{{slot}} down -v --remove-orphans"
 
 mutant:
   allow_paths: ["apps/", "libs/"]
-  deny_paths: ["libs/verify-cli/"]
+  deny_paths: ["libs/test-tools/"]
   copy_from_clean: ["node_modules", "dist"]
 
 formal:
@@ -530,10 +530,10 @@ touched (exit code `3`).
 ```yaml
 id: duplicate-reservation-race     # ^[A-Za-z0-9._-]+$, not "." or ".."
 title: Concurrent reservations for the same item keep only one active
-source: PR #412 / CashOut.tla DebitAtMostOnce
+source: PR #412 / Transfer.tla DebitAtMostOnce
 tags: [concurrency, ledger]        # optional tags for `run <DIR> --tag` / `--list`
 requires:                          # optional
-  services: [public-api]
+  services: [shop-api]
   flags: { ... }
   env: { ... }
   providers: [ ... ]
@@ -542,7 +542,7 @@ requires:                          # optional
   fixtures: [ ... ]
   forge_origin_ip: false
 formal:                            # optional (Section 5)
-  spec: formal/cash-out/CashOut.tla
+  spec: formal/transfer/Transfer.tla
   ...
 steps:                             # non-empty; at least one proof step (or strict formal spec)
   - type: http
@@ -1121,15 +1121,13 @@ Projection rules:
     preserve `observe_defaults` and compact redundant `probes`/`state` entries
     from `formal.initial` and generated steps while preserving exact resolved
     semantics.
-- **Real-spec example (`CashOut.tla`):** `Txs = {t1, t2, t3}`, `available`
-  projected from `AccountWallet.available`, `status` projected as
-  `{"t1": <Transaction.status>, "...": 0}`, `debits` projected as
-  `{"t1": <count>, "...": 0}`.
-- **Real-spec example (`CaptureSession.tla`):** `status` projected as string,
-  `required` as JSON array of capability strings (matches TLA+ set), `boundTo`
-  mapped from `deviceId` (with `default: "NONE"`), `uploads` as
-  `{"PERSONAL_DOCUMENT": <count>, "...": 0}`, `emitted` / `emittedExpired` as
-  outbox event counts.
+- **Example (`Shipment.tla`):** `Orders = {o1, o2, o3}`, `available` projected
+  from `stock.available`, `status` projected as `{"o1": <order.status>, "...": 0}`,
+  `taken` projected as `{"o1": <count>, "...": 0}`.
+- **Example (`UploadLink.tla`):** `status` projected as string, `required` as a JSON
+  array of photo names (matches a TLA+ set), `boundTo` mapped from `deviceId`
+  (with `default: "NONE"`), `uploads` as `{"COVER": <count>, "...": 0}`, `emitted`
+  as an outbox event count. Both models are in `crates/anabasis/tests/fixtures/formal`.
 
 ### 5.3 Formal Semantics Across Commands
 

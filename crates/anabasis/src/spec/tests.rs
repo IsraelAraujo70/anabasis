@@ -3,20 +3,20 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::config::ProjectConfig;
 
-const CASH_OUT_FORMAL_SPEC: &str = r#"
-id: cashout-concurrent-debit
-title: Concurrent cash-outs never overdraw the wallet and conform to CashOut.tla
-source: formal/cash-out/CashOut.tla AvailableNeverNegative
+const TRANSFER_FORMAL_SPEC: &str = r#"
+id: transfer-concurrent-debit
+title: Concurrent transfers never overdraw the wallet and conform to Transfer.tla
+source: formal/transfer/Transfer.tla AvailableNeverNegative
 requires:
-  services: [public-api]
+  services: [shop-api]
   env:
-    PIX_PROVIDER_ENABLED: "true"
+    PAYMENT_PROVIDER_ENABLED: "true"
   fixtures:
     - name: funded wallet
       sql: INSERT INTO "AccountWallet" (id, available) VALUES ('w1', 5);
 formal:
-  spec: formal/cash-out/CashOut.tla
-  cfg: formal/cash-out/pix.cfg
+  spec: formal/transfer/Transfer.tla
+  cfg: formal/transfer/Transfer.cfg
   constants:
     InitialBalance: 5
     Amount: 1
@@ -39,11 +39,11 @@ formal:
       status: { t1: "NONE", "...": 0 }
 steps:
   - type: http
-    name: submit cash-out request
-    service: public-api
+    name: submit transfer request
+    service: shop-api
     method: POST
-    path: /v1/pix/transfers
-    persona: merchantA
+    path: /v1/transfers
+    persona: customerA
     body: { amount: 1 }
     expect:
       status: 201
@@ -69,10 +69,10 @@ steps:
 
 #[test]
 fn parses_reproduction_with_formal_block_and_partial_state() {
-    let spec = ReproductionSpec::parse_str(CASH_OUT_FORMAL_SPEC).unwrap();
-    assert_eq!(spec.id, "cashout-concurrent-debit");
+    let spec = ReproductionSpec::parse_str(TRANSFER_FORMAL_SPEC).unwrap();
+    assert_eq!(spec.id, "transfer-concurrent-debit");
     let formal = spec.formal.as_ref().unwrap();
-    assert_eq!(formal.spec, "formal/cash-out/CashOut.tla");
+    assert_eq!(formal.spec, "formal/transfer/Transfer.tla");
     assert_eq!(formal.hidden, Some(4));
     assert_eq!(formal.hidden_actions, ["InternalStep"]);
     assert_eq!(formal.stutter, Some(true));
@@ -163,23 +163,23 @@ fn validates_cross_references_against_project_config() {
     let cfg = ProjectConfig::parse_str(
         r#"
 services:
-  public-api: { url: http://127.0.0.1:18080 }
-  backoffice-api: { url: http://127.0.0.1:18081 }
+  shop-api: { url: http://127.0.0.1:18080 }
+  admin-api: { url: http://127.0.0.1:18081 }
 personas:
-  merchantA:
-    service: public-api
+  customerA:
+    service: shop-api
     auth: { type: bearer, token: qa-tok }
 "#,
     )
     .unwrap();
 
-    let spec = ReproductionSpec::parse_str(CASH_OUT_FORMAL_SPEC).unwrap();
+    let spec = ReproductionSpec::parse_str(TRANSFER_FORMAL_SPEC).unwrap();
     spec.validate_against_config(&cfg).unwrap();
 
-    // Persona belonging to public-api used on backoffice-api is rejected.
-    let wrong_service = CASH_OUT_FORMAL_SPEC
-        .replace("services: [public-api]", "services: [backoffice-api]")
-        .replace("service: public-api", "service: backoffice-api");
+    // Persona belonging to shop-api used on admin-api is rejected.
+    let wrong_service = TRANSFER_FORMAL_SPEC
+        .replace("services: [shop-api]", "services: [admin-api]")
+        .replace("service: shop-api", "service: admin-api");
     let spec_wrong = ReproductionSpec::parse_str(&wrong_service).unwrap();
     assert!(spec_wrong.validate_against_config(&cfg).is_err());
 }
@@ -193,7 +193,7 @@ source: test
 steps:
   - type: http
     name: send forged ip
-    service: public-api
+    service: shop-api
     method: GET
     path: /ping
     headers: { x-forwarded-for: "198.51.100.1" }
@@ -209,8 +209,8 @@ steps:
   - type: http_concurrent
     name: race
     requests:
-      - { service: public-api, method: POST, path: /x }
-      - { service: public-api, method: POST, path: /x }
+      - { service: shop-api, method: POST, path: /x }
+      - { service: shop-api, method: POST, path: /x }
     expect:
       status: { one_of: [201, 409] }
       responses:
@@ -224,7 +224,7 @@ fn enforces_env_guard_headers_forged_ip_redis_and_secrets_in_spec() {
     let cfg = ProjectConfig::parse_str(
         r#"
 services:
-  public-api: { url: http://127.0.0.1:18080 }
+  shop-api: { url: http://127.0.0.1:18080 }
 env_guard:
   flag_prefix: VERIFY_
   synthetic_prefixes: [qa-, verify-]
@@ -246,7 +246,7 @@ requires:
 steps:
   - type: http
     name: send
-    service: public-api
+    service: shop-api
     method: GET
     path: /ping
     headers:
@@ -870,9 +870,9 @@ fn counts_postgres_sql_statements_across_lexical_edge_cases() {
     assert_eq!(
         count_sql_statements(
             r#"
-            INSERT INTO "Acquirer" (id, code) VALUES ('a1', 'SANDBOX');
-            DELETE FROM "AccountProvider" WHERE "accountId" = 'acc1';
-            INSERT INTO "AccountProvider" (id, "accountId") VALUES ('ap1', 'acc1');
+            INSERT INTO "Provider" (id, code) VALUES ('a1', 'SANDBOX');
+            DELETE FROM "AccountLink" WHERE "accountId" = 'acc1';
+            INSERT INTO "AccountLink" (id, "accountId") VALUES ('ap1', 'acc1');
             "#
         ),
         3
@@ -954,15 +954,15 @@ title: Multi-statement sql_write should be rejected
 source: test
 steps:
   - type: sql_write
-    name: merchantA with SANDBOX acquirer for PIX_TRANSFER
+    name: customerA with SANDBOX provider for CARD_TRANSFER
     role: setup
     statement: |
-      INSERT INTO "Acquirer" (id, code) VALUES ('a1', 'SANDBOX');
-      DELETE FROM "AccountProvider" WHERE "accountId" = 'acc1';
-      INSERT INTO "AccountProvider" (id, "accountId") VALUES ('ap1', 'acc1');
+      INSERT INTO "Provider" (id, code) VALUES ('a1', 'SANDBOX');
+      DELETE FROM "AccountLink" WHERE "accountId" = 'acc1';
+      INSERT INTO "AccountLink" (id, "accountId") VALUES ('ap1', 'acc1');
   - type: http
     name: check
-    service: public-api
+    service: shop-api
     method: GET
     path: /health
     expect: { status: 200 }
@@ -989,7 +989,7 @@ steps:
     statement: "-- only a comment ;"
   - type: http
     name: check
-    service: public-api
+    service: shop-api
     method: GET
     path: /health
     expect: { status: 200 }
@@ -1062,7 +1062,7 @@ formal:
 steps:
   - type: http
     name: check
-    service: public-api
+    service: shop-api
     method: GET
     path: /health
     expect: { status: 200 }
@@ -1088,9 +1088,9 @@ requires:
   fixtures:
     - name: multi-statement fixture
       sql: |
-        INSERT INTO "Acquirer" (id, code) VALUES ('a1', 'SANDBOX');
-        DELETE FROM "AccountProvider" WHERE "accountId" = 'acc1';
-        INSERT INTO "AccountProvider" (id, "accountId") VALUES ('ap1', 'acc1');
+        INSERT INTO "Provider" (id, code) VALUES ('a1', 'SANDBOX');
+        DELETE FROM "AccountLink" WHERE "accountId" = 'acc1';
+        INSERT INTO "AccountLink" (id, "accountId") VALUES ('ap1', 'acc1');
 formal:
   spec: Spec.tla
   probes:
@@ -1139,7 +1139,7 @@ steps:
     seconds: 1
   - type: http
     name: check
-    service: public-api
+    service: shop-api
     method: GET
     path: /health
     expect: { status: 200 }

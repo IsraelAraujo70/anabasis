@@ -11,8 +11,11 @@ const GUIDE: &str = "https://github.com/IsraelAraujo70/anabasis/blob/main/docs/m
 /// The message for a command line that uses a removed command, with the command to run
 /// instead and the arguments it was given. `None` for any other command line.
 pub(crate) fn command_message(args: &[String]) -> Option<String> {
-    let at = subcommand_index(args)?;
-    let (new, why) = match args[at].as_str() {
+    let mut at = subcommand_index(args)?;
+    if args[at] == "help" {
+        at += 1;
+    }
+    let (new, why) = match args.get(at)?.as_str() {
         "setup" => ("init", "`init` now does what `setup` did"),
         "suite" => ("run", "`run` takes a spec or a folder of specs"),
         "mutant-suite" => (
@@ -120,6 +123,9 @@ mod tests {
                 "anabasis mutant-suite specs --mutants mutants --min-score 80",
                 "anabasis mutant specs --mutant mutants --min-score 80",
             ),
+            ("anabasis help setup", "anabasis help init"),
+            ("anabasis help suite", "anabasis help run"),
+            ("anabasis help mutant-suite", "anabasis help mutant"),
             (
                 "anabasis mutant-suite specs --mutants=mutants --repo ../api",
                 "anabasis mutant specs --mutant=mutants --repo ../api",
@@ -146,6 +152,8 @@ mod tests {
         for line in [
             "anabasis",
             "anabasis --help",
+            "anabasis help",
+            "anabasis help run",
             "anabasis run suite",
             "anabasis --config suite run specs",
             "anabasis pr-proof --suite suite.json",

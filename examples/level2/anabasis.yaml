@@ -1,0 +1,149 @@
+version: 2
+
+repo: ../shop
+workdir: .anabasis
+http_delay_ms: 400
+
+services:
+  shop-api:
+    port: 18080
+    log_file: .verify/logs/shop-api.log
+    pid_file: .verify/shop-api.pid
+    healthcheck:
+      path: /health
+      status: 200
+      timeout_s: 60
+  admin-api:
+    port: 18081
+    log_file: .verify/logs/admin-api.log
+    pid_file: .verify/admin-api.pid
+    healthcheck:
+      path: /health
+      status: 200
+      timeout_s: 60
+
+database:
+  kind: postgres
+  port: 55432
+  database: shop_verify
+  template: shop_qa_clean
+  admin_url: "host=127.0.0.1 port={{database.port}} user=postgres password=postgres dbname=postgres connect_timeout=5"
+  role:
+    name: shop_qa_repro
+    password: shop-qa-repro
+
+redis:
+  port: 56379
+  password: verify
+  flush_on_reset: true
+
+personas:
+  customerA:
+    service: shop-api
+    auth:
+      type: http_login
+      path: /auth/login
+      expect_status: 201
+      credentials_file: tests/fixtures/accounts.json
+      body:
+        identifier: "{{fixtures.shop.customerA.email}}"
+        password: "{{fixtures.shop.customerA.password}}"
+      token_path: accessToken
+  customerB:
+    service: shop-api
+    auth:
+      type: http_login
+      path: /auth/login
+      expect_status: 201
+      credentials_file: tests/fixtures/accounts.json
+      body:
+        identifier: "{{fixtures.shop.customerB.email}}"
+        password: "{{fixtures.shop.customerB.password}}"
+      token_path: accessToken
+  admin:
+    service: admin-api
+    auth:
+      type: http_login
+      path: /staff/login
+      expect_status: 201
+      credentials_file: tests/fixtures/accounts.json
+      body:
+        email: "{{fixtures.staff.admin.email}}"
+        password: "{{fixtures.staff.admin.password}}"
+      token_path: accessToken
+  reviewer:
+    service: admin-api
+    auth:
+      type: http_login
+      path: /staff/login
+      expect_status: 201
+      credentials_file: tests/fixtures/accounts.json
+      body:
+        email: "{{fixtures.staff.reviewer.email}}"
+        password: "{{fixtures.staff.reviewer.password}}"
+      token_path: accessToken
+  readOnly:
+    service: admin-api
+    auth:
+      type: http_login
+      path: /staff/login
+      expect_status: 201
+      credentials_file: tests/fixtures/accounts.json
+      body:
+        email: "{{fixtures.staff.readOnly.email}}"
+        password: "{{fixtures.staff.readOnly.password}}"
+      token_path: accessToken
+
+env_guard:
+  dead_proxy: http://127.0.0.1:9
+  flag_prefix: VERIFY_
+  synthetic_prefixes: [verify-, qa-]
+
+providers:
+  search_paths: [providers, "verify:tools/verify"]
+  port_base: 59993
+  max_per_run: 6
+
+slots:
+  default: 4
+  max: 8
+  port_offset:
+    base: 2000
+    step: 100
+  ports:
+    kafka: 59092
+    identity: 59981
+    payments: 59990
+    shipping: 59991
+    shipping_events: 59992
+  env:
+    VERIFY_ROOT: "{{worktree}}"
+    COMPOSE_PROJECT_NAME: "shop-qa-v{{slot}}"
+    VERIFY_ENCRYPTION_KEY: "{{random_hex_32}}"
+    VERIFY_SHOP_PORT: "{{services.shop-api.port}}"
+    VERIFY_ADMIN_PORT: "{{services.admin-api.port}}"
+    VERIFY_PG_PORT: "{{database.port}}"
+    VERIFY_REDIS_PORT: "{{redis.port}}"
+    VERIFY_KAFKA_PORT: "{{ports.kafka}}"
+    VERIFY_IDENTITY_PORT: "{{ports.identity}}"
+    VERIFY_PAYMENTS_PORT: "{{ports.payments}}"
+    VERIFY_SHIPPING_PORT: "{{ports.shipping}}"
+    VERIFY_SHIPPING_EVENTS_PORT: "{{ports.shipping_events}}"
+
+lifecycle:
+  prepare: "bun install --frozen-lockfile && bunx prisma generate"
+  up: "bash tools/verify/scripts/up.sh {{services}}"
+  down: "bash tools/verify/scripts/down.sh"
+  reset: "docker compose -f tools/verify/docker-compose.verify.yml -p shop-qa-v{{slot}} rm -s -f -v kafka zookeeper"
+  teardown: "docker compose -f tools/verify/docker-compose.verify.yml -p shop-qa-v{{slot}} down -v --remove-orphans"
+
+mutant:
+  allow_paths: ["apps/", "libs/"]
+  deny_paths: ["libs/test-tools/"]
+  copy_from_clean: ["node_modules", "dist"]
+
+formal:
+  library_paths: ["formal"]
+  default_hidden: 0
+  default_stutter: true
+  default_limit: 100000

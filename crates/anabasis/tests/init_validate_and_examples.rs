@@ -1,7 +1,7 @@
 //! End-to-end CLI tests for Slice 7:
 //! 1. `anabasis init` (Level 1 & Level 2, overwrite refusal exit 3, `--force`) + `anabasis validate`.
 //! 2. `anabasis validate` on single spec, suite directory, broken TLA+ model, and `--no-formal`.
-//! 3. `examples/moneria-api/anabasis.yaml` Level 2 template config validation.
+//! 3. `examples/level2/anabasis.yaml` Level 2 template config validation.
 //! 4. `examples/python-wallet/` end-to-end: `anabasis validate` + `anabasis run <DIR>` against the
 //!    real Python 3 stdlib wallet server verifying `Pass`, `formal_coverage`, uncovered-action
 //!    witnesses, and `replay.html`.
@@ -137,12 +137,12 @@ steps:
 }
 
 #[test]
-fn moneria_api_level2_example_config_parses_and_validates() {
-    let cfg_path = repo_root().join("examples/moneria-api/anabasis.yaml");
-    let cfg = ProjectConfig::load(&cfg_path).expect("examples/moneria-api/anabasis.yaml valid");
+fn level2_example_config_parses_and_validates() {
+    let cfg_path = repo_root().join("examples/level2/anabasis.yaml");
+    let cfg = ProjectConfig::load(&cfg_path).expect("examples/level2/anabasis.yaml valid");
     assert!(cfg.is_level2());
-    assert!(cfg.services.contains_key("public-api"));
-    assert!(cfg.services.contains_key("backoffice-api"));
+    assert!(cfg.services.contains_key("shop-api"));
+    assert!(cfg.services.contains_key("admin-api"));
     assert_eq!(cfg.personas.len(), 5);
     assert!(cfg.database.is_some());
     assert!(cfg.redis.is_some());
@@ -150,7 +150,7 @@ fn moneria_api_level2_example_config_parses_and_validates() {
     assert!(cfg.lifecycle.is_some());
 
     let (code, _, json, stderr) = run_bin(&["--config", cfg_path.to_str().unwrap(), "validate"]);
-    assert_eq!(code, 0, "moneria-api validate failed: {stderr}");
+    assert_eq!(code, 0, "level2 validate failed: {stderr}");
     assert_eq!(json["valid"], true);
     assert_eq!(json["level"], 2);
 }
@@ -335,12 +335,12 @@ title: Multi-statement sql_write
 source: test
 steps:
   - type: sql_write
-    name: seed acquirer and account provider
+    name: seed provider and account link
     role: setup
     statement: |
-      INSERT INTO "Acquirer" (id) VALUES ('a1');
-      DELETE FROM "AccountProvider" WHERE id = 'p1';
-      INSERT INTO "AccountProvider" (id) VALUES ('p2');
+      INSERT INTO "Provider" (id) VALUES ('a1');
+      DELETE FROM "AccountLink" WHERE id = 'p1';
+      INSERT INTO "AccountLink" (id) VALUES ('p2');
   - type: http
     name: health
     service: api

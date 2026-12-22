@@ -50,7 +50,7 @@ fn make_model_coverage(
                 .map(|a| CoveredAction {
                     action: (*a).to_string(),
                     executions: 2,
-                    spec_ids: vec!["cashout-flow".to_string()],
+                    spec_ids: vec!["transfer-flow".to_string()],
                 })
                 .collect(),
             inferred_actions: Vec::new(),
@@ -178,13 +178,13 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
     let explore_dir = tmp.path().join("explore");
     let out_dir = tmp.path().join("out");
 
-    // Baseline suite: CashOut.tla 3/21 (14.3%)
+    // Baseline suite: Transfer.tla 3/21 (14.3%)
     let baseline = make_suite_output(
         &base_dir,
         "1111111111111111111111111111111111111111",
-        &[("cashout-basic", SuiteStatus::Pass, None)],
+        &[("transfer-basic", SuiteStatus::Pass, None)],
         vec![make_model_coverage(
-            "CashOut.tla",
+            "Transfer.tla",
             21,
             &["InitDebit", "Reserve", "FailDebit"],
             &[("Approve", &["InitDebit", "Approve"])],
@@ -193,16 +193,16 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
     let baseline_json = base_dir.join("baseline_suite.json");
     write_json(&baseline_json, &serde_json::to_value(&baseline).unwrap());
 
-    // Current suite: CashOut.tla 8/21 (38.1%) (+23.8 pp)
+    // Current suite: Transfer.tla 8/21 (38.1%) (+23.8 pp)
     let suite = make_suite_output(
         &suite_dir,
         "abcdef1234567890abcdef1234567890abcdef12",
         &[
-            ("cashout-basic", SuiteStatus::Pass, None),
-            ("cashout-settle", SuiteStatus::Pass, None),
+            ("transfer-basic", SuiteStatus::Pass, None),
+            ("transfer-settle", SuiteStatus::Pass, None),
         ],
         vec![make_model_coverage(
-            "CashOut.tla",
+            "Transfer.tla",
             21,
             &[
                 "InitDebit",
@@ -230,8 +230,8 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
     write_json(
         &pair_json,
         &json!({
-            "spec_id": "cashout-race-fix",
-            "title": "Prevent double debit during concurrent cashout",
+            "spec_id": "transfer-race-fix",
+            "title": "Prevent double debit during concurrent transfer",
             "source": "PR #245",
             "before_sha": "1111111111111111111111111111111111111111",
             "after_sha": "abcdef1234567890abcdef1234567890abcdef12",
@@ -251,7 +251,7 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
     write_json(
         &mutant_json,
         &json!({
-            "spec_id": "cashout-race-fix",
+            "spec_id": "transfer-race-fix",
             "title": "Single mutant",
             "sha": "abcdef1234567890abcdef1234567890abcdef12",
             "mutant": { "hash": "cafebabe1234" },
@@ -262,7 +262,7 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
     // Mutant suite (Formal Mutation Score: 100% combined, 75% formal, 75% concrete)
     let ms = make_mutant_suite_output(
         &ms_dir,
-        "cashout-race-fix",
+        "transfer-race-fix",
         &[
             MutantClassification::KilledByBoth,
             MutantClassification::KilledByBoth,
@@ -281,7 +281,7 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
     write_json(
         &explore_json,
         &json!({
-            "spec": "CashOut.tla",
+            "spec": "Transfer.tla",
             "iterations": 250,
             "unique_states": 142,
             "coverage_pct": 85.7,
@@ -298,7 +298,7 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
         mutant_suites: vec![ms_json],
         explore: Some(explore_json),
         sha: Some("abcdef1234567890abcdef1234567890abcdef12".to_string()),
-        title: Some("Fix concurrent cashout double debit".to_string()),
+        title: Some("Fix concurrent transfer double debit".to_string()),
         out_dir: out_dir.clone(),
         no_formal_regression: true,
     })
@@ -316,7 +316,7 @@ fn full_pr_proof_bundle_with_tla_delta_pair_mutant_suite_explore_and_regression_
     assert_eq!(fc.status, LayerStatus::Pass);
     assert_eq!(fc.models.len(), 1);
     let m = &fc.models[0];
-    assert_eq!(m.spec, "CashOut.tla");
+    assert_eq!(m.spec, "Transfer.tla");
     assert_eq!(m.baseline_covered, Some(3));
     assert_eq!(m.baseline_total, Some(21));
     assert_eq!(m.baseline_pct, Some(14.3));
