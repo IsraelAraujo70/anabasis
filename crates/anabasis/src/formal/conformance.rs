@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use everystate::conform::{
-    BehaviorStep, ConformOptions, Json as EverystateJson, MAX_BURST, Report as EverystateReport,
-    check_trace, to_json,
+    BehaviorStep, ConformOptions, Json as EverystateJson, REST_KEY, Report as EverystateReport,
+    check_trace, params_match, to_json,
 };
 use everystate::eval::StateRef;
 use everystate::model::{Action, Model};
@@ -17,8 +17,11 @@ use crate::config::FormalDefaults;
 use crate::redact;
 use crate::spec::{Actor, FormalMode, FormalSpec};
 
-use super::model::{FormalLoadError, FormalLoadErrorKind, LoadedModel, display_path, load_model};
-use super::projection::{ObservedBurstAction, ProjectedObservation};
+use super::model::{
+    FormalLoadError, FormalLoadErrorKind, LoadedModel, display_path, load_model, refuse_params,
+};
+use super::params::{self, NamedAction, missing_params};
+use super::projection::{ObservedBurstAction, ProjectedObservation, action_label};
 use super::run_in_everystate_thread;
 
 // -----------------------------------------------------------------------------
@@ -376,6 +379,7 @@ pub fn effective_conform_options(formal: &FormalSpec, defaults: &FormalDefaults)
     ConformOptions {
         hidden: formal.hidden.unwrap_or(defaults.default_hidden),
         hidden_actions: Some(formal.hidden_actions.clone()),
+        reads: Vec::new(),
         stutter: formal.stutter.unwrap_or(defaults.default_stutter),
         limit: formal.limit.unwrap_or(defaults.default_limit),
         behavior: true,
@@ -396,17 +400,16 @@ pub fn check_formal_trace_on_model(
         .map(ProjectedObservation::to_jsonl_line)
         .collect::<Result<_>>()?;
     let jsonl = trace_lines.join("\n");
-    let opts = effective_conform_options(formal, defaults);
+    // An internal action does not wait for the read that names it.
+    let by_reads = |(i, o): (usize, &ProjectedObservation)| {
+        let entries = o.named_by_reads().into_iter();
+        entries.map(|n| (i, n.0)).collect::<Vec<_>>()
+    };
+    let opts = ConformOptions {
+        reads: observations.iter().enumerate().flat_map(by_reads).collect(),
+        ..effective_conform_options(formal, defaults)
+    };
     let mut raw_report = check_trace(&loaded.model, &jsonl, &opts);
-    let mut observations = observations.to_vec();
-    while raw_report.status == "mismatch"
-        && let Some((index, _, _)) = &raw_report.failed
-        && let Some((earlier, report)) =
-            already_happened(&loaded.model, &observations, *index - 1, &opts)?
-    {
-        observations = earlier;
-        raw_report = report;
-    }
     if raw_report.status == "mismatch"
         && let Some((index, _, _)) = &raw_report.failed
         && let Some((message, hint)) =
@@ -415,70 +418,103 @@ pub fn check_formal_trace_on_model(
         raw_report.message = message;
         raw_report.hints.extend(hint.map(str::to_string));
     }
-    Ok(build_formal_report(
-        loaded,
-        formal.mode,
-        &observations,
-        trace_lines,
-        &raw_report,
-    ))
+    let mut report =
+        build_formal_report(loaded, formal.mode, observations, trace_lines, &raw_report);
+    if report.status == FormalStatus::Conforms
+        && let Some((index, action)) = named_and_not_seen(&loaded.model, observations, &opts)?
+    {
+        let named = &observations[index - 1];
+        report.status = FormalStatus::TraceError;
+        report.verdict_effect = verdict_effect_for(report.mode, report.status);
+        report.matched = index - 1;
+        report.message = format!(
+            "step '{}' only reads, and names {action}, but nothing it reads shows that {action} \
+             happened: the values can be the same without it. Read in observe.state a value that \
+             {action} changes, or, if it is internal, list it in formal.hidden_actions, with \
+             hidden above 0. If a request asks the service for it, name it there instead.",
+            named.step_name.as_deref().unwrap_or("?"),
+        );
+        let notes = report.diagnostics.take().map_or_else(Vec::new, |d| d.notes);
+        report.diagnostics = Some(FormalDiagnostics {
+            failed_observation_index: Some(index),
+            failed_observation: Some(named.to_trace_value()),
+            step_index: named.step_index,
+            step_name: named.step_name.clone(),
+            notes,
+            ..FormalDiagnostics::default()
+        });
+    }
+    Ok(report)
 }
 
-/// An internal action does not wait for the read that names it: the service may have done it before
-/// an earlier observation, unobserved. When `trace` fails at `at` because of that, returns it with
-/// the action in the latest observation where it fits, and the report of the check. The action
-/// still has to have happened.
-fn already_happened(
+/// Whether each value in `read` is also in `before`, what an earlier observation says of the same
+/// variable.
+fn reads_same(read: &Value, before: Option<&Value>) -> bool {
+    match (read, before) {
+        (Value::Object(read), Some(Value::Object(before))) => {
+            let whole = !read.contains_key(REST_KEY);
+            let mut parts = read.iter().filter(|(key, _)| *key != REST_KEY);
+            (!whole || read.len() == before.len())
+                && parts.all(|(key, read)| reads_same(read, before.get(key)))
+        }
+        (Value::Object(read), Some(Value::Array(before))) => read.iter().all(|(key, read)| {
+            let place = key.parse().ok().and_then(|n: usize| n.checked_sub(1));
+            key == REST_KEY || reads_same(read, place.and_then(|n| before.get(n)))
+        }),
+        (read, before) => before == Some(read),
+    }
+}
+
+/// The first action, with its observation, that only a read names, that is not in `hidden_actions`,
+/// and that nothing read shows:
+///
+/// - the action changes nothing that is read, in any state the service may have been in;
+/// - or everything read is what the observation before read;
+/// - or the trace up to there conforms without the action and without unobserved steps.
+///
+/// The service may be right, so this is a problem of the spec. A longer `hidden_actions` only makes
+/// the first one rarer, and the others do not depend on it, so it never makes a trace that conformed
+/// fail here.
+fn named_and_not_seen(
     model: &Model,
     trace: &[ProjectedObservation],
-    at: usize,
     opts: &ConformOptions,
-) -> Result<Option<(Vec<ProjectedObservation>, EverystateReport)>> {
-    let Some(action) = &trace[at].action else {
-        return Ok(None);
-    };
-    let internal = opts.hidden_actions.iter().flatten().any(|a| a == action);
-    if !internal || opts.hidden == 0 || trace[at].actors != [Actor::Reader] {
+) -> Result<Option<(usize, String)>> {
+    let listed = |action: &str| opts.hidden_actions.iter().flatten().any(|a| a == action);
+    let mut named = Vec::new();
+    for (i, observation) in trace.iter().enumerate() {
+        let by_reads = observation.named_by_reads().into_iter();
+        named.extend(by_reads.filter(|n| !listed(n.1)).map(|n| (i, n)));
+    }
+    if named.is_empty() {
         return Ok(None);
     }
-    let entry = |action: &str, params: &Option<Value>, happened| {
-        Some(ObservedBurstAction {
-            action: action.to_string(),
-            params: params.clone(),
-            happened: Some(happened),
-            when_disabled: false,
-            answer: None,
-            named_at: None,
-        })
+    // What the spec says of the state by itself is no evidence at these observations.
+    let line =
+        |(i, observation): (usize, &ProjectedObservation)| match named.iter().any(|n| n.0 == i) {
+            true => observation.only_read().to_jsonl_line(),
+            false => observation.to_jsonl_line(),
+        };
+    let lines: Vec<String> = trace.iter().enumerate().map(line).collect::<Result<_>>()?;
+    let unseen = check_trace(model, &lines.join("\n"), opts).unseen;
+    let strict = ConformOptions {
+        hidden: 0,
+        ..opts.clone()
     };
-    let mut done = entry(action, &trace[at].params, true);
-    if let Some(done) = &mut done {
-        done.named_at = Some(at + 1);
-    }
-    let mut moved = trace.to_vec();
-    moved[at].burst = vec![entry(action, &trace[at].params, false)];
-    moved[at].action = None;
-    moved[at].params = None;
-    for earlier in (0..at).rev() {
-        let mut candidate = moved.clone();
-        let obs = &mut candidate[earlier];
-        if let Some(own) = obs.action.take() {
-            obs.burst = vec![entry(&own, &obs.params.take(), true)];
-        }
-        // (the first observation, when it names nothing, is the initial state)
-        if (earlier == 0 && obs.burst.is_empty()) || obs.burst.len() >= MAX_BURST {
-            continue;
-        }
-        obs.actors.resize(obs.burst.len(), Actor::Service);
-        obs.burst.push(done.clone());
-        obs.actors.push(Actor::Reader);
-        let lines: Vec<String> = candidate
-            .iter()
-            .map(ProjectedObservation::to_jsonl_line)
-            .collect::<Result<_>>()?;
-        let report = check_trace(model, &lines.join("\n"), opts);
-        if report.matched > at {
-            return Ok(Some((candidate, report)));
+    for &(i, (entry, action, params)) in &named {
+        let observation = trace[i].only_read();
+        let before = i.checked_sub(1).map(|before| &trace[before].state);
+        let alone = observation.burst.len() <= 1;
+        let mut read = observation.state.iter();
+        let same =
+            alone && read.all(|(var, read)| reads_same(read, before.and_then(|b| b.get(var))));
+        let without = || -> Result<bool> {
+            let mut lines = lines[..i].to_vec();
+            lines.push(observation.without(entry).to_jsonl_line()?);
+            Ok(check_trace(model, &lines.join("\n"), &strict).matched == i + 1)
+        };
+        if unseen.contains(&(i, entry)) || same || without()? {
+            return Ok(Some((i + 1, action_label(action, params))));
         }
     }
     Ok(None)
@@ -610,6 +646,11 @@ pub fn check_formal_trace(
 
     run_in_everystate_thread(move || {
         let loaded = load_model(&formal, &defaults, &search_roots)?;
+        let named: Vec<NamedAction> = observations
+            .iter()
+            .flat_map(NamedAction::observed)
+            .collect();
+        refuse_params(&loaded, missing_params(&loaded.model, &named))?;
         check_formal_trace_on_model(&loaded, &formal, &defaults, &observations).map_err(|e| {
             FormalLoadError::new(
                 FormalLoadErrorKind::InternalError,
@@ -680,7 +721,8 @@ fn build_formal_report(
         .map(|(idx, step)| convert_behavior_step(idx + 1, step, model, observations))
         .collect();
 
-    credit_actions(&mut behavior, observations);
+    let steps = raw.behavior.as_deref().unwrap_or(&[]);
+    credit_actions(&mut behavior, steps, model, observations);
 
     let actions_where = |wanted: &dyn Fn(&FormalBehaviorStep) -> bool| -> BTreeSet<String> {
         let steps = behavior.iter().filter(|step| wanted(step));
@@ -727,8 +769,14 @@ fn build_formal_report(
 /// One named by a read does only if a value read is new and is what the action made it: a `SELECT`
 /// that would have given the same answer without the action shows nothing. One the service was
 /// asked for does, by its answer, unless it takes unobserved steps, which undo it or which it undoes,
-/// to explain that nothing it changes looks different.
-fn credit_actions(behavior: &mut [FormalBehaviorStep], observations: &[ProjectedObservation]) {
+/// to explain that nothing it changes looks different. An answer that does not tell whether it
+/// happened shows nothing, so a value has to.
+fn credit_actions(
+    behavior: &mut [FormalBehaviorStep],
+    steps: &[BehaviorStep],
+    model: &Model,
+    observations: &[ProjectedObservation],
+) {
     // Where the behavior is at each observation.
     let mut at = vec![0; observations.len() + 1];
     for (i, step) in behavior.iter().enumerate() {
@@ -736,30 +784,76 @@ fn credit_actions(behavior: &mut [FormalBehaviorStep], observations: &[Projected
             at[observation] = i;
         }
     }
+    credit_earlier_steps(behavior, steps, model, observations, &at);
     for i in 1..behavior.len() {
-        let step = &behavior[i];
-        let (Some(label), Some(first), false) =
-            (&step.action_label, step.observation_index, step.inferred)
-        else {
+        let (Some(entry), Some(first)) = (steps[i].entry, behavior[i].observation_index) else {
             continue;
         };
         let state = |i: usize| &behavior[i].state;
         let last = state(at[first - 1]);
-        let (actor, named_at) = observations[first - 1].credit(label);
+        let (actor, answered) = observations[first - 1].credit(entry);
         let inferred = match actor {
             Actor::Test => {
                 behavior[i].simulated = true;
                 continue;
             }
-            Actor::Reader => !(first..=named_at.unwrap_or(first))
-                .any(|m| observations[m - 1].shows(last, state(i - 1), state(i), state(at[m]))),
-            Actor::Service => {
+            Actor::Service if answered => {
                 let mut others = behavior[at[first - 1] + 1..=at[first].max(i)].iter();
                 others.any(|s| s.action.is_some() && s.observation_index.is_none())
                     && observations[first - 1].hides(last, state(i - 1), state(i), state(at[first]))
             }
+            Actor::Reader | Actor::Service => {
+                !observations[first - 1].shows(last, state(i - 1), state(i), state(at[first]))
+            }
         };
         behavior[i].inferred = inferred;
+    }
+}
+
+/// A read may name an internal action that the service did before an earlier observation. The latest
+/// such step that no other read names is the one it saw, if some value read by then shows it.
+fn credit_earlier_steps(
+    behavior: &mut [FormalBehaviorStep],
+    steps: &[BehaviorStep],
+    model: &Model,
+    observations: &[ProjectedObservation],
+    at: &[usize],
+) {
+    let mut named = BTreeSet::new();
+    for (n, observation) in observations.iter().enumerate() {
+        let read = n + 1;
+        let [(_, action, params)] = observation.named_by_reads()[..] else {
+            continue;
+        };
+        let now = |s: &BehaviorStep| s.line == Some(read) && s.entry.is_some();
+        if steps.iter().any(now) {
+            continue;
+        }
+        let params = params.map(params::to_json);
+        let matches = |s: &BehaviorStep| {
+            let step = s.action.map(|ai| &model.actions[ai]);
+            s.entry.is_none()
+                && step.is_some_and(|step| {
+                    step.part_name() == action
+                        && params.as_ref().is_none_or(|p| params_match(p, step))
+                })
+        };
+        let earlier = (1..=at[read]).rev();
+        let mut earlier = earlier.filter(|i| matches(&steps[*i]) && !named.contains(i));
+        let Some(i) = earlier.next() else { continue };
+        named.insert(i);
+        let first = (1..=read).find(|m| at[*m] >= i).unwrap_or(read);
+        let state = |i: usize| &behavior[i].state;
+        let last = state(at[first - 1]);
+        let shown = (first..=read)
+            .any(|m| observations[m - 1].shows(last, state(i - 1), state(i), state(at[m])));
+        if shown {
+            let step = &mut behavior[i];
+            step.inferred = false;
+            step.observation_index = Some(read);
+            step.step_index = observation.step_index;
+            step.step_name.clone_from(&observation.step_name);
+        }
     }
 }
 

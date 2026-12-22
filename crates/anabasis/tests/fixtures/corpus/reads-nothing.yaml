@@ -1,0 +1,25 @@
+id: reads-nothing
+title: Observations that read nothing of the service
+source: planted-bug corpus
+requires:
+  services: [wallet]
+formal:
+  spec: WalletLedger.tla
+  cfg: WalletLedger.cfg
+steps:
+  - type: http
+    name: open-t1
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+  - type: http
+    name: open-t2
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t2 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t2] }

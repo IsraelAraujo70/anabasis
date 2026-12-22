@@ -159,8 +159,7 @@ pub(super) fn load_target_specs(
                 spec_target.display()
             );
         }
-        let spec = ReproductionSpec::load(spec_target)?;
-        spec.validate_against_config(&workbench.config)?;
+        let spec = ReproductionSpec::load_for(spec_target, &workbench.config)?;
         let loaded = LoadedSpec {
             id: spec.id.clone(),
             file: spec_target.to_path_buf(),

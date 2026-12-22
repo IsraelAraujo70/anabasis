@@ -791,6 +791,7 @@ calls:
     POST: wallet/tx/open
     body: { tx: "{{param.0}}" }
     expect: [200, 409]
+    refused: [409]
   Approve:
     POST: wallet/tx/approve
     body: { tx: "{{param.0}}" }

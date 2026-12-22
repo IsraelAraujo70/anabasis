@@ -693,8 +693,7 @@ fn exec_pair(args: PairArgs) -> Result<(u8, Value)> {
     if workbench.repo.is_none() {
         bail!("'anabasis_pair' requires Level 2 configuration with 'repo' (or repo parameter)");
     }
-    let spec = ReproductionSpec::load(&args.spec)?;
-    spec.validate_against_config(&workbench.config)?;
+    let spec = ReproductionSpec::load_for(&args.spec, &workbench.config)?;
     let spec_dir = spec_parent_dir(&args.spec);
     let output = crate::pair::run_pair(
         &workbench,

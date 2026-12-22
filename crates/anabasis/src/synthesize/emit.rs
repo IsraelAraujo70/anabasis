@@ -88,7 +88,7 @@ pub(super) fn compile_trace_to_spec(
             action: tr.action.clone(),
             burst: match steps.as_slice() {
                 [Step::Http(h)] if action.single_request().is_some() => {
-                    Some(tr.burst_action(action, &h.expect.status))
+                    Some(tr.entry_of(action, h))
                 }
                 _ => None,
             },
@@ -449,6 +449,15 @@ fn compact_step_observations(step: &mut Step, defaults: &ObserveDefaults) {
 /// and empty default structural collections while preserving user payloads)
 /// and validates the result with [`ReproductionSpec::parse_str`].
 pub(crate) fn render_and_validate_spec(spec: &ReproductionSpec) -> Result<String> {
+    let observed = spec.steps.iter().filter_map(|s| Some((s, s.observe()?)));
+    for (step, observe) in observed {
+        if observe.action.is_none() && observe.burst.is_empty() {
+            bail!(
+                "internal error: step '{}' is observed without its action",
+                step.name()
+            );
+        }
+    }
     let mut root = serde_yaml::to_value(spec).context("failed to serialize ReproductionSpec")?;
     untag(&mut root);
     prune_spec_defaults(&mut root);

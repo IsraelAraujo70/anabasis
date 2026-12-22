@@ -145,6 +145,223 @@ If the action is internal, and no request, job or webhook shows it, name it:
 `hidden: 1` and `hidden_actions: [ReadBalance]` in `formal`. If neither is true,
 the service did something the model forbids. That is a bug.
 
+## An observation without an action is not a step
+
+In v2, `observe: {}` matched a step of any action. A request that was refused, or that
+only renamed something, could stand for a payment that nobody saw.
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+  - type: http
+    name: approve
+    service: wallet
+    method: POST
+    path: /tx/approve
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: {}
+```
+
+It now says that nothing happened in the step, and the run fails (exit `1`):
+
+```text
+Approve(t1) would explain them. If that is what this step does, write it in observe.action.
+```
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+  - type: http
+    name: approve
+    service: wallet
+    method: POST
+    path: /tx/approve
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: Approve, params: [t1] }
+```
+
+If the action is internal, list it in `hidden_actions`. If the step does nothing,
+keep `observe: {}`: a failure in a later step then says which action was never
+observed. With `stutter: false`, which asks for something to happen, `validate`
+refuses such an observation when `hidden_actions` is empty.
+
+## A read has to show the action it names
+
+In a spec that reads only the balance:
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+  - type: http
+    name: approve
+    service: wallet
+    method: POST
+    path: /tx/approve
+    body: { tx: t1 }
+    expect: { status: 200 }
+  - type: http
+    name: look
+    service: wallet
+    method: GET
+    path: /state
+    expect: { status: 200 }
+    observe: { action: Approve, params: [t1] }
+```
+
+the balance does not change with the approval, so nothing shows it. There is no
+verdict (exit `2`):
+
+```text
+step 'look' only reads, and names Approve(t1), but nothing it reads shows that Approve(t1) happened
+```
+
+Read a value that the action changes:
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+  - type: http
+    name: approve
+    service: wallet
+    method: POST
+    path: /tx/approve
+    body: { tx: t1 }
+    expect: { status: 200 }
+  - type: http
+    name: look
+    service: wallet
+    method: GET
+    path: /state
+    expect: { status: 200 }
+    observe:
+      action: Approve
+      params: [t1]
+      state: { status: { t1: { from: step.status.t1 }, "...": 0 } }
+```
+
+Or list the action in `hidden_actions`, if it is internal, or name it on the request
+that asks for it.
+
+## The answer says whether the action happened
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: { one_of: [200, 409] } }
+    observe: { action: OpenAndDebit, params: [t1] }
+```
+
+A `409` counted as an opening. `validate` and `run` refuse it (exit `3`):
+
+```text
+expect accepts a 2xx and another status, and observe.action says that OpenAndDebit happened whatever the answer
+```
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: { one_of: [200, 409] } }
+    observe: { burst: [{ action: OpenAndDebit, params: [t1] }] }
+```
+
+An `expect` with only one kind of answer stays as it is, also when it is a `4xx` that
+the model has a step for.
+
+## An action says all of its parameters
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit }
+```
+
+The checker took the transaction that fit. `validate` refuses it (exit `3`):
+
+```text
+step 'open': OpenAndDebit has the params (t), and this gives none
+```
+
+```yaml
+  - type: http
+    name: open
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+```
+
+When the test cannot know which one it was, such as the winner of a race, a probe
+says it: `params: [{ from: probe.race.winner }]`.
+
+## A spec has to read something
+
+A `formal` in which no observation takes a value from a probe or from an answer:
+
+```yaml
+formal:
+  spec: WalletLedger.tla
+  cfg: WalletLedger.cfg
+```
+
+is refused by `validate` and `run` (exit `3`), as any service would pass:
+
+```text
+nothing reads the state of the service after 'open'
+```
+
+```yaml
+formal:
+  spec: WalletLedger.tla
+  cfg: WalletLedger.cfg
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  observe_defaults:
+    probes: [wallet_state]
+    state: { available: { from: probe.wallet_state.available, as: int } }
+  initial: {}
+```
+
 ## `hidden` above 0 needs `hidden_actions`
 
 ```yaml
@@ -328,6 +545,36 @@ calls:
   refused.
 - The steps can still be written in full, under `steps`. The short form above is
   optional. See [section 5.4 of the contract](contract.md#54-action-maps).
+
+## A call that accepts a 4xx says what it means
+
+```yaml
+calls:
+  OpenAndDebit:
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: [200, 409]
+```
+
+The map is refused when it is loaded (exit `3`):
+
+```text
+expect accepts a success and 409, and 409 can mean two things
+```
+
+In `refused`, list the statuses after which the action did not happen:
+
+```yaml
+calls:
+  OpenAndDebit:
+    POST: wallet/tx/open
+    body: { tx: "{{param.0}}" }
+    expect: [200, 409]
+    refused: [409]
+```
+
+A status that the model has a step for, such as a `422` for a withdrawal it records
+as rejected, stays out of `refused`: `expect: [201, 422]` with `refused: [409]`.
 
 ## Coverage counts only what the service did
 

@@ -98,7 +98,14 @@ thread-local read at each of these points.
   with no effect needs no `stutter`. Unobserved steps may also come between the
   actions of the burst and the observation; an observation with an `"action"` is
   checked as a burst of one when `hidden` is above 0, for the same reason. The hint of a mismatch names the actions that
-  would have to go unobserved instead of proposing a larger `-hidden`. Upstream
+  would have to go unobserved instead of proposing a larger `-hidden`. With a
+  list, an observation without an `"action"` after the first is no step: it is
+  the state unchanged (`stutter`) or the one unobserved steps lead to, where
+  upstream takes one step of any action, and the mismatch names the action that
+  would explain it. `ConformOptions::reads` are the observations whose action is
+  named by a step that only reads: when it is on the list, it may have happened
+  unobserved before an earlier observation, once for each read (`Reads`,
+  `Node::ahead`). `check_action` and `params_match` are public. Upstream
   has nothing equivalent. Since 0.4.7 it carries violations of invariants and of
   action properties along the candidate behaviours; the burst search does too.
 - `src/model.rs`: `Model::next_name` is the name that every step of `Next`

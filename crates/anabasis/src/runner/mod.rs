@@ -661,7 +661,9 @@ fn run_steps(
         *probes_ms += millis(t.elapsed());
         secrets.clone_from(&ctx.secrets);
         match cap {
-            Ok(obs) => {
+            Ok(mut obs) => {
+                // An action named here was done before the first step, by the fixtures.
+                obs.actors = vec![Actor::Test];
                 write_evidence(
                     writer,
                     &EvidenceLine {

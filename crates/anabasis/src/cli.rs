@@ -470,8 +470,7 @@ pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<
             "'anabasis run --sha {sha_ref}' requires Level 2 configuration with 'repo' (or --repo)"
         );
     }
-    let spec = ReproductionSpec::load(req.target)?;
-    spec.validate_against_config(&workbench.config)?;
+    let spec = ReproductionSpec::load_for(req.target, &workbench.config)?;
     let result = workbench.run_once(
         &spec,
         RunOnceOptions {
@@ -578,8 +577,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 bail!("'anabasis pair' requires Level 2 configuration with 'repo' (or --repo)");
             }
 
-            let spec = ReproductionSpec::load(&spec_path)?;
-            spec.validate_against_config(&workbench.config)?;
+            let spec = ReproductionSpec::load_for(&spec_path, &workbench.config)?;
             let spec_dir = spec_parent_dir(&spec_path);
 
             let output = crate::pair::run_pair(
@@ -637,8 +635,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 )
             })?;
 
-            let spec = ReproductionSpec::load(&spec_path)?;
-            spec.validate_against_config(&workbench.config)?;
+            let spec = ReproductionSpec::load_for(&spec_path, &workbench.config)?;
             // Strict patch validation runs BEFORE touching any slot or worktree (exit 3 on refusal).
             let validated_patch = crate::mutant::read_and_validate_patch(
                 &mutant_path,
@@ -1044,61 +1041,33 @@ pub fn validate_target(
     target: Option<&Path>,
     no_formal: bool,
 ) -> Result<ValidateSummary> {
-    let mut loaded_specs: Vec<(PathBuf, ReproductionSpec)> = Vec::new();
-    let mut skipped_subdirs: Vec<PathBuf> = Vec::new();
-
-    if let Some(target_path) = target {
-        let meta = std::fs::metadata(target_path).with_context(|| {
-            format!(
-                "validate target '{}' is not accessible",
-                target_path.display()
-            )
-        })?;
-        if meta.is_dir() {
-            let (suite_specs, skipped) =
-                crate::suite::discover_and_validate_specs(target_path, &workbench.config)?;
-            skipped_subdirs = skipped;
-            for item in suite_specs {
-                loaded_specs.push((item.file, item.spec));
+    let (loaded_specs, skipped_subdirs) = match target.map(|t| load_validate_target(workbench, t)) {
+        None => (Vec::new(), Vec::new()),
+        Some(Ok(loaded)) => loaded,
+        Some(Err(refused)) => {
+            // What the models say of the same specs is told with it.
+            let mut specs = Vec::new();
+            for file in target.map(yaml_files).unwrap_or_default() {
+                specs.extend(ReproductionSpec::read(&file).ok().map(|spec| (file, spec)));
             }
-        } else if meta.is_file() {
-            let ext = target_path.extension().and_then(|e| e.to_str());
-            if ext != Some("yaml") {
-                bail!(
-                    "validate target '{}' must be a .yaml spec file or a directory",
-                    target_path.display()
-                );
+            let problems = match no_formal {
+                true => Vec::new(),
+                false => check_models(workbench, &specs).1,
+            };
+            if problems.is_empty() {
+                return Err(refused);
             }
-            let spec = ReproductionSpec::load(target_path)?;
-            spec.validate_against_config(&workbench.config)?;
-            loaded_specs.push((target_path.to_path_buf(), spec));
-        } else {
             bail!(
-                "validate target '{}' is neither a regular file nor a directory",
-                target_path.display()
+                "{refused:#}\nformal model validation failed:\n- {}",
+                problems.join("\n- ")
             );
         }
-    }
+    };
 
-    let mut formal_models = Vec::new();
-    let mut formal_errors = Vec::new();
-    if !no_formal {
-        for (file, spec) in &loaded_specs {
-            let Some(formal_spec) = &spec.formal else {
-                continue;
-            };
-            let roots = build_validate_formal_search_roots(workbench, spec_parent_dir(file));
-            match formal::validate_model(formal_spec, &workbench.config.formal, &roots) {
-                Ok(model) => formal_models.push(ValidatedFormalSummary {
-                    spec_id: spec.id.clone(),
-                    model,
-                }),
-                Err(err) => {
-                    formal_errors.push(format!("{} ({}): {err}", spec.id, file.display()));
-                }
-            }
-        }
-    }
+    let (formal_models, formal_errors) = match no_formal {
+        true => (Vec::new(), Vec::new()),
+        false => check_models(workbench, &loaded_specs),
+    };
 
     if !formal_errors.is_empty() {
         bail!(
@@ -1129,6 +1098,68 @@ pub fn validate_target(
         formal_models,
         skipped_subdirs,
     })
+}
+
+type LoadedSpecs = Vec<(PathBuf, ReproductionSpec)>;
+
+/// The specs in `target`, a file or a folder, and the folders in it that were left out.
+fn load_validate_target(
+    workbench: &Workbench,
+    target: &Path,
+) -> Result<(LoadedSpecs, Vec<PathBuf>)> {
+    let meta = std::fs::metadata(target)
+        .with_context(|| format!("validate target '{}' is not accessible", target.display()))?;
+    if meta.is_dir() {
+        let (specs, skipped) =
+            crate::suite::discover_and_validate_specs(target, &workbench.config)?;
+        let specs = specs.into_iter().map(|item| (item.file, item.spec));
+        return Ok((specs.collect(), skipped));
+    }
+    if !meta.is_file() {
+        bail!(
+            "validate target '{}' is neither a regular file nor a directory",
+            target.display()
+        );
+    }
+    if target.extension().and_then(|e| e.to_str()) != Some("yaml") {
+        bail!(
+            "validate target '{}' must be a .yaml spec file or a directory",
+            target.display()
+        );
+    }
+    let spec = ReproductionSpec::load_for(target, &workbench.config)?;
+    Ok((vec![(target.to_path_buf(), spec)], Vec::new()))
+}
+
+/// `target`, or the `.yaml` files of it when it is a folder.
+fn yaml_files(target: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(target) else {
+        return vec![target.to_path_buf()];
+    };
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    files.retain(|f| f.is_file() && f.extension().is_some_and(|e| e == "yaml"));
+    files.sort();
+    files
+}
+
+/// Compiles the model of each spec, and checks what the observations say against it.
+fn check_models(
+    workbench: &Workbench,
+    specs: &[(PathBuf, ReproductionSpec)],
+) -> (Vec<ValidatedFormalSummary>, Vec<String>) {
+    let (mut models, mut errors) = (Vec::new(), Vec::new());
+    for (file, spec) in specs {
+        let roots = build_validate_formal_search_roots(workbench, spec_parent_dir(file));
+        match formal::validate_spec_model(spec, &workbench.config.formal, &roots) {
+            None => {}
+            Some(Ok(model)) => models.push(ValidatedFormalSummary {
+                spec_id: spec.id.clone(),
+                model,
+            }),
+            Some(Err(err)) => errors.push(format!("{} ({}): {err}", spec.id, file.display())),
+        }
+    }
+    (models, errors)
 }
 
 fn build_validate_formal_search_roots(workbench: &Workbench, spec_dir: &Path) -> Vec<PathBuf> {
@@ -1795,7 +1826,7 @@ steps:
     observe:
       action: Inc
       state:
-        n: 1
+        n: { from: step.n }
 "#,
         )
         .unwrap();

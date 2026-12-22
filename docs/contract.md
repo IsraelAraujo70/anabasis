@@ -879,7 +879,7 @@ observations to a TLA+ specification checked directly in-process via
 | `invariants` | Additional `INVARIANT` names checked on every matched frontier state | from `.cfg` |
 | `hidden` | `ConformOptions.hidden` (`0..=64`) — max unobserved TLA+ steps before each observation. Above `0` it requires `hidden_actions` | `0` |
 | `hidden_actions` | `ConformOptions.hidden_actions` — the actions of the model such an unobserved step may be | `[]` |
-| `stutter` | `ConformOptions.stutter` — action-less observations may match unchanged state | `true` |
+| `stutter` | `ConformOptions.stutter` — whether an observation without an action, after the first, may be the state unchanged. With `false`, a step of `hidden_actions` has to have happened, so `validate` refuses such an observation (exit `3`) when nothing is listed | `true` |
 | `limit` | `ConformOptions.limit` (`1..=1_000_000`) — max candidate spec states per observation | `100_000` |
 | `constraints` | `ConformOptions.constraints` — enforce `CONSTRAINT` / `ACTION_CONSTRAINT` from `.cfg` | `true` |
 | `mode` | `strict` (default: mismatch/invariant fails the run) or `advisory` (report only) | `strict` |
@@ -890,6 +890,56 @@ observations to a TLA+ specification checked directly in-process via
 `ConformOptions.behavior` is always enabled (`true`) so every conforming run (or
 invariant counterexample) yields a concrete `Vec<everystate::conform::BehaviorStep>`
 witness for replay and suite action coverage.
+
+#### What counts as observed
+
+Every step the model takes has to be observed, or be one of `hidden_actions`.
+What it takes for an action to be observed depends on the step that names it:
+
+| The step | Its `observe` | What the checker takes from it |
+|---|---|---|
+| asks the service (Section 5.3) | `action` | It happened: the step passed only with an answer that says so. |
+| asks the service | `burst` | What the answer to each request says: it happened, it did not, or either (see [Concurrent requests](#concurrent-requests-observeburst)). |
+| only reads | `action`, not in `hidden_actions` | It happened, if a value read shows it. Otherwise there is no verdict (`trace-error`, exit `2`, cause `spec`). |
+| only reads | `action`, in `hidden_actions` | It happened, now or unobserved before an earlier observation. |
+| is done by the test itself | `action` | It happened, and says nothing about the service. |
+| any | neither `action` nor `burst` (`observe: {}`, or only `state`) | Nothing happened: the state is the one before, or the one that `hidden_actions` lead to. |
+| any | none | Nothing. The next observation is compared with the last one. |
+
+- **An observation without an action is not a step.** If the state changed, it is
+  a mismatch, and the message says which action would explain it: write it in
+  `observe.action`, or list it if it is internal. A trace whose first observation
+  names no action starts there, in an initial state of the model.
+- **Nothing shows an action that a read names** when the action changes nothing
+  that is read there, when every value read is the one that the observation before
+  read, or when the trace up to there conforms without the action and without
+  unobserved steps. That is so when the action changes only what the spec does not
+  read, and when the value went back to what it was. Only what comes from a probe,
+  an answer or a variable counts as read: a constant in `state` shows nothing. A
+  value that the model only reaches after the action does show it. The
+  service may be right, so the run is inconclusive and the message has the ways
+  out: read a value that shows the action, list it in `hidden_actions`, or name it
+  on the request that asks for it.
+- **An action says all of its parameters,** in `action` and in `burst`, as an array
+  or by name. With one left out, a step on `t2` would pass for one on `t1`.
+  `validate` refuses it (exit `3`), and a run is inconclusive. When only the
+  service knows which one it was, such as the winner of a race, read it:
+  `params: [{ from: probe.race.winner }]`. `validate` also refuses parameters that
+  the action does not have, too many or too few of them, and fixed values that no
+  step of the model has. An action that chooses by itself, with the `\E` inside
+  (`ApproveAny == \E t \in Open : Approve(t)`), has no parameters: to observe it
+  does not say which one it was.
+- **`observe.action` is for a request with one kind of answer.** When `expect` accepts
+  a 2xx and something else, or a 5xx, only the answer can say what happened, so `validate`
+  refuses `action` there and shows the `burst` to write. A list of only 2xx, or an
+  answer such as `expect: 422` alone, is fine: some actions end that way.
+- **Something has to be read.** A spec in which no step's observation takes a value
+  from a probe, an answer or a variable is refused (exit `3`): any service would
+  pass. What `formal.initial` reads, before the first step, does not count.
+- `validate` reports all of this at once, each with its step.
+
+What is in neither table nor list is not checked: a variable of the model that no
+observation reads can have any value the model allows.
 
 #### Unobserved steps (`hidden` and `hidden_actions`)
 
@@ -1108,7 +1158,7 @@ one JSON observation line for `everystate::conform::read_observations`:
 ```yaml
 observe:
   action: OpenAndDebit               # optional TLA+ action name
-  params: ["t1"]                     # optional array or { param_name: value }
+  params: ["t1"]                     # array or { param_name: value }, all of them (Section 5.1)
                                      # to tie the answer to it, use `burst` (Section 5.1)
   probes: [wallet, tx]               # optional probe names to execute immediately after this step
   state:                             # TLA+ variable name -> projected JSON value
@@ -1212,9 +1262,9 @@ service do it. That depends on the step that observes it:
 
 | The step | Its action is |
 |---|---|
-| asks the service: `http` to a service (not a `GET`), `exec`, `sqs` `send_message`, `chaos` `deliver` and `flush` | covered; in `inferred_actions` if nothing it changes looks different and the checker had to add steps that undo it, or that it undoes |
+| asks the service: `http` to a service (not a `GET`), `exec`, `sqs` `send_message`, `chaos` `deliver` and `flush` | covered; in `inferred_actions` if nothing it changes looks different and the checker had to add steps that undo it, or that it undoes, or if the answer does not tell whether it happened (a 5xx, a 2xx with `effect_optional`) and no value read shows it |
 | only reads: `sql`, `redis`, `log`, a `GET`, `wait_until`, DynamoDB and SQS reads, `chaos` `inspect` | covered if a value read is new, and is what the action made it; otherwise in `inferred_actions` |
-| is done by the test in place of something outside the service: `sql_write`, `redis_write`, `clock`, a request to a `provider`, DynamoDB writes, `sqs` `purge_queue`, `chaos` `set_fault` and `reset` | in `simulated_actions` |
+| is done by the test, before the first step (`formal.initial`) or in place of something outside the service: `sql_write`, `redis_write`, `clock`, a request to a `provider`, DynamoDB writes, `sqs` `purge_queue`, `chaos` `set_fault` and `reset` | in `simulated_actions` |
 | none: the checker placed it between two observations | in `inferred_actions` |
 
 Inferred and simulated actions stay in the total and in `uncovered_actions`, so
@@ -1254,6 +1304,22 @@ change the service, such as a confirmation link, add `has_effect: true`; it is
 still covered only when a value read shows the change. A call
 also takes `effect_optional`, `refused` and `try_forbidden` (Section 5.1).
 
+**A 4xx in `expect`.** `expect: [201, 422]` can mean two things: the API refused,
+and the action did not happen, or the action itself ends that way, such as a
+withdrawal that the model records as rejected. The map has to say which, in
+`refused`, or it is refused when it is loaded:
+
+```yaml
+  OpenAndDebit:
+    POST: api/withdrawal
+    expect: [201, 422]
+    refused: [409]        # a 409 is a refusal. A 422 is one of the ends of the action
+```
+
+A status in `refused` says that the action did not happen. One left out of it says
+nothing, so what was read after it decides, and only that makes it covered.
+`refused: []` says that no status is a refusal.
+
 **`internal`.** A consumer, a job, the part of a request that comes after the one
 the test sees. This list is the only place to say it: it becomes
 `formal.hidden_actions` in every generated spec, and `formal.hidden_actions` in a
@@ -1287,7 +1353,7 @@ type and main field:
 | Short | Long |
 |---|---|
 | `POST: api/orders` (and `GET`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) | `type: http`, `method: POST`, `service: api`, `path: /orders`. With a leading `/` it is only the path, next to `service` or `provider` |
-| `expect: 201`, `expect: [201, 409]` on a request | `expect: { status: 201 }`, `expect: { status: { one_of: [201, 409] } }` |
+| `expect: 201`, `expect: [201, 409]` on a request | `expect: { status: 201 }`, `expect: { status: { one_of: [201, 409] } }`. In a call, a list with a 2xx and a 4xx needs `refused` |
 | `sql: SELECT ...` | `type: sql`, `query: SELECT ...` |
 | `sql_write: UPDATE ...` | `type: sql_write`, `statement: UPDATE ...` |
 | `wait: { sql: ..., expect: [...], timeout_s: 60 }` | `type: wait_until` around that read |
@@ -1300,6 +1366,8 @@ any other `{{var}}` is a variable that a step saved.
 **Observation.** The map writes `observe` itself, with the action and its
 parameters, on the step after which the action has happened: the last request
 of a call, or the wait after it; the wait of an internal action; and the last write of a simulated one.
+When nothing the map reads can show a call that ends in a wait, the request names
+the action, with `effect_optional`, and the wait observes nothing.
 It reads what `formal.observe_defaults` and `formal.initial` read, except the
 constants of `formal.initial` and what needs a variable not saved yet. To read
 something else, give that step an `observe` with `probes` and `state` only. A map

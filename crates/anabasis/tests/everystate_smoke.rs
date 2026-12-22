@@ -111,6 +111,7 @@ fn everystate_conform_checks_partial_trace_and_detects_mismatch() {
         let opts = ConformOptions {
             hidden: 2,
             hidden_actions: None,
+            reads: Vec::new(),
             stutter: true,
             limit: 10_000,
             behavior: true,
@@ -133,6 +134,7 @@ fn everystate_conform_checks_partial_trace_and_detects_mismatch() {
             &ConformOptions {
                 hidden: 0,
                 hidden_actions: None,
+                reads: Vec::new(),
                 stutter: false,
                 limit: 10_000,
                 behavior: true,

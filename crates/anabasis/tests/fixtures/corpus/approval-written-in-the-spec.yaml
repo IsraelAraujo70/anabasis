@@ -1,0 +1,46 @@
+id: approval-written-in-the-spec
+title: A status that the spec writes, and nobody read
+source: planted-bug corpus
+requires:
+  services: [wallet]
+formal:
+  spec: WalletLedger.tla
+  cfg: WalletLedger.cfg
+  # Nothing read here tells an approved transaction from one that is not.
+  probes:
+    wallet_state: { type: http, service: wallet, method: GET, path: /state }
+  observe_defaults:
+    probes: [wallet_state]
+    state:
+      available: { from: probe.wallet_state.available, as: int }
+      refunds:
+        t1: { from: probe.wallet_state.refunds.t1, as: int }
+        t2: { from: probe.wallet_state.refunds.t2, as: int }
+  initial: {}
+steps:
+  - type: http
+    name: open-t1
+    service: wallet
+    method: POST
+    path: /tx/open
+    body: { tx: t1 }
+    expect: { status: 200 }
+    observe: { action: OpenAndDebit, params: [t1] }
+  - type: http
+    name: look
+    service: wallet
+    method: GET
+    path: /state
+    expect: { status: 200 }
+    observe:
+      action: Approve
+      params: [t1]
+      state: { status: { t1: APPROVED, "...": 0 } }
+  - type: http
+    name: refund-t1
+    service: wallet
+    method: POST
+    path: /tx/refund
+    body: { tx: t1 }
+    expect: { status: { one_of: [200, 409] } }
+    observe: { burst: [{ action: Refund, params: [t1] }] }

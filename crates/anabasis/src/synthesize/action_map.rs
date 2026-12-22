@@ -11,10 +11,9 @@ use serde_yaml::{Mapping, Value as Yaml};
 
 use crate::spec::{
     Actor, FormalMode, FormalProbe, FormalSpec, MAX_FORMAL_HIDDEN, ObserveDefaults, ObserveSpec,
-    Requires, validate_refused,
+    Requires, StatusExpect, nothing_read, reads_something, validate_refused,
 };
 
-use super::observe::reads_something;
 use super::short_form::{full_step, wait_step};
 use super::step_check::step_problems;
 
@@ -277,9 +276,8 @@ impl ActionMap {
             let state: Value = serde_yaml::from_value(state.unwrap_or_default())?;
             if !action.steps.is_empty() && !reads_something(&state) {
                 bail!(
-                    "nothing reads the state of the service after '{name}', so any service would \
-                     pass. Say what to read in formal.probes, and which variables of the model it \
-                     gives in formal.initial (or take both from a spec with 'base')"
+                    "{} (or take both from a spec with 'base')",
+                    nothing_read(name)
                 );
             }
         }
@@ -477,6 +475,20 @@ fn call(body: Yaml) -> Result<MappedAction> {
     let is_wait = |i: &usize| steps[*i].get("type").and_then(Yaml::as_str) == Some("wait_until");
     let effect = (request + 1..steps.len()).rfind(is_wait).unwrap_or(request);
     let observed = observed_step(&steps, effect, |i| i >= request && actors[i].is_some())?;
+    let status = steps[observed].get("expect").and_then(|e| e.get("status"));
+    let status = status.and_then(|s| serde_yaml::from_value::<StatusExpect>(s.clone()).ok());
+    if let Some(StatusExpect::OneOf(list)) = status.filter(StatusExpect::is_mixed)
+        && options.refused.is_none()
+        && let Some(refusal) = list.one_of.iter().find(|s| (400..500).contains(*s))
+    {
+        bail!(
+            "expect accepts a success and {refusal}, and {refusal} can mean two things: the API \
+             refused, and the action did not happen, or the action itself ends that way, such as a \
+             withdrawal that the model records as rejected. Say which with refused, the list of \
+             the statuses that are refusals: refused: [{refusal}], or refused: [] when none is. A \
+             status left out of it does not tell whether the action happened: the values read do"
+        );
+    }
     if (options.effect_optional || options.refused.is_some())
         && steps[observed].get("type").and_then(Yaml::as_str) != Some("http")
     {

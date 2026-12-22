@@ -48,6 +48,10 @@ pub enum WalletMode {
     FailsByItself,
     /// `POST /tx/approve` answers 409 to every transaction.
     RefusesApproval,
+    /// `WalletRejects`: starts with 5, and without balance answers 422 and records the rejection.
+    RecordsRejections,
+    /// The same, but takes the money of what it rejects.
+    RejectedOpenDebits,
 }
 
 /// How long the service takes to approve by itself: longer than the next request.
@@ -162,7 +166,9 @@ impl WalletServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind wallet test server");
         let port = listener.local_addr().unwrap().port();
         let initial_balance = match mode {
-            WalletMode::ConcurrentOverdraft => 5,
+            WalletMode::ConcurrentOverdraft
+            | WalletMode::RecordsRejections
+            | WalletMode::RejectedOpenDebits => 5,
             _ => 10,
         };
         let state = Arc::new(Mutex::new(WalletState::new(initial_balance)));
@@ -425,6 +431,19 @@ fn handle_open(
             return (200, st.snapshot());
         }
         return (409, json!({"error": "already opened", "tx": tx}));
+    }
+    if st.available < REQUIRED
+        && matches!(
+            mode,
+            WalletMode::RecordsRejections | WalletMode::RejectedOpenDebits
+        )
+    {
+        st.status.insert(tx.to_string(), "REJECTED".to_string());
+        if mode == WalletMode::RejectedOpenDebits {
+            // BUG: the rejected transaction is debited.
+            st.available -= REQUIRED;
+        }
+        return (422, json!({"error": "insufficient balance", "tx": tx}));
     }
     if st.available < REQUIRED {
         return (409, json!({"error": "insufficient balance"}));

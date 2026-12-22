@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::json_match;
-use crate::spec::{Actor, BurstAction, ObserveDefaults, ObserveSpec, is_projection_descriptor};
+use crate::spec::{
+    Actor, BurstAction, ObserveDefaults, ObserveSpec, is_projection_descriptor, takes_a_value,
+};
 
 // -----------------------------------------------------------------------------
 // State projection engine (Section 5.2 of docs/contract.md)
@@ -42,9 +44,6 @@ pub struct ObservedBurstAction {
     /// 1-based request of the step, and the status it was answered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<(usize, u16)>,
-    /// 1-based observation of the read that names the action, when it is a later one.
-    #[serde(skip)]
-    pub(super) named_at: Option<usize>,
 }
 
 /// A state of the model, variable by variable.
@@ -53,20 +52,25 @@ type State = BTreeMap<String, Value>;
 impl ObservedBurstAction {
     /// The action with its parameters, such as `Refund(t1)`.
     pub(crate) fn label(&self) -> String {
-        let text = |v: &Value| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        let params: Vec<String> = match &self.params {
-            Some(Value::Array(items)) => items.iter().map(text).collect(),
-            Some(Value::Object(map)) => {
-                let named = map.iter().map(|(k, v)| format!("{k}: {}", text(v)));
-                named.collect()
-            }
-            _ => return self.action.clone(),
-        };
-        format!("{}({})", self.action, params.join(", "))
+        action_label(&self.action, self.params.as_ref())
     }
+}
+
+/// An action with its parameters, such as `Refund(t1)`.
+pub(super) fn action_label(action: &str, params: Option<&Value>) -> String {
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let params: Vec<String> = match params {
+        Some(Value::Array(items)) => items.iter().map(text).collect(),
+        Some(Value::Object(map)) => {
+            let named = map.iter().map(|(k, v)| format!("{k}: {}", text(v)));
+            named.collect()
+        }
+        _ => return action.to_string(),
+    };
+    format!("{action}({})", params.join(", "))
 }
 
 /// One projected formal observation ready to feed into `everystate::conform`
@@ -91,25 +95,61 @@ pub struct ProjectedObservation {
     /// Who acts in the step for `action`, or for each entry of `burst`. The service, when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actors: Vec<Actor>,
+    /// The part of `state` that was read, from a probe, an answer or a variable. All of it, when
+    /// `None`. The rest is written in the spec.
+    #[serde(skip)]
+    pub read: Option<BTreeMap<String, Value>>,
 }
 
 impl ProjectedObservation {
-    /// Who made the step labelled `label` happen, an action of this observation, and the
-    /// observation that names it when it is not this one.
-    pub(super) fn credit(&self, label: &str) -> (Actor, Option<usize>) {
-        let actor = |i: usize| self.actors.get(i).copied().unwrap_or(Actor::Service);
-        let name = label.split('(').next().unwrap_or(label);
-        let position = |matches: &dyn Fn(&ObservedBurstAction) -> bool| {
-            let mut entries = self.burst.iter();
-            entries.position(|b| b.as_ref().is_some_and(matches))
-        };
-        // Several requests for one action: the parameters tell them apart, when they are known.
-        let found = position(&|b| b.label() == label).or_else(|| position(&|b| b.action == name));
-        let Some(i) = found else {
-            return (actor(0), None);
-        };
-        let named_at = self.burst[i].as_ref().and_then(|b| b.named_at);
-        (actor(i), named_at)
+    /// Who made the entry `entry` of the burst happen, or the action, and whether the answer says
+    /// that it did. Naming an action without an entry says so.
+    pub(super) fn credit(&self, entry: usize) -> (Actor, bool) {
+        let actor = self.actors.get(entry).copied().unwrap_or(Actor::Service);
+        let entry = self.burst.get(entry).and_then(Option::as_ref);
+        (actor, entry.is_none_or(|e| e.happened == Some(true)))
+    }
+
+    /// The actions that something that only reads says that happened: the entry of each in the
+    /// burst (0 for `action`), its name and its parameters.
+    pub(super) fn named_by_reads(&self) -> Vec<(usize, &str, Option<&Value>)> {
+        let own = self
+            .action
+            .iter()
+            .map(|a| (0, a.as_str(), self.params.as_ref()));
+        let burst = self.burst.iter().enumerate().filter_map(|(i, entry)| {
+            let entry = entry.as_ref().filter(|e| e.happened == Some(true))?;
+            Some((i, entry.action.as_str(), entry.params.as_ref()))
+        });
+        let by_read = |(i, ..): &(usize, &str, Option<&Value>)| self.credit(*i).0 == Actor::Reader;
+        own.chain(burst).filter(by_read).collect()
+    }
+
+    /// This observation, if its entry `entry` did not say that anything happened.
+    pub(super) fn without(&self, entry: usize) -> Self {
+        let mut burst = self.burst.clone();
+        match burst.get_mut(entry) {
+            Some(entry) => *entry = None,
+            None => burst = vec![None],
+        }
+        Self {
+            action: None,
+            params: None,
+            burst,
+            ..self.clone()
+        }
+    }
+
+    /// This observation with only what was read: a constant of the spec shows nothing.
+    pub(super) fn only_read(&self) -> Self {
+        Self {
+            state: self.read_state().clone(),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn read_state(&self) -> &State {
+        self.read.as_ref().unwrap_or(&self.state)
     }
 
     /// Whether some value this observation reads was not there at `last`, the state of the
@@ -137,7 +177,7 @@ impl ProjectedObservation {
     }
 
     fn any_value(&self, states: [&State; 4], test: &dyn Fn([Option<&Value>; 4]) -> bool) -> bool {
-        let mut vars = self.state.iter();
+        let mut vars = self.read_state().iter();
         vars.any(|(var, seen)| any_leaf(seen, states.map(|s| s.get(var)), test))
     }
 
@@ -322,7 +362,6 @@ pub fn project_observation(
                 happened: None,
                 when_disabled: b.refused_when_disabled,
                 answer: None,
-                named_at: None,
                 action: project_action(&b.action, ctx)?,
                 params: b
                     .params
@@ -335,6 +374,7 @@ pub fn project_observation(
         .context("observe.burst projection failed")?;
 
     let mut state = BTreeMap::new();
+    let mut read = BTreeMap::new();
     for (var_name, expr) in &obs.state {
         match project_value(expr, ctx)
             .with_context(|| format!("observe.state.{var_name} projection failed"))?
@@ -344,6 +384,9 @@ pub fn project_observation(
                     bail!(
                         "observe.state.{var_name} projected to null (everystate never matches null; use 'default' or 'omit_if_null: true')"
                     );
+                }
+                if let Some(part) = part_read(expr, &v, ctx)? {
+                    read.insert(var_name.clone(), part);
                 }
                 state.insert(var_name.clone(), v);
             }
@@ -359,7 +402,50 @@ pub fn project_observation(
         step_index: ctx.step_index,
         step_name: ctx.step_name.map(str::to_string),
         actors: Vec::new(),
+        read: Some(read),
     })
+}
+
+/// What of `value`, the projection of `expr`, was read and not written in the spec.
+fn part_read(expr: &Value, value: &Value, ctx: &ProjectionContext<'_>) -> Result<Option<Value>> {
+    let (written, projected) = match (expr, value) {
+        (Value::Object(written), Value::Object(projected)) => (written, projected),
+        (Value::Array(written), Value::Array(projected)) => {
+            // A sequence of which some places were read is addressed by them.
+            let mut kept = Map::new();
+            for (n, (inner, projected)) in written.iter().zip(projected).enumerate() {
+                let part = part_read(inner, projected, ctx)?;
+                kept.extend(part.map(|part| ((n + 1).to_string(), part)));
+            }
+            if kept.values().eq(projected) {
+                return Ok((!projected.is_empty()).then(|| value.clone()));
+            }
+            kept.insert(REST_KEY.to_string(), 0.into());
+            return Ok((kept.len() > 1).then_some(Value::Object(kept)));
+        }
+        _ => return Ok(takes_a_value(expr).then(|| value.clone())),
+    };
+    if is_projection_descriptor(written) {
+        return Ok(Some(value.clone()));
+    }
+    let mut kept = Map::new();
+    let mut whole = true;
+    for (key, inner) in written.iter().filter(|(key, _)| *key != REST_KEY) {
+        let name = json_match::interpolate(key, ctx.vars)?;
+        let Some(projected) = projected.get(&name) else {
+            continue;
+        };
+        let part = part_read(inner, projected, ctx)?;
+        whole &= part.as_ref() == Some(projected);
+        kept.extend(part.map(|part| (name, part)));
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    if !whole || projected.contains_key(REST_KEY) {
+        kept.insert(REST_KEY.to_string(), 0.into());
+    }
+    Ok(Some(Value::Object(kept)))
 }
 
 fn project_action(action: &str, ctx: &ProjectionContext<'_>) -> Result<String> {

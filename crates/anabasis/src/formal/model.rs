@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::FormalDefaults;
-use crate::spec::FormalSpec;
+use crate::spec::{FormalSpec, ReproductionSpec};
 
 use super::action_names::ActionNames;
 use super::conformance::collect_declared_actions;
+use super::params::{NamedAction, params_problems};
 use super::projection::json_number_as_i64;
 use super::run_in_everystate_thread;
 
@@ -36,6 +37,8 @@ pub enum FormalLoadErrorKind {
     TlaSemanticError,
     ModelConfigError,
     HiddenActions,
+    /// An observation that does not say the parameters of its action, or says ones it cannot have.
+    ObservedParams,
     InternalError,
 }
 
@@ -403,11 +406,40 @@ pub fn validate_model(
     defaults: &FormalDefaults,
     search_roots: &[PathBuf],
 ) -> std::result::Result<ModelSummary, FormalLoadError> {
+    validate_with(formal, defaults, search_roots, Vec::new())
+}
+
+/// As [`validate_model`], for the model of `spec`, whose observations have to name the parameters of
+/// their actions. `None` when the spec has no `formal`.
+pub fn validate_spec_model(
+    spec: &ReproductionSpec,
+    defaults: &FormalDefaults,
+    search_roots: &[PathBuf],
+) -> Option<std::result::Result<ModelSummary, FormalLoadError>> {
+    let formal = spec.formal.as_ref()?;
+    let observed = spec.steps.iter().filter_map(|s| Some((s, s.observe()?)));
+    let mut named: Vec<NamedAction> = observed
+        .flat_map(|(step, observe)| {
+            NamedAction::written(&format!("step '{}'", step.name()), observe)
+        })
+        .collect();
+    let initial = formal.initial.iter();
+    named.extend(initial.flat_map(|o| NamedAction::written("formal.initial", o)));
+    Some(validate_with(formal, defaults, search_roots, named))
+}
+
+fn validate_with(
+    formal: &FormalSpec,
+    defaults: &FormalDefaults,
+    search_roots: &[PathBuf],
+    named: Vec<NamedAction>,
+) -> std::result::Result<ModelSummary, FormalLoadError> {
     let formal = formal.clone();
     let defaults = defaults.clone();
     let search_roots = search_roots.to_vec();
     run_in_everystate_thread(move || {
         let loaded = load_model(&formal, &defaults, &search_roots)?;
+        refuse_params(&loaded, params_problems(&loaded.model, &named))?;
         let variables = loaded
             .model
             .vars
@@ -431,6 +463,18 @@ pub fn validate_model(
             warnings: ActionNames::of(&loaded.model).warnings(),
         })
     })
+}
+
+/// The error for `problems` with the parameters that observations name, if there are any.
+pub(super) fn refuse_params(
+    loaded: &LoadedModel,
+    problems: Vec<String>,
+) -> std::result::Result<(), FormalLoadError> {
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let error = FormalLoadError::new(FormalLoadErrorKind::ObservedParams, problems.join("\n  "));
+    Err(error.with_path(&loaded.spec_path))
 }
 
 /// Formats a JSON constant value into canonical TLA+ constant syntax

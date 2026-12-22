@@ -17,7 +17,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::config::FormalDefaults;
 use crate::formal::{self, FormalLoadError, FormalLoadErrorKind};
-use crate::spec::{BurstAction, FormalSpec, StatusExpect, refusal_statuses};
+use crate::spec::{BurstAction, FormalSpec, HttpStep, StatusExpect, refusal_statuses};
 
 use super::action_map::{ActionMap, MappedAction};
 use super::emit::{
@@ -47,6 +47,13 @@ pub(crate) struct TraceTransition {
 }
 
 impl TraceTransition {
+    /// This transition as the entry of a burst for `http`, the request that asks for it, which may
+    /// already be observed with one.
+    pub(crate) fn entry_of(&self, tpl: &MappedAction, http: &HttpStep) -> BurstAction {
+        let own = http.observe.as_ref().and_then(|o| o.burst.first()?.clone());
+        own.unwrap_or_else(|| self.burst_action(tpl, &http.expect.status))
+    }
+
     /// The parameters as `observe` takes them.
     pub(crate) fn params_json(&self) -> Option<Value> {
         (!self.params.is_empty()).then(|| Value::Array(self.params.clone()))
@@ -188,6 +195,7 @@ pub(super) fn synthesize_counterexample(
                 opts.search_roots,
                 None,
             )?;
+            compiled.spec.check_reads_state()?;
 
             let out_file = write_single_output(opts.out, &compiled)?;
             let summary = SynthesizedSpecSummary {
@@ -501,6 +509,7 @@ pub(super) fn synthesize_action(
                 opts.search_roots,
                 None,
             )?;
+            compiled.spec.check_reads_state()?;
 
             let out_file = write_single_output(opts.out, &compiled)?;
             let summary = SynthesizedSpecSummary {

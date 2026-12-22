@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use regex::Regex;
 
 use crate::chaos::{self, ChaosCallback};
-use crate::config::ProjectConfig;
+use crate::config::{FormalDefaults, ProjectConfig};
 use crate::env_guard::{self, EnvOrigin};
 use crate::json_match;
 
@@ -13,7 +13,8 @@ use super::sql::validate_single_sql_statement;
 use super::{
     FormalMode, FormalProbe, FormalSpec, HttpRequest, MAX_EXEC_PROBE_TIMEOUT_S, MAX_FORMAL_HIDDEN,
     MAX_FORMAL_LIMIT, MAX_REGEX_LEN, ORIGIN_IP_HEADERS, ObserveDefaults, ObserveSpec,
-    PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role, SaveSpec, Step, VAR_NAME, is_valid_tag,
+    PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role, SaveSpec, Step, VAR_NAME,
+    is_projection_descriptor, is_valid_tag,
 };
 
 // -----------------------------------------------------------------------------
@@ -23,9 +24,29 @@ use super::{
 impl ReproductionSpec {
     /// Reads and validates a reproduction YAML file from disk.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_checked(path, |_| Ok(()))
+    }
+
+    /// As [`ReproductionSpec::load`], for a project: what is wrong with the spec and what does not
+    /// agree with `config` are told at once.
+    pub fn load_for(path: &Path, config: &ProjectConfig) -> Result<Self> {
+        Self::load_checked(path, |spec| spec.validate_against_config(config))
+    }
+
+    fn load_checked(path: &Path, check: impl Fn(&Self) -> Result<()>) -> Result<Self> {
+        let spec = Self::read(path)?;
+        let problems = [spec.validate(), spec.check_reads_state(), check(&spec)];
+        refuse(problems.into_iter().filter_map(Result::err).collect())
+            .with_context(|| format!("invalid reproduction in {}", path.display()))?;
+        Ok(spec)
+    }
+
+    /// Reads a reproduction YAML file from disk, whatever it says.
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read reproduction {}", path.display()))?;
-        Self::parse_str(&text)
+        serde_yaml::from_str(&text)
+            .context("failed to parse reproduction YAML")
             .with_context(|| format!("invalid reproduction in {}", path.display()))
     }
 
@@ -91,26 +112,82 @@ impl ReproductionSpec {
             );
         }
 
+        let mut problems = Vec::new();
         for step in &self.steps {
-            self.validate_step(step)?;
+            problems.extend(self.validate_step(step).err());
             if !self.requires.services.is_empty() {
                 let mut used = Vec::new();
                 collect_step_services(step, &mut used);
                 if let Some(outside) = used.iter().find(|s| !self.requires.services.contains(s)) {
-                    bail!(
+                    problems.push(anyhow!(
                         "step '{}': references service '{outside}', which is not in requires.services",
                         step.name()
-                    );
+                    ));
                 }
             }
         }
-        Ok(())
+        refuse(problems)
+    }
+
+    /// Refuses a spec whose observations read nothing: any service would conform.
+    pub(crate) fn check_reads_state(&self) -> Result<()> {
+        let Some(formal) = &self.formal else {
+            return Ok(());
+        };
+        // What is read before the first step says nothing about what the service did.
+        let mut observed = self.steps.iter().filter_map(|s| Some((s, s.observe()?)));
+        let mut reads = observed
+            .clone()
+            .map(|(_, o)| formal.resolve_observe(o).state);
+        if reads.any(|state| state.values().any(takes_a_value)) {
+            return Ok(());
+        }
+        match (observed.next(), &formal.initial, self.steps.first()) {
+            (Some((step, _)), ..) | (None, Some(_), Some(step)) => {
+                bail!(nothing_read(step.name()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses an observation that names no action where nothing could explain it: `stutter` is off,
+    /// so something has to have happened, and no action may happen unobserved.
+    fn check_observations_without_action(
+        &self,
+        formal: &FormalSpec,
+        defaults: &FormalDefaults,
+    ) -> Result<()> {
+        let hidden = formal.hidden.unwrap_or(defaults.default_hidden);
+        if formal.stutter.unwrap_or(defaults.default_stutter)
+            || (hidden > 0 && !formal.hidden_actions.is_empty())
+        {
+            return Ok(());
+        }
+        let observed = self.steps.iter().filter_map(|s| Some((s, s.observe()?)));
+        // The first observation is matched with the initial state.
+        let later = observed.skip(usize::from(formal.initial.is_none()));
+        let origin = match formal.stutter {
+            Some(_) => "formal.stutter",
+            None => "formal.default_stutter in anabasis.yaml",
+        };
+        let silent = later.filter(|(_, o)| o.action.is_none() && o.burst.is_empty());
+        let problem = |(step, _): (&Step, &ObserveSpec)| {
+            anyhow!(
+                "step '{}': observe has no action, and {origin} is false, so the step has to do \
+                 something and the spec does not say what. Write the action in observe.action. If \
+                 nothing happens in this step, set stutter: true. If an internal action happens, \
+                 set hidden: 1 and name it in formal.hidden_actions.",
+                step.name()
+            )
+        };
+        refuse(silent.map(problem).collect())
     }
 
     /// Cross-validates this reproduction against a loaded `ProjectConfig`.
     pub fn validate_against_config(&self, config: &ProjectConfig) -> Result<()> {
         if let Some(formal) = &self.formal {
             formal.check_hidden_actions(config.formal.default_hidden)?;
+            self.check_observations_without_action(formal, &config.formal)?;
         }
         if self.requires.providers.len() > config.providers.max_per_run {
             bail!(
@@ -457,6 +534,61 @@ impl ReproductionSpec {
         }
         Ok(())
     }
+}
+
+/// Several things wrong with one spec.
+#[derive(Debug)]
+struct Problems(Vec<String>);
+
+impl std::fmt::Display for Problems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} problems:\n  {}", self.0.len(), self.0.join("\n  "))
+    }
+}
+
+impl std::error::Error for Problems {}
+
+/// The error for all of `problems`, one line each.
+fn refuse(mut problems: Vec<Error>) -> Result<()> {
+    if problems.len() < 2 {
+        return problems.pop().map_or(Ok(()), Err);
+    }
+    let lines = |e: &Error| match e.downcast_ref::<Problems>() {
+        Some(several) => several.0.clone(),
+        None => vec![format!("{e:#}")],
+    };
+    Err(Problems(problems.iter().flat_map(lines).collect()).into())
+}
+
+/// Whether a projection takes some value from a probe, a variable or an answer.
+pub(crate) fn reads_something(expr: &serde_json::Value) -> bool {
+    match expr {
+        serde_json::Value::Object(map) => {
+            is_projection_descriptor(map) || map.values().any(reads_something)
+        }
+        serde_json::Value::Array(items) => items.iter().any(reads_something),
+        _ => false,
+    }
+}
+
+/// As [`reads_something`], in a spec, where a `{{var}}` is a value that some step saved.
+pub(crate) fn takes_a_value(expr: &serde_json::Value) -> bool {
+    match expr {
+        serde_json::Value::Object(map) => {
+            is_projection_descriptor(map) || map.values().any(takes_a_value)
+        }
+        serde_json::Value::Array(items) => items.iter().any(takes_a_value),
+        serde_json::Value::String(text) => !json_match::placeholders(text).is_empty(),
+        _ => false,
+    }
+}
+
+/// Why a test in which nothing is read after `name` is refused.
+pub(crate) fn nothing_read(name: &str) -> String {
+    format!(
+        "nothing reads the state of the service after '{name}', so any service would pass. Say what \
+         to read in formal.probes, and which variables of the model it gives in formal.initial"
+    )
 }
 
 fn validate_observe_state(state: &BTreeMap<String, serde_json::Value>) -> Result<()> {
