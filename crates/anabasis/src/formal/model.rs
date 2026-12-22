@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::config::FormalDefaults;
 use crate::spec::FormalSpec;
 
+use super::action_names::ActionNames;
 use super::conformance::collect_declared_actions;
 use super::projection::json_number_as_i64;
 use super::run_in_everystate_thread;
@@ -163,6 +164,9 @@ pub struct ModelSummary {
     pub variables: Vec<String>,
     pub declared_actions: Vec<String>,
     pub invariants: Vec<String>,
+    /// Names of `declared_actions` that do not stand for one action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Read-only filesystem host for `everystate` model compilation and conformance.
@@ -372,29 +376,16 @@ pub fn load_model(
         )
     })?;
 
-    if formal.hidden_actions.contains(&model.next_name) {
-        return Err(FormalLoadError::new(
-            FormalLoadErrorKind::HiddenActions,
-            format!(
-                "formal.hidden_actions: '{}' stands for every step of the model without a name \
-                 of its own. Move the internal step to an operator, such as \
-                 InternalRead(x) == ..., and list that operator.",
-                model.next_name
-            ),
-        )
-        .with_path(&resolved.spec_path));
-    }
-    let declared = collect_declared_actions(&model);
-    if let Some(unknown) = formal.hidden_actions.iter().find(|a| !declared.contains(a)) {
-        return Err(FormalLoadError::new(
-            FormalLoadErrorKind::HiddenActions,
-            format!(
-                "formal.hidden_actions: '{unknown}' is not an action of {}. Its actions are: {}.",
-                model.root_name,
-                declared.join(", ")
-            ),
-        )
-        .with_path(&resolved.spec_path));
+    if !formal.hidden_actions.is_empty() {
+        let names = ActionNames::of(&model);
+        let mut listed = formal.hidden_actions.iter();
+        if let Some(why) = listed.find_map(|name| names.refusal(name)) {
+            return Err(FormalLoadError::new(
+                FormalLoadErrorKind::HiddenActions,
+                format!("formal.hidden_actions ('internal' in an action map): {why}"),
+            )
+            .with_path(&resolved.spec_path));
+        }
     }
 
     Ok(LoadedModel {
@@ -437,6 +428,7 @@ pub fn validate_model(
             variables,
             declared_actions,
             invariants,
+            warnings: ActionNames::of(&loaded.model).warnings(),
         })
     })
 }

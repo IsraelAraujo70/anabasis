@@ -38,11 +38,15 @@ How to move from v2, with each error and what to do: [`docs/migrating-to-v3.md`]
 
 - **`formal.hidden` defaults to `0`, and above `0` it requires `formal.hidden_actions`.** The checker used to insert any 4 unobserved steps before each observation, so a transition the model forbids could conform: a refund of a transaction nobody approved passed with an inferred approval. Now only the listed actions may go unobserved. `validate` refuses `hidden` or `default_hidden` above `0` without the list, and names the model does not have (exit `3`).
   - To migrate, remove `default_hidden` from `anabasis.yaml` and run the specs. For each mismatch, the hint names the action that went unobserved: observe it, list it in `hidden_actions` if it is internal, or fix the bug.
+- **A name in `formal.hidden_actions`, or under `internal` in a map, has to stand for one action.** `System == (\E i \in 1..Len(q) : Post(i)) \/ (paid > 5 /\ ...)` gives its own name to both steps, so listing `System` let a posting nobody observed go by. `validate` now refuses the name of a group (exit `3`) and says what is inside, as it did only for `Next`. Section 5.1 of the contract has the rule.
+  - To migrate, give each step an operator, with the `\E` inside it, and list the internal ones.
 - **`observe.burst` for `http_concurrent` steps.** It names the action of each request. Any subset of them, in any order, may lead to the observed state, in that step only. `explore` and `synthesize` write it instead of raising `hidden` for the whole trace.
 - **Coverage counts observed steps only.** Inferred actions are listed apart in `inferred_actions` (`formal.json`, `suite.json`, `suite.md`, replay, `pr-proof`) and count as uncovered. Percentages go down, so `pr-proof --baseline-suite` needs a baseline made with this version.
 
 **Added**
 
+- The refusal of a name that is in the model but is not the name of a step (`Post` above) says which name its steps have, and why.
+- `validate` warns, in `formal_models[].model.warnings`, about the actions whose name stands for several: to observe one does not tell which happened, and coverage counts them as one.
 - A corpus of planted bugs (`tests/corpus.rs`) with the answer each command has to give.
 
 ### Missing guards and untrue answers

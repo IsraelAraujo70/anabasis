@@ -20,6 +20,7 @@
 //!    bounded BFS from `Init` to synthesize shortest-path witnesses for every
 //!    uncovered action.
 
+mod action_names;
 mod conformance;
 mod coverage;
 mod model;

@@ -1056,6 +1056,163 @@ fn hidden_steps_need_a_list_of_actions_the_model_has() {
     }
 }
 
+/// A name may go unobserved only when it stands for one action: `Ok`, or what the refusal says.
+#[test]
+fn a_name_that_groups_actions_cannot_be_hidden() {
+    let post = "Post(i) == q' = <<>> /\\ paid' = paid + q[i]\nAsk == Len(q) < 2 /\\ q' = Append(q, 1) /\\ UNCHANGED paid\nPay == paid > 0 /\\ paid' = paid - 1 /\\ UNCHANGED q\n";
+    let next = "\nNext == System \\/ Ask";
+    let loose = "(paid > 5 /\\ paid' = 0 /\\ UNCHANGED q)";
+    let any_post = "(\\E i \\in 1..Len(q) : Post(i))";
+    let check = |system: &str, name: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let next = if system.contains("Next ==") { "" } else { next };
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLES q, paid\nInit == q = <<>> /\\ paid = 0\n{post}{system}{next}\n====\n"
+        );
+        std::fs::write(tmp.path().join("M.tla"), module).unwrap();
+        let mut formal = wallet_formal_spec(FormalMode::Strict);
+        formal.spec = "M.tla".to_string();
+        formal.cfg = None;
+        formal.constants.clear();
+        formal.invariants.clear();
+        formal.specification = None;
+        formal.init = Some("Init".to_string());
+        formal.next = Some("Next".to_string());
+        formal.hidden = Some(1);
+        formal.hidden_actions = vec![name.to_string()];
+        let roots = [tmp.path().to_path_buf()];
+        validate_model(&formal, &wallet_defaults(), &roots).map_err(|e| {
+            assert_eq!(e.kind, FormalLoadErrorKind::HiddenActions, "{system}: {e}");
+            e.message
+        })
+    };
+
+    let instance = "---- MODULE I ----\nCONSTANTS A, B\nVARIABLES a, b\nGo == a' = 1 /\\ UNCHANGED b\nBoth == A \\/ B\n====";
+    let one_action = [
+        // Another operator does all of it, behind a guard or an `\E`.
+        format!("System == {any_post}"),
+        "System == paid = 0 /\\ \\E i \\in 1..Len(q) : i > 1 /\\ Post(i)".to_string(),
+        // Alternatives without a name are cases of the action.
+        format!("System == {loose} \\/ (paid = 1 /\\ paid' = 7 /\\ UNCHANGED q)"),
+        // One case, or some of the variables, left to an operator.
+        "Zero == paid' = 0\nKeep == UNCHANGED q\nSystem == IF paid > 5 THEN Zero /\\ Keep ELSE paid' = 9 /\\ Keep".to_string(),
+        format!("System == IF paid > 5 THEN Pay ELSE {loose}"),
+        "Zero == paid' = 0\nOne == paid' = 1\nSystem == q' = <<>> /\\ IF paid > 5 THEN Zero ELSE One".to_string(),
+        "Zero == paid' = 0\nSystem == q' = <<>> /\\ (Zero \\/ paid' = 1)".to_string(),
+        "Zero == paid' = 0\nOne == paid' = 1\nSystem == (IF paid > 5 THEN Zero ELSE One) /\\ UNCHANGED q".to_string(),
+        "Zero == paid' = 0\nSystem == q' = <<>> /\\ ((paid > 5 /\\ Zero) \\/ (paid <= 5 /\\ paid' = 1))".to_string(),
+        "RECURSIVE System(_)\nSystem(n) == IF n = 0 THEN paid' = 1 /\\ UNCHANGED q ELSE System(n - 1)\nNext == System(paid) \\/ Ask".to_string(),
+        "RECURSIVE System(_), Odd(_)\nSystem(n) == IF n = 0 THEN Pay ELSE Odd(n - 1)\nOdd(n) == IF n = 0 THEN Pay ELSE System(n - 1)\nAnyPay == System(paid)\nNext == AnyPay \\/ Ask".to_string(),
+        // `ENABLED` is a condition.
+        format!("Can(A) == ENABLED A\nCannot == LET A == Pay IN ~ENABLED A\nSystem == (Can(Pay) \\/ Cannot) /\\ {loose}"),
+    ];
+    for system in &one_action {
+        let ok = check(system, "System").map(|m| m.warnings);
+        assert_eq!(ok, Ok(vec![]), "{system}");
+    }
+
+    let groups = [
+        (format!("System == {any_post} \\/ {loose}"), "Post, steps without a name (line 8)"),
+        (format!("System == {any_post} \\/ Pay"), "Pay, Post"),
+        // The steps of `Pay` have their name. The one without is called `System`.
+        (format!("System == Pay \\/ {loose}"), "Pay, steps without a name (line 8)"),
+        // None is called `System`, which used to be "not an action".
+        ("System == Pay \\/ Ask".to_string(), "Ask, Pay"),
+        ("System == paid = 1 /\\ (Pay \\/ Ask)".to_string(), "Ask, Pay"),
+        ("Zero == paid' = 0\nOne == paid' = 1\nSystem == q' = <<>> /\\ (Zero \\/ One)".to_string(), "One, Zero"),
+        (format!("System == (paid = 1 /\\ Pay) \\/ {loose}"), "Pay, steps without a name (line 8)"),
+        ("System == IF paid = 1 THEN Pay ELSE Ask".to_string(), "Ask, Pay"),
+        ("System == CASE paid = 1 -> Pay [] paid = 2 -> Ask [] OTHER -> UNCHANGED <<q, paid>>".to_string(), "Ask, Pay, steps"),
+        // A group inside, by its own name or as the only thing there is.
+        (format!("Inner == {any_post} \\/ Pay\nSystem == Inner \\/ {loose}"), "Pay, Post, steps"),
+        ("Inner(i) == Post(i) \\/ Pay\nSystem == \\E i \\in 1..Len(q) : Inner(i)".to_string(), "Pay, Post"),
+        (format!("System == LET Go == {loose} IN Go \\/ {any_post}"), "Go, Post"),
+        ("Inner == Pay \\/ Ask\nSystem == Inner /\\ paid' < 9".to_string(), "Ask, Pay"),
+        ("System == paid' < 9 /\\ (/\\ paid = 1\n  /\\ (Pay \\/ Ask))".to_string(), "Ask, Pay"),
+        (format!("System == IF paid > 5 THEN Pay \\/ {loose} ELSE UNCHANGED <<q, paid>>"), "Pay, steps"),
+        // `UNCHANGED` next to it changes nothing.
+        ("Zero == paid' = 0\nSystem == (Zero \\/ paid' = 7) /\\ UNCHANGED q".to_string(), "Zero, steps"),
+        // Cases of cases, and a case that is a group.
+        ("System == IF paid = 0 THEN Ask ELSE IF paid = 1 THEN paid' = 0 /\\ UNCHANGED q ELSE Pay".to_string(), "Ask, Pay, steps"),
+        (format!("Inner == Pay \\/ Ask\nSystem == IF paid = 1 THEN Inner ELSE {loose}"), "Ask, Pay, steps"),
+        (format!("System == (IF paid = 1 THEN Pay ELSE {loose}) \\/ (IF paid = 2 THEN Ask ELSE {loose})"), "Ask, Pay, steps"),
+        ("System == ((paid = 0 /\\ Ask) \\/ (paid > 0 /\\ Pay)) /\\ paid' < 9".to_string(), "Ask, Pay"),
+        ("System == \\A i \\in {1} : Pay \\/ Ask".to_string(), "Ask, Pay"),
+        ("Can(A) == ENABLED A\nInner == Pay \\/ Ask\nSystem == Can(Pay) /\\ Inner".to_string(), "Ask, Pay"),
+        (format!("{instance}\nSystem == Pay \\/ LET J == INSTANCE I WITH A <- Ask, B <- Pay, a <- paid, b <- q IN J!Go"), "J!Go, Pay"),
+        (format!("{instance}\nJ == INSTANCE I WITH A <- Ask, B <- Pay, a <- paid, b <- q\nSystem == paid < 5 /\\ J!Both"), "Ask, Pay"),
+        // An operator that is given the action.
+        ("System(A) == paid < 9 /\\ A\nNext == System(Pay) \\/ System(Ask)".to_string(), "Ask, Pay"),
+        ("System(A(_)) == \\E i \\in 1..Len(q) : A(i)\nOther(i) == q' = <<i>> /\\ UNCHANGED paid\nNext == System(Post) \\/ System(Other)".to_string(), "Other, Post"),
+        ("Id(X) == X\nApply(Op(_)) == Op(Pay) \\/ Op(Ask)\nSystem == paid < 5 /\\ Apply(Id)".to_string(), "Ask, Pay"),
+        ("Wrap(A) == paid < 5 /\\ A\nSystem == paid' < 9 /\\ (Wrap(Wrap(Pay)) \\/ Wrap(Ask))".to_string(), "Ask, Pay"),
+        // Shared by many paths.
+        (format!("G0 == Pay \\/ Ask\n{}System == paid < 5 /\\ G40", (1..=40).map(|i| format!("G{i} == G{0} \\/ G{0}\n", i - 1)).collect::<String>()), "Ask, Pay"),
+        // Without an end.
+        ("RECURSIVE Loop(_)\nLoop(A) == A \\/ Loop(A /\\ paid < 9)\nSystem == paid < 5 /\\ Loop(Pay)".to_string(), ""),
+    ];
+    for (system, inside) in &groups {
+        let err = check(system, "System").unwrap_err();
+        assert!(err.contains("'System' groups actions: "), "{system}: {err}");
+        assert!(err.contains(inside), "{system}: {err}");
+    }
+    let unknown = "Done == paid = 1\nNext == Ask \\/ Done";
+    let err = check(unknown, "Done").unwrap_err();
+    assert!(err.contains("which steps 'Done' stands for"), "{err}");
+    let two = "A == LET System == paid' = 1 /\\ UNCHANGED q IN System\nB == LET System == paid' = 2 /\\ UNCHANGED q IN System\nNext == A \\/ B \\/ Ask";
+    let err = check(two, "System").unwrap_err();
+    assert!(
+        err.contains("different operators (line 8, line 9)"),
+        "{err}"
+    );
+
+    // An action of the file that lost its name.
+    let system = format!("System == {any_post} \\/ {loose}");
+    let lost = [
+        (
+            system.as_str(),
+            "Post",
+            "over a set that depends on the state, so its steps are called 'System'",
+        ),
+        (
+            "System == \\E i \\in {} : Post(i)",
+            "Post",
+            "over a set that is empty with these constants",
+        ),
+        (
+            "Zero == paid' = 0\nSystem == q' = <<>> /\\ Zero",
+            "Zero",
+            "its steps are called 'System'",
+        ),
+        (
+            "System == Pay",
+            "System",
+            "the steps of 'System' are called 'Pay'",
+        ),
+        (system.as_str(), "Nope", "Its actions are: Ask, System."),
+    ];
+    for (system, name, why) in lost {
+        let err = check(system, name).unwrap_err();
+        let not_an_action = format!("'{name}' is not an action of M");
+        assert!(
+            err.contains(&not_an_action) && err.contains(why),
+            "{system}: {err}"
+        );
+    }
+
+    // The way out that the message gives.
+    let fixed = format!("Reset == {loose}\nAnyPost == {any_post}\nSystem == AnyPost \\/ Reset");
+    for name in ["AnyPost", "Reset", "Ask"] {
+        let model = check(&fixed, name).unwrap();
+        assert_eq!(model.declared_actions, ["AnyPost", "Ask", "Reset"]);
+        assert!(model.warnings.is_empty());
+    }
+    // To observe a group is allowed, with a warning.
+    let model = check(&system, "Ask").unwrap();
+    assert_eq!(model.warnings.len(), 1);
+    assert!(model.warnings[0].contains("'System' groups actions: Post"));
+}
+
 #[test]
 fn illegal_transition_yields_mismatch_with_diagnostics_and_respects_mode() {
     let root = fixtures_root();
