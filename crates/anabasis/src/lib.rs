@@ -12,6 +12,7 @@ pub mod containers;
 pub mod env_guard;
 pub mod explore;
 pub mod formal;
+pub mod interleave;
 pub mod json_match;
 pub mod lifecycle;
 pub mod mcp;

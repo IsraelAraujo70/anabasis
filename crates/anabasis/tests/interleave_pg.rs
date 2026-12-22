@@ -1,0 +1,689 @@
+//! `interleave:` against a real Postgres: planted races, their correct versions, and the cases in
+//! which the proxy has to say that it did not control the order.
+//!
+//! Activated by `ANABASIS_TEST_PG_ADMIN_URL`, like `live_pg_redis.rs`.
+
+#[path = "support/pg_service.rs"]
+mod pg_service;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use postgres::config::Host;
+use postgres::{Client, NoTls};
+use serde_json::Value;
+
+/// Not a test: the process that `services.api.start` runs.
+#[test]
+#[ignore = "the service the other tests start"]
+fn service_process() {
+    pg_service::run();
+}
+
+/// A database of its own, dropped at the end.
+struct Db {
+    admin: String,
+    name: String,
+    url: String,
+}
+
+impl Db {
+    fn create() -> Option<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let admin = std::env::var("ANABASIS_TEST_PG_ADMIN_URL").unwrap_or_default();
+        if admin.trim().is_empty() {
+            eprintln!("skipping: set ANABASIS_TEST_PG_ADMIN_URL to run it");
+            return None;
+        }
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("anabasis_interleave_{}_{n}", std::process::id());
+        let mut client = Client::connect(&admin, NoTls).unwrap();
+        client
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .unwrap();
+        let config: postgres::Config = admin.parse().unwrap();
+        let Some(Host::Tcp(host)) = config.get_hosts().first() else {
+            panic!("the admin URL needs a TCP host");
+        };
+        let url = format!(
+            "postgres://{}:{}@{host}:{}/{name}",
+            config.get_user().unwrap_or("postgres"),
+            String::from_utf8_lossy(config.get_password().unwrap_or_default()),
+            config.get_ports().first().unwrap_or(&5432),
+        );
+        let db = Self { admin, name, url };
+        db.client().batch_execute(pg_service::SCHEMA).unwrap();
+        Some(db)
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.url, NoTls).unwrap()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Ok(mut client) = Client::connect(&self.admin, NoTls) {
+            let _ = client.batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.name));
+        }
+    }
+}
+
+struct Outcome {
+    exit: i32,
+    json: Value,
+    log: String,
+    dir: PathBuf,
+}
+
+/// A project folder with the service of `pg_service.rs`.
+struct Project<'a> {
+    db: &'a Db,
+    dir: tempfile::TempDir,
+    port: u16,
+}
+
+impl<'a> Project<'a> {
+    fn new(db: &'a Db, service_env: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let project = Self { db, dir, port };
+        project.configure(service_env);
+        project
+    }
+
+    fn configure(&self, service_env: &str) {
+        let exe = std::env::current_exe().unwrap();
+        let config = format!(
+            "version: 2
+services:
+  api:
+    start: \"{} service_process --exact --ignored --nocapture\"
+    port: {}
+    healthcheck: {{ path: /health, interval_ms: 20 }}
+    env: {{ DATABASE_URL: \"{}\", {service_env} }}
+database:
+  url: \"{}\"
+",
+            exe.display(),
+            self.port,
+            self.db.url,
+            self.db.url,
+        );
+        std::fs::write(self.dir.path().join("anabasis.yaml"), config).unwrap();
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        std::fs::write(self.dir.path().join(name), content).unwrap();
+    }
+
+    fn anabasis(&self, args: &[&str]) -> Outcome {
+        let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+            .current_dir(self.dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        Outcome {
+            exit: out.status.code().unwrap_or(-1),
+            json: serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
+            log: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            dir: self.dir.path().to_path_buf(),
+        }
+    }
+
+    fn run(&self, race: &Race, interleave: &str) -> Outcome {
+        self.write("race.yaml", &race.spec(interleave));
+        self.anabasis(&["run", "race.yaml"])
+    }
+}
+
+impl Outcome {
+    fn burst(&self) -> &Value {
+        &self.json["interleave"]["bursts"][0]
+    }
+
+    fn order(&self) -> String {
+        self.burst()["order"].to_string()
+    }
+
+    fn expect(&self, exit: i32, what: &str) {
+        assert_eq!(self.exit, exit, "{what}\n{}", self.log);
+    }
+}
+
+/// Two requests, and what has to be true after them whatever their order.
+struct Race {
+    paths: [&'static str; 2],
+    statuses: &'static str,
+    /// Gives one boolean.
+    invariant: &'static str,
+}
+
+const CHARGE: Race = Race {
+    paths: ["/charge", "/charge"],
+    statuses: "[201, 409]",
+    invariant: "SELECT count(*) <= 1 AS ok FROM charges",
+};
+const DEPOSIT: Race = Race {
+    paths: ["/deposit", "/deposit"],
+    statuses: "[201]",
+    invariant: "SELECT balance = 20 AS ok FROM accounts WHERE id = 1",
+};
+const LEAVE: Race = Race {
+    paths: ["/leave/1", "/leave/2"],
+    statuses: "[201, 409]",
+    invariant: "SELECT count(*) >= 1 AS ok FROM doctors WHERE on_call",
+};
+/// Only one of them may be answered 201, which the step itself checks.
+const SHIP: Race = Race {
+    paths: ["/cancel", "/ship"],
+    statuses: "[201, 409]",
+    invariant: "SELECT true AS ok",
+};
+
+/// The database ends a deadlock with an error, which the service answers with a 500.
+const TRANSFER: Race = Race {
+    paths: ["/transfer/1/2", "/transfer/2/1"],
+    statuses: "[201]",
+    invariant: "SELECT sum(balance) = 0 AS ok FROM accounts",
+};
+
+impl Race {
+    fn spec(&self, interleave: &str) -> String {
+        let interleave = match interleave {
+            "" => String::new(),
+            text => format!("    interleave: {text}\n"),
+        };
+        let counts = if self.paths == SHIP.paths {
+            ", counts: { 201: 1 }"
+        } else {
+            ""
+        };
+        format!(
+            "id: race
+title: Two requests at once
+source: interleave corpus
+requires:
+  fixtures:
+    - name: seed
+      sql: \"{}\"
+steps:
+  - type: http_concurrent
+    name: both
+{interleave}    requests:
+      - {{ service: api, method: POST, path: {} }}
+      - {{ service: api, method: POST, path: {} }}
+    expect: {{ status: {{ one_of: {} }}{counts} }}
+  - type: sql
+    name: invariant
+    query: \"{}\"
+    expect: [{{ path: 0.ok, equals: true }}]
+",
+            pg_service::SEED,
+            self.paths[0],
+            self.paths[1],
+            self.statuses,
+            self.invariant,
+        )
+    }
+}
+
+/// Every race is found and repeated, and no correct version raises an alarm.
+fn corpus(rounds: usize) {
+    let Some(db) = Db::create() else { return };
+    for race in [CHARGE, DEPOSIT, LEAVE, SHIP, TRANSFER] {
+        for round in 0..rounds {
+            let project = Project::new(&db, "FIXED: '0'");
+            let what = format!("{} with the bug, round {round}", race.paths[1]);
+            let found = project.run(&race, "{ schedules: 8 }");
+            found.expect(1, &what);
+            assert_eq!(found.burst()["uncontrolled"], Value::Null, "{}", found.log);
+
+            let again = project.run(&race, &format!("{{ order: {} }}", found.order()));
+            again.expect(1, &format!("{what}, repeated"));
+            assert_eq!(again.order(), found.order(), "{}", again.log);
+
+            // The spec that repeats the bug passes once it is fixed.
+            project.configure("FIXED: '1'");
+            let what = format!("{} fixed, round {round}", race.paths[1]);
+            let repeated = project.run(&race, &format!("{{ order: {} }}", found.order()));
+            repeated.expect(0, &format!("{what}, repeated"));
+            let searched = project.run(&race, "{ schedules: 8 }");
+            searched.expect(0, &what);
+            assert_eq!(searched.json["interleave"]["schedules"], 8);
+        }
+    }
+}
+
+#[test]
+fn planted_races_are_found_and_correct_versions_pass() {
+    corpus(1);
+}
+
+/// Slow, so not part of the suite: `cargo test --test interleave_pg -- --ignored twenty`.
+#[test]
+#[ignore = "the corpus 20 times over"]
+fn planted_races_are_found_twenty_times_out_of_twenty() {
+    corpus(20);
+}
+
+/// How often the same races show up by chance: `cargo test --test interleave_pg -- --ignored
+/// chance --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn rate_by_chance() {
+    let Some(db) = Db::create() else { return };
+    for race in [CHARGE, DEPOSIT, LEAVE, SHIP, TRANSFER] {
+        let project = Project::new(&db, "FIXED: '0'");
+        let exits: Vec<i32> = (0..20).map(|_| project.run(&race, "").exit).collect();
+        let hits = exits.iter().filter(|e| **e == 1).count();
+        println!("{} by chance: {hits}/20 {exits:?}", race.paths[1]);
+    }
+}
+
+#[test]
+fn a_pool_of_one_connection_is_not_controlled() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '0', POOL: '1'");
+    let out = project.run(&CHARGE, "{ schedules: 8 }");
+    out.expect(2, "pool of 1");
+    let why = out.burst()["uncontrolled"].as_str().unwrap_or_default();
+    assert!(why.contains("only 1 connection"), "{}", out.log);
+    let summary = out.json["summary"].as_str().unwrap_or_default();
+    assert!(summary.contains("not controlled"), "{}", out.log);
+}
+
+#[test]
+fn a_command_that_waits_for_a_lock_lets_the_other_request_go() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    // Request 2 is asked to go through while request 1 holds the row.
+    let out = project.run(&CHARGE, "{ order: [1, 2, 2, 2, 2, 1, 1, 1] }");
+    out.expect(0, "lock");
+    assert_eq!(out.burst()["lock_waits"], 1, "{}", out.log);
+    assert_eq!(out.burst()["uncontrolled"], Value::Null, "{}", out.log);
+}
+
+/// Holding request 1 makes request 2 reach its own lock timeout. The 500 that follows is not a bug
+/// of the service.
+#[test]
+fn a_timeout_the_hold_causes_is_not_a_failure() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    let race = Race {
+        paths: ["/charge-impatient", "/charge-impatient"],
+        ..CHARGE
+    };
+    let out = project.run(&race, "{ order: [1, 2, 1, 1, 1] }");
+    out.expect(2, "lock timeout");
+    assert_eq!(out.burst()["disturbed"], true, "{}", out.log);
+}
+
+#[test]
+fn a_worker_of_the_service_does_not_take_part() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '0', WORKER: '1'");
+    let first = project.run(&CHARGE, "{ schedules: 8 }");
+    first.expect(1, "with a worker");
+    assert_eq!(first.order(), "[1,2,2,2,2,1,1,1]", "{}", first.log);
+    let background = first.burst()["background"].to_string();
+    assert!(background.contains("FROM jobs"), "{}", first.log);
+}
+
+#[test]
+fn a_service_that_does_not_use_the_database_url_is_refused() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '0'");
+    let file = project.dir.path().join("anabasis.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    // The service connects all the same, but not by a URL.
+    let config: postgres::Config = db.url.parse().unwrap();
+    let dsn = format!(
+        "host=127.0.0.1 port={} user={} password={} dbname={}",
+        config.get_ports()[0],
+        config.get_user().unwrap(),
+        String::from_utf8_lossy(config.get_password().unwrap()),
+        db.name
+    );
+    let text = text.replacen(&db.url, &dsn, 1);
+    std::fs::write(&file, text).unwrap();
+    let out = project.run(&CHARGE, "{ schedules: 8 }");
+    out.expect(2, "no variable to point at the proxy");
+    assert!(out.log.contains("postgres:// URL"), "{}", out.log);
+}
+
+const ORDER_TLA: &str = "---- MODULE Order ----
+EXTENDS Integers
+VARIABLES status, charges
+vars == <<status, charges>>
+Init == status = \"open\" /\\ charges = 0
+Charge == /\\ status = \"open\"
+          /\\ status' = \"paid\"
+          /\\ charges' = charges + 1
+Next == Charge
+Spec == Init /\\ [][Next]_vars
+ChargedOnce == charges <= 1
+====
+";
+
+fn action_map() -> String {
+    format!(
+        "id_prefix: order
+requires:
+  services: [api]
+  fixtures:
+    - name: seed
+      sql: \"{}\"
+formal:
+  spec: Order.tla
+  cfg: Order.cfg
+  probes:
+    order: {{ type: http, service: api, method: GET, path: /order }}
+  observe_defaults:
+    probes: [order]
+    state:
+      status: {{ from: probe.order.status }}
+      charges: {{ from: probe.order.charges, as: int }}
+  initial: {{}}
+concurrency:
+  enabled: true
+  same_action_groups: [Charge]
+actions:
+  Charge:
+    steps:
+      - type: http
+        name: charge
+        service: api
+        method: POST
+        path: /charge
+        expect: {{ status: 201 }}
+        observe: {{ action: Charge }}
+",
+        pg_service::SEED
+    )
+}
+
+const EXPLORE: [&str; 13] = [
+    "explore",
+    "--spec",
+    "Order.tla",
+    "--map",
+    "action-map.yaml",
+    "--iterations",
+    "4",
+    "--concurrency",
+    "1",
+    "--interleave",
+    "6",
+    "--out",
+    "out",
+];
+
+fn explore_project<'a>(db: &'a Db, service_env: &str) -> Project<'a> {
+    let project = Project::new(db, service_env);
+    project.write("Order.tla", ORDER_TLA);
+    project.write("Order.cfg", "SPECIFICATION Spec\nINVARIANT ChargedOnce\n");
+    project.write("action-map.yaml", &action_map());
+    project
+}
+
+#[test]
+fn explore_finds_the_race_and_writes_its_order() {
+    let Some(db) = Db::create() else { return };
+    let project = explore_project(&db, "FIXED: '0'");
+    let out = project.anabasis(&EXPLORE);
+    out.expect(1, "explore with the bug");
+    let yaml = std::fs::read_to_string(out.dir.join("out/repro-1.yaml")).unwrap();
+    assert!(yaml.contains("interleave:\n    order:"), "{yaml}");
+
+    let repro = ["run", "out/repro-1.yaml"];
+    project.anabasis(&repro).expect(1, "the repro");
+    project.configure("FIXED: '1'");
+    project.anabasis(&repro).expect(0, "the repro, fixed");
+
+    let fixed = project.anabasis(&EXPLORE);
+    fixed.expect(0, "explore, fixed");
+    let totals = &fixed.json["interleave"];
+    assert_eq!(totals["uncontrolled"], 0, "{}", fixed.log);
+    assert_ne!(totals["controlled"], 0, "{}", fixed.log);
+
+    // With a pool of 1 nothing was controlled, so nothing was verified.
+    project.configure("FIXED: '1', POOL: '1'");
+    project.anabasis(&EXPLORE).expect(2, "explore, pool of 1");
+}
+
+#[test]
+fn a_service_that_asks_for_tls_is_told_what_to_do() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "TLS: '1'");
+    let out = project.run(&CHARGE, "{ schedules: 8 }");
+    out.expect(2, "sslmode=require");
+    assert!(out.log.contains("use sslmode=disable"), "{}", out.log);
+}
+
+/// Level 2: the services are started by `lifecycle.up`, and each schedule gets a database cloned
+/// from the template.
+#[test]
+fn a_service_started_by_a_hook_is_controlled_too() {
+    let Some(db) = Db::create() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("README"), "service").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.test",
+            "commit",
+            "-qm",
+            "one",
+        ],
+    ] {
+        let git = Command::new("git").current_dir(&repo).args(args).status();
+        assert!(git.unwrap().success());
+    }
+    let admin: postgres::Config = db.admin.parse().unwrap();
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = format!(
+        "version: 2
+repo: repo
+services:
+  api:
+    port: {port}
+    healthcheck: {{ path: /health, interval_ms: 20 }}
+database:
+  port: {pg_port}
+  database: {name}
+  template: {name}_tpl
+  admin_url: \"{admin}\"
+  role: {{ name: {name}_role, password: verify-role }}
+slots:
+  env:
+    DATABASE_URL: \"{url}\"
+    SERVICE_PORT: \"{{{{services.api.port}}}}\"
+lifecycle:
+  up: \"PORT=$SERVICE_PORT FIXED=0 nohup {exe} service_process --exact --ignored --nocapture > ../service.log 2>&1 & echo $! > ../service-{port}.pid\"
+  down: \"if [ -f ../service-{port}.pid ]; then kill $(cat ../service-{port}.pid); rm ../service-{port}.pid; fi\"
+",
+        pg_port = admin.get_ports()[0],
+        name = db.name,
+        admin = db.admin,
+        url = db.url,
+        exe = std::env::current_exe().unwrap().display(),
+    );
+    std::fs::write(dir.path().join("anabasis.yaml"), config).unwrap();
+    std::fs::write(
+        dir.path().join("race.yaml"),
+        CHARGE.spec("{ schedules: 8 }"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .current_dir(dir.path())
+        .args(["run", "race.yaml"])
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut admin = Client::connect(&db.admin, NoTls).unwrap();
+    for sql in [
+        format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", db.name),
+        format!("DROP DATABASE IF EXISTS {}_tpl WITH (FORCE)", db.name),
+        format!("DROP ROLE IF EXISTS {}_role", db.name),
+        // `Db` drops it again.
+        format!("CREATE DATABASE {}", db.name),
+    ] {
+        admin.batch_execute(&sql).unwrap();
+    }
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let burst = &json["interleave"]["bursts"][0];
+    assert_eq!(burst["uncontrolled"], Value::Null, "{log}");
+    assert_eq!(burst["order"].to_string(), "[1,2,2,2,2,1,1,1]", "{log}");
+}
+
+/// The proxy between a client and a server, without a burst: whatever a driver may use.
+#[test]
+fn the_proxy_carries_the_whole_protocol() {
+    use anabasis::interleave::PgProxy;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let Some(db) = Db::create() else { return };
+    let config: postgres::Config = db.url.parse().unwrap();
+    let port = config.get_ports()[0];
+    let proxy = PgProxy::start("127.0.0.1", port).unwrap();
+    let url = db
+        .url
+        .replace(&format!(":{port}/"), &format!(":{}/", proxy.port()));
+    let mut client = Client::connect(&url, NoTls).unwrap();
+
+    // Extended protocol, with a named statement used twice.
+    let statement = client.prepare("SELECT $1::int4 + 1").unwrap();
+    for n in [1, 41] {
+        let sum: i32 = client.query_one(&statement, &[&n]).unwrap().get(0);
+        assert_eq!(sum, n + 1);
+    }
+    // Simple protocol, several commands at once, and an error in the middle.
+    client.batch_execute("SELECT 1; SELECT 2").unwrap();
+    assert!(client.batch_execute("SELECT 1; SELECT nothing").is_err());
+    // An answer larger than any buffer.
+    let big: String = client
+        .query_one("SELECT repeat('x', 3000000)", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(big.len(), 3_000_000);
+
+    // COPY, both ways.
+    let mut copy = client.copy_in("COPY jobs (done) FROM STDIN").unwrap();
+    copy.write_all(b"t\nf\nt\n").unwrap();
+    assert_eq!(copy.finish().unwrap(), 3);
+    let mut rows = String::new();
+    client
+        .copy_out("COPY (SELECT done FROM jobs ORDER BY id) TO STDOUT")
+        .unwrap()
+        .read_to_string(&mut rows)
+        .unwrap();
+    assert_eq!(rows, "t\nf\nt\n");
+
+    // A notification comes while nothing is asked.
+    client.batch_execute("LISTEN news").unwrap();
+    db.client().batch_execute("NOTIFY news, 'hello'").unwrap();
+    let notification = {
+        use postgres::fallible_iterator::FallibleIterator;
+        let mut notifications = client.notifications();
+        let mut wait = notifications.timeout_iter(Duration::from_secs(5));
+        wait.next().unwrap().expect("a notification")
+    };
+    assert_eq!(notification.payload(), "hello");
+
+    // CancelRequest, on a connection of its own.
+    let cancel = client.cancel_token();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel_query(NoTls).unwrap();
+    });
+    let error = client.batch_execute("SELECT pg_sleep(20)").unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(&postgres::error::SqlState::QUERY_CANCELED)
+    );
+    canceller.join().unwrap();
+
+    // Without FORCE, which would hide a connection the proxy left open.
+    let name = format!("{}_copy", db.name);
+    let mut admin = Client::connect(&db.admin, NoTls).unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let other = Client::connect(&url.replace(&db.name, &name), NoTls).unwrap();
+    drop(other);
+    let dropped = admin.batch_execute(&format!("DROP DATABASE {name}"));
+    dropped.expect("no connection is left behind");
+    drop(client);
+    drop(proxy);
+}
+
+/// `interleave` reads the plan of the step and nothing else, so a wrong one is refused before
+/// anything starts.
+#[test]
+fn a_wrong_interleave_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = "version: 2\nservices:\n  api: { url: \"http://127.0.0.1:9\" }\n";
+    let database = "database: { url: \"postgres://u:p@127.0.0.1:1/x\" }\n";
+    for (config, interleave, message) in [
+        (base.to_string(), "{ schedules: 4 }", "needs 'database'"),
+        (format!("{base}{database}"), "{}", "exactly one of"),
+        (
+            format!("{base}{database}"),
+            "{ schedules: 4, order: [1, 2] }",
+            "exactly one of",
+        ),
+        (
+            format!("{base}{database}"),
+            "{ order: [1, 3] }",
+            "names request 3",
+        ),
+        (
+            format!("{base}{database}"),
+            "{ schedules: 0 }",
+            "must be 1..=",
+        ),
+        (
+            format!("{base}{database}"),
+            "{ order: [1, 2], seed: 1 }",
+            "only goes with",
+        ),
+    ] {
+        validate(dir.path(), &config, &CHARGE.spec(interleave), message);
+    }
+}
+
+fn validate(dir: &Path, config: &str, spec: &str, message: &str) {
+    std::fs::write(dir.join("anabasis.yaml"), config).unwrap();
+    std::fs::write(dir.join("race.yaml"), spec).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .current_dir(dir)
+        .args(["run", "race.yaml"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{message}: {log}");
+    assert!(log.contains(message), "{message}: {log}");
+}

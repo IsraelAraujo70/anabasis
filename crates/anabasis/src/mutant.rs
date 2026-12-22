@@ -1421,6 +1421,7 @@ steps:
                         report_path: PathBuf::from("/ev/sub/formal.json"),
                     }),
                     replay: None,
+                    interleave: None,
                     formal_report: None,
                     observations: Vec::new(),
                     secrets: Vec::new(),

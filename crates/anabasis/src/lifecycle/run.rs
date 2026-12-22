@@ -12,6 +12,7 @@ use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{HookSpec, ServiceConfig};
 use crate::containers::RunningContainers;
 use crate::env_guard::{self, EnvOrigin};
+use crate::interleave::{self, PgProxy};
 use crate::provider::{self, RunningProviders};
 use crate::redact;
 use crate::runner::{self, ResolvedService, RunResult, RunTarget};
@@ -45,6 +46,30 @@ impl Workbench {
         extra_env: &BTreeMap<String, String>,
         template_extra: &BTreeMap<String, String>,
         secrets: &[String],
+    ) -> Result<String> {
+        self.run_hook_with_proxy(
+            hook_name,
+            hook,
+            ctx,
+            flags,
+            extra_env,
+            template_extra,
+            secrets,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_hook_with_proxy(
+        &self,
+        hook_name: &str,
+        hook: &HookSpec,
+        ctx: &SlotContext,
+        flags: &BTreeMap<String, String>,
+        extra_env: &BTreeMap<String, String>,
+        template_extra: &BTreeMap<String, String>,
+        secrets: &[String],
+        pg_proxy: Option<&Arc<PgProxy>>,
     ) -> Result<String> {
         for (k, v) in flags {
             env_guard::validate_env(EnvOrigin::Flag, k, v, &self.config.env_guard)?;
@@ -134,6 +159,7 @@ impl Workbench {
             cmd.envs(&dead_proxy);
         }
 
+        interleave::redirect(pg_proxy, &mut cmd);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -255,7 +281,19 @@ impl Workbench {
     ///   `{{env_file}}`, runs `lifecycle.up` (or managed `ServiceConfig.start`), verifies
     ///   healthchecks and dead-proxy, executes [`runner::execute`], and cleanly stops
     ///   services and fake providers on exit.
+    ///
+    /// A step with `interleave.schedules` repeats all of this once per schedule.
     pub fn run_once(&self, spec: &ReproductionSpec, opts: RunOnceOptions<'_>) -> Result<RunResult> {
+        interleave::search(spec, |spec| {
+            if let Some(dir) = opts.out_dir.filter(|_| interleave::is_used(spec)) {
+                // A run that stops before its formal check leaves no report behind to replace it.
+                let _ = std::fs::remove_file(dir.join("formal.json"));
+            }
+            self.run_clean(spec, opts.clone())
+        })
+    }
+
+    fn run_clean(&self, spec: &ReproductionSpec, opts: RunOnceOptions<'_>) -> Result<RunResult> {
         if opts.sha.is_some() && self.repo.is_none() {
             bail!(
                 "'anabasis run --sha {}' requires Level 2 configuration with 'repo' (or --repo)",
@@ -516,6 +554,14 @@ impl Workbench {
                 Err(e) => return fail_early(format!("write env_file: {e:#}")),
             };
 
+        let pg_proxy = match ctx
+            .database_url(&self.config)
+            .and_then(|url| interleave::start(spec, url.as_deref()))
+        {
+            Ok(p) => p,
+            Err(e) => return fail_early(format!("interleave: {e:#}")),
+        };
+
         let mut _up_guard: Option<Level2ServicesGuard> = None;
         let mut managed_children: Vec<SlotManagedChild> = Vec::new();
 
@@ -530,7 +576,7 @@ impl Workbench {
                 ctx: ctx.clone(),
                 env_file: env_file_path.clone(),
             });
-            if let Err(e) = self.run_hook(
+            if let Err(e) = self.run_hook_with_proxy(
                 "up",
                 up_hook,
                 ctx,
@@ -538,8 +584,12 @@ impl Workbench {
                 &applied_env,
                 &tpl_extra,
                 &[],
+                pg_proxy.as_ref(),
             ) {
-                return fail_early(format!("up: {e:#}"));
+                return fail_early(format!(
+                    "up: {}",
+                    interleave::explain(pg_proxy.as_ref(), &e)
+                ));
             }
         } else {
             // Level 2 config without `lifecycle.up`: fall back to `ServiceConfig.start` on shifted ports.
@@ -556,15 +606,24 @@ impl Workbench {
                         &evidence_dir,
                         &spec.requires.flags,
                         &applied_env,
+                        pg_proxy.as_ref(),
                     ) {
                         Ok(child) => managed_children.push(child),
                         Err(e) => {
                             stop_managed_children(&mut managed_children);
-                            return fail_early(format!("service '{svc_name}' startup: {e:#}"));
+                            return fail_early(format!(
+                                "service '{svc_name}' startup: {}",
+                                interleave::explain(pg_proxy.as_ref(), &e)
+                            ));
                         }
                     }
                 }
             }
+        }
+
+        if let Err(e) = interleave::check_redirected(pg_proxy.as_ref()) {
+            stop_managed_children(&mut managed_children);
+            return fail_early(format!("{e:#}"));
         }
 
         // 9. Post-up verification (healthchecks + dead-proxy via pid_file).
@@ -572,7 +631,10 @@ impl Workbench {
             Ok(s) => s,
             Err(e) => {
                 stop_managed_children(&mut managed_children);
-                return fail_early(format!("post-up verification: {e:#}"));
+                return fail_early(format!(
+                    "post-up verification: {}",
+                    interleave::explain(pg_proxy.as_ref(), &e)
+                ));
             }
         };
         for child in &managed_children {
@@ -632,6 +694,7 @@ impl Workbench {
             slot: ctx.slot,
             require_git_tracked_files: ctx.worktree.join(".git").exists(),
             skip_formal: opts.skip_formal,
+            pg_proxy,
         };
 
         let result = runner::execute(spec, &self.config, &target, &evidence_dir);
@@ -711,6 +774,7 @@ impl Workbench {
         evidence_dir: &Path,
         flags: &BTreeMap<String, String>,
         extra_env: &BTreeMap<String, String>,
+        pg_proxy: Option<&Arc<PgProxy>>,
     ) -> Result<SlotManagedChild> {
         let port = ctx.service_ports.get(name).copied();
         if let Some(p) = port
@@ -768,6 +832,7 @@ impl Workbench {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err));
+        interleave::redirect(pg_proxy, &mut cmd);
 
         let child = cmd
             .spawn()

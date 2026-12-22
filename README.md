@@ -15,6 +15,7 @@ Given a project config (`anabasis.yaml`) and data-only YAML reproduction specs, 
 - **TLA+ trace conformance, `observe_defaults`, coverage & synthesis (`formal:`, `synthesize`):** Projects concrete HTTP, SQL, Redis, Exec, DynamoDB, or SQS state into TLA+ observations (`"..."` partial records/functions and reusable `formal.observe_defaults` supported), checks conformance directly in-process via `everystate::conform` (zero JVM), lets a step go unobserved only if its action is listed in `formal.hidden_actions`, aggregates **TLA+ action coverage** of the observed steps with minimal `Init -> ... -> UncoveredAction` witnesses across suites, and synthesizes runnable YAML specs from counterexamples, target actions, or `suite.json` coverage gaps.
 - **Model-guided concurrency fuzzer with auto-shrinking (`explore`):** Uses the embedded TLA+ model to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API, and asks for actions the model forbids, which the API has to refuse without changing anything; whenever a real invariant/conformance or concrete failure occurs, automatically delta-debug shrinks it to a minimal reproducible `repro-<n>.yaml` and dual-track `repro-<n>-replay.html`.
 - **Before/after regression proofs (`pair`) & Formal Mutation Score (`mutant`, `mutant-suite`):** Runs 2× before / 2× after commit pairs in isolated git worktrees, and scores directories of `*.diff` mutants by separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`) with CI gates (`--min-formal-score`, `--min-score`).
+- **Races in Postgres on purpose (`interleave`):** A built-in proxy decides which concurrent request moves in the database, one command at a time, searches the orders with few switches and repeats the one that failed. It says so when it could not control the order. See [`examples/pg-race`](examples/pg-race).
 - **Tamper-evident Proof-Carrying PR Bundles (`pr-proof`):** Compiles `suite.json` (plus optional `--baseline-suite` formal coverage deltas and `--no-formal-regression`), `pair.json`, `mutant.json`, `mutant_suite.json`, and `explore.json` into a SHA-256 signed `pr-proof.json` + GitHub-safe `pr-proof.md`, runs an automatic secret-leak redaction audit, and independently verifies integrity with `anabasis pr-proof --verify`.
 - **Native Coding-Agent Onboarding & MCP Server (`setup`, `mcp`):** Auto-detects project stacks, installs the Anabasis coding-agent `SKILL.md` into `.agents/skills/anabasis/` and/or `.claude/skills/anabasis/`, writes `.mcp.json`, and serves 12 in-process redacted `anabasis_*` tools over stdio JSON-RPC 2.0 (`anabasis mcp`).
 - **Isolated containers & LocalStack/AWS (`containers`, `compose`, `aws`):** Per-run or per-suite-worker (`scope: run | suite`) loopback-bound Docker containers and isolated Compose stacks with RAII `Drop` cleanup, plus zero-dependency native AWS SigV4 DynamoDB and SQS steps/probes.
@@ -93,7 +94,7 @@ anabasis replay <EVIDENCE_DIR>
 anabasis down [--slot <N>]
 anabasis doctor
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
-anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--out <DIR>]
+anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--out <DIR>]
 anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
 anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--out <DIR>]
 anabasis pr-proof [--verify <PATH>] [--suite <JSON>] [--baseline-suite <JSON>] [--pair <JSON>]... [--mutant <JSON>]... [--mutant-suite <JSON>]... [--explore <JSON>] [--sha <REF>] [--title <TEXT>] [--no-formal-regression] [--out <DIR>]
@@ -176,10 +177,11 @@ Outputs: `exit-code`, `outcome`, `report`, `out-dir`.
 ## Repository Layout
 
 ```text
-crates/anabasis        v2 CLI and library (config, spec/, runner/, chaos/, lifecycle/, containers, aws, formal/, synthesize/, explore/, pair, mutant, mutant_suite/, suite/, pr_proof/, replay, mcp, setup)
+crates/anabasis        v2 CLI and library (config, spec/, runner/, chaos/, lifecycle/, containers, aws, formal/, synthesize/, explore/, interleave/, pair, mutant, mutant_suite/, suite/, pr_proof/, replay, mcp, setup)
 crates/everystate      vendored TLA+ model checker & trace conformance engine (`anabasis-everystate`)
 examples/python-wallet runnable Level 1 Python 3 stdlib API (with opt-in --buggy-race) + WalletLedger.tla + specs + action-map.yaml
 examples/moneria-api   Level 2 reference anabasis.yaml template
+examples/pg-race        Node service with two Postgres races, found with `interleave`
 npm/                   npm launcher package + per-platform binary packaging scripts
 action.yml             GitHub Composite Action for validate / run / suite / pr-proof / explore / mutant-suite / check / doctor
 docs/v2-contract.md    single source of truth for the Anabasis v2 contract

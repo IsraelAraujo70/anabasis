@@ -59,6 +59,16 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **A recorded run that violates an action property of the configuration (`PROPERTY [][A]_v`) no longer conforms.** It is reported like a violated invariant, with the name of the property. An invariant broken in one of the states a trace allows is also reported once a later observation rules the others out.
 - `--max-states N` lets a model with exactly N states finish, and a check that goes past N has no verdict even when a violation was found beyond it.
 
+### Races in Postgres on purpose
+
+**Added**
+
+- **`interleave` on `http_concurrent` steps (`interleave/`):** a loopback Postgres proxy between the services and the database holds each command of a concurrent burst and lets one go at a time. `interleave: { schedules: N }` tries up to N orders, each in a clean run, fewest switches first; `interleave: { order: [1, 2, 2, 1] }` repeats one. A command that waits for a lock lets the request that holds it go on.
+  - The result has `interleave` with the order, and the summary of a failure too. A burst whose order was not controlled (a pool of size 1, TLS, a timeout the hold may have caused) is never a pass: exit `2`, with the reason.
+  - `anabasis explore --interleave N` does it for every burst, and the repro carries the order.
+  - Nothing changes for specs without it: no proxy is started.
+  - `examples/pg-race`: a Node service with two races and no sleep.
+
 ## 2.2.2 - 2026-12-18
 
 ### Static Validation for Multi-Statement SQL & `sleep` Step `role`

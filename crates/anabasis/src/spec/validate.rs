@@ -647,6 +647,12 @@ fn validate_step_against_config(
             for r in &s.requests {
                 check_req(r, &s.name)?;
             }
+            if s.interleave.is_some() && config.database.is_none() {
+                bail!(
+                    "step '{}': interleave needs 'database' in anabasis.yaml",
+                    s.name
+                );
+            }
             Ok(())
         }
         Step::Compute(c) => {

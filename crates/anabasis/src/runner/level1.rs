@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{DatabaseConfig, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig};
 use crate::containers::RunningContainers;
 use crate::env_guard;
+use crate::interleave::{self, PgProxy};
 use crate::lifecycle::SlotContext;
 use crate::provider::{self, RunningProviders};
 use crate::redact::{self, EvidenceWriter};
@@ -225,6 +227,17 @@ pub(crate) fn run_level1_full(
         .map(|p| p.records.clone())
         .unwrap_or_default();
 
+    let pg_proxy = match interleave::start(spec, database_url.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(early_inconclusive(
+                spec,
+                &evidence_dir,
+                format!("interleave: {e:#}"),
+            ));
+        }
+    };
+
     // 2. Start managed services (or verify already-running services).
     let mut managed = ManagedServices {
         handles: Vec::new(),
@@ -272,6 +285,7 @@ pub(crate) fn run_level1_full(
                 config,
                 spec,
                 &provider_env,
+                pg_proxy.as_ref(),
             ) {
                 Ok(handle) => {
                     pid = Some(handle.child.id());
@@ -281,7 +295,10 @@ pub(crate) fn run_level1_full(
                     return Ok(early_inconclusive(
                         spec,
                         &evidence_dir,
-                        format!("service '{svc_name}' startup: {e:#}"),
+                        format!(
+                            "service '{svc_name}' startup: {}",
+                            interleave::explain(pg_proxy.as_ref(), &e)
+                        ),
                     ));
                 }
             }
@@ -305,6 +322,10 @@ pub(crate) fn run_level1_full(
                 pid,
             },
         );
+    }
+
+    if let Err(e) = interleave::check_redirected(pg_proxy.as_ref()) {
+        return Ok(early_inconclusive(spec, &evidence_dir, format!("{e:#}")));
     }
 
     // 3. Optional Redis FLUSHALL on reset.
@@ -387,6 +408,7 @@ pub(crate) fn run_level1_full(
         slot: 0,
         require_git_tracked_files: config_dir.join(".git").exists(),
         skip_formal,
+        pg_proxy,
     };
 
     let result = execute(spec, config, &target, &evidence_dir);
@@ -421,6 +443,7 @@ pub(crate) fn early_inconclusive_stage(
                 duration_ms: 0,
                 verdict: "error",
                 detail: &reason,
+                interleave: None,
             },
             &[],
         );
@@ -438,6 +461,7 @@ pub(crate) fn early_inconclusive_stage(
         forged_ip: spec.requires.forge_origin_ip,
         formal: None,
         replay: None,
+        interleave: None,
         formal_report: None,
         observations: Vec::new(),
         secrets: Vec::new(),
@@ -653,6 +677,7 @@ fn start_managed_service(
     config: &ProjectConfig,
     spec: &ReproductionSpec,
     provider_env: &BTreeMap<String, String>,
+    pg_proxy: Option<&Arc<PgProxy>>,
 ) -> Result<ManagedServiceHandle> {
     let port_to_check = svc.port.or_else(|| parse_url_port(base_url));
     if let Some(port) = port_to_check
@@ -705,6 +730,7 @@ fn start_managed_service(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
+    interleave::redirect(pg_proxy, &mut cmd);
 
     let mut child = cmd
         .spawn()

@@ -273,6 +273,10 @@ pub enum Command {
         /// Maximum live shrinking attempts per discovered bug.
         #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_SHRINK_BUDGET)]
         shrink_budget: usize,
+        /// Control the order of each concurrent burst in Postgres, trying N schedules per run
+        /// (each one in a clean environment). 0 leaves the order to chance.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        interleave: usize,
         /// Output directory for explore.json, explore.md, repro-<n>.yaml, and dual-track replays.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -696,6 +700,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             concurrency,
             max_bugs,
             shrink_budget,
+            interleave,
             out,
         } => {
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
@@ -712,6 +717,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     concurrency,
                     max_bugs,
                     shrink_budget,
+                    interleave,
                     out_dir: out.as_deref(),
                 },
             )?;

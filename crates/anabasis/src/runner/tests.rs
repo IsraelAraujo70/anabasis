@@ -124,6 +124,7 @@ fn minimal_target(port: u16, root: &Path) -> RunTarget {
         slot: 0,
         require_git_tracked_files: false,
         skip_formal: false,
+        pg_proxy: None,
     }
 }
 
@@ -493,6 +494,7 @@ personas:
         slot: 0,
         require_git_tracked_files: false,
         skip_formal: false,
+        pg_proxy: None,
     };
 
     let spec = ReproductionSpec::parse_str(

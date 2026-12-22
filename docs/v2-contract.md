@@ -74,6 +74,7 @@ sequential implementation slices:
 | `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) | Slice 8B |
 | `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
 | `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
+| `interleave/` | Order of concurrent requests in Postgres (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`, `wire.rs`): loopback Postgres proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) | v3 |
 | `pr_proof/` | Tamper-evident Proof-Carrying PR Bundle compiler & verifier (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
 | `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `workers.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, `--workers`, time/state budgets, `check.{json,md}` | v3 |
 | `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing 13 in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
@@ -656,6 +657,8 @@ all evidence (including prior lines via final rewrite).
      - `responses`: `Vec<ResponseGroup>` — `{ status?, body (non-empty), count (1..=requests.len()), save (only when count == 1, no integrity) }`.
        Variables saved in an earlier group are available to subsequent groups in
        the same step and later steps.
+   - `interleave`: `Option<InterleaveSpec>` (Section 4.7). Without it the
+     requests race by chance.
    - `observe`: `Option<ObserveSpec>`.
 
 3. **`sql`**:
@@ -733,6 +736,91 @@ all evidence (including prior lines via final rewrite).
 
 14. **`clock`** (v2.2):
     - Mutates the configured virtual `clock:` target (`action`: `{ advance: { seconds } }`, `{ set: { epoch_ms } }`, or `reset`). Defaults to `role: setup`. Supports `observe`.
+
+### 4.7 `interleave`: the order of concurrent requests in Postgres
+
+Two requests sent together meet in a window of less than a millisecond only by
+luck. With `interleave`, anabasis puts a proxy between the services and Postgres
+and decides which request moves, one database command at a time. The proxy only
+delays messages, so every order it makes is one the service can meet by itself.
+
+```yaml
+- type: http_concurrent
+  name: charge-twice
+  interleave: { schedules: 8 }        # search: try up to 8 orders
+  # interleave: { order: [1, 2, 2, 1] }   # or repeat one
+  requests: [ ... ]
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `schedules` | `1..=500` | How many schedules to try. Each one is a whole clean run (reset, database clone, service start), and the search stops at the first one that fails. |
+| `seed` | `u64` (default `0`) | Shuffles the schedules that have the same number of switches. `0` tries the earliest switch first. |
+| `order` | `Vec<usize>` | The requests, numbered from 1 as in `requests`, in the order in which their commands go. |
+
+Exactly one of `schedules` and `order`; `seed` only with `schedules`.
+
+**Setup.** The spec needs `database` in `anabasis.yaml`, and the services must be
+started by anabasis (`services.<name>.start` or `lifecycle.up`). Every
+environment variable that holds a `postgres://` URL with the host and port of
+the database gets the address of the proxy instead, from `services.<name>.env`,
+`slots.env` or the environment anabasis runs in. When there is none, the run is
+`Inconclusive`. A script of `lifecycle.up` that builds the URL from a port has to
+take a URL from `slots.env` instead. Fixtures, `sql` steps, probes and the other
+hooks go straight to the database. A run whose spec has no `interleave` starts no
+proxy and is not changed in any way.
+
+**What is scheduled.** Requests are sent one after the other, each one once the
+one before has a command waiting. A command is a simple query or an extended
+batch up to its `Sync` or `Flush`; `BEGIN`, `SAVEPOINT`, `RELEASE`, `SET` and `SHOW` are not
+counted, because it does not matter when they run. After a command goes, nothing else moves until its
+request sends the next one, is answered, or waits for a lock. The search first
+runs one request after the other, then stops a request before each of its
+commands and lets another one run to its end, and then tries pairs of switches.
+One switch is enough for most races, so a budget as large as the number of
+commands of a request covers them.
+
+**Locks.** When a command waits for a lock (`pg_blocking_pids`, asked on a
+connection of its own), the request that holds it goes on. `lock_waits` counts
+those commands. This is why an `order` recorded with a bug still runs once the bug
+is fixed: the database refuses the order, and the run goes on with what is
+possible. Entries for a request that was already answered are skipped, and
+`unmatched` counts the commands that did not match.
+
+**Report.** `interleave` in the result of `run` and in the line of the step in
+`steps.jsonl`:
+
+```json
+{ "schedules": 2, "orders": 2,
+  "bursts": [{ "step": "charge-twice", "order": [1, 2, 2, 1], "connections": 2, "together": 2, "lock_waits": 0 }] }
+```
+
+The summary of a failure has the order. `together` is the most requests that were
+at the database at the same time: with 5 requests and a pool of 2 it is 2, and
+that is all that was ordered. `background` lists the commands the
+service sends by itself (a worker, a health check): they are recognized because
+they were also seen before the first request of the run, and they are not held.
+
+**When the order was not controlled**, `uncontrolled` says why, and a run whose
+answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
+
+- fewer than two connections reached the database (a pool of size 1, a lock
+  inside the process or in Redis), or no two requests were there together;
+- the `order` asks for a request that is not at the database, not waiting for a
+  lock and not answered;
+- the service asks for TLS: the proxy has none, use `sslmode=disable`;
+- the hold may have changed an answer (`disturbed: true`): a request was held for
+  1.5 s, the database ended a command or a connection by a timeout, the service
+  cancelled a command, or a connection closed in the middle of one. Then a wrong
+  answer does not count as a failure either. A search tries such a schedule once
+  more.
+
+A failure without `disturbed` stays a failure, controlled or not.
+
+**Limits.** Only Postgres commands are ordered: what a request does in Redis, in
+a queue or in memory runs when it runs. A lease or lock that expires in less than
+1.5 s can expire because of the hold. A connection pooler between the service and
+Postgres hides which connection waits for which.
 
 ---
 
@@ -1047,7 +1135,7 @@ anabasis replay <EVIDENCE_DIR>
 anabasis down [--slot <N>]
 anabasis doctor
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
-anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--out <DIR>]
+anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--out <DIR>]
 anabasis pr-proof [--verify <PATH>] [--suite <JSON>] [--baseline-suite <JSON>] [--pair <JSON>]... [--mutant <JSON>]... [--mutant-suite <JSON>]... [--explore <JSON>] [--sha <REF>] [--title <TEXT>] [--no-formal-regression] [--out <DIR>]
 anabasis mcp
 ```
@@ -1113,7 +1201,10 @@ anabasis mcp
   model forbids (Section 5.1), and on any real
   failure (`FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof
   failure) automatically shrinks the trace via model-grounded delta debugging
-  (`--shrink-budget`, default `20`). Writes `explore.json`, `explore.md`,
+  (`--shrink-budget`, default `20`). `--interleave N` puts
+  `interleave: { schedules: N }` on every burst (Section 4.7), and each repro has
+  the `order` that failed; `interleave` in `explore.json` counts the runs, and when
+  no burst was controlled the exit code is `2`. Writes `explore.json`, `explore.md`,
   `repro-<n>.yaml`, and dual-track `repro-<n>-replay.{html,md}`.
 - `check`: Model-checks TLA+ on the embedded `everystate`, without an
   `anabasis.yaml` or any service. `check <MODEL.tla> [--cfg <FILE>]` checks one
