@@ -2,8 +2,8 @@ anabasis
 Copyright (c) 2026 Israel Araújo, MIT license (see LICENSE).
 
 This product includes everystate, a TLA+ model checker
-(https://github.com/mattzcarey/everystate), from tag v0.4.6, commit
-d29a5f40b0c0f05a664d0fda877342ef8fb05564. Its source is in crates/everystate,
+(https://github.com/mattzcarey/everystate), from tag v0.4.13, commit
+dd2f6fb87f67991d9ce7bbaa52d88c33b7273b4e. Its source is in crates/everystate,
 with the changes listed in crates/everystate/UPSTREAM.md. It is distributed
 under the following license:
 

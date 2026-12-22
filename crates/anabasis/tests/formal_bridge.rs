@@ -1635,3 +1635,48 @@ state:
         Some("TokenBoundOnce")
     );
 }
+
+/// `n` counts one at a time, except for `Jump`, which the property forbids.
+#[test]
+fn a_trace_that_only_a_forbidden_step_explains_violates_the_property() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Steps.tla"),
+        "---- MODULE Steps ----\nEXTENDS Naturals\nVARIABLE n\nInit == n = 0\nInc == n' = n + 1\nJump == n' = n + 2\nNext == Inc \\/ Jump\nSpec == Init /\\ [][Next]_n\nOneByOne == [][n' = n + 1]_n\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Steps.cfg"),
+        "SPECIFICATION Spec\nPROPERTY OneByOne\n",
+    )
+    .unwrap();
+    let mut formal = wallet_formal_spec(FormalMode::Strict);
+    formal.spec = "Steps.tla".to_string();
+    let check = |observations: &[&str]| {
+        let observations: Vec<_> = observations
+            .iter()
+            .enumerate()
+            .map(|(i, yaml)| {
+                let none = (BTreeMap::new(), BTreeMap::new());
+                project(yaml, None, &none.0, &none.1, Some(i + 1), None)
+            })
+            .collect();
+        let roots = [dir.path().to_path_buf()];
+        check_formal_trace(&formal, &wallet_defaults(), &roots, &observations).expect("check runs")
+    };
+    let start = "state: { n: 0 }";
+
+    let report = check(&[start, "{ action: Jump, state: { n: 2 } }"]);
+    assert_eq!(report.status, FormalStatus::Invariant, "{}", report.message);
+    assert_eq!(report.verdict_effect, VerdictEffect::Fail);
+    assert!(report.message.contains("OneByOne"), "{}", report.message);
+
+    // In a burst as well.
+    let report = check(&[start, "{ burst: [{ action: Jump }], state: { n: 2 } }"]);
+    assert_eq!(report.status, FormalStatus::Invariant, "{}", report.message);
+
+    // Two increments explain the state without it, though the jump gets there first.
+    let burst = "{ burst: [{ action: Jump }, { action: Inc }, { action: Inc }], state: { n: 2 } }";
+    let report = check(&[start, burst, "{ action: Inc, state: { n: 3 } }"]);
+    assert_eq!(report.status, FormalStatus::Conforms, "{}", report.message);
+}
