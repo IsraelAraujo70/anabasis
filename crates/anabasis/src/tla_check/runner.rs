@@ -226,7 +226,7 @@ fn run_in_arena(spec: &str, cfg: &str, limits: Limits) -> RunResult {
     let host: HostRef = Rc::new(CheckHost {
         inner: NativeHost,
         out: out.clone(),
-        deadline: limits.timeout.map(|t| Instant::now() + t),
+        deadline: limits.timeout.and_then(|t| Instant::now().checked_add(t)),
         max_states: limits.max_states,
         tripped: tripped.clone(),
     });
