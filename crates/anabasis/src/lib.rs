@@ -28,3 +28,4 @@ pub mod setup;
 pub mod spec;
 pub mod suite;
 pub mod synthesize;
+pub mod tla_check;

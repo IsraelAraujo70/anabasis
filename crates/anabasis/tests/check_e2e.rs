@@ -1,0 +1,163 @@
+//! End-to-end tests of `anabasis check` through the real binary: exit codes,
+//! JSON on stdout, Markdown on stderr, `--out` files, selection and shards, and
+//! the MCP tool.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
+
+fn wallet_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python-wallet")
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(ANABASIS_BIN)
+        .args(args)
+        .output()
+        .expect("run anabasis")
+}
+
+fn json(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).expect("stdout is JSON")
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().expect("exit code")
+}
+
+#[test]
+fn the_python_wallet_manifest_holds_one_model_and_catches_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = wallet_dir().join("checks.yaml");
+    let out = run(&[
+        "check",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--out",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let report = json(&out);
+    assert_eq!(
+        (report["total"].as_u64(), report["ok"].as_u64()),
+        (Some(2), Some(2))
+    );
+    assert_eq!(report["checks"][0]["actual"]["verdict"], "pass");
+    assert_eq!(
+        report["checks"][1]["actual"]["invariant"],
+        "AvailableNeverNegative"
+    );
+    assert_eq!(
+        report["checks"][1]["expect"]["violates"],
+        "AvailableNeverNegative"
+    );
+    assert!(dir.path().join("check.json").is_file());
+    let md = std::fs::read_to_string(dir.path().join("check.md")).unwrap();
+    assert!(md.contains("PASS (every check as expected)"), "{md}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("# Anabasis Check Report"));
+}
+
+#[test]
+fn a_violated_single_model_exits_one_and_prints_the_steps() {
+    let model = wallet_dir().join("WalletLedgerNoGuard.tla");
+    let out = run(&["check", model.to_str().unwrap()]);
+    assert_eq!(code(&out), 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("State 1: Initial state"), "{stderr}");
+    assert!(stderr.contains("State 3: Action OpenAndDebit"), "{stderr}");
+    assert!(stderr.contains("available = -3"), "{stderr}");
+    let report = json(&out);
+    assert_eq!(report["checks"][0]["trace_len"], 3);
+    assert_eq!(report["checks"][0]["trace"][2]["state"]["available"], "-3");
+}
+
+#[test]
+fn a_state_limit_exits_two() {
+    let model = wallet_dir().join("WalletLedger.tla");
+    let out = run(&["check", model.to_str().unwrap(), "--max-states", "3"]);
+    assert_eq!(code(&out), 2, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(json(&out)["checks"][0]["actual"]["budget"], "max_states");
+}
+
+#[test]
+fn invalid_input_exits_three() {
+    let manifest = wallet_dir().join("checks.yaml");
+    let manifest = manifest.to_str().unwrap();
+    let model = wallet_dir().join("WalletLedger.tla");
+    let model = model.to_str().unwrap();
+    for args in [
+        vec!["check"],
+        vec!["check", model, "--manifest", manifest],
+        vec!["check", "/nonexistent/Nope.tla"],
+        vec!["check", "--manifest", "/nonexistent/checks.yaml"],
+        vec!["check", "--manifest", manifest, "--name", "nope"],
+        vec!["check", "--manifest", manifest, "--shard", "3/2"],
+        vec!["check", "--manifest", manifest, "--cfg", "x.cfg"],
+        vec!["check", model, "--tag", "smoke"],
+        vec!["check", model, "--jobs", "0"],
+        vec!["check", model, "--bogus"],
+    ] {
+        let out = run(&args);
+        assert_eq!(
+            code(&out),
+            3,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn selection_and_shards_pick_a_deterministic_slice() {
+    let manifest = wallet_dir().join("checks.yaml");
+    let manifest = manifest.to_str().unwrap();
+    let names = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["check", "--manifest", manifest];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        assert_eq!(code(&out), 0, "{extra:?}");
+        json(&out)["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names(&["--tag", "regression"]), ["wallet-ledger-no-guard"]);
+    assert_eq!(names(&["--exclude-tag", "regression"]), ["wallet-ledger"]);
+    assert_eq!(names(&["--name", "wallet-*"]).len(), 2);
+    assert_eq!(names(&["--dir", "."]).len(), 2);
+    let (a, b) = (names(&["--shard", "1/2"]), names(&["--shard", "2/2"]));
+    assert_eq!(a, names(&["--shard", "1/2"]));
+    let mut both: Vec<String> = a.into_iter().chain(b).collect();
+    both.sort();
+    assert_eq!(both, ["wallet-ledger", "wallet-ledger-no-guard"]);
+}
+
+#[test]
+fn the_mcp_tool_runs_a_manifest() {
+    let manifest = wallet_dir().join("checks.yaml");
+    let mut child = Command::new(ANABASIS_BIN)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start mcp");
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "anabasis_check", "arguments": { "manifest": manifest } }
+    });
+    writeln!(child.stdin.take().unwrap(), "{call}").unwrap();
+    let out = child.wait_with_output().expect("mcp output");
+    let reply: serde_json::Value =
+        serde_json::from_slice(out.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    let text = reply.to_string();
+    assert!(text.contains("wallet-ledger-no-guard"), "{text}");
+    assert!(
+        reply["result"]["isError"] != serde_json::Value::Bool(true),
+        "{text}"
+    );
+}

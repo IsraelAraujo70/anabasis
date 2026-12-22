@@ -315,6 +315,52 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 
+    /// Model-check a TLA+ spec (or a manifest of specs) on the built-in checker and
+    /// hold each result against what the manifest expects.
+    Check {
+        /// A `.tla` model that must hold (omit with `--manifest`).
+        spec: Option<PathBuf>,
+        /// Configuration for SPEC (default: SPEC.cfg next to it).
+        #[arg(long)]
+        cfg: Option<PathBuf>,
+        /// A `checks.yaml` listing models and what each is expected to find.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Run only checks with this name; `*` matches any run of characters (repeatable).
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Run only checks with any of these tags (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Skip checks with any of these tags (repeatable).
+        #[arg(long = "exclude-tag")]
+        exclude_tags: Vec<String>,
+        /// Run only checks whose spec sits in this folder, relative to the manifest (repeatable).
+        #[arg(long = "dir")]
+        dirs: Vec<String>,
+        /// Run slice K of N of the selected checks (deterministic), e.g. `2/8`.
+        #[arg(long)]
+        shard: Option<String>,
+        /// Checks to run at the same time.
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+        /// Seconds one check may take (a manifest entry may ask for less).
+        #[arg(long)]
+        timeout_s: Option<u64>,
+        /// Distinct states one check may reach (a manifest entry may ask for less).
+        #[arg(long)]
+        max_states: Option<u64>,
+        /// Time budget in minutes in all; no new check starts after this deadline.
+        #[arg(long)]
+        budget_min: Option<u64>,
+        /// Report deadlocks as violations (off by default).
+        #[arg(long)]
+        deadlock: bool,
+        /// Output directory for check.json and check.md.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
     /// Start the native Model Context Protocol (MCP) JSON-RPC 2.0 server on stdio.
     Mcp,
 }
@@ -725,6 +771,70 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             })?;
             print!("{rendered}");
             Ok(bundle.exit_code())
+        }
+        Command::Check {
+            spec,
+            cfg,
+            manifest,
+            names,
+            tags,
+            exclude_tags,
+            dirs,
+            shard,
+            jobs,
+            timeout_s,
+            max_states,
+            budget_min,
+            deadlock,
+            out,
+        } => {
+            let options = crate::tla_check::CheckOptions {
+                selection: crate::tla_check::Selection {
+                    names,
+                    tags,
+                    exclude_tags,
+                    dirs,
+                    shard: shard
+                        .as_deref()
+                        .map(crate::tla_check::Shard::parse)
+                        .transpose()?,
+                },
+                jobs,
+                timeout_s,
+                max_states,
+                deadlock,
+                budget_min,
+                progress: true,
+                budget_override: None,
+            };
+            let mut output = match (&spec, &manifest) {
+                (Some(spec), None) => {
+                    let selecting = !options.selection.names.is_empty()
+                        || !options.selection.tags.is_empty()
+                        || !options.selection.exclude_tags.is_empty()
+                        || !options.selection.dirs.is_empty()
+                        || options.selection.shard.is_some();
+                    if selecting {
+                        bail!("--name, --tag, --exclude-tag, --dir and --shard need --manifest");
+                    }
+                    crate::tla_check::run_single(spec, cfg.as_deref(), &options)?
+                }
+                (None, Some(manifest)) => {
+                    if cfg.is_some() {
+                        bail!("--cfg belongs to a single SPEC, not to --manifest");
+                    }
+                    crate::tla_check::run_manifest(manifest, &options)?
+                }
+                _ => bail!("give either a .tla SPEC or --manifest <checks.yaml>"),
+            };
+            if let Some(dir) = &out {
+                output.out_dir = Some(dir.clone());
+                crate::tla_check::write_outputs(dir, &output)?;
+            }
+            eprint!("{}", output.render_markdown());
+            let rendered = crate::tla_check::serialize_redacted_json(&output)?;
+            println!("{rendered}");
+            Ok(output.exit_code())
         }
         Command::Mcp => {
             crate::mcp::run_stdio()?;

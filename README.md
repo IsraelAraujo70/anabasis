@@ -94,9 +94,32 @@ anabasis down [--slot <N>]
 anabasis doctor
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--out <DIR>]
+anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
+anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--out <DIR>]
 anabasis pr-proof [--verify <PATH>] [--suite <JSON>] [--baseline-suite <JSON>] [--pair <JSON>]... [--mutant <JSON>]... [--mutant-suite <JSON>]... [--explore <JSON>] [--sha <REF>] [--title <TEXT>] [--no-formal-regression] [--out <DIR>]
 anabasis mcp
 ```
+
+### Model checking (`check`)
+
+`anabasis check` runs TLA+ models on the built-in checker (no Java, no
+`anabasis.yaml`). One model must hold, and a violation prints the
+counterexample step by step. A manifest lists models and what each is expected
+to find, so a model written to catch a bug is held to catching it:
+
+```yaml
+version: 1
+checks:
+  - { name: wallet-ledger, spec: WalletLedger.tla, expect: pass }
+  - name: wallet-ledger-no-guard
+    spec: WalletLedgerNoGuard.tla
+    expect: { violates: AvailableNeverNegative }
+```
+
+An expected violation that passes, or is violated by another invariant, fails
+(exit `1`); a time or state limit exits `2` and is never a pass. See
+[`examples/python-wallet/checks.yaml`](examples/python-wallet/checks.yaml) and
+the manifest reference in [`docs/v2-contract.md`](docs/v2-contract.md) §6.4.
 
 Global flags: `--config <PATH>` (`ANABASIS_CONFIG`), `--workdir <PATH>` (`ANABASIS_WORKDIR`), `--repo <PATH>` (`ANABASIS_REPO`), `--slots <N>` (`ANABASIS_SLOTS`).
 
@@ -108,6 +131,8 @@ Global flags: `--config <PATH>` (`ANABASIS_CONFIG`), `--workdir <PATH>` (`ANABAS
 | `1` | Behavior Failure | `Fail` / `Flaky` | Failed verdict / gate missed / `Flaky` | ≥1 bug discovered | `failed` / `failed_audit` / tampered | `healthy: false` | — |
 | `2` | Inconclusive / Env Error | `Inconclusive` / `NotRun` | `Inconclusive` / budget expired | All inconclusive | `inconclusive` | — | — |
 | `3` | Invalid Input / Config / Refused | CLI, config, or spec error | CLI, config, spec, refused patch, bad threshold | CLI, config, bad TLA+/map | CLI, missing/corrupt input, bad flags | Invalid config | CLI, existing file without `--force`, invalid config/spec/TLA+/evidence |
+
+`check` uses the same codes: `0` every check as expected, `1` a result differs from its expectation, `2` a time/state limit stopped a check, `3` invalid manifest, spec or configuration (or a selector that matches nothing).
 
 ## GitHub Action
 
@@ -145,7 +170,7 @@ jobs:
           artifact-name: anabasis-pr-proof
 ```
 
-Inputs: `command` (`suite` | `run` | `validate` | `pr-proof` | `explore` | `mutant-suite` | `doctor`), `target`, `config`, `args`, `working-directory`, `package`, `upload-replays`, `artifact-name`.
+Inputs: `command` (`suite` | `run` | `validate` | `pr-proof` | `explore` | `mutant-suite` | `check` | `doctor`), `target`, `config`, `args`, `working-directory`, `package`, `upload-replays`, `artifact-name`.
 Outputs: `exit-code`, `outcome`, `report`, `out-dir`.
 
 ## Repository Layout
@@ -156,7 +181,7 @@ crates/everystate      vendored TLA+ model checker & trace conformance engine (`
 examples/python-wallet runnable Level 1 Python 3 stdlib API (with opt-in --buggy-race) + WalletLedger.tla + specs + action-map.yaml
 examples/moneria-api   Level 2 reference anabasis.yaml template
 npm/                   npm launcher package + per-platform binary packaging scripts
-action.yml             GitHub Composite Action for validate / run / suite / pr-proof / explore / mutant-suite / doctor
+action.yml             GitHub Composite Action for validate / run / suite / pr-proof / explore / mutant-suite / check / doctor
 docs/v2-contract.md    single source of truth for the Anabasis v2 contract
 CHANGELOG.md           release history
 ```

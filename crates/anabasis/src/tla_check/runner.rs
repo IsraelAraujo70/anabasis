@@ -1,0 +1,306 @@
+//! Runs one TLA+ model on the embedded checker (everystate) and reads the
+//! verdict back as data. The checker's own command line (`-json`) does the
+//! work, so a verdict is the one the `everystate` binary gives for the same
+//! spec and configuration; only the limits (time, states) are ours.
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use everystate::host::{Host, HostRef, NativeHost};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// A thread of its own per check: the checker recurses deeply on big specs.
+const CHECK_THREAD_STACK_BYTES: usize = 128 * 1024 * 1024;
+
+/// Why a run was stopped before it had a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetKind {
+    Timeout,
+    MaxStates,
+}
+
+impl BudgetKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BudgetKind::Timeout => "timeout",
+            BudgetKind::MaxStates => "max_states",
+        }
+    }
+}
+
+/// What the run found, before comparing it with what the manifest expected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Actual {
+    Pass,
+    /// `kind` is `invariant`, `property`, `deadlock`, ...; `name` is what was violated.
+    Violates {
+        kind: String,
+        name: String,
+    },
+    /// The checker failed while evaluating the model (not a verdict about it).
+    Error(String),
+    Budget(BudgetKind),
+    /// The spec or configuration cannot be read or parsed.
+    Invalid(String),
+}
+
+/// The variables of a state, in the order the spec declares them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Vars(pub Vec<(String, String)>);
+
+impl Serialize for Vars {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|(k, v)| (k, v)))
+    }
+}
+
+impl<'de> Deserialize<'de> for Vars {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Ordered;
+        impl<'de> Visitor<'de> for Ordered {
+            type Value = Vars;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of variable values")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vars, A::Error> {
+                let mut vars = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, String>()? {
+                    vars.push((k, v));
+                }
+                Ok(Vars(vars))
+            }
+        }
+        de.deserialize_map(Ordered)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TraceStep {
+    /// The action taken to reach this state (`None` for the initial state).
+    pub action: Option<String>,
+    pub state: Vars,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunResult {
+    pub actual: Actual,
+    pub distinct: u64,
+    pub generated: u64,
+    pub depth: u64,
+    pub trace: Vec<TraceStep>,
+}
+
+impl RunResult {
+    fn of(actual: Actual) -> RunResult {
+        RunResult {
+            actual,
+            distinct: 0,
+            generated: 0,
+            depth: 0,
+            trace: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits {
+    pub timeout: Option<Duration>,
+    pub max_states: Option<u64>,
+    pub check_deadlock: bool,
+}
+
+/// The checker's host: the real file system, output kept in memory, and the
+/// limits asked for through `cancelled` (the checker polls it while it runs).
+struct CheckHost {
+    inner: NativeHost,
+    out: Rc<RefCell<String>>,
+    deadline: Option<Instant>,
+    max_states: Option<u64>,
+    tripped: Rc<Cell<Option<BudgetKind>>>,
+}
+
+impl Host for CheckHost {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.inner.env()
+    }
+    fn exec(
+        &self,
+        command: &[String],
+        env: Option<&[(String, String)]>,
+    ) -> Result<(i32, String, String), String> {
+        self.inner.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        self.out.borrow_mut().push_str(s);
+    }
+    fn now_ms(&self) -> f64 {
+        self.inner.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.inner.cwd()
+    }
+    fn cancelled(&self) -> bool {
+        if self.tripped.get().is_some() {
+            return true;
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.tripped.set(Some(BudgetKind::Timeout));
+            return true;
+        }
+        if let Some(max) = self.max_states {
+            let distinct = everystate::eval::ev().stats.distinct.get();
+            if distinct > 0 && distinct as u64 >= max {
+                self.tripped.set(Some(BudgetKind::MaxStates));
+                return true;
+            }
+        }
+        false
+    }
+    fn has_cancel(&self) -> bool {
+        self.deadline.is_some() || self.max_states.is_some()
+    }
+}
+
+/// Checks `spec` against `cfg` within `limits`. Never panics: a failure of the
+/// checker itself comes back as [`Actual::Error`].
+pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
+    for (label, path) in [("spec", spec), ("configuration", cfg)] {
+        if !path.is_file() {
+            return RunResult::of(Actual::Invalid(format!(
+                "the {label} '{}' does not exist",
+                path.display()
+            )));
+        }
+    }
+    let spec = spec.to_string_lossy().into_owned();
+    let cfg = cfg.to_string_lossy().into_owned();
+    let handle = std::thread::Builder::new()
+        .name("anabasis-check".into())
+        .stack_size(CHECK_THREAD_STACK_BYTES)
+        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, limits)));
+    let handle = match handle {
+        Ok(h) => h,
+        Err(e) => {
+            return RunResult::of(Actual::Error(format!(
+                "failed to start the checker thread: {e}"
+            )));
+        }
+    };
+    match handle.join() {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            RunResult::of(Actual::Error(format!("the checker panicked: {detail}")))
+        }
+    }
+}
+
+fn run_in_arena(spec: &str, cfg: &str, limits: Limits) -> RunResult {
+    let out = Rc::new(RefCell::new(String::new()));
+    let tripped = Rc::new(Cell::new(None));
+    let host: HostRef = Rc::new(CheckHost {
+        inner: NativeHost,
+        out: out.clone(),
+        deadline: limits.timeout.map(|t| Instant::now() + t),
+        max_states: limits.max_states,
+        tripped: tripped.clone(),
+    });
+    let mut argv = vec!["-json".to_string(), "-config".to_string(), cfg.to_string()];
+    if !limits.check_deadlock {
+        argv.push("-deadlock".to_string());
+    }
+    argv.push(spec.to_string());
+    let code = everystate::cli::run_cli(&argv, host, &[]);
+    let text = out.borrow().clone();
+    interpret(&text, code, tripped.get())
+}
+
+/// The checker's `-json` result line.
+#[derive(Deserialize)]
+struct RawResult {
+    status: String,
+    name: Option<String>,
+    message: Option<String>,
+    #[serde(default)]
+    distinct: u64,
+    #[serde(default)]
+    generated: u64,
+    #[serde(default)]
+    depth: u64,
+    #[serde(default)]
+    trace: Vec<TraceStep>,
+}
+
+/// Reads the checker's `-json` line. `tripped` is the limit that stopped the run, if any.
+pub(super) fn interpret(output: &str, exit_code: i32, tripped: Option<BudgetKind>) -> RunResult {
+    let Some(line) = output
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+    else {
+        return match tripped {
+            Some(kind) => RunResult::of(Actual::Budget(kind)),
+            None => RunResult::of(Actual::Error(format!(
+                "the checker printed no result (exit {exit_code})"
+            ))),
+        };
+    };
+    let raw: RawResult = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return RunResult::of(Actual::Error(format!(
+                "unreadable checker result (exit {exit_code}): {e}"
+            )));
+        }
+    };
+    let status = raw.status;
+    let message = raw.message.unwrap_or_default();
+    let violation = |kind: &str| Actual::Violates {
+        kind: kind.to_string(),
+        name: raw.name.clone().unwrap_or_else(|| status.clone()),
+    };
+    let actual = match status.as_str() {
+        "ok" => Actual::Pass,
+        "invariant" | "invariant-init" => violation("invariant"),
+        "liveness" | "action-property" | "implied-init" => violation("property"),
+        "deadlock" => Actual::Violates {
+            kind: "deadlock".into(),
+            name: "Deadlock".into(),
+        },
+        "setup-error" => Actual::Invalid(message),
+        _ if tripped.is_some() => Actual::Budget(tripped.expect("checked")),
+        "cancelled" => Actual::Budget(BudgetKind::Timeout),
+        other => Actual::Error(if message.is_empty() {
+            format!("the checker stopped with '{other}' (exit {exit_code})")
+        } else {
+            message
+        }),
+    };
+    RunResult {
+        actual,
+        distinct: raw.distinct,
+        generated: raw.generated,
+        depth: raw.depth,
+        trace: raw.trace,
+    }
+}
