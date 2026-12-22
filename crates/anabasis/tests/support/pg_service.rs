@@ -230,6 +230,9 @@ fn serve(stream: &mut TcpStream, pool: &Pool, fixed: bool) -> std::io::Result<()
         }
     }
     reader.read_exact(&mut vec![0; length])?;
+    if path == "/charge-audit" {
+        return charge_and_audit(stream, pool, fixed);
+    }
     let (code, body) = match answer(pool, &path, fixed) {
         Ok(200) if path == "/order" => (200, order_json(pool).unwrap_or_default()),
         Ok(code) => (code, "{}".to_string()),
@@ -238,11 +241,35 @@ fn serve(stream: &mut TcpStream, pool: &Pool, fixed: bool) -> std::io::Result<()
             (500, "{}".to_string())
         }
     };
+    respond(stream, code, &body)
+}
+
+fn respond(mut stream: &TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
-    )
+    )?;
+    stream.flush()
+}
+
+/// Answers while the transaction is still open and goes on in it: six reads of an audit trail.
+fn charge_and_audit(stream: &TcpStream, pool: &Pool, fixed: bool) -> std::io::Result<()> {
+    let lock = if fixed { " FOR UPDATE" } else { "" };
+    let done = pool.with(|c| {
+        in_transaction(c, IsolationLevel::ReadCommitted, |tx| {
+            let code = charge(tx, lock)?;
+            let _ = respond(stream, code, "{}");
+            for _ in 0..6 {
+                tx.query("SELECT count(*) FROM charges", &[])?;
+            }
+            Ok(code)
+        })
+    });
+    if let Err(e) = done {
+        eprintln!("/charge-audit: {e:?}");
+    }
+    Ok(())
 }
 
 /// Serves until it is killed. Everything comes from the environment.

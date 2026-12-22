@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::config::{FormalDefaults, ProjectConfig};
+use crate::interleave::{InterleaveSummary, StepReach};
 use crate::lifecycle::Workbench;
 use crate::spec::{FormalMode, Step};
 use crate::synthesize::{ActionMap, build_probe_formal_spec};
@@ -210,6 +211,57 @@ fn explore_report_json_markdown_and_exit_codes() {
     assert_eq!(pass_report.exit_code(), crate::cli::EXIT_OK);
     assert_eq!(pass_report.coverage_pct, 100.0);
     assert!(pass_report.uncovered_actions.is_empty());
+
+    // `--interleave`: the reach of every search is added, and said once, not once per run.
+    let reach = |tried, total, at_least| InterleaveSummary {
+        schedules: 6,
+        orders: 6,
+        bursts: Vec::new(),
+        reach: vec![StepReach {
+            step: "both".to_string(),
+            switches_tried: tried,
+            switches_total: total,
+            total_at_least: at_least,
+        }],
+    };
+    let mut totals = InterleaveTotals::default();
+    totals.add(&reach(5, 54, false));
+    totals.add(&reach(3, 10, true));
+    // A run whose order was not controlled stopped at its first schedule: it adds no reach, and
+    // no advice to raise `--interleave`.
+    let mut stopped = reach(0, 0, true);
+    stopped.bursts = vec![
+        serde_json::from_value(serde_json::json!({
+            "step": "both", "order": [1], "connections": 1, "together": 1, "lock_waits": 0,
+            "uncontrolled": "only 1 connection reached the database"
+        }))
+        .unwrap(),
+    ];
+    let mut only_stopped = InterleaveTotals::default();
+    only_stopped.add(&stopped);
+    assert_eq!(only_stopped.schedules, 6);
+    assert!(only_stopped.complete(), "{only_stopped:?}");
+    assert_eq!((totals.switches_tried, totals.switches_total), (8, 64));
+    assert!(totals.total_at_least && !totals.complete());
+    let mut interleaved = pass_report.clone();
+    interleaved.interleave = Some(totals);
+    let md = interleaved.render_markdown();
+    assert_eq!(md.matches("single switches").count(), 1, "{md}");
+    assert!(md.contains("only 8 of at least 64 single switches"), "{md}");
+    let json: Value =
+        serde_json::from_str(&serialize_redacted_json(&interleaved).unwrap()).unwrap();
+    assert_eq!(json["interleave"]["switches_tried"], 8);
+    assert_eq!(json["interleave"]["switches_total"], 64);
+    assert_eq!(json["interleave"]["total_at_least"], true);
+    // Everything tried: no note, and no `total_at_least` in the JSON.
+    let mut all = InterleaveTotals::default();
+    all.add(&reach(53, 53, false));
+    assert!(all.complete());
+    interleaved.interleave = Some(all);
+    assert!(!interleaved.render_markdown().contains("single switches"));
+    let json: Value =
+        serde_json::from_str(&serialize_redacted_json(&interleaved).unwrap()).unwrap();
+    assert!(json["interleave"].get("total_at_least").is_none());
 
     // Bug found -> exit 1
     let bug_report = build_explore_report(

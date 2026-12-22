@@ -464,6 +464,11 @@ pub fn execute(
         {
             summary.push_str(&interleave.describe_orders(&summary));
         }
+        // A pass of an order that was not followed says little: say so.
+        let warning = interleave
+            .as_ref()
+            .filter(|_| outcome == Outcome::Pass)
+            .and_then(|i| i.unfollowed(spec));
 
         Ok(RunResult {
             spec_id: spec.id.clone(),
@@ -475,7 +480,7 @@ pub fn execute(
             duration_ms: started.elapsed().as_millis(),
             cause,
             phases,
-            warning: None,
+            warning,
             reused_environment: false,
             proofs,
             forged_ip: spec.requires.forge_origin_ip,

@@ -39,6 +39,11 @@ const HOLD_LIMIT: Duration = Duration::from_millis(1500);
 pub struct BurstReport {
     /// The request each command belonged to, in the order they were released.
     pub order: Vec<usize>,
+    /// For each request, how many of its commands went before it was answered. The ones after
+    /// that, which the service sends when the request is over, are in `order` too, but a switch
+    /// there hands over to another request only because this one is already done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_answer: Vec<usize>,
     /// Database connections that worked for the burst.
     pub connections: usize,
     /// The most requests that were at the database at the same time.
@@ -137,6 +142,7 @@ impl Burst<'_> {
             chooser: Chooser::new(plan),
             locks: None,
             order: Vec::new(),
+            answered_at: vec![None; self.requests],
             together: 0,
             lock_waits: 0,
             launched_at: vec![None; self.requests],
@@ -182,8 +188,16 @@ impl Burst<'_> {
             .or_else(|| why.take())
             .or_else(|| (driver.together < 2).then(|| (Cause::Spec, few())))
             .unzip();
+        // A request whose answer the driver did not see before it stopped has no commands after it.
+        let before_answer = (1..=self.requests)
+            .map(|k| {
+                driver.answered_at[k - 1]
+                    .unwrap_or_else(|| driver.order.iter().filter(|o| **o == k).count())
+            })
+            .collect();
         BurstReport {
             order: driver.order,
+            before_answer,
             connections,
             together: driver.together,
             lock_waits: driver.lock_waits,
@@ -216,6 +230,8 @@ struct Driver<'a> {
     chooser: Chooser,
     locks: Option<postgres::Client>,
     order: Vec<usize>,
+    /// How many commands of each request had been released when its answer was seen.
+    answered_at: Vec<Option<usize>>,
     together: usize,
     lock_waits: usize,
     launched_at: Vec<Option<Instant>>,
@@ -279,11 +295,18 @@ impl Driver<'_> {
         }
     }
 
-    fn standing(&self) -> Vec<Standing> {
-        let state = self.shared.lock();
+    fn standing(&mut self) -> Vec<Standing> {
+        let shared = self.shared;
+        let state = shared.lock();
         let Some(burst) = &state.burst else {
             return Vec::new();
         };
+        // Seen under the same lock as the standing, so no command is counted on the wrong side.
+        for (i, done) in burst.finished.iter().enumerate() {
+            if *done && self.answered_at[i].is_none() {
+                self.answered_at[i] = Some(self.order.iter().filter(|k| **k == i + 1).count());
+            }
+        }
         let of = |k: usize| {
             let has = |phase| {
                 let mut conns = state.conns.values();
