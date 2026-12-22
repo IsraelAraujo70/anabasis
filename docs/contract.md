@@ -900,10 +900,10 @@ answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
   lock and not answered;
 - the service asks for TLS: the proxy has none, use `sslmode=disable`;
 - the hold may have changed an answer (`disturbed: true`): a request was held for
-  1.5 s, also one that was already answered, the database ended a command or a connection by a timeout, the service
-  cancelled a command, or a connection closed in the middle of one. Then a wrong
-  answer does not count as a failure either. A search tries such a schedule once
-  more.
+  1.5 s, also one that was already answered, the database ended a command or a
+  connection by a timeout, the service cancelled a command, or a connection
+  closed in the middle of one. Then a wrong answer does not count as a failure
+  either. A search tries such a schedule once more.
 
 A failure without `disturbed` stays a failure, controlled or not.
 

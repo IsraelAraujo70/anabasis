@@ -624,8 +624,8 @@ fn a_worker_that_is_held_next_to_a_blocked_request_does_not_stop_the_burst() {
     out.expect(0, "blocked, with a worker");
 }
 
-/// While request 2 waits for a lock inside the process or for the only connection, a worker is not taken for it: nothing was
-/// controlled.
+/// While request 2 waits for a lock inside the process or for the only connection, a worker is not
+/// taken for it: nothing was controlled.
 #[test]
 fn a_worker_is_not_taken_for_a_request_that_never_came() {
     let Some(db) = Db::create() else { return };
