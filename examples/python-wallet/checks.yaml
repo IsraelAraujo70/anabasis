@@ -1,0 +1,17 @@
+# Model checks for `anabasis check --manifest examples/python-wallet/checks.yaml`.
+# Paths are relative to this file. `expect` is `pass` or `{ violates: <Invariant> }`.
+version: 1
+checks:
+  # The model that backs the service: every invariant must hold.
+  - name: wallet-ledger
+    spec: WalletLedger.tla
+    expect: pass
+    tags: [smoke]
+
+  # The same model without the balance guard on the debit: it must still be caught.
+  # If this started to pass, the invariant would no longer protect the bug it exists for.
+  - name: wallet-ledger-no-guard
+    spec: WalletLedgerNoGuard.tla
+    expect:
+      violates: AvailableNeverNegative
+    tags: [smoke, regression]

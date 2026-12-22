@@ -9,14 +9,15 @@ inputs:
   command:
     description: >-
       Anabasis v2 subcommand to run: `suite` (default), `run`, `validate`,
-      `pr-proof`, `explore`, `mutant-suite`, or `doctor`.
+      `pr-proof`, `explore`, `mutant-suite`, `check`, or `doctor`.
     default: suite
   target:
     description: >-
       Path to a reproduction specs directory (for `suite`, `validate`, or
       `mutant-suite`) or a single `*.yaml` spec file (for `run`, `validate`, or
-      `mutant-suite`), relative to `working-directory`. Optional for `validate`;
-      omitted for `pr-proof`, `explore`, and `doctor`.
+      `mutant-suite`), relative to `working-directory`. For `check`: a
+      `checks.yaml` manifest (`*.yaml`/`*.yml`) or one `*.tla` model. Optional
+      for `validate`; omitted for `pr-proof`, `explore`, and `doctor`.
     default: ''
   config:
     description: Path to `anabasis.yaml`, relative to `working-directory`.
@@ -36,7 +37,7 @@ inputs:
   upload-replays:
     description: >-
       Upload generated `replay.html` / `replays/`, `pr-proof.{json,md}`,
-      `explore.{json,md}` / `repro-*`, and `mutant_suite.{json,md}` outputs as a
+      `explore.{json,md}` / `repro-*`, `mutant_suite.{json,md}`, and `check.{json,md}` outputs as a
       GitHub Actions artifact (`true` or `false`).
     default: 'true'
   artifact-name:
@@ -52,7 +53,7 @@ outputs:
       Human-readable outcome (`pass` / `valid` / `verified` / `healthy`, `fail`, `inconclusive`, or `invalid`).
     value: ${{ steps.run.outputs.outcome || steps.plan.outputs.outcome }}
   report:
-    description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant_suite.json`, or stdout JSON).
+    description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant_suite.json`, `check.json`, or stdout JSON).
     value: ${{ steps.run.outputs.report }}
   out-dir:
     description: Path to the output directory containing evidence, reports, proof bundles, and replays.
@@ -69,16 +70,16 @@ runs:
         UPLOAD_REPLAYS: ${{ inputs.upload-replays }}
       run: |
         case "$COMMAND" in
-          suite|run|validate|pr-proof|explore|mutant-suite|doctor) ;;
+          suite|run|validate|pr-proof|explore|mutant-suite|check|doctor) ;;
           *)
             echo "exit-code=3" >> "$GITHUB_OUTPUT"
             echo "outcome=invalid" >> "$GITHUB_OUTPUT"
-            echo "::error title=anabasis::command must be suite, run, validate, pr-proof, explore, mutant-suite, or doctor, not '$COMMAND'"
+            echo "::error title=anabasis::command must be suite, run, validate, pr-proof, explore, mutant-suite, check, or doctor, not '$COMMAND'"
             exit 3
             ;;
         esac
         case "$COMMAND" in
-          suite|run|mutant-suite)
+          suite|run|mutant-suite|check)
             if [ -z "$TARGET" ]; then
               echo "exit-code=3" >> "$GITHUB_OUTPUT"
               echo "outcome=invalid" >> "$GITHUB_OUTPUT"
@@ -136,10 +137,16 @@ runs:
         stderr_file="$RUNNER_TEMP/anabasis-stderr-$$-$RANDOM.log"
 
         cmd=("$ANABASIS" --config "$CONFIG" --workdir "$workdir" "$COMMAND")
-        if [ -n "$TARGET" ]; then
+        if [ "$COMMAND" = check ] && [ -n "$TARGET" ]; then
+          # A manifest (`*.yaml`/`*.yml`) or a single `*.tla` model.
+          case "$TARGET" in
+            *.yaml|*.yml) cmd+=(--manifest "$TARGET") ;;
+            *) cmd+=("$TARGET") ;;
+          esac
+        elif [ -n "$TARGET" ]; then
           cmd+=("$TARGET")
         fi
-        if [ "$COMMAND" = suite ] || [ "$COMMAND" = run ] || [ "$COMMAND" = explore ] || [ "$COMMAND" = mutant-suite ]; then
+        if [ "$COMMAND" = suite ] || [ "$COMMAND" = run ] || [ "$COMMAND" = explore ] || [ "$COMMAND" = mutant-suite ] || [ "$COMMAND" = check ]; then
           case " $EXTRA_ARGS " in
             *" --out "*|*" --out="*) ;;
             *) cmd+=(--out "$OUT_DIR") ;;
@@ -151,8 +158,11 @@ runs:
           esac
         fi
         if [ -n "$EXTRA_ARGS" ]; then
+          # No globbing: `--name 'wallet-*'` must reach anabasis as written.
+          set -f
           # shellcheck disable=SC2206
           extra=($EXTRA_ARGS)
+          set +f
           cmd+=("${extra[@]}")
         fi
 
@@ -180,6 +190,8 @@ runs:
           report="$OUT_DIR/explore.json"
         elif [ "$COMMAND" = mutant-suite ] && [ -f "$OUT_DIR/mutant_suite.json" ]; then
           report="$OUT_DIR/mutant_suite.json"
+        elif [ "$COMMAND" = check ] && [ -f "$OUT_DIR/check.json" ]; then
+          report="$OUT_DIR/check.json"
         fi
 
         case "$code" in
@@ -204,6 +216,8 @@ runs:
           || [ -f "$OUT_DIR/explore.md" ] \
           || [ -f "$OUT_DIR/mutant_suite.json" ] \
           || [ -f "$OUT_DIR/mutant_suite.md" ] \
+          || [ -f "$OUT_DIR/check.json" ] \
+          || [ -f "$OUT_DIR/check.md" ] \
           || compgen -G "$OUT_DIR/repro-*.yaml" >/dev/null \
           || compgen -G "$OUT_DIR/repro-*-replay.html" >/dev/null; then
           has_replays=true
@@ -228,6 +242,8 @@ runs:
             head -c 60000 "$OUT_DIR/explore.md"
           elif [ "$COMMAND" = mutant-suite ] && [ -f "$OUT_DIR/mutant_suite.md" ]; then
             head -c 60000 "$OUT_DIR/mutant_suite.md"
+          elif [ "$COMMAND" = check ] && [ -f "$OUT_DIR/check.md" ]; then
+            head -c 60000 "$OUT_DIR/check.md"
           elif [ -s "$stdout_file" ]; then
             echo '```json'
             head -c 60000 "$stdout_file"
@@ -259,6 +275,8 @@ runs:
           ${{ steps.run.outputs.out-dir }}/repro-*-replay.md
           ${{ steps.run.outputs.out-dir }}/mutant_suite.json
           ${{ steps.run.outputs.out-dir }}/mutant_suite.md
+          ${{ steps.run.outputs.out-dir }}/check.json
+          ${{ steps.run.outputs.out-dir }}/check.md
         if-no-files-found: ignore
 
     - id: finalize

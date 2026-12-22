@@ -1,0 +1,737 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tempfile::TempDir;
+
+use super::manifest::{Check, glob_match};
+use super::report::{ItemStatus, judge};
+use super::runner::{Actual, BudgetKind, interpret};
+use super::*;
+
+const COUNTER: &str = r#"---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE n
+Init == n = 0
+Inc == n < 3 /\ n' = n + 1
+Next == Inc \/ (n = 3 /\ UNCHANGED n)
+Spec == Init /\ [][Next]_n
+Small == n <= 5
+Tiny == n <= 1
+Tiny2 == n <= 2
+====
+"#;
+
+fn cfg_for(invariant: &str) -> String {
+    format!("SPECIFICATION Spec\nINVARIANT {invariant}\n")
+}
+
+/// A folder with `Counter.tla` and one configuration per invariant.
+fn workspace() -> TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("Counter.tla"), COUNTER).unwrap();
+    for inv in ["Small", "Tiny", "Tiny2"] {
+        std::fs::write(dir.path().join(format!("{inv}.cfg")), cfg_for(inv)).unwrap();
+    }
+    dir
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn options() -> CheckOptions {
+    CheckOptions {
+        jobs: 1,
+        ..CheckOptions::default()
+    }
+}
+
+fn status_of(output: &CheckOutput, name: &str) -> ItemStatus {
+    output
+        .checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no check named {name}"))
+        .status
+}
+
+#[test]
+fn a_manifest_reads_pass_and_violates_and_inherits_defaults() {
+    let dir = workspace();
+    let path = write(
+        dir.path(),
+        "checks.yaml",
+        "version: 1\ndefaults:\n  timeout_s: 30\n  max_states: 1000\nchecks:\n  - name: holds\n    spec: Counter.tla\n    cfg: Small.cfg\n    expect: pass\n    tags: [smoke]\n  - name: caught\n    spec: Counter.tla\n    cfg: Tiny.cfg\n    max_states: 10\n    expect:\n      violates: Tiny\n",
+    );
+    let (_, checks) = Manifest::load(&path).unwrap();
+    assert_eq!(checks[0].expect, Expect::Pass);
+    assert_eq!(checks[1].expect, Expect::Violates("Tiny".into()));
+    assert_eq!(checks[0].timeout, Some(Duration::from_secs(30)));
+    assert_eq!(checks[0].max_states, Some(1000));
+    assert_eq!(checks[1].max_states, Some(10));
+    assert_eq!(checks[0].spec, dir.path().join("Counter.tla"));
+    assert!(!checks[0].deadlock);
+}
+
+#[test]
+fn a_manifest_without_cfg_uses_the_cfg_next_to_the_spec() {
+    let dir = workspace();
+    let path = write(
+        dir.path(),
+        "checks.yaml",
+        "version: 1\nchecks:\n  - name: a\n    spec: Counter.tla\n    expect: pass\n",
+    );
+    let (_, checks) = Manifest::load(&path).unwrap();
+    assert_eq!(checks[0].cfg, dir.path().join("Counter.cfg"));
+}
+
+#[test]
+fn a_bad_manifest_is_refused_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |body: &str| {
+        let path = write(dir.path(), "m.yaml", body);
+        Manifest::load(&path).unwrap_err().to_string()
+            + &format!("{:#}", Manifest::load(&path).unwrap_err())
+    };
+    let entry = |extra: &str| format!("version: 1\nchecks:\n  - name: a\n    spec: A.tla\n{extra}");
+    assert!(load(&entry("    expect: sometimes\n")).contains("`pass`"));
+    assert!(load(&entry("    expect: pass\n    bogus: 1\n")).contains("bogus"));
+    assert!(
+        load("version: 2\nchecks:\n  - name: a\n    spec: A.tla\n    expect: pass\n")
+            .contains("version 2")
+    );
+    assert!(load("version: 1\nchecks: []\n").contains("no checks"));
+    assert!(
+        load("version: 1\nchecks:\n  - {name: a, spec: A.tla, expect: pass}\n  - {name: a, spec: B.tla, expect: pass}\n")
+            .contains("duplicate check name 'a'")
+    );
+    assert!(
+        load("version: 1\nchecks:\n  - {name: 'a b', spec: A.tla, expect: pass}\n")
+            .contains("invalid check name")
+    );
+    assert!(
+        load("version: 1\nchecks:\n  - {name: a, spec: A.txt, expect: pass}\n")
+            .contains("not a .tla file")
+    );
+    assert!(
+        load("version: 1\nchecks:\n  - name: a\n    spec: A.tla\n    expect: {violates: 'x y'}\n")
+            .contains("not a TLA+ identifier")
+    );
+    assert!(
+        load("version: 1\nchecks:\n  - {name: a, spec: A.tla, expect: pass, timeout_s: 0}\n")
+            .contains("timeout_s must be at least 1")
+    );
+}
+
+#[test]
+fn glob_matches_literals_and_stars() {
+    assert!(glob_match("pix", "pix"));
+    assert!(!glob_match("pix", "pix2"));
+    assert!(glob_match("cv-*", "cv-worker"));
+    assert!(glob_match("*-regression-*", "cv-regression-x"));
+    assert!(glob_match("*", "anything"));
+    assert!(glob_match("a*b*c", "aXXbYYc"));
+    assert!(!glob_match("a*b*c", "aXXcYYb"));
+    assert!(!glob_match("ab*ba", "aba"));
+    assert!(!glob_match("*-ok", "a-bug1"));
+    assert!(!glob_match("a*", "ba"));
+}
+
+fn check(name: &str, dir: &str, expect: Expect, tags: &[&str]) -> Check {
+    Check {
+        name: name.into(),
+        spec: format!("{dir}/{name}.tla").into(),
+        cfg: format!("{dir}/{name}.cfg").into(),
+        spec_label: format!("{dir}/{name}.tla"),
+        cfg_label: format!("{dir}/{name}.cfg"),
+        dir: dir.into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        expect,
+        timeout: None,
+        max_states: None,
+        deadlock: false,
+    }
+}
+
+fn sample() -> Vec<Check> {
+    let v = || Expect::Violates("Inv".into());
+    vec![
+        check("a-ok", "pay", Expect::Pass, &["heavy"]),
+        check("a-bug1", "pay", v(), &[]),
+        check("b-ok", "cv", Expect::Pass, &[]),
+        check("b-bug1", "cv", v(), &["slow"]),
+        check("c-ok", "cv", Expect::Pass, &[]),
+        check("c-bug1", "pay", v(), &[]),
+        check("d-ok", "pay", Expect::Pass, &[]),
+    ]
+}
+
+fn names(checks: &[Check]) -> Vec<&str> {
+    checks.iter().map(|c| c.name.as_str()).collect()
+}
+
+#[test]
+fn selection_by_name_tag_and_folder() {
+    let pick = |sel: Selection| {
+        select(sample(), &sel).map(|c| c.into_iter().map(|c| c.name).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        pick(Selection {
+            names: vec!["*-bug1".into()],
+            ..Selection::default()
+        })
+        .unwrap(),
+        ["a-bug1", "b-bug1", "c-bug1"]
+    );
+    assert_eq!(
+        pick(Selection {
+            tags: vec!["heavy".into()],
+            ..Selection::default()
+        })
+        .unwrap(),
+        ["a-ok"]
+    );
+    assert_eq!(
+        pick(Selection {
+            exclude_tags: vec!["heavy".into(), "slow".into()],
+            ..Selection::default()
+        })
+        .unwrap(),
+        ["a-bug1", "b-ok", "c-ok", "c-bug1", "d-ok"]
+    );
+    assert_eq!(
+        pick(Selection {
+            dirs: vec!["cv/".into()],
+            ..Selection::default()
+        })
+        .unwrap(),
+        ["b-ok", "b-bug1", "c-ok"]
+    );
+    assert_eq!(
+        pick(Selection {
+            dirs: vec!["pay".into()],
+            exclude_tags: vec!["heavy".into()],
+            names: vec!["*-ok".into()],
+            ..Selection::default()
+        })
+        .unwrap(),
+        ["d-ok"]
+    );
+}
+
+#[test]
+fn a_selector_that_matches_nothing_is_an_error() {
+    for sel in [
+        Selection {
+            names: vec!["nope".into()],
+            ..Selection::default()
+        },
+        Selection {
+            tags: vec!["nope".into()],
+            ..Selection::default()
+        },
+        Selection {
+            dirs: vec!["nope".into()],
+            ..Selection::default()
+        },
+        Selection {
+            tags: vec!["heavy".into()],
+            names: vec!["b-*".into()],
+            ..Selection::default()
+        },
+    ] {
+        assert!(select(sample(), &sel).is_err(), "{sel:?}");
+    }
+}
+
+#[test]
+fn shards_partition_the_selection_deterministically() {
+    let n = 3;
+    let mut seen: Vec<String> = Vec::new();
+    for k in 1..=n {
+        let sel = Selection {
+            shard: Some(Shard { k, n }),
+            ..Selection::default()
+        };
+        let first = select(sample(), &sel).unwrap();
+        let again = select(sample(), &sel).unwrap();
+        assert_eq!(names(&first), names(&again));
+        seen.extend(first.into_iter().map(|c| c.name));
+    }
+    seen.sort();
+    let mut all: Vec<String> = sample().into_iter().map(|c| c.name).collect();
+    all.sort();
+    assert_eq!(seen, all, "every check lands in exactly one shard");
+    // pass-expecting checks are dealt first, violations continue the rotation:
+    let one = select(
+        sample(),
+        &Selection {
+            shard: Some(Shard { k: 1, n: 2 }),
+            ..Selection::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(names(&one), ["a-ok", "a-bug1", "c-ok", "c-bug1"]);
+}
+
+#[test]
+fn shard_syntax_is_checked() {
+    assert_eq!(Shard::parse("2/8").unwrap(), Shard { k: 2, n: 8 });
+    for bad in ["0/3", "4/3", "1/0", "x", "1/", "/2", "1-2", "-1/2"] {
+        assert!(Shard::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn judging_holds_each_result_against_the_expectation() {
+    let viol = |n: &str| Actual::Violates {
+        kind: "invariant".into(),
+        name: n.into(),
+    };
+    let want = Expect::Violates("A".into());
+    let status = |e: &Expect, a: &Actual| judge(e, a, 7).0;
+    assert_eq!(status(&Expect::Pass, &Actual::Pass), ItemStatus::Ok);
+    assert_eq!(status(&Expect::Pass, &viol("A")), ItemStatus::Unexpected);
+    assert_eq!(status(&want, &viol("A")), ItemStatus::Ok);
+    assert_eq!(status(&want, &viol("B")), ItemStatus::Unexpected);
+    assert_eq!(status(&want, &Actual::Pass), ItemStatus::Unexpected);
+    assert!(
+        judge(&want, &Actual::Pass, 7)
+            .1
+            .contains("no longer catches")
+    );
+    assert_eq!(
+        status(&want, &Actual::Error("boom".into())),
+        ItemStatus::Unexpected
+    );
+    for expect in [&Expect::Pass, &want] {
+        assert_eq!(
+            status(expect, &Actual::Budget(BudgetKind::Timeout)),
+            ItemStatus::Budget
+        );
+        assert_eq!(
+            status(expect, &Actual::Invalid("x".into())),
+            ItemStatus::Invalid
+        );
+    }
+}
+
+#[test]
+fn the_checkers_json_line_becomes_a_verdict_and_an_ordered_trace() {
+    let ok = interpret(
+        "noise\n{\"status\":\"ok\",\"generated\":9,\"distinct\":5,\"queue\":0,\"depth\":3}\n",
+        0,
+        None,
+    );
+    assert_eq!(ok.actual, Actual::Pass);
+    assert_eq!((ok.distinct, ok.generated, ok.depth), (5, 9, 3));
+
+    let violated = interpret(
+        "{\"status\":\"invariant\",\"name\":\"Inv\",\"distinct\":2,\"generated\":2,\"queue\":0,\"depth\":2,\"trace\":[{\"action\":null,\"state\":{\"z\":\"0\",\"a\":\"1\"}},{\"action\":\"Step\",\"state\":{\"z\":\"1\",\"a\":\"1\"}}]}\n",
+        12,
+        None,
+    );
+    assert_eq!(
+        violated.actual,
+        Actual::Violates {
+            kind: "invariant".into(),
+            name: "Inv".into()
+        }
+    );
+    assert_eq!(violated.trace.len(), 2);
+    assert_eq!(violated.trace[0].action, None);
+    assert_eq!(violated.trace[1].action.as_deref(), Some("Step"));
+    let vars: Vec<&str> = violated.trace[0]
+        .state
+        .0
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(vars, ["z", "a"], "variables stay in the checker's order");
+
+    let deadlock = interpret("{\"status\":\"deadlock\"}", 11, None);
+    assert_eq!(
+        deadlock.actual,
+        Actual::Violates {
+            kind: "deadlock".into(),
+            name: "Deadlock".into()
+        }
+    );
+    let live = interpret("{\"status\":\"liveness\",\"name\":\"Done\"}", 13, None);
+    assert_eq!(
+        live.actual,
+        Actual::Violates {
+            kind: "property".into(),
+            name: "Done".into()
+        }
+    );
+    let setup = interpret(
+        "{\"status\":\"setup-error\",\"kind\":\"parse\",\"message\":\"bad\"}",
+        150,
+        None,
+    );
+    assert_eq!(setup.actual, Actual::Invalid("bad".into()));
+    let cut = interpret(
+        "{\"status\":\"cancelled\"}",
+        255,
+        Some(BudgetKind::MaxStates),
+    );
+    assert_eq!(cut.actual, Actual::Budget(BudgetKind::MaxStates));
+    let eval = interpret("{\"status\":\"error\",\"message\":\"boom\"}", 255, None);
+    assert_eq!(eval.actual, Actual::Error("boom".into()));
+    assert!(matches!(interpret("", 1, None).actual, Actual::Error(_)));
+    assert!(matches!(
+        interpret("{not json", 1, None).actual,
+        Actual::Error(_)
+    ));
+}
+
+#[test]
+fn a_single_model_that_holds_exits_zero() {
+    let dir = workspace();
+    let out = run_single(
+        &dir.path().join("Counter.tla"),
+        Some(&dir.path().join("Small.cfg")),
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(out.exit_code(), 0);
+    assert_eq!((out.total, out.ok), (1, 1));
+    assert_eq!(out.checks[0].distinct_states, 4);
+    assert!(out.checks[0].trace.is_none());
+}
+
+#[test]
+fn a_single_model_that_is_violated_prints_the_counterexample_and_exits_one() {
+    let dir = workspace();
+    let out = run_single(
+        &dir.path().join("Counter.tla"),
+        Some(&dir.path().join("Tiny.cfg")),
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(out.exit_code(), 1);
+    let item = &out.checks[0];
+    assert_eq!(item.actual.invariant.as_deref(), Some("Tiny"));
+    let trace = item.trace.as_ref().expect("a single model keeps its trace");
+    assert_eq!(trace.len(), 3);
+    assert_eq!(trace[0].state.0, [("n".to_string(), "0".to_string())]);
+    assert_eq!(trace[2].state.0, [("n".to_string(), "2".to_string())]);
+    assert_eq!(trace[2].action.as_deref(), Some("Inc"));
+    let md = out.render_markdown();
+    assert!(md.contains("State 1: Initial state"), "{md}");
+    assert!(md.contains("State 3: Action Inc"), "{md}");
+    assert!(md.contains("  n = 2"), "{md}");
+}
+
+fn manifest_with(dir: &Path, checks: &str) -> PathBuf {
+    write(
+        dir,
+        "checks.yaml",
+        &format!("version: 1\nchecks:\n{checks}"),
+    )
+}
+
+#[test]
+fn a_manifest_met_in_both_directions_exits_zero_and_keeps_no_trace() {
+    let dir = workspace();
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: holds, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n  - name: caught\n    spec: Counter.tla\n    cfg: Tiny.cfg\n    expect: {violates: Tiny}\n",
+    );
+    let out = run_manifest(&path, &options()).unwrap();
+    assert_eq!(out.exit_code(), 0, "{:?}", out.checks);
+    assert_eq!(out.ok, 2);
+    let caught = out.checks.iter().find(|c| c.name == "caught").unwrap();
+    assert_eq!(caught.trace_len, 3);
+    assert!(
+        caught.trace.is_none(),
+        "an expected violation reports only its length"
+    );
+}
+
+#[test]
+fn a_model_that_stopped_catching_its_bug_fails() {
+    let dir = workspace();
+    let path = manifest_with(
+        dir.path(),
+        "  - name: lost-it\n    spec: Counter.tla\n    cfg: Small.cfg\n    expect: {violates: Tiny}\n  - name: other\n    spec: Counter.tla\n    cfg: Tiny.cfg\n    expect: {violates: Tiny2}\n  - {name: regressed, spec: Counter.tla, cfg: Tiny2.cfg, expect: pass}\n",
+    );
+    let out = run_manifest(&path, &options()).unwrap();
+    assert_eq!(out.exit_code(), 1);
+    assert_eq!(out.unexpected, 3);
+    assert!(out.checks[0].message.contains("no longer catches"));
+    assert!(
+        out.checks[1].message.contains("violates Tiny"),
+        "{}",
+        out.checks[1].message
+    );
+    assert!(
+        out.checks[2].trace.is_some(),
+        "an unexpected violation keeps its trace"
+    );
+    assert!(out.render_markdown().contains("Needs attention"));
+}
+
+#[test]
+fn a_state_limit_is_inconclusive_never_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "Big.tla",
+        "---- MODULE Big ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nSpec == Init /\\ [][Next]_x\nInv == x >= 0\n====\n",
+    );
+    write(dir.path(), "Big.cfg", "SPECIFICATION Spec\nINVARIANT Inv\n");
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: big, spec: Big.tla, expect: pass, max_states: 5000}\n",
+    );
+    let out = run_manifest(&path, &options()).unwrap();
+    assert_eq!(out.exit_code(), 2);
+    assert_eq!(out.budget, 1);
+    assert_eq!(out.checks[0].actual.budget, Some("max_states"));
+    assert!(out.checks[0].distinct_states >= 5000);
+
+    // The same stop through the time limit.
+    let slow = manifest_with(dir.path(), "  - {name: big, spec: Big.tla, expect: pass}\n");
+    let out = run_manifest(
+        &slow,
+        &CheckOptions {
+            timeout_s: Some(1),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.exit_code(), 2);
+    assert_eq!(out.checks[0].actual.budget, Some("timeout"));
+}
+
+#[test]
+fn a_missing_or_unparsable_input_is_invalid() {
+    let dir = workspace();
+    write(
+        dir.path(),
+        "Broken.tla",
+        "---- MODULE Broken ----\nVARIABLE x\nInit == x = = 1\n====\n",
+    );
+    write(dir.path(), "Broken.cfg", "SPECIFICATION Spec\n");
+    write(dir.path(), "BadCfg.cfg", "THIS IS NOT A CONFIG ((\n");
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: no-spec, spec: Nope.tla, expect: pass}\n  - {name: no-cfg, spec: Counter.tla, cfg: Nope.cfg, expect: pass}\n  - {name: parse, spec: Broken.tla, expect: pass}\n  - {name: cfg, spec: Counter.tla, cfg: BadCfg.cfg, expect: pass}\n",
+    );
+    let out = run_manifest(&path, &options()).unwrap();
+    assert_eq!(out.exit_code(), 3, "{:#?}", out.checks);
+    for name in ["no-spec", "no-cfg", "parse", "cfg"] {
+        assert_eq!(status_of(&out, name), ItemStatus::Invalid, "{name}");
+    }
+}
+
+#[test]
+fn invalid_input_outranks_a_mismatch_which_outranks_a_limit() {
+    let mut out = run_single(Path::new("/nonexistent/Nope.tla"), None, &options()).unwrap();
+    assert_eq!(out.exit_code(), 3);
+    out.unexpected = 1;
+    out.invalid = 0;
+    out.budget = 1;
+    assert_eq!(out.exit_code(), 1);
+    out.unexpected = 0;
+    assert_eq!(out.exit_code(), 2);
+    out.budget = 0;
+    out.not_run = 0;
+    assert_eq!(out.exit_code(), 0);
+}
+
+#[test]
+fn the_total_budget_leaves_the_rest_not_run() {
+    let dir = workspace();
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: one, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n  - {name: two, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n",
+    );
+    let out = run_manifest(
+        &path,
+        &CheckOptions {
+            budget_override: Some(Duration::ZERO),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.not_run, 2);
+    assert_eq!(out.exit_code(), 2);
+    assert_eq!(out.checks[0].status, ItemStatus::NotRun);
+}
+
+#[test]
+fn jobs_in_parallel_give_the_same_report_as_one_at_a_time() {
+    let dir = workspace();
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: a, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n  - {name: b, spec: Counter.tla, cfg: Tiny.cfg, expect: {violates: Tiny}}\n  - {name: c, spec: Counter.tla, cfg: Tiny2.cfg, expect: {violates: Tiny2}}\n  - {name: d, spec: Counter.tla, cfg: Small.cfg, expect: {violates: Tiny}}\n",
+    );
+    let summary = |jobs: usize| {
+        let out = run_manifest(&path, &CheckOptions { jobs, ..options() }).unwrap();
+        (
+            out.exit_code(),
+            out.checks
+                .iter()
+                .map(|c| (c.name.clone(), c.status, c.distinct_states, c.trace_len))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(summary(1), summary(3));
+    assert_eq!(summary(1).0, 1);
+}
+
+#[test]
+fn deadlock_is_a_violation_only_when_asked() {
+    let dir = workspace();
+    write(
+        dir.path(),
+        "Stuck.tla",
+        "---- MODULE Stuck ----\nEXTENDS Naturals\nVARIABLE n\nInit == n = 0\nNext == n < 2 /\\ n' = n + 1\nSpec == Init /\\ [][Next]_n\nInv == n <= 5\n====\n",
+    );
+    write(
+        dir.path(),
+        "Stuck.cfg",
+        "SPECIFICATION Spec\nINVARIANT Inv\n",
+    );
+    let stuck = dir.path().join("Stuck.tla");
+    assert_eq!(run_single(&stuck, None, &options()).unwrap().exit_code(), 0);
+    let strict = CheckOptions {
+        deadlock: true,
+        ..options()
+    };
+    let out = run_single(&stuck, None, &strict).unwrap();
+    assert_eq!(out.exit_code(), 1);
+    assert_eq!(out.checks[0].actual.kind.as_deref(), Some("deadlock"));
+}
+
+#[test]
+fn reports_are_written_redacted_and_markdown_stays_under_the_ceiling() {
+    let dir = workspace();
+    let out_dir = dir.path().join("out");
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: holds, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n",
+    );
+    let mut out = run_manifest(&path, &options()).unwrap();
+    out.out_dir = Some(out_dir.clone());
+    write_outputs(&out_dir, &out).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("check.json")).unwrap())
+            .unwrap();
+    assert_eq!(json["ok"], 1);
+    assert_eq!(json["checks"][0]["expect"], "pass");
+    assert!(
+        std::fs::read_to_string(out_dir.join("check.md"))
+            .unwrap()
+            .contains("# Anabasis Check Report")
+    );
+
+    // A secret-shaped value in a trace is scrubbed from both outputs.
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let mut item = out.checks[0].clone();
+    item.status = ItemStatus::Unexpected;
+    item.trace = Some(vec![TraceStep {
+        action: None,
+        state: super::runner::Vars(vec![("token".into(), format!("\"{jwt}\""))]),
+    }]);
+    out.checks = vec![item; 400];
+    assert!(!out.render_markdown().contains(jwt));
+    assert!(!serialize_redacted_json(&out).unwrap().contains(jwt));
+    assert!(out.render_markdown().chars().count() <= report_ceiling());
+}
+
+fn report_ceiling() -> usize {
+    super::report::MAX_CHECK_MARKDOWN_CHARS
+}
+
+#[test]
+fn a_pair_of_checks_lands_one_per_shard() {
+    let pair = || {
+        vec![
+            check("p", "d", Expect::Pass, &[]),
+            check("v", "d", Expect::Violates("Inv".into()), &[]),
+        ]
+    };
+    let shard = |k| {
+        let sel = Selection {
+            shard: Some(Shard { k, n: 2 }),
+            ..Selection::default()
+        };
+        select(pair(), &sel)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (shard(1), shard(2)),
+        (vec!["p".to_string()], vec!["v".to_string()])
+    );
+}
+
+#[test]
+fn a_limit_that_fires_while_the_model_is_built_is_a_limit_not_invalid_input() {
+    let r = interpret(
+        "{\"status\":\"setup-error\",\"kind\":\"parse\",\"message\":\"the run was cancelled\"}",
+        150,
+        Some(BudgetKind::Timeout),
+    );
+    assert_eq!(r.actual, Actual::Budget(BudgetKind::Timeout));
+}
+
+#[test]
+fn an_expect_with_an_unknown_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "m.yaml",
+        "version: 1\nchecks:\n  - name: a\n    spec: A.tla\n    expect: {violates: Inv, extra: 1}\n",
+    );
+    assert!(Manifest::load(&path).is_err());
+}
+
+#[test]
+fn runaway_recursion_in_a_spec_is_an_error_not_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "Deep.tla",
+        "---- MODULE Deep ----\nEXTENDS Naturals\nVARIABLE x\nF(n) == F(n + 1)\nInit == x = F(0)\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nInv == TRUE\n====\n",
+    );
+    write(
+        dir.path(),
+        "Deep.cfg",
+        "SPECIFICATION Spec\nINVARIANT Inv\n",
+    );
+    let out = run_single(&dir.path().join("Deep.tla"), None, &options()).unwrap();
+    assert_eq!(out.exit_code(), 1, "{:?}", out.checks[0]);
+    assert_eq!(out.checks[0].actual.verdict, "error");
+}
+
+#[test]
+fn a_secret_named_variable_is_hidden_in_the_markdown_too() {
+    let dir = workspace();
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: holds, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n",
+    );
+    let mut out = run_manifest(&path, &options()).unwrap();
+    let mut item = out.checks[0].clone();
+    item.status = ItemStatus::Unexpected;
+    item.trace = Some(vec![TraceStep {
+        action: None,
+        state: super::runner::Vars(vec![("password".into(), "hunter2-plain".into())]),
+    }]);
+    out.checks = vec![item];
+    assert!(!out.render_markdown().contains("hunter2-plain"));
+    assert!(
+        !serialize_redacted_json(&out)
+            .unwrap()
+            .contains("hunter2-plain")
+    );
+}

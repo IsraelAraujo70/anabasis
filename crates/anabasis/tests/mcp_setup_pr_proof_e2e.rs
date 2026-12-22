@@ -6,7 +6,7 @@
 //!    failing/inconclusive exit 1/2, invalid input exit 3).
 //! 3. `anabasis mcp` real child process over stdio JSON-RPC 2.0 (both newline-delimited
 //!    and `Content-Length` framing): `initialize`, `notifications/initialized`, `ping`,
-//!    `tools/list` (all 12 tools + schemas), `tools/call` (`anabasis_setup`,
+//!    `tools/list` (all 13 tools + schemas), `tools/call` (`anabasis_setup`,
 //!    `anabasis_validate`, `anabasis_doctor`, `anabasis_pr_proof`), JSON-RPC error codes,
 //!    and clean EOF shutdown.
 
@@ -630,7 +630,7 @@ fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
     assert_eq!(ping_resp["id"], 2, "notification should not have replied");
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 3. `tools/list` — verify all 12 tools and schemas.
+    // 3. `tools/list` — verify all 13 tools and schemas.
     writeln!(
         stdin,
         "{}",
@@ -647,7 +647,7 @@ fn cli_mcp_full_stdio_session_setup_validate_doctor_pr_proof_and_eof() {
     let list_resp = read_json_line(&mut stdout);
     assert_eq!(list_resp["id"], 3);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let actual_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(actual_names, TOOL_NAMES);
     for tool in tools {

@@ -75,7 +75,8 @@ sequential implementation slices:
 | `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
 | `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
 | `pr_proof/` | Tamper-evident Proof-Carrying PR Bundle compiler & verifier (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
-| `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing 12 in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
+| `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, time/state budgets, `check.{json,md}` | v3 |
+| `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing 13 in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
 | `setup.rs` | Auto-detecting project onboarding (`anabasis setup`), starter `anabasis.yaml` & spec, `.gitignore` update, `.agents`/`.claude` `SKILL.md` installation, optional `.mcp.json` merge | Slice 14B |
 
 Workspace lints remain enforced on `crates/anabasis`:
@@ -1028,6 +1029,21 @@ anabasis mcp
   failure) automatically shrinks the trace via model-grounded delta debugging
   (`--shrink-budget`, default `20`). Writes `explore.json`, `explore.md`,
   `repro-<n>.yaml`, and dual-track `repro-<n>-replay.{html,md}`.
+- `check`: Model-checks TLA+ on the embedded `everystate`, without an
+  `anabasis.yaml` or any service. `check <MODEL.tla> [--cfg <FILE>]` checks one
+  model that must hold (cfg defaults to `<MODEL>.cfg`) and prints the
+  counterexample step by step; `check --manifest <checks.yaml>` runs the list in
+  §6.4 and holds every result against its expectation. Selection: `--name`
+  (exact or `*` patterns), `--tag`, `--exclude-tag`, `--dir` (all repeatable)
+  and `--shard K/N` (deterministic; entries expecting `pass` and entries
+  expecting a violation are dealt round-robin separately, in manifest order).
+  Limits: `--timeout-s` / `--max-states` cap every check (an entry may ask for
+  less), `--budget-min` stops starting checks after a deadline, `--jobs N` runs N
+  checks at once (each on one thread of its own), `--deadlock` reports deadlocks
+  (off by default). A selector that matches nothing is exit `3`, never a green
+  run. Prints `check.json` to stdout, one progress line per check and the
+  Markdown summary to stderr, and with `--out` writes `check.json` +
+  `check.md` (redacted like the other reports).
 - `pr-proof`: Compiles evidence artifacts (`--suite`, optional `--baseline-suite`,
   `--pair`, `--mutant`, `--mutant-suite`, `--explore`) into a tamper-evident
   `pr-proof.json` (with SHA-256 `manifest` and canonical `bundle_sha256`) and
@@ -1039,10 +1055,11 @@ anabasis mcp
   valid, `1` if tampered or failing audit, `3` if unreadable/invalid input).
 - `mcp`: Runs the native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
   (auto-detecting newline-delimited JSON and LSP `Content-Length` framing, zero
-  extra crates, zero shell execution). Exposes 12 in-process redacted tools:
+  extra crates, zero shell execution). Exposes 13 in-process redacted tools:
   `anabasis_doctor`, `anabasis_validate`, `anabasis_setup`, `anabasis_run`,
   `anabasis_suite`, `anabasis_pair`, `anabasis_mutant`, `anabasis_mutant_suite`,
-  `anabasis_synthesize`, `anabasis_explore`, `anabasis_pr_proof`, `anabasis_down`.
+  `anabasis_synthesize`, `anabasis_explore`, `anabasis_check`, `anabasis_pr_proof`,
+  `anabasis_down`.
 
 ### 6.3 Exit Codes
 
@@ -1057,6 +1074,49 @@ errors, which are mapped to `3` so they are never confused with `2`):
 | `3` | Invalid Input / Config / Refused | CLI, config, or invalid spec | CLI, config, spec, refused patch, or bad threshold | CLI, config, bad TLA+/map/options | CLI, missing/corrupt input, invalid flag combo | Invalid config | CLI, existing files without `--force`, invalid config/spec/TLA+/evidence |
 
 `--help` and `--version` exit with `0`.
+
+`check` follows the same four codes: `0` every check is what its manifest
+expects; `1` a result differs (an expected `pass` that is violated, an expected
+violation that passes or is violated by another invariant, or a checker error);
+`2` a time or state limit (or `--budget-min`) stopped a check, which never
+counts as a pass; `3` invalid input (manifest, missing or unparsable spec or
+configuration, a selector that matches nothing). When several apply the run
+exits with the most serious: `3`, then `1`, then `2`.
+
+### 6.4 `anabasis check` Manifest (`checks.yaml`)
+
+```yaml
+version: 1                  # required, must be 1
+defaults:                   # optional; entries inherit what they do not set
+  timeout_s: 600            # wall-clock seconds per check
+  max_states: 50000000      # distinct states per check
+  deadlock: false           # report deadlocks as violations (default false)
+checks:
+  - name: wallet-ledger         # unique, [A-Za-z0-9._-]{1,128}
+    spec: WalletLedger.tla      # relative to the manifest
+    cfg: WalletLedger.cfg       # default: <spec>.cfg next to the spec
+    tags: [smoke]               # optional
+    expect: pass                # or: { violates: AvailableNeverNegative }
+    # timeout_s, max_states, deadlock: optional per-entry overrides
+```
+
+`expect: pass` means no invariant, property or assertion is violated.
+`expect: { violates: <Name> }` means the model must be violated by exactly that
+invariant (or temporal property; a deadlock is named `Deadlock`): a model that
+passes, or is violated by another name, has lost the ability to catch its bug
+and is a mismatch (exit `1`). A single model run with `anabasis check <MODEL>`
+behaves as `expect: pass`.
+
+`check.json` has one item per check: `name`, `spec`, `cfg`, `tags`, `expect`,
+`status` (`ok`, `unexpected`, `budget`, `invalid`, `not_run`), `actual`
+(`verdict`: `pass` / `violates` / `error` / `budget` / `invalid`, plus `kind`,
+`invariant` or `budget`), `message`, `distinct_states`, `generated_states`,
+`depth`, `duration_ms`, `trace_len` and, for an unexpected result (and always for
+a single model), the counterexample `trace` (`action` and the value of every
+variable at each state). The top level carries `mode`, `manifest`, `shard`,
+`jobs`, `total`, `ok`, `unexpected`, `budget`, `invalid`, `not_run`.
+`--max-states` is checked as the search runs, so a stopped check may report
+somewhat more states than the limit.
 
 ---
 

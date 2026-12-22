@@ -22,6 +22,16 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - A corpus of planted bugs (`tests/corpus.rs`) with the answer each command has to give, known gaps included.
 
+### `anabasis check`: TLA+ model checking on the built-in checker
+
+**Added**
+
+- **`anabasis check` (`tla_check/`):** checks a TLA+ model on the embedded `everystate` and prints the counterexample step by step (`check <MODEL.tla> [--cfg <FILE>]`), or runs a `checks.yaml` manifest of `{ name, spec, cfg, tags, expect }` entries where `expect` is `pass` or `{ violates: <Invariant> }`. A model expected to be violated that passes, or is violated by another invariant, is a failure: it lost the ability to catch its bug.
+  - Selection by `--name` (exact or `*`), `--tag`, `--exclude-tag` and `--dir`; deterministic `--shard K/N`; `--jobs N`; per-check `--timeout-s` and `--max-states`, and a total `--budget-min`.
+  - Exit codes as the other commands: `0` as expected, `1` a result differs, `2` a limit stopped a check (never a pass), `3` invalid input. `check.json` on stdout, `check.json` + `check.md` with `--out`, both redacted.
+  - Also the `anabasis_check` MCP tool (13 tools now) and `command: check` in `action.yml`.
+  - `examples/python-wallet/checks.yaml`: one model that holds and one that is caught, run in CI.
+
 ## 2.2.2 - 2026-12-18
 
 ### Static Validation for Multi-Statement SQL & `sleep` Step `role`

@@ -4,7 +4,7 @@
 //! Supports both newline-delimited JSON (MCP stdio standard) and LSP-style
 //! `Content-Length: N\r\n\r\n` framing automatically per incoming message.
 //!
-//! All 12 `anabasis_*` tools dispatch directly in-process to the underlying Rust
+//! All 13 `anabasis_*` tools dispatch directly in-process to the underlying Rust
 //! modules (zero shell invocation / command concatenation), and all textual outputs
 //! are scrubbed through [`crate::redact`].
 
@@ -46,7 +46,7 @@ const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
-/// Canonical list of all 12 MCP tool names exposed by `anabasis mcp`.
+/// Canonical list of all 13 MCP tool names exposed by `anabasis mcp`.
 pub const TOOL_NAMES: &[&str] = &[
     "anabasis_doctor",
     "anabasis_validate",
@@ -58,6 +58,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "anabasis_mutant_suite",
     "anabasis_synthesize",
     "anabasis_explore",
+    "anabasis_check",
     "anabasis_pr_proof",
     "anabasis_down",
 ];
@@ -455,7 +456,7 @@ fn check_slots(slots: Option<u8>) -> Result<()> {
 }
 
 // -----------------------------------------------------------------------------
-// Typed argument structs for all 12 tools (deny_unknown_fields -> -32602)
+// Typed argument structs for all 13 tools (deny_unknown_fields -> -32602)
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Default, Deserialize)]
@@ -663,6 +664,43 @@ fn default_explore_shrink_budget() -> usize {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CheckArgs {
+    #[serde(default)]
+    spec: Option<PathBuf>,
+    #[serde(default)]
+    cfg: Option<PathBuf>,
+    #[serde(default)]
+    manifest: Option<PathBuf>,
+    #[serde(default)]
+    names: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    exclude_tags: Vec<String>,
+    #[serde(default)]
+    dirs: Vec<String>,
+    #[serde(default)]
+    shard: Option<String>,
+    #[serde(default = "default_check_jobs")]
+    jobs: usize,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+    #[serde(default)]
+    max_states: Option<u64>,
+    #[serde(default)]
+    budget_min: Option<u64>,
+    #[serde(default)]
+    deadlock: bool,
+    #[serde(default)]
+    out: Option<PathBuf>,
+}
+
+fn default_check_jobs() -> usize {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrProofArgs {
     #[serde(default)]
     verify: Option<PathBuf>,
@@ -745,6 +783,10 @@ fn dispatch_tool(
         "anabasis_explore" => {
             let args: ExploreArgs = parse_args(args_val)?;
             Ok(finish_tool(exec_explore(args)))
+        }
+        "anabasis_check" => {
+            let args: CheckArgs = parse_args(args_val)?;
+            Ok(finish_tool(exec_check(args)))
         }
         "anabasis_pr_proof" => {
             let args: PrProofArgs = parse_args(args_val)?;
@@ -977,6 +1019,56 @@ fn exec_explore(args: ExploreArgs) -> Result<(u8, Value)> {
     Ok((code, val))
 }
 
+fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
+    let selecting = !args.names.is_empty()
+        || !args.tags.is_empty()
+        || !args.exclude_tags.is_empty()
+        || !args.dirs.is_empty()
+        || args.shard.is_some();
+    let options = crate::tla_check::CheckOptions {
+        selection: crate::tla_check::Selection {
+            names: args.names,
+            tags: args.tags,
+            exclude_tags: args.exclude_tags,
+            dirs: args.dirs,
+            shard: args
+                .shard
+                .as_deref()
+                .map(crate::tla_check::Shard::parse)
+                .transpose()?,
+        },
+        jobs: args.jobs,
+        timeout_s: args.timeout_s,
+        max_states: args.max_states,
+        deadlock: args.deadlock,
+        budget_min: args.budget_min,
+        progress: false,
+        budget_override: None,
+    };
+    let mut output = match (&args.spec, &args.manifest) {
+        (Some(spec), None) => {
+            if selecting {
+                bail!("names, tags, exclude_tags, dirs and shard need a manifest");
+            }
+            crate::tla_check::run_single(spec, args.cfg.as_deref(), &options)?
+        }
+        (None, Some(manifest)) => {
+            if args.cfg.is_some() {
+                bail!("cfg belongs to a single spec, not to a manifest");
+            }
+            crate::tla_check::run_manifest(manifest, &options)?
+        }
+        _ => bail!("give either a .tla spec or a manifest"),
+    };
+    if let Some(dir) = &args.out {
+        output.out_dir = Some(dir.clone());
+        crate::tla_check::write_outputs(dir, &output)?;
+    }
+    let code = output.exit_code();
+    let val = serde_json::to_value(&output).context("failed to serialize check report")?;
+    Ok((code, val))
+}
+
 fn exec_pr_proof(args: PrProofArgs) -> Result<(u8, Value)> {
     if let Some(verify_path) = args.verify {
         if args.suite.is_some()
@@ -1034,7 +1126,7 @@ fn exec_down(args: DownArgs) -> Result<(u8, Value)> {
 // Tool catalog & JSON Schemas for `tools/list`
 // -----------------------------------------------------------------------------
 
-/// Returns the MCP `tools/list` definitions for all 12 Anabasis tools.
+/// Returns the MCP `tools/list` definitions for all 13 Anabasis tools.
 pub fn list_tools() -> Vec<Value> {
     vec![
         json!({
@@ -1233,6 +1325,30 @@ pub fn list_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "anabasis_check",
+            "description": "Model-check a TLA+ spec (or a checks.yaml manifest of specs) on the built-in checker and hold each result against its expectation: a model that must hold, or must be violated by a named invariant. Exit 0 as expected, 1 differs, 2 a time/state limit stopped a check, 3 invalid input.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "spec": { "type": "string", "description": "A .tla model that must hold (omit when using manifest)." },
+                    "cfg": { "type": "string", "description": "Configuration for spec (default: spec with .cfg)." },
+                    "manifest": { "type": "string", "description": "Path to checks.yaml." },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Check names or patterns with `*`." },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "exclude_tags": { "type": "array", "items": { "type": "string" } },
+                    "dirs": { "type": "array", "items": { "type": "string" }, "description": "Spec folders, relative to the manifest." },
+                    "shard": { "type": "string", "description": "K/N deterministic slice, e.g. 2/8." },
+                    "jobs": { "type": "integer", "minimum": 1 },
+                    "timeout_s": { "type": "integer", "minimum": 1 },
+                    "max_states": { "type": "integer", "minimum": 1 },
+                    "budget_min": { "type": "integer", "minimum": 1 },
+                    "deadlock": { "type": "boolean" },
+                    "out": { "type": "string", "description": "Directory for check.json and check.md." }
+                }
+            }
+        }),
+        json!({
             "name": "anabasis_pr_proof",
             "description": "Build a tamper-evident Proof-Carrying PR Bundle (pr-proof.json + pr-proof.md) from evidence artifacts, or verify an existing pr-proof.json.",
             "inputSchema": {
@@ -1277,9 +1393,9 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn lists_all_twelve_tools_with_valid_schemas() {
+    fn lists_all_thirteen_tools_with_valid_schemas() {
         let tools = list_tools();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES);
         for tool in &tools {

@@ -129,6 +129,30 @@ jobs:
           test -s "$REPORT"
           node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!r.healthy) process.exit(1);' "$REPORT"
 
+      - id: check_models
+        name: Action check on examples/python-wallet manifest
+        uses: ./
+        with:
+          command: check
+          target: checks.yaml
+          working-directory: examples/python-wallet
+          package: ${{ steps.pack.outputs.package }}
+          upload-replays: 'true'
+          artifact-name: python-wallet-check
+
+      - name: Assert check outputs
+        env:
+          EXIT_CODE: ${{ steps.check_models.outputs.exit-code }}
+          OUTCOME: ${{ steps.check_models.outputs.outcome }}
+          REPORT: ${{ steps.check_models.outputs.report }}
+          OUT_DIR: ${{ steps.check_models.outputs.out-dir }}
+        run: |
+          [ "$EXIT_CODE" = "0" ] || { echo "expected exit-code 0, got $EXIT_CODE" >&2; exit 1; }
+          [ "$OUTCOME" = "pass" ] || { echo "expected outcome pass, got $OUTCOME" >&2; exit 1; }
+          test -f "$OUT_DIR/check.json"
+          test -f "$OUT_DIR/check.md"
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (r.ok !== 2) process.exit(1);' "$REPORT"
+
       - id: pr_proof
         name: Action pr-proof build on suite.json
         uses: ./

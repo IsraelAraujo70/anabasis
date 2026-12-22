@@ -1,0 +1,171 @@
+//! `anabasis check`: model-checks TLA+ specs on the embedded checker and holds
+//! each result against what the manifest expects of it.
+//!
+//! One model (`anabasis check Model.tla`) must hold. A manifest
+//! (`anabasis check --manifest checks.yaml`) lists models that must hold and
+//! models that must be violated by a named invariant: a model expected to be
+//! violated that passes, or is violated by something else, has lost the
+//! ability to catch its bug, and fails like any other mismatch.
+//!
+//! Exit codes follow the other commands: `0` everything as expected, `1` a
+//! result differs from the expectation, `2` a time or state limit stopped a
+//! check (never read as a pass), `3` invalid input (manifest, spec, config).
+
+mod manifest;
+mod report;
+mod runner;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+
+pub use self::manifest::{Check, Defaults, Entry, Expect, Manifest, Selection, Shard, select};
+pub use self::report::{
+    ActualView, CheckItem, CheckOutput, ItemStatus, serialize_redacted_json, write_outputs,
+};
+pub use self::runner::{Actual, BudgetKind, Limits, RunResult, TraceStep, run_model};
+
+/// Options of one `anabasis check` run.
+#[derive(Debug, Clone, Default)]
+pub struct CheckOptions {
+    pub selection: Selection,
+    /// Checks running at the same time (each on one thread of its own).
+    pub jobs: usize,
+    /// Ceiling for every check, in seconds (an entry may ask for less).
+    pub timeout_s: Option<u64>,
+    /// Ceiling of distinct states for every check (an entry may ask for less).
+    pub max_states: Option<u64>,
+    /// Report deadlocks for every check.
+    pub deadlock: bool,
+    /// Minutes in all: no check starts after this deadline, and those left
+    /// over are reported as not run.
+    pub budget_min: Option<u64>,
+    /// Print one line per finished check on stderr.
+    pub progress: bool,
+    /// Replaces `budget_min` with an exact duration (tests only need less than a minute).
+    pub budget_override: Option<Duration>,
+}
+
+fn tighter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Runs a manifest, or one spec when `single` is given.
+pub fn run_manifest(manifest: &Path, options: &CheckOptions) -> Result<CheckOutput> {
+    let (_, checks) = Manifest::load(manifest)?;
+    let selected = select(checks, &options.selection)?;
+    let label = manifest.to_string_lossy().into_owned();
+    execute(selected, "manifest", Some(label), options)
+}
+
+/// Checks one model, which must hold. `cfg` defaults to `<spec>.cfg`.
+pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Result<CheckOutput> {
+    if spec.extension().and_then(|e| e.to_str()) != Some("tla") {
+        bail!("'{}' is not a .tla file", spec.display());
+    }
+    let name = spec
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".into());
+    let cfg = cfg
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| spec.with_extension("cfg"));
+    let check = Check {
+        name,
+        spec_label: spec.to_string_lossy().into_owned(),
+        cfg_label: cfg.to_string_lossy().into_owned(),
+        spec: spec.to_path_buf(),
+        cfg,
+        dir: ".".into(),
+        tags: Vec::new(),
+        expect: Expect::Pass,
+        timeout: None,
+        max_states: None,
+        deadlock: false,
+    };
+    execute(vec![check], "single", None, options)
+}
+
+fn execute(
+    checks: Vec<Check>,
+    mode: &'static str,
+    manifest: Option<String>,
+    options: &CheckOptions,
+) -> Result<CheckOutput> {
+    if options.jobs == 0 {
+        bail!("--jobs must be at least 1");
+    }
+    for (flag, value) in [
+        ("--timeout-s", options.timeout_s),
+        ("--max-states", options.max_states),
+        ("--budget-min", options.budget_min),
+    ] {
+        if value == Some(0) {
+            bail!("{flag} must be at least 1");
+        }
+    }
+    let started = Instant::now();
+    let deadline = options
+        .budget_override
+        .or(options
+            .budget_min
+            .map(|m| Duration::from_secs(m.saturating_mul(60))))
+        .and_then(|d| started.checked_add(d));
+    let full_trace = mode == "single";
+    let slots: Vec<Mutex<Option<CheckItem>>> = checks.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = options.jobs.min(checks.len()).max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(check) = checks.get(i) else { break };
+                    let item = if deadline.is_some_and(|d| Instant::now() >= d) {
+                        report::not_run(check)
+                    } else {
+                        run_check(check, options, full_trace)
+                    };
+                    if options.progress {
+                        eprintln!("{}", report::progress_line(&item));
+                    }
+                    *slots[i].lock().expect("slot lock") = Some(item);
+                }
+            });
+        }
+    });
+
+    let items = slots
+        .into_iter()
+        .map(|s| s.into_inner().expect("slot lock").expect("every check ran"))
+        .collect();
+    Ok(report::build_output(
+        mode,
+        manifest,
+        options,
+        items,
+        started.elapsed(),
+    ))
+}
+
+fn run_check(check: &Check, options: &CheckOptions, full_trace: bool) -> CheckItem {
+    let limits = Limits {
+        timeout: tighter(check.timeout.map(|t| t.as_secs()), options.timeout_s)
+            .map(Duration::from_secs),
+        max_states: tighter(check.max_states, options.max_states),
+        check_deadlock: check.deadlock || options.deadlock,
+    };
+    let started = Instant::now();
+    let result = run_model(&check.spec, &check.cfg, limits);
+    report::item_of(check, result, started.elapsed(), full_trace)
+}
