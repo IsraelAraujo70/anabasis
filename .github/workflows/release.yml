@@ -279,12 +279,12 @@ jobs:
             "$RUNNER_TEMP/tarballs/anabasis-$VERSION.tgz" \
             "$RUNNER_TEMP/tarballs/israelaraujo70-anabasis-$PLATFORM-$VERSION.tgz"
           [ "$(npx anabasis --version)" = "anabasis $VERSION" ]
-      - name: npx anabasis CLI exposes v2 subcommands and maps bad args to exit 3
+      - name: npx anabasis CLI lists its commands and maps bad args to exit 3
         run: |
           cd "$RUNNER_TEMP/clean"
           help=$(npx anabasis --help)
           echo "$help"
-          for cmd in init validate run pair mutant suite replay down; do
+          for cmd in check explore synthesize run pair mutant validate replay init doctor down mcp pr-proof; do
             echo "$help" | grep -E "^[[:space:]]+${cmd}([[:space:]]|\$)" >/dev/null || { echo "missing subcommand $cmd" >&2; exit 1; }
           done
           set +e
