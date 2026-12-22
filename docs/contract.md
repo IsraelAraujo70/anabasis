@@ -875,8 +875,10 @@ first request of the run waits, and two things tell:
   no request ever used it, it is most likely a worker's: it passes as soon as the
   request goes on without it (another command, or its answer).
 - *The time.* On any other connection it is held as of the request when it came
-  within 10 ms of something the request did, because a request may use two
-  connections at once. Otherwise it passes when the request goes on without it.
+  within 10 ms of something the request did (sent a command, got an answer, opened
+  a connection), or on a connection opened during the burst, because a request may
+  use two connections at once. Otherwise it passes when the request goes on without
+  it.
 
 When the request stays silent instead, for 30 ms right after it moved and for
 200 ms otherwise, the command is its own, and is held as any other one. All this
