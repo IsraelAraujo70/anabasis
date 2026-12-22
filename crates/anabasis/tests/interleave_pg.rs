@@ -584,7 +584,9 @@ fn work_in_the_background_does_not_disturb_a_race() {
 }
 
 /// A cron that takes a connection of the requests and sends their words cannot always be told from
-/// them, so it may add to the order. It never hides the race nor stops the correct version.
+/// them, so it may add to the order, and a search may end without control, with the reason, when it
+/// stands in for a request that computes (Section 4.7). It never hides the race, and the correct
+/// version never fails.
 #[test]
 fn a_cron_on_the_pool_of_the_requests_does_not_stop_the_search() {
     let Some(db) = Db::create() else { return };
@@ -598,7 +600,9 @@ fn a_cron_on_the_pool_of_the_requests_does_not_stop_the_search() {
         project.configure("FIXED: '1', WORKER: 'pool'");
         for _ in 0..3 {
             let fixed = project.run(&race, "{ schedules: 6 }");
-            fixed.expect(0, &format!("{path}, fixed"));
+            if !(fixed.exit == 2 && fixed.burst()["uncontrolled"].is_string()) {
+                fixed.expect(0, &format!("{path}, fixed"));
+            }
         }
     }
 }

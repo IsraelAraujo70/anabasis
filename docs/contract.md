@@ -900,7 +900,7 @@ answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
   lock and not answered;
 - the service asks for TLS: the proxy has none, use `sslmode=disable`;
 - the hold may have changed an answer (`disturbed: true`): a request was held for
-  1.5 s, the database ended a command or a connection by a timeout, the service
+  1.5 s, also one that was already answered, the database ended a command or a connection by a timeout, the service
   cancelled a command, or a connection closed in the middle of one. Then a wrong
   answer does not count as a failure either. A search tries such a schedule once
   more.
@@ -950,8 +950,9 @@ These are held, but may be counted for the wrong request, which adds to its
 switches or makes a recorded `order` match less:
 
 - a command of a cron that uses the connections of the requests, when it comes
-  within 10 ms of something the request did. On a connection of its own it adds
-  nothing;
+  within 10 ms of something the request did, or while it computes. On a busy
+  machine it may stand in for the request, and the search then ends without control
+  (exit `2`), with the reason. On a connection of its own it adds nothing;
 - a command of a worker that the service had not sent before the first request,
   such as the update of an outbox that was empty until then. When it comes while a
   request waits for a lock in memory, `together` counts it too;
