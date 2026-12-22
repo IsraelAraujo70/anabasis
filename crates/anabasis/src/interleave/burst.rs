@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::cause::Cause;
 use crate::redact;
 
-use super::proxy::{BurstState, PgProxy, Phase, Shared, State};
+use super::proxy::{
+    BurstState, Conn, PgProxy, Phase, SILENCE, SILENCE_AFTER_MOVE, Shared, State, Whose,
+};
 use super::schedule::{Choice, Chooser, Plan, Standing};
 
 /// Silence that ends a step once the request is back: a request may use two connections at once.
@@ -39,6 +41,11 @@ const HOLD_LIMIT: Duration = Duration::from_millis(1500);
 pub struct BurstReport {
     /// The request each command belonged to, in the order they were released.
     pub order: Vec<usize>,
+    /// For each request, how many of its commands went before it was answered. The ones after
+    /// that, which the service sends when the request is over, are in `order` too, but a switch
+    /// there hands over to another request only because this one is already done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_answer: Vec<usize>,
     /// Database connections that worked for the burst.
     pub connections: usize,
     /// The most requests that were at the database at the same time.
@@ -87,7 +94,7 @@ impl PgProxy {
     pub fn begin(&self, requests: usize) -> Burst<'_> {
         let mut state = self.shared.lock();
         for conn in state.conns.values_mut() {
-            conn.owner = None;
+            conn.belongs_to_no_request();
         }
         state.burst = Some(BurstState::new(requests));
         drop(state);
@@ -125,6 +132,7 @@ impl Burst<'_> {
         if let Some(burst) = &mut state.burst {
             burst.finished[k - 1] = true;
         }
+        state.went_on(k, None);
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -137,7 +145,8 @@ impl Burst<'_> {
             chooser: Chooser::new(plan),
             locks: None,
             order: Vec::new(),
-            together: 0,
+            meetings: BTreeSet::new(),
+            answered_at: vec![None; self.requests],
             lock_waits: 0,
             launched_at: vec![None; self.requests],
             ran: vec![Duration::ZERO; self.requests],
@@ -166,6 +175,7 @@ impl Burst<'_> {
         let tls_refused = state.tls_refused;
         let burst = state.burst.as_ref();
         let connections = burst.map_or(0, |b| b.connections.len());
+        let together = burst.map_or(0, |b| driver.together(&b.confirmed));
         let disturbed = burst.and_then(|b| b.disturbed.clone());
         let held_too_long = why.as_ref().is_some_and(|(_, why)| why == HELD_TOO_LONG);
         let is_disturbed = held_too_long || disturbed.is_some();
@@ -180,12 +190,20 @@ impl Burst<'_> {
         let (cause, uncontrolled) = disturbed
             .map(|what| (Cause::Environment, what))
             .or_else(|| why.take())
-            .or_else(|| (driver.together < 2).then(|| (Cause::Spec, few())))
+            .or_else(|| (together < 2).then(|| (Cause::Spec, few())))
             .unzip();
+        // A request whose answer the driver did not see before it stopped has no commands after it.
+        let before_answer = (1..=self.requests)
+            .map(|k| {
+                driver.answered_at[k - 1]
+                    .unwrap_or_else(|| driver.order.iter().filter(|o| **o == k).count())
+            })
+            .collect();
         BurstReport {
             order: driver.order,
+            before_answer,
             connections,
-            together: driver.together,
+            together,
             lock_waits: driver.lock_waits,
             unmatched: driver.chooser.left_over(),
             background: burst.map_or_else(Vec::new, |b| {
@@ -216,7 +234,11 @@ struct Driver<'a> {
     chooser: Chooser,
     locks: Option<postgres::Client>,
     order: Vec<usize>,
-    together: usize,
+    /// Requests that were at the database at the same time: for each one `None`, or the number of
+    /// its command when that one is only presumed to be its own.
+    meetings: BTreeSet<Vec<Option<u64>>>,
+    /// How many commands of each request had been released when its answer was seen.
+    answered_at: Vec<Option<usize>>,
     lock_waits: usize,
     launched_at: Vec<Option<Instant>>,
     /// How long each request was the one running.
@@ -232,7 +254,7 @@ impl Driver<'_> {
                 state.last_activity = Some(Instant::now());
                 if let Some(burst) = &mut state.burst {
                     burst.launched[k - 1] = true;
-                    burst.running = Some(k);
+                    burst.run(k, None, None);
                 }
             }
             self.launched_at[k - 1] = Some(Instant::now());
@@ -253,15 +275,18 @@ impl Driver<'_> {
             if standing.iter().all(|s| *s == Standing::Finished) {
                 return Ok(());
             }
-            let at_database = |s: &&Standing| matches!(s, Standing::Ready | Standing::Blocked);
-            let now = standing.iter().filter(at_database).count();
-            self.together = self.together.max(now);
+            self.note_meeting();
             match self.chooser.choose(&standing) {
                 Choice::Release(k) => {
                     missing_since = None;
-                    self.order.push(k);
-                    self.release(k, Phase::Parked);
-                    self.wait_quiet(k, SETTLE)?;
+                    self.let_it_speak(k);
+                    // The command may just have turned out to be of a worker.
+                    if self.release(k, Phase::Parked) {
+                        self.order.push(k);
+                        self.wait_quiet(k, SETTLE)?;
+                    } else {
+                        self.chooser.take_back();
+                    }
                 }
                 Choice::Missing(k) => {
                     let since = *missing_since.get_or_insert_with(Instant::now);
@@ -279,11 +304,18 @@ impl Driver<'_> {
         }
     }
 
-    fn standing(&self) -> Vec<Standing> {
-        let state = self.shared.lock();
+    fn standing(&mut self) -> Vec<Standing> {
+        let shared = self.shared;
+        let state = shared.lock();
         let Some(burst) = &state.burst else {
             return Vec::new();
         };
+        // Seen under the same lock as the standing, so no command is counted on the wrong side.
+        for (i, done) in burst.finished.iter().enumerate() {
+            if *done && self.answered_at[i].is_none() {
+                self.answered_at[i] = Some(self.order.iter().filter(|k| **k == i + 1).count());
+            }
+        }
         let of = |k: usize| {
             let has = |phase| {
                 let mut conns = state.conns.values();
@@ -302,25 +334,87 @@ impl Driver<'_> {
         (1..=burst.finished.len()).map(of).collect()
     }
 
-    /// Lets the first waiting connection of request `k` go on.
-    fn release(&self, k: usize, from: Phase) {
+    fn note_meeting(&mut self) {
+        let state = self.shared.lock();
+        let mut at_database: BTreeMap<usize, Option<u64>> = BTreeMap::new();
+        for conn in state.conns.values() {
+            if let (Some(k), Phase::Parked | Phase::Blocked) = (conn.owner, conn.phase) {
+                let presumed = (conn.whose == Whose::Presumed).then_some(conn.presumed);
+                let presumed = presumed.flatten();
+                let known = at_database.entry(k).or_insert(presumed);
+                // `None` is the least: one command that is surely its own is enough.
+                *known = (*known).min(presumed);
+            }
+        }
+        if at_database.len() > 1 {
+            self.meetings.insert(at_database.into_values().collect());
+        }
+    }
+
+    /// The most requests that were at the database at the same time.
+    fn together(&self, confirmed: &BTreeSet<u64>) -> usize {
+        let sure = |met: &Vec<Option<u64>>| {
+            let presumed = met
+                .iter()
+                .filter(|c| c.is_none_or(|c| confirmed.contains(&c)));
+            presumed.count()
+        };
+        self.meetings.iter().map(sure).max().unwrap_or(0)
+    }
+
+    /// Before request `k` takes over with a command that is only presumed to be its own: another
+    /// request may just have let it go on, and then what it sends says that the command is not.
+    fn let_it_speak(&self, k: usize) {
+        let mut state = self.shared.lock();
+        if state.burst.as_ref().is_none_or(|b| b.running == Some(k)) {
+            return;
+        }
+        let started = Instant::now();
+        let mut silent_since = started;
+        while silent_since.elapsed() < SILENCE_AFTER_MOVE && started.elapsed() < SILENCE {
+            let of_k = || {
+                let conns = state.conns.values();
+                conns.filter(|c| c.owner == Some(k) && c.phase != Phase::Idle)
+            };
+            let opening = |c: &Conn| matches!(c.phase, Phase::Startup | Phase::Running);
+            let mut waiting = of_k().filter(|c| !opening(c));
+            let first = waiting.next();
+            let presumed =
+                first.is_some_and(|c| c.phase == Phase::Parked && c.whose == Whose::Presumed);
+            if !presumed || waiting.next().is_some() {
+                return;
+            }
+            if of_k().any(opening) {
+                silent_since = Instant::now();
+            }
+            state = self.shared.wait(state, Duration::from_millis(1));
+        }
+    }
+
+    /// Lets the first waiting connection of request `k` go on. `false` when there is none.
+    fn release(&self, k: usize, from: Phase) -> bool {
         let mut state = self.shared.lock();
         let first = state
             .conns
             .values_mut()
             .filter(|c| c.owner == Some(k) && c.phase == from)
             .min_by_key(|c| c.arrival);
-        if let Some(conn) = first {
-            conn.phase = Phase::Running;
-            conn.running_since = Instant::now();
-            conn.hold_answer = false;
-        }
+        let Some(conn) = first else {
+            return false;
+        };
+        let presumed = conn.presumed;
+        let arrival = conn.arrival;
+        conn.phase = Phase::Running;
+        conn.running_since = Instant::now();
+        conn.hold_answer = false;
+        let arrival = (from == Phase::Parked && presumed.is_some()).then_some(arrival);
         if let Some(burst) = &mut state.burst {
-            burst.running = Some(k);
+            burst.run(k, arrival, presumed);
         }
         state.last_activity = Some(Instant::now());
         drop(state);
         self.shared.changed.notify_all();
+        true
     }
 
     /// Delivers the answer of a command that had been blocked, if there is one. It is not a choice:
@@ -364,6 +458,9 @@ impl Driver<'_> {
             let quiet = state.last_activity.map_or(Duration::MAX, |t| t.elapsed());
             let back = is_back(&state, k);
             let connecting = state.conns.values().any(|c| c.phase == Phase::Startup);
+            // A command that waits to know whether it is of this request, which is never for long.
+            let doubt = |c: &Conn| c.phase == Phase::Doubt && c.owner == Some(k);
+            let connecting = connecting || !back && state.conns.values().any(doubt);
             let enough = match (connecting, back) {
                 (true, _) => ALONE_SETTLE,
                 (false, true) => LINGER,
@@ -434,7 +531,7 @@ impl Driver<'_> {
                 state
                     .conns
                     .values()
-                    .filter(|c| !c.background)
+                    .filter(|c| !c.is_background())
                     .filter_map(|c| c.pid)
                     .collect(),
                 asked.filter_map(|c| c.pid).collect(),
@@ -508,6 +605,9 @@ impl Driver<'_> {
         let Some(burst) = &state.burst else {
             return Ok(());
         };
+        if state.left_waiting(HOLD_LIMIT) {
+            return Err((Cause::Environment, HELD_TOO_LONG.to_string()));
+        }
         for (i, launched) in self.launched_at.iter().enumerate() {
             if let Some(at) = launched
                 && !burst.finished[i]

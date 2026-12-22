@@ -791,28 +791,105 @@ request sends the next one, is answered, or waits for a lock. The search first
 runs one request after the other, then stops a request before each of its
 commands and lets another one run to its end, and then tries pairs of switches.
 One switch is enough for most races, so a budget as large as the number of
-commands of a request covers them.
+commands of a request covers them. A real request may have dozens of commands
+(a login, a permission check, then the write), so a small budget may never switch
+at the one where the race is: with `seed: 0` the search goes from the earliest
+command on, and `schedules: 6` on a request of 55 commands switches only at the
+first five, which are rarely the write.
+
+**What a green covers.** A *single switch* stops one request before one of its
+commands and lets another run to its end. A search that passes without having
+tried all of them says so, in the `summary` and in the `warning` of the result
+(which a suite shows too), and names the step:
+
+```text
+'charge-twice': only 5 of 54 single switches were tried, so a race at a command that was never switched was not looked for; raise schedules to 55 or more to try them all, or change seed to try others
+```
+
+Only the switches before a request is answered count, in the tried and in the
+total. A service may go on with the database after it answered (an audit trail,
+the end of a transaction it left open): those commands are in `order`, and a
+switch there hands over to the other request only because this one is already
+done, so a request that answered after 32 of 55 commands has 31 single switches,
+not 54. They are still tried, in the same place of the search, and covering all
+of them takes `schedules` for all 54. `before_answer` in the burst has, for each
+request, how many of its commands went before the answer.
+
+When some request has not yet run first, the total is not known: the note says
+`only 5 of at least 20 single switches` and asks for more `schedules`, with no
+number to reach. With every single switch tried there is no note. A failure has
+none either. `schedules` is at most `500`: for a request with more commands than
+that, `seed` is the way to try others.
 
 **Locks.** When a command waits for a lock (`pg_blocking_pids`, asked on a
 connection of its own), the request that holds it goes on. `lock_waits` counts
 those commands. This is why an `order` recorded with a bug still runs once the bug
 is fixed: the database refuses the order, and the run goes on with what is
 possible. Entries for a request that was already answered are skipped, and
-`unmatched` counts the commands that did not match.
+`unmatched` counts the commands that did not match. Commands left over at the end
+of a stretch of the `order` are normal. What matters is whether each interruption
+it asks for happened: an `order` interrupts a request when it moves to another one
+and asks for the first again later (`1, 1, 1, 2, 2, 1`). If that request was
+already answered at that point, there was nothing to interrupt, and the requests
+ran one after the other. A run like that which passes, with no command that waited
+for a lock (`lock_waits` is `0`) to explain it, has a `warning` that names the
+request, the command after which the interruption was asked and the one it was
+answered after (`before_answer`):
+
+```text
+'charge-twice': the order interrupts request 1 after its command 51, but it was answered after 32, so the requests may have run one after the other and this pass may have tested nothing; search again with schedules and write down the new order
+```
+
+An `order` recorded from an old bug can stop reaching the point of the race and
+pass without testing anything. The result and the exit code do not change. The same warning shows up in the repro of `explore` when its
+`order` was written from a switch after the answer: that switch interrupts nothing.
 
 **Report.** `interleave` in the result of `run` and in the line of the step in
 `steps.jsonl`:
 
 ```json
 { "schedules": 2, "orders": 2,
-  "bursts": [{ "step": "charge-twice", "order": [1, 2, 2, 1], "connections": 2, "together": 2, "lock_waits": 0 }] }
+  "bursts": [{ "step": "charge-twice", "order": [1, 2, 2, 1], "connections": 2, "together": 2, "lock_waits": 0 }],
+  "reach": [{ "step": "charge-twice", "switches_tried": 1, "switches_total": 3 }] }
 ```
+
+`before_answer` is the number of commands each request sent before it was answered.
+`reach` has one entry for each step that searches, never added across steps:
+`switches_tried` of `switches_total` single switches (see *What a green covers*).
+`total_at_least: true` appears when `switches_total` is only what is known so far.
+Reports from before it have no `reach`.
 
 The summary of a failure has the order. `together` is the most requests that were
 at the database at the same time: with 5 requests and a pool of 2 it is 2, and
-that is all that was ordered. `background` lists the commands the
-service sends by itself (a worker, a health check): they are recognized because
-they were also seen before the first request of the run, and they are not held.
+that is all that was ordered. `background` lists the commands that belong to no
+request, and were not held.
+
+**Whose a command is.** Only one request runs in the service at a time, so a
+command that comes is of the request that is running, or of one that was silent
+for so long that another one went, unless the service sent it by itself (a cron, a
+worker, a health check). The words do not tell, because with an ORM a cron and a
+request send the same ones. So a command whose words were also seen before the
+first request of the run waits, and two things tell:
+
+- *The connection.* When the service had sent these words on this connection, and
+  no request ever used it, it is most likely a worker's: it passes as soon as the
+  request goes on without it (another command, or its answer).
+- *The time.* On any other connection it is held as of the request when it came
+  within 10 ms of something the request did (sent a command, got an answer, opened
+  a connection), or on a connection opened during the burst, because a request may
+  use two connections at once. Otherwise it passes when the request goes on without
+  it.
+
+When the request stays silent instead, for 30 ms right after it moved and for
+200 ms otherwise, the command is its own, and is held as any other one. All this
+is about the first command of a transaction, and the others follow it. In a
+transaction taken for the service's, a command the service never sent before is
+held all the same. A transaction that was open when the requests were sent is the
+service's.
+
+A command that is only likely to be of a request counts for `together` once the
+request goes on right after it. So a worker does not stand in for a request that
+waits for a lock in memory.
 
 **When the order was not controlled**, `uncontrolled` says why, and a run whose
 answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
@@ -823,10 +900,10 @@ answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
   lock and not answered;
 - the service asks for TLS: the proxy has none, use `sslmode=disable`;
 - the hold may have changed an answer (`disturbed: true`): a request was held for
-  1.5 s, the database ended a command or a connection by a timeout, the service
-  cancelled a command, or a connection closed in the middle of one. Then a wrong
-  answer does not count as a failure either. A search tries such a schedule once
-  more.
+  1.5 s, also one that was already answered, the database ended a command or a
+  connection by a timeout, the service cancelled a command, or a connection
+  closed in the middle of one. Then a wrong answer does not count as a failure
+  either. A search tries such a schedule once more.
 
 A failure without `disturbed` stays a failure, controlled or not.
 
@@ -858,6 +935,39 @@ proxy that ends with the run. It behaves as with `requires.fresh_environment`.
 a queue or in memory runs when it runs. A lease or lock that expires in less than
 1.5 s can expire because of the hold. A connection pooler between the service and
 Postgres hides which connection waits for which.
+
+Whose a command is comes from what is seen. These are not held, and only
+`background` shows them:
+
+- a command that a request sends together with another one, when its words and its
+  connection were used by the service before the first request and by no request
+  since;
+- a command whose words the service also sends by itself, when a request sends it
+  on a second connection more than 10 ms after it last did something;
+- a command that begins after its request was answered.
+
+These are held, but may be counted for the wrong request, which adds to its
+switches or makes a recorded `order` match less:
+
+- a command of a cron that uses the connections of the requests, when it comes
+  within 10 ms of something the request did, or while it computes. On a busy
+  machine it may stand in for the request, and the search then ends without control
+  (exit `2`), with the reason. On a connection of its own it adds nothing;
+- a command of a worker that the service had not sent before the first request,
+  such as the update of an outbox that was empty until then. When it comes while a
+  request waits for a lock in memory, `together` counts it too;
+- a command of a request that was silent for more than 250 ms, as when it waits
+  for another service, if the one that went instead is not at the database either.
+  A race right after such a pause can be missed.
+
+An `order` says which request goes, not which command. When a request uses two
+connections at once, the one that comes first is up to the service, so a recorded
+`order` may stand for other commands the next time, and a repeat of it may pass
+with the bug still there. For such a request keep `schedules`. Its search may also
+end without control (exit `2`), with the reason.
+
+A part of the service that reaches the database by another address (a replica, a
+Unix socket, a URL built from parts) is not seen at all.
 
 ---
 
@@ -1382,6 +1492,22 @@ probes and projections are replaced, and a key set to `null` is taken out.
 `concurrency: { enabled, same_action_groups }`, which lets `synthesize` send
 consecutive calls of one action at the same time.
 
+**Two false alarms that come from the map.** Neither is a bug of the service:
+
+- *The id is born on the server.* A probe names the first thing created `t1`,
+  while the path of the walk may begin with `t2`, so the row read is not the one
+  the call made. Recognize each item by a value the test chose, such as the
+  amount (`WHERE amount = {{param.1}}`), and not by its position or its id.
+- *The fixture fixes a choice that the model leaves open.* If the fixture makes
+  every account approve, a path in which one is refused never happens, and a map
+  that expects its effect fails on a run that is right. Expect only the effect
+  of a path the fixture can take, and leave the other to the model.
+
+**Read `gaps` before trusting an `explore` with no bugs.** No bug only says that
+the walks that ran conformed; `gaps` says which actions no walk showed the
+service doing. A map has passed green without ever running its main action, and
+only `gaps` showed it.
+
 **What the map leaves out** is reported. `explore` lists every uncovered action
 in `gaps` with the reason: not in the map, internal without a wait, simulated,
 refused every time it was called (and how many), or never reached. `synthesize`
@@ -1501,8 +1627,10 @@ the command to run instead, with the arguments they were given.
   failure) automatically shrinks the trace via model-grounded delta debugging
   (`--shrink-budget`, default `20`). `--interleave N` puts
   `interleave: { schedules: N }` on every burst (Section 4.7), and each repro has
-  the `order` that failed; `interleave` in `explore.json` counts the runs, and when
-  no burst was controlled the exit code is `2`. Writes `explore.json`, `explore.md`,
+  the `order` that failed; `interleave` in `explore.json` counts the runs and adds
+  `switches_tried` and `switches_total` over all of them (`total_at_least` when the
+  total is only what is known), and `explore.md` says once, not per run, when not
+  every single switch was tried. When no burst was controlled the exit code is `2`. Writes `explore.json`, `explore.md`,
   `repro-<n>.yaml`, and dual-track `repro-<n>-replay.{html,md}`.
 - `check`: Model-checks TLA+ on the embedded `everystate`, without an
   `anabasis.yaml` or any service. `check <MODEL.tla> [--cfg <FILE>]` checks one

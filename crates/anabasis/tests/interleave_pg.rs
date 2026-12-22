@@ -180,6 +180,13 @@ const CHARGE: Race = Race {
     statuses: "[201, 409]",
     invariant: "SELECT count(*) <= 1 AS ok FROM charges",
 };
+/// Like `CHARGE`, but it answers with the transaction still open, and reads the database six
+/// times more.
+const AUDIT: Race = Race {
+    paths: ["/charge-audit", "/charge-audit"],
+    statuses: "[201, 409]",
+    invariant: "SELECT count(*) <= 1 AS ok FROM charges",
+};
 const DEPOSIT: Race = Race {
     paths: ["/deposit", "/deposit"],
     statuses: "[201]",
@@ -298,6 +305,91 @@ fn rate_by_chance() {
     }
 }
 
+/// A green that did not switch at every command says so, and one that did says nothing.
+#[test]
+fn a_pass_that_did_not_try_every_single_switch_says_so() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+
+    let small = project.run(&CHARGE, "{ schedules: 2 }");
+    small.expect(0, "a small budget on the fixed version");
+    let reach = &small.json["interleave"]["reach"][0];
+    let (tried, total) = (&reach["switches_tried"], &reach["switches_total"]);
+    assert_eq!(reach["step"], "both", "{}", small.log);
+    assert_eq!(tried, 1, "{}", small.log);
+    let total = total.as_u64().expect("total");
+    assert!(total > 1, "{}", small.log);
+    assert_eq!(reach["total_at_least"], Value::Null, "{}", small.log);
+    let note = format!("only 1 of {total} single switches were tried");
+    for text in ["warning", "summary"] {
+        let text = small.json[text].as_str().unwrap_or_default();
+        assert!(text.contains(&note), "{note}: {}", small.log);
+        assert!(text.contains("raise schedules to"), "{}", small.log);
+    }
+
+    // As many schedules as it takes: the one that runs a request alone, and every switch.
+    let all = project.run(&CHARGE, &format!("{{ schedules: {} }}", total + 1));
+    all.expect(0, "a budget that covers every single switch");
+    let reach = &all.json["interleave"]["reach"][0];
+    assert_eq!(reach["switches_tried"], total, "{}", all.log);
+    assert_eq!(reach["switches_total"], total, "{}", all.log);
+    assert_eq!(all.json["warning"], Value::Null, "{}", all.log);
+    let summary = all.json["summary"].as_str().unwrap_or_default();
+    assert!(!summary.contains("single switch"), "{}", all.log);
+}
+
+/// What the service sends after it answered is in the order, but is not a switch to count: the
+/// request is already done when the other one is let go.
+#[test]
+fn commands_after_the_answer_are_not_counted_as_switches() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    let out = project.run(&AUDIT, "{ schedules: 30 }");
+    out.expect(0, "the fixed version, searched");
+    // The service reads six times after it answered: those commands are in `order`, and the
+    // request answers after 3 commands of its own (a read, an insert, an update).
+    let burst = out.burst();
+    let order: Vec<u64> = serde_json::from_value(burst["order"].clone()).unwrap();
+    let before: Vec<u64> = serde_json::from_value(burst["before_answer"].clone()).unwrap();
+    assert_eq!(before.len(), 2, "{}", out.log);
+    assert!(
+        before.iter().sum::<u64>() < order.len() as u64,
+        "{order:?} {before:?}"
+    );
+    // 3 commands before the answer give 2 single switches, not the 8 that `order` would give.
+    let reach = &out.json["interleave"]["reach"][0];
+    assert_eq!(reach["switches_total"], 2, "{}", out.log);
+    assert_eq!(reach["switches_tried"], 2, "{}", out.log);
+    assert_eq!(out.json["warning"], Value::Null, "{}", out.log);
+}
+
+/// An order that asks to interrupt a request that is already answered passes without testing what
+/// it was written for.
+#[test]
+fn an_interruption_that_could_not_happen_passes_with_a_warning() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    // Request 1 is asked to stop after its tenth command, and has answered long before.
+    let late = "{ order: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1] }";
+    let out = project.run(&CHARGE, late);
+    out.expect(0, "an interruption of a request that is answered");
+    assert_eq!(out.burst()["lock_waits"], 0, "{}", out.log);
+    let warning = out.json["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("the order interrupts request 1 after its command 10"),
+        "{}",
+        out.log
+    );
+    assert!(warning.contains("write down the new order"), "{}", out.log);
+
+    // Commands left over at the end of a stretch are not that: request 1 is never asked for again.
+    let long = "{ order: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2] }";
+    let out = project.run(&CHARGE, long);
+    out.expect(0, "an order with left over commands");
+    assert!(out.burst()["unmatched"].as_u64() > Some(0), "{}", out.log);
+    assert_eq!(out.json["warning"], Value::Null, "{}", out.log);
+}
+
 #[test]
 fn a_pool_of_one_connection_is_not_controlled() {
     let Some(db) = Db::create() else { return };
@@ -406,6 +498,150 @@ fn a_worker_of_the_service_does_not_take_part() {
     assert_eq!(first.order(), "[1,2,2,2,2,1,1,1]", "{}", first.log);
     let background = first.burst()["background"].to_string();
     assert!(background.contains("FROM jobs"), "{}", first.log);
+}
+
+/// A cron that sends the same words as a request must not let the request pass unheld: with the bug
+/// the race is found in the same schedule and the same order as without the cron.
+///
+/// `/charge-audited` uses two connections at once, and which one comes first is up to the service. A
+/// search may then end without control, with the reason, but never gives the wrong answer. Its order
+/// is not repeated here, because the same numbers may stand for other commands (Section 4.7).
+#[test]
+fn a_service_that_sends_the_words_of_a_request_by_itself_changes_nothing() {
+    let Some(db) = Db::create() else { return };
+    for path in ["/charge-session", "/charge-loose", "/charge-audited"] {
+        let race = Race {
+            paths: [path, path],
+            ..CHARGE
+        };
+        let mut orders = Vec::new();
+        for boot in ["", "check", "charge", "everything"] {
+            let project = Project::new(&db, &format!("FIXED: '0', BOOT: '{boot}'"));
+            let what = format!("{path}, boot '{boot}'");
+            let parallel = path == "/charge-audited";
+            let expect = |out: &Outcome, exit: i32, what: &str| {
+                if !(parallel && out.exit == 2 && out.burst()["uncontrolled"].is_string()) {
+                    out.expect(exit, what);
+                }
+            };
+            let out = project.run(&race, "{ schedules: 8 }");
+            expect(&out, 1, &what);
+            // The boot sends the same words, and the requests are held all the same.
+            let held = |out: &Outcome| {
+                let background = out.burst()["background"].to_string();
+                assert!(!background.contains("INTO charges"), "{what}: {}", out.log);
+            };
+            held(&out);
+            if !parallel {
+                assert_eq!(out.burst()["uncontrolled"], Value::Null, "{}", out.log);
+                let order = out.order();
+                let again = project.run(&race, &format!("{{ order: {order} }}"));
+                again.expect(1, &format!("{what}, repeated"));
+                orders.push(order);
+            }
+
+            project.configure(&format!("FIXED: '1', BOOT: '{boot}'"));
+            let fixed = project.run(&race, "{ schedules: 8 }");
+            expect(&fixed, 0, &format!("{what}, fixed"));
+            held(&fixed);
+        }
+        orders.dedup();
+        assert!(orders.len() <= 1, "{path}: {orders:?}");
+    }
+}
+
+/// Work of the service itself goes on during a race. It neither stops the race from being found nor
+/// makes the correct version fail or inconclusive.
+#[test]
+fn work_in_the_background_does_not_disturb_a_race() {
+    let Some(db) = Db::create() else { return };
+    for (worker, path) in [
+        ("poll", "/charge-session"),
+        ("poll", "/charge"),
+        ("poll", "/charge-loose"),
+        ("outbox", "/charge-outbox"),
+        ("1", "/charge-outbox"),
+        ("open", "/charge-session"),
+    ] {
+        let race = Race {
+            paths: [path, path],
+            ..CHARGE
+        };
+        let project = Project::new(&db, &format!("FIXED: '0', WORKER: '{worker}'"));
+        let what = format!("worker '{worker}'");
+        let out = project.run(&race, "{ schedules: 10 }");
+        out.expect(1, &what);
+        // It adds nothing to the commands of the requests: as many switches as without it.
+        let switches = ["", worker].map(|worker| {
+            project.configure(&format!("FIXED: '1', WORKER: '{worker}'"));
+            let fixed = project.run(&race, "{ schedules: 10 }");
+            fixed.expect(0, &format!("{what}, fixed"));
+            assert_eq!(fixed.json["warning"], Value::Null, "{}", fixed.log);
+            fixed.json["interleave"]["reach"][0]["switches_total"].clone()
+        });
+        assert_eq!(switches[0], switches[1], "{what}");
+    }
+}
+
+/// A cron that takes a connection of the requests and sends their words cannot always be told from
+/// them, so it may add to the order, and a search may end without control, with the reason, when it
+/// stands in for a request that computes (Section 4.7). It never hides the race, and the correct
+/// version never fails.
+#[test]
+fn a_cron_on_the_pool_of_the_requests_does_not_stop_the_search() {
+    let Some(db) = Db::create() else { return };
+    for path in ["/charge", "/charge-session", "/charge-slow"] {
+        let race = Race {
+            paths: [path, path],
+            ..CHARGE
+        };
+        let project = Project::new(&db, "FIXED: '0', WORKER: 'pool'");
+        project.run(&race, "{ schedules: 10 }").expect(1, path);
+        project.configure("FIXED: '1', WORKER: 'pool'");
+        for _ in 0..3 {
+            let fixed = project.run(&race, "{ schedules: 6 }");
+            if !(fixed.exit == 2 && fixed.burst()["uncontrolled"].is_string()) {
+                fixed.expect(0, &format!("{path}, fixed"));
+            }
+        }
+    }
+}
+
+/// Request 2 waits for the row of request 1 while the worker marks a job for the first time, which
+/// is held as of request 2. The burst goes on.
+#[test]
+fn a_worker_that_is_held_next_to_a_blocked_request_does_not_stop_the_burst() {
+    let Some(db) = Db::create() else { return };
+    let race = Race {
+        paths: ["/charge-outbox", "/charge-outbox"],
+        ..CHARGE
+    };
+    let project = Project::new(&db, "FIXED: '1', WORKER: '1'");
+    db.client()
+        .batch_execute("INSERT INTO jobs DEFAULT VALUES")
+        .unwrap();
+    let out = project.run(&race, "{ order: [1, 2, 2, 1, 2, 1, 1, 2] }");
+    out.expect(0, "blocked, with a worker");
+}
+
+/// While request 2 waits for a lock inside the process or for the only connection, a worker is not
+/// taken for it: nothing was controlled.
+#[test]
+fn a_worker_is_not_taken_for_a_request_that_never_came() {
+    let Some(db) = Db::create() else { return };
+    let race = Race {
+        paths: ["/charge-alone", "/charge-alone"],
+        ..CHARGE
+    };
+    for (race, pool) in [(race, 10), (CHARGE, 1)] {
+        for worker in ["poll", "outbox", "1"] {
+            let env = format!("FIXED: '0', WORKER: '{worker}', POOL: '{pool}'");
+            let project = Project::new(&db, &env);
+            let out = project.run(&race, "{ schedules: 8 }");
+            out.expect(2, &env);
+            assert_eq!(out.json["cause"], "spec", "{}", out.log);
+        }
+    }
 }
 
 #[test]

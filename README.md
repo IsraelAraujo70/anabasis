@@ -117,7 +117,10 @@ pass, and every `run` that did not pass says whose fault it is (`cause`).
 - **`check` is about the model**, with the constants you gave it. Two
   transactions that hold say nothing about a third, and nothing about the code.
 - **`run` and `explore` are about the runs they made.** They are tests: other
-  values and other orders were not tried. `explore` is not exhaustive.
+  values and other orders were not tried. `explore` is not exhaustive. Read
+  `gaps` in `explore.json` before trusting an `explore` with no bugs: it lists
+  each action that no walk showed the service doing, and why. A map can pass
+  green without ever running its main action.
 - **Only what you read is compared.** A wrong value in a column that no probe
   reads is not seen, and a variable of the model that no `observe` reads may have
   any value the model allows.
@@ -131,7 +134,10 @@ pass, and every `run` that did not pass says whose fault it is (`cause`).
   it. Only the first counts in the percentage.
 - **Races are controlled only in Postgres**, with `interleave`. In memory, in
   Redis, in queues or in another database, a race shows up by chance. When
-  `interleave` could not control the order, the result is exit `2`.
+  `interleave` could not control the order, the result is exit `2`. A green that
+  did not switch at every command of the requests says how many it tried (`only 5
+  of 54 single switches`), because a request of dozens of commands needs a large
+  `schedules` or another `seed`.
 - **`interleave` is slow.** Each order is a clean run, with the services started
   again: 20 orders of a service that takes 10 s to start are more than 3 minutes.
 

@@ -359,8 +359,14 @@ impl SuiteOutput {
                 } else {
                     &item.summary
                 };
+                // A warning of a pass can be long, and its last words say what to do.
+                let room = if item.status == SuiteStatus::Pass {
+                    480
+                } else {
+                    240
+                };
                 if !primary_text.is_empty() {
-                    md.push_str(&format!(": {}", md_prose(primary_text, 240)));
+                    md.push_str(&format!(": {}", md_prose(primary_text, room)));
                 }
                 if let Some(failed) = &item.failed_step {
                     let loc = match failed.index {

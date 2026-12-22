@@ -16,6 +16,19 @@ use anyhow::{Context, Result};
 
 use super::wire::{self, Message};
 
+/// How long a request stays silent before a command that the service also sends by itself is taken
+/// as its own, when the command came right after the request moved, on a connection of requests.
+pub(super) const SILENCE_AFTER_MOVE: Duration = Duration::from_millis(30);
+/// The same, when a worker is more likely: the request had been silent for a while, as when it
+/// computes something, or the connection is of a worker. Shorter than what makes the burst give up
+/// on a request.
+pub(super) const SILENCE: Duration = Duration::from_millis(200);
+/// The longest a command waits for that while its request runs, so that a cron that never stops
+/// does not keep one waiting for ever.
+const LONGEST_DOUBT: Duration = Duration::from_millis(500);
+/// How soon after a move a request sends what it has to send, on one connection or on several.
+const NEXT_COMMAND: Duration = Duration::from_millis(10);
+
 /// A running proxy. Dropping it closes the listener and every connection.
 pub struct PgProxy {
     pub(super) shared: Arc<Shared>,
@@ -52,6 +65,23 @@ pub(super) struct State {
     pub(super) tls_refused: bool,
 }
 
+/// Whose the transaction of a connection is, or its command when it is outside one.
+///
+/// The words of a command do not tell: with an ORM, a cron and a request send the same ones. What
+/// tells is the connection, and what the request does while the command waits here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Whose {
+    /// Nothing but `BEGIN` came so far.
+    Unknown,
+    /// The service's own. It is not held.
+    Service,
+    /// Of the request in `owner`, and held: the service never sent this by itself.
+    Request,
+    /// Held as of the request in `owner`, which is likely and not sure. It counts for `together`
+    /// only once the request goes on after it.
+    Presumed,
+}
+
 /// Where a connection stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -60,6 +90,8 @@ pub(super) enum Phase {
     Idle,
     /// A command is running in the database.
     Running,
+    /// A command waits here until its request tells whether it is its own.
+    Doubt,
     /// A command waits here to be released.
     Parked,
     /// The command waits in the database for a lock.
@@ -76,9 +108,22 @@ pub(super) struct Conn {
     pub(super) owner: Option<usize>,
     /// It has not run a command yet.
     fresh: bool,
+    /// A request used it, or asked for it: it is not the connection of a worker.
+    serves: bool,
+    /// What the service sent on it before the first request.
+    own: BTreeSet<String>,
+    /// No request ever used it, and its command in `Doubt` is one it sent before the first request.
+    of_worker: bool,
     in_transaction: bool,
-    /// Works for no request: a worker or a health check.
-    pub(super) background: bool,
+    /// The request that was running when the transaction, or the command outside one, began.
+    suspect: Option<usize>,
+    /// `suspect` was not the one running, but one that had been left behind silent.
+    left_behind: bool,
+    /// It began within `NEXT_COMMAND` of a move of `suspect`, which may use several connections, or
+    /// on one that was opened for it.
+    near: bool,
+    began_at: Instant,
+    pub(super) whose: Whose,
     /// `ReadyForQuery` messages still to come.
     pending: usize,
     /// The database has said how the command in `Running` ended.
@@ -87,9 +132,36 @@ pub(super) struct Conn {
     pub(super) scheduled: bool,
     /// It was blocked, so its answer waits for its turn.
     pub(super) hold_answer: bool,
-    /// Order of arrival, among the connections that wait.
+    /// Order of arrival, among the connections that wait and the releases.
     pub(super) arrival: u64,
+    /// Number of its last command, when that one is presumed.
+    pub(super) presumed: Option<u64>,
+    /// The request going on without the presumed transaction says that it is not the request's.
+    refutable: bool,
+    /// The request did go on without this transaction, which is held all the same.
+    aside: bool,
     pub(super) running_since: Instant,
+    /// When its command began to wait in `Parked`.
+    parked_at: Instant,
+}
+
+impl Conn {
+    /// Works for no request: a worker or a health check.
+    pub(super) fn is_background(&self) -> bool {
+        self.whose == Whose::Service
+    }
+
+    /// A burst begins: a transaction that is already open is not of its requests.
+    pub(super) fn belongs_to_no_request(&mut self) {
+        self.suspect = None;
+        self.give_to_service();
+    }
+
+    fn give_to_service(&mut self) {
+        self.whose = Whose::Service;
+        self.owner = None;
+        self.scheduled = false;
+    }
 }
 
 /// What a burst keeps in the shared state. `burst.rs` drives it.
@@ -106,6 +178,16 @@ pub(super) struct BurstState {
     pub(super) background: Vec<String>,
     /// Something the hold itself may have caused.
     pub(super) disturbed: Option<String>,
+    /// When the running request last moved: it was sent, got an answer of the database, or sent a
+    /// command that is surely its own.
+    moved_at: Instant,
+    /// Presumed commands released since the running request took its turn, each one having come
+    /// after the one before was released.
+    released: Vec<u64>,
+    /// `arrivals` at the last release.
+    released_at: u64,
+    /// Presumed commands after which the request went on, so they were its own.
+    pub(super) confirmed: BTreeSet<u64>,
 }
 
 impl BurstState {
@@ -119,23 +201,135 @@ impl BurstState {
             connections: BTreeSet::new(),
             background: Vec::new(),
             disturbed: None,
+            moved_at: Instant::now(),
+            released: Vec::new(),
+            released_at: 0,
+            confirmed: BTreeSet::new(),
         }
     }
 
-    /// Who a command on a connection without an owner works for: the request whose code is
-    /// running, or else the first one that has not come to the database yet.
-    fn worker(&self, conns: &BTreeMap<u64, Conn>) -> Option<usize> {
-        let running = self.running.filter(|k| !self.finished[k - 1]);
-        running.or_else(|| {
-            (1..=self.launched.len()).find(|k| {
-                self.launched[k - 1]
-                    && !self.finished[k - 1]
-                    && !conns
-                        .values()
-                        .any(|c| c.owner == Some(*k) && c.phase != Phase::Idle)
+    /// Request `k` is the one that runs from here on. `presumed` is the number of its command that is
+    /// released, if it is only presumed, and `arrival` when it came, if it had been waiting here.
+    pub(super) fn run(&mut self, k: usize, arrival: Option<u64>, presumed: Option<u64>) {
+        // What had already come is not what the request did after the release before.
+        if self.running != Some(k) || arrival.is_some_and(|a| a < self.released_at) {
+            self.released.clear();
+        }
+        self.running = Some(k);
+        self.released.extend(presumed);
+        self.arrivals += 1;
+        self.released_at = self.arrivals;
+        self.moved_at = Instant::now();
+    }
+
+    /// Who a new command works for: the request whose code is running, or else one that has not
+    /// come to the database, or was left behind silent. `true` when it is not the running one.
+    fn sender(&self, conns: &BTreeMap<u64, Conn>) -> Option<(usize, bool)> {
+        let at_database = |k: usize| {
+            conns.values().any(|c| {
+                // A presumed command may be of a worker.
+                c.owner == Some(k)
+                    && !matches!(c.phase, Phase::Idle | Phase::Doubt)
+                    && c.whose != Whose::Presumed
             })
+        };
+        let running = self.running.filter(|k| !self.finished[k - 1]);
+        let away = (1..=self.launched.len())
+            .filter(|k| Some(*k) != running)
+            .find(|k| self.launched[k - 1] && !self.finished[k - 1] && !at_database(*k));
+        match (running, away) {
+            // It waits for the database, and sent what it had to send.
+            (Some(k), Some(j)) if at_database(k) && self.moved_at.elapsed() > NEXT_COMMAND => {
+                Some((j, true))
+            }
+            (Some(k), _) => Some((k, false)),
+            (None, away) => away.map(|j| (j, true)),
+        }
+    }
+}
+
+impl State {
+    /// Request `k` did something, if it is the one that runs. What began just before may be its own
+    /// too: it may use several connections at once.
+    fn moved(&mut self, k: usize) {
+        let Some(burst) = self.burst.as_mut().filter(|b| b.running == Some(k)) else {
+            return;
+        };
+        burst.moved_at = Instant::now();
+        for conn in self.conns.values_mut() {
+            conn.near |= conn.owner == Some(k) && conn.began_at.elapsed() <= NEXT_COMMAND;
+        }
+    }
+
+    /// Request `k` went on: it sent a command of its own on `on`, or was answered.
+    pub(super) fn went_on(&mut self, k: usize, on: Option<u64>) {
+        let Some(burst) = self.burst.as_mut().filter(|b| !b.open) else {
+            return;
+        };
+        let mut doubtful = false;
+        for (_, conn) in self.conns.iter_mut().filter(|(id, _)| Some(**id) != on) {
+            if conn.owner == Some(k) && conn.phase == Phase::Parked && conn.refutable {
+                // It was silent after the last release, so that is not what it waited for.
+                doubtful |= conn.arrival > burst.released_at;
+                conn.phase = Phase::Idle;
+                conn.give_to_service();
+            }
+        }
+        if burst.running == Some(k) {
+            let released = std::mem::take(&mut burst.released);
+            if !doubtful {
+                burst.confirmed.extend(released);
+            }
+        }
+        self.moved(k);
+    }
+
+    /// Whether a command of a request that was already answered has been held for longer than `limit`.
+    /// It may be of another request, which then waits for it and never comes back.
+    pub(super) fn left_waiting(&self, limit: Duration) -> bool {
+        let answered = |k: usize| self.burst.as_ref().is_some_and(|b| b.finished[k - 1]);
+        self.conns.values().any(|c| {
+            c.phase == Phase::Parked
+                && c.owner.is_some_and(answered)
+                && c.parked_at.elapsed() > limit
         })
     }
+
+    /// What request `k` does, seen from connection `id`, which has a command that may be its own.
+    fn elsewhere(&self, k: usize, id: u64) -> Elsewhere {
+        let Some(burst) = self.burst.as_ref().filter(|b| !b.finished[k - 1]) else {
+            return Elsewhere::GoesOn;
+        };
+        // The first to come after the request moved is the likeliest. What had come before that is
+        // less so, and what is sent on the connection of a worker is the last one.
+        let turn = |c: &Conn| (c.of_worker, c.arrival < burst.released_at, c.arrival);
+        let own_turn = self.conns.get(&id).map(turn);
+        let mut waits = false;
+        for (_, conn) in self.conns.iter().filter(|(other, _)| **other != id) {
+            if conn.owner != Some(k) {
+                continue;
+            }
+            match (conn.phase, conn.whose) {
+                (Phase::Idle, _) => {}
+                (Phase::Doubt, _) => waits |= Some(turn(conn)) < own_turn,
+                (Phase::Startup, _) | (_, Whose::Unknown | Whose::Presumed) => waits = true,
+                _ => return Elsewhere::GoesOn,
+            }
+        }
+        if waits {
+            Elsewhere::Waits
+        } else {
+            Elsewhere::Silent
+        }
+    }
+}
+
+enum Elsewhere {
+    /// It has another command of its own, or was answered.
+    GoesOn,
+    /// It may be waiting for the database or for its turn, so its silence says nothing.
+    Waits,
+    Silent,
 }
 
 impl Shared {
@@ -163,7 +357,7 @@ impl Shared {
         self.update(|state| {
             if let Some(conn) = state.conns.get_mut(&id) {
                 change(conn);
-                if !conn.background {
+                if !conn.is_background() {
                     state.last_activity = Some(Instant::now());
                 }
             }
@@ -345,21 +539,38 @@ fn serve(mut client: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
         id = state.next_id;
         state.next_id += 1;
         // The request that asked for a connection is the one that will use it.
-        let owner = state.burst.as_ref().and_then(|b| b.worker(&state.conns));
+        let sender = state.burst.as_ref().and_then(|b| b.sender(&state.conns));
+        let owner = sender.map(|(k, _)| k);
+        // Opening it may take longer than all the rest.
+        if let Some(k) = owner {
+            state.moved(k);
+        }
         let conn = Conn {
             sockets,
             phase: Phase::Startup,
             pid: None,
             owner,
             fresh: true,
+            // Requests are running, so one of them asked for it.
+            serves: owner.is_some(),
+            own: BTreeSet::new(),
+            of_worker: false,
             in_transaction: false,
-            background: false,
+            suspect: owner,
+            left_behind: false,
+            near: false,
+            began_at: Instant::now(),
+            whose: Whose::Unknown,
             pending: 0,
             answered: false,
             scheduled: false,
             hold_answer: false,
             arrival: 0,
+            presumed: None,
+            refutable: false,
+            aside: false,
             running_since: Instant::now(),
+            parked_at: Instant::now(),
         };
         if state.shutdown {
             close(&conn.sockets);
@@ -399,6 +610,13 @@ fn serve(mut client: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
 }
 
 impl BurstState {
+    /// A command that is not held, for the report.
+    fn passed(&mut self, sql: &str, neutral: bool) {
+        if !neutral && !self.background.iter().any(|s| s == sql) {
+            self.background.push(sql.to_string());
+        }
+    }
+
     pub(super) fn disturb(&mut self, what: &str) {
         self.disturbed.get_or_insert_with(|| what.to_string());
     }
@@ -514,17 +732,24 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         ..
     } = &mut *state;
     let Some(burst) = burst.as_mut().filter(|b| !b.open) else {
+        // Every transaction ends with the same words, so they do not tell whose it is.
+        let tells = !neutral && !wire::ends_transaction(sql);
         if let Some(conn) = conns.get_mut(&id) {
             conn.fresh = false;
+            conn.serves |= tells && *requested && !background_sql.contains(sql);
         }
-        // Every transaction ends with the same words, so they do not tell whose it is.
-        if !neutral && !*requested && !wire::ends_transaction(sql) {
+        if tells && !*requested {
             background_sql.insert(sql.to_string());
+            if let Some(conn) = conns.get_mut(&id) {
+                conn.own.insert(sql.to_string());
+            }
         }
         return;
     };
-    let by_itself = background_sql.contains(sql);
-    let worker = burst.worker(conns);
+    // Every transaction ends with the same words.
+    let by_itself = background_sql.contains(sql) || wire::ends_transaction(sql);
+    let sender = burst.sender(conns);
+    let near = burst.moved_at.elapsed() <= NEXT_COMMAND;
     // The request that asked for this connection, unless it is busy on another one: a pool may
     // open several at once for the requests to come.
     let busy = |k: usize| {
@@ -540,27 +765,76 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         return;
     };
     if !conn.in_transaction {
-        conn.owner = opened_by.or(worker);
-        conn.background = false;
+        let (k, left_behind) = opened_by.map(|k| (k, false)).or(sender).unzip();
+        conn.suspect = k;
+        conn.left_behind = left_behind.unwrap_or(false);
+        conn.near = (near || opened_by.is_some()) && !conn.left_behind;
+        conn.began_at = Instant::now();
+        conn.owner = k;
+        conn.whose = Whose::Unknown;
+        conn.refutable = true;
+        conn.aside = false;
     }
     conn.fresh = false;
-    conn.background |= by_itself || conn.owner.is_none();
-    if conn.background {
-        conn.owner = None;
-        if !neutral && !burst.background.iter().any(|s| s == sql) {
-            burst.background.push(sql.to_string());
-        }
+    let Some(k) = conn.suspect else {
+        conn.give_to_service();
+        burst.passed(sql, neutral);
         return;
-    }
-    conn.scheduled = true;
-    conn.hold_answer = false;
+    };
     if neutral {
+        conn.scheduled = conn.whose != Whose::Service;
+        conn.hold_answer = false;
         return;
     }
-    burst.connections.insert(id);
     burst.arrivals += 1;
     conn.arrival = burst.arrivals;
+    let whose = match (conn.whose, by_itself) {
+        (Whose::Service, true) => Whose::Service,
+        // The request went on without this transaction, and yet the service never sent this.
+        (Whose::Service, false) => {
+            conn.aside = true;
+            Whose::Presumed
+        }
+        (Whose::Unknown, true) => {
+            let whose;
+            conn.phase = Phase::Doubt;
+            conn.of_worker = !conn.serves && conn.own.contains(sql);
+            (state, whose) = tell_whose(id, state, shared);
+            if let Some(conn) = state.conns.get_mut(&id) {
+                conn.phase = Phase::Idle;
+            }
+            whose
+        }
+        (Whose::Presumed, _) if conn.aside => Whose::Presumed,
+        (Whose::Presumed, true) => Whose::Presumed,
+        (Whose::Unknown, false) if conn.left_behind => {
+            conn.aside = true;
+            Whose::Presumed
+        }
+        (Whose::Request, _) | (_, false) => Whose::Request,
+    };
+    if whose == Whose::Request {
+        state.went_on(k, Some(id));
+    }
+    let State { conns, burst, .. } = &mut *state;
+    let (Some(conn), Some(burst)) = (conns.get_mut(&id), burst.as_mut().filter(|b| !b.open)) else {
+        return;
+    };
+    if whose == Whose::Service {
+        conn.give_to_service();
+        burst.passed(sql, neutral);
+        return;
+    }
+    conn.serves |= whose == Whose::Request;
+    conn.owner = conn.suspect;
+    conn.whose = whose;
+    conn.scheduled = true;
+    conn.hold_answer = false;
+    burst.connections.insert(id);
+    conn.presumed = (whose == Whose::Presumed).then_some(conn.arrival);
+    conn.refutable &= by_itself && !conn.aside;
     conn.phase = Phase::Parked;
+    conn.parked_at = Instant::now();
     state.last_activity = Some(Instant::now());
     shared.changed.notify_all();
     while !state.shutdown
@@ -572,11 +846,87 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
     {
         state = shared.wait(state, Duration::from_millis(50));
     }
-    if let Some(conn) = state.conns.get_mut(&id)
-        && conn.phase == Phase::Parked
-    {
-        conn.phase = Phase::Running;
-        conn.running_since = Instant::now();
+    let State { conns, burst, .. } = &mut *state;
+    match (conns.get_mut(&id), burst) {
+        (Some(conn), _) if conn.phase == Phase::Parked => {
+            conn.phase = Phase::Running;
+            conn.running_since = Instant::now();
+        }
+        // The request went on without it.
+        (Some(conn), Some(burst)) if conn.is_background() => burst.passed(sql, neutral),
+        _ => {}
+    }
+}
+
+/// Waits until the request in `suspect` tells whether the command of connection `id`, which the
+/// service also sends by itself, is its own.
+fn tell_whose<'a>(
+    id: u64,
+    mut state: MutexGuard<'a, State>,
+    shared: &'a Shared,
+) -> (MutexGuard<'a, State>, Whose) {
+    let mut silent_since = Instant::now();
+    let mut waited = Duration::ZERO;
+    // The burst waits for this too.
+    shared.changed.notify_all();
+    loop {
+        let suspect = state.conns.get(&id).and_then(|c| c.suspect);
+        let (Some(k), false) = (suspect, state.shutdown) else {
+            return (state, Whose::Service);
+        };
+        let what = state.elsewhere(k, id);
+        let State { conns, burst, .. } = &mut *state;
+        let (Some(burst), Some(conn)) = (burst.as_ref().filter(|b| !b.open), conns.get(&id)) else {
+            return (state, Whose::Service);
+        };
+        let of_worker = conn.of_worker;
+        let enough = if conn.near && !of_worker {
+            SILENCE_AFTER_MOVE
+        } else {
+            SILENCE
+        };
+        match what {
+            _ if waited >= LONGEST_DOUBT && of_worker => return (state, Whose::Service),
+            _ if waited >= LONGEST_DOUBT => return (state, Whose::Presumed),
+            Elsewhere::Waits => silent_since = Instant::now(),
+            Elsewhere::Silent if silent_since.elapsed() < enough => {}
+            Elsewhere::Silent => {
+                let refutable = of_worker || !conn.near;
+                if let Some(conn) = conns.get_mut(&id) {
+                    conn.refutable = refutable;
+                }
+                return (state, Whose::Presumed);
+            }
+            Elsewhere::GoesOn if of_worker => return (state, Whose::Service),
+            Elsewhere::GoesOn => {
+                // It may have sent both at once.
+                let aside = conn.near;
+                // Or another one was left behind silent, and this is what it does next.
+                let next = burst.sender(conns).filter(|(j, behind)| *behind && *j != k);
+                let Some(conn) = conns.get_mut(&id) else {
+                    return (state, Whose::Service);
+                };
+                if aside {
+                    conn.aside = true;
+                    return (state, Whose::Presumed);
+                }
+                let Some((j, _)) = next else {
+                    return (state, Whose::Service);
+                };
+                conn.suspect = Some(j);
+                conn.owner = Some(j);
+                conn.left_behind = true;
+                silent_since = Instant::now();
+            }
+        }
+        let runs = burst.running == Some(k);
+        let left = enough.saturating_sub(silent_since.elapsed());
+        let left = left.clamp(Duration::from_millis(1), SILENCE_AFTER_MOVE);
+        let since = Instant::now();
+        state = shared.wait(state, left);
+        if runs {
+            waited += since.elapsed();
+        }
     }
 }
 
@@ -632,6 +982,16 @@ fn forward_answers(
                     conn.phase = Phase::Idle;
                     conn.scheduled = false;
                     conn.hold_answer = false;
+                }
+            });
+            shared.update(|state| {
+                let conn = state.conns.get(&id);
+                // After a `BEGIN` or the ping of a pool it is not known whose the connection is.
+                let owner = conn
+                    .filter(|c| c.whose != Whose::Unknown)
+                    .and_then(|c| c.owner);
+                if let Some(k) = owner {
+                    state.moved(k);
                 }
             });
         }
@@ -728,7 +1088,7 @@ mod tests {
         let mut state = proxy.shared.lock();
         let burst = state.burst.as_mut().unwrap();
         burst.launched[k - 1] = true;
-        burst.running = Some(k);
+        burst.run(k, None, None);
     }
 
     #[test]
@@ -763,5 +1123,147 @@ mod tests {
         set_running(&proxy, 2);
         second.write_all(&query).unwrap();
         wait_until(&proxy, |state| parked(state) == [Some(1), Some(2)]);
+    }
+
+    /// Runs `sql` to its end. `state` is what `ReadyForQuery` says: `I`, or `T` in a transaction.
+    fn run(client: &mut TcpStream, database: &mut TcpStream, sql: &str, state: u8) {
+        client.write_all(&query(sql)).unwrap();
+        answer(client, database, sql, state);
+    }
+
+    /// Reads `sql` at the database, which only gets it once it is not held, and answers.
+    fn answer(client: &mut TcpStream, database: &mut TcpStream, sql: &str, state: u8) {
+        let mut got = vec![0; query(sql).len()];
+        database.read_exact(&mut got).unwrap();
+        assert_eq!(got, query(sql));
+        database.write_all(&message(b'Z', &[state])).unwrap();
+        client.read_exact(&mut [0; 6]).unwrap();
+    }
+
+    fn query(sql: &str) -> Vec<u8> {
+        message(b'Q', format!("{sql}\0").as_bytes())
+    }
+
+    /// A proxy with two connections, whose service sent `known` by itself, and request 1 running.
+    fn service_that_sent(known: &[&str]) -> (PgProxy, [(TcpStream, TcpStream); 2]) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = PgProxy::start("127.0.0.1", server.local_addr().unwrap().port()).unwrap();
+        let mut conns = [open(&proxy, &server), open(&proxy, &server)];
+        for sql in known {
+            let (client, database) = &mut conns[0];
+            run(client, database, sql, b'I');
+        }
+        proxy.request_sent();
+        (proxy, conns)
+    }
+
+    const CHECK: &str = "SELECT status FROM orders WHERE id = $1";
+
+    #[test]
+    fn a_request_that_waits_for_words_the_service_also_sends_is_held() {
+        let (proxy, [(mut client, mut database), _]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut client, &mut database, "BEGIN", b'T');
+        client.write_all(&query(CHECK)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+    }
+
+    #[test]
+    fn a_request_that_goes_on_shows_that_the_command_was_of_a_worker() {
+        let (proxy, [(mut worker, mut database), (mut other, _db)]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut worker, &mut database, "BEGIN", b'T');
+        worker.write_all(&query(CHECK)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        // Late, and all the same: it was never waiting for the worker.
+        other.write_all(&query("SELECT 1")).unwrap();
+        answer(&mut worker, &mut database, CHECK, b'T');
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        // The words that end a transaction are the same for all, and it is still the worker's.
+        run(&mut worker, &mut database, "COMMIT", b'I');
+        let state = proxy.shared.lock();
+        let background = &state.burst.as_ref().unwrap().background;
+        assert_eq!(background, &[CHECK, "COMMIT"]);
+        assert!(state.burst.as_ref().unwrap().confirmed.is_empty());
+    }
+
+    #[test]
+    fn new_words_in_a_transaction_taken_for_a_workers_are_held() {
+        let (proxy, [(mut client, mut database), (mut other, _db)]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut client, &mut database, "BEGIN", b'T');
+        other.write_all(&query("SELECT 1")).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        run(&mut client, &mut database, CHECK, b'T');
+        let write = "UPDATE orders SET status = 'paid'";
+        client.write_all(&query(write)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn a_transaction_that_was_open_when_the_burst_began_is_not_held() {
+        let (proxy, [(mut client, mut database), _]) = service_that_sent(&[]);
+        run(&mut client, &mut database, "BEGIN", b'T');
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        run(&mut client, &mut database, "SELECT 1", b'T');
+        run(&mut client, &mut database, "COMMIT", b'I');
+    }
+
+    #[test]
+    fn a_request_left_behind_silent_is_held_when_it_comes_back() {
+        let (proxy, [(mut late, _db), (mut other, _other)]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 2);
+        set_running(&proxy, 1);
+        other.write_all(&query("SELECT 1")).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        std::thread::sleep(NEXT_COMMAND * 2);
+        // The connection was of a cron, and a request has used it since.
+        proxy.shared.lock().conns.get_mut(&0).unwrap().serves = true;
+        late.write_all(&query(CHECK)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(2), Some(1)]);
+    }
+
+    #[test]
+    fn a_transaction_sent_together_with_another_command_is_held() {
+        let (proxy, [(mut other, _db), (mut client, mut database)]) = service_that_sent(&[CHECK]);
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        other.write_all(&query("INSERT INTO audit")).unwrap();
+        run(&mut client, &mut database, "BEGIN", b'T');
+        client.write_all(&query(CHECK)).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn a_cron_on_a_connection_of_the_requests_passes_while_the_request_waits() {
+        let (proxy, [(mut cron, mut database), (mut other, _db)]) = service_that_sent(&[CHECK]);
+        proxy.shared.lock().conns.get_mut(&0).unwrap().serves = true;
+        let _burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        other.write_all(&query("SELECT 1")).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        std::thread::sleep(NEXT_COMMAND * 2);
+        run(&mut cron, &mut database, CHECK, b'I');
+        assert_eq!(parked(&proxy.shared.lock()), [Some(1)]);
+    }
+
+    #[test]
+    fn a_command_of_an_answered_request_is_not_held_for_ever() {
+        let (proxy, [(mut client, _db), _]) = service_that_sent(&[]);
+        let burst = proxy.begin(2);
+        set_running(&proxy, 1);
+        client.write_all(&query("SELECT 1")).unwrap();
+        wait_until(&proxy, |state| parked(state) == [Some(1)]);
+        std::thread::sleep(Duration::from_millis(20));
+        let limit = Duration::from_millis(10);
+        assert!(!proxy.shared.lock().left_waiting(limit));
+        burst.finished(1);
+        assert!(proxy.shared.lock().left_waiting(limit));
+        assert!(!proxy.shared.lock().left_waiting(Duration::from_secs(60)));
     }
 }
