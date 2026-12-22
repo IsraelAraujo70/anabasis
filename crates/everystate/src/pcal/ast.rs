@@ -31,9 +31,6 @@ impl<T: Clone> V<T> {
     pub fn try_get(&self, i: usize) -> Option<T> {
         self.0.borrow().get(i).cloned()
     }
-    pub fn last(&self) -> Option<T> {
-        self.0.borrow().last().cloned()
-    }
     pub fn push(&self, x: T) {
         self.0.borrow_mut().push(x)
     }
@@ -45,9 +42,6 @@ impl<T: Clone> V<T> {
     }
     pub fn set(&self, i: usize, x: T) {
         self.0.borrow_mut()[i] = x
-    }
-    pub fn clear(&self) {
-        self.0.borrow_mut().clear()
     }
     pub fn to_vec(&self) -> Vec<T> {
         self.0.borrow().clone()
@@ -161,7 +155,6 @@ node! {
     defs / set_defs / defs_opt: Expr,
     lhs / set_lhs / lhs_opt: Ast,
     decls / set_decls / decls_opt: V<Ast>,
-    macros / set_macros / macros_opt: V<Ast>,
     prcds / set_prcds / prcds_opt: V<Ast>,
     procs / set_procs / procs_opt: V<Ast>,
     body / set_body / body_opt: V<Ast>,
@@ -231,15 +224,6 @@ impl Node {
         } else {
             format!("line {}, column {} of macro called at line {}, column {}", self.line.get(), self.col.get(), self.macro_line.get(), self.macro_col.get())
         }
-    }
-    /// `PVarDecl.toVarDecl()`
-    pub fn to_var_decl(&self) -> Ast {
-        let r = Node::new(K::VarDecl);
-        r.set_name(&self.name());
-        r.set_e(self.e());
-        r.has_origin.set(self.has_origin.get());
-        r.is_eq.set(true);
-        r
     }
 }
 
@@ -618,50 +602,8 @@ impl Printer {
                 s
             }
             K::Goto => format!("{}[type |-> \"goto\",  to |-> \"{}\"]", lc, n.to()),
-            K::Macro => {
-                let mut s = self.indent(&lc);
-                s += &format!("[name   |-> \"{}\", ", name);
-                s += &self.new_line();
-                s += &self.indent(" params |-> ");
-                s += &self.quoted_plain(n.sparams_opt());
-                s += ",";
-                self.end_indent();
-                s += &self.new_line();
-                s += &self.field(" body   |-> ", n.body_opt(), "]");
-                self.end_indent();
-                s
-            }
-            K::MacroCall => {
-                let mut s = self.indent(&lc);
-                s += "[type |-> \"macrocall\",";
-                s += &self.new_line();
-                s += &format!(" name |-> \"{}\",", name);
-                s += &self.new_line();
-                s += &self.indent(" args     |-> ");
-                s += &self.expr_seq(n.args_opt());
-                s += "]";
-                self.end_indent();
-                self.end_indent();
-                s
-            }
+            // a macro is not part of the tree, and every call of one was replaced by its expansion
+            K::Macro | K::MacroCall => unreachable!(),
         }
-    }
-    /// `VectorToSeqString` of a vector of plain strings (macro parameters).
-    fn quoted_plain(&mut self, v: Option<V<String>>) -> String {
-        let v = match v {
-            None => return "null".to_string(),
-            Some(v) => v,
-        };
-        let mut r = self.indent("<<");
-        for i in 0..v.len() {
-            if i > 0 {
-                r += ", ";
-                r += &self.new_line();
-            }
-            r += &v.get(i);
-        }
-        r += ">>";
-        self.end_indent();
-        r
     }
 }

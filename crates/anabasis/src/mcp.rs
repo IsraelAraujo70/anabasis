@@ -684,6 +684,8 @@ struct CheckArgs {
     #[serde(default = "default_check_jobs")]
     jobs: usize,
     #[serde(default)]
+    workers: Option<usize>,
+    #[serde(default)]
     timeout_s: Option<u64>,
     #[serde(default)]
     max_states: Option<u64>,
@@ -1038,6 +1040,7 @@ fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
                 .transpose()?,
         },
         jobs: args.jobs,
+        workers: args.workers,
         timeout_s: args.timeout_s,
         max_states: args.max_states,
         deadlock: args.deadlock,
@@ -1339,7 +1342,8 @@ pub fn list_tools() -> Vec<Value> {
                     "exclude_tags": { "type": "array", "items": { "type": "string" } },
                     "dirs": { "type": "array", "items": { "type": "string" }, "description": "Spec folders, relative to the manifest." },
                     "shard": { "type": "string", "description": "K/N deterministic slice, e.g. 2/8." },
-                    "jobs": { "type": "integer", "minimum": 1 },
+                    "jobs": { "type": "integer", "minimum": 1, "description": "Checks running at the same time (default 1)." },
+                    "workers": { "type": "integer", "minimum": 1, "description": "Workers in all, shared by the running checks (default: the machine's cores). They change the duration, not the result." },
                     "timeout_s": { "type": "integer", "minimum": 1 },
                     "max_states": { "type": "integer", "minimum": 1 },
                     "budget_min": { "type": "integer", "minimum": 1 },

@@ -13,6 +13,7 @@ thread_local! {
     static EV: Cell<Option<&'static Evaluator>> = const { Cell::new(None) };
     static STACK_BASE: Cell<usize> = const { Cell::new(0) };
     static STACK_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static GEN_MODULUS: RefCell<HashMap<usize, (u64, u64)>> = RefCell::new(HashMap::new());
 }
 const ANY: u64 = 1;
 /// Tag of a cell mark that names a frozen pair of states instead of a state id (`Evaluator::with_pair`).
@@ -22,7 +23,7 @@ const PAIR: u64 = 1 << 63;
 /// Interior mutability is confined to `get`/`set`, which never hand out references.
 pub struct StateData {
     /// a number no other state of this thread has had (what the evaluator keys its per-state caches on);
-    /// `refill` gives the state a new one
+    /// `refill_with` gives the state a new one
     id: Cell<u64>,
     vals: UnsafeCell<Vec<Value>>,
 }
@@ -42,19 +43,20 @@ impl StateData {
     pub fn id(&self) -> u64 {
         self.id.get()
     }
-    /// Makes this another state: the values `fill` puts in (all of them), under a new number. Only for a
-    /// state nothing else holds on to but the evaluator (whose state it may be).
-    pub fn refill(&self, fill: impl FnOnce(&mut Vec<Value>)) {
-        let old;
-        {
-            // SAFETY: single-threaded; the vector is not borrowed elsewhere while this runs, and the old
-            // values are dropped after the borrow ends.
-            let v = unsafe { &mut *self.vals.get() };
-            let mut nv = Vec::with_capacity(v.len());
-            fill(&mut nv);
-            old = std::mem::replace(v, nv);
-        }
-        drop(old);
+    /// `refill_with` the values of `row`.
+    pub fn refill_from(&self, row: &[Value]) {
+        self.refill_with(|v| v.extend_from_slice(row));
+    }
+    /// Makes this another state: the values `fill` puts in (all of them) in the vector the state already
+    /// has, which `fill` gets empty, under a new number. Only for a state nothing else holds on to but
+    /// the evaluator (whose state it may be).
+    pub fn refill_with(&self, fill: impl FnOnce(&mut Vec<Value>)) {
+        // SAFETY: single-threaded; the vector is taken out, so nothing is borrowed while its old values
+        // are dropped and the new ones put in.
+        let mut v = std::mem::take(unsafe { &mut *self.vals.get() });
+        v.clear();
+        fill(&mut v);
+        unsafe { *self.vals.get() = v };
         self.id.set(next_state_id());
     }
     pub fn blank(n: usize) -> StateRef {
@@ -85,6 +87,8 @@ impl StateData {
             }
             old = std::mem::replace(&mut v[i], val);
         }
+        // a changed state is another state: what was computed from it before is not reused (`force_cell`)
+        self.id.set(next_state_id());
         drop(old);
     }
     /// Every listed variable is unassigned here and assigned in `src`.
@@ -107,6 +111,7 @@ impl StateData {
         for &i in idxs {
             d[i as usize] = s[i as usize].clone();
         }
+        self.id.set(next_state_id());
     }
     /// All of the first `n` variables are assigned.
     #[inline]
@@ -123,6 +128,7 @@ impl StateData {
             let v = unsafe { &mut *self.vals.get() };
             old = std::mem::replace(&mut v[i], Value::Undef);
         }
+        self.id.set(next_state_id());
         drop(old);
     }
     pub fn snapshot(&self, n: usize) -> Vec<Value> {
@@ -204,8 +210,15 @@ pub struct LazyFcn {
     forced: RefCell<Option<Value>>,
     /// [f EXCEPT ![k] = v] on a function that is not enumerated: later entries win
     over: Vec<(Value, Value)>,
+    /// the function `over` was put on: inside the body the function's own name is still that one
+    /// (`[f EXCEPT ![0] = 5][3]` is `f[3]`), which is also why the two can share `memo`
+    origin: Option<Rc<LazyFcn>>,
     /// the evaluated domain sets, one per bound (TLC evaluates them when it creates the function value)
     doms: RefCell<Option<Rc<Vec<Rc<SetV>>>>>,
+    /// Made under TLC's keep-lazy evaluation (`Evaluator::kl`): TLC's FcnLambdaValue without a source.
+    /// It is passed on as it is, not built where it is named, and what fails when it is built is the
+    /// error's own unless a value that has a source builds it (`force_as`).
+    pub kl: bool,
 }
 
 struct FnParts {
@@ -223,7 +236,7 @@ fn fn_parts(n: N) -> FnParts {
 impl LazyFcn {
     fn self_ctx(self: &Rc<Self>) -> C {
         match fn_parts(self.node).recname {
-            Some(rn) => cons(rn, Value::LazyFcn(self.clone()), &self.ctx),
+            Some(rn) => cons(rn, Value::LazyFcn(self.origin.as_ref().unwrap_or(self).clone()), &self.ctx),
             None => self.ctx.clone(),
         }
     }
@@ -295,10 +308,24 @@ impl LazyFcn {
         Ok(c)
     }
     pub fn new(node: N, ctx: C) -> Rc<LazyFcn> {
-        Rc::new(LazyFcn { node, ctx, memo: Rc::new(RefCell::new(HashMap::new())), forced: RefCell::new(None), over: Vec::new(), doms: RefCell::new(None) })
+        Rc::new(LazyFcn { node, ctx, memo: Rc::new(RefCell::new(HashMap::new())), forced: RefCell::new(None), over: Vec::new(), origin: None, doms: RefCell::new(None), kl: false })
     }
     fn is_rec(&self) -> bool {
         matches!(&self.node.e, E::FnDef { is_rec, .. } if is_rec.get())
+    }
+    /// The function is its constructor alone, outside any binding: no context, no EXCEPT on top. (Then
+    /// the node says all there is to say about it, and compiled code may apply it: `compile::FnPt`.)
+    pub fn bare(&self) -> bool {
+        self.ctx.is_none() && self.over.is_empty()
+    }
+    /// The domain sets, one per bound, evaluated by `eval` the first time (as `bind` does).
+    pub fn doms_with(&self, eval: impl FnOnce() -> R<Vec<Rc<SetV>>>) -> R<Rc<Vec<Rc<SetV>>>> {
+        if let Some(d) = self.doms.borrow().as_ref() {
+            return Ok(d.clone());
+        }
+        let d = Rc::new(eval()?);
+        *self.doms.borrow_mut() = Some(d.clone());
+        Ok(d)
     }
     pub fn show(self: &Rc<Self>, ev: &Evaluator) -> String {
         match self.force(ev) {
@@ -311,7 +338,7 @@ impl LazyFcn {
     pub fn with_override(self: &Rc<Self>, key: Value, val: Value) -> Rc<LazyFcn> {
         let mut over = self.over.clone();
         over.push((key, val));
-        Rc::new(LazyFcn { node: self.node, ctx: self.ctx.clone(), memo: self.memo.clone(), forced: RefCell::new(None), over, doms: RefCell::new(self.doms.borrow().clone()) })
+        Rc::new(LazyFcn { node: self.node, ctx: self.ctx.clone(), memo: self.memo.clone(), forced: RefCell::new(None), over, origin: Some(self.origin.as_ref().unwrap_or(self).clone()), doms: RefCell::new(self.doms.borrow().clone()), kl: self.kl })
     }
     /// `lazy`: the caller keeps a function-valued result unevaluated (it is applied right away)
     pub fn apply(self: &Rc<Self>, ev: &Evaluator, arg: &Value, lazy: bool) -> R<Value> {
@@ -343,7 +370,8 @@ impl LazyFcn {
         // like TLC, the body of a recursive function is evaluated in keep-lazy mode
         let v = if lazy || self.is_rec() { ev.eval_lazy(self.body(), &c)? } else { ev.eval(self.body(), &c)? };
         if let Some(k) = key {
-            if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 {
+            // (nor a value with an unbuilt function of `kl`)
+            if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 && (ev.kl.get() == 0 || !has_kl(&v)) {
                 self.memo.borrow_mut().entry(k).or_default().push((arg.clone(), v.clone()));
             }
         }
@@ -355,6 +383,11 @@ impl LazyFcn {
         let mut sets: Vec<Rc<SetV>> = vec![];
         for b in p.bounds {
             let s = ev.eval_set(b.set.as_ref().unwrap(), &sc)?;
+            // (only an application leaves the function as it is: for anything else TLC builds it,
+            // which sorts a domain that is not sorted yet, or fails to)
+            if s.as_made().is_some() {
+                s.elems()?;
+            }
             let cnt = if b.tuple.is_some() { 1 } else { b.names.as_ref().unwrap().len() };
             for _ in 0..cnt {
                 sets.push(s.clone());
@@ -362,30 +395,77 @@ impl LazyFcn {
         }
         Ok(if sets.len() == 1 { sets.pop().unwrap() } else { Rc::new(SetV::new(SetK::Cross(sets))) })
     }
+    /// The refusal of TLC's conversion of this function to an enumerated one (FcnLambdaValue.toFcnRcd,
+    /// which an equality or a membership in a set of functions asks for), which counts the domain and
+    /// then enumerates it: Ok when the domain can be both.
+    pub fn refusal(self: &Rc<Self>, ev: &Evaluator) -> R<()> {
+        let d = self.domain(ev)?;
+        d.counted()?;
+        d.elems()?;
+        Ok(())
+    }
     /// The enumerated function, or the lazy function itself when its domain cannot be enumerated.
     pub fn force(self: &Rc<Self>, ev: &Evaluator) -> R<Value> {
+        self.force_as(ev, true)
+    }
+    /// The value of the function where it is named: built, unless TLC passes it on lazily (`kl`).
+    #[inline]
+    pub fn named(self: &Rc<Self>, ev: &Evaluator) -> R<Value> {
+        if self.kl {
+            return Ok(Value::LazyFcn(self.clone()));
+        }
+        self.force(ev)
+    }
+    /// `force`; `sourced`: built by a value with a source (TLC's tuple, set or record, which turns an error
+    /// into "unable to fingerprint"), which a function that is not `kl` always is (its constructor).
+    pub fn force_as(self: &Rc<Self>, ev: &Evaluator, sourced: bool) -> R<Value> {
         if let Some(f) = self.forced.borrow().as_ref() {
             return Ok(f.clone());
         }
         let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
         let d = self.domain(ev)?;
-        if !d.enumerable() {
+        if !d.enumerable() || d.long_pass() {
             return Ok(Value::LazyFcn(self.clone())); // stays lazy: only application and EXCEPT are possible
         }
+        d.counted()?;
         let dom = d.elems()?;
         let mut vals = Vec::with_capacity(dom.len());
-        for x in dom {
-            let v = self.apply(ev, x, false)?;
-            vals.push(match &v {
-                Value::LazyFcn(f) => f.force(ev)?,
-                _ => v,
-            });
+        let mark = !self.is_rec() && (sourced || !self.kl);
+        // (TLC builds a function in the mode it was made in: keep-lazy for one made so)
+        let k0 = ev.kl.get();
+        if self.kl {
+            ev.kl.set(2);
         }
+        for x in dom {
+            let v = self.apply(ev, x, false).and_then(|v| match &v {
+                Value::LazyFcn(f) => f.force(ev),
+                _ => Ok(v),
+            });
+            // (TLC's error of a function value, as in `eval_fn_def`; a recursive function is not one)
+            let v = if mark { v.map_err(in_fcn) } else { v };
+            if v.is_err() {
+                ev.kl.set(k0);
+            }
+            vals.push(v?);
+        }
+        ev.kl.set(k0);
         let f = make_fcn(dom, vals);
-        if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 {
+        if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 && ev.kl.get() == 0 {
             *self.forced.borrow_mut() = Some(f.clone());
         }
         Ok(f)
+    }
+}
+
+/// Does `v` hold a function TLC has not built (`LazyFcn::kl`)?
+pub fn has_kl(v: &Value) -> bool {
+    match v {
+        Value::LazyFcn(f) => f.kl,
+        Value::Tuple(t) => t.e.iter().any(has_kl),
+        Value::Record(r) => r.vals.iter().any(has_kl),
+        Value::Fcn(f) => f.vals.iter().any(has_kl) || f.dom.iter().any(has_kl),
+        Value::Set(s) => matches!(&s.k, SetK::Enum(es) if es.iter().any(has_kl)),
+        _ => false,
     }
 }
 
@@ -394,31 +474,41 @@ pub fn set_stack_limit(bytes: usize) {
     STACK_BASE.with(|c| c.set(&x as *const u8 as usize));
     STACK_LIMIT.with(|c| c.set(bytes));
 }
+// anabasis: a deadline or a limit of states stops the run from inside (`Host::cancelled`)
+const CANCEL_EVERY: u32 = 4096;
 thread_local! {
-    // anabasis: whether this thread's host can cancel (`Host::has_cancel`); false for `anabasis tla`
-    static CANCEL_ENABLED: Cell<bool> = const { Cell::new(false) };
-    // anabasis: calls of `check_stack` since the host was last asked whether to stop
-    static CANCEL_TICK: Cell<u32> = const { Cell::new(0) };
+    /// How many more `cancel_point`s pass before the host is asked; 0: this thread's host never stops
+    /// a run (`Host::has_cancel`).
+    static CANCEL_LEFT: Cell<u32> = const { Cell::new(0) };
 }
-#[inline]
 pub(crate) fn set_cancel_enabled(on: bool) {
-    CANCEL_ENABLED.with(|c| c.set(on));
+    CANCEL_LEFT.with(|c| c.set(if on { CANCEL_EVERY } else { 0 }));
 }
 #[inline]
 pub(crate) fn cancel_enabled() -> bool {
-    CANCEL_ENABLED.with(|c| c.get())
+    CANCEL_LEFT.with(|c| c.get()) != 0
+}
+/// Called wherever an evaluation can go on for long: asks the host now and then whether to stop, and
+/// fails with `host::CANCELLED` from then on if so.
+#[inline]
+pub(crate) fn cancel_point() -> R<()> {
+    let left = CANCEL_LEFT.with(|c| c.get());
+    if left > 1 {
+        CANCEL_LEFT.with(|c| c.set(left - 1));
+        return Ok(());
+    }
+    if left == 0 {
+        return Ok(());
+    }
+    ask_cancelled()
 }
 #[cold]
 #[inline(never)]
-fn check_cancelled_slow() -> R<()> {
-    let tick = CANCEL_TICK.with(|t| {
-        let n = t.get().wrapping_add(1);
-        t.set(n);
-        n
-    });
-    if tick & 4095 == 0 && EV.with(|e| e.get()).is_some_and(|ev| ev.host.borrow().cancelled()) {
+fn ask_cancelled() -> R<()> {
+    if EV.with(|e| e.get()).is_some_and(|ev| ev.host.borrow().cancelled()) {
         return err("cancelled", crate::host::CANCELLED.into());
     }
+    CANCEL_LEFT.with(|c| c.set(CANCEL_EVERY));
     Ok(())
 }
 #[cold]
@@ -428,10 +518,8 @@ fn stack_overflow_err() -> R<()> {
 }
 #[inline]
 pub fn check_stack() -> R<()> {
-    // anabasis: every 4096 evaluations, `Host::cancelled` (a deadline) stops the run with an error
-    if CANCEL_ENABLED.with(|c| c.get()) {
-        check_cancelled_slow()?;
-    }
+    // anabasis: a deadline stops the run with an error
+    cancel_point()?;
     let x = 0u8;
     let here = &x as *const u8 as usize;
     let used = STACK_BASE.with(|c| c.get()).wrapping_sub(here);
@@ -497,13 +585,149 @@ fn captures_ctx(v: &Value) -> bool {
     }
 }
 
+/// Does `v` hold, at any depth, something that is evaluated later (a lazy filter, a function that is
+/// not built, an operator)? What that will read is not counted when `v` is made, and its result stays
+/// in `v`: one made from `T == TLCGet(1)` answers in every state with the register of the first.
+fn delayed(v: &Value) -> bool {
+    fn set(s: &SetV) -> bool {
+        match &s.k {
+            SetK::Filter(_) => true,
+            SetK::Enum(es) | SetK::Raw(es) => es.iter().any(delayed),
+            SetK::Cup(a, b) | SetK::Cap(a, b) | SetK::Diff(a, b) | SetK::FcnSet(a, b) => set(a) || set(b),
+            SetK::Subset(a) | SetK::Seq(a) | SetK::KSubset(_, a) => set(a),
+            SetK::RecSet(_, ss) | SetK::Cross(ss) | SetK::Union(ss) => ss.iter().any(|x| set(x)),
+            SetK::Interval(..) | SetK::Inf(_) | SetK::Any => false,
+        }
+    }
+    match v {
+        Value::Closure(_) | Value::LazyFcn(_) | Value::DefRef(_) | Value::Thunk(_) => true,
+        Value::Set(s) => set(s),
+        Value::Tuple(t) => t.e.iter().any(delayed),
+        Value::Record(r) => r.vals.iter().any(delayed),
+        Value::Fcn(f) => f.dom.iter().any(delayed) || f.vals.iter().any(delayed),
+        Value::Undef | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+    }
+}
+
 /// Action composition (\cdot) is off by default, as in TLC; `-cdot` or the Java property
 /// `-Dtlc2.tool.impl.Tool.cdot=true` (Java shim) switches it on.
 pub static CDOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The number of workers of the run, as TLCGet("config").worker reports it.
-pub static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+// anabasis: the number of workers (`WORKERS` upstream) is per check: `intern::workers`
 pub fn cdot_enabled() -> bool {
     CDOT.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// The primes TLC draws the strides of its random orders from (RandomGenerator.primes): the 1341
+/// primes from 1277011 to 1295953.
+fn gen_primes() -> &'static [u32] {
+    static PRIMES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    PRIMES.get_or_init(|| (1277011u32..=1295953).filter(|&p| (2..).take_while(|d| d * d <= p).all(|d| p % d != 0)).collect())
+}
+
+/// `-generate`: TLC's random order of the indices `0..n` of a set (EnumerableValue.SubsetEnumerator),
+/// a linear congruential generator of full period `m >= n` whose values from `n` on are skipped. The
+/// order is not a uniformly random one, and statistics over generated behaviours depend on which it
+/// is, so it is TLC's: `m` is the smallest number from max(n, 9) on that is neither a multiple of 4 nor
+/// square-free, the multiplier is the product of its prime factors plus 1, the increment a random prime.
+struct GenOrder {
+    n: u64,
+    m: u64,
+    a: u64,
+    c: u64,
+    x: u64,
+}
+impl GenOrder {
+    /// The modulus and the multiplier for `n` indices.
+    fn modulus(n: usize) -> (u64, u64) {
+        let mut m = n.max(9) as u64;
+        loop {
+            let (mut rest, mut rad, mut square_free) = (m, 1u64, true);
+            let mut d = 2;
+            while d * d <= rest {
+                if rest % d == 0 {
+                    rad *= d;
+                    rest /= d;
+                    while rest % d == 0 {
+                        rest /= d;
+                        square_free = false;
+                    }
+                }
+                d += 1;
+            }
+            if m % 4 != 0 && !square_free {
+                return (m, rad * rest + 1);
+            }
+            m += 1;
+        }
+    }
+    fn new(ev: &Evaluator, n: usize) -> GenOrder {
+        // (for a large set the search above costs more than the step that draws from it, and the
+        // same sets come back at every step: TLC keeps them too, SubsetEnumerator.MULTIPLIERS)
+        let (m, a) = match n < 1 << 12 {
+            true => GenOrder::modulus(n),
+            false => GEN_MODULUS.with(|t| {
+                let mut t = t.borrow_mut();
+                // (a size that depends on the state can take many values: the table starts again)
+                if t.len() >= 1 << 10 && !t.contains_key(&n) {
+                    t.clear();
+                }
+                *t.entry(n).or_insert_with(|| GenOrder::modulus(n))
+            }),
+        };
+        let x = ev.gen_below(n.max(1)) as u64;
+        GenOrder { n: n as u64, m, a, c: ev.gen_prime() as u64, x }
+    }
+    /// The next index; after `n` of them the order starts again.
+    fn next(&mut self) -> usize {
+        loop {
+            self.x = ((self.a as u128 * self.x as u128 + self.c as u128) % self.m as u128) as u64;
+            if self.x < self.n {
+                return self.x as usize;
+            }
+        }
+    }
+}
+/// `-generate`: the elements of a set by their index, for a `GenOrder` over them. A set that gives
+/// an element by its position is not built to take one element of it (`SetV::by_index`: an interval,
+/// a set of functions or of records, a product, a set of subsets). Of the others, subsets that are
+/// made one at a time are all made here.
+enum GenElems<'a> {
+    At(ByIndex<'a>),
+    Made(Vec<Value>),
+}
+impl<'a> GenElems<'a> {
+    fn of(s: &'a SetV) -> R<GenElems<'a>> {
+        // TLC counts the elements first (Enumerable.elements with Ordering.RANDOMIZED), and a set
+        // of 2^31 elements or more ends the run there
+        if s.enumerable() {
+            s.counted()?;
+        }
+        if let Some(ix) = s.by_index() {
+            return Ok(GenElems::At(ix));
+        }
+        Ok(match s.walk()? {
+            Elems::Kept(es) => GenElems::At(ByIndex::Kept(es)),
+            walked => {
+                let mut v = vec![];
+                walked.until(&mut |x| {
+                    v.push(x.clone());
+                    Ok(false)
+                })?;
+                GenElems::Made(v)
+            }
+        })
+    }
+    fn len(&self) -> usize {
+        match self {
+            GenElems::At(ix) => ix.len(),
+            GenElems::Made(es) => es.len(),
+        }
+    }
+    fn get(&self, i: usize) -> Value {
+        match self {
+            GenElems::At(ix) => ix.get(i),
+            GenElems::Made(es) => es[i].clone(),
+        }
+    }
 }
 const NO_CDOT: &str = "The current version of TLC does not support action composition.  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property.";
 
@@ -513,9 +737,28 @@ pub fn ev() -> &'static Evaluator {
 // anabasis: clear the thread-local evaluator before the per-run arena frees it
 pub(crate) fn clear_ev() {
     EV.with(|e| e.set(None));
-    CANCEL_ENABLED.with(|c| c.set(false));
+    set_cancel_enabled(false);
 }
 
+/// What a name stands for in `Evaluator::sany`: a level, the level of what an instance substitutes for a
+/// declaration, or a LET operator with the names around its definition
+#[derive(Clone)]
+enum SanyB {
+    Lv(i8),
+    Decl(i8),
+    Op(&'static DefNode, Rc<Vec<(Name, SanyB)>>),
+}
+type SanyMemo = HashMap<(usize, Vec<i8>), i8>;
+fn sany_memo(memo: &mut SanyMemo, at: usize, key: &[i8], f: impl FnOnce(&mut SanyMemo) -> i8) -> i8 {
+    let key = (at, key.to_vec());
+    if let Some(v) = memo.get(&key) {
+        return *v;
+    }
+    memo.insert(key.clone(), 0);
+    let v = f(memo);
+    memo.insert(key, v);
+    v
+}
 enum Looked {
     Val(Value),
     LetLazy(Rc<Ctx>, Rc<Ctx>),
@@ -529,8 +772,7 @@ pub type Expansion = Option<(N, C)>;
 #[derive(Default)]
 pub struct Stats {
     pub level: Cell<i64>,
-    // anabasis: primed TLCGet("level")' in ALIAS reads the next trace state's level (same as
-    // `level` on a final/stuttering state, or `loop_to + 1` on a liveness lasso), matching TLC 1.8.0.
+    /// the level of the next state where that is not one more (set by the checks of temporal formulas)
     pub next_level: Cell<Option<i64>>,
     pub distinct: Cell<i64>,
     pub generated: Cell<i64>,
@@ -539,8 +781,8 @@ pub struct Stats {
     pub check_deadlock: Cell<bool>,
     pub stop_requested: Cell<bool>,
     pub active: Cell<bool>,
-    /// simulation mode: (trace depth, number of traces asked for or -1, seed, aril)
-    pub sim: Cell<Option<(i64, i64, i64, i64)>>,
+    /// simulation mode: (trace depth, number of traces asked for or -1, seed, aril, `-generate`)
+    pub sim: Cell<Option<(i64, i64, i64, i64, bool)>>,
     /// simulation mode: number of the behaviour being generated
     pub traces: Cell<i64>,
 }
@@ -551,18 +793,58 @@ pub enum RegKey {
     Str(StrId),
 }
 
+/// What `Trace` reads: the states the search has found, by their number, each with the number of the
+/// state it was first reached from (u32::MAX: an initial state). Kept only for a model that uses
+/// `Trace` (`Checker::tlog`).
+#[derive(Default)]
+pub struct TraceLog {
+    steps: RefCell<Vec<(u32, StateRef)>>,
+}
+impl TraceLog {
+    pub fn push(&self, parent: u32, s: &StateRef) {
+        self.steps.borrow_mut().push((parent, s.clone()));
+    }
+    pub fn len(&self) -> usize {
+        self.steps.borrow().len()
+    }
+}
+
+/// Which behaviour leads to the state the evaluator is in, for `Trace`.
+#[derive(Default)]
+pub enum TraceAt {
+    /// nothing says (simulation, trace conformance): `Trace` is an error
+    #[default]
+    Unknown,
+    /// an initial state: the behaviour is that state
+    Init,
+    /// The search is at state `id` of `log`, which is the state `here`. In any other state the evaluator
+    /// is in a successor of it (under a prime, in a constraint or an invariant on a state just found):
+    /// the behaviour is the one to `here`, then that state.
+    At { log: Rc<TraceLog>, id: u32, here: StateRef },
+    /// an ALIAS on a state of a counterexample: the records of the counterexample's states, and how
+    /// many of them, from the first, are the behaviour
+    Upto(Rc<Vec<Value>>, usize),
+}
+
 pub struct Evaluator {
     pub nvars: Cell<usize>,
     pub var_names: RefCell<Vec<Name>>,
     pub cur: RefCell<StateRef>,         // current state (unprimed variables)
     pub nxt: RefCell<Option<StateRef>>, // next state (primed variables); may be partial during enumeration
     pub init_mode: Cell<bool>,          // enumerating initial states: `cur` is partial and mutable
+    /// initial states: how often a conjunct did not hold in a state with every variable assigned
+    /// (TLC's coverage report counts these; `Checker::each_init` reads it)
+    pub init_unsat: Cell<u64>,
     pub prime_depth: Cell<u32>,
     pub st_touch: Cell<u64>,
     /// A pair of complete states that stays as it is while a predicate on the step is evaluated (see
     /// `with_pair`): (id of `cur`, address of `nxt`, a number unique to this evaluation; 0 when none).
     pair: Cell<(u64, usize, u64)>,
     pair_seq: Cell<u64>,
+    /// a number for each run of a compiled plan, in which its state does not change (`compile::FnMemo`);
+    /// `plan_seq` the last one given. (Only in plans that have one: `Plans::fn_memo`.)
+    pub plan_run: Cell<u64>,
+    plan_seq: Cell<u64>,
     /// lazy filtered sets made so far whose predicate reads the state (see `settle`)
     pub lazy_made: Cell<u64>,
     /// the argument of the last `TLCDefer` evaluated, not yet run (simulate.rs)
@@ -576,13 +858,34 @@ pub struct Evaluator {
     pub stats: Stats,
     pub registers: RefCell<HashMap<RegKey, Value>>,
     pub tlc_cache: RefCell<HashMap<(usize, String), Value>>,
+    /// TLCCache: by occurrence, the level SANY gives the expression and whether it may have an effect
+    pub tlc_cache_kind: RefCell<HashMap<usize, (i8, bool)>>,
+    /// the sets of `x \in S` in the initial predicate that are the same wherever they are met
+    /// (`init_set`), by occurrence; None for one that is not
+    pub init_sets: RefCell<HashMap<usize, Option<Rc<SetV>>>>,
+    /// the conjuncts (by address, `stepmemo::conjuncts` in no context) of the parts of the initial
+    /// predicate found to hold in the state being enumerated, once every variable had a value
+    /// (`InitEnum::walk`): what the invariants of that initial state need not evaluate again
+    pub init_held: RefCell<Vec<usize>>,
     pub host: RefCell<crate::host::HostRef>,
     /// while set, `eval` records the chain of expressions being evaluated (for TLC's message 2103)
     pub tracing: Cell<bool>,
     pub trace_stack: RefCell<Vec<N>>,
     /// lazily built records for TLCGet("spec")
     pub spec_info: RefCell<Option<Box<dyn Fn() -> R<Value>>>>,
+    /// what `Trace` is where the evaluator is now; whoever evaluates on a state of a behaviour sets it
+    pub trace_at: RefCell<TraceAt>,
+    /// a POSTCONDITION after a violation: the value of `CounterExample` (None: the empty graph)
+    pub counterexample: RefCell<Option<Value>>,
     pub rng: Cell<u64>,
+    /// `-generate` (simulate.rs): the choices of an action are tried in a random order, and the enumeration
+    /// of its successors ends at the first one `gen_found` is set for (TLC: `nss.hasStates()`).
+    pub gen: Cell<bool>,
+    pub gen_found: Cell<bool>,
+    /// TLC's keep-lazy evaluation, only while `Checker::kl_own` evaluates a step once more: 0 off, 1 on,
+    /// 2 on and inside the function of an application (`fn_app_kl`), where a function constructor is
+    /// not built (`LazyFcn::kl`).
+    pub kl: Cell<u8>,
     pub(crate) at: Name,
     lambda: Name,
     enabled_mark: Name,
@@ -615,10 +918,13 @@ impl Evaluator {
             cur: RefCell::new(StateData::blank(0)),
             nxt: RefCell::new(None),
             init_mode: Cell::new(false),
+            init_unsat: Cell::new(0),
             prime_depth: Cell::new(0),
             st_touch: Cell::new(0),
             pair: Cell::new((0, 0, 0)),
             pair_seq: Cell::new(0),
+            plan_run: Cell::new(0),
+            plan_seq: Cell::new(0),
             lazy_made: Cell::new(0),
             deferred: RefCell::new(None),
             pr_touch: Cell::new(0),
@@ -630,11 +936,19 @@ impl Evaluator {
             stats: Stats::default(),
             registers: RefCell::new(HashMap::new()),
             tlc_cache: RefCell::new(HashMap::new()),
+            tlc_cache_kind: RefCell::new(HashMap::new()),
+            init_sets: RefCell::new(HashMap::new()),
+            init_held: RefCell::new(vec![]),
             host: RefCell::new(Rc::new(crate::host::NullHost)),
             tracing: Cell::new(false),
             trace_stack: RefCell::new(Vec::new()),
             spec_info: RefCell::new(None),
+            trace_at: RefCell::new(TraceAt::Unknown),
+            counterexample: RefCell::new(None),
             rng: Cell::new(0x9E3779B97F4A7C15),
+            gen: Cell::new(false),
+            gen_found: Cell::new(false),
+            kl: Cell::new(0),
             at: name("@"),
             lambda: name("LAMBDA"),
             enabled_mark: name("\u{0}enabled"),
@@ -647,7 +961,13 @@ impl Evaluator {
         self.tracing.set(on);
     }
     pub fn fail<T>(&self, msg: String, n: N) -> R<T> {
-        Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "eval" })))
+        Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "eval", in_fcn: false })))
+    }
+    /// Where an expression is, as the last line of the message of an error TLC's evaluator raises on it
+    /// (Tool.java: `Assert.fail(... + "\n" + expr, ...)`). It is part of the message: AssertError
+    /// compares it. The error of a module's operator has no such line.
+    fn place(&self, n: N) -> String {
+        crate::model::loc_str(&n.loc, &n.module_str().unwrap_or_default())
     }
     fn at_node<T>(&self, r: R<T>, n: N) -> R<T> {
         match r {
@@ -664,9 +984,88 @@ impl Evaluator {
         }
     }
 
+    /// Ready to evaluate from the top in a complete state: not enumerating initial states, under no
+    /// prime, in no call, nothing assigned yet.
+    #[inline]
+    pub fn reset_top(&self) {
+        self.init_mode.set(false);
+        self.prime_depth.set(0);
+        self.call_depth.set(0);
+        self.n_assigned.set(0);
+    }
+
     pub fn set_state(&self, cur: &StateRef, nxt: Option<&StateRef>) {
-        *self.cur.borrow_mut() = cur.clone();
-        *self.nxt.borrow_mut() = nxt.cloned();
+        // (the actions of a state are run one after the other on the same two buffers)
+        let mut c = self.cur.borrow_mut();
+        if !Rc::ptr_eq(&c, cur) {
+            *c = cur.clone();
+        }
+        let mut x = self.nxt.borrow_mut();
+        match (&*x, nxt) {
+            (Some(a), Some(b)) if Rc::ptr_eq(a, b) => {}
+            (None, None) => {}
+            _ => *x = nxt.cloned(),
+        }
+    }
+
+    /// A state as the record of its variables (TLC's RecordValue of a state).
+    pub fn state_record(&self, s: &StateRef) -> Value {
+        let names: Vec<StrId> = self.var_names.borrow().iter().map(|v| str_id(&name_str(*v))).collect();
+        if names.is_empty() {
+            return empty_tuple();
+        }
+        make_record(&names, s.snapshot(names.len()))
+    }
+
+    /// TLCExt!Trace (TLCExt.getTrace): the behaviour from an initial state to the state the evaluator
+    /// is in, as a sequence of records. During the search that is the behaviour by which the state
+    /// being expanded was first reached, followed by the state the evaluator is in when that is another
+    /// one (see `TraceAt`).
+    pub fn trace(&self) -> R<Value> {
+        let at = self.trace_at.borrow();
+        if let TraceAt::Upto(recs, n) = &*at {
+            return Ok(Value::Tuple(TupleV::rc(recs[..*n].to_vec())));
+        }
+        let cur = self.cur.borrow().clone();
+        let nv = self.nvars.get();
+        if !cur.all_defined(nv) {
+            // (TLC sorts the names as text)
+            let mut missing: Vec<String> = self.var_names.borrow().iter().enumerate().filter(|(i, _)| cur.is_undef(*i)).map(|(_, v)| v.to_string()).collect();
+            missing.sort();
+            return eval_err(format!(
+                "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.TupleValue tlc2.module.TLCExt.getTrace(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel) throws java.io.IOException,\nbut it produced the following error:\nIn evaluating TLCExt!Trace, the state is not completely specified yet (variable{} {} undefined).",
+                if missing.len() > 1 { "s" } else { "" },
+                missing.join(", ")
+            ));
+        }
+        let unknown = || eval_err("Trace is not available in this context.".into());
+        let mut out: Vec<Value> = vec![];
+        match &*at {
+            TraceAt::Init => {}
+            TraceAt::At { log, id, here } => {
+                let steps = log.steps.borrow();
+                let mut i = *id;
+                loop {
+                    let (parent, s) = match steps.get(i as usize) {
+                        Some(x) => x,
+                        None => return unknown(),
+                    };
+                    out.push(self.state_record(s));
+                    if *parent == u32::MAX {
+                        break;
+                    }
+                    i = *parent;
+                }
+                out.reverse();
+                // (under a prime the state is a successor also when a step leads back to the same state)
+                if Rc::ptr_eq(&cur, here) && self.prime_depth.get() == 0 {
+                    return Ok(Value::Tuple(TupleV::rc(out)));
+                }
+            }
+            _ => return unknown(),
+        }
+        out.push(self.state_record(&cur));
+        Ok(Value::Tuple(TupleV::rc(out)))
     }
     #[inline]
     fn cur_id(&self) -> u64 {
@@ -769,7 +1168,131 @@ impl Evaluator {
             l
         }
     }
+    /// The level SANY gives `n` in the module it is written in, which is what TLCCache is scoped by
+    /// (TLC_NOTES 15): an operator's parameter and a constant are constant whatever they stand for, and
+    /// an operator applied has the level its definition has with its parameters at the levels of the
+    /// arguments, so an argument the definition does not use, or uses only where SANY does not count it
+    /// (`a * b == TRUE` in TLC's Naturals), does not count. `ctx` is where `n` is evaluated: its LET
+    /// definitions are looked up there.
+    pub fn sany_level(&self, n: N, ctx: &C) -> i8 {
+        self.sany(n, &mut Vec::new(), Some(ctx), &mut HashMap::new())
+    }
+    /// `env`: what names stand for inside a definition being looked into; `top`: the context the names
+    /// that are not in `env` are bound in (None inside a definition of a module); `memo`: definitions by
+    /// the levels of their arguments, also while they are being looked into (a recursive one meets itself).
+    fn sany(&self, n: N, env: &mut Vec<(Name, SanyB)>, top: Option<&C>, memo: &mut SanyMemo) -> i8 {
+        let mut l = 0;
+        match &n.e {
+            E::App { name, args, r, .. } => {
+                let al: Vec<i8> = args.iter().map(|a| self.sany(a, env, top, memo)).collect();
+                let all = al.iter().copied().max().unwrap_or(0);
+                return match r.get() {
+                    Res::Local => match env.iter().rev().find(|(x, b)| x == name && !matches!(b, SanyB::Decl(_))) {
+                        Some((_, SanyB::Lv(v))) => all.max(*v),
+                        Some((_, SanyB::Op(d, e))) => {
+                            let (d, mut e) = (*d, (**e).clone());
+                            e.extend(d.params.iter().zip(&al).map(|(p, v)| (p.name, SanyB::Lv(*v))));
+                            sany_memo(memo, d as *const DefNode as usize, &al, |memo| self.sany(&d.body, &mut e, top, memo))
+                        }
+                        _ => match top.and_then(|c| self.lookup(c, *name).ok()) {
+                            Some(Looked::LetLazy(node, head)) => match &node.val {
+                                Bind::LetLazy { body, .. } => sany_memo(memo, Rc::as_ptr(&node) as usize, &[], |memo| self.sany(body, &mut Vec::new(), Some(&Some(head)), memo)),
+                                _ => 0,
+                            },
+                            Some(Looked::LetOp(d, head)) => {
+                                let mut e: Vec<(Name, SanyB)> = d.params.iter().zip(&al).map(|(p, v)| (p.name, SanyB::Lv(*v))).collect();
+                                sany_memo(memo, d as *const DefNode as usize, &al, |memo| self.sany(&d.body, &mut e, Some(&Some(head)), memo))
+                            }
+                            Some(Looked::LetInst(..)) => crate::modules::level_of(n),
+                            // a parameter, or a name bound inside the expression
+                            _ => all,
+                        },
+                    },
+                    Res::Decl(d) => all.max(match env.iter().rev().find(|(x, b)| *x == d.name && matches!(b, SanyB::Decl(_))) {
+                        Some((_, SanyB::Decl(v))) => *v,
+                        _ => d.is_var as i8,
+                    }),
+                    Res::Def(d) => {
+                        let decls: Vec<(Name, SanyB)> = env.iter().filter(|(_, b)| matches!(b, SanyB::Decl(_))).cloned().collect();
+                        self.sany_def(d, &al, decls, memo)
+                    }
+                    Res::None => all,
+                };
+            }
+            E::Op(k, _) => match k {
+                K::Prime | K::Unchanged | K::BoxAct | K::AngleAct | K::Cdot => return 2,
+                K::Enabled => return 1,
+                K::Always | K::Eventually | K::LeadsTo | K::Guarantee | K::Wf | K::Sf => return 3,
+                _ => {}
+            },
+            E::TQuant { .. } => return 3,
+            E::Let { defs, body } => {
+                let k = env.len();
+                for d in defs.iter() {
+                    if let LetDef::Def(d) = d {
+                        let b = if d.params.is_empty() { SanyB::Lv(self.sany(&d.body, env, top, memo)) } else { SanyB::Op(d, Rc::new(env.clone())) };
+                        env.push((d.name, b));
+                    }
+                }
+                l = self.sany(body, env, top, memo);
+                env.truncate(k);
+                return l;
+            }
+            _ => {}
+        }
+        // the names bound here are constant, and are not found in `env` or `top`
+        crate::modules::for_children(n, &mut |c| l = l.max(self.sany(c, env, top, memo)));
+        l
+    }
+    /// `sany` of `d` applied to arguments of levels `al`, inside an instance whose declarations stand
+    /// for expressions of the levels in `decls`.
+    fn sany_def(&self, d: &'static Def, al: &[i8], decls: Vec<(Name, SanyB)>, memo: &mut SanyMemo) -> i8 {
+        if let Some(inst) = &d.inst {
+            // the substitutions are written where the instance is, with its parameters
+            let np = inst.nparams.min(al.len());
+            let mut e = decls;
+            e.extend(d.params[..np].iter().zip(al).map(|(p, v)| (p.name, SanyB::Lv(*v))));
+            let inner: Vec<(Name, SanyB)> = inst.substs.iter().map(|s| (s.name, SanyB::Decl(self.sany(s.e, &mut e, None, memo)))).collect();
+            return self.sany_def(inst.orig, &al[np..], inner, memo);
+        }
+        let Some(body) = d.body.get() else {
+            // TLC's standard modules, whose definitions SANY reads from the stubs in
+            // tla2sany/StandardModules: the arguments those do not use
+            let skip: &[usize] = match (name_str(d.module).as_ref(), name_str(d.name).as_ref()) {
+                ("Naturals", "*") => &[0, 1],
+                ("TLC", "Print") => &[0],
+                ("TLC", "Assert") | ("TLCExt", "AssertError" | "TLCCache") => &[1],
+                ("TLC", "PrintT" | "TLCGet" | "TLCSet") => &[0, 1],
+                ("TLCExt", "TLCGetOrDefault" | "TLCGetAndSet" | "ToTrace" | "TLCDefer" | "TLCFP" | "TLCEvalDefinition") => &[0, 1, 2, 3],
+                ("Randomization", "RandomSetOfSubsets" | "TestRandomSetOfSubsets") => &[1],
+                _ => &[],
+            };
+            return al.iter().enumerate().filter(|(i, _)| !skip.contains(i)).map(|(_, v)| *v).max().unwrap_or(0);
+        };
+        let mut key = al.to_vec();
+        for (x, b) in &decls {
+            if let SanyB::Decl(v) = b {
+                key.extend(x.0.to_le_bytes().map(|b| b as i8));
+                key.push(*v);
+            }
+        }
+        let mut e = decls;
+        e.extend(d.params.iter().zip(al).map(|(p, v)| (p.name, SanyB::Lv(*v))));
+        sany_memo(memo, d as *const Def as usize, &key, |memo| self.sany(body, &mut e, None, memo))
+    }
     /// The binding of a local name as a value (LET definitions become thunks / closures).
+    /// The LET definition that a local name stands for, if it is one.
+    pub fn let_def(&self, ctx: &C, name: Name) -> Option<&'static DefNode> {
+        match self.lookup(ctx, name).ok()? {
+            Looked::LetOp(d, _) => Some(d),
+            Looked::LetLazy(node, _) => match &node.val {
+                Bind::LetLazy { d, .. } => Some(*d),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn lookup_value(&self, ctx: &C, name: Name, n: Option<N>) -> R<Value> {
         Ok(match self.lookup(ctx, name)? {
             Looked::Val(v) => v,
@@ -853,20 +1376,25 @@ impl Evaluator {
                     self.pr_touch.set(self.pr_touch.get() + 1);
                     return Ok(v.borrow().clone());
                 }
-            } else if s == self.cur_id() && !self.init_mode.get() && self.prime_depth.get() == 0 {
+            } else if s == self.cur_id() && self.prime_depth.get() == 0 {
                 self.st_touch.set(self.st_touch.get() + 1);
                 return Ok(v.borrow().clone());
             }
         }
-        let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
+        let (s0, p0, id) = (self.st_touch.get(), self.pr_touch.get(), self.cur_id());
+        // (while the initial states are enumerated, TLC evaluates such a value at every use: one with an
+        // effect, as `PrintT` or `TLCSet`, or that reads a register or makes a random choice, is not kept)
+        let fx = if self.init_mode.get() { effects() } else { 0 };
         let val = if lazy { self.eval_lazy(e, ctx)? } else { self.eval(e, ctx)? };
         if self.pr_touch.get() == p0 {
             if self.st_touch.get() == s0 {
                 *v.borrow_mut() = val.clone();
                 st.set(ANY);
-            } else if !self.init_mode.get() && self.prime_depth.get() == 0 {
+            } else if self.prime_depth.get() == 0 && self.cur_id() == id && (!self.init_mode.get() || effects() == fx) {
+                // (the state may be one being built, changed in place, as while the initial states are
+                // enumerated: every change gives it a new id, so the value is kept until the next one)
                 *v.borrow_mut() = val.clone();
-                st.set(self.cur_id());
+                st.set(id);
             }
         } else {
             let m = self.pair_mark();
@@ -890,13 +1418,14 @@ impl Evaluator {
                 let val = self.force_cell(body, &Some(head), v, st, lazy)?;
                 // A closed constant (no state, no free local, no side effect) has one value: keep it on the
                 // definition, so that later evaluations of the LET bind it directly.
-                if st.get() == ANY && node.base.is_none() && !node.env && d.cval.borrow().is_none() && crate::modules::let_closed(d) {
+                // (not a value of TLC's keep-lazy evaluation, `kl`, which is made once more only to see an error)
+                if st.get() == ANY && node.base.is_none() && !node.env && d.cval.borrow().is_none() && crate::modules::let_closed(d) && self.kl.get() == 0 {
                     if !captures_ctx(&val) {
                         *d.cval.borrow_mut() = Some(val.clone());
                     } else if let Value::Set(fs) = &val {
                         // a small filtered set: keep its elements rather than the lazy filter (which holds the context)
                         if let SetK::Filter(f) = &fs.k {
-                            if f.s.enumerable() && matches!(f.s.size(), Ok(n) if n <= 1024) {
+                            if f.s.enumerable() && !f.s.long_pass() && matches!(f.s.size(), Ok(n) if n <= 1024) {
                                 if let Ok(e) = fs.elems() {
                                     *d.cval.borrow_mut() = Some(SetV::of(e.to_vec()));
                                 }
@@ -985,7 +1514,7 @@ impl Evaluator {
             Value::Thunk(lz) => {
                 let v = self.force(lz)?;
                 match &v {
-                    Value::LazyFcn(f) => f.force(self),
+                    Value::LazyFcn(f) => f.named(self),
                     _ => Ok(v),
                 }
             }
@@ -993,9 +1522,10 @@ impl Evaluator {
         }
     }
 
-    fn build_env(&self, def: &'static Def, thunks: &[Value], caller_base: &C) -> C {
+    pub(crate) fn build_env(&self, def: &'static Def, thunks: &[Value], caller_base: &C) -> C {
         let inst = def.inst.as_ref().unwrap();
-        if inst.nparams == 0 && caller_base.is_none() {
+        // (`kl` keeps what it forces out of the substitutions kept here)
+        if inst.nparams == 0 && caller_base.is_none() && self.kl.get() == 0 {
             if let Some(c) = inst.env_cache.borrow().as_ref() {
                 return c.clone();
             }
@@ -1010,7 +1540,7 @@ impl Evaluator {
             let v = self.mk_arg(s.e, &pc).unwrap_or_else(|_| Lazy::new(s.e, pc.clone()));
             head = Some(Rc::new(Ctx { name: s.name, val: Bind::Val(v), next: head, base: None, env: true, let_head: false }));
         }
-        if inst.nparams == 0 && caller_base.is_none() {
+        if inst.nparams == 0 && caller_base.is_none() && self.kl.get() == 0 {
             *inst.env_cache.borrow_mut() = Some(head.clone());
         }
         head
@@ -1199,9 +1729,30 @@ impl Evaluator {
         }
     }
 
+    /// The body of operator `def` (of a module, outside any instance) with its parameters bound to
+    /// `args` as they are (values, thunks of the arguments, operators), as `apply_def` evaluates it.
+    /// A native override gives an input it does not handle to the definition through this.
+    pub(crate) fn apply_body(&self, def: &'static Def, args: &[Value]) -> R<Value> {
+        let mut c: C = None;
+        for (p, a) in def.params.iter().zip(args) {
+            c = cons(p.name, a.clone(), &c);
+        }
+        let cd = self.call_depth.get() + 1;
+        self.call_depth.set(cd);
+        let r = check_stack().and_then(|_| self.eval(def.body.get().unwrap(), &c));
+        self.call_depth.set(cd - 1);
+        r
+    }
+
     fn apply_def(&self, def: &'static Def, n: N, args: &'static [Node], ctx: &C) -> R<Value> {
         let def = def.resolved();
         if let Some(bi) = def.builtin.get() {
+            // (an operator computed natively where TLC evaluates its definition is a call, as in
+            // the definition's path below: `community::or_definition`)
+            if bi.lazy && self.call_depth.get() >= 6000 && crate::community::from_definition(def) {
+                let msg = format!("Evaluation of {} exceeded the maximum recursion depth; the definition is probably non-terminating.", def.name);
+                return Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "deep", in_fcn: false })));
+            }
             let na = args.len();
             if bi.arith != 0 && na == 2 {
                 // integer arithmetic and comparison without the argument buffer and the indirect call
@@ -1236,7 +1787,7 @@ impl Evaluator {
             };
             if bi.lazy {
                 for i in 0..na {
-                    slots[i] = self.mk_arg(&args[i], ctx)?;
+                    slots[i] = if bi.raw { Lazy::new(&args[i], ctx.clone()) } else { self.mk_arg(&args[i], ctx)? };
                 }
             } else if bi.ops != 0 {
                 for i in 0..na {
@@ -1258,10 +1809,14 @@ impl Evaluator {
                 }
                 check_stack()?;
                 let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
+                // (the strings a constant definition makes have their place in TLC's order: `intern::arm_late`)
+                let _in_const = (late_waits() && crate::modules::def_level(def) == 0).then(InConst::enter);
                 let v = self.eval(body, &None)?;
-                // (only a definition of constant level is a constant, as in TLC: reads that a delayed
+                // (only a definition TLC takes for a constant is one, `def_constant`: reads that a delayed
                 // value will make later are not counted yet)
-                if self.st_touch.get() == s0 && self.pr_touch.get() == p0 && crate::modules::def_level(def) == 0 {
+                // (nor what a worker evaluates while the state goes back to the sequential search: it may hold
+                // a string id private to the worker, `intern::slow_id`)
+                if self.st_touch.get() == s0 && self.pr_touch.get() == p0 && crate::modules::def_constant(def) && self.kl.get() == 0 && !impure_pending() {
                     *def.cache.borrow_mut() = Some(v.clone());
                 }
                 return Ok(v);
@@ -1297,16 +1852,19 @@ impl Evaluator {
         };
         let cd = self.call_depth.get() + 1;
         self.call_depth.set(cd);
-        if cd > 6000 {
-            self.call_depth.set(0);
-            return self.fail(format!("Evaluation of {} exceeded the maximum recursion depth; the definition is probably non-terminating.", def.name), n);
-        }
-        if cd & 63 == 0 {
-            check_stack()?;
-        }
-        let v = self.eval(body, &c)?;
-        self.call_depth.set(self.call_depth.get().wrapping_sub(1));
-        Ok(v)
+        // (the depth is that of the caller again after an error too: AssertError and the like catch
+        // one and go on)
+        let r = if cd > 6000 {
+            // (kind "deep": where TLC's stack overflows, `Checker::failed`)
+            let msg = format!("Evaluation of {} exceeded the maximum recursion depth; the definition is probably non-terminating.", def.name);
+            Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "deep", in_fcn: false })))
+        } else if cd & 63 == 0 {
+            check_stack().and_then(|_| self.eval(body, &c))
+        } else {
+            self.eval(body, &c)
+        };
+        self.call_depth.set(cd - 1);
+        r
     }
 
     #[inline]
@@ -1359,7 +1917,7 @@ impl Evaluator {
                     if c.env || c.base.is_some() {
                         let base = base_of(ctx);
                         if let Some(b) = self.env_lookup(&base, name) {
-                            if self.in_enabled.get() > 0 && self.prime_depth.get() > 0 && d.is_var && matches!(b, Value::Thunk(_)) {
+                            if self.in_enabled.get() > 0 && self.prime_depth.get() > 0 && d.is_var {
                                 let idx = self.as_var(n, ctx)?;
                                 if idx >= 0 {
                                     let v = self.cur.borrow().get(idx as usize);
@@ -1418,6 +1976,63 @@ impl Evaluator {
             v => self.fail(format!("Attempted to evaluate an expression as a boolean, but it was the non-boolean value:\n{}", fmt(&v)), n),
         }
     }
+    /// A new number in `plan_run` while the guard lives, and the one before back after it: a plan run
+    /// inside another one (through the tree-walker), in another state, leaves the outer one's values be.
+    pub fn plan_scope(&self) -> PlanRun<'_> {
+        self.plan_seq.set(self.plan_seq.get() + 1);
+        PlanRun(self, self.plan_run.replace(self.plan_seq.get()))
+    }
+    /// `eval_set` of the set of an `x \in S` that assigns `x` while the initial states are enumerated:
+    /// a set that is the same wherever it is met (`modules::closed`) is evaluated once, so that it is not
+    /// built again for every value of the variables enumerated before it, and the states made from it
+    /// share its elements, which the search then interns once (`hashcons`).
+    /// (Not inside an instance, where a constant stands for what the instance substitutes for it, and
+    /// not a set whose evaluation read a register after all or left something to evaluate later, as
+    /// for `member_set`.)
+    fn init_set(&self, n: N, ctx: &C) -> R<Rc<SetV>> {
+        if !self.init_mode.get() || base_of(ctx).is_some() {
+            return self.eval_set(n, ctx);
+        }
+        let key = n as *const Node as usize;
+        if let Some(c) = self.init_sets.borrow().get(&key) {
+            if let Some(s) = c {
+                return Ok(s.clone());
+            }
+        }
+        let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
+        let s = self.eval_set(n, ctx)?;
+        let mut m = self.init_sets.borrow_mut();
+        if !m.contains_key(&key) {
+            let same = crate::modules::closed(n) && self.st_touch.get() == s0 && self.pr_touch.get() == p0 && !delayed(&Value::Set(s.clone()));
+            m.insert(key, same.then(|| s.clone()));
+        }
+        Ok(s)
+    }
+    /// `eval_set` of the set on the right of `\in`: a closed constant (`modules::closed`) is evaluated
+    /// once and kept on its node, so that a type invariant does not build its sets again in every
+    /// state. Kept only when it is what evaluating again would give: outside an instance (where a
+    /// constant stands for what the instance substitutes for it), when the evaluation read no state
+    /// after all (a definition of constant level may read a register), and not a set with something
+    /// in it that is evaluated later (`delayed`: its reads are still to come) nor one of the
+    /// keep-lazy evaluation. An error is not kept: it is raised again where it is met.
+    pub(crate) fn member_set(&self, n: N, ctx: &C) -> R<Rc<SetV>> {
+        if !crate::modules::closed(n) || base_of(ctx).is_some() {
+            return self.eval_set(n, ctx);
+        }
+        if let Some(s) = n.kept.get() {
+            return Ok(s.clone());
+        }
+        let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
+        let s = self.eval_set(n, ctx)?;
+        if n.closed.get() == 1 {
+            if self.st_touch.get() == s0 && self.pr_touch.get() == p0 && self.kl.get() == 0 && !delayed(&Value::Set(s.clone())) {
+                let _ = n.kept.set(s.clone());
+            } else {
+                n.closed.set(2);
+            }
+        }
+        Ok(s)
+    }
     pub fn eval_set(&self, n: N, ctx: &C) -> R<Rc<SetV>> {
         match self.eval(n, ctx)? {
             Value::Set(s) => Ok(s),
@@ -1430,6 +2045,18 @@ impl Evaluator {
 
     /// Iterate over all bindings of a list of bounds; f returns true to stop. Returns true if stopped.
     pub fn for_bindings(&self, bounds: &'static [Bound], ctx: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        self.bindings(bounds, ctx, false, f)
+    }
+    /// As `for_bindings`, for a caller that keeps nothing per binding: a set too large to keep is not
+    /// built, its elements are made one at a time (`SetV::walk`).
+    fn walk_bindings(&self, bounds: &'static [Bound], ctx: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        self.bindings(bounds, ctx, true, f)
+    }
+    fn bindings(&self, bounds: &'static [Bound], ctx: &C, walk: bool, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        #[inline(always)]
+        fn elems(s: &SetV, walk: bool) -> R<Elems<'_>> {
+            if walk { s.walk() } else { Ok(Elems::Kept(s.elems()?)) }
+        }
         if bounds.len() == 1 {
             let b = &bounds[0];
             let set = match &b.set {
@@ -1441,6 +2068,10 @@ impl Evaluator {
                 if names.len() == 1 {
                     // an integer interval is walked without materializing its elements
                     let nm = names[0];
+                    if !walk {
+                        // (kept by the caller: TLC's error for 2^31 integers or more)
+                        self.at_node(s.counted(), set)?;
+                    }
                     for i in *lo..=*hi {
                         if f(&cons(nm, Value::Int(i), ctx))? {
                             return Ok(true);
@@ -1449,7 +2080,15 @@ impl Evaluator {
                     return Ok(false);
                 }
             }
-            let es = self.elems_at(&s, set)?;
+            let es = match elems(&s, walk) {
+                Ok(Elems::Kept(es)) => es,
+                // (an error, or subsets that are made: one name or one tuple here, several names below)
+                r => match (self.at_node(r, set)?, &b.tuple, &b.names) {
+                    (made, Some(t), _) => return made.until(&mut |x| f(&self.bind_tuple(t, x, ctx)?)),
+                    (made, None, Some(names)) if names.len() == 1 => return made.until(&mut |x| f(&cons(names[0], x.clone(), ctx))),
+                    _ => &[],
+                },
+            };
             if let Some(t) = &b.tuple {
                 for x in es {
                     if f(&self.bind_tuple(t, x, ctx)?)? {
@@ -1476,49 +2115,64 @@ impl Evaluator {
                 None => return eval_err("TLC cannot handle unbounded quantification.".into()),
             };
             let s = self.eval_set(set, ctx)?;
-            self.elems_at(&s, set)?;
+            self.at_node(elems(&s, walk), set)?;
             sets.push(s);
         }
         // TLC varies the FIRST bound variable fastest, so the last one is the outermost loop.
         struct Flat<'a> {
             name: Option<Name>,
             tuple: Option<&'static [Name]>,
-            es: &'a [Value],
+            /// None for a set that is not kept: `set` is walked
+            es: Option<&'a [Value]>,
+            set: &'a SetV,
         }
         let mut flat: Vec<Flat> = vec![];
         for (i, b) in bounds.iter().enumerate() {
-            let es = sets[i].elems()?;
+            let set = &*sets[i];
+            let es = match elems(set, walk)? {
+                Elems::Kept(es) => Some(es),
+                Elems::Made(_) => None,
+            };
             if let Some(t) = &b.tuple {
-                flat.push(Flat { name: None, tuple: Some(t), es });
+                flat.push(Flat { name: None, tuple: Some(t), es, set });
             } else {
                 for nm in b.names.as_ref().unwrap() {
-                    flat.push(Flat { name: Some(*nm), tuple: None, es });
+                    flat.push(Flat { name: Some(*nm), tuple: None, es, set });
                 }
             }
         }
-        let check_cancel = cancel_enabled();
-        fn rec(ev: &Evaluator, flat: &[Flat], i: isize, c: &C, check_cancel: bool, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        fn rec(ev: &Evaluator, flat: &[Flat], i: isize, c: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
             if i < 0 {
                 // anabasis: a product of bounds can bind millions of times (the symmetry group of
-                // several interchangeable sets); `check_stack` lets a deadline stop it
-                if check_cancel {
-                    check_stack()?;
-                }
+                // several interchangeable sets)
+                cancel_point()?;
                 return f(c);
             }
             let b = &flat[i as usize];
-            for v in b.es {
+            let es = match b.es {
+                Some(es) => es,
+                None => {
+                    return b.set.walk()?.until(&mut |v| {
+                        let c2 = match b.tuple {
+                            Some(t) => ev.bind_tuple(t, v, c)?,
+                            None => cons(b.name.unwrap(), v.clone(), c),
+                        };
+                        rec(ev, flat, i - 1, &c2, f)
+                    })
+                }
+            };
+            for v in es {
                 let c2 = match b.tuple {
                     Some(t) => ev.bind_tuple(t, v, c)?,
                     None => cons(b.name.unwrap(), v.clone(), c),
                 };
-                if rec(ev, flat, i - 1, &c2, check_cancel, f)? {
+                if rec(ev, flat, i - 1, &c2, f)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        rec(self, &flat, flat.len() as isize - 1, ctx, check_cancel, f)
+        rec(self, &flat, flat.len() as isize - 1, ctx, f)
     }
 
     pub fn bind_let(&self, defs: &'static [LetDef], ctx: &C) -> C {
@@ -1632,7 +2286,7 @@ impl Evaluator {
                                         // a delayed argument: force it here (as eval_app would after a second lookup)
                                         let v = self.force(lz)?;
                                         return match &v {
-                                            Value::LazyFcn(f) => f.force(self),
+                                            Value::LazyFcn(f) => f.named(self),
                                             _ => Ok(v),
                                         };
                                     }
@@ -1665,7 +2319,7 @@ impl Evaluator {
             _ => self.eval_app(n, ctx)?,
         };
         if let Value::LazyFcn(f) = &v {
-            return f.force(self);
+            return f.named(self);
         }
         Ok(v)
     }
@@ -1708,6 +2362,7 @@ impl Evaluator {
                 let (x, y) = (self.eval(&a[0], ctx)?, self.eval(&a[1], ctx)?);
                 let eq = match scalar_cmp(&x, &y) {
                     Some(c) => c == std::cmp::Ordering::Equal,
+                    None if self.kl.get() != 0 => self.eq_kl(x, y)?,
                     None => val_eq(&x, &y)?,
                 };
                 Ok(Value::Bool(eq == (k == K::Eq)))
@@ -1726,17 +2381,8 @@ impl Evaluator {
     #[inline(never)]
     fn eval_slow(&self, n: N, ctx: &C) -> R<Value> {
         match &n.e {
-            E::Num(v) => Ok(Value::Int(*v)),
-            E::Str(s, id) => Ok(Value::Str(self.str_node(s, id))),
-            E::Bool(b) => Ok(Value::Bool(*b)),
-            E::App { .. } => {
-                let v = self.eval_app(n, ctx)?;
-                if let Value::LazyFcn(f) = &v {
-                    return f.force(self);
-                }
-                Ok(v)
-            }
-            E::Op(k, a) => self.eval_op(n, *k, a, ctx),
+            // eval_inner, the only caller, takes these itself
+            E::Num(_) | E::Str(..) | E::Bool(_) | E::App { .. } | E::Op(..) => unreachable!(),
             E::Case { arms, other } => {
                 for (c, e) in arms {
                     if self.eval_bool(c, ctx)? {
@@ -1752,34 +2398,53 @@ impl Evaluator {
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
                 if *forall {
-                    Ok(Value::Bool(!self.for_bindings(bounds, ctx, &mut |c| Ok(!self.eval_bool(body, c)?))?))
+                    Ok(Value::Bool(!self.walk_bindings(bounds, ctx, &mut |c| Ok(!self.eval_bool(body, c)?))?))
                 } else {
-                    Ok(Value::Bool(self.for_bindings(bounds, ctx, &mut |c| self.eval_bool(body, c))?))
+                    Ok(Value::Bool(self.walk_bindings(bounds, ctx, &mut |c| self.eval_bool(body, c))?))
                 }
             }
             E::Choose { bound, body } => {
                 let set = match &bound.set {
                     Some(s) => s,
-                    None => return self.fail("TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x).".into(), n),
+                    None => return self.fail(format!("TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x).\n{}", self.place(n)), n),
                 };
                 let s = self.eval_set(set, ctx)?;
-                let es = self.elems_at(&s, set)?;
                 // CHOOSE x \in S : TRUE, the usual way to pick an element: no binding needed
-                if matches!(body.e, E::Bool(true)) && bound.tuple.is_none() {
+                let first = matches!(body.e, E::Bool(true)) && bound.tuple.is_none();
+                let holds = |x: &Value| -> R<bool> {
+                    let c = match &bound.tuple {
+                        Some(t) => self.bind_tuple(t, x, ctx)?,
+                        None => cons(bound.names.as_ref().unwrap()[0], x.clone(), ctx),
+                    };
+                    self.eval_bool(body, &c)
+                };
+                let es = match self.at_node(s.walk(), set)? {
+                    Elems::Kept(es) => es,
+                    made => {
+                        let mut found = None;
+                        made.until(&mut |x| {
+                            if first || holds(x)? {
+                                found = Some(x.clone());
+                            }
+                            Ok(found.is_some())
+                        })?;
+                        match found {
+                            Some(x) => return Ok(x),
+                            None => &[],
+                        }
+                    }
+                };
+                if first {
                     if let Some(x) = es.first() {
                         return Ok(x.clone());
                     }
                 }
                 for x in es {
-                    let c = match &bound.tuple {
-                        Some(t) => self.bind_tuple(t, x, ctx)?,
-                        None => cons(bound.names.as_ref().unwrap()[0], x.clone(), ctx),
-                    };
-                    if self.eval_bool(body, &c)? {
+                    if holds(x)? {
                         return Ok(x.clone());
                     }
                 }
-                self.fail("Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.".into(), n)
+                self.fail(format!("Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.\n{}", self.place(n)), n)
             }
             E::SetFilter { bound, pred } => {
                 let s = self.eval_set(bound.set.as_ref().unwrap(), ctx)?;
@@ -1835,7 +2500,7 @@ impl Evaluator {
                     out.push(self.eval(e, c)?);
                     Ok(false)
                 })?;
-                mk_set(out)
+                Ok(set_as_made(out))
             }
             E::FnDef { .. } => self.eval_fn_def(n, ctx),
             E::Rec(fields, shape) => {
@@ -1861,10 +2526,12 @@ impl Evaluator {
             E::RecSet(fields) => {
                 let mut idx: Vec<usize> = (0..fields.len()).collect();
                 idx.sort_by_key(|&i| fields[i].0 .0);
+                // the sets are evaluated in the order written, as in TLC, and kept in the order of the names
                 let mut sets = Vec::with_capacity(fields.len());
-                for &i in &idx {
-                    sets.push(self.eval_set(&fields[i].1, ctx)?);
+                for f in fields {
+                    sets.push(Some(self.eval_set(&f.1, ctx)?));
                 }
+                let sets = idx.iter().map(|&i| sets[i].take().unwrap()).collect();
                 Ok(Value::Set(Rc::new(SetV::new(SetK::RecSet(Rc::new(idx.iter().map(|&i| fields[i].0).collect()), sets)))))
             }
             E::Except { base, updates } => {
@@ -1891,11 +2558,14 @@ impl Evaluator {
                 Ok(f)
             }
             E::FnApp { f, args } => {
+                if self.kl.get() != 0 {
+                    return self.fn_app_kl(n, f, args, ctx);
+                }
                 let fv = self.eval_fn_operand(f, ctx)?;
                 let arg = self.eval_fn_arg(args, ctx)?;
                 let v = self.apply_fcn(&fv, &arg, Some(n))?;
                 if let Value::LazyFcn(lf) = &v {
-                    return lf.force(self);
+                    return lf.named(self);
                 }
                 Ok(v)
             }
@@ -1923,34 +2593,24 @@ impl Evaluator {
     #[inline(never)]
     fn eval_op(&self, n: N, k: K, a: &'static [Node], ctx: &C) -> R<Value> {
         match k {
-            K::And => {
-                for x in a {
-                    if !self.eval_bool(x, ctx)? {
-                        return Ok(Value::Bool(false));
-                    }
-                }
-                Ok(Value::Bool(true))
-            }
-            K::Or => {
-                for x in a {
-                    if self.eval_bool(x, ctx)? {
-                        return Ok(Value::Bool(true));
-                    }
-                }
-                Ok(Value::Bool(false))
-            }
-            K::Not => Ok(Value::Bool(!self.eval_bool(&a[0], ctx)?)),
+            // eval_op_fast, the only caller, takes these itself
+            K::And | K::Or | K::Not | K::Eq | K::Ne | K::If => unreachable!(),
             K::Imp => Ok(Value::Bool(!self.eval_bool(&a[0], ctx)? || self.eval_bool(&a[1], ctx)?)),
             K::Eqv => Ok(Value::Bool(self.eval_bool(&a[0], ctx)? == self.eval_bool(&a[1], ctx)?)),
-            K::Eq => Ok(Value::Bool(val_eq(&self.eval(&a[0], ctx)?, &self.eval(&a[1], ctx)?)?)),
-            K::Ne => Ok(Value::Bool(!val_eq(&self.eval(&a[0], ctx)?, &self.eval(&a[1], ctx)?)?)),
-            K::In => {
+            K::In | K::NotIn => {
                 let x = self.eval(&a[0], ctx)?;
-                Ok(Value::Bool(self.eval_set(&a[1], ctx)?.contains(&x)?))
-            }
-            K::NotIn => {
-                let x = self.eval(&a[0], ctx)?;
-                Ok(Value::Bool(!self.eval_set(&a[1], ctx)?.contains(&x)?))
+                let r = match &a[1].e {
+                    // x \in {e1, ..., en}: the set is not built
+                    E::Op(K::SetEnum, e) => {
+                        let mut es = Vec::with_capacity(e.len());
+                        for y in e {
+                            es.push(self.eval(y, ctx)?);
+                        }
+                        in_as_made(&es, &x)?
+                    }
+                    _ => self.member_set(&a[1], ctx)?.contains(&x)?,
+                };
+                Ok(Value::Bool(r == (k == K::In)))
             }
             K::Subseteq => {
                 let (mut x, mut y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
@@ -1964,6 +2624,12 @@ impl Evaluator {
                     y = by;
                 }
                 if !x.enumerable() {
+                    // (TLC refuses Nat, Int, STRING, Seq(S) and Any here, and enumerates any other set,
+                    // which refuses in its own words)
+                    if x.overridden() {
+                        return self.fail(format!("Attempted to evaluate an expression of form S \\subseteq T, but S was not enumerable.\n{}", self.place(n)), n);
+                    }
+                    self.at_node(x.elems().map(|_| ()), n)?;
                     return self.fail(format!("Attempted to check if the non-enumerable set {} is a subset of {}", fmt_set(&x), fmt_set(&y)), n);
                 }
                 if let (SetK::Interval(l1, h1), SetK::Interval(l2, h2)) = (&x.k, &y.k) {
@@ -1979,6 +2645,9 @@ impl Evaluator {
             K::Cup => self.set_union(self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?),
             K::Cap => {
                 let (x, y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
+                if let Some(r) = op_as_made(1, &x, &y) {
+                    return r;
+                }
                 if x.reducible() && y.reducible() {
                     let mut out = Vec::new();
                     for e in x.elems()? {
@@ -1992,6 +2661,9 @@ impl Evaluator {
             }
             K::Diff => {
                 let (x, y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
+                if let Some(r) = op_as_made(2, &x, &y) {
+                    return r;
+                }
                 if x.reducible() {
                     let mut out = Vec::new();
                     for e in x.elems()? {
@@ -2069,19 +2741,12 @@ impl Evaluator {
                 }
                 Ok(Value::Set(Rc::new(SetV::new(SetK::Cross(sets)))))
             }
-            K::If => {
-                if self.eval_bool(&a[0], ctx)? {
-                    self.eval(&a[1], ctx)
-                } else {
-                    self.eval(&a[2], ctx)
-                }
-            }
             K::SetEnum => {
                 let mut out = Vec::with_capacity(a.len());
                 for x in a {
                     out.push(self.eval(x, ctx)?);
                 }
-                mk_set(out)
+                Ok(set_as_made(out))
             }
             K::FnSet => Ok(Value::Set(Rc::new(SetV::new(SetK::FcnSet(self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?))))),
             K::Tuple => {
@@ -2206,10 +2871,11 @@ impl Evaluator {
                             }
                             if let Some((b, c)) = self.expand_app(n, ctx)? {
                                 let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
+                                let _in_const = (top && late_waits() && crate::modules::def_level(def) == 0).then(InConst::enter);
                                 let v = self.eval_lazy(b, &c)?;
-                                if top && crate::modules::def_level(def) == 0 && self.st_touch.get() == s0 && self.pr_touch.get() == p0 {
+                                if top && self.st_touch.get() == s0 && self.pr_touch.get() == p0 && self.kl.get() == 0 && crate::modules::def_constant(def) && !impure_pending() {
                                     // a constant: evaluate it completely once (TLC precomputes constant definitions),
-                                    // unless that fails
+                                    // unless that fails (not on a worker that has to go back: `impure_pending`)
                                     let mut w = v.clone();
                                     if let Value::LazyFcn(lf) = &v {
                                         match lf.force(self) {
@@ -2248,6 +2914,14 @@ impl Evaluator {
         val_eq(&r?, v0)
     }
 
+    /// `[A]_v` (`a`: the two) on the step the evaluator is at: whether `A` is true, and the value of the
+    /// whole.
+    pub(crate) fn box_act(&self, a: &'static [Node], ctx: &C) -> R<(bool, bool)> {
+        if self.eval_bool(&a[0], ctx)? {
+            return Ok((true, true));
+        }
+        Ok((false, self.unchanged_val(&a[1], ctx)?))
+    }
     fn unchanged_val(&self, e: N, ctx: &C) -> R<bool> {
         let v0 = self.eval(e, ctx)?;
         if self.nxt.borrow().is_none() {
@@ -2257,8 +2931,17 @@ impl Evaluator {
     }
 
     pub(crate) fn set_union(&self, a: Rc<SetV>, b: Rc<SetV>) -> R<Value> {
+        if let Some(r) = op_as_made(0, &a, &b) {
+            return r;
+        }
         if !a.reducible() || !b.reducible() {
-            return Ok(Value::Set(Rc::new(SetV::new(SetK::Cup(a, b)))));
+            // TLC unites an enumeration or an interval with the other side when it meets one
+            // (Reducible.cup): the empty one is the other side, and a lazy union starts with it
+            let (x, y) = if !a.reducible() && b.reducible() { (b, a) } else { (a, b) };
+            if x.reducible() && x.void() == Some(true) {
+                return Ok(Value::Set(y));
+            }
+            return Ok(Value::Set(Rc::new(SetV::new(SetK::Cup(x, y)))));
         }
         let (x, y) = (a.elems()?, b.elems()?);
         if x.is_empty() {
@@ -2291,6 +2974,79 @@ impl Evaluator {
         Ok(SetV::of(out))
     }
 
+    // ---------- TLC's keep-lazy evaluation (`kl`, `Checker::kl_own`) ----------
+    /// The function of an application, as TLC evaluates it: keep-lazy (Tool's OPCODE_fa).
+    #[cold]
+    #[inline(never)]
+    fn fn_operand_kl(&self, f: N, ctx: &C) -> R<Value> {
+        let k0 = self.kl.replace(2);
+        let fv = self.eval_fn_operand(f, ctx);
+        self.kl.set(k0);
+        fv
+    }
+    /// `f[args]` under `kl`: the argument in the mode of the application, a `kl` function applied as it
+    /// is (where its error is the error's own), and a function that results passed on unbuilt.
+    #[cold]
+    #[inline(never)]
+    fn fn_app_kl(&self, n: N, f: N, args: &'static [Node], ctx: &C) -> R<Value> {
+        let fv = self.fn_operand_kl(f, ctx)?;
+        let arg = self.eval_fn_arg(args, ctx)?;
+        let v = self.apply_fcn(&fv, &arg, Some(n))?;
+        if let Value::LazyFcn(lf) = &v {
+            return lf.named(self);
+        }
+        Ok(v)
+    }
+    /// A function constructor under keep-lazy evaluation: its domain is evaluated, its values are not.
+    #[cold]
+    #[inline(never)]
+    fn fn_def_kl(&self, n: N, bounds: &'static [Bound], ctx: &C) -> R<Value> {
+        let mut sets = vec![];
+        for b in bounds {
+            let s = self.eval_set(b.set.as_ref().unwrap(), ctx)?;
+            let cnt = if b.tuple.is_some() { 1 } else { b.names.as_ref().unwrap().len() };
+            for _ in 0..cnt {
+                sets.push(s.clone());
+            }
+        }
+        Ok(Value::LazyFcn(Rc::new(LazyFcn { node: n, ctx: ctx.clone(), memo: Rc::new(RefCell::new(HashMap::new())), forced: RefCell::new(None), over: Vec::new(), origin: None, doms: RefCell::new(Some(Rc::new(sets))), kl: true })))
+    }
+    /// `x = y` under `kl`: TLC asks `x.equals(y)`, so a `kl` function on the left is built by itself,
+    /// and so is one on the right of it; on the right of anything else it is built by that value
+    /// (`force`). (A scalar does not build it at all: it refuses with an error of its own, which TLC
+    /// reports as "unable to fingerprint" all the same.)
+    #[cold]
+    #[inline(never)]
+    fn eq_kl(&self, x: Value, y: Value) -> R<bool> {
+        let built = |v: Value, sourced: bool| match v {
+            Value::LazyFcn(lf) if lf.kl => lf.force_as(self, sourced),
+            v => Ok(v),
+        };
+        let own = matches!(&x, Value::LazyFcn(lf) if lf.kl);
+        let x = built(x, false)?;
+        let y = built(y, !own)?;
+        val_eq(&x, &y)
+    }
+
+    /// TLC's fingerprint of a value of a successor under `kl`: a function it has not built is built by
+    /// itself when it is the value (`own`), else by the value that holds it.
+    pub fn kl_built(&self, v: &Value, own: bool) -> R<()> {
+        match v {
+            Value::LazyFcn(f) if f.kl => match f.force_as(self, !own)? {
+                Value::LazyFcn(_) => Ok(()),
+                w => self.kl_built(&w, false),
+            },
+            Value::Tuple(t) => t.e.iter().try_for_each(|x| self.kl_built(x, false)),
+            Value::Record(r) => r.vals.iter().try_for_each(|x| self.kl_built(x, false)),
+            Value::Fcn(f) => f.vals.iter().try_for_each(|x| self.kl_built(x, false)),
+            Value::Set(s) => match &s.k {
+                SetK::Enum(es) => es.iter().try_for_each(|x| self.kl_built(x, false)),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
     fn eval_fn_def(&self, n: N, ctx: &C) -> R<Value> {
         let (bounds, body, is_rec) = match &n.e {
             E::FnDef { bounds, body, is_rec, .. } => (bounds, &**body, is_rec.get()),
@@ -2300,10 +3056,14 @@ impl Evaluator {
         if is_rec {
             return Ok(lazy());
         }
+        if self.kl.get() == 2 {
+            return self.fn_def_kl(n, bounds, ctx);
+        }
+        // (an error in the body is one of TLC's function value: `in_fcn`)
         if bounds.len() == 1 && (bounds[0].tuple.is_some() || bounds[0].names.as_ref().unwrap().len() == 1) {
             let b = &bounds[0];
             let s = self.eval_set(b.set.as_ref().unwrap(), ctx)?;
-            if !s.enumerable() {
+            if !s.enumerable() || s.long_pass() {
                 return Ok(lazy());
             }
             if let (SetK::Interval(1, hi), None) = (&s.k, &b.tuple) {
@@ -2311,22 +3071,24 @@ impl Evaluator {
                 let nm = b.names.as_ref().unwrap()[0];
                 let mut vals = Vec::with_capacity((*hi).max(0) as usize);
                 for i in 1..=*hi {
-                    vals.push(self.eval(body, &cons(nm, Value::Int(i), ctx))?);
+                    vals.push(self.eval(body, &cons(nm, Value::Int(i), ctx)).map_err(in_fcn)?);
                 }
                 return Ok(if vals.is_empty() { empty_tuple() } else { Value::Tuple(TupleV::rc(vals)) });
             }
+            // (TLC counts the domain of a function it builds: FcnLambdaValue.toFcnRcd)
+            s.counted()?;
             let dom = s.elems()?;
             let mut vals = Vec::with_capacity(dom.len());
             match &b.tuple {
                 Some(t) => {
                     for d in dom {
-                        vals.push(self.eval(body, &self.bind_tuple(t, d, ctx)?)?);
+                        vals.push(self.bind_tuple(t, d, ctx).and_then(|c| self.eval(body, &c)).map_err(in_fcn)?);
                     }
                 }
                 None => {
                     let nm = b.names.as_ref().unwrap()[0];
                     for d in dom {
-                        vals.push(self.eval(body, &cons(nm, d.clone(), ctx))?);
+                        vals.push(self.eval(body, &cons(nm, d.clone(), ctx)).map_err(in_fcn)?);
                     }
                 }
             }
@@ -2343,7 +3105,7 @@ impl Evaluator {
         let mut bsets: Vec<Rc<SetV>> = Vec::with_capacity(bounds.len());
         for b in bounds.iter() {
             let bs = self.eval_set(b.set.as_ref().unwrap(), ctx)?;
-            if !bs.enumerable() {
+            if !bs.enumerable() || bs.long_pass() {
                 return Ok(lazy());
             }
             bsets.push(bs);
@@ -2351,6 +3113,7 @@ impl Evaluator {
         for (bi, b) in bounds.iter().enumerate() {
             let set = b.set.as_ref().unwrap();
             let s = bsets[bi].clone();
+            s.counted()?;
             self.elems_at(&s, set)?;
             match &b.tuple {
                 Some(t) => {
@@ -2377,7 +3140,7 @@ impl Evaluator {
         fn rec(st: &mut St, i: usize, c: &C) -> R<()> {
             if i == st.sets.len() {
                 st.dom.push(Value::Tuple(TupleV::rc(st.cur.clone())));
-                st.vals.push(st.ev.eval(st.body, c)?);
+                st.vals.push(st.ev.eval(st.body, c).map_err(in_fcn)?);
                 return Ok(());
             }
             let sets = st.sets;
@@ -2385,7 +3148,7 @@ impl Evaluator {
                 st.cur.push(v.clone());
                 let c2 = match &st.names[i] {
                     Nm::One(nm) => cons(*nm, v.clone(), c),
-                    Nm::Tup(t) => st.ev.bind_tuple(t, v, c)?,
+                    Nm::Tup(t) => st.ev.bind_tuple(t, v, c).map_err(in_fcn)?,
                 };
                 rec(st, i + 1, &c2)?;
                 st.cur.pop();
@@ -2409,11 +3172,11 @@ impl Evaluator {
                         return Ok(v.clone());
                     }
                 }
-                eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", fmt(f), fmt(arg)))
+                eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", crate::pprint::pfmt(f), crate::pprint::pfmt(arg)))
             }
             Value::Fcn(fc) => match bsearch(&fc.dom, arg) {
                 Ok(Some(i)) => return Ok(fc.vals[i].clone()),
-                Ok(None) => eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", fmt(f), fmt(arg))),
+                Ok(None) => eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", crate::pprint::pfmt(f), crate::pprint::pfmt(arg))),
                 Err(e) => Err(e),
             },
             Value::LazyFcn(lf) => return lf.apply(self, arg, false),
@@ -2436,7 +3199,9 @@ impl Evaluator {
         }, n)
     }
     /// `[f EXCEPT !path = leaf(old)]` from position `i` of the path: `leaf` computes the new value of the
-    /// element from its old one.
+    /// element from its old one. A level that nothing else holds (made by an earlier path of the same
+    /// EXCEPT) is changed in place (`Rc::make_mut`; another is copied first), with its element taken
+    /// out, so that the levels below it can be too.
     pub(crate) fn except_with(&self, f: Value, path: &[Value], i: usize, leaf: &mut dyn FnMut(Value) -> R<Value>, n: N) -> R<Value> {
         let key = &path[i];
         let last = i == path.len() - 1;
@@ -2453,20 +3218,10 @@ impl Evaluator {
                     Value::Int(k) if *k >= 1 && *k as usize <= t.len() => *k as usize - 1,
                     _ => return Ok(Value::Tuple(t)),
                 };
-                let nv = upd(t[k].clone())?;
-                match Rc::get_mut(&mut t) {
-                    Some(v) => {
-                        v.e[k] = nv;
-                        v.h.set(0);
-                        v.canon.set(0);
-                        Ok(Value::Tuple(t))
-                    }
-                    None => {
-                        let mut e = t.e.clone();
-                        e[k] = nv;
-                        Ok(Value::Tuple(TupleV::rc(e)))
-                    }
-                }
+                let v = Rc::make_mut(&mut t);
+                v.e[k] = upd(std::mem::replace(&mut v.e[k], Value::Undef))?;
+                v.m.reset();
+                Ok(Value::Tuple(t))
             }
             Value::Record(mut r) => {
                 let k = match key {
@@ -2477,44 +3232,24 @@ impl Evaluator {
                     Some(k) => k,
                     None => return Ok(Value::Record(r)),
                 };
-                let nv = upd(r.vals[k].clone())?;
-                match Rc::get_mut(&mut r) {
-                    Some(v) => {
-                        v.vals[k] = nv;
-                        v.h.set(0);
-                        v.canon.set(0);
-                        Ok(Value::Record(r))
-                    }
-                    None => {
-                        let mut vals = r.vals.clone();
-                        vals[k] = nv;
-                        Ok(Value::Record(Rc::new(RecordV::new(r.names.clone(), vals))))
-                    }
-                }
+                let v = Rc::make_mut(&mut r);
+                v.vals[k] = upd(std::mem::replace(&mut v.vals[k], Value::Undef))?;
+                v.m.reset();
+                Ok(Value::Record(r))
             }
             Value::Fcn(mut fc) => {
                 let k = match bsearch(&fc.dom, key)? {
                     Some(k) => k,
                     None => return Ok(Value::Fcn(fc)),
                 };
-                let nv = upd(fc.vals[k].clone())?;
-                match Rc::get_mut(&mut fc) {
-                    Some(v) => {
-                        v.vals[k] = nv;
-                        v.h.set(0);
-                        v.canon.set(0);
-                        Ok(Value::Fcn(fc))
-                    }
-                    None => {
-                        let mut vals = fc.vals.clone();
-                        vals[k] = nv;
-                        Ok(Value::Fcn(Rc::new(FcnV::new(fc.dom.clone(), vals))))
-                    }
-                }
+                let v = Rc::make_mut(&mut fc);
+                v.vals[k] = upd(std::mem::replace(&mut v.vals[k], Value::Undef))?;
+                v.m.reset();
+                Ok(Value::Fcn(fc))
             }
             Value::LazyFcn(lf) => {
                 let d = lf.domain(self)?;
-                if d.enumerable() {
+                if d.enumerable() && !d.long_pass() {
                     drop(upd);
                     return self.except_with(lf.force(self)?, path, i, leaf, n);
                 }
@@ -2564,10 +3299,28 @@ impl Evaluator {
     }
     pub fn filter_elems(&self, f: &FilterSet) -> R<Vec<Value>> {
         self.in_state(f, || {
+            // Of a set that is never built, only as much is kept as TLC keeps of any set it constructs
+            // (TLCGlobals.setBound): what such a filter lets through could be as large as the set.
+            let most = if f.s.never_built() { 1_000_000 } else { usize::MAX };
             let mut out = Vec::new();
-            for x in f.s.elems()? {
-                if self.filter_pred(f, x)? {
-                    out.push(x.clone());
+            match f.s.walk()? {
+                Elems::Kept(es) => {
+                    for x in es {
+                        if self.filter_pred(f, x)? {
+                            out.push(x.clone());
+                        }
+                    }
+                }
+                made => {
+                    made.until(&mut |x| {
+                        if self.filter_pred(f, x)? {
+                            if out.len() == most {
+                                return bound_err();
+                            }
+                            out.push(x.clone());
+                        }
+                        Ok(false)
+                    })?;
                 }
             }
             Ok(out)
@@ -2589,9 +3342,10 @@ impl Evaluator {
             })
         })
     }
-    /// <<A>>_v as a predicate on a pair of states.
+    /// <<A>>_v as a predicate on a pair of states in a temporal formula: `v` first, and `A` only on a
+    /// step that changes it (TLC's LNAction.eval; an expression `<<A>>_v` evaluates `A` first).
     pub fn eval_angle(&self, a: N, v: N, ctx: &C) -> R<bool> {
-        Ok(self.eval_bool(a, ctx)? && !self.unchanged_val(v, ctx)?)
+        Ok(!self.unchanged_val(v, ctx)? && self.eval_bool(a, ctx)?)
     }
     #[allow(clippy::type_complexity)]
     fn enabled_by(&self, ctx: &C, run: &mut dyn FnMut(&C, &mut dyn FnMut() -> R<()>) -> R<()>) -> R<bool> {
@@ -2607,16 +3361,12 @@ impl Evaluator {
             }
         }
         let sn = self.nxt.replace(Some(StateData::blank(self.nvars.get())));
-        // anabasis: TLC 1.8.0's Tool.enabled evaluates primed TLCGet("level")' on a fresh level-1
-        // successor state rather than s0.level + 1 (#158).
-        let prev_nl = self.stats.next_level.replace(Some(1));
         let (im, na, cd) = (self.init_mode.get(), self.n_assigned.get(), self.call_depth.get());
         self.init_mode.set(false);
         self.n_assigned.set(-1_000_000_000); // no all-assigned shortcut inside ENABLED
         self.in_enabled.set(self.in_enabled.get() + 1);
         let r = run(ctx, &mut || Err(Box::new(Fail::Found)));
         *self.nxt.borrow_mut() = sn;
-        self.stats.next_level.set(prev_nl);
         self.init_mode.set(im);
         self.n_assigned.set(na);
         self.call_depth.set(cd);
@@ -2673,27 +3423,28 @@ impl Evaluator {
                 Res::Decl(d) if d.is_var => {
                     let base = base_of(&ctx);
                     if let Some(bh) = &base {
-                        match self.env_lookup(&base, name) {
-                            Some(Value::Thunk(lz)) => {
-                                if bh.name == self.enabled_mark {
-                                    // Like TLC's context cut-off: a variable of an instantiated module that is reached from
-                                    // inside an ENABLED evaluated in that module stands for itself, not for the expression
-                                    // substituted for it.
-                                    let mut sc = self.scratch.borrow_mut();
-                                    let key = d as *const Decl;
-                                    if let Some(x) = sc.iter().find(|x| x.0 == key) {
-                                        return Ok(x.1 as i64);
-                                    }
-                                    let si = self.nvars.get() + sc.len();
-                                    sc.push((key, si));
-                                    return Ok(si as i64);
+                        if let Some(b) = self.env_lookup(&base, name) {
+                            if bh.name == self.enabled_mark {
+                                // Like TLC's context cut-off: a variable of an instantiated module that is reached from
+                                // inside an ENABLED evaluated in that module stands for itself, not for the expression
+                                // substituted for it, also when that is a constant (issue 140).
+                                let mut sc = self.scratch.borrow_mut();
+                                let key = d as *const Decl;
+                                if let Some(x) = sc.iter().find(|x| x.0 == key) {
+                                    return Ok(x.1 as i64);
                                 }
-                                e = lz.e;
-                                ctx = lz.ctx.clone();
-                                continue;
+                                let si = self.nvars.get() + sc.len();
+                                sc.push((key, si));
+                                return Ok(si as i64);
                             }
-                            Some(_) => return Ok(-1),
-                            None => {}
+                            match b {
+                                Value::Thunk(lz) => {
+                                    e = lz.e;
+                                    ctx = lz.ctx.clone();
+                                    continue;
+                                }
+                                _ => return Ok(-1),
+                            }
                         }
                     }
                     return Ok(d.idx.get() as i64);
@@ -2775,6 +3526,9 @@ impl Evaluator {
             if self.eval_bool(e, ctx)? {
                 return k();
             }
+            if self.init_mode.get() {
+                self.init_unsat.set(self.init_unsat.get() + 1);
+            }
             return Ok(());
         }
         match &e.e {
@@ -2821,6 +3575,9 @@ impl Evaluator {
                 }
                 K::And => return self.enum_conj(a, 0, ctx, k),
                 K::Or => {
+                    if self.generating() {
+                        return self.gen_or(a, e.junction, ctx, k);
+                    }
                     for d in a {
                         self.enumerate(d, ctx, k)?;
                     }
@@ -2839,14 +3596,30 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let sub = SetV::new(SetK::Subset(self.eval_set(&a[1], ctx)?));
-                            let es = sub.elems()?;
+                            if self.generating() {
+                                return self.gen_assign(&arr, tgt, &sub, k);
+                            }
+                            let es = sub.walk()?;
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let mut r = Ok(());
-                            for x in es {
-                                arr.set(tgt, x.clone());
-                                r = k();
-                                if r.is_err() {
-                                    break;
+                            match es {
+                                Elems::Kept(es) => {
+                                    for x in es {
+                                        arr.set(tgt, x.clone());
+                                        r = k();
+                                        if r.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                made => {
+                                    r = made
+                                        .until(&mut |x| {
+                                            arr.set(tgt, x.clone());
+                                            k()?;
+                                            Ok(false)
+                                        })
+                                        .map(|_| ())
                                 }
                             }
                             arr.set(tgt, Value::Undef);
@@ -2881,15 +3654,44 @@ impl Evaluator {
                         let arr = self.target_state();
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
-                            let s = self.eval_set(&a[1], ctx)?;
-                            let es = s.elems()?;
+                            let s = self.init_set(&a[1], ctx)?;
+                            if self.generating() {
+                                return self.gen_assign(&arr, tgt, &s, k);
+                            }
+                            // The filter of a set that is never built is not built here either, as in TLC
+                            // (SetPredValue.elements): each element of that set is tested as it comes,
+                            // with the variable unassigned as it is when a filter is enumerated first.
+                            let test = s.unbuilt_filter();
+                            let es = match test {
+                                Some(f) => f.s.walk()?,
+                                None => s.walk()?,
+                            };
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let mut r = Ok(());
-                            for x in es {
-                                arr.set(tgt, self.settle(x.clone())?);
-                                r = k();
-                                if r.is_err() {
-                                    break;
+                            match (es, test) {
+                                (Elems::Kept(es), None) => {
+                                    for x in es {
+                                        arr.set(tgt, self.settle(x.clone())?);
+                                        r = k();
+                                        if r.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                (es, _) => {
+                                    r = es
+                                        .until(&mut |x| {
+                                            if let Some(f) = test {
+                                                arr.set(tgt, Value::Undef);
+                                                if !self.filter_test(f, x)? {
+                                                    return Ok(false);
+                                                }
+                                            }
+                                            arr.set(tgt, self.settle(x.clone())?);
+                                            k()?;
+                                            Ok(false)
+                                        })
+                                        .map(|_| ())
                                 }
                             }
                             arr.set(tgt, Value::Undef);
@@ -2923,8 +3725,11 @@ impl Evaluator {
             },
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
+                if !*forall && self.generating() {
+                    return self.gen_exists(bounds, body, ctx, k);
+                }
                 if !*forall {
-                    self.for_bindings(bounds, ctx, &mut |c| {
+                    self.walk_bindings(bounds, ctx, &mut |c| {
                         self.enumerate(body, c, k)?;
                         Ok(false)
                     })?;
@@ -2945,6 +3750,10 @@ impl Evaluator {
                 return go(self, body, &ctxs, 0, k);
             }
             E::Case { arms, other } => {
+                if self.generating() {
+                    // TLC's generator has no CASE: java.lang.UnsupportedOperationException
+                    return Err(Box::new(Fail::Check { status: "generate-case", message: "Probabilistic evaluation of next-state relation not implemented for CASE yet.".into() }));
+                }
                 for (c, x) in arms {
                     if self.eval_bool(c, ctx)? {
                         return self.enumerate(x, ctx, k);
@@ -2963,7 +3772,7 @@ impl Evaluator {
             }
             E::FnApp { f, args } => {
                 // TLC enters the body of a lazily evaluated (recursive) function
-                let fv = self.eval_fn_operand(f, ctx)?;
+                let fv = if self.kl.get() != 0 { self.fn_operand_kl(f, ctx)? } else { self.eval_fn_operand(f, ctx)? };
                 if let Value::LazyFcn(lf) = &fv {
                     let arg = if args.len() == 1 {
                         self.eval(&args[0], ctx)?
@@ -2984,6 +3793,162 @@ impl Evaluator {
             return k();
         }
         Ok(())
+    }
+
+    /// `-generate`, while the successors of an action are enumerated (not under ENABLED, which TLC
+    /// evaluates as always).
+    #[inline]
+    fn generating(&self) -> bool {
+        self.gen.get() && self.in_enabled.get() == 0 && !self.init_mode.get()
+    }
+
+    pub fn gen_below(&self, n: usize) -> usize {
+        let mut x = self.rng.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng.set(x);
+        ((x.wrapping_mul(0x2545F4914F6CDD1D) as u128 * n as u128) >> 64) as usize
+    }
+
+    /// One of the primes TLC takes the stride of a random order from.
+    pub fn gen_prime(&self) -> usize {
+        let primes = gen_primes();
+        primes[self.gen_below(primes.len())] as usize
+    }
+
+    /// `-generate`: the disjuncts in a random order (from a random one on, by a stride that is a random
+    /// prime, as TLC goes through them), until one has given the successor. A chain of infix `\/` is
+    /// kept as one node here but is nested to the left in TLC, which chooses between the last disjunct
+    /// and all the others first: `a \/ b \/ c` gives `c` half of the time.
+    fn gen_or(&self, items: &'static [Node], junction: bool, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {
+        let n = items.len();
+        let chain = n > 2 && !junction;
+        let alen = if chain { 2 } else { n };
+        let mut i = self.gen_below(alen);
+        let stride = self.gen_prime();
+        for _ in 0..alen {
+            match (chain, i) {
+                (true, 0) => self.gen_or(&items[..n - 1], false, ctx, k)?,
+                (true, _) => self.enumerate(&items[n - 1], ctx, k)?,
+                _ => self.enumerate(&items[i], ctx, k)?,
+            }
+            if self.gen_found.get() {
+                break;
+            }
+            i = (i + stride) % alen;
+        }
+        Ok(())
+    }
+
+    /// The elements of the set of a bound of `gen_exists`. An error is located at the bound, but
+    /// not that of a set TLC cannot count, which it raises without an expression.
+    fn gen_elems<'a>(&self, s: &'a SetV, set: N) -> R<GenElems<'a>> {
+        match GenElems::of(s) {
+            Err(e) if count_msg(&e).is_some() => Err(e),
+            r => self.at_node(r, set),
+        }
+    }
+
+    /// `-generate`: `\E` with the values of each bound variable in a random order (`GenOrder`), the
+    /// first variable changing fastest, until one binding has given the successor. Each set is
+    /// evaluated once, as for any `\E` (it may print or count), and no binding is made before its turn.
+    fn gen_exists(&self, bounds: &'static [Bound], body: N, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {
+        let mut sets: Vec<Rc<SetV>> = Vec::with_capacity(bounds.len());
+        for b in bounds {
+            match &b.set {
+                Some(set) => sets.push(self.eval_set(set, ctx)?),
+                None => return eval_err("TLC cannot handle unbounded quantification.".into()),
+            }
+        }
+        // one entry for each bound variable or tuple of them: its name or names, and the elements
+        let mut vars: Vec<(Option<Name>, Option<&'static [Name]>, GenElems)> = vec![];
+        for (b, s) in bounds.iter().zip(&sets) {
+            let set = b.set.as_ref().unwrap();
+            match (&b.tuple, &b.names) {
+                (Some(t), _) => vars.push((None, Some(t), self.gen_elems(s, set)?)),
+                (None, names) => {
+                    for nm in names.iter().flatten() {
+                        vars.push((Some(*nm), None, self.gen_elems(s, set)?));
+                    }
+                }
+            }
+        }
+        if vars.iter().any(|v| v.2.len() == 0) {
+            return Ok(());
+        }
+        // (an order comes round again after all its indices: `at` counts them)
+        let mut orders: Vec<GenOrder> = vars.iter().map(|v| GenOrder::new(self, v.2.len())).collect();
+        let mut index: Vec<usize> = orders.iter_mut().map(|o| o.next()).collect();
+        let mut at = vec![0usize; vars.len()];
+        loop {
+            let mut c = ctx.clone();
+            for (j, (name, tuple, es)) in vars.iter().enumerate().rev() {
+                let x = es.get(index[j]);
+                c = match tuple {
+                    Some(t) => self.bind_tuple(t, &x, &c)?,
+                    None => cons(name.unwrap(), x, &c),
+                };
+            }
+            self.enumerate(body, &c, k)?;
+            if self.gen_found.get() {
+                return Ok(());
+            }
+            let mut j = 0;
+            loop {
+                index[j] = orders[j].next();
+                at[j] += 1;
+                if at[j] < vars[j].2.len() {
+                    break;
+                }
+                at[j] = 0;
+                j += 1;
+                if j == vars.len() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// `-generate`: `x' \in S` with the elements of `S` in a random order (`GenOrder`), until one has
+    /// given the successor. When none does, TLC goes through `S` once more in its usual order; that
+    /// pass is made here too, by index, so that a set the random pass did not build is not built for it.
+    fn gen_assign(&self, arr: &StateRef, tgt: usize, s: &SetV, k: &mut dyn FnMut() -> R<()>) -> R<()> {
+        let test = s.unbuilt_filter();
+        let es = GenElems::of(match test {
+            Some(f) => &f.s,
+            None => s,
+        })?;
+        let mut order = GenOrder::new(self, es.len());
+        self.n_assigned.set(self.n_assigned.get() + 1);
+        let mut one = |x: Value| -> R<()> {
+            if let Some(f) = test {
+                arr.set(tgt, Value::Undef);
+                if !self.filter_test(f, &x)? {
+                    return Ok(());
+                }
+            }
+            arr.set(tgt, self.settle(x)?);
+            k()
+        };
+        let mut r = Ok(());
+        for _ in 0..es.len() {
+            r = one(es.get(order.next()));
+            if r.is_err() || self.gen_found.get() {
+                break;
+            }
+        }
+        if r.is_ok() && !self.gen_found.get() {
+            for i in 0..es.len() {
+                r = one(es.get(i));
+                if r.is_err() {
+                    break;
+                }
+            }
+        }
+        arr.set(tgt, Value::Undef);
+        self.n_assigned.set(self.n_assigned.get() - 1);
+        r
     }
 
     pub(crate) fn enum_conj(&self, items: &'static [Node], i: usize, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {
@@ -3099,7 +4064,10 @@ impl Evaluator {
                 }
             }
         }
-        if let E::App { .. } = &e.e {
+        // As TLC's processUnchanged: a variable, also behind a LET, a name or a substitution, is assigned; a
+        // name without arguments is expanded; anything else (an operator with arguments, a LET or an
+        // instance's operator that is not a variable) is compared with its value in the next state.
+        if let E::App { .. } | E::Let { .. } = &e.e {
             let idx = self.as_var(e, ctx)?;
             if idx >= 0 {
                 let idx = idx as usize;
@@ -3124,8 +4092,13 @@ impl Evaluator {
                 }
                 return Ok(());
             }
-            if let Some((b, c)) = self.expand_app(e, ctx)? {
-                return self.enum_unchanged(b, &c, k);
+        }
+        if let E::App { args, r, .. } = &e.e {
+            let inst = matches!(r.get(), Res::Def(d) if d.over.get().unwrap_or(d).inst.is_some());
+            if args.is_empty() && !inst {
+                if let Some((b, c)) = self.expand_app(e, ctx)? {
+                    return self.enum_unchanged(b, &c, k);
+                }
             }
         }
         if self.unchanged_val(e, ctx)? {
@@ -3145,3 +4118,12 @@ impl Evaluator {
         (x.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
     }
 }
+
+/// The guard of `Evaluator::plan_scope`.
+pub struct PlanRun<'a>(&'a Evaluator, u64);
+impl Drop for PlanRun<'_> {
+    fn drop(&mut self) {
+        self.0.plan_run.set(self.1);
+    }
+}
+

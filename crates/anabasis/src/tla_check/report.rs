@@ -65,6 +65,8 @@ pub struct CheckItem {
     pub generated_states: u64,
     pub depth: u64,
     pub duration_ms: u64,
+    /// Workers the check had (`0`: it did not run). They change its duration only.
+    pub workers: usize,
     pub trace_len: usize,
     /// The counterexample, step by step. Kept for unexpected results (and always
     /// for a single model); an expected violation reports only `trace_len`.
@@ -81,6 +83,8 @@ pub struct CheckOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shard: Option<Shard>,
     pub jobs: usize,
+    /// Workers in all, shared by the checks running at the same time.
+    pub workers: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_min: Option<u64>,
     pub duration_ms: u64,
@@ -171,7 +175,13 @@ pub fn judge(expect: &Expect, actual: &Actual, states: u64) -> (ItemStatus, Stri
     }
 }
 
-pub fn item_of(check: &Check, result: RunResult, elapsed: Duration, full_trace: bool) -> CheckItem {
+pub fn item_of(
+    check: &Check,
+    result: RunResult,
+    workers: usize,
+    elapsed: Duration,
+    full_trace: bool,
+) -> CheckItem {
     let (status, message) = judge(&check.expect, &result.actual, result.distinct);
     let keep_trace = !result.trace.is_empty() && (full_trace || status == ItemStatus::Unexpected);
     let trace_len = result.trace.len();
@@ -188,6 +198,7 @@ pub fn item_of(check: &Check, result: RunResult, elapsed: Duration, full_trace: 
         generated_states: result.generated,
         depth: result.depth,
         duration_ms: elapsed.as_millis() as u64,
+        workers,
         trace_len,
         trace: keep_trace.then_some(result.trace),
     }
@@ -212,6 +223,7 @@ pub fn not_run(check: &Check) -> CheckItem {
         generated_states: 0,
         depth: 0,
         duration_ms: 0,
+        workers: 0,
         trace_len: 0,
         trace: None,
     }
@@ -221,6 +233,7 @@ pub fn build_output(
     mode: &'static str,
     manifest: Option<String>,
     options: &CheckOptions,
+    workers: usize,
     checks: Vec<CheckItem>,
     elapsed: Duration,
 ) -> CheckOutput {
@@ -230,6 +243,7 @@ pub fn build_output(
         manifest,
         shard: options.selection.shard,
         jobs: options.jobs,
+        workers,
         budget_min: options.budget_min,
         duration_ms: elapsed.as_millis() as u64,
         total: checks.len(),

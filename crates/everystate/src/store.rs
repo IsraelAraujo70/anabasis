@@ -20,8 +20,8 @@
 //! the number of records (u32) and a checksum of all of that and of the chunk's first state number
 //! (u64): a provider that returns other bytes than it was given, or another chunk, is noticed. A record
 //! is the state's parent + 1 and its action + 1 as varints (0 for an initial state), then its variables
-//! as `codec::ser_state` writes them. Strings and model values in a record are ids of this process's
-//! string table, so a store is the working storage of one run: nothing else can read it.
+//! as `codec::ser_state` writes them. Strings and model values in a record are codes for ids of this
+//! process's string table, so a store is the working storage of one run: nothing else can read it.
 use crate::codec::{get_u, put_u, ser_var, De, Fx};
 use crate::eval::StateRef;
 use std::cell::{Cell, RefCell};
@@ -252,6 +252,7 @@ pub(crate) fn fatal(e: &str) -> ! {
     panic!("the state store failed: {}", e)
 }
 
+#[cfg(any(feature = "sqlite", target_arch = "wasm32"))]
 pub mod sql {
     //! The SQL providers: one table and three statements for every SQLite, restricted to what a
     //! Cloudflare Durable Object's SQLite storage accepts (a plain table, `INTEGER PRIMARY KEY`, `BLOB`,
@@ -329,6 +330,7 @@ pub mod sql {
     impl Sql for File {
         fn exec(&mut self, query: &'static str, args: &[Arg], row: &mut dyn FnMut(i64, &[u8])) -> Result<(), String> {
             use rusqlite::types::{ToSqlOutput, ValueRef};
+            let _whole = crate::memlimit::hold();
             let mut st = self.db.prepare_cached(query).map_err(|e| e.to_string())?;
             let bound = args.iter().map(|a| match a {
                 Arg::Int(i) => ToSqlOutput::Borrowed(ValueRef::Integer(*i)),

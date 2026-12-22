@@ -75,7 +75,7 @@ sequential implementation slices:
 | `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
 | `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
 | `pr_proof/` | Tamper-evident Proof-Carrying PR Bundle compiler & verifier (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
-| `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, time/state budgets, `check.{json,md}` | v3 |
+| `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `workers.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, `--workers`, time/state budgets, `check.{json,md}` | v3 |
 | `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing 13 in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
 | `setup.rs` | Auto-detecting project onboarding (`anabasis setup`), starter `anabasis.yaml` & spec, `.gitignore` update, `.agents`/`.claude` `SKILL.md` installation, optional `.mcp.json` merge | Slice 14B |
 
@@ -1124,9 +1124,12 @@ anabasis mcp
   and `--shard K/N` (deterministic; entries expecting `pass` and entries
   expecting a violation are dealt round-robin separately, in manifest order).
   Limits: `--timeout-s` / `--max-states` cap every check (an entry may ask for
-  less), `--budget-min` stops starting checks after a deadline, `--jobs N` runs N
-  checks at once (each on one thread of its own), `--deadlock` reports deadlocks
-  (off by default). A selector that matches nothing is exit `3`, never a green
+  less), `--budget-min` stops starting checks after a deadline, `--deadlock`
+  reports deadlocks (off by default). `--jobs N` runs N checks at once (default
+  1) and `--workers N` sets the workers in all (default: the cores of the
+  machine), which the running checks share: with 4 cores, `--jobs 2` gives each
+  check 2, and a check that starts alone gets 4. Every check has at least one, so
+  only more jobs than workers go past N. A selector that matches nothing is exit `3`, never a green
   run. Prints `check.json` to stdout, one progress line per check and the
   Markdown summary to stderr, and with `--out` writes `check.json` +
   `check.md` (redacted like the other reports).
@@ -1177,13 +1180,14 @@ defaults:                   # optional; entries inherit what they do not set
   timeout_s: 600            # wall-clock seconds per check
   max_states: 50000000      # distinct states per check
   deadlock: false           # report deadlocks as violations (default false)
+  workers: 4                # the most workers one check may use (default: its share)
 checks:
   - name: wallet-ledger         # unique, [A-Za-z0-9._-]{1,128}
     spec: WalletLedger.tla      # relative to the manifest
     cfg: WalletLedger.cfg       # default: <spec>.cfg next to the spec
     tags: [smoke]               # optional
     expect: pass                # or: { violates: AvailableNeverNegative }
-    # timeout_s, max_states, deadlock: optional per-entry overrides
+    # timeout_s, max_states, deadlock, workers: optional per-entry overrides
 ```
 
 `expect: pass` means no invariant, property or assertion is violated.
@@ -1193,16 +1197,28 @@ passes, or is violated by another name, has lost the ability to catch its bug
 and is a mismatch (exit `1`). A single model run with `anabasis check <MODEL>`
 behaves as `expect: pass`.
 
+The number of workers changes how long a check takes, never what it finds. The
+checker expands states in the same breadth-first order with any number of them,
+so the violated name, the counterexample and the state counts are the same. When
+a model breaks several invariants, the name is that of the first state, in that
+order, that breaks one and, in that state, of the first broken invariant of the
+configuration. `violates` names that one: to hold a model to another invariant,
+give it a configuration of its own that lists only that invariant.
+
 `check.json` has one item per check: `name`, `spec`, `cfg`, `tags`, `expect`,
 `status` (`ok`, `unexpected`, `budget`, `invalid`, `not_run`), `actual`
 (`verdict`: `pass` / `violates` / `error` / `budget` / `invalid`, plus `kind`,
 `invariant` or `budget`), `message`, `distinct_states`, `generated_states`,
-`depth`, `duration_ms`, `trace_len` and, for an unexpected result (and always for
+`depth`, `duration_ms`, `workers` (how many the check had), `trace_len` and, for an unexpected result (and always for
 a single model), the counterexample `trace` (`action` and the value of every
 variable at each state). The top level carries `mode`, `manifest`, `shard`,
-`jobs`, `total`, `ok`, `unexpected`, `budget`, `invalid`, `not_run`.
-`--max-states` is checked as the search runs, so a stopped check may report
-somewhat more states than the limit.
+`jobs`, `workers`, `total`, `ok`, `unexpected`, `budget`, `invalid`, `not_run`.
+
+A check that reaches more than `--max-states` distinct states has no verdict,
+whatever it would have found past them, and one with exactly that many does. The
+limit is looked at as the search runs, so a stopped check may report somewhat
+more states than it. A check stopped by the time limit has no verdict either,
+even when the checker had printed one.
 
 ---
 

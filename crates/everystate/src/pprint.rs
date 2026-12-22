@@ -332,6 +332,12 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// A value as TLC prints it for Print and PrintT and in most messages: broken into lines of 80
+/// columns when it is longer.
+pub fn pfmt(v: &crate::value::Value) -> String {
+    ppr(&crate::value::fmt(v))
+}
+
 /// `tlc2.value.Values.ppr(value)`: re-wraps the one-line string form of a TLC value at 80 columns.
 pub fn ppr(value: &str) -> String {
     ppr_width(value, 80)

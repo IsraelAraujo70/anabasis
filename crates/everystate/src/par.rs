@@ -24,12 +24,12 @@
 //! exactly there: it re-expands the state and reports what it finds, with its own code. After an
 //! order-dependent operator it finishes the level, so that every such effect happens in the sequential
 //! order, and the next level goes to (fresh) workers again; the third time the search stays sequential
-//! and says so.
+//! and says so. (With `-continue` a violation stops no worker: see `stops`.)
 //!
 //! The candidates for initial states are dealt with in the same way (`Par::init`).
 //!
-//! States found by a parallel level exist as bytes only; `Checker::state_at` rebuilds one for a trace,
-//! and `finish` rebuilds all of them when the state graph is going to be read (`-dump`, liveness).
+//! States found by a parallel level exist as bytes only; `Checker::state_at` rebuilds one when it is
+//! read, and those of a state graph that is going to be read (`-dump`, liveness) become rows (`to_rows`).
 //!
 //! Test hooks (environment): EVERYSTATE_PAR_MIN, EVERYSTATE_PAR_CHUNK (see `cli::par_config`) and
 //! EVERYSTATE_PAR_DEBUG (a summary of what the workers did, on standard error).
@@ -38,14 +38,15 @@ use crate::codec::*;
 use crate::eval::{set_stack_limit, StateData, StateRef};
 use crate::host::Host;
 use crate::intern::*;
-use crate::model::{build_model, Model};
+use crate::model::{build_model, Model, Pred};
 use crate::value::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::Hasher as StdHasher;
+use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 
 
@@ -56,13 +57,16 @@ pub struct Batch {
     offs: Vec<usize>,
     bytes: Vec<u8>,
     nums: Option<(usize, Vec<u32>)>,
+    /// numbered form: the worker that found the states, by runs (first state of the run, worker); it
+    /// has their values (see `Job::mine`)
+    found_by: Vec<(usize, u32)>,
 }
 impl Batch {
     fn new(base: usize) -> Batch {
-        Batch { base, offs: vec![0], bytes: Vec::new(), nums: None }
+        Batch { base, offs: vec![0], bytes: Vec::new(), nums: None, found_by: vec![] }
     }
     fn numbered(base: usize, nv: usize) -> Batch {
-        Batch { base, offs: vec![], bytes: Vec::new(), nums: Some((nv, Vec::new())) }
+        Batch { base, offs: vec![], bytes: Vec::new(), nums: Some((nv, Vec::new())), found_by: vec![] }
     }
     fn len(&self) -> usize {
         match &self.nums {
@@ -86,43 +90,106 @@ impl Batch {
 pub struct Dict {
     shards: Box<[std::sync::Mutex<DictShard>]>,
 }
+/// The encodings lie one after the other in blocks, not in an allocation each: they are kept to the
+/// end, and among the allocations of the thread that sent them they would keep in use the pages that
+/// the values it lets go leave (`Nums::end_level`).
 #[derive(Default)]
 struct DictShard {
-    by_bytes: HashMap<Arc<[u8]>, u32, FxBuild>,
-    bytes: Vec<Arc<[u8]>>,
+    blocks: Vec<Vec<u8>>,
+    /// by index: the block and the place in it of the encoding (which starts with its length)
+    at: Vec<(u32, u32)>,
+    /// open addressing over the indices: 32 bits of the hash and the index + 1 (0: empty)
+    slots: Vec<(u32, u32)>,
 }
 const DICT_SHARDS: u32 = 64;
+/// the size of the first block of a shard; each block is twice the one before, up to `DICT_BLOCK_MAX`
+const DICT_BLOCK: usize = 1 << 10;
+const DICT_BLOCK_MAX: usize = 1 << 18;
+impl DictShard {
+    fn get(&self, i: usize) -> &[u8] {
+        let (k, o) = self.at[i];
+        let b = &self.blocks[k as usize][o as usize..];
+        let mut pos = 0;
+        let len = get_u(b, &mut pos) as usize;
+        &b[..pos + len]
+    }
+    /// Where the encoding `b`, whose hash is `h`, is: its index, or else the slot for it.
+    fn find(&self, b: &[u8], h: u32) -> Result<usize, usize> {
+        let mask = self.slots.len() - 1;
+        let mut j = h as usize & mask;
+        loop {
+            let (g, x) = self.slots[j];
+            if x == 0 {
+                return Err(j);
+            }
+            if g == h && self.get(x as usize - 1) == b {
+                return Ok(x as usize - 1);
+            }
+            j = (j + 1) & mask;
+        }
+    }
+    /// The index of the encoding `b`, whose hash is `h`, which is added if it is not here.
+    fn index(&mut self, b: &[u8], h: u32) -> usize {
+        if self.at.len() * 2 >= self.slots.len() {
+            let cap = (self.slots.len() * 2).max(16);
+            let old = std::mem::replace(&mut self.slots, vec![(0, 0); cap]);
+            for e in old.into_iter().filter(|e| e.1 != 0) {
+                let mut j = e.0 as usize & (cap - 1);
+                while self.slots[j].1 != 0 {
+                    j = (j + 1) & (cap - 1);
+                }
+                self.slots[j] = e;
+            }
+        }
+        let j = match self.find(b, h) {
+            Ok(i) => return i,
+            Err(j) => j,
+        };
+        if self.blocks.last().is_none_or(|l| l.capacity() - l.len() < b.len()) {
+            let cap = (DICT_BLOCK << self.blocks.len().min(16)).min(DICT_BLOCK_MAX).max(b.len());
+            self.blocks.push(Vec::with_capacity(cap));
+        }
+        let k = self.blocks.len() - 1;
+        let i = self.at.len();
+        self.at.push((k as u32, self.blocks[k].len() as u32));
+        self.blocks[k].extend_from_slice(b);
+        self.slots[j] = (h, i as u32 + 1);
+        i
+    }
+}
 impl Dict {
     fn new() -> Dict {
         Dict { shards: (0..DICT_SHARDS).map(|_| Default::default()).collect() }
+    }
+    /// The number of the value encoded as `b` (`ser_var`), if it has one.
+    fn known(&self, b: &[u8]) -> Option<u32> {
+        let mut h = Fx(0);
+        h.write(b);
+        let h = h.finish();
+        let k = (h >> 40) as u32 % DICT_SHARDS;
+        let sh = self.shards[k as usize].lock().unwrap();
+        if sh.slots.is_empty() {
+            return None;
+        }
+        let i = sh.find(b, h as u32).ok()? as u32;
+        Some(i * DICT_SHARDS + k)
     }
     /// The number of the value encoded as `b` (`ser_var`).
     fn number(&self, b: &[u8]) -> u32 {
         let mut h = Fx(0);
         h.write(b);
-        let k = (h.finish() >> 40) as u32 % DICT_SHARDS;
-        let mut sh = self.shards[k as usize].lock().unwrap();
-        if let Some(&x) = sh.by_bytes.get(b) {
-            return x;
-        }
-        let i = sh.bytes.len() as u32;
+        let h = h.finish();
+        let k = (h >> 40) as u32 % DICT_SHARDS;
+        let i = self.shards[k as usize].lock().unwrap().index(b, h as u32) as u32;
         assert!(i < 1 << 24, "parallel search: more than 2^30 distinct values of variables");
-        let x = i * DICT_SHARDS + k;
-        let a: Arc<[u8]> = b.into();
-        sh.bytes.push(a.clone());
-        sh.by_bytes.insert(a, x);
-        x
-    }
-    /// The encoding of the value numbered `x`.
-    fn bytes(&self, x: u32) -> Arc<[u8]> {
-        self.shards[(x % DICT_SHARDS) as usize].lock().unwrap().bytes[(x / DICT_SHARDS) as usize].clone()
+        i * DICT_SHARDS + k
     }
     /// Appends the encoding of the value numbered `x` (`ser_var`).
     fn encode(&self, x: u32, out: &mut Vec<u8>) {
         if crate::hashcons::is_immediate(x) {
             ser_var(&crate::hashcons::value(x), out, &mut vec![]);
         } else {
-            out.extend_from_slice(&self.bytes(x));
+            out.extend_from_slice(self.shards[(x % DICT_SHARDS) as usize].lock().unwrap().get((x / DICT_SHARDS) as usize));
         }
     }
     /// The value numbered `x`.
@@ -130,10 +197,11 @@ impl Dict {
         if crate::hashcons::is_immediate(x) {
             return crate::hashcons::value(x);
         }
-        let b = self.bytes(x);
+        let sh = self.shards[(x % DICT_SHARDS) as usize].lock().unwrap();
+        let b = sh.get((x / DICT_SHARDS) as usize);
         let mut pos = 0;
-        let _len = get_u(&b, &mut pos);
-        de.value(&b, &mut pos)
+        let _len = get_u(b, &mut pos);
+        de.value(b, &mut pos)
     }
 }
 /// The candidates of `out` from `mark` on that were written as encodings (`ser_state`), as numbers.
@@ -165,8 +233,89 @@ struct Nums {
     ids: Vec<Vec<u32>>,
     /// by id: the number + 1 (0: not met)
     nums: Vec<u32>,
+    /// by id: the level (`level`) in which the value last came or went by its number
+    met: Vec<u32>,
+    /// the numbered levels of this thread so far
+    level: u32,
+    /// the ids met in the level before this one and in this one, each once
+    before: Vec<crate::hashcons::Id>,
+    now: Vec<crate::hashcons::Id>,
+    /// how many values the table of `hashcons` had at the start of the level before this one and of
+    /// this one
+    had: (usize, usize),
+    /// how many values were let go at the end of the level before this one, and how many the table
+    /// had built again by then (`hashcons::revived`)
+    let_go: u64,
+    revived: u64,
+    /// the levels at whose end nothing is let go: those still to come, and how many it was last
+    pause: u32,
+    wait: u32,
 }
 impl Nums {
+    /// The value with id `id` came or went by its number in this level.
+    #[inline]
+    fn meet(&mut self, id: crate::hashcons::Id) {
+        let m = &mut self.met[id as usize];
+        if *m != self.level {
+            *m = self.level;
+            self.now.push(id);
+        }
+    }
+    /// The end of a numbered level. The values that were met in the level before it and not in this
+    /// one are let go: the table of `hashcons` keeps their ids and builds them again from `dict` (the
+    /// one of every level of this thread) if they are asked for. Most are values of states of an
+    /// earlier level that no later state has (a set that only grows), and every worker would keep its
+    /// own copy of them to the end.
+    ///
+    /// A value that comes back costs a decoding. When a quarter of what one level let go was built
+    /// again in the next (a variable that goes back and forth between few values), nothing is let go
+    /// for a while, twice as long each time.
+    fn end_level(&mut self, dict: &Arc<Dict>, tmp: &mut Vec<u8>, out: &mut Vec<u8>) {
+        if self.level == 0 {
+            let (dict, mut de) = (dict.clone(), De::default());
+            crate::hashcons::set_source(Box::new(move |x| dict.value(&mut de, x)));
+        }
+        let revived = crate::hashcons::revived();
+        if (revived - self.revived) * 4 > self.let_go {
+            self.wait = (self.wait * 2).clamp(1, 1 << 16);
+            self.pause = self.wait;
+        } else if self.let_go > 0 {
+            self.wait = 0;
+        }
+        self.revived = revived;
+        self.let_go = 0;
+        let len = crate::hashcons::len() + 1;
+        if self.pause > 0 {
+            self.pause -= 1;
+        } else {
+            for &id in &self.before {
+                if self.met[id as usize] != self.level {
+                    self.let_go += crate::hashcons::release(id, self.nums[id as usize] - 1) as u64;
+                }
+            }
+            // The values interned in the level before this one that have no number here and that
+            // nothing holds: mostly those of successors that were not new (interned to ask a memo
+            // about them). Such a value is the value of a variable in a state some thread found, so
+            // it has a number; one that has none (a part of a value, a key of the step cache) stays.
+            for id in self.had.0 as u32..self.had.1 as u32 {
+                if self.nums.get(id as usize).is_some_and(|&x| x != 0) || !crate::hashcons::alone(id) {
+                    continue;
+                }
+                out.clear();
+                if !ser_var(&crate::hashcons::value(id), out, tmp) {
+                    continue;
+                }
+                if let Some(x) = dict.known(out) {
+                    self.note(x, id);
+                    self.let_go += crate::hashcons::release(id, x) as u64;
+                }
+            }
+        }
+        self.had = (self.had.1.max(1), len);
+        self.before.clear();
+        std::mem::swap(&mut self.before, &mut self.now);
+        self.level += 1;
+    }
     fn note(&mut self, x: u32, id: crate::hashcons::Id) {
         let (k, i) = ((x % DICT_SHARDS) as usize, (x / DICT_SHARDS) as usize);
         if self.ids.len() <= k {
@@ -179,8 +328,11 @@ impl Nums {
         let j = id as usize;
         if self.nums.len() <= j {
             self.nums.resize(j + 1, 0);
+            // (no level has this number: met in none)
+            self.met.resize(j + 1, u32::MAX);
         }
         self.nums[j] = x + 1;
+        self.meet(id);
     }
     /// The id of the value numbered `x` on this thread (interning it); None when it cannot be interned.
     #[inline]
@@ -191,6 +343,7 @@ impl Nums {
         let (k, i) = ((x % DICT_SHARDS) as usize, (x / DICT_SHARDS) as usize);
         if let Some(&y) = self.ids.get(k).and_then(|v| v.get(i)) {
             if y != 0 {
+                self.meet(y - 1);
                 return Some(y - 1);
             }
         }
@@ -206,6 +359,7 @@ impl Nums {
         }
         if let Some(&y) = self.nums.get(id as usize) {
             if y != 0 {
+                self.meet(id);
                 return Some(y - 1);
             }
         }
@@ -214,7 +368,10 @@ impl Nums {
             return None;
         }
         let x = dict.number(out);
-        self.note(x, id);
+        // (not remembered for a value with a string private to this worker: see `codec::new_code`)
+        if !impure_pending() {
+            self.note(x, id);
+        }
         Some(x)
     }
 }
@@ -232,6 +389,7 @@ struct Ent {
     /// length of its serialized state in `ChunkOut::bytes` (0 = not sent)
     len: u32,
 }
+#[derive(Clone)]
 enum Event {
     /// a violation, an error or a deadlock: the sequential search reports it
     Check,
@@ -242,6 +400,8 @@ enum Event {
 struct ChunkOut {
     start: usize,
     done: usize,
+    /// the worker
+    by: u32,
     /// what stopped the worker at state `start + done`
     event: Option<Event>,
     /// per state: generated successors, number of entries in `ent`
@@ -253,12 +413,62 @@ struct ChunkOut {
     by_group: Vec<Vec<(u64, u32)>>,
     /// id mode: the candidates as numbers (`Dict`), `nv` per entry, instead of `bytes`
     nums: Vec<u32>,
+    /// temporal properties without the states (`LiveBits`): per state its row, and per entry the word
+    /// of its step
+    live: Vec<u8>,
+    aux: Vec<u64>,
+    /// under a VIEW: `LivePlan::eval_step` of the step of each entry
+    slive: Vec<u8>,
+    /// `-coverage`: the action of every successor generated, state after state, and per state where
+    /// its successors end (`ChunkOut::acts_of`)
+    acts: Vec<u32>,
+    acts_end: Vec<u32>,
+    /// a block of the enumeration of the initial states (`enumerate_init`): where the encoding of each
+    /// state found ends in `bytes`
+    cands: Vec<u32>,
+    /// `-continue`: the numbers of the states with a step that violates something (`stops`)
+    marked: Vec<usize>,
+}
+impl ChunkOut {
+    /// How many states of each of `chunks` (by position, the first at state `pos` of the level) come
+    /// before `p`, the first state a worker stopped at, and what stopped it there.
+    fn upto<'a>(chunks: impl Iterator<Item = &'a ChunkOut>, mut pos: usize, p: usize) -> (Vec<usize>, Option<Event>) {
+        let mut event = None;
+        let mut upto = vec![];
+        for c in chunks {
+            if c.start + c.done == p && c.event.is_some() {
+                event = c.event.clone();
+            }
+            let u = if c.start >= p { 0 } else { c.done.min(p - c.start) };
+            if u > 0 {
+                assert_eq!(c.start, pos, "parallel search: a part of the level is missing");
+                pos += u;
+            }
+            upto.push(u);
+        }
+        assert_eq!(pos, p, "parallel search: a part of the level is missing");
+        (upto, event)
+    }
+    /// `-coverage`: notes the actions of the successors of the state that has just been expanded.
+    fn cover(&mut self, acts: impl Iterator<Item = u32>) {
+        self.acts.extend(acts);
+        self.acts_end.push(self.acts.len() as u32);
+    }
+    /// The actions of the successors of state `k` of the chunk (nothing without `-coverage`).
+    fn acts_of(&self, k: usize) -> &[u32] {
+        match self.acts_end.get(k) {
+            Some(&end) => &self.acts[if k == 0 { 0 } else { self.acts_end[k - 1] as usize }..end as usize],
+            None => &[],
+        }
+    }
 }
 /// Who found each fingerprint first in a level, as far as the workers can tell while they expand it
 /// (id mode, `Par::level_ids`): fingerprint -> the smallest position (state of the level, successor)
 /// it was found at so far. A worker that finds a fingerprint at a later position than one already
 /// noted drops it: that is not the occurrence the sequential search meets first. (Only a shortcut: the
-/// claim after the level decides; a fingerprint that finds no room here is a candidate.)
+/// claim after the level decides; a fingerprint that finds no room here is a candidate.) A state
+/// outside the constraints is noted as well, so that it is evaluated once in a level and not at every
+/// occurrence.
 struct Firsts {
     keys: Box<[std::sync::atomic::AtomicU64]>,
     /// the complement of the earliest position (0: none yet; zeroed memory is a table with nothing in it)
@@ -303,12 +513,77 @@ struct Job {
     /// what the sequential search measured of the step cache (see `Plans::adopt`)
     verdicts: Arc<[crate::compile::Verdict]>,
     frontier: Arc<Batch>,
+    /// the states of `frontier` to expand: all, or those on one side of a pause (`Par::paused`)
+    span: Range<usize>,
     lvl: u32,
     chunk: usize,
     next: AtomicUsize,
+    /// id mode: per worker, the chunks it takes first, in order: those of the states it found in the
+    /// level before, whose values it has (any other worker decodes and interns them again). `taken`
+    /// says which chunks a worker has; one with none of its own left takes the others' from the end of
+    /// the level (`steal`: how many are left to look at from there). The order in which chunks are
+    /// expanded decides nothing in id mode: `Firsts` and `Claim` go by position. Empty: in order.
+    mine: Vec<Vec<u32>>,
+    taken: Box<[std::sync::atomic::AtomicBool]>,
+    steal: AtomicUsize,
     /// smallest position at which a worker stopped; states behind it are not expanded
     stop: AtomicUsize,
     fps: Arc<FpSet>,
+    /// the enumeration of the initial states, shared out among this many workers (`enumerate_init`);
+    /// 0 for a level
+    parts: usize,
+}
+impl Job {
+    fn new(init: bool, frontier: Arc<Batch>, lvl: u32, chunk: usize, firsts: Option<Firsts>, dict: Option<Arc<Dict>>, eng: &Engine) -> Job {
+        // (id mode: a worker starts with the chunks of the states it found)
+        let mine = if firsts.is_some() { Job::share(&frontier, chunk, eng.txs.len()) } else { vec![] };
+        let chunks = mine.iter().map(|m| m.len()).sum();
+        let taken = (0..chunks).map(|_| Default::default()).collect();
+        Job { init, firsts, dict, verdicts: eng.verdicts.clone(), span: 0..frontier.len(), frontier, lvl, chunk, next: AtomicUsize::new(0), mine, taken, steal: AtomicUsize::new(chunks), stop: AtomicUsize::new(usize::MAX), fps: eng.fps.clone(), parts: 0 }
+    }
+    /// Who takes which chunks first (see `mine`): the worker that found the chunk's first state, or for
+    /// states nobody found (a level the main thread searched), a stretch of the level.
+    fn share(frontier: &Batch, chunk: usize, workers: usize) -> Vec<Vec<u32>> {
+        let chunks = frontier.len().div_ceil(chunk);
+        let mut mine = vec![vec![]; workers];
+        let mut run = 0;
+        for k in 0..chunks {
+            while frontier.found_by.get(run + 1).is_some_and(|r| r.0 <= k * chunk) {
+                run += 1;
+            }
+            let w = match frontier.found_by.get(run) {
+                Some(r) => r.1 as usize,
+                None => k * workers / chunks,
+            };
+            mine[w.min(workers - 1)].push(k as u32);
+        }
+        mine
+    }
+    /// anabasis: the start of the first chunk no worker has taken yet: every chunk before it is searched.
+    fn untaken(&self) -> usize {
+        let k = if self.mine.is_empty() { self.next.load(Ordering::Relaxed) } else { self.taken.iter().position(|t| !t.load(Ordering::Relaxed)).unwrap_or(self.taken.len()) };
+        k.saturating_mul(self.chunk).saturating_add(self.span.start)
+    }
+    /// The next chunk for worker `me` (`own`: how far it is in its own chunks); None when there is none
+    /// left.
+    fn take(&self, me: usize, own: &mut usize) -> Option<usize> {
+        if self.mine.is_empty() {
+            let k = self.next.fetch_add(1, Ordering::Relaxed);
+            return (k.saturating_mul(self.chunk) < self.span.len()).then_some(k);
+        }
+        while let Some(&k) = self.mine[me].get(*own) {
+            *own += 1;
+            if !self.taken[k as usize].swap(true, Ordering::Relaxed) {
+                return Some(k as usize);
+            }
+        }
+        while let Ok(k) = self.steal.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |k| k.checked_sub(1)) {
+            if !self.taken[k - 1].swap(true, Ordering::Relaxed) {
+                return Some(k - 1);
+            }
+        }
+        None
+    }
 }
 enum ToWorker {
     Level(Arc<Job>),
@@ -391,6 +666,8 @@ enum FromWorker {
     Done,
     /// a claim or a grow is done (on this worker's side)
     Finished,
+    /// anabasis: the worker panicked (upstream's binary ends with the process then)
+    Died,
 }
 #[derive(Clone, Copy)]
 struct Flags {
@@ -399,12 +676,27 @@ struct Flags {
     record: bool,
     /// ... and the successor states themselves (liveness under VIEW or SYMMETRY)
     keep_states: bool,
+    /// the workers evaluate the predicates of the temporal properties (`Checker::bits`); with `real`,
+    /// they also tell the steps of a state apart by the states they lead to
+    bits: bool,
+    real: bool,
+    /// ... and the action of every successor (`-coverage`)
+    cover: bool,
+    /// `-continue`
+    continuation: bool,
 }
 
 /// The host of a worker's evaluator: nothing may be read from or written to the outside by a worker.
-struct GuardHost;
+/// anabasis: it can be told to stop (`Engine::stop`).
+struct GuardHost(Arc<AtomicBool>);
 const IO: &str = "an operator that prints or does input/output";
 impl Host for GuardHost {
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn has_cancel(&self) -> bool {
+        true
+    }
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
         worker_impure(IO);
         Err(path.to_string())
@@ -436,17 +728,21 @@ impl Host for GuardHost {
         worker_impure("the clock");
         0.0
     }
+    fn install(&self) -> String {
+        worker_impure(IO);
+        String::new()
+    }
 }
 
 /// The recipe by which a worker thread builds its own copy of the model: the configuration text and
 /// the module sources the main thread read.
-pub fn model_factory(root_name: String, cfg_text: String, sources: Vec<(String, String)>) -> Arc<dyn Fn() -> R<Model> + Send + Sync> {
+pub fn model_factory(root_name: String, cfg_text: String, sources: Vec<(String, String)>) -> Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> {
     let sources = Arc::new(sources);
-    Arc::new(move || {
+    Arc::new(move |stop| {
         let cfg = crate::cfg::parse_config(&cfg_text)?;
         let src = sources.clone();
         let resolve: crate::modules::SourceResolver = Box::new(move |name: &str| src.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()));
-        build_model(&root_name, resolve, &cfg, Rc::new(GuardHost))
+        build_model(&root_name, resolve, &cfg, Rc::new(GuardHost(stop)))
     })
 }
 
@@ -471,18 +767,28 @@ fn prefer_fast_cores() {
 #[cfg(not(target_os = "macos"))]
 fn prefer_fast_cores() {}
 
-fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, rx: Receiver<ToWorker>, tx: Sender<FromWorker>, busy: Arc<Busy>) {
+fn worker_main(me: usize, factory: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync>, stop: Arc<AtomicBool>, flags: Flags, rx: Receiver<ToWorker>, tx: Sender<FromWorker>, busy: Arc<Busy>) {
     set_stack_limit(STACK - (64 << 20));
     set_worker(true);
     prefer_fast_cores();
-    let model = match factory() {
+    let model = match factory(stop) {
         Ok(m) => m,
         Err(_) => {
             let _ = tx.send(FromWorker::Ready(Err("a worker could not load the specification".into())));
             return;
         }
     };
-    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
+    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: flags.continuation });
+    let mut scratch = Scratch::default();
+    if flags.bits {
+        // this thread's copy of what the main thread has (`liveness::model_check`): the same
+        // formulas, normalised in the same way
+        scratch.live = crate::liveness::PreparedLiveness::new(&model, &ck).ok().flatten().and_then(|p| p.plan(&model, &ck));
+        if scratch.live.is_none() {
+            let _ = tx.send(FromWorker::Ready(Err("a worker could not prepare the temporal properties".into())));
+            return;
+        }
+    }
     if let Some(what) = take_impure() {
         let _ = tx.send(FromWorker::Ready(Err(format!("loading the specification uses {}", what))));
         return;
@@ -493,10 +799,11 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
     let mut de = De::default();
     let mut succs: Vec<StateRef> = vec![];
     let mut acts: Vec<u32> = vec![];
-    let mut scratch = Scratch::default();
     let mut sbuf: Vec<u8> = vec![];
     let nvars = model.vars.len();
     let idmode = ck.is_flat() && !flags.record && ck.caching();
+    // (a worker on values keeps no state: what it interns, it interns for the step cache)
+    ck.spare(!idmode);
     loop {
         let job = match rx.recv() {
             Ok(ToWorker::Level(job)) => job,
@@ -519,21 +826,36 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
             _ => break,
         };
         ck.adopt(&job.verdicts);
+        if job.parts > 0 {
+            let sent = enumerate_init(&ck, &job, &tx);
+            drop(job);
+            if !sent || tx.send(FromWorker::Done).is_err() {
+                return;
+            }
+            continue;
+        }
         // fingerprints this worker has met in this level
         let mut local = FpSet::with_capacity(1 << 10);
         let t_job = std::time::Instant::now();
         {
             let fps = &*job.fps;
-            let n = job.frontier.len();
-            loop {
-                let start = job.next.fetch_add(1, Ordering::Relaxed).saturating_mul(job.chunk);
-                if start >= n || start > job.stop.load(Ordering::Relaxed) {
-                    break;
+            let mut own = 0;
+            while let Some(k) = job.take(me, &mut own) {
+                let start = job.span.start + k * job.chunk;
+                if start > job.stop.load(Ordering::Relaxed) {
+                    // (behind a state a worker stopped at: nothing to do; the chunks are not all in order)
+                    continue;
                 }
-                let end = (start + job.chunk).min(n);
-                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![] };
+                let end = (start + job.chunk).min(job.span.end);
+                let mut out = ChunkOut { start, done: 0, by: me as u32, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![], slive: vec![], acts: vec![], acts_end: vec![], cands: vec![], marked: vec![] };
                 for i in start..end {
                     if i > job.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // anabasis: the run is over (`Host::cancelled`): the worker stops here, as at an error
+                    if ck.ev.host.borrow().cancelled() {
+                        job.stop.fetch_min(i, Ordering::Relaxed);
+                        out.event = Some(Event::Check);
                         break;
                     }
                     // a numbered level: the ids by number (the values only if something needs them), or,
@@ -561,9 +883,10 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                         de.state(sb, nvars)
                     };
                     let mark = (out.ent.len(), out.bytes.len(), out.nums.len());
+                    let live_mark = (out.live.len(), out.aux.len(), out.slive.len());
                     let firsts = job.firsts.as_ref().map(|f| (f, i as u64));
                     let numbers = job.dict.as_deref().map(|d| (d, if lazy { xs } else { None }));
-                    let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, fps, &mut local, firsts, numbers, &mut de, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
+                    let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, fps, &mut local, firsts, numbers, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
                     if let (Some(dict), None) = (&job.dict, &event) {
                         // (candidates found as values: their encodings to numbers)
                         number_encodings(dict, &mut out, mark, nvars);
@@ -572,10 +895,16 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     if let Some(what) = take_impure() {
                         event = Some(Event::Fallback(format!("the specification uses {}", what)));
                     }
+                    if ck.cont.met.take() {
+                        out.marked.push(job.frontier.base + i);
+                    }
                     if let Some(e) = event {
                         out.ent.truncate(mark.0);
                         out.bytes.truncate(mark.1);
                         out.nums.truncate(mark.2);
+                        out.live.truncate(live_mark.0);
+                        out.aux.truncate(live_mark.1);
+                        out.slive.truncate(live_mark.2);
                         for g in out.by_group.iter_mut() {
                             while g.last().is_some_and(|x| x.1 as usize >= mark.0) {
                                 g.pop();
@@ -594,6 +923,9 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                 }
             }
         }
+        if let Some(dict) = &job.dict {
+            scratch.nums.end_level(dict, &mut scratch.tmp, &mut scratch.tmp2);
+        }
         // (before `Done`: the main thread reads the counters after the last level)
         busy.ns.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::Relaxed);
         drop(job);
@@ -604,16 +936,14 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
     if let Some(r) = ck.eval_report() {
         eprint!("{}: {}", std::thread::current().name().unwrap_or("worker"), r);
     }
-    // the process is about to end or goes on without this thread: nothing here is worth tearing down
-    std::mem::forget(ck);
-    std::mem::forget(model);
+    // anabasis: upstream forgets the checker and the model here, as its process is about to end; here
+    // they are dropped, and the thread's arena frees the rest (`Engine::spawn`)
 }
 
 /// Expands one state as the sequential loop does (same evaluations in the same order, same TLCGet("level")),
 /// without its bookkeeping. Some(..) when the state has to go to the sequential search instead.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, de: &mut De, out: &mut ChunkOut, succs: &mut Vec<StateRef>, acts: &mut Vec<u32>, flags: Flags, scratch: &mut Scratch) -> Option<Event> {
+fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, out: &mut ChunkOut, succs: &mut Vec<StateRef>, acts: &mut Vec<u32>, flags: Flags, scratch: &mut Scratch) -> Option<Event> {
     let m = ck.model;
     let ev = ck.ev;
     let level = &ev.stats.level;
@@ -623,11 +953,11 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
     if ck.is_flat() && !flags.record {
         // As the sequential loop in flat mode: the successors are rows of a buffer, their fingerprints
         // are the parent's with the changed variables replaced, and a state is built (for the
-        // invariants) only for a successor that may be new. There are no constraints and no action
-        // properties in this mode.
+        // invariants and the constraints) only for a successor that may be new. (A state outside the
+        // constraints is never in the set: `in_model`.)
         let nv = ck.model.vars.len();
         if !scratch.cur.is_empty() {
-            return expand_ids(ck, s, sb, lvl, fps, local, firsts, numbers, de, out, flags, scratch);
+            return expand_ids(ck, s, sb, lvl, fps, local, firsts, numbers, out, flags, scratch);
         }
         scratch.rows.clear();
         if ck.successors_flat(s, &mut scratch.rows, acts).is_err() {
@@ -646,7 +976,27 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 Ok(fp) => fp,
                 Err(_) => return Some(Event::Check),
             };
-            let candidate = fps.get(fp).is_none() && local.put(fp, 0).is_none();
+            let mut candidate = fps.get(fp).is_none();
+            let mut t = None;
+            if candidate && !m.constraints.is_empty() {
+                // (a state outside the constraints has its invariants evaluated wherever it is met, as in
+                // the sequential search, and is never a candidate)
+                let u = StateData::new(row.to_vec());
+                match in_model(ck, &u) {
+                    Some(true) => t = Some(u),
+                    Some(false) => {
+                        if !m.invariants.is_empty() && state_stops(ck, &u, None) {
+                            return Some(Event::Check);
+                        }
+                        candidate = false;
+                    }
+                    None => return Some(Event::Check),
+                }
+            }
+            candidate = candidate && local.put(fp, 0).is_none();
+            if candidate && t.is_none() && !m.invariants.is_empty() {
+                t = Some(StateData::new(row.to_vec()));
+            }
             if candidate {
                 let mark = out.bytes.len();
                 if !ser_row(row, s, sb, &scratch.spans, &mut out.bytes, &mut scratch.tmp) {
@@ -656,21 +1006,29 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                     out.by_group[FpSet::segment(fp) % CLAIM_GROUPS].push((fp, out.ent.len() as u32));
                 }
                 out.ent.push(Ent { fp, act: acts[i], kind: CAND, len: (out.bytes.len() - mark) as u32 });
-                if !m.invariants.is_empty() {
-                    let t = StateData::new(row.to_vec());
-                    for ii in 0..m.invariants.len() {
-                        if !matches!(ck.eval_invariant(ii, &t), Ok(true)) {
-                            return Some(Event::Check);
-                        }
+                if let Some(t) = t.as_ref().filter(|_| !m.invariants.is_empty()) {
+                    if state_stops(ck, t, None) {
+                        return Some(Event::Check);
                     }
                 }
             }
             level.set(lvl as i64);
+            if !m.implied_actions.is_empty() {
+                // (an action property looks at every step, also one to a known state)
+                let t = reused(&mut scratch.step, nv);
+                t.refill_from(row);
+                if m.implied_actions.iter().find_map(|p| step_stops(ck, p, s, &t)) == Some(true) {
+                    return Some(Event::Check);
+                }
+            }
         }
         if acts.is_empty() && flags.check_deadlock {
             return Some(Event::Check);
         }
         out.src.push((acts.len() as u64 + extra, (out.ent.len() - first) as u32));
+        if flags.cover {
+            out.cover(acts.iter().copied());
+        }
         return None;
     }
     if ck.successors(s, succs, acts).is_err() {
@@ -679,13 +1037,16 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
     let extra = ev.extra_generated.replace(0);
     let first = out.ent.len();
     var_spans(sb, ck.model.vars.len(), &mut scratch.spans);
+    scratch.live_fp.clear();
+    scratch.live_at.clear();
+    scratch.live_seen = Default::default();
     for i in 0..succs.len() {
         let t = &succs[i];
         let act = acts[i];
         let fp: R<Option<u64>> = (|| {
             level.set(lvl as i64 + 1);
-            for c in &m.constraints {
-                if !ck.eval_pred(c, t, None)? {
+            for c in 0..m.constraints.len() {
+                if !ck.eval_constraint(c, t)? {
                     return Ok(None);
                 }
             }
@@ -719,26 +1080,43 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                     return Some(Event::Fallback(UNSENDABLE.into()));
                 }
                 out.ent.push(Ent { fp: word, act, kind, len: (out.bytes.len() - mark) as u32 });
-            }
-        }
-        if unseen {
-            for ii in 0..m.invariants.len() {
-                if !matches!(ck.eval_invariant(ii, t), Ok(true)) {
-                    return Some(Event::Check);
+                if let Some(plan) = &scratch.live {
+                    // (the class of the step: see `LiveBits`; the merge finds it by the ids otherwise)
+                    let n = scratch.live_fp.len();
+                    let mut class = 0;
+                    if flags.real {
+                        let before = if scratch.live_seen.seen(fp) { (0..n).find(|&j| scratch.live_fp[j] == fp && crate::liveness::same_state(&succs[scratch.live_at[j]], t)) } else { None };
+                        class = before.unwrap_or(n);
+                        scratch.live_fp.push(fp);
+                        scratch.live_at.push(i);
+                    }
+                    out.aux.push(plan.step_word(s, t, act as usize) | class as u64);
+                    if plan.view {
+                        plan.eval_step(ck, t, &mut out.slive);
+                    }
                 }
             }
         }
+        if unseen && state_stops(ck, t, None) {
+            return Some(Event::Check);
+        }
         level.set(lvl as i64);
-        for p in &m.implied_actions {
-            if !matches!(ck.eval_pred(p, s, Some(t)), Ok(true)) {
-                return Some(Event::Check);
-            }
+        if m.implied_actions.iter().find_map(|p| step_stops(ck, p, s, t)) == Some(true) {
+            return Some(Event::Check);
         }
     }
     if succs.is_empty() && flags.check_deadlock {
         return Some(Event::Check);
     }
+    if let Some(plan) = &scratch.live {
+        // the state is expanded: the predicates of the temporal properties in it, as the sequential
+        // loop evaluates them at this point
+        plan.eval_state(ck, s, &mut out.live);
+    }
     out.src.push((succs.len() as u64 + extra, (out.ent.len() - first) as u32));
+    if flags.cover {
+        out.cover(acts.iter().copied());
+    }
     None
 }
 
@@ -747,8 +1125,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
 /// rows of ids, and a candidate is encoded from the parent's encoding and the values of the ids that
 /// differ.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, de: &mut De, out: &mut ChunkOut, flags: Flags, scratch: &mut Scratch) -> Option<Event> {
+fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, out: &mut ChunkOut, flags: Flags, scratch: &mut Scratch) -> Option<Event> {
     use crate::hashcons::NOT_INTERNED;
     let m = ck.model;
     let ev = ck.ev;
@@ -764,8 +1141,16 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
     }
     let fpx = scratch.terms.fp_ctx(fps);
     let ids_now: Vec<crate::hashcons::Id> = if lazy { cur.clone() } else { vec![] };
-    let fill = || s.refill(|v| v.extend(ids_now.iter().map(|&x| crate::hashcons::value(x))));
-    if ck.successors_ids(s, if lazy { Some(&fill) } else { None }, cur, &scratch.idrows, Some(&fpx)).is_err() {
+    // (the parent has its values, or gets them when something needs them)
+    let full = Cell::new(!lazy);
+    let fill = || {
+        if !full.replace(true) {
+            s.refill_with(|v| v.extend(ids_now.iter().map(|&x| crate::hashcons::value(x))));
+        }
+    };
+    // (an action property looks at every step, also one to a known state: no successor is dropped)
+    let props = !m.implied_actions.is_empty();
+    if ck.successors_ids(s, if lazy { Some(&fill) } else { None }, cur, &scratch.idrows, if props { None } else { Some(&fpx) }).is_err() {
         return Some(Event::Check);
     }
     let extra = ev.extra_generated.replace(0);
@@ -801,6 +1186,16 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
     }
     level.set(lvl as i64 + 1);
     for i in 0..n {
+        if props {
+            let Some(row) = row_of(ck, &rows, i, nv, cur, &mut scratch.recipe_row) else { return Some(Event::Check) };
+            let buf = scratch.step.get_or_insert_with(|| StateData::blank(nv));
+            level.set(lvl as i64);
+            let bad = ck.step_holds_ids(s, &fill, None, buf, (cur, row, &rows), |p, t| step_stops(ck, p, s, t));
+            level.set(lvl as i64 + 1);
+            if bad == Some(true) {
+                return Some(Event::Check);
+            }
+        }
         let fp = match scratch.fps[i] {
             Some(fp) => fp,
             None => return Some(Event::Check),
@@ -808,31 +1203,68 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         if fps.get(fp).is_some() {
             continue;
         }
+        // (before the constraints: an occurrence that is not the first of the level is in the set
+        // when the sequential search meets it, or is a state outside the constraints, which the
+        // first occurrence has evaluated; the earliest occurrence is never dropped)
         let first = match firsts {
             // (position: the state in the level, then the successor; past 2^24 successors, every one is a candidate)
             Some((f, at)) if i < 1 << 24 => f.first(fp, at << 24 | i as u64),
             Some(_) => true,
             None => local.put(fp, 0).is_none(),
         };
-        if !first {
+        // (`-continue` reports a violation outside the constraints at every occurrence)
+        if !first && (!flags.continuation || m.constraints.is_empty()) {
             continue;
         }
-        let row: &[crate::hashcons::Id] = match rows.row(i, nv) {
-            Some(row) => row,
-            None => {
-                let rc = rows.meta.recipe_of(i).expect("a successor without a row is a recipe");
-                if !ck.build_recipe(rc, cur, &mut scratch.recipe_row) {
-                    // (its changes do not apply after all: the sequential search finds out why)
-                    return Some(Event::Check);
+        // (a state outside the constraints has its invariants evaluated where it is first met in a
+        // level, and is never a candidate)
+        let mut built = None;
+        // (whether the values of the successor were interned to ask the memos by ids: `Keying`)
+        let mut keyed = None;
+        if !m.constraints.is_empty() {
+            let Some(row) = row_of(ck, &rows, i, nv, cur, &mut scratch.recipe_row) else { return Some(Event::Check) };
+            // (known by the values the constraints read, as in the sequential search; with debug
+            // assertions evaluated all the same)
+            let k = (!m.invariants.is_empty() || !ck.constraints_paused()) && scratch.keying.on() && rows.interned(i, nv, &mut scratch.key_row);
+            keyed = Some(k);
+            let row = if k { &scratch.key_row } else { row };
+            let known = ck.constraints_known(cur, row);
+            let mut t = None;
+            let inside = match known {
+                Some(k) if !cfg!(debug_assertions) => k,
+                _ => {
+                    let u = StateData::new(row.iter().map(|&x| rows.value(x)).collect());
+                    let Ok(b) = ck.eval_constraints(&u, known.is_none().then_some(row)) else { return Some(Event::Check) };
+                    assert!(known.is_none_or(|k| k == b), "a state known to satisfy the constraints or not does otherwise");
+                    t = Some(u);
+                    b
                 }
-                &scratch.recipe_row
+            };
+            if !inside {
+                if !m.invariants.is_empty() && (!ck.invariants_known(Some(cur), row, &[]) || cfg!(debug_assertions)) {
+                    let t = t.unwrap_or_else(|| StateData::new(row.iter().map(|&x| rows.value(x)).collect()));
+                    if state_stops(ck, &t, Some(row)) {
+                        return Some(Event::Check);
+                    }
+                }
+                continue;
             }
-        };
+            if !first {
+                continue;
+            }
+            built = t;
+        }
+        let Some(row) = row_of(ck, &rows, i, nv, cur, &mut scratch.recipe_row) else { return Some(Event::Check) };
+        // (whether the values of the candidate are interned to ask the memos by ids: `Keying`)
+        let have = keyed.unwrap_or_else(|| !m.invariants.is_empty() && scratch.keying.on() && rows.interned(i, nv, &mut scratch.key_row));
         let mark = out.bytes.len();
         match numbers {
             Some((dict, _)) => {
+                // (by the ids where the values are interned: this thread then knows the state when
+                // it comes back by its numbers, and decodes and interns nothing)
+                let ids = if have { &scratch.key_row } else { row };
                 for k in 0..nv {
-                    let x = row[k];
+                    let x = ids[k];
                     let y = if x == cur[k] {
                         Some(scratch.pnums[k])
                     } else if x < NOT_INTERNED {
@@ -864,22 +1296,83 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         }
         out.by_group[FpSet::segment(fp) % CLAIM_GROUPS].push((fp, out.ent.len() as u32));
         out.ent.push(Ent { fp, act: rows.meta.found[i].act, kind: CAND, len: (out.bytes.len() - mark) as u32 });
-        if !m.invariants.is_empty() {
-            let t = StateData::new(row.iter().map(|&x| rows.value(x)).collect());
-            for ii in 0..m.invariants.len() {
-                if !matches!(ck.eval_invariant(ii, &t), Ok(true)) {
-                    return Some(Event::Check);
-                }
+        // (an invariant known to hold in this state is not evaluated, and no values are built when all
+        // are: `Checker::invariants_known`; with debug assertions they are evaluated all the same)
+        // (asked by ids, for which the values of the candidate are interned while that pays)
+        let keyed = !m.invariants.is_empty() && have;
+        let ids = if keyed { &scratch.key_row } else { row };
+        let known = m.invariants.is_empty() || ck.invariants_known(Some(cur), ids, &[]);
+        if keyed {
+            scratch.keying.note(ck.interning_paid(row));
+        }
+        if !known || cfg!(debug_assertions) && !m.invariants.is_empty() {
+            let t = built.unwrap_or_else(|| StateData::new(row.iter().map(|&x| rows.value(x)).collect()));
+            if state_stops(ck, &t, Some(ids)) {
+                return Some(Event::Check);
             }
         }
     }
-    let _ = de;
     level.set(lvl as i64);
     if n == 0 && flags.check_deadlock {
         return Some(Event::Check);
     }
     out.src.push((n as u64 + extra, (out.ent.len() - first) as u32));
+    if flags.cover {
+        out.cover(rows.meta.found.iter().map(|f| f.act));
+    }
     None
+}
+
+/// Whether a worker stops at an invariant or an action property that gave `res`, which is not TRUE. With
+/// `-continue` it does not at a violation: it marks the state it is expanding (`Checker::report_marked`).
+#[cold]
+fn stops(ck: &Checker, res: R<bool>) -> bool {
+    if res.is_err() || !ck.opts.continuation {
+        return true;
+    }
+    if ck.model.alias.as_ref().is_some_and(|p| !crate::compile::same_again_in(p.e, &p.ctx)) {
+        // (it may read the counts, which only the sequential search has for this step)
+        return worker_impure("an ALIAS that may depend on the order of exploration");
+    }
+    ck.cont.met.set(true);
+    false
+}
+/// `stops` for the invariants in the successor `t` (`ids`: as for `Checker::broken_invariant`).
+fn state_stops(ck: &Checker, t: &StateRef, ids: Option<&[crate::hashcons::Id]>) -> bool {
+    ck.broken_invariant(t, ids).is_some_and(|(_, res)| stops(ck, res))
+}
+/// `stops` for the action property `p` on the step from `s` to `t`; None when it holds.
+fn step_stops(ck: &Checker, p: &Pred, s: &StateRef, t: &StateRef) -> Option<bool> {
+    match ck.eval_pred(p, s, Some(t)) {
+        Ok(true) => None,
+        res => Some(stops(ck, res)),
+    }
+}
+
+/// The row of successor `i`: its own, or built from its recipe in `buf`; None when the recipe's changes
+/// do not apply after all (the sequential search finds out why).
+fn row_of<'a>(ck: &Checker, rows: &'a crate::stepcache::Rows, i: usize, nv: usize, cur: &[crate::hashcons::Id], buf: &'a mut Vec<crate::hashcons::Id>) -> Option<&'a [crate::hashcons::Id]> {
+    match rows.row(i, nv) {
+        Some(row) => Some(row),
+        None => {
+            let rc = rows.meta.recipe_of(i).expect("a successor without a row is a recipe");
+            ck.build_recipe(rc, cur, buf).then_some(&buf[..])
+        }
+    }
+}
+
+/// Whether a successor that may be new satisfies the constraints (which give the same every time in
+/// the same state, see `Checker::is_flat`); None when one cannot be evaluated, which the sequential
+/// search reports.
+fn in_model(ck: &Checker, t: &StateRef) -> Option<bool> {
+    for c in 0..ck.model.constraints.len() {
+        match ck.eval_constraint(c, t) {
+            Ok(true) => {}
+            Ok(false) => return Some(false),
+            Err(_) => return None,
+        }
+    }
+    Some(true)
 }
 
 /// The same for a candidate initial state: constraints, fingerprint, invariants and implied initial
@@ -888,8 +1381,8 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
     let m = ck.model;
     ck.ev.stats.level.set(1);
     let fp: R<Option<u64>> = (|| {
-        for c in &m.constraints {
-            if !ck.eval_pred(c, s, None)? {
+        for c in 0..m.constraints.len() {
+            if !ck.eval_constraint(c, s)? {
                 return Ok(None);
             }
         }
@@ -908,7 +1401,10 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
         }
     }
     if unseen {
-        for p in m.invariants.iter().chain(m.implied_inits.iter()) {
+        if ck.broken_invariant(s, None).is_some() {
+            return Some(Event::Check);
+        }
+        for p in &m.implied_inits {
             if !matches!(ck.eval_pred(p, s, None), Ok(true)) {
                 return Some(Event::Check);
             }
@@ -916,6 +1412,90 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
     }
     out.src.push((1, (fp.is_some() && unseen) as u32));
     None
+}
+
+/// Leaves per block of the enumeration of the initial states that is shared out (`enumerate_init`),
+/// unless EVERYSTATE_PAR_CHUNK says otherwise.
+const INIT_BLOCK: usize = 1024;
+
+/// A worker's part of the enumeration of the initial states (`Par::init_enum`). Every worker goes
+/// through the enumeration up to its leaves (`checker::Leaves`), and on with those of every `parts`th
+/// block of `job.chunk` leaves, starting with the block of its number. For each block it reports the
+/// states found, their encodings, and what `expand_init` finds of each; anything that stops it stops the
+/// others too. False when the main thread has gone.
+fn enumerate_init(ck: &Checker, job: &Job, tx: &Sender<FromWorker>) -> bool {
+    let w = job.next.fetch_add(1, Ordering::Relaxed) as u64;
+    let (parts, block, nvars) = (job.parts as u64, job.chunk as u64, ck.model.vars.len());
+    let blank = |b: usize| ChunkOut { start: b, done: 0, by: 0, event: None, src: vec![], ent: vec![], bytes: vec![], by_group: vec![], nums: vec![], live: vec![], aux: vec![], slive: vec![], acts: vec![], acts_end: vec![], cands: vec![], marked: vec![] };
+    let out: RefCell<Option<ChunkOut>> = RefCell::new(None);
+    let gone = Cell::new(false);
+    let take = |i: u64| -> R<bool> {
+        let b = i / block;
+        if b % parts != w {
+            return Ok(false);
+        }
+        if gone.get() || job.stop.load(Ordering::Relaxed) != usize::MAX {
+            return Err(Box::new(Fail::Found));
+        }
+        let mut o = out.borrow_mut();
+        if o.as_ref().is_none_or(|o| o.start != b as usize) {
+            if let Some(full) = o.replace(blank(b as usize)) {
+                if full.done > 0 && tx.send(FromWorker::Chunk(full)).is_err() {
+                    gone.set(true);
+                    return Err(Box::new(Fail::Found));
+                }
+            }
+        }
+        Ok(true)
+    };
+    let leaves = crate::checker::Leaves::new(&take);
+    let mut local = FpSet::with_capacity(1 << 10);
+    // (the level the sequential code enumerates at; `expand_init` checks a state at level 1)
+    ck.ev.stats.level.set(0);
+    let r = ck.each_init_leaves(&leaves, &mut |s| {
+        let mut o = out.borrow_mut();
+        let o = o.as_mut().expect("a state is found after a leaf that is taken");
+        let mark = o.bytes.len();
+        let mut event = expand_init(ck, &s, &mut local, o);
+        ck.ev.stats.level.set(0);
+        if event.is_none() && !ser_state(&s, nvars, &mut o.bytes) {
+            event = Some(Event::Fallback(UNSENDABLE.into()));
+        }
+        if let Some(e) = event {
+            o.bytes.truncate(mark);
+            o.event = Some(e);
+            job.stop.fetch_min(o.start, Ordering::Relaxed);
+            return Err(Box::new(Fail::Found));
+        }
+        o.cands.push(o.bytes.len() as u32);
+        o.done += 1;
+        Ok(())
+    });
+    if gone.get() {
+        return false;
+    }
+    let mut o = out.into_inner();
+    let stopped = |o: &mut Option<ChunkOut>, e: Event| {
+        let o = o.get_or_insert_with(|| blank(usize::MAX));
+        if o.event.is_none() {
+            o.event = Some(e);
+            job.stop.fetch_min(o.start, Ordering::Relaxed);
+        }
+    };
+    match r {
+        Err(e) if matches!(*e, Fail::Found) => {}
+        // (an evaluation failed: the sequential code meets the failure again)
+        Err(_) => stopped(&mut o, Event::Check),
+        Ok(()) => {}
+    }
+    // a string made during the enumeration: its place among the strings is the sequential code's to give
+    if let Some(what) = take_impure() {
+        stopped(&mut o, Event::Fallback(format!("the specification uses {}", what)));
+    }
+    match o {
+        Some(o) if o.done > 0 || o.event.is_some() => tx.send(FromWorker::Chunk(o)).is_ok(),
+        _ => true,
+    }
 }
 
 /// A worker's memo of the encodings of the values it interned, both ways: decoding a variable it has met
@@ -1005,8 +1585,11 @@ impl Enc {
         if !ser_var(&crate::hashcons::value(x), out, tmp) {
             return false;
         }
-        let bytes = out[mark..].to_vec();
-        self.note(x, &bytes);
+        // (not remembered for a value with a string private to this worker: see `codec::new_code`)
+        if !impure_pending() {
+            let bytes = out[mark..].to_vec();
+            self.note(x, &bytes);
+        }
         true
     }
 }
@@ -1025,24 +1608,76 @@ struct Scratch {
     fps: Vec<Option<u64>>,
     /// the row of a candidate noted as a recipe
     recipe_row: Vec<crate::hashcons::Id>,
+    /// the row of a candidate that was found on values, as ids (`Rows::interned`)
+    key_row: Vec<crate::hashcons::Id>,
+    keying: Keying,
     /// numbered levels: this thread's ids of numbers, the parent's numbers, an encoding, a blank state
     nums: Nums,
     pnums: Vec<u32>,
     tmp2: Vec<u8>,
     blank: Option<StateRef>,
+    /// with action properties: the successor of the step being looked at
+    step: Option<StateRef>,
+    /// temporal properties without the states: what to evaluate, and of the steps of the state being
+    /// expanded the fingerprints and the places among its successors
+    live: Option<crate::liveness::LivePlan>,
+    live_fp: Vec<u64>,
+    live_at: Vec<usize>,
+    live_seen: crate::liveness::Filter,
+}
+/// Whether a worker interns the values of a candidate (`Rows::interned`) to ask the memos of the
+/// invariants about it. The search on one thread interns them anyway when it keeps the state; a worker
+/// sends them on as bytes or numbers, so here interning has to save evaluations. After a window of
+/// candidates in which it did so for fewer than one in sixteen (`Checker::interning_paid`; the memos
+/// start empty), the worker leaves it for a while, twice as long after each such window.
+#[derive(Default)]
+struct Keying {
+    asked: u32,
+    paid: u32,
+    pause: u64,
+    wait: u64,
+}
+impl Keying {
+    const WINDOW: u32 = 1 << 8;
+    /// The next candidate is to be interned.
+    fn on(&mut self) -> bool {
+        if self.pause == 0 {
+            return true;
+        }
+        self.pause -= 1;
+        false
+    }
+    /// A candidate was interned; `paid`: that saved an evaluation.
+    fn note(&mut self, paid: bool) {
+        self.asked += 1;
+        self.paid += paid as u32;
+        if self.asked == Self::WINDOW {
+            if self.paid < Self::WINDOW / 16 {
+                self.wait = (self.wait * 2).max(16 * Self::WINDOW as u64);
+                self.pause = self.wait;
+            } else {
+                self.wait = 0;
+            }
+            (self.asked, self.paid) = (0, 0);
+        }
+    }
+}
+/// The state of `slot`, to be given other values: another one when something kept it.
+fn reused(slot: &mut Option<StateRef>, nv: usize) -> StateRef {
+    match slot {
+        // (ours plus the evaluator's make two)
+        Some(b) if Rc::strong_count(b) <= 2 => b.clone(),
+        _ => {
+            let b = StateData::blank(nv);
+            *slot = Some(b.clone());
+            b
+        }
+    }
 }
 impl Scratch {
     /// A state without values (filled when something needs them), reused unless something kept it.
     fn blank_state(&mut self, nv: usize) -> StateRef {
-        match &self.blank {
-            // (ours plus the evaluator's make two)
-            Some(b) if Rc::strong_count(b) <= 2 => b.clone(),
-            _ => {
-                let b = StateData::blank(nv);
-                self.blank = Some(b.clone());
-                b
-            }
-        }
+        reused(&mut self.blank, nv)
     }
 }
 
@@ -1051,6 +1686,10 @@ struct Engine {
     verdicts: Arc<[crate::compile::Verdict]>,
     txs: Vec<Sender<ToWorker>>,
     rx: Receiver<FromWorker>,
+    /// anabasis: the workers, joined when the engine is dropped, and what tells them, in the middle of
+    /// a level or while they load the specification, that nobody waits for them any more
+    threads: Vec<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
     fps: Arc<FpSet>,
 }
 impl Engine {
@@ -1058,30 +1697,65 @@ impl Engine {
     fn spawn(cfg: &ParConfig, flags: Flags, busy: &[Arc<Busy>]) -> Result<Engine, String> {
         let (tx, rx) = channel::<FromWorker>();
         let mut txs = vec![];
+        let mut threads = vec![];
+        let stop = Arc::new(AtomicBool::new(false));
         for i in 0..cfg.workers {
             let (wtx, wrx) = channel::<ToWorker>();
             let (factory, tx, busy) = (cfg.factory.clone(), tx.clone(), busy[i].clone());
-            // anabasis: the worker interns into its main thread's string table (see `intern`)
+            // anabasis: the worker shares its main thread's strings (see `intern`), frees what it
+            // allocated when it ends (see `arena`), and says so when it panics
             let strs = crate::intern::string_table();
+            let (died, stopped) = (tx.clone(), stop.clone());
             let spawned = std::thread::Builder::new().name(format!("worker-{}", i + 1)).stack_size(STACK).spawn(move || {
                 crate::intern::use_string_table(strs);
-                worker_main(factory, flags, wrx, tx, busy)
+                let run = || crate::arena::run(|| worker_main(i, factory, stopped, flags, wrx, tx, busy));
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                    let _ = died.send(FromWorker::Died);
+                }
             });
-            if spawned.is_err() {
-                return Err("a worker thread could not be started".into());
-            }
             txs.push(wtx);
+            match spawned {
+                Ok(t) => threads.push(t),
+                Err(_) => {
+                    // (the ones that did start are told to leave)
+                    drop(Engine { verdicts: Arc::new([]), txs, rx, threads, stop, fps: Arc::new(FpSet::with_capacity(2)) });
+                    return Err("a worker thread could not be started".into());
+                }
+            }
         }
         drop(tx);
-        Ok(Engine { verdicts: Arc::new([]), txs, rx, fps: Arc::new(FpSet::with_capacity(2)) })
+        Ok(Engine { verdicts: Arc::new([]), txs, rx, threads, stop, fps: Arc::new(FpSet::with_capacity(2)) })
+    }
+    /// anabasis: the next message of a worker. While it waits, the main thread asks its host whether the
+    /// run is over, and tells the workers.
+    fn recv(&self) -> FromWorker {
+        let polls = crate::eval::cancel_enabled();
+        let ev = crate::eval::ev();
+        loop {
+            if polls && !self.stop.load(Ordering::Relaxed) && ev.host.borrow().cancelled() {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            let m = if polls {
+                match self.rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    m => m.ok(),
+                }
+            } else {
+                self.rx.recv().ok()
+            };
+            match m {
+                Some(FromWorker::Died) | None => panic!("a worker thread stopped unexpectedly"),
+                Some(m) => return m,
+            }
+        }
     }
     /// Waits until every worker has loaded the specification.
     fn wait_ready(self) -> Result<Engine, String> {
         let mut failure = None;
         for _ in 0..self.txs.len() {
-            match self.rx.recv() {
-                Ok(FromWorker::Ready(Ok(()))) => {}
-                Ok(FromWorker::Ready(Err(why))) => failure = Some(why),
+            match self.recv() {
+                FromWorker::Ready(Ok(())) => {}
+                FromWorker::Ready(Err(why)) => failure = Some(why),
                 _ => failure = Some("a worker thread stopped unexpectedly".to_string()),
             }
         }
@@ -1091,12 +1765,8 @@ impl Engine {
         }
     }
     /// Hands the workers a level (or the initial states); they report chunks, then `Done` each.
-    fn start_job(&mut self, init: bool, frontier: Arc<Batch>, lvl: u32, chunk: usize) -> Arc<Job> {
-        self.start_job_with(init, frontier, lvl, chunk, None, None)
-    }
-    fn start_job_with(&mut self, init: bool, frontier: Arc<Batch>, lvl: u32, chunk: usize, firsts: Option<Firsts>, dict: Option<Arc<Dict>>) -> Arc<Job> {
-        let verdicts = self.verdicts.clone();
-        let job = Arc::new(Job { init, firsts, dict, verdicts, frontier, lvl, chunk, next: AtomicUsize::new(0), stop: AtomicUsize::new(usize::MAX), fps: self.fps.clone() });
+    fn start_job(&self, job: Job) -> Arc<Job> {
+        let job = Arc::new(job);
         for tx in &self.txs {
             tx.send(ToWorker::Level(job.clone())).expect("a worker thread stopped unexpectedly");
         }
@@ -1113,10 +1783,15 @@ impl Engine {
     fn wait_finished(&mut self) {
         let mut done = 0;
         while done < self.txs.len() {
-            if let FromWorker::Finished = self.rx.recv().expect("a worker thread stopped unexpectedly") {
+            if let FromWorker::Finished = self.recv() {
                 done += 1;
             }
         }
+    }
+    /// Swaps the main thread's fingerprint set with the workers' (it is lent to them for a level, and
+    /// taken back after it).
+    fn swap_fps(&mut self, fps: &mut FpSet) {
+        std::mem::swap(fps, Arc::get_mut(&mut self.fps).expect("parallel search: the fingerprint set is still shared"));
     }
     /// Makes room in the fingerprint set for `more` fingerprints; the workers move a segmented set.
     fn make_room(&mut self, more: usize) {
@@ -1124,10 +1799,7 @@ impl Engine {
         while !fps.segmented() {
             fps.grow();
         }
-        let mut cap = fps.capacity();
-        while (fps.len() + more) * 2 >= cap {
-            cap *= 2;
-        }
+        let cap = fps.capacity_for(more);
         if cap == fps.capacity() {
             return;
         }
@@ -1142,29 +1814,79 @@ impl Engine {
         *Arc::get_mut(&mut self.fps).expect("parallel search: the fingerprint set is still shared") = g.new;
     }
     /// Has the workers expand a level; the reports sorted by position, and where they stopped.
-    fn run(&mut self, init: bool, frontier: Arc<Batch>, lvl: u32, chunk: usize) -> (Vec<ChunkOut>, usize) {
-        self.run_with(init, frontier, lvl, chunk, None, None)
+    fn run(&mut self, init: bool, frontier: Arc<Batch>, states: usize, lvl: u32, chunk: usize, firsts: Option<Firsts>, dict: Option<Arc<Dict>>) -> (Vec<ChunkOut>, usize) {
+        let job = self.start_job(Job::new(init, frontier, lvl, chunk, firsts, dict, self));
+        let over = Overrun::new(crate::eval::ev(), init, states, self.txs.len());
+        (self.collect(&job, over), job.stop.load(Ordering::Relaxed))
     }
-    fn run_with(&mut self, init: bool, frontier: Arc<Batch>, lvl: u32, chunk: usize, firsts: Option<Firsts>, dict: Option<Arc<Dict>>) -> (Vec<ChunkOut>, usize) {
-        let job = self.start_job_with(init, frontier, lvl, chunk, firsts, dict);
+    /// The reports of a job, sorted by position, once every worker is done with it.
+    fn collect(&mut self, job: &Job, mut over: Overrun) -> Vec<ChunkOut> {
         let mut chunks = vec![];
         let mut done = 0;
         while done < self.txs.len() {
-            match self.rx.recv().expect("a worker thread stopped unexpectedly") {
-                FromWorker::Chunk(c) => chunks.push(c),
+            match self.recv() {
+                FromWorker::Chunk(c) => {
+                    over.count(job, &c);
+                    chunks.push(c)
+                }
                 FromWorker::Done => done += 1,
-                FromWorker::Ready(_) | FromWorker::Finished => {}
+                FromWorker::Ready(_) | FromWorker::Finished | FromWorker::Died => {}
             }
         }
         chunks.sort_by_key(|c| c.start);
-        (chunks, job.stop.load(Ordering::Relaxed))
+        chunks
+    }
+    /// Has the workers enumerate the initial states (`enumerate_init`); their blocks in order.
+    fn run_enum(&mut self, block: usize) -> Vec<ChunkOut> {
+        let parts = self.txs.len();
+        let job = self.start_job(Job { parts, ..Job::new(true, Arc::new(Batch::new(0)), 0, block, None, None, self) });
+        self.collect(&job, Overrun::none())
     }
 }
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         for tx in &self.txs {
             let _ = tx.send(ToWorker::Exit);
         }
+        // anabasis: the next check of the process starts without the memory and the threads of this one
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// anabasis: a limit of states (`Host::state_limit`) also bounds what the workers find in one level,
+/// which can hold many times the states before it. The candidates one worker reports are new states,
+/// nearly all different from each other (`local` in `worker_main`, `Firsts`), so once it has more of
+/// them than the limit leaves room for, the level is about to pass the limit. The workers then finish
+/// the chunks they have and start no other, and the one-worker search goes on from there: it is what
+/// passes the limit, finds a violation before it or finishes the level, at the same state as without
+/// workers.
+struct Overrun {
+    room: Option<usize>,
+    found: Vec<usize>,
+}
+impl Overrun {
+    fn none() -> Overrun {
+        Overrun { room: None, found: vec![] }
+    }
+    /// For a level that starts with `states` distinct states known.
+    fn new(ev: &crate::eval::Evaluator, init: bool, states: usize, workers: usize) -> Overrun {
+        let limit = if init { None } else { ev.host.borrow().state_limit() };
+        Overrun { room: limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX).saturating_sub(states)), found: vec![0; workers] }
+    }
+    /// True when the level stops here because of `c`.
+    fn count(&mut self, job: &Job, c: &ChunkOut) -> bool {
+        let Some(room) = self.room else { return false };
+        let n = &mut self.found[c.by as usize];
+        *n += c.ent.iter().filter(|e| e.kind == CAND).count();
+        let over = *n > room;
+        if over {
+            job.stop.fetch_min(job.untaken(), Ordering::Relaxed);
+            self.room = None;
+        }
+        over
     }
 }
 
@@ -1192,6 +1914,12 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
     let sid = a + c.start + k;
     let (generated, entries) = c.src[k];
     ck.generated += generated;
+    if let Some(t) = ck.cover.as_deref_mut() {
+        t.count(c.acts_of(k));
+    }
+    if record && ck.bits.is_none() {
+        ck.begin_steps(sid);
+    }
     let mut fresh = 0u32;
     for _ in 0..entries {
         let e = &c.ent[at.ent];
@@ -1204,16 +1932,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
                 match put(e.fp, ck.set_id()) {
                     None => {
                         ck.states.push(ck.empty.clone());
-                        ck.parent.push(sid as u32);
-                        ck.note_state(lvl + 1, e.fp);
-                        ck.act.push(e.act as i32);
-                        if record {
-                            ck.succ.push(vec![]);
-                            ck.succ_act.push(vec![]);
-                            if let Some(ss) = &mut ck.succ_state {
-                                ss.push(vec![]);
-                            }
-                        }
+                        ck.note_state(lvl + 1, Some((sid, e.act as usize)), e.fp);
                         found.bytes.extend_from_slice(bytes);
                         found.offs.push(found.bytes.len());
                         fresh += 1;
@@ -1225,13 +1944,24 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
             DUP => get(e.fp).expect("parallel search: a duplicate without its original"),
             _ => e.fp as u32,
         };
-        if record {
-            ck.succ[sid].push(id);
-            ck.succ_act[sid].push(e.act);
-            if let Some(ss) = &mut ck.succ_state {
-                ss[sid].push(de.borrow_mut().state(bytes, nvars));
+        if let Some(b) = &mut ck.bits {
+            b.to.push(id);
+            b.act.push(e.act);
+            b.aux.push(c.aux[at.ent - 1]);
+            if b.plan.view {
+                let w = b.plan.width();
+                b.srow.extend_from_slice(&c.slive[(at.ent - 1) * w..at.ent * w]);
             }
+        } else if record {
+            ck.steps.push(id, e.act);
+            ck.steps.push_real(|| de.borrow_mut().state(bytes, nvars));
         }
+    }
+    if let Some(b) = &mut ck.bits {
+        // (as the sequential loop, when a state is expanded)
+        let w = b.plan.width();
+        b.row.extend_from_slice(&c.live[k * w..(k + 1) * w]);
+        b.state_done(sid);
     }
     ck.note_outdeg(fresh);
 }
@@ -1256,13 +1986,22 @@ pub struct Par {
     store: Vec<Arc<Batch>>,
     /// the states the last parallel level found: the next level, already serialized
     next: Option<Arc<Batch>>,
+    /// A level the workers have expanded up to where a periodic liveness check is due, and the states
+    /// found in it so far. `Checker::search` runs the check, as with one worker, and the level goes on.
+    paused: Option<(Arc<Batch>, Arc<Batch>)>,
     de: RefCell<De>,
+    rows: RowMemo,
     /// the numbers of values for numbered levels (see `Dict`); it outlives the workers, as the levels do
     dict: Arc<Dict>,
     t0: f64,
     off: bool,
-    /// how often a level went back to the sequential search because of an order-dependent operator
-    strikes: u32,
+    /// the workers have the level being searched only because the search has run for 50 ms (`ready`),
+    /// and whether something stopped them at such a level (`stop`)
+    timed: bool,
+    timed_off: bool,
+    /// how often a level went back to the sequential search because of an order-dependent operator: one
+    /// that goes to the workers whatever the time, and one they had because of it (`timed`)
+    strikes: [u32; 2],
     /// for EVERYSTATE_PAR_DEBUG: levels and states searched by the workers, and why they stopped
     stats: (u64, u64, Option<String>),
     /// milliseconds: before the first parallel level, in the workers, in the merge
@@ -1271,9 +2010,59 @@ pub struct Par {
     busy: Vec<Arc<Busy>>,
 }
 
+/// What `Par::to_rows` remembers: the ids of composite values of variables, by their encodings. Most
+/// values of a state are those of states that became rows before it, and finding an encoding again
+/// costs less than decoding the value and finding its node. Emptied when it holds `ROW_MEMO` bytes
+/// (an entry counted with what the table and the allocator add to its encoding).
+#[derive(Default)]
+struct RowMemo {
+    ids: HashMap<Box<[u8]>, crate::hashcons::Id, FxBuild>,
+    bytes: usize,
+    /// per variable, how often its values were found again (`found`)
+    vars: Vec<Recur>,
+}
+/// Of the last `ROW_ROUND` values of a variable looked up, how many were found; `rare` when under one
+/// in eight of the round before were: a variable whose value is new in almost every state (a counter,
+/// a history) would only fill the memo, so of its new values every eighth is noted.
+#[derive(Default, Clone)]
+struct Recur {
+    looked: u32,
+    hits: u32,
+    news: u32,
+    rare: bool,
+}
+const ROW_MEMO: usize = 16 << 20;
+const ROW_ROUND: u32 = 1 << 12;
+impl RowMemo {
+    /// A value of variable `k` was looked up.
+    fn found(&mut self, k: usize, hit: bool) {
+        let v = &mut self.vars[k];
+        v.looked += 1;
+        v.hits += hit as u32;
+        if v.looked == ROW_ROUND {
+            v.rare = v.hits * 8 < v.looked;
+            (v.looked, v.hits) = (0, 0);
+        }
+    }
+    /// A new value of variable `k`, with id `x` and encoding `b`.
+    fn note(&mut self, k: usize, b: &[u8], x: crate::hashcons::Id) {
+        let v = &mut self.vars[k];
+        v.news = v.news.wrapping_add(1);
+        if v.rare && v.news % 8 != 0 {
+            return;
+        }
+        if self.bytes >= ROW_MEMO {
+            self.ids = Default::default();
+            self.bytes = 0;
+        }
+        self.bytes += b.len() + 48;
+        self.ids.insert(b.into(), x);
+    }
+}
+
 /// Called once before the search loop.
 fn flags_of(ck: &Checker) -> Flags {
-    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.succ_state.is_some() }
+    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real), cover: ck.cover.is_some(), continuation: ck.opts.continuation }
 }
 pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
@@ -1282,7 +2071,7 @@ pub fn prepare(ck: &mut Checker) {
             // (the workers load the specification while the first levels are searched sequentially)
             let busy: Vec<Arc<Busy>> = (0..cfg.workers).map(|_| Arc::default()).collect();
             let starting = Engine::spawn(&cfg, flags_of(ck), &busy).ok();
-            ck.par = Some(Box::new(Par { cfg, engine: None, starting, store: vec![], next: None, de: RefCell::new(De::default()), dict: Arc::new(Dict::new()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
+            ck.par = Some(Box::new(Par { cfg, engine: None, starting, store: vec![], next: None, paused: None, de: RefCell::new(De::default()), rows: RowMemo::default(), dict: Arc::new(Dict::new()), t0, off: false, timed: false, timed_off: false, strikes: [0, 0], stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
             ck.level_end = ck.head;
         }
     }
@@ -1291,53 +2080,64 @@ pub fn prepare(ck: &mut Checker) {
 /// Called with the candidates for initial states, before any of them is looked at. Returns how many of
 /// them (from the first) the workers have dealt with; the sequential code goes on with the rest.
 pub fn init(ck: &mut Checker, found: &[StateRef], events: &mut dyn Events) -> usize {
+    with_par(ck, 0, |par, ck| par.init(ck, found, events))
+}
+
+/// `f` of the parallel search, taken out of the checker meanwhile; `none` without one.
+fn with_par<T>(ck: &mut Checker, none: T, f: impl FnOnce(&mut Par, &mut Checker) -> T) -> T {
     match ck.par.take() {
         Some(mut par) => {
-            let done = par.init(ck, found, events);
+            let r = f(&mut par, ck);
             ck.par = Some(par);
-            done
+            r
         }
-        None => 0,
+        None => none,
     }
 }
 
-/// Called at the first state of every level. True when the level (or its beginning, up to a state the
-/// sequential search has to look at) was searched by the workers; `ck.head` has moved accordingly.
+/// Whether the workers may be asked to enumerate the initial states (`init_enum`): None if not, else
+/// whether they are to be asked at once (EVERYSTATE_PAR_MIN, as for a level).
+pub fn may_enumerate(ck: &Checker) -> Option<bool> {
+    ck.par.as_ref().filter(|p| !p.off).map(|p| p.cfg.eager)
+}
+
+/// Has the workers enumerate the initial states and check them, as `init` does with the states the
+/// main thread found. True when they have, for every state; false when nothing was done and the
+/// sequential code has to enumerate them (something stopped a worker, or there are no workers).
+pub fn init_enum(ck: &mut Checker, events: &mut dyn Events) -> bool {
+    with_par(ck, false, |par, ck| par.init_enum(ck, events))
+}
+
+/// Called at the first state of every level, and where one was paused (`Par::paused`). True when the
+/// workers searched the level, to its end, to a pause or to a state the sequential search has to look
+/// at; `ck.head` has moved accordingly.
 pub fn level(ck: &mut Checker, events: &mut dyn Events) -> bool {
-    let mut par = match ck.par.take() {
-        Some(p) => p,
-        None => {
-            ck.level_end = usize::MAX;
-            return false;
-        }
-    };
-    let r = par.level(ck, events);
-    if par.off {
+    let r = with_par(ck, None, |par, ck| Some(par.level(ck, events)));
+    if ck.par.as_ref().is_none_or(|p| p.off) {
         ck.level_end = usize::MAX;
     }
-    ck.par = Some(par);
-    r
+    r.unwrap_or(false)
 }
 
-/// Rebuilds the states before `upto` that exist in serialized form only (for a periodic liveness check).
-pub fn materialize_upto(ck: &mut Checker, upto: usize) {
-    if let Some(mut par) = ck.par.take() {
-        par.materialize_upto(ck, upto);
-        ck.par = Some(par);
-    }
+/// Called before a periodic liveness check, which reads the queue too (`Liveness::as_searched`).
+pub fn hand_over(ck: &mut Checker) {
+    with_par(ck, (), |par, ck| par.hand_over(ck))
 }
 
 /// Called when the search is over: the workers leave, and the states are rebuilt when the caller will
 /// read them all (`-dump`, liveness).
 pub fn finish(ck: &mut Checker) {
-    if let Some(mut par) = ck.par.take() {
+    with_par(ck, (), |par, ck| {
+        if par.paused.take().is_some() {
+            par.stats.2 = Some("liveness violation in a periodic check".into());
+        }
         if std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some() {
             // Linux: CPU time of this thread and of all threads, in ms (the workers are still alive)
             let cpu = |path: &std::path::Path| std::fs::read_to_string(path).ok().and_then(|t| t.split_whitespace().next().and_then(|x| x.parse::<f64>().ok())).unwrap_or(0.0) / 1e6;
             let main = cpu(std::path::Path::new("/proc/thread-self/schedstat"));
             let all: f64 = std::fs::read_dir("/proc/self/task").map(|d| d.flatten().map(|e| cpu(&e.path().join("schedstat"))).sum()).unwrap_or(0.0);
             eprintln!("par cpu: {:.0} ms main thread, {:.0} ms other threads", main, all - main);
-            eprintln!("par: {} levels, {} of {} states expanded by workers, {} handed back{}", par.stats.0, par.stats.1, ck.head, par.strikes, par.stats.2.as_ref().map_or(String::new(), |w| format!("; stopped: {}", w)));
+            eprintln!("par: {} levels, {} of {} states expanded by workers, {} handed back{}", par.stats.0, par.stats.1, ck.head, par.strikes[0] + par.strikes[1], par.stats.2.as_ref().map_or(String::new(), |w| format!("; stopped: {}", w)));
             eprintln!("par times: {:.0} ms before, {:.0} ms workers, {:.0} ms merge, {:.0} ms total", par.times.0, par.times.1, par.times.2, ck.ev.host.borrow().now_ms() - par.t0);
             if par.stats.0 > 0 {
                 for b in &par.busy {
@@ -1348,12 +2148,12 @@ pub fn finish(ck: &mut Checker) {
         }
         par.engine = None;
         par.starting = None;
-        if ck.opts.record_graph {
-            par.materialize(ck, 0);
+        if ck.opts.record_graph && ck.bits.is_none() {
+            par.hand_over(ck);
             par.store = vec![];
+            par.rows = RowMemo::default();
         }
-        ck.par = Some(par);
-    }
+    })
 }
 
 impl Par {
@@ -1372,85 +2172,99 @@ impl Par {
         })
     }
     /// The levels whose states have all been expanded are not kept (`Checker::lean`).
-    fn release(&mut self, ck: &Checker) {
+    fn release(&mut self, ck: &mut Checker) {
         if ck.lean {
             let head = ck.head;
+            ck.states.release(head);
             self.store.retain(|b| b.base + b.len() > head);
         }
     }
-    /// Rebuilds the states from `from` on that exist in serialized form only.
-    fn materialize(&mut self, ck: &mut Checker, from: usize) {
-        for i in from..ck.states.len() {
-            if Rc::ptr_eq(&ck.states[i], &ck.empty) {
-                if let Some(s) = self.load(i, ck.model.vars.len()) {
-                    ck.states[i] = s;
+    /// The states before `upto` become rows of ids, as the one-thread search keeps the states of a
+    /// recorded graph (`Checker::rows`), in the order of their numbers. The encodings of whole levels
+    /// among them are not kept.
+    fn to_rows(&mut self, ck: &mut Checker, upto: usize) {
+        let nv = ck.model.vars.len();
+        self.rows.vars.resize(nv, Recur::default());
+        for i in ck.store.count()..upto {
+            let b = self.store[..self.store.partition_point(|b| b.base <= i)].last().filter(|b| i - b.base < b.len());
+            let sb = match b {
+                Some(b) if b.nums.is_none() => b.get(i - b.base),
+                _ => {
+                    // (without variables there is no row, and the placeholder is the state)
+                    let s = self.load(i, nv).unwrap_or_else(|| ck.empty.clone());
+                    s.with(|v| ck.store.push_values(v));
+                    continue;
+                }
+            };
+            // an encoded state, one variable after the other: a composite value met before is known
+            // by its encoding (`RowMemo`)
+            let mut de = self.de.borrow_mut();
+            let mut pos = 0;
+            for k in 0..nv {
+                let start = pos;
+                let len = get_u(sb, &mut pos) as usize;
+                let (at, end) = (pos, pos + len);
+                pos = end;
+                let memo = sb[at] >= T_TUPLE;
+                if memo {
+                    let known = self.rows.ids.get(&sb[start..end]).copied();
+                    self.rows.found(k, known.is_some());
+                    if let Some(x) = known {
+                        ck.store.push_id(x);
+                        continue;
+                    }
+                }
+                let mut p = at;
+                let v = de.value(sb, &mut p);
+                debug_assert_eq!(p, end);
+                if let (Some(x), true) = (ck.store.push_value(&v), memo) {
+                    self.rows.note(k, &sb[start..end], x);
                 }
             }
         }
+        let kept = ck.store.count();
+        self.store.retain(|b| b.base + b.len() > kept);
     }
-    /// Rebuilds the states before `upto` that exist in serialized form only.
-    fn materialize_upto(&mut self, ck: &mut Checker, upto: usize) {
-        for i in 0..upto {
-            if Rc::ptr_eq(&ck.states[i], &ck.empty) {
-                if let Some(s) = self.load(i, ck.model.vars.len()) {
-                    ck.states[i] = s;
-                }
-            }
+    /// The sequential code is about to read the states found so far. Where they are kept as rows, they
+    /// all become rows, as the one-thread search has them; otherwise each is decoded when it is read
+    /// (`Checker::state_at`): the queue as values that share nothing takes many times its bytes.
+    fn hand_over(&mut self, ck: &mut Checker) {
+        if ck.rows {
+            self.to_rows(ck, ck.states.len());
         }
     }
-    /// `merge_chunk_seq`, one state at a time, with the checks of temporal properties that
-    /// `Checker::search` makes between two states, on the checker as the one-thread search has it at
-    /// that point. True when one of them ends the search: its result is in `ck.live_hit`, and the rest
-    /// of the level is dropped.
+    /// `merge_chunk_seq`, one state at a time, with the check of safety-shaped temporal properties that
+    /// `Checker::search` makes after each, on the checker as the one-thread search has it at that
+    /// point. True when it ends the search: its result is in `ck.live_hit`, and the rest of the level
+    /// is dropped.
     #[allow(clippy::too_many_arguments)]
     fn merge_checked(&mut self, ck: &mut Checker, events: &mut dyn Events, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch) -> bool {
-        let nvars = ck.model.vars.len();
         // the fingerprint set is out of the checker while a state is merged (as in `merge_chunk_seq`),
         // and back in it while a check runs
         let mut fps = std::mem::replace(&mut ck.fps, FpSet::with_capacity(2));
         let mut at = At::default();
         for k in 0..upto {
             let sid = a + c.start + k;
-            if sid == ck.live_next {
-                // A periodic liveness check is due before state `sid`. The states it reads are those
-                // expanded so far, all of them from earlier merges.
-                std::mem::swap(&mut ck.fps, &mut fps);
-                ck.head = sid;
-                ck.cur_level = if sid > a { lvl } else { ck.cur_level };
-                if found.len() > 0 {
-                    ck.depth = ck.depth.max(lvl + 1);
-                }
-                self.materialize_upto(ck, sid);
-                ck.sync_stats();
-                let hit = crate::liveness::periodic(ck, events);
-                std::mem::swap(&mut ck.fps, &mut fps);
-                if let Some(r) = hit {
-                    ck.fps = fps;
-                    self.stop_at_violation(ck, r, found, "liveness violation in a periodic check");
-                    return true;
-                }
-            }
             {
                 let cell = RefCell::new(&mut fps);
                 merge_state(ck, &self.de, c, k, &mut at, a, lvl, record, found, &mut |fp, id| cell.borrow_mut().put(fp, id), &|fp| cell.borrow().get(fp));
             }
-            if ck.onfly.is_some() {
-                // State `sid` is expanded: does it complete a counterexample to a safety-shaped temporal
-                // property? The check reads expanded states only, which are in the store or rebuilt.
-                std::mem::swap(&mut ck.fps, &mut fps);
-                ck.head = sid + 1;
-                ck.cur_level = lvl;
-                if found.len() > 0 {
-                    ck.depth = ck.depth.max(lvl + 1);
-                }
-                ck.sync_stats();
-                let hit = crate::liveness::expanded(ck, sid, &mut |ck, i| if Rc::ptr_eq(&ck.states[i], &ck.empty) { self.load(i, nvars).expect("parallel search: a state of the recorded graph was released") } else { ck.states[i].clone() });
-                std::mem::swap(&mut ck.fps, &mut fps);
-                if let Some(r) = hit {
-                    ck.fps = fps;
-                    self.stop_at_violation(ck, r, found, "violation of a temporal property during the search");
-                    return true;
-                }
+            // State `sid` is expanded: does it complete a counterexample to a safety-shaped temporal
+            // property? The check reads no state past this level, and those are rows (`level`).
+            std::mem::swap(&mut ck.fps, &mut fps);
+            ck.head = sid + 1;
+            ck.cur_level = lvl;
+            if found.len() > 0 {
+                ck.depth = ck.depth.max(lvl + 1);
+            }
+            ck.sync_stats();
+            // (`-continue`: the violations so far come before what that check prints)
+            let hit = ck.report_marked(events).or_else(|| crate::liveness::expanded(ck, sid));
+            std::mem::swap(&mut ck.fps, &mut fps);
+            if let Some(r) = hit {
+                ck.fps = fps;
+                self.stop_at_violation(ck, r, found);
+                return true;
             }
         }
         ck.fps = fps;
@@ -1458,7 +2272,7 @@ impl Par {
     }
     /// A temporal property checked during the search is violated, and the search ends with `r`. The
     /// states found so far are kept: the counterexample may lead through them.
-    fn stop_at_violation(&mut self, ck: &mut Checker, r: crate::checker::CheckResult, found: &mut Batch, why: &str) {
+    fn stop_at_violation(&mut self, ck: &mut Checker, r: crate::checker::CheckResult, found: &mut Batch) {
         ck.live_hit = Some(r);
         if found.len() > 0 {
             self.store.push(Arc::new(std::mem::replace(found, Batch::new(ck.states.len()))));
@@ -1466,7 +2280,7 @@ impl Par {
         self.off = true;
         self.engine = None;
         self.next = None;
-        self.stats.2 = Some(why.into());
+        self.stats.2 = Some("violation of a temporal property during the search".into());
     }
     /// From here on the search is sequential.
     fn give_up(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
@@ -1474,33 +2288,58 @@ impl Par {
         self.engine = None;
         self.starting = None;
         self.next = None;
-        self.materialize(ck, ck.head);
+        self.hand_over(ck);
         self.stats.2 = Some(why.to_string());
         events.note(&format!("The search continues with 1 worker instead of {}: {}.", self.cfg.workers, why));
+    }
+
+    /// The workers cannot go on, because of `why`: `give_up`, unless they have this level only because the
+    /// search has run for 50 ms (`timed`). Then nothing is said, since what is printed must not depend on
+    /// the clock: from here on only the levels that go to the workers whatever the time do (at least
+    /// `BIG_LEVEL` states, or `EVERYSTATE_PAR_MIN`), and if the reason holds there it is given there.
+    fn stop(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
+        if !self.timed {
+            return self.give_up(ck, events, why);
+        }
+        self.timed_off = true;
+        self.stats.2 = Some(format!("{} (said at a level of {} states or more, if one comes)", why, BIG_LEVEL));
+        self.engine = None;
+        self.starting = None;
+        self.next = None;
+        self.hand_over(ck);
     }
 
     /// A worker met a state that only the sequential search may expand (an operator whose effect depends
     /// on the order of exploration, a value that cannot be passed on). The sequential search finishes
     /// this level from that state on, which keeps every such effect in its sequential order; the next
     /// level goes to the workers again. They are replaced, because the abandoned evaluation may have left
-    /// something behind in their evaluators. The third time is the last.
+    /// something behind in their evaluators. The third time is the last (counted apart for the levels the
+    /// workers have because of the clock, see `stop`).
     fn strike(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
-        self.strikes += 1;
-        if self.strikes >= 3 {
-            return self.give_up(ck, events, why);
+        let k = &mut self.strikes[self.timed as usize];
+        *k += 1;
+        if *k >= 3 {
+            return self.stop(ck, events, why);
         }
         self.engine = None;
         self.next = None;
-        self.materialize(ck, ck.head);
+        self.hand_over(ck);
     }
 
     /// Whether `n` states are worth handing to the workers; starts them when they are. (Starting them
     /// takes a few milliseconds; a level of `BIG_LEVEL` states takes longer than that on one thread.)
+    /// A smaller level goes to them once the search has run for 50 ms (`timed`).
     fn ready(&mut self, ck: &mut Checker, events: &mut dyn Events, n: usize) -> bool {
-        if !self.off && crate::eval::WORKERS.load(Ordering::Relaxed) < 2 {
+        if !self.off && crate::intern::workers() < 2 {
             self.give_up(ck, events, "the specification reads TLCGet(\"config\")");
         }
-        if self.off || n < self.cfg.min_frontier || !(self.cfg.eager || n >= BIG_LEVEL || ck.ev.host.borrow().now_ms() - self.t0 >= 50.0) {
+        self.timed = !(self.cfg.eager || n >= BIG_LEVEL);
+        if self.off || n < self.cfg.min_frontier || (self.timed && (self.timed_off || ck.ev.host.borrow().now_ms() - self.t0 < 50.0)) {
+            return false;
+        }
+        if ck.reads_trace() {
+            // (its value is the order of the search, and it may be asked for in any state)
+            self.stop(ck, events, "the specification reads Trace");
             return false;
         }
         if self.engine.is_none() {
@@ -1516,7 +2355,7 @@ impl Par {
             match started {
                 Ok(e) => self.engine = Some(e),
                 Err(why) => {
-                    self.give_up(ck, events, &why);
+                    self.stop(ck, events, &why);
                     return false;
                 }
             }
@@ -1537,7 +2376,7 @@ impl Par {
         let mut f = Batch::new(0);
         for s in cands {
             if !ser_state(s, nvars, &mut f.bytes) {
-                self.give_up(ck, events, UNSENDABLE);
+                self.stop(ck, events, UNSENDABLE);
                 return 0;
             }
             f.offs.push(f.bytes.len());
@@ -1549,26 +2388,69 @@ impl Par {
         }
         let chunk = self.chunk(n);
         let eng = self.engine.as_mut().unwrap();
-        std::mem::swap(&mut ck.fps, Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared"));
-        let (chunks, stop) = eng.run(true, frontier.clone(), 1, chunk);
-        let eng = self.engine.as_mut().unwrap();
-        std::mem::swap(&mut ck.fps, Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared"));
+        eng.swap_fps(&mut ck.fps);
+        let (chunks, stop) = eng.run(true, frontier.clone(), 0, 1, chunk, None, None);
+        eng.swap_fps(&mut ck.fps);
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
+        self.init_merge(ck, events, &frontier, chunks, stop, t2)
+    }
+
+    fn init_enum(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
+        // (unless the workers start at once, the enumeration comes to them because it took 50 ms: as a
+        // level that is not large)
+        if !self.ready(ck, events, if self.cfg.eager { usize::MAX } else { self.cfg.min_frontier }) {
+            return false;
+        }
+        let t1 = ck.ev.host.borrow().now_ms();
+        if self.stats.0 == 0 && self.times.0 == 0.0 {
+            self.times.0 = t1 - self.t0;
+        }
+        let block = if self.cfg.chunk > 0 { self.cfg.chunk } else { INIT_BLOCK };
+        let chunks = self.engine.as_mut().unwrap().run_enum(block);
+        let debug = std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some();
+        if chunks.iter().any(|c| c.event.is_some()) {
+            if debug {
+                eprintln!("par: initial states: the workers stopped, the main thread enumerates them");
+            }
+            // (new workers next time: the evaluation they gave up may have left something behind)
+            self.engine = None;
+            return false;
+        }
+        // the states in the order of the blocks, which is the order one thread finds them in
+        let mut frontier = Batch::new(0);
+        let mut outs = Vec::with_capacity(chunks.len());
+        for mut c in chunks {
+            c.start = frontier.len();
+            let mut from = 0;
+            for &end in &c.cands {
+                frontier.bytes.extend_from_slice(&c.bytes[from..end as usize]);
+                frontier.offs.push(frontier.bytes.len());
+                from = end as usize;
+            }
+            c.bytes = vec![];
+            c.cands = vec![];
+            outs.push(c);
+        }
+        let t2 = ck.ev.host.borrow().now_ms();
+        self.times.1 += t2 - t1;
+        let n = frontier.len();
+        let p = self.init_merge(ck, events, &frontier, outs, usize::MAX, t2);
+        debug_assert_eq!(p, n);
+        if debug {
+            eprintln!("par: initial states: {} candidates found by the workers in blocks of {} leaves", n, block);
+        }
+        true
+    }
+
+    /// Takes the workers' reports on the candidates for initial states, `frontier`, up to where they
+    /// stopped, as the sequential code would (see `init`).
+    fn init_merge(&mut self, ck: &mut Checker, events: &mut dyn Events, frontier: &Batch, chunks: Vec<ChunkOut>, stop: usize, t2: f64) -> usize {
+        let n = frontier.len();
         let p = stop.min(n);
-        let record = ck.opts.record_graph;
         let mut found = Batch::new(ck.states.len());
-        let mut pos = 0;
-        let mut event: Option<Event> = None;
-        for c in chunks {
-            if c.start + c.done == p && c.event.is_some() {
-                event = c.event;
-            }
-            if c.start >= p {
-                continue;
-            }
-            assert_eq!(c.start, pos, "parallel search: a part of the initial states is missing");
-            let upto = c.done.min(p - c.start);
+        let (upto, event) = ChunkOut::upto(chunks.iter(), 0, p);
+        for (c, upto) in chunks.iter().zip(upto) {
             let mut ei = 0;
             for k in 0..upto {
                 ck.generated += 1;
@@ -1581,26 +2463,15 @@ impl Par {
                 let nid = ck.states.len() as u32;
                 if ck.fps.put(e.fp, ck.set_id()).is_none() {
                     ck.states.push(ck.empty.clone());
-                    ck.parent.push(NO_PARENT);
-                    ck.note_state(1, e.fp);
-                    ck.act.push(-1);
+                    ck.note_state(1, None, e.fp);
                     ck.inits.push(nid);
-                    if record {
-                        ck.succ.push(vec![]);
-                        ck.succ_act.push(vec![]);
-                        if let Some(ss) = &mut ck.succ_state {
-                            ss.push(vec![]);
-                        }
-                    }
                     ck.depth = ck.depth.max(1);
                     ck.init_distinct += 1;
                     found.bytes.extend_from_slice(frontier.get(c.start + k));
                     found.offs.push(found.bytes.len());
                 }
             }
-            pos += upto;
         }
-        assert_eq!(pos, p, "parallel search: a part of the initial states is missing");
         self.stats.1 += p as u64;
         self.times.2 += ck.ev.host.borrow().now_ms() - t2;
         if found.len() > 0 {
@@ -1615,11 +2486,12 @@ impl Par {
             match event {
                 Some(Event::Fallback(why)) => self.strike(ck, events, &why),
                 _ => {
-                    self.off = true;
+                    // (`-continue`: the workers have the levels after the initial states again)
+                    self.off = !ck.opts.continuation;
                     self.engine = None;
                     self.next = None;
-                    self.materialize(ck, 0);
-                    self.stats.2 = Some("violation or error".into());
+                    self.hand_over(ck);
+                    self.stats.2 = self.off.then(|| "violation or error".into());
                 }
             }
         }
@@ -1636,37 +2508,20 @@ impl Par {
     fn level_ids(&mut self, ck: &mut Checker, events: &mut dyn Events, frontier: Arc<Batch>, lvl: u32, chunk: usize, t1: f64) -> bool {
         let (a, n) = (frontier.base, frontier.len());
         let eng = self.engine.as_mut().unwrap();
-        std::mem::swap(&mut ck.fps, Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared"));
-        // (room for a few new fingerprints per state; more than that only makes candidates)
+        eng.swap_fps(&mut ck.fps);
+        // (room for a few new fingerprints per state, those of states outside the constraints among
+        // them; more than that only makes candidates)
         let firsts = Firsts::new((4 * n).next_power_of_two().max(1 << 12));
-        let (chunks, stop) = eng.run_with(false, frontier, lvl, chunk, Some(firsts), Some(self.dict.clone()));
+        let (chunks, stop) = eng.run(false, frontier, ck.states.len(), lvl, chunk, Some(firsts), Some(self.dict.clone()));
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
+        ck.cont.marked.extend(chunks.iter().flat_map(|c| &c.marked));
         // the level ends at the first state a worker stopped at
         let p = stop.min(n);
-        let mut event: Option<Event> = None;
-        let mut upto = Vec::with_capacity(chunks.len());
-        let mut states = Vec::with_capacity(chunks.len());
-        let mut cands = 0;
-        let mut pos = 0;
-        for c in &chunks {
-            if c.start + c.done == p && c.event.is_some() {
-                event = c.event.as_ref().map(|e| match e {
-                    Event::Check => Event::Check,
-                    Event::Fallback(w) => Event::Fallback(w.clone()),
-                });
-            }
-            let u = if c.start >= p { 0 } else { c.done.min(p - c.start) };
-            if u > 0 {
-                assert_eq!(c.start, pos, "parallel search: a part of the level is missing");
-                pos += u;
-            }
-            let e = c.src[..u].iter().map(|x| x.1 as usize).sum::<usize>();
-            cands += e;
-            states.push(u);
-            upto.push(e);
-        }
-        assert_eq!(pos, p, "parallel search: a part of the level is missing");
+        let (states, event) = ChunkOut::upto(chunks.iter(), 0, p);
+        // (per chunk, its entries that count)
+        let upto: Vec<usize> = chunks.iter().zip(&states).map(|(c, &u)| c.src[..u].iter().map(|x| x.1 as usize).sum()).collect();
+        let cands = upto.iter().sum();
         eng.make_room(cands);
         let wins = (0..CLAIM_GROUPS).map(|_| Default::default()).collect();
         let claim = Arc::new(Claim { chunks, upto, fps: eng.fps.clone(), next: AtomicUsize::new(0), wins });
@@ -1685,30 +2540,31 @@ impl Par {
             }
         }
         drop(shared);
-        std::mem::swap(&mut ck.fps, Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared"));
+        eng.swap_fps(&mut ck.fps);
         // the new states, numbered in the order of the level
         let nv = ck.model.vars.len();
         let mut found = Batch::numbered(ck.states.len(), nv);
-        ck.states.reserve(news);
-        ck.parent.reserve(news);
-        ck.act.reserve(news);
         let nums = &mut found.nums.as_mut().unwrap().1;
         nums.reserve(news * nv);
         for (ci, c) in chunks.iter().enumerate() {
             debug_assert!(c.bytes.is_empty(), "a numbered level has no encodings");
+            if found.found_by.last().is_none_or(|r| r.1 != c.by) {
+                found.found_by.push((nums.len() / nv.max(1), c.by));
+            }
             let mut ei = 0;
             for k in 0..states[ci] {
                 let sid = a + c.start + k;
                 let (generated, entries) = c.src[k];
                 ck.generated += generated;
+                if let Some(t) = ck.cover.as_deref_mut() {
+                    t.count(c.acts_of(k));
+                }
                 let mut fresh = 0u32;
                 for _ in 0..entries {
                     let e = &c.ent[ei];
                     if win[ci][ei / 64] >> (ei % 64) & 1 == 1 {
                         ck.states.push(ck.empty.clone());
-                        ck.parent.push(sid as u32);
-                        ck.note_state(lvl + 1, e.fp);
-                        ck.act.push(e.act as i32);
+                        ck.note_state(lvl + 1, Some((sid, e.act as usize)), e.fp);
                         nums.extend_from_slice(&c.nums[ei * nv..(ei + 1) * nv]);
                         fresh += 1;
                     }
@@ -1730,37 +2586,64 @@ impl Par {
         self.end_level(ck, events, found, p == n, event)
     }
 
-    fn level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
+    /// The level that `ck.head` is in, for the workers, and the states found in it so far; None when it
+    /// is searched sequentially.
+    fn open_level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> Option<(Arc<Batch>, Batch)> {
+        if let Some((frontier, found)) = self.paused.take() {
+            ck.level_end = found.base;
+            self.store.retain(|b| !Arc::ptr_eq(b, &found));
+            return Some((frontier, Arc::into_inner(found).expect("parallel search: the states of a paused level are still shared")));
+        }
         let (a, b) = (ck.head, ck.states.len());
         let n = b - a;
         let nvars = ck.model.vars.len();
         if !self.ready(ck, events, n) {
-            // this level is searched sequentially
             self.next = None;
-            self.materialize(ck, a);
-            return false;
+            self.hand_over(ck);
+            return None;
         }
         let frontier = match self.next.take() {
             Some(f) if f.base == a && f.len() == n => f,
             _ => {
                 let mut f = Batch::new(a);
                 for i in a..b {
-                    if !ser_state(&ck.states[i], nvars, &mut f.bytes) {
-                        self.give_up(ck, events, UNSENDABLE);
-                        return false;
+                    // (the workers may have found the beginning of the level: `strike`)
+                    let s = self.load(i, nvars).unwrap_or_else(|| ck.state_at(i));
+                    if !ser_state(&s, nvars, &mut f.bytes) {
+                        self.stop(ck, events, UNSENDABLE);
+                        return None;
                     }
                     f.offs.push(f.bytes.len());
                 }
                 Arc::new(f)
             }
         };
+        Some((frontier, Batch::new(b)))
+    }
+    /// The level `frontier` stops at `ck.head` for a periodic liveness check, which may read the states
+    /// `found` in it (`paused`).
+    fn pause(&mut self, ck: &mut Checker, frontier: Arc<Batch>, found: Batch) {
+        let found = Arc::new(found);
+        if found.len() > 0 {
+            ck.depth = ck.depth.max(ck.cur_level + 1);
+            self.store.push(found.clone());
+        }
+        self.paused = Some((frontier, found));
+        ck.level_end = ck.head;
+    }
+
+    fn level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
+        let Some((frontier, mut found)) = self.open_level(ck, events) else { return false };
+        let (a, n) = (frontier.base, frontier.len());
+        // (as far as the next periodic liveness check, when that is due in this level)
+        let span = ck.head - a..n.min(ck.live_next - a);
         let lvl = ck.level_of(a);
-        let chunk = self.chunk(n);
+        let chunk = self.chunk(span.len());
         let t1 = ck.ev.host.borrow().now_ms();
         if self.stats.0 == 0 && self.times.0 == 0.0 {
             self.times.0 = t1 - self.t0;
         }
-        if ck.is_flat() && !ck.opts.record_graph && ck.caching() && !ck.checks_during_search() {
+        if ck.is_flat() && !ck.opts.record_graph && ck.caching() {
             // (the workers find successors as ids: see `level_ids`, which records no graph and checks
             // nothing between two states; temporal properties record the graph anyway)
             return self.level_ids(ck, events, frontier, lvl, chunk, t1);
@@ -1771,30 +2654,40 @@ impl Par {
         // is merged early only when it and every chunk before it are whole; the rest waits for the end
         // of the level, when it is known where the workers stopped. So does the rest of the level once
         // the set has no room left without growing, which it can do only when nobody reads it.
-        let fps_now = Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared");
-        std::mem::swap(&mut ck.fps, fps_now);
-        let job = eng.start_job(false, frontier, lvl, chunk);
+        eng.swap_fps(&mut ck.fps);
+        let job = eng.start_job(Job { span: span.clone(), ..Job::new(false, frontier.clone(), lvl, chunk, None, None, eng) });
+        let mut over = Overrun::new(ck.ev, false, ck.states.len(), eng.txs.len());
         let record = ck.opts.record_graph;
-        let mut found = Batch::new(b);
-        let mut pos = 0;
+        // Safety-shaped temporal properties are checked between two states of the merge, which then
+        // runs at the end of the level only, in state order (see `merge_checked`).
+        let checked = ck.onfly.is_some();
+        if ck.rows {
+            // the states of the levels before this one are all expanded: they become rows while the
+            // workers expand this level (and this level too where those checks read it)
+            self.to_rows(ck, if checked { a + n } else { a });
+        }
+        let eng = self.engine.as_mut().unwrap();
+        let mut pos = span.start;
         let mut pending: std::collections::BTreeMap<usize, ChunkOut> = Default::default();
-        // Temporal properties checked during the search are checked between two states of the merge,
-        // which then runs at the end of the level only, in state order (see `merge_checked`).
-        let checked = ck.checks_during_search();
         let mut early = !checked;
         let mut merge_ms = 0.0;
         let mut done = 0;
         while done < eng.txs.len() {
-            match eng.rx.recv().expect("a worker thread stopped unexpectedly") {
+            match eng.recv() {
                 FromWorker::Chunk(c) => {
+                    if over.count(&job, &c) {
+                        // (a chunk past the stop is not merged)
+                        early = false;
+                    }
+                    ck.cont.marked.extend(&c.marked);
                     pending.insert(c.start, c);
                 }
                 FromWorker::Done => done += 1,
-                FromWorker::Ready(_) | FromWorker::Finished => {}
+                FromWorker::Ready(_) | FromWorker::Finished | FromWorker::Died => {}
             }
             while early {
                 let whole = match pending.get(&pos) {
-                    Some(c) => c.event.is_none() && c.done == chunk.min(n - c.start),
+                    Some(c) => c.event.is_none() && c.done == chunk.min(span.end - c.start),
                     None => break,
                 };
                 let c = pending.remove(&pos).unwrap();
@@ -1812,39 +2705,34 @@ impl Par {
         }
         let stop = job.stop.load(Ordering::Relaxed);
         drop(job);
-        let eng = self.engine.as_mut().unwrap();
-        let fps_now = Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared");
-        std::mem::swap(&mut ck.fps, fps_now);
+        self.engine.as_mut().unwrap().swap_fps(&mut ck.fps);
 
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
         self.times.2 += merge_ms;
         // merge, in state order, everything before the first state a worker stopped at
-        let p = stop.min(n);
-        let mut event: Option<Event> = None;
-        for (_, mut c) in pending {
-            if c.start + c.done == p && c.event.is_some() {
-                event = c.event.take();
-            }
-            if c.start >= p {
+        let p = stop.min(span.end);
+        let (upto, event) = ChunkOut::upto(pending.values(), pos, p);
+        for (c, upto) in pending.values().zip(upto) {
+            if upto == 0 {
                 continue;
             }
-            assert_eq!(c.start, pos, "parallel search: a part of the level is missing");
-            let upto = c.done.min(p - c.start);
             if !checked {
-                merge_chunk_seq(ck, &self.de, &c, upto, a, lvl, record, &mut found);
-            } else if self.merge_checked(ck, events, &c, upto, a, lvl, record, &mut found) {
+                merge_chunk_seq(ck, &self.de, c, upto, a, lvl, record, &mut found);
+            } else if self.merge_checked(ck, events, c, upto, a, lvl, record, &mut found) {
                 return true;
             }
-            pos += upto;
         }
-        assert_eq!(pos, p, "parallel search: a part of the level is missing");
         debug_assert!(NO_PARENT as usize > ck.states.len());
         ck.head = a + p;
         ck.cur_level = lvl;
-        self.stats.0 += 1;
-        self.stats.1 += p as u64;
+        self.stats.0 += (span.start == 0) as u64;
+        self.stats.1 += (p - span.start) as u64;
         self.times.2 += ck.ev.host.borrow().now_ms() - t2;
+        if p == span.end && p < n {
+            self.pause(ck, frontier, found);
+            return true;
+        }
         self.end_level(ck, events, found, p == n, event)
     }
     /// After a level: `found` is the next one (`complete`: the workers expanded the whole level), else
@@ -1863,22 +2751,26 @@ impl Par {
         if !complete {
             match event {
                 Some(Event::Fallback(why)) => self.strike(ck, events, &why),
+                // anabasis: the workers stopped for the limit of states (`Overrun`). The sequential search
+                // passes it, or finishes the level, and new workers have the next one (as in `strike`: one
+                // of these may have given up an evaluation behind the stop).
+                None => {
+                    self.engine = None;
+                    self.next = None;
+                    self.hand_over(ck);
+                }
                 _ => {
                     // the sequential search re-expands state `head` and reports what the worker met
                     self.off = true;
                     self.engine = None;
                     self.next = None;
-                    self.materialize(ck, ck.head);
+                    self.hand_over(ck);
                     self.stats.2 = Some("violation or error".into());
                 }
             }
             return true;
         }
-        let now = ck.ev.host.borrow().now_ms();
-        if now - ck.last_progress > 60000.0 {
-            ck.last_progress = now;
-            events.progress(ck.depth, ck.generated, ck.states.len() as u64, (ck.states.len() - ck.head) as u64);
-        }
+        events.progress(ck.depth, ck.generated, ck.states.len() as u64, (ck.states.len() - ck.head) as u64);
         true
     }
 }

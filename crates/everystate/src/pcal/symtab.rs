@@ -33,7 +33,6 @@ pub struct ProcessEntry {
     pub name: String,
     pub is_eq: bool,
     pub id: Expr,
-    pub decls: V<Ast>,
     pub i_pc: Option<String>,
     pub ast: Ast,
 }
@@ -178,7 +177,7 @@ impl SymTab {
         if self.find_process(&name) < self.processes.len() {
             self.error_report += &format!("\nProcess {} redefined at line {}, column {}", name, ast.line.get(), ast.col.get());
         } else {
-            self.processes.push(ProcessEntry { name: name.clone(), is_eq: ast.is_eq.get(), id: ast.e(), decls: ast.decls(), i_pc: initial_label(&ast.body()), ast: ast.clone() });
+            self.processes.push(ProcessEntry { name: name.clone(), is_eq: ast.is_eq.get(), id: ast.e(), i_pc: initial_label(&ast.body()), ast: ast.clone() });
         }
         self.insert_sym(PROCESS, &name, "", "process", ast.line.get(), ast.col.get());
         for d in ast.decls().to_vec() {

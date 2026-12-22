@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Result, anyhow, bail};
-use everystate::checker::{CheckOptions, Checker, LnCheck, NoEvents};
+use everystate::checker::{CheckOptions, Checker, Events, LnCheck};
 use everystate::conform::{Json as EverystateJson, to_json};
 use everystate::eval::{Evaluator, StateRef};
 use everystate::host::{Host, HostRef};
@@ -216,6 +216,10 @@ pub(super) fn synthesize_counterexample(
     }
 }
 
+/// Nothing of the search is reported while it runs.
+struct Silent;
+impl Events for Silent {}
+
 /// Read-only `Host` wrapper that enforces `--max-states` and `--max-depth`
 /// during `everystate::checker::Checker::run`.
 struct BudgetedHost {
@@ -313,9 +317,11 @@ fn run_counterexample_check(
                 lncheck: LnCheck::Off,
                 par: None,
                 store: None,
+                continuation: false,
+                coverage: false,
             },
         );
-        let res = ck.run(&mut NoEvents);
+        let res = ck.run(&mut Silent);
         let states_explored = usize::try_from(res.distinct).unwrap_or(usize::MAX);
 
         match res.status {
@@ -540,7 +546,7 @@ pub(super) fn search_action_witness(
         let declared: Vec<String> = model
             .actions
             .iter()
-            .map(|a| a.name.clone())
+            .map(|a| a.part_name().to_string())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -561,6 +567,8 @@ pub(super) fn search_action_witness(
                 lncheck: LnCheck::Off,
                 par: None,
                 store: None,
+                continuation: false,
+                coverage: false,
             },
         );
 
@@ -633,7 +641,7 @@ pub(super) fn search_action_witness(
 
                 let act_idx = act_raw as usize;
                 let act = &model.actions[act_idx];
-                if act.name == target_action {
+                if act.part_name() == target_action {
                     let trace = reconstruct_bfs_trace(
                         model,
                         &loaded.spec_path,
@@ -758,21 +766,16 @@ pub(crate) fn transition_from_action(
     prev_state: BTreeMap<String, Value>,
     state: BTreeMap<String, Value>,
 ) -> TraceTransition {
-    let mut params = Vec::with_capacity(act.param_vals.len());
+    let mut params = Vec::with_capacity(act.part_vals().len());
     let mut named_params = BTreeMap::new();
-    for (param_name, val) in &act.param_vals {
+    for (param_name, val) in act.part_vals() {
         let json_val = everystate_json_to_serde(&to_json(val));
         params.push(json_val.clone());
         named_params.insert(param_name.clone(), json_val);
     }
-    let action_label = if act.params.is_empty() {
-        Some(act.name.clone())
-    } else {
-        Some(format!("{}{}", act.name, act.params))
-    };
     TraceTransition {
-        action: act.name.clone(),
-        action_label,
+        action: act.part_name().to_string(),
+        action_label: Some(format!("{}{}", act.part_name(), act.part_params())),
         params,
         named_params,
         prev_state,

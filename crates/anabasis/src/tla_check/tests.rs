@@ -152,6 +152,7 @@ fn check(name: &str, dir: &str, expect: Expect, tags: &[&str]) -> Check {
         timeout: None,
         max_states: None,
         deadlock: false,
+        workers: None,
     }
 }
 
@@ -324,6 +325,7 @@ fn the_checkers_json_line_becomes_a_verdict_and_an_ordered_trace() {
         "noise\n{\"status\":\"ok\",\"generated\":9,\"distinct\":5,\"queue\":0,\"depth\":3}\n",
         0,
         None,
+        None,
     );
     assert_eq!(ok.actual, Actual::Pass);
     assert_eq!((ok.distinct, ok.generated, ok.depth), (5, 9, 3));
@@ -331,6 +333,7 @@ fn the_checkers_json_line_becomes_a_verdict_and_an_ordered_trace() {
     let violated = interpret(
         "{\"status\":\"invariant\",\"name\":\"Inv\",\"distinct\":2,\"generated\":2,\"queue\":0,\"depth\":2,\"trace\":[{\"action\":null,\"state\":{\"z\":\"0\",\"a\":\"1\"}},{\"action\":\"Step\",\"state\":{\"z\":\"1\",\"a\":\"1\"}}]}\n",
         12,
+        None,
         None,
     );
     assert_eq!(
@@ -351,7 +354,7 @@ fn the_checkers_json_line_becomes_a_verdict_and_an_ordered_trace() {
         .collect();
     assert_eq!(vars, ["z", "a"], "variables stay in the checker's order");
 
-    let deadlock = interpret("{\"status\":\"deadlock\"}", 11, None);
+    let deadlock = interpret("{\"status\":\"deadlock\"}", 11, None, None);
     assert_eq!(
         deadlock.actual,
         Actual::Violates {
@@ -359,7 +362,12 @@ fn the_checkers_json_line_becomes_a_verdict_and_an_ordered_trace() {
             name: "Deadlock".into()
         }
     );
-    let live = interpret("{\"status\":\"liveness\",\"name\":\"Done\"}", 13, None);
+    let live = interpret(
+        "{\"status\":\"liveness\",\"name\":\"Done\"}",
+        13,
+        None,
+        None,
+    );
     assert_eq!(
         live.actual,
         Actual::Violates {
@@ -371,19 +379,29 @@ fn the_checkers_json_line_becomes_a_verdict_and_an_ordered_trace() {
         "{\"status\":\"setup-error\",\"kind\":\"parse\",\"message\":\"bad\"}",
         150,
         None,
+        None,
     );
     assert_eq!(setup.actual, Actual::Invalid("bad".into()));
     let cut = interpret(
         "{\"status\":\"cancelled\"}",
         255,
         Some(BudgetKind::MaxStates),
+        None,
     );
     assert_eq!(cut.actual, Actual::Budget(BudgetKind::MaxStates));
-    let eval = interpret("{\"status\":\"error\",\"message\":\"boom\"}", 255, None);
+    let eval = interpret(
+        "{\"status\":\"error\",\"message\":\"boom\"}",
+        255,
+        None,
+        None,
+    );
     assert_eq!(eval.actual, Actual::Error("boom".into()));
-    assert!(matches!(interpret("", 1, None).actual, Actual::Error(_)));
     assert!(matches!(
-        interpret("{not json", 1, None).actual,
+        interpret("", 1, None, None).actual,
+        Actual::Error(_)
+    ));
+    assert!(matches!(
+        interpret("{not json", 1, None, None).actual,
         Actual::Error(_)
     ));
 }
@@ -492,7 +510,7 @@ fn a_state_limit_is_inconclusive_never_a_pass() {
     assert_eq!(out.exit_code(), 2);
     assert_eq!(out.budget, 1);
     assert_eq!(out.checks[0].actual.budget, Some("max_states"));
-    assert!(out.checks[0].distinct_states >= 5000);
+    assert!(out.checks[0].distinct_states > 5000);
 
     // The same stop through the time limit.
     let slow = manifest_with(dir.path(), "  - {name: big, spec: Big.tla, expect: pass}\n");
@@ -680,6 +698,7 @@ fn a_limit_that_fires_while_the_model_is_built_is_a_limit_not_invalid_input() {
         "{\"status\":\"setup-error\",\"kind\":\"parse\",\"message\":\"the run was cancelled\"}",
         150,
         Some(BudgetKind::Timeout),
+        None,
     );
     assert_eq!(r.actual, Actual::Budget(BudgetKind::Timeout));
 }
@@ -701,7 +720,7 @@ fn runaway_recursion_in_a_spec_is_an_error_not_a_crash() {
     write(
         dir.path(),
         "Deep.tla",
-        "---- MODULE Deep ----\nEXTENDS Naturals\nVARIABLE x\nF(n) == F(n + 1)\nInit == x = F(0)\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nInv == TRUE\n====\n",
+        "---- MODULE Deep ----\nEXTENDS Naturals\nVARIABLE x\nRECURSIVE F(_)\nF(n) == F(n + 1)\nInit == x = F(0)\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nInv == TRUE\n====\n",
     );
     write(
         dir.path(),
@@ -733,5 +752,216 @@ fn a_secret_named_variable_is_hidden_in_the_markdown_too() {
         !serialize_redacted_json(&out)
             .unwrap()
             .contains("hunter2-plain")
+    );
+}
+
+#[test]
+fn a_run_past_a_limit_has_no_verdict_whatever_it_printed() {
+    let violated = "{\"status\":\"invariant\",\"name\":\"Inv\",\"distinct\":12,\"trace\":[{\"action\":null,\"state\":{\"x\":\"0\"}}]}";
+    let passed = "{\"status\":\"ok\",\"distinct\":12}";
+    for line in [violated, passed] {
+        // Stopped: an evaluation that failed because of it may have decided the rest.
+        let r = interpret(line, 0, Some(BudgetKind::Timeout), None);
+        assert_eq!(r.actual, Actual::Budget(BudgetKind::Timeout));
+        assert!(r.trace.is_empty());
+        // Finished past the limit before anyone looked.
+        let r = interpret(line, 0, None, Some(11));
+        assert_eq!(r.actual, Actual::Budget(BudgetKind::MaxStates));
+        // Exactly at the limit.
+        let r = interpret(line, 0, None, Some(12));
+        assert!(!matches!(r.actual, Actual::Budget(_)), "{:?}", r.actual);
+    }
+}
+
+/// Three counters that move apart: levels of thousands of states, over a
+/// million in all, enough for the workers to take them. `Low` and `Sum` are first broken in the
+/// same level, by different states.
+const GRID: &str = r#"---- MODULE Grid ----
+EXTENDS Naturals
+VARIABLES x, y, z
+vars == <<x, y, z>>
+Max == 110
+Init == x = 0 /\ y = 0 /\ z = 0
+IncX == x < Max /\ x' = x + 1 /\ UNCHANGED <<y, z>>
+IncY == y < Max /\ y' = y + 1 /\ UNCHANGED <<x, z>>
+IncZ == z < Max /\ z' = z + 1 /\ UNCHANGED <<x, y>>
+Next == IncX \/ IncY \/ IncZ
+Spec == Init /\ [][Next]_vars
+Holds == x <= Max /\ y <= Max /\ z <= Max
+Low == ~(z = 90 /\ x = 0)
+Sum == x + y + z < 90
+====
+"#;
+
+fn grid(invariants: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "Grid.tla", GRID);
+    write(
+        dir.path(),
+        "Grid.cfg",
+        &format!("SPECIFICATION Spec\nINVARIANTS {invariants}\n"),
+    );
+    dir
+}
+
+fn run_grid(dir: &TempDir, limits: Limits) -> RunResult {
+    run_model(
+        &dir.path().join("Grid.tla"),
+        &dir.path().join("Grid.cfg"),
+        limits,
+    )
+}
+
+#[test]
+fn the_state_limit_stops_a_search_with_any_number_of_workers() {
+    let dir = grid("Holds");
+    for workers in [1, 2, 4] {
+        let r = run_grid(
+            &dir,
+            Limits {
+                max_states: Some(60_000),
+                workers,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            r.actual,
+            Actual::Budget(BudgetKind::MaxStates),
+            "{workers} workers"
+        );
+        // Close to the limit: a level is not finished just because it was started.
+        assert!(
+            (60_001..90_000).contains(&r.distinct),
+            "{workers} workers: {} states",
+            r.distinct
+        );
+    }
+}
+
+#[test]
+fn the_time_limit_stops_a_search_with_any_number_of_workers() {
+    // Endless, with levels that keep growing.
+    let dir = grid("Holds");
+    let endless = GRID.replace("Max == 110", "Max == 1000000");
+    write(dir.path(), "Grid.tla", &endless);
+    for workers in [1, 2, 4] {
+        let started = Instant::now();
+        let r = run_grid(
+            &dir,
+            Limits {
+                timeout: Some(Duration::from_secs(1)),
+                workers,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            r.actual,
+            Actual::Budget(BudgetKind::Timeout),
+            "{workers} workers"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{workers} workers took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// One state whose only step tries 10^12 combinations: no level ends, and no
+/// state is finished, before the limit has to act.
+#[test]
+fn the_time_limit_stops_inside_one_state() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "Grid.tla",
+        "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..99\nNext == \\E a, b, c, d \\in 1..1000 : a + b + c + d = x /\\ x' = a\nSpec == Init /\\ [][Next]_x\n====\n",
+    );
+    write(dir.path(), "Grid.cfg", "SPECIFICATION Spec\n");
+    for workers in [1, 4] {
+        let started = Instant::now();
+        let r = run_grid(
+            &dir,
+            Limits {
+                timeout: Some(Duration::from_secs(1)),
+                workers,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(r.actual, Actual::Budget(BudgetKind::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}
+
+#[test]
+fn the_result_does_not_depend_on_the_number_of_workers() {
+    for invariants in ["Holds", "Low Sum", "Sum Low", "Holds Low"] {
+        let dir = grid(invariants);
+        let result = |workers| {
+            let r = run_grid(
+                &dir,
+                Limits {
+                    workers,
+                    ..Limits::default()
+                },
+            );
+            (r.actual, r.distinct, r.generated, r.depth, r.trace)
+        };
+        let one = result(1);
+        for workers in [2, 4] {
+            assert_eq!(one, result(workers), "{invariants}, {workers} workers");
+        }
+    }
+    // With a limit too: past it there is no verdict, before it the verdict is the same.
+    let dir = grid("Low Sum");
+    let at = run_grid(&dir, Limits::default()).distinct;
+    for workers in [1, 2, 4] {
+        let limited = |max| {
+            run_grid(
+                &dir,
+                Limits {
+                    max_states: Some(max),
+                    workers,
+                    ..Limits::default()
+                },
+            )
+            .actual
+        };
+        assert!(matches!(limited(at), Actual::Violates { .. }));
+        assert_eq!(limited(at - 1), Actual::Budget(BudgetKind::MaxStates));
+    }
+}
+
+#[test]
+fn workers_are_shared_by_the_jobs_and_capped_by_the_manifest() {
+    let dir = workspace();
+    let path = manifest_with(
+        dir.path(),
+        "  - {name: a, spec: Counter.tla, cfg: Small.cfg, expect: pass}\n  - {name: b, spec: Counter.tla, cfg: Small.cfg, expect: pass, workers: 2}\n",
+    );
+    let out = run_manifest(
+        &path,
+        &CheckOptions {
+            workers: Some(3),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.workers, 3);
+    assert_eq!((out.checks[0].workers, out.checks[1].workers), (3, 2));
+    let none = CheckOptions {
+        workers: Some(0),
+        ..options()
+    };
+    let err = run_manifest(&path, &none).unwrap_err();
+    assert!(err.to_string().contains("--workers must be at least 1"));
+    let zero = manifest_with(
+        dir.path(),
+        "  - {name: a, spec: Counter.tla, cfg: Small.cfg, expect: pass, workers: 0}\n",
+    );
+    let err = run_manifest(&zero, &options()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("workers must be at least 1"),
+        "{err:#}"
     );
 }

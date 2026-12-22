@@ -94,8 +94,8 @@ anabasis down [--slot <N>]
 anabasis doctor
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--out <DIR>]
-anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
-anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--out <DIR>]
+anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
+anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--out <DIR>]
 anabasis pr-proof [--verify <PATH>] [--suite <JSON>] [--baseline-suite <JSON>] [--pair <JSON>]... [--mutant <JSON>]... [--mutant-suite <JSON>]... [--explore <JSON>] [--sha <REF>] [--title <TEXT>] [--no-formal-regression] [--out <DIR>]
 anabasis mcp
 ```

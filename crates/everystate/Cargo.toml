@@ -1,5 +1,5 @@
 # everystate, a TLA+ model checker by Matt Carey (MIT), brought into this
-# repository from upstream tag v0.4.6 as the library `check` runs models with.
+# repository from upstream tag v0.4.13 as the library `check` runs models with.
 # UPSTREAM.md records the commit, what was left out and what was changed.
 #
 # Published with anabasis, in step with its version, so that `cargo install
@@ -9,7 +9,7 @@ name = "anabasis-everystate"
 version.workspace = true
 edition = "2021"
 license = "MIT"
-description = "The TLA+ model checker anabasis runs: everystate 0.4.6 by Matt Carey, vendored"
+description = "The TLA+ model checker anabasis runs: everystate 0.4.13 by Matt Carey, vendored"
 repository.workspace = true
 include = ["src/**", "lib/**", "LICENSE", "UPSTREAM.md"]
 
@@ -24,6 +24,9 @@ path = "src/lib.rs"
 # optional state store, left out.
 [lints.rust]
 unused = "allow"
+deprecated = "allow"
+private_interfaces = "allow"
+private_bounds = "allow"
 unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("sqlite"))'] }
 
 [lints.clippy]

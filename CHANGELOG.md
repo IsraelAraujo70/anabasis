@@ -47,6 +47,17 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
   - Exit codes as the other commands: `0` as expected, `1` a result differs, `2` a limit stopped a check (never a pass), `3` invalid input. `check.json` on stdout, `check.json` + `check.md` with `--out`, both redacted.
   - Also the `anabasis_check` MCP tool (13 tools now) and `command: check` in `action.yml`.
   - `examples/python-wallet/checks.yaml`: one model that holds and one that is caught, run in CI.
+- **A check uses every core.** `--workers N` sets the workers in all (default: the cores of the machine) and the checks that `--jobs` runs at the same time share them; `workers` in `checks.yaml` caps one model. The number of workers changes the duration only: the violated name, the counterexample and the state counts are the same with any number. Time and state limits stop a search with several workers too, with exit `2`.
+  - The Linux binaries (musl) use the mimalloc allocator: musl's own takes one lock for all threads.
+
+**Changed**
+
+- **The embedded TLA+ engine is everystate 0.4.13** (it was 0.4.6). Large models take less time and memory. Verdicts that change, all to TLC's:
+  - Violations that 0.4.6 missed: two different sets, sequences or functions of integers could get the same fingerprint, so states were skipped; and an `INSTANCE` that substitutes a variable for a constant of mutually recursive operators.
+  - Specs that TLC refuses and 0.4.6 checked are now invalid input: a name used before its declaration, an operator that calls itself without `RECURSIVE`, a configuration keyword given twice or a configuration without `INIT`/`NEXT`/`SPECIFICATION`.
+  - An `ALIAS` that the spec does not define is invalid input again.
+- **A recorded run that violates an action property of the configuration (`PROPERTY [][A]_v`) no longer conforms.** It is reported like a violated invariant, with the name of the property. An invariant broken in one of the states a trace allows is also reported once a later observation rules the others out.
+- `--max-states N` lets a model with exactly N states finish, and a check that goes past N has no verdict even when a violation was found beyond it.
 
 ## 2.2.2 - 2026-12-18
 

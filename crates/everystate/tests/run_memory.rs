@@ -149,11 +149,12 @@ impl Host for Files {
 
 /// One check of the spec, as anabasis runs one: on a thread of its own,
 /// inside `arena::run`. Its exit status and what it printed.
-fn check() -> (i32, String) {
-    std::thread::spawn(|| {
+fn check(workers: &str) -> (i32, String) {
+    let workers = workers.to_owned();
+    std::thread::spawn(move || {
         let files = Rc::new(Files(RefCell::new(String::new())));
         let host: HostRef = files.clone();
-        let argv = ["-config", "LetRun.cfg", "LetRun.tla"].map(str::to_owned);
+        let argv = ["-workers", &workers, "-config", "LetRun.cfg", "LetRun.tla"].map(str::to_owned);
         let status = everystate::arena::run(|| everystate::cli::run_cli(&argv, host, &[]));
         (status, files.0.take())
     })
@@ -163,22 +164,33 @@ fn check() -> (i32, String) {
 
 #[test]
 fn a_run_leaves_nothing_on_the_heap() {
+    // Every level goes to the workers, however small.
+    // SAFETY: the only test of the process, before it starts a thread.
+    unsafe { std::env::set_var("EVERYSTATE_PAR_MIN", "1") };
+    for workers in ["1", "3"] {
+        leaves_nothing(workers);
+    }
+}
+
+fn leaves_nothing(workers: &str) {
     // What the process sets up once (the first runs) is not a run's.
     for _ in 0..2 {
-        check();
+        check(workers);
     }
     let (bytes, blocks) = (BYTES.load(Ordering::SeqCst), BLOCKS.load(Ordering::SeqCst));
     const RUNS: isize = 8;
     for _ in 0..RUNS {
-        let (status, printed) = check();
+        let (status, printed) = check(workers);
         assert_eq!(status, 0, "{printed}");
         assert!(printed.contains("4 distinct states found"), "{printed}");
     }
     let bytes = BYTES.load(Ordering::SeqCst) - bytes;
     let blocks = BLOCKS.load(Ordering::SeqCst) - blocks;
-    eprintln!("run_memory: {RUNS} runs left {bytes} bytes in {blocks} blocks");
+    eprintln!(
+        "run_memory: {RUNS} runs with {workers} workers left {bytes} bytes in {blocks} blocks"
+    );
     assert!(
         blocks == 0 && bytes <= 64 * RUNS,
-        "{RUNS} runs left {bytes} bytes in {blocks} blocks on the heap"
+        "{RUNS} runs with {workers} workers left {bytes} bytes in {blocks} blocks on the heap"
     );
 }

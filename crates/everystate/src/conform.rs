@@ -10,6 +10,15 @@
 //! An observation is `{"action": "Handle", "params": [..], "state": {"var": value, ..}}`; every key is
 //! optional and other keys (timestamps, messages) are ignored. JSON values are matched against the
 //! candidate state's actual TLA+ value (see `matches`), never converted on a guess.
+//!
+//! The run is also held to what the configuration checks on states and steps: its INVARIANTs on the
+//! states matched to an observation, and of its PROPERTY entries the initial predicates on the first
+//! state and the action properties `[][A]_v` on every step, unlogged ones included. A trace can match
+//! several behaviours of the spec, and it does not say which one the system took. So a violation is a
+//! verdict about the run only when no match is without one: every behaviour that matches the trace up
+//! to a line violates an invariant on a matched state, or a property. When only some do, the trace
+//! conforms and a note says so. Temporal formulas are not checked.
+use crate::ast::{Res, E, K, N};
 use crate::checker::{CheckOptions, Checker};
 use crate::cli::{action_label, basename, dirname, file_resolver, path_join, path_resolve, setup_error_json, state_text};
 use crate::eval::StateRef;
@@ -90,7 +99,8 @@ impl Json {
     }
 }
 
-fn json_str(s: &str, o: &mut String) {
+/// `s` as a JSON string (the WebAssembly results write theirs with it too).
+pub(crate) fn json_str(s: &str, o: &mut String) {
     o.push('"');
     for c in s.chars() {
         match c {
@@ -303,17 +313,6 @@ impl<'a> JsonParser<'a> {
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
-}
-
-/// Parses one complete JSON document.
-pub fn parse_json(text: &str) -> Result<Json, JsonError> {
-    let mut p = JsonParser::new(text, 1);
-    let v = p.value(0)?;
-    p.ws();
-    if p.pos < p.b.len() {
-        return p.fail("unexpected text after the JSON value");
-    }
-    Ok(v)
 }
 
 /// Splits a trace into its entries with the line each starts on. A document whose first character is
@@ -576,19 +575,42 @@ fn names_list(mut names: Vec<String>) -> String {
     names.join(", ")
 }
 
+/// What to add to "not an action" when `op` would be one but for an `\E` over a set that depends on the
+/// state: the next-state relation is not taken apart below such a quantifier (`Builder::parts`), as in TLC.
+fn quantifier_hint(model: &Model, op: &str) -> Option<String> {
+    /// Whether an application of `op` is one of the alternatives of `e` (a conjunct is not).
+    fn offers(e: N, op: &str, seen: &mut HashSet<*const crate::ast::Node>) -> bool {
+        seen.insert(e)
+            && match &e.e {
+                E::Op(K::Or, items) => items.iter().any(|x| offers(x, op, seen)),
+                E::Quant { forall: false, body, .. } => offers(body, op, seen),
+                E::Let { body, .. } => offers(body, op, seen),
+                E::App { name, r, .. } => &*name_str(*name) == op || matches!(r.get(), Res::Def(d) if d.resolved().body.get().is_some_and(|b| offers(b, op, seen))),
+                _ => false,
+            }
+    }
+    let hides = |a: &&Action| match &a.e.e {
+        E::Quant { forall: false, bounds, body } => offers(body, op, &mut HashSet::new()) && bounds.iter().filter_map(|b| b.set.as_deref()).any(|s| expr_level(model.ev, s, &a.ctx) > 0),
+        _ => false,
+    };
+    let names = names_list(model.actions.iter().filter(hides).map(|a| a.part_name().to_string()).collect());
+    (!names.is_empty()).then(|| format!("\n{op} is applied under an \\E over a set that depends on the state, so its steps are part of {names}. To make it an action, move the \\E into its definition."))
+}
+
 /// anabasis: split out of `read_observations`, which also checks the entries of a burst with it.
 fn check_action(model: &Model, a: &str, params: Option<&Json>) -> Result<(), String> {
-    let named: Vec<&Action> = model.actions.iter().filter(|x| x.name == a).collect();
+    let named: Vec<&Action> = model.actions.iter().filter(|x| x.part_name() == a).collect();
     if named.is_empty() {
         return Err(format!(
-            "\"{}\" is not an action of {}. Its actions are: {}.",
+            "\"{}\" is not an action of {}. Its actions are: {}.{}",
             a,
             model.root_name,
-            names_list(model.actions.iter().map(|x| x.name.clone()).collect())
+            names_list(model.actions.iter().map(|x| x.part_name().to_string()).collect()),
+            quantifier_hint(model, a).unwrap_or_default()
         ));
     }
     if let Some(p) = params {
-        if named.iter().all(|x| x.param_vals.is_empty()) {
+        if named.iter().all(|x| x.part_vals().is_empty()) {
             return Err(format!(
                 "\"params\" cannot be checked for action {}: in the model it has no parameters with fixed values (it is not an operator with parameters, or its arguments depend on the state). Remove \"params\" and observe the affected variables instead.",
                 a
@@ -596,12 +618,12 @@ fn check_action(model: &Model, a: &str, params: Option<&Json>) -> Result<(), Str
         }
         if let Json::Obj(o) = p {
             for (k, _) in o {
-                if !named.iter().any(|x| x.param_vals.iter().any(|(n, _)| n == k)) {
+                if !named.iter().any(|x| x.part_vals().iter().any(|(n, _)| n == k)) {
                     return Err(format!(
                         "\"{}\" is not a parameter of action {}. Its parameters are: {}.",
                         k,
                         a,
-                        named.iter().flat_map(|x| x.param_vals.iter().map(|(n, _)| n.clone())).collect::<Vec<_>>().join(", ")
+                        named.iter().flat_map(|x| x.part_vals().iter().map(|(n, _)| n.clone())).collect::<Vec<_>>().join(", ")
                     ));
                 }
             }
@@ -707,8 +729,8 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
 
 fn params_match(p: &Json, a: &Action) -> bool {
     match p {
-        Json::Arr(items) => items.len() == a.param_vals.len() && items.iter().zip(a.param_vals.iter()).all(|(j, (_, v))| matches(j, v)),
-        Json::Obj(o) => o.iter().all(|(k, j)| a.param_vals.iter().any(|(n, v)| n == k && matches(j, v))),
+        Json::Arr(items) => items.len() == a.part_vals().len() && items.iter().zip(a.part_vals().iter()).all(|(j, (_, v))| matches(j, v)),
+        Json::Obj(o) => o.iter().all(|(k, j)| a.part_vals().iter().any(|(n, v)| n == k && matches(j, v))),
         _ => false,
     }
 }
@@ -749,6 +771,24 @@ struct Node {
     action: i32,
     /// index of the observation this state was matched to (NONE: an unobserved state)
     obs: u32,
+    /// index into `Engine::bad` of the first violation on the way here (NONE: there is none)
+    bad: u32,
+}
+
+/// What a behaviour violates: an invariant on a matched state, or a PROPERTY of the configuration.
+struct Bad {
+    /// where the violation is complete: the state itself, or the state after the step
+    node: u32,
+    /// index into `model.invariants`, `model.implied_inits` or `model.implied_actions`
+    rule: u32,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Invariant,
+    Init,
+    Action,
 }
 
 /// One state of a behaviour that matches the trace.
@@ -781,7 +821,7 @@ pub struct Enabled {
 }
 
 pub struct Report {
-    /// "conforms" | "mismatch" | "invariant" | "limit" | "trace-error" | "assumption" | "error"
+    /// "conforms" | "mismatch" | "invariant" | "property" | "limit" | "trace-error" | "assumption" | "error"
     pub status: &'static str,
     pub message: String,
     pub observations: usize,
@@ -801,7 +841,7 @@ pub struct Report {
     pub enabled_more: usize,
     pub hints: Vec<String>,
     pub notes: Vec<String>,
-    /// status "invariant": its name
+    /// status "invariant" or "property": its name
     pub name: Option<String>,
     pub line: Option<usize>,
     pub behavior: Option<Vec<BehaviorStep>>,
@@ -836,6 +876,8 @@ impl Report {
             "trace-error" => EXIT_TRACE_ERROR,
             "limit" => EXIT_LIMIT,
             "invariant" => 12,
+            // as the model checker: an action property or a property of the initial state
+            "property" => 13,
             "assumption" => 10,
             _ => 255,
         }
@@ -848,6 +890,10 @@ struct Engine<'a> {
     opts: ConformOptions,
     obs: Vec<Observation>,
     nodes: Vec<Node>,
+    /// the violations found (`Node::bad`)
+    bad: Vec<Bad>,
+    /// Properties are evaluated and tell states apart. Off while `diagnose` only asks what is reachable.
+    judge: bool,
     /// states that matched an observation but were excluded by a CONSTRAINT, and the constraint
     cut: usize,
     cut_name: Option<String>,
@@ -897,11 +943,11 @@ impl<'a> Engine<'a> {
     fn action_mask(&self, oi: usize) -> Option<Vec<bool>> {
         let o = &self.obs[oi];
         let name = o.action.as_ref()?;
-        Some(self.model.actions.iter().map(|a| &a.name == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
+        Some(self.model.actions.iter().map(|a| a.part_name() == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
     }
     /// anabasis: may an unobserved step be the action `ai`?
     fn may_hide(&self, ai: u32) -> bool {
-        self.opts.hidden_actions.as_ref().map_or(true, |l| l.contains(&self.model.actions[ai as usize].name))
+        self.opts.hidden_actions.as_ref().map_or(true, |l| l.iter().any(|x| x == self.model.actions[ai as usize].part_name()))
     }
     /// The name of a CONSTRAINT / ACTION_CONSTRAINT that excludes the state (or the step into it).
     fn constraint_violated(&self, s: Option<&StateRef>, t: &StateRef) -> R<Option<String>> {
@@ -923,6 +969,47 @@ impl<'a> Engine<'a> {
         Ok(None)
     }
 
+    /// The violation on the way to a node (NONE: none, or violations are not looked at).
+    fn bad_of(&self, node: u32) -> u32 {
+        if self.judge {
+            self.nodes[node as usize].bad
+        } else {
+            NONE
+        }
+    }
+
+    /// The first PROPERTY of the configuration that `s` violates as an initial state (`t` None), or that
+    /// the step from `s` to `t` violates.
+    fn violated(&self, s: &StateRef, t: Option<&StateRef>) -> R<Option<u32>> {
+        if !self.judge {
+            return Ok(None);
+        }
+        let props = if t.is_some() { &self.model.implied_actions } else { &self.model.implied_inits };
+        for (i, p) in props.iter().enumerate() {
+            match self.ck.eval_pred(p, s, t) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Some(i as u32)),
+                Err(e) => {
+                    let what = if t.is_some() { "action property" } else { "property" };
+                    return Err(Box::new(Fail::Check { status: "error", message: format!("Evaluating {} {} failed.\n{}", what, p.name, self.describe(&e)) }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `Node::bad` of the node about to be created: the violation on the way to its parent (`from`), or
+    /// the one it completes itself.
+    fn bad_at(&mut self, from: u32, prop: Option<u32>, kind: Kind) -> u32 {
+        match prop {
+            Some(rule) if from == NONE => {
+                self.bad.push(Bad { node: self.nodes.len() as u32, rule, kind });
+                (self.bad.len() - 1) as u32
+            }
+            _ => from,
+        }
+    }
+
     /// The states matching observation `oi` that are reachable from `frontier`: by no step (`zero`), or by
     /// up to `steps` unobserved steps followed by one step of the observed action.
     fn advance(&mut self, frontier: &[u32], oi: usize, zero: Zero, steps: Option<u32>) -> R<Advance> {
@@ -931,25 +1018,32 @@ impl<'a> Engine<'a> {
         // anabasis: a step before the first observation is unobserved, the last one included.
         let start = matches!(zero, Zero::Tag);
         let mut next: Vec<u32> = vec![];
-        let mut matched: HashSet<u64> = HashSet::new();
-        let mut visited: HashSet<u64> = HashSet::new();
+        // The states matched (with their place in `next`) and the states passed through. Each is kept
+        // once, with the flag "some way to it violates no property": a way without a violation takes
+        // the place of one with, so a state carries a violation only when every way to it has one.
+        let mut matched: HashMap<u64, (usize, bool)> = HashMap::new();
+        let mut visited: HashMap<u64, bool> = HashMap::new();
         let mut created = 0usize;
         for &f in frontier {
             let s = self.nodes[f as usize].state.clone();
             let h = state_hash(&s, n)?;
-            visited.insert(h);
+            let from = self.bad_of(f);
+            visited.insert(h, from == NONE);
             match zero {
                 Zero::No => {}
                 Zero::Tag => {
-                    if self.obs_match(oi, &s) && matched.insert(h) {
+                    if self.obs_match(oi, &s) && !matched.contains_key(&h) {
+                        matched.insert(h, (next.len(), from == NONE));
                         self.nodes[f as usize].obs = oi as u32;
                         next.push(f);
                     }
                 }
                 Zero::Stutter => {
-                    if self.obs_match(oi, &s) && matched.insert(h) {
+                    // (a stuttering step satisfies every [A]_v)
+                    if self.obs_match(oi, &s) && !matched.contains_key(&h) {
+                        matched.insert(h, (next.len(), from == NONE));
                         next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32 });
+                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from });
                     }
                 }
             }
@@ -965,34 +1059,47 @@ impl<'a> Engine<'a> {
             let mut new_level: Vec<u32> = vec![];
             for &f in &level {
                 let s = self.nodes[f as usize].state.clone();
+                let from = self.bad_of(f);
                 succs.clear();
                 acts.clear();
                 self.ck.successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     let h = state_hash(t, n)?;
+                    // (a state kept with a violation on the way to it is still wanted without one)
+                    let (was_matched, was_visited) = (matched.get(&h).copied(), visited.get(&h).copied());
                     let may_hide = self.may_hide(ai);
-                    let want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && (!start || may_hide) && !matched.contains(&h) && self.obs_match(oi, t);
-                    let want_hidden = depth < hidden && may_hide && !visited.contains(&h);
+                    let mut want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && (!start || may_hide) && !matches!(was_matched, Some((_, true))) && self.obs_match(oi, t);
+                    let mut want_hidden = depth < hidden && may_hide && was_visited != Some(true);
                     if !want_match && !want_hidden {
                         continue;
                     }
                     if let Some(c) = self.constraint_violated(Some(&s), t)? {
-                        if want_match {
+                        if want_match && was_matched.is_none() {
                             self.cut += 1;
                             self.cut_name = Some(c);
                         }
                         continue;
                     }
+                    let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
+                    let clean = from == NONE && prop.is_none();
+                    want_match &= was_matched.is_none() || clean;
+                    want_hidden &= was_visited.is_none() || clean;
                     if want_match {
-                        matched.insert(h);
-                        next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32 });
+                        let id = self.nodes.len() as u32;
+                        match was_matched {
+                            Some((at, _)) => next[at] = id,
+                            None => next.push(id),
+                        }
+                        matched.insert(h, (was_matched.map_or(next.len() - 1, |m| m.0), clean));
+                        let bad = self.bad_at(from, prop, Kind::Action);
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad });
                         created += 1;
                     }
                     if want_hidden {
-                        visited.insert(h);
+                        visited.insert(h, clean);
                         new_level.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE });
+                        let bad = self.bad_at(from, prop, Kind::Action);
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
                         created += 1;
                     }
                     if created > self.opts.limit {
@@ -1011,28 +1118,30 @@ impl<'a> Engine<'a> {
     /// anabasis: the states matching a burst observation: from `frontier`, a subset of the burst's
     /// actions, each at most once and in any order, mixed with up to `opts.hidden` unobserved steps
     /// and ending with an action of the burst, if any of them took effect. The subset has every
-    /// entry that `happened`, and none that did not.
+    /// entry that `happened`, and none that did not. As in `advance`, a way without a violated
+    /// property takes the place of one with.
     fn advance_burst(&mut self, frontier: &[u32], oi: usize) -> R<Advance> {
         let n = self.nvars();
         let required = self.obs[oi].burst.iter().enumerate().filter(|(_, b)| b.happened == Some(true)).fold(0u32, |m, (e, _)| m | (1 << e));
         let zero = if required == 0 { Zero::Stutter } else { Zero::No };
         let mut next = self.advance(frontier, oi, zero, None)?.next;
-        let mut matched: HashSet<u64> = HashSet::new();
-        for &m in &next {
-            matched.insert(state_hash(&self.nodes[m as usize].state, n)?);
+        let mut matched: HashMap<u64, (usize, bool)> = HashMap::new();
+        for (at, &m) in next.iter().enumerate() {
+            matched.insert(state_hash(&self.nodes[m as usize].state, n)?, (at, self.bad_of(m) == NONE));
         }
         let burst = &self.obs[oi].burst;
         // the actions each entry allows; of equal entries, the first free one is taken
         let allows: Vec<Vec<bool>> = burst
             .iter()
-            .map(|b| self.model.actions.iter().map(|a| b.happened != Some(false) && a.name == b.action && b.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
+            .map(|b| self.model.actions.iter().map(|a| b.happened != Some(false) && a.part_name() == b.action && b.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
             .collect();
         let twin: Vec<Option<usize>> = (0..allows.len()).map(|e| (0..e).rev().find(|&d| allows[d] == allows[e] && burst[d].happened == burst[e].happened)).collect();
         // (node, burst entries used, unobserved steps used)
         let mut level: Vec<(u32, u32, u32)> = vec![];
-        let mut visited: HashSet<(u64, u32, u32)> = HashSet::new();
+        let mut visited: HashMap<(u64, u32, u32), bool> = HashMap::new();
         for &f in frontier {
-            if visited.insert((state_hash(&self.nodes[f as usize].state, n)?, 0, 0)) {
+            let clean = self.bad_of(f) == NONE;
+            if visited.insert((state_hash(&self.nodes[f as usize].state, n)?, 0, 0), clean).is_none() {
                 level.push((f, 0, 0));
             }
         }
@@ -1042,6 +1151,7 @@ impl<'a> Engine<'a> {
             let mut new_level = vec![];
             for &(f, used, hid) in &level {
                 let s = self.nodes[f as usize].state.clone();
+                let from = self.bad_of(f);
                 succs.clear();
                 acts.clear();
                 self.ck.successors(&s, &mut succs, &mut acts)?;
@@ -1065,31 +1175,46 @@ impl<'a> Engine<'a> {
                         }
                         continue;
                     }
+                    let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
+                    let clean = from == NONE && prop.is_none();
+                    // (a state kept with a violation on the way to it is still wanted without one)
+                    let wanted = |was: Option<bool>| was.is_none() || (clean && was == Some(false));
                     for (u, hd) in ways {
                         // apart, as in `advance`: the state may have been reached first by an
                         // order that does not end with an action of the burst
                         let ends = if u == 0 { required == 0 } else { u != used && u & required == required };
-                        let want_match = ends && self.obs_match(oi, t) && matched.insert(h);
-                        let want_expand = visited.insert((h, u, hd));
+                        let was_matched = matched.get(&h).copied();
+                        let want_match = ends && wanted(was_matched.map(|m| m.1)) && self.obs_match(oi, t);
+                        let want_expand = wanted(visited.get(&(h, u, hd)).copied());
                         if !want_match && !want_expand {
                             continue;
                         }
                         let id = self.nodes.len() as u32;
                         // a burst action belongs to the observation even when others follow it
                         let obs = if u != used { oi as u32 } else { NONE };
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs });
+                        let bad = self.bad_at(from, prop, Kind::Action);
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs, bad });
                         created += 1;
-                        if want_match && u == 0 {
-                            // only unobserved steps happened, and the observation came after them
-                            next.push(self.nodes.len() as u32);
-                            self.nodes.push(Node { state: t.clone(), parent: id, action: ACT_STUTTER, obs: oi as u32 });
-                        } else if want_match {
-                            next.push(id);
+                        if want_match {
+                            let mut end = id;
+                            if u == 0 {
+                                // only unobserved steps happened, and the observation came after them
+                                end = self.nodes.len() as u32;
+                                self.nodes.push(Node { state: t.clone(), parent: id, action: ACT_STUTTER, obs: oi as u32, bad });
+                            }
+                            let at = was_matched.map_or(next.len(), |m| m.0);
+                            if at == next.len() {
+                                next.push(end);
+                            } else {
+                                next[at] = end;
+                            }
+                            matched.insert(h, (at, clean));
                         }
                         if created > self.opts.limit {
                             return Ok(Advance { next, over_limit: true });
                         }
                         if want_expand {
+                            visited.insert((h, u, hd), clean);
                             new_level.push((id, u, hd));
                         }
                     }
@@ -1117,9 +1242,40 @@ impl<'a> Engine<'a> {
         out
     }
 
+    /// The candidate to show a behaviour for: the first that is reached without a violation.
+    fn witness(&self, frontier: &[u32]) -> u32 {
+        frontier.iter().copied().find(|&f| self.nodes[f as usize].bad == NONE).unwrap_or(frontier[0])
+    }
+
+    /// Where the behaviour to `node` has the state `at`: the trace line that state was matched to, or
+    /// (false) the next line matched after it.
+    fn line_at(&self, node: u32, at: u32) -> (usize, bool) {
+        let mut i = node;
+        let mut line = 0;
+        loop {
+            let nd = &self.nodes[i as usize];
+            if nd.obs != NONE {
+                line = self.obs[nd.obs as usize].line;
+            }
+            if i == at || nd.parent == NONE {
+                return (line, nd.obs != NONE);
+            }
+            i = nd.parent;
+        }
+    }
+
+    fn bad_name(&self, b: &Bad) -> &'a str {
+        let rules = match b.kind {
+            Kind::Invariant => &self.model.invariants,
+            Kind::Init => &self.model.implied_inits,
+            Kind::Action => &self.model.implied_actions,
+        };
+        &rules[b.rule as usize].name
+    }
+
     fn label(&self, ai: usize) -> String {
         let a = &self.model.actions[ai];
-        format!("{}{}", a.name, a.params)
+        format!("{}{}", a.part_name(), a.part_params())
     }
 
     fn project(&self, oi: usize, s: &StateRef) -> Vec<(String, Json)> {
@@ -1179,7 +1335,7 @@ impl<'a> Engine<'a> {
         };
         let named = |a: Option<usize>| -> bool {
             match (&o.action, a) {
-                (Some(nm), Some(ai)) => &self.model.actions[ai].name == nm,
+                (Some(nm), Some(ai)) => self.model.actions[ai].part_name() == nm,
                 _ => true,
             }
         };
@@ -1196,7 +1352,7 @@ impl<'a> Engine<'a> {
             format!("The spec allows no further step from {}.", where_)
         } else if o.action.is_some() && !any_ok {
             if cands.iter().any(|(a, _)| named(*a)) {
-                let mut with: Vec<String> = cands.iter().filter(|(a, _)| named(*a)).map(|(a, _)| self.model.actions[a.unwrap()].params.clone()).collect();
+                let mut with: Vec<String> = cands.iter().filter(|(a, _)| named(*a)).map(|(a, _)| self.model.actions[a.unwrap()].part_params().to_string()).collect();
                 with.sort();
                 with.dedup();
                 format!("{} cannot happen here with these parameters; the spec allows it with {}.", act, short(&with.join(", "), 120))
@@ -1268,6 +1424,7 @@ impl<'a> Engine<'a> {
         let (cut, cut_name) = (self.cut, self.cut_name.clone());
         let saved_limit = self.opts.limit;
         self.opts.limit = saved_limit.min(20_000);
+        self.judge = false;
         // anabasis: the search is over every action, and names the ones that would have to go
         // unobserved, instead of proposing to raise the number of hidden steps for all of them.
         let burst = !self.obs[oi].burst.is_empty();
@@ -1302,6 +1459,7 @@ impl<'a> Engine<'a> {
                 break;
             }
         }
+        self.judge = true;
         self.opts.hidden_actions = allowed;
         self.opts.hidden = saved_hidden;
         self.opts.limit = saved_limit;
@@ -1337,8 +1495,8 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
         r.ignored = ignored;
         return r;
     }
-    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
-    let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], cut: 0, cut_name: None };
+    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: false });
+    let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], bad: vec![], judge: true, cut: 0, cut_name: None };
     let total = eng.obs.len();
     let mut rep = match run(&mut eng) {
         Ok(r) => r,
@@ -1361,7 +1519,9 @@ fn run(eng: &mut Engine) -> R<Report> {
     for s in eng.ck.enumerate_init()? {
         if seen.insert(state_hash(&s, n)?) && eng.constraint_violated(None, &s)?.is_none() {
             frontier.push(eng.nodes.len() as u32);
-            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE });
+            let prop = eng.violated(&s, None)?;
+            let bad = eng.bad_at(NONE, prop, Kind::Init);
+            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, bad });
             if frontier.len() > eng.opts.limit {
                 let mut r = Report::new("limit", format!("The spec has more than {} initial states.", eng.opts.limit));
                 r.hints.push("Raise the limit with -limit N.".into());
@@ -1371,6 +1531,9 @@ fn run(eng: &mut Engine) -> R<Report> {
     }
     let mut last: Option<(usize, usize, usize)> = None;
     let mut inv_noted: HashMap<String, ()> = HashMap::new();
+    let mut prop_noted: HashSet<String> = HashSet::new();
+    // the notes on violations in some of the candidates
+    let mut open_notes: Vec<usize> = vec![];
     let mut notes: Vec<String> = vec![];
     for oi in 0..eng.obs.len() {
         let (index, line) = (eng.obs[oi].index, eng.obs[oi].line);
@@ -1406,7 +1569,7 @@ fn run(eng: &mut Engine) -> R<Report> {
             eng.diagnose(&frontier, oi, &mut r)?;
             r.notes = notes;
             if eng.opts.behavior && last.is_some() {
-                r.behavior = Some(eng.behavior_to(frontier[0]));
+                r.behavior = Some(eng.behavior_to(eng.witness(&frontier)));
             }
             return Ok(r);
         }
@@ -1415,11 +1578,18 @@ fn run(eng: &mut Engine) -> R<Report> {
             let mut violated: Vec<(u32, &str)> = vec![];
             for &id in &adv.next {
                 let s = eng.nodes[id as usize].state.clone();
-                for inv in &model.invariants {
+                for (i, inv) in model.invariants.iter().enumerate() {
                     match eng.ck.eval_pred(inv, &s, None) {
                         Ok(true) => {}
                         Ok(false) => {
                             violated.push((id, &inv.name));
+                            // The behaviours through this state carry the violation on. It goes before
+                            // a property violated by the step to the state, as in the model checker.
+                            let b = eng.nodes[id as usize].bad;
+                            if b == NONE || eng.bad[b as usize].node == id {
+                                eng.bad.push(Bad { node: id, rule: i as u32, kind: Kind::Invariant });
+                                eng.nodes[id as usize].bad = (eng.bad.len() - 1) as u32;
+                            }
                             break;
                         }
                         Err(e) => return Ok(Report::new("error", format!("Evaluating invariant {} failed.\n{}", inv.name, eng.describe(&e)))),
@@ -1441,6 +1611,7 @@ fn run(eng: &mut Engine) -> R<Report> {
             for (_, name) in &violated {
                 if inv_noted.insert(name.to_string(), ()).is_none() {
                     let k = violated.iter().filter(|v| v.1 == *name).count();
+                    open_notes.push(notes.len());
                     notes.push(format!(
                         "Invariant {} is violated in {} of the {} spec states consistent with the trace at line {}. The trace does not say which state the system was in; model-check the spec.",
                         name,
@@ -1451,6 +1622,55 @@ fn run(eng: &mut Engine) -> R<Report> {
                 }
             }
         }
+        // The behaviours that lead to the matched states: the properties of the configuration, and the
+        // invariants on the states matched to earlier lines.
+        let with: Vec<u32> = adv.next.iter().map(|&id| eng.nodes[id as usize].bad).filter(|&b| b != NONE).collect();
+        if with.len() == adv.next.len() {
+            // no behaviour that matches the trace up to this line is without a violation
+            let b = &eng.bad[with[0] as usize];
+            let (at, logged) = eng.line_at(adv.next[0], b.node);
+            let name = eng.bad_name(b);
+            let mut r = match b.kind {
+                Kind::Invariant => Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, at)),
+                Kind::Init => Report::new("property", format!("Property {} is violated by the initial state of the recorded behaviour.", name)),
+                Kind::Action if logged => Report::new("property", format!("Action property {} is violated by the recorded behaviour at line {}.", name, at)),
+                Kind::Action => {
+                    Report::new("property", format!("Action property {} is violated by the recorded behaviour, in an unlogged step before line {}.", name, at))
+                }
+            };
+            r.name = Some(name.to_string());
+            r.line = Some(at);
+            r.matched = oi + 1;
+            r.candidates = adv.next.len();
+            r.last_matched = Some((index, line, adv.next.len()));
+            r.behavior = Some(eng.behavior_to(b.node));
+            // (what the notes left open is settled now)
+            for &i in open_notes.iter().rev() {
+                notes.remove(i);
+            }
+            r.notes = notes;
+            return Ok(r);
+        }
+        for &w in &with {
+            let b = &eng.bad[w as usize];
+            if b.kind == Kind::Invariant {
+                // (noted at its line)
+                continue;
+            }
+            let what = format!("{} {}", if b.kind == Kind::Init { "Property" } else { "Action property" }, eng.bad_name(b));
+            if prop_noted.insert(what.clone()) {
+                let k = with.iter().filter(|&&x| eng.bad[x as usize].kind == b.kind && eng.bad[x as usize].rule == b.rule).count();
+                open_notes.push(notes.len());
+                notes.push(format!(
+                    "{} is violated {} {} of the {} spec states consistent with the trace at line {}. The trace does not say which state the system was in; model-check the spec.",
+                    what,
+                    if b.kind == Kind::Init { "by the initial state on the way to" } else { "on the way to" },
+                    k,
+                    adv.next.len(),
+                    line
+                ));
+            }
+        }
         last = Some((index, line, adv.next.len()));
         frontier = adv.next;
     }
@@ -1458,9 +1678,22 @@ fn run(eng: &mut Engine) -> R<Report> {
     r.matched = eng.obs.len();
     r.candidates = frontier.len();
     r.last_matched = last;
+    // what a pass does not cover
+    let mut temporal: Vec<&str> = vec![];
+    for p in &model.live_props {
+        if !temporal.contains(&p.name.as_str()) {
+            temporal.push(&p.name);
+        }
+    }
+    if !temporal.is_empty() {
+        notes.push(format!(
+            "Temporal formulas of PROPERTY (liveness, fairness) are not checked: {}. A recorded run is finite; model-check the spec for them.",
+            temporal.join(", ")
+        ));
+    }
     r.notes = notes;
     if eng.opts.behavior {
-        r.behavior = Some(eng.behavior_to(frontier[0]));
+        r.behavior = Some(eng.behavior_to(eng.witness(&frontier)));
     }
     Ok(r)
 }
@@ -1560,7 +1793,7 @@ pub fn report_json(model: &Model, rep: &Report) -> String {
                             (
                                 "action".into(),
                                 match s.action {
-                                    Some(a) => js(&model.actions[a].name),
+                                    Some(a) => js(model.actions[a].part_name()),
                                     None if s.stutter => js("(stuttering)"),
                                     None => Json::Null,
                                 },
@@ -1578,7 +1811,11 @@ pub fn report_json(model: &Model, rep: &Report) -> String {
 fn behavior_text(model: &Model, b: &[BehaviorStep]) -> String {
     let mut out = String::new();
     for (i, s) in b.iter().enumerate() {
-        let label = if s.stutter { "Stuttering".to_string() } else { action_label(s.action.map(|a| &model.actions[a])) };
+        let label = match s.action {
+            _ if s.stutter => "Stuttering".to_string(),
+            Some(a) => model.actions[a].part_label(),
+            None => action_label(None),
+        };
         out += &format!("State {}: {}\n{}\n", i + 1, label, state_text(model, &s.state));
     }
     // which trace line each state stands for, when that is not simply "state N is line N"
@@ -1661,6 +1898,10 @@ pub fn report_text(model: &Model, rep: &Report) -> String {
             o += &format!("Error: {}\n", rep.message);
             o += "The trace is a behaviour of the spec, so the spec itself allows this state and model checking finds it too: fix the model (or the invariant) first.\n";
         }
+        "property" => {
+            o += &format!("Error: {}\n", rep.message);
+            o += "The trace is a behaviour of the spec, so the spec itself allows this behaviour and model checking finds it too: fix the model (or the property) first.\n";
+        }
         "limit" => {
             o += &format!("Error: {}\n", rep.message);
             if let Some((_, l, c)) = rep.last_matched {
@@ -1685,7 +1926,7 @@ pub fn report_text(model: &Model, rep: &Report) -> String {
     if let Some(b) = &rep.behavior {
         o += match rep.status {
             "conforms" => "\nOne behaviour of the spec that matches the trace:\n",
-            "invariant" => "\nThe behaviour up to this point is:\n",
+            "invariant" | "property" => "\nThe behaviour up to this point is:\n",
             _ => "\nOne behaviour of the spec that matches the trace up to the last matched line:\n",
         };
         o += &behavior_text(model, b);
@@ -1717,9 +1958,13 @@ pub const USAGE: &str = concat!(
     "taken as unlogged. JSON is matched against the spec's value: an array is a sequence or a set, an\n",
     "object a record or a function, a string a string or a model value. {\"k\": 1, \"...\": 0} matches a\n",
     "record or function with at least the key k.\n\n",
+    "The INVARIANTs of the configuration are checked on the matched states, and of its PROPERTY entries\n",
+    "the action properties [][A]_v on every step and the predicates on the initial state. Temporal\n",
+    "formulas (liveness, fairness) are not checked: a recorded run is finite.\n\n",
     "Exit status: 0 the trace conforms, 20 it does not, 21 the trace is unreadable or malformed,\n",
     "22 too many candidate states (no verdict), 12 the recorded behaviour violates an invariant of the\n",
-    "configuration, 10 assumption, 150 parse error, 151 config error, 255 evaluation error.\n"
+    "configuration, 13 it violates a property of the configuration, 10 assumption, 150 parse error,\n",
+    "151 config error, 255 evaluation error.\n"
 );
 
 /// `everystate conform ...` (the arguments after `conform`).

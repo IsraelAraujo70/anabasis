@@ -2,13 +2,19 @@
 //! instantiates the module once per check, hands over the module sources and the config, and reads
 //! back one JSON result. Imports: `env.es_print(ptr, len)`, `env.es_now() -> f64` and, for a check with
 //! a state store, `env.es_sql(query, query_len, args, args_len)`.
-use crate::checker::{CheckOptions, NoEvents};
-use crate::cli::{result_json, setup_error_json};
+use crate::checker::{CheckOptions, Events};
+use crate::cli::{exit_of, result_json, setup_error_json};
 use crate::host::Host;
 use crate::intern::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+
+// A check here reports only its result.
+struct NoEvents;
+impl Events for NoEvents {}
+struct NoSimEvents;
+impl crate::simulate::SimEvents for NoSimEvents {}
 
 #[link(wasm_import_module = "env")]
 extern "C" {
@@ -122,7 +128,7 @@ pub unsafe extern "C" fn es_check(root: *mut u8, root_len: usize, cfg: *mut u8, 
     let (root, cfg_text) = (take_str(root, root_len), take_str(cfg, cfg_len));
     // The shadow stack is 64 MiB (see .cargo/config.toml); stop cleanly before it is exhausted.
     crate::eval::set_stack_limit(56 << 20);
-    let json = run(&root, &cfg_text, deadlock != 0, None, false);
+    let json = run(&root, &cfg_text, deadlock != 0, None, false, None);
     RESULT.with(|r| {
         *r.borrow_mut() = json.into_bytes();
         r.borrow().as_ptr()
@@ -134,7 +140,20 @@ pub unsafe extern "C" fn es_check(root: *mut u8, root_len: usize, cfg: *mut u8, 
 pub unsafe extern "C" fn es_check_stored(root: *mut u8, root_len: usize, cfg: *mut u8, cfg_len: usize, deadlock: i32) -> *const u8 {
     let (root, cfg_text) = (take_str(root, root_len), take_str(cfg, cfg_len));
     crate::eval::set_stack_limit(56 << 20);
-    let json = run(&root, &cfg_text, deadlock != 0, None, true);
+    let json = run(&root, &cfg_text, deadlock != 0, None, true, None);
+    RESULT.with(|r| {
+        *r.borrow_mut() = json.into_bytes();
+        r.borrow().as_ptr()
+    })
+}
+
+/// `es_check` (`stored`: `es_check_stored`) that also returns the state graph merged on the values of
+/// the variable `var`, as `-dump projected:VAR` writes it, in the field `graph` of the result.
+#[no_mangle]
+pub unsafe extern "C" fn es_check_graph(root: *mut u8, root_len: usize, cfg: *mut u8, cfg_len: usize, deadlock: i32, stored: i32, var: *mut u8, var_len: usize) -> *const u8 {
+    let (root, cfg_text, var) = (take_str(root, root_len), take_str(cfg, cfg_len), take_str(var, var_len));
+    crate::eval::set_stack_limit(56 << 20);
+    let json = run(&root, &cfg_text, deadlock != 0, None, stored != 0, Some(&var));
     RESULT.with(|r| {
         *r.borrow_mut() = json.into_bytes();
         r.borrow().as_ptr()
@@ -158,8 +177,10 @@ pub unsafe extern "C" fn es_simulate(root: *mut u8, root_len: usize, cfg: *mut u
         aril: if aril.is_nan() { 0 } else { aril as i64 },
         check_deadlock: deadlock != 0,
         trace_file: None,
+        generate: false,
+        continuation: false,
     };
-    let json = run(&root, &cfg_text, deadlock != 0, Some(opts), false);
+    let json = run(&root, &cfg_text, deadlock != 0, Some(opts), false, None);
     RESULT.with(|r| {
         *r.borrow_mut() = json.into_bytes();
         r.borrow().as_ptr()
@@ -176,7 +197,7 @@ pub unsafe extern "C" fn es_pcal(src: *mut u8, src_len: usize, opts: *mut u8, op
     let (output, messages) = crate::pcal::trans::translate_text(&source, &options);
     let mut json = String::from("{\"output\":");
     match &output {
-        Some(t) => json_string(t, &mut json),
+        Some(t) => crate::conform::json_str(t, &mut json),
         None => json.push_str("null"),
     }
     json.push_str(",\"messages\":[");
@@ -184,29 +205,13 @@ pub unsafe extern "C" fn es_pcal(src: *mut u8, src_len: usize, opts: *mut u8, op
         if i > 0 {
             json.push(',');
         }
-        json_string(m, &mut json);
+        crate::conform::json_str(m, &mut json);
     }
     json.push_str("]}");
     RESULT.with(|r| {
         *r.borrow_mut() = json.into_bytes();
         r.borrow().as_ptr()
     })
-}
-
-fn json_string(s: &str, o: &mut String) {
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
 }
 
 #[no_mangle]
@@ -222,19 +227,43 @@ fn setup(root: &str, cfg_text: &str) -> R<crate::model::Model> {
     crate::model::build_model(root, resolve, &cfg, Rc::new(WasmHost))
 }
 
-fn run(root: &str, cfg_text: &str, deadlock: bool, sim: Option<crate::simulate::SimOptions>, stored: bool) -> String {
+/// The exit status of the native command for a setup error or a result, as the field `exit` of its JSON
+/// object: the command of the wrapper (`wasm/cli.mjs`) ends with it and keeps no table of its own.
+fn setup_error(e: &Fail) -> String {
+    let (json, code) = setup_error_json(e);
+    with_exit(json, code)
+}
+fn with_exit(json: String, code: i32) -> String {
+    format!("{},\"exit\":{}}}", &json[..json.len() - 1], code)
+}
+
+fn run(root: &str, cfg_text: &str, deadlock: bool, sim: Option<crate::simulate::SimOptions>, stored: bool, graph: Option<&str>) -> String {
     let model = match setup(root, cfg_text) {
         Ok(m) => m,
-        Err(e) => return setup_error_json(&e).0,
+        Err(e) => return setup_error(&e),
+    };
+    let graph = match graph.map(|g| crate::cli::projected_var(&model, g)) {
+        None => None,
+        Some(Ok(v)) => Some(v),
+        // (1: the native command's status for a `-dump projected:VAR` that names no variable)
+        Some(Err(e)) => return with_exit(setup_error_json(&Fail::Tla(TlaError { msg: format!("graph: {}.", e), loc: None, module: None, kind: "config", in_fcn: false })).0, 1),
     };
     if let Some(mut opts) = sim {
         opts.check_deadlock = deadlock && model.check_deadlock;
-        let out = crate::simulate::simulate(&model, &opts, &mut crate::simulate::NoSimEvents);
-        return crate::simulate::sim_json(&model, &out, &opts, true);
+        let out = crate::simulate::simulate(&model, &opts, &mut NoSimEvents);
+        out.postconditions(&model);
+        return with_exit(crate::simulate::sim_json(&model, &out, &opts, true), exit_of(&out.result));
     }
     let store: Option<Box<dyn crate::store::StateStore>> = if stored { crate::store::sql::SqlStore::new(JsSql).ok().map(|s| Box::new(s) as _) } else { None };
-    let (res, _checker) = crate::liveness::model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: false, lncheck: Default::default(), par: None, store }, &mut NoEvents);
-    result_json(&model, &res, true)
+    let (res, checker) = crate::liveness::model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: graph.is_some(), lncheck: Default::default(), par: None, store, coverage: false, continuation: false }, &mut NoEvents);
+    // (a postcondition after a violation is evaluated for what it does; the result is the violation)
+    crate::liveness::postconditions_after(&model, &res);
+    let json = with_exit(result_json(&model, &res, true), exit_of(&res));
+    match graph {
+        // (the result is an object: the graph goes in before its closing brace)
+        Some(v) => format!("{},\"graph\":{}}}", &json[..json.len() - 1], crate::cli::projected_graph(&model, &checker, v).trim_end()),
+        None => json,
+    }
 }
 
 /// Trace conformance: is `trace` (JSON Lines or a JSON array of observations) a behaviour of `root`
@@ -250,8 +279,11 @@ pub unsafe extern "C" fn es_conform(root: *mut u8, root_len: usize, cfg: *mut u8
         opts.limit = limit as usize;
     }
     let json = match setup(&root, &cfg_text) {
-        Ok(model) => crate::conform::report_json(&model, &crate::conform::check_trace(&model, &trace, &opts)),
-        Err(e) => setup_error_json(&e).0,
+        Ok(model) => {
+            let rep = crate::conform::check_trace(&model, &trace, &opts);
+            with_exit(crate::conform::report_json(&model, &rep), rep.exit_code())
+        }
+        Err(e) => setup_error(&e),
     };
     RESULT.with(|r| {
         *r.borrow_mut() = json.into_bytes();

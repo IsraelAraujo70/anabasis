@@ -125,6 +125,14 @@ struct Parser {
     last: Tok,
     module: String,
     stop: Tok,
+    /// the numerals of the unit being parsed that TLC refuses (`ModuleNode.refused`)
+    refused: Vec<Rc<str>>,
+}
+
+/// Where an expression that has `e` for its first operand begins: at the parenthesis `e` is in, as in
+/// SANY (TLC locates the action `(A) /\ B` there).
+fn start_of(e: &Node) -> (u32, u32) {
+    e.paren.unwrap_or((e.loc[0], e.loc[1]))
 }
 
 fn is_op(t: &Tok, v: &str) -> bool {
@@ -144,6 +152,7 @@ impl Parser {
             last,
             module: module.to_string(),
             stop: Tok { t: T::Eof, v: Rc::from("<end of junction item>"), line: 0, col: 0, ec: 0, n: 0, stop: true },
+            refused: vec![],
         }
     }
     fn raw(&self) -> &Tok {
@@ -165,6 +174,10 @@ impl Parser {
         let t = self.peek().clone();
         if t.stop {
             return self.fail("Unexpected end of junction list item");
+        }
+        // (the end of the file is never taken: nothing stands after it, and a field name may be any word)
+        if t.t == T::Eof {
+            return self.fail("Unexpected end of file");
         }
         self.last = t.clone();
         self.p += 1;
@@ -215,6 +228,7 @@ impl Parser {
             loc: Some([t.line, t.col, t.line, t.ec]),
             module: Some(self.module.clone()),
             kind: "parse",
+            in_fcn: false,
         })))
     }
     fn mk(&self, bl: u32, bc: u32, e: E) -> Node {
@@ -247,6 +261,7 @@ impl Parser {
             }
         }
         let mut units = vec![];
+        let mut refused: [Vec<Rc<str>>; 4] = Default::default();
         loop {
             let t = self.raw().clone();
             if t.t == T::End {
@@ -260,6 +275,7 @@ impl Parser {
                 if is_kw(self.peek_at(1), "MODULE") {
                     let inner = self.parse_module()?;
                     self.module = name.to_string();
+                    refused[1].extend(inner.refused.iter().cloned());
                     units.push(Unit::Module(inner));
                 } else {
                     self.next()?;
@@ -267,10 +283,16 @@ impl Parser {
                 continue;
             }
             if let Some(u) = self.parse_unit()? {
+                let at = match u {
+                    Unit::Assume { .. } => 2,
+                    Unit::Theorem { .. } => 3,
+                    _ => 0,
+                };
+                refused[at].append(&mut self.refused);
                 units.push(u);
             }
         }
-        Ok(ModuleNode { name: crate::intern::name(&name), extends: ext, units, strings: vec![] })
+        Ok(ModuleNode { name: crate::intern::name(&name), extends: ext, units, strings: vec![], rel: Default::default(), refused: refused.concat() })
     }
 
     fn parse_unit(&mut self) -> R<Option<Unit>> {
@@ -286,7 +308,7 @@ impl Parser {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Variables(names)));
+                    return Ok(Some(Unit::Variables(names, [t.line, t.col, self.last.line, self.last.ec])));
                 }
                 "CONSTANT" | "CONSTANTS" => {
                     self.next()?;
@@ -297,7 +319,7 @@ impl Parser {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Constants(decls)));
+                    return Ok(Some(Unit::Constants(decls, [t.line, t.col, self.last.line, self.last.ec])));
                 }
                 "RECURSIVE" => {
                     self.next()?;
@@ -309,7 +331,7 @@ impl Parser {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Recursive(decls)));
+                    return Ok(Some(Unit::Recursive(decls, [t.line, t.col, self.last.line, self.last.ec])));
                 }
                 "LOCAL" => {
                     self.next()?;
@@ -345,6 +367,8 @@ impl Parser {
                 "USE" | "HIDE" => {
                     self.next()?;
                     let exprs = self.parse_use_body()?;
+                    // (TLC does not look at the numerals of what is only there for a proof)
+                    self.refused.clear();
                     return Ok(Some(Unit::Use(exprs)));
                 }
                 _ => {}
@@ -356,9 +380,18 @@ impl Parser {
                     nm = Some(name(&self.next()?.v));
                     self.next()?;
                 }
-                let e = if self.iskw("ASSUME") { self.parse_assume_prove()? } else { self.parse_expr()? };
+                let e = if self.iskw("ASSUME") {
+                    let e = self.parse_assume_prove()?;
+                    self.refused.clear();
+                    e
+                } else {
+                    self.parse_expr()?
+                };
                 let loc = [t.line, t.col, self.last.line, self.last.ec];
+                // nor at those of an ASSUME ... PROVE or of a proof
+                let n = self.refused.len();
                 let proof = self.parse_proof_opt(Some(0))?;
+                self.refused.truncate(n);
                 return Ok(Some(Unit::Theorem { name: nm, e, proof, loc }));
             }
         }
@@ -395,6 +428,7 @@ impl Parser {
                     loc: Some([t.line, t.col, self.last.line, self.last.ec]),
                     module: Some(self.module.clone()),
                     kind: "semantic",
+                    in_fcn: false,
                 })));
             }
             if self.eat_op("_")? {
@@ -413,6 +447,7 @@ impl Parser {
                     loc: Some([t.line, t.col, self.last.line, self.last.ec]),
                     module: Some(self.module.clone()),
                     kind: "semantic",
+                    in_fcn: false,
                 })));
             }
             return Ok(Param { name: name(nm), arity: 1 });
@@ -445,6 +480,7 @@ impl Parser {
             params: vec![],
             loc: [t.line, t.col, self.last.line, self.last.ec],
             let_rec: vec![],
+            head: [t.line, t.col, self.last.line, self.last.ec],
             inst_defs: OnceCell::new(),
             inst_substs: OnceCell::new(),
         })
@@ -479,7 +515,7 @@ impl Parser {
             } else if is_op(&n1, "[") {
                 self.next()?;
                 self.js.push(-1);
-                fn_bounds = Some(self.parse_bounds()?);
+                fn_bounds = Some(self.parse_bounds(false)?);
                 self.js.pop();
                 self.expect_op("]")?;
             } else if n1.t == T::Op && infix(&n1.v).is_some() && self.peek_at(1).t == T::Id {
@@ -502,14 +538,17 @@ impl Parser {
                 loc: Some([t.line, t.col, self.last.line, self.last.ec]),
                 module: Some(self.module.clone()),
                 kind: "semantic",
+                in_fcn: false,
             })));
         }
+        let head = [t.line, t.col, self.last.line, self.last.ec];
         self.expect_op("==")?;
         if self.iskw("INSTANCE") {
             let mut inst = self.parse_instance()?;
             inst.name = Some(name(&nm));
             inst.params = params;
             inst.loc = [t.line, t.col, self.last.line, self.last.ec];
+            inst.head = head;
             return Ok(LetDef::Inst(inst));
         }
         let mut body = self.parse_expr()?;
@@ -517,7 +556,7 @@ impl Parser {
             let loc = body.loc;
             body = Node::new(loc, E::FnDef { bounds: b, body: Box::new(body), recname: Some(name(&nm)), is_rec: Cell::new(false) });
         }
-        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], let_rec: vec![], closed: Cell::new(-1), cval: Default::default() }))
+        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], head, let_rec: vec![], closed: Cell::new(-1), cval: Default::default(), rec: None }))
     }
 
     // ---------- proofs (parsed; ASSUME/PROVE items kept for SANY scope checking) ----------
@@ -791,25 +830,7 @@ impl Parser {
     }
 
     fn parse_take_bounds(&mut self) -> R<Vec<Bound>> {
-        let save = self.p;
-        let save_last = self.last.clone();
-        let js = self.js.clone();
-        if let Ok(b) = self.parse_bounds() {
-            if !b.is_empty() {
-                return Ok(b);
-            }
-        }
-        self.p = save;
-        self.last = save_last;
-        self.js = js;
-        let mut names = vec![];
-        loop {
-            names.push(name(&self.expect_id()?.v));
-            if !self.eat_op(",")? {
-                break;
-            }
-        }
-        Ok(vec![Bound { names: Some(names), tuple: None, set: None }])
+        self.parse_bounds(true)
     }
 
     // ---------- expressions ----------
@@ -833,6 +854,7 @@ impl Parser {
             loc: Some([a.line, a.col, self.peek().line, self.peek().ec]),
             module: Some(self.module.clone()),
             kind: "parse",
+            in_fcn: false,
         })))
     }
 
@@ -868,7 +890,7 @@ impl Parser {
             if info.0 > 12 && self.isop("-") {
                 return self.conflict(&t, "-.");
             }
-            let (bl, bc) = (left.loc[0], left.loc[1]);
+            let (bl, bc) = start_of(&left);
             if op == "\\X" {
                 let mut items = vec![left, self.parse_bin(info.1 + 1)?];
                 while self.isop("\\X") {
@@ -881,7 +903,7 @@ impl Parser {
             let right = self.parse_bin(info.1 + 1)?;
             match fixed(op) {
                 Some(f) if f == K::And || f == K::Or => {
-                    if left.is_k(f) && !left.junction && !left.paren && left.wraps.is_empty() {
+                    if left.is_k(f) && !left.junction && left.paren.is_none() && left.wraps.is_empty() {
                         if let E::Op(_, a) = &mut left.e {
                             a.push(right);
                         }
@@ -891,7 +913,7 @@ impl Parser {
                     }
                 }
                 Some(f) => left = self.mk(bl, bc, E::Op(f, vec![left, right])),
-                None => left = self.mk(bl, bc, E::App { name: name(op), args: vec![left, right], sel: None, r: Cell::new(Res::None), implicit: false }),
+                None => left = self.mk(bl, bc, E::App { name: name(op), args: vec![left, right], sel: None, r: Cell::new(Res::None) }),
             }
         }
         Ok(left)
@@ -905,7 +927,7 @@ impl Parser {
                 let arg = self.parse_bin(info.1 + 1)?;
                 // SANY rejects a postfix operator (15-15) on the operand of a prefix operator whose range
                 // reaches it (`[]x'`, `UNCHANGED x'`); the block it names is the postfix operator's
-                if info.1 >= 15 && !arg.paren {
+                if info.1 >= 15 && arg.paren.is_none() {
                     let post: Option<Rc<str>> = match &arg.e {
                         E::Op(K::Prime, _) => Some("'".into()),
                         E::App { name: n, args, .. } if args.len() == 1 && postfix(&n.to_string()) => Some(n.to_string().into()),
@@ -934,7 +956,7 @@ impl Parser {
                     }
                 }
                 let e = if &*t.v == "-" {
-                    self.mk_t(&t, E::App { name: name("-."), args: vec![arg], sel: None, r: Cell::new(Res::None), implicit: false })
+                    self.mk_t(&t, E::App { name: name("-."), args: vec![arg], sel: None, r: Cell::new(Res::None) })
                 } else {
                     self.mk_t(&t, E::Op(fixed(&t.v).unwrap(), vec![arg]))
                 };
@@ -951,7 +973,7 @@ impl Parser {
             if t.t != T::Op {
                 break;
             }
-            let (bl, bc) = (e.loc[0], e.loc[1]);
+            let (bl, bc) = start_of(&e);
             if &*t.v == "[" {
                 self.next()?;
                 self.js.push(-1);
@@ -974,7 +996,7 @@ impl Parser {
                 e = self.mk(bl, bc, E::Op(K::Prime, vec![e]));
             } else if postfix(&t.v) {
                 self.next()?;
-                e = self.mk(bl, bc, E::App { name: name(&t.v), args: vec![e], sel: None, r: Cell::new(Res::None), implicit: false });
+                e = self.mk(bl, bc, E::App { name: name(&t.v), args: vec![e], sel: None, r: Cell::new(Res::None) });
             } else {
                 break;
             }
@@ -996,9 +1018,9 @@ impl Parser {
     }
 
     fn op_ref(&self, t: &Tok) -> Node {
-        let app = |nm: &str, loc: Loc| Node::new(loc, E::App { name: name(nm), args: vec![], sel: None, r: Cell::new(Res::None), implicit: false });
+        let app = |nm: &str, loc: Loc| Node::new(loc, E::App { name: name(nm), args: vec![], sel: None, r: Cell::new(Res::None) });
         let f = match fixed(&t.v) {
-            None => return self.mk_t(t, E::App { name: name(&t.v), args: vec![], sel: None, r: Cell::new(Res::None), implicit: false }),
+            None => return self.mk_t(t, E::App { name: name(&t.v), args: vec![], sel: None, r: Cell::new(Res::None) }),
             Some(f) => f,
         };
         let loc: Loc = [t.line, t.col, t.line, t.ec];
@@ -1026,7 +1048,7 @@ impl Parser {
         if let Some(f) = fixed(&t.v) {
             return Ok(self.mk_t(t, E::Op(f, args)));
         }
-        Ok(self.mk_t(t, E::App { name: name(&t.v), args, sel: None, r: Cell::new(Res::None), implicit: false }))
+        Ok(self.mk_t(t, E::App { name: name(&t.v), args, sel: None, r: Cell::new(Res::None) }))
     }
 
     fn parse_args(&mut self) -> R<Vec<Node>> {
@@ -1063,7 +1085,7 @@ impl Parser {
         let kind = if bullet == "/\\" { K::And } else { K::Or };
         if items.len() == 1 {
             let mut it = items.pop().unwrap();
-            it.wraps.insert(0, Wrap::Bullet);
+            it.wraps.insert(0, Wrap::Bullet(matches!(kind, K::Or), [first.line, first.col, self.last.line, self.last.ec]));
             return Ok(it);
         }
         let mut n = self.mk_t(&first, E::Op(kind, items));
@@ -1072,7 +1094,9 @@ impl Parser {
     }
 
     // names (\in set)? groups separated by commas.
-    fn parse_bounds(&mut self) -> R<Vec<Bound>> {
+    /// `free`: the names may come without a set, `\A x, y : P` (a quantifier, CHOOSE, TAKE). As in SANY
+    /// that is the whole list: `x \in S, y` is refused everywhere.
+    fn parse_bounds(&mut self, free: bool) -> R<Vec<Bound>> {
         let mut out = vec![];
         loop {
             if self.isop("<<") {
@@ -1094,11 +1118,12 @@ impl Parser {
                 while self.eat_op(",")? {
                     names.push(name(&self.expect_id()?.v));
                 }
-                if self.eat_op("\\in")? {
-                    out.push(Bound { names: Some(names), tuple: None, set: Some(Box::new(self.parse_expr()?)) });
-                } else {
+                if free && out.is_empty() && !self.isop("\\in") {
                     out.push(Bound { names: Some(names), tuple: None, set: None });
+                    break;
                 }
+                self.expect_op("\\in")?;
+                out.push(Bound { names: Some(names), tuple: None, set: Some(Box::new(self.parse_expr()?)) });
             }
             if !self.eat_op(",")? {
                 break;
@@ -1107,19 +1132,31 @@ impl Parser {
         Ok(out)
     }
 
-    fn attempt<X>(&mut self, f: impl FnOnce(&mut Parser) -> R<X>) -> Option<X> {
-        let save = self.p;
-        let save_last = self.last.clone();
-        let js = self.js.clone();
-        match f(self) {
-            Ok(x) => Some(x),
-            Err(_) => {
-                self.p = save;
-                self.last = save_last;
-                self.js = js;
-                None
+    /// Do names and `\in` come next: `x \in`, `<<x, y>> \in`, and with `list` also `x, y \in` and
+    /// `<<>> \in`? (SANY's matchFcnConst, which decides what a brace or a bracket opens without
+    /// reading further.)
+    fn bound_ahead(&self, list: bool) -> bool {
+        let tuple = is_op(self.peek_at(0), "<<");
+        let mut k = tuple as usize;
+        if !(tuple && list && is_op(self.peek_at(k), ">>")) {
+            loop {
+                if self.peek_at(k).t != T::Id {
+                    return false;
+                }
+                k += 1;
+                if !((tuple || list) && is_op(self.peek_at(k), ",")) {
+                    break;
+                }
+                k += 1;
             }
         }
+        if tuple {
+            if !is_op(self.peek_at(k), ">>") {
+                return false;
+            }
+            k += 1;
+        }
+        is_op(self.peek_at(k), "\\in")
     }
 
     fn parse_primary(&mut self) -> R<Node> {
@@ -1127,6 +1164,9 @@ impl Parser {
         match t.t {
             T::Num => {
                 self.next()?;
+                if t.n > i32::MAX as i64 || t.v.contains('.') {
+                    self.refused.push(t.v.clone());
+                }
                 return Ok(self.mk_t(&t, E::Num(t.n)));
             }
             T::Str => {
@@ -1159,7 +1199,7 @@ impl Parser {
                 let mut e = self.parse_expr()?;
                 self.js.pop();
                 self.expect_op(")")?;
-                e.paren = true;
+                e.paren = Some((t.line, t.col));
                 return Ok(e);
             }
             "/\\" | "\\/" => return self.parse_junction(&t.v),
@@ -1191,7 +1231,7 @@ impl Parser {
             "[" => return self.parse_bracket(&t),
             "\\A" | "\\E" => {
                 self.next()?;
-                let bounds = self.parse_bounds()?;
+                let bounds = self.parse_bounds(true)?;
                 self.expect_op(":")?;
                 let body = self.parse_expr()?;
                 return Ok(self.mk_t(&t, E::Quant { forall: &*t.v == "\\A", bounds, body: Box::new(body) }));
@@ -1228,12 +1268,12 @@ impl Parser {
                 nm.push('!');
                 nm.push_str(&self.next()?.v);
             }
-            e = self.mk_t(&t, E::App { name: name(&nm), args: vec![], sel: None, r: Cell::new(Res::None), implicit: false });
+            e = self.mk_t(&t, E::App { name: name(&nm), args: vec![], sel: None, r: Cell::new(Res::None) });
         } else {
             e = self.parse_primary()?;
         }
         while self.isop(".") || self.isop("[") {
-            let (bl, bc) = (e.loc[0], e.loc[1]);
+            let (bl, bc) = start_of(&e);
             if self.eat_op(".")? {
                 let f = self.next()?;
                 e = self.mk(bl, bc, E::Dot { e: Box::new(e), field: str_id(&f.v) });
@@ -1311,7 +1351,7 @@ impl Parser {
             sel.push(Sel { k, nargs: args.len() - n0 });
         }
         let sel = if sel.len() > 1 { Some(sel) } else { None };
-        Ok(self.mk_t(&t, E::App { name: name(&nm), args, sel, r: Cell::new(Res::None), implicit: false }))
+        Ok(self.mk_t(&t, E::App { name: name(&nm), args, sel, r: Cell::new(Res::None) }))
     }
 
     fn parse_keyword_expr(&mut self, t: &Tok) -> R<Node> {
@@ -1359,12 +1399,16 @@ impl Parser {
                 let mut defs = vec![];
                 // anabasis: record RECURSIVE declarations in LET order for scope checking
                 let mut pending_rec = vec![];
+                // the operators declared RECURSIVE so far, and where
+                let mut rec: Vec<(Name, (u32, u32))> = vec![];
                 self.js.push(-1);
                 while !self.iskw("IN") {
                     if self.iskw("RECURSIVE") {
                         self.next()?;
                         loop {
-                            pending_rec.push(self.parse_op_decl()?);
+                            let d = self.parse_op_decl()?;
+                            rec.push((d.name, (self.last.line, self.last.ec)));
+                            pending_rec.push(d);
                             if !self.eat_op(",")? {
                                 break;
                             }
@@ -1378,6 +1422,9 @@ impl Parser {
                             LetDef::Inst(i) => i.let_rec = std::mem::take(&mut pending_rec),
                         }
                     }
+                    if let LetDef::Def(dn) = &mut def {
+                        dn.rec = rec.iter().find(|r| r.0 == dn.name).map(|r| r.1);
+                    }
                     defs.push(def);
                 }
                 // anabasis: a trailing RECURSIVE before IN has no matching definition (SANY error, exit 150)
@@ -1387,6 +1434,7 @@ impl Parser {
                         loc: Some([t.line, t.col, self.last.line, self.last.ec]),
                         module: Some(self.module.clone()),
                         kind: "semantic",
+                        in_fcn: false,
                     })));
                 }
                 self.js.pop();
@@ -1397,7 +1445,7 @@ impl Parser {
             }
             "CHOOSE" => {
                 self.next()?;
-                let mut b = self.parse_bounds()?;
+                let mut b = self.parse_bounds(true)?;
                 if b.len() != 1 || b[0].names.as_ref().map_or(false, |n| n.len() != 1) {
                     return self.fail("CHOOSE takes one bound variable");
                 }
@@ -1443,40 +1491,36 @@ impl Parser {
         if self.eat_op("}")? {
             return Ok(self.mk_t(t, E::Op(K::SetEnum, vec![])));
         }
-        let p0 = self.peek().clone();
-        let p1 = self.peek_at(1).clone();
-        if (p0.t == T::Id && is_op(&p1, "\\in")) || is_op(&p0, "<<") {
-            let r = self.attempt(|s| {
-                let bound;
-                if p0.t == T::Id {
-                    s.next()?;
-                    s.next()?;
-                    bound = Bound { names: Some(vec![name(&p0.v)]), tuple: None, set: Some(Box::new(s.parse_expr()?)) };
-                } else {
-                    s.next()?;
-                    let mut tuple = vec![];
-                    loop {
-                        tuple.push(name(&s.expect_id()?.v));
-                        if !s.eat_op(",")? {
-                            break;
-                        }
-                    }
-                    s.expect_op(">>")?;
-                    s.expect_op("\\in")?;
-                    bound = Bound { names: None, tuple: Some(tuple), set: Some(Box::new(s.parse_expr()?)) };
-                }
-                s.expect_op(":")?;
-                let pred = s.parse_expr()?;
-                s.expect_op("}")?;
-                Ok(s.mk_t(t, E::SetFilter { bound, pred: Box::new(pred) }))
-            });
-            if let Some(r) = r {
-                return Ok(r);
+        // `x \in` or `<<x, y>> \in` after the brace: what follows \in is the set of `{x \in S : P}`, or
+        // with no colon after it the right-hand side of a first element `x \in S`, as in SANY
+        if self.bound_ahead(false) {
+            let lhs = self.parse_primary()?;
+            self.next()?;
+            let set = self.parse_expr()?;
+            if self.eat_op(":")? {
+                let id = |x: &Node| match &x.e {
+                    E::App { name, .. } => *name,
+                    _ => unreachable!(),
+                };
+                let bound = match &lhs.e {
+                    E::Op(_, ids) => Bound { names: None, tuple: Some(ids.iter().map(id).collect()), set: Some(Box::new(set)) },
+                    _ => Bound { names: Some(vec![id(&lhs)]), tuple: None, set: Some(Box::new(set)) },
+                };
+                let pred = self.parse_expr()?;
+                self.expect_op("}")?;
+                return Ok(self.mk_t(t, E::SetFilter { bound, pred: Box::new(pred) }));
             }
+            let (bl, bc) = start_of(&lhs);
+            let mut items = vec![self.mk(bl, bc, E::Op(K::In, vec![lhs, set]))];
+            while self.eat_op(",")? {
+                items.push(self.parse_expr()?);
+            }
+            self.expect_op("}")?;
+            return Ok(self.mk_t(t, E::Op(K::SetEnum, items)));
         }
         let first = self.parse_expr()?;
         if self.eat_op(":")? {
-            let bounds = self.parse_bounds()?;
+            let bounds = self.parse_bounds(false)?;
             self.expect_op("}")?;
             return Ok(self.mk_t(t, E::SetMap { e: Box::new(first), bounds }));
         }
@@ -1519,26 +1563,20 @@ impl Parser {
                         loc: Some(l),
                         module: Some(self.module.clone()),
                         kind: "semantic",
+                        in_fcn: false,
                     })));
                 }
             }
             return Ok(self.mk_t(t, if is_rec { E::Rec(fields, OnceCell::new()) } else { E::RecSet(fields) }));
         }
         // [x \in S |-> e]
-        if p0.t == T::Id || is_op(&p0, "<<") {
-            let r = self.attempt(|s| {
-                let bounds = s.parse_bounds()?;
-                if bounds.iter().any(|b| b.set.is_none()) {
-                    return s.fail("Expected bound");
-                }
-                s.expect_op("|->")?;
-                let body = s.parse_expr()?;
-                s.expect_op("]")?;
-                Ok(s.mk_t(t, E::FnDef { bounds, body: Box::new(body), recname: None, is_rec: Cell::new(false) }))
-            });
-            if let Some(r) = r {
-                return Ok(r);
-            }
+        // (SANY takes names and \in after the bracket for a function constructor, and nothing else)
+        if self.bound_ahead(true) {
+            let bounds = self.parse_bounds(false)?;
+            self.expect_op("|->")?;
+            let body = self.parse_expr()?;
+            self.expect_op("]")?;
+            return Ok(self.mk_t(t, E::FnDef { bounds, body: Box::new(body), recname: None, is_rec: Cell::new(false) }));
         }
         let e = self.parse_expr()?;
         if self.eat_op("->")? {
@@ -1596,11 +1634,39 @@ impl Parser {
     }
 }
 
+/// The modules a text names after EXTENDS and after INSTANCE, each list in the order of the text and
+/// without the modules the text itself defines: what SANY takes the order of parsing from.
+pub fn relatives(toks: &[Tok]) -> (Vec<Name>, Vec<Name>) {
+    let kw = |t: &Tok, w: &str| t.t == T::Kw && &*t.v == w;
+    let own: Vec<&str> = toks.windows(2).filter(|w| kw(&w[0], "MODULE") && w[1].t == T::Id).map(|w| &*w[1].v).collect();
+    let (mut ext, mut inst) = (vec![], vec![]);
+    let mut i = 0;
+    while i < toks.len() {
+        let list = if kw(&toks[i], "EXTENDS") { &mut ext } else if kw(&toks[i], "INSTANCE") { &mut inst } else { i += 1; continue };
+        let many = kw(&toks[i], "EXTENDS");
+        i += 1;
+        while i < toks.len() && toks[i].t == T::Id {
+            let n = name(&toks[i].v);
+            if !own.contains(&&*toks[i].v) && !list.contains(&n) {
+                list.push(n);
+            }
+            i += 1;
+            if !(many && i < toks.len() && toks[i].t == T::Op && &*toks[i].v == ",") {
+                break;
+            }
+            i += 1;
+        }
+    }
+    (ext, inst)
+}
+
 pub fn parse_module(src: &str, name_hint: &str) -> R<ModuleNode> {
     let toks = lex(src, name_hint, true)?;
     let strings: Vec<Rc<str>> = toks.iter().filter(|t| t.t == T::Str).map(|t| t.v.clone()).collect();
+    let rel = relatives(&toks);
     let mut p = Parser::new(toks, name_hint);
     let mut m = p.parse_module()?;
     m.strings = strings;
+    m.rel = rel;
     Ok(m)
 }

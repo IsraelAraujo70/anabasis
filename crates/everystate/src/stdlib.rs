@@ -4,6 +4,7 @@ use crate::ast::Param;
 use crate::eval::{Evaluator, RegKey};
 use crate::intern::*;
 use crate::modules::*;
+use crate::pprint::{pfmt, ppr};
 use crate::value::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -11,24 +12,28 @@ use std::rc::Rc;
 
 const ORD: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
 fn fail<T>(msg: String) -> R<T> {
-    eval_err(msg)
+    // (TLC's report of a Java method that failed in another way is a general error)
+    if msg.starts_with("Attempted to apply the operator overridden by the Java method") { eval_err(msg) } else { module_err(msg) }
 }
 fn int(v: &Value, op: &str, i: usize) -> R<i64> {
     match v {
         Value::Int(x) => Ok(*x),
-        _ => fail(format!("The {} argument of {} should be an integer, but instead it is:\n{}", ORD[i], op, fmt(v))),
+        // (TLC's methods for these take integers: another value fails to be one before the method is
+        // entered, which is a general error and not the module's)
+        _ if matches!(op, "+" | "-" | "*" | "^" | ".." | "\\div" | "%" | "-.") => eval_err(format!("The {} argument of {} should be an integer, but instead it is:\n{}", ORD[i], op, pfmt(v))),
+        _ => fail(format!("The {} argument of {} should be an integer, but instead it is:\n{}", ORD[i], op, pfmt(v))),
     }
 }
 fn seq<'a>(v: &'a Value, op: &str, i: usize) -> R<&'a Rc<TupleV>> {
     match v {
         Value::Tuple(t) => Ok(t),
-        _ => fail(format!("The {} argument of {} should be a sequence, but instead it is:\n{}", ORD[i], op, fmt(v))),
+        _ => fail(format!("The {} argument of {} should be a sequence, but instead it is:\n{}", ORD[i], op, pfmt(v))),
     }
 }
 fn set<'a>(v: &'a Value, op: &str, i: usize) -> R<&'a Rc<SetV>> {
     match v {
         Value::Set(s) => Ok(s),
-        _ => fail(format!("The {} argument of {} should be a set, but instead it is:\n{}", ORD[i], op, fmt(v))),
+        _ => fail(format!("The {} argument of {} should be a set, but instead it is:\n{}", ORD[i], op, pfmt(v))),
     }
 }
 fn check_int(n: i64, what: impl FnOnce() -> String) -> R<Value> {
@@ -38,10 +43,10 @@ fn check_int(n: i64, what: impl FnOnce() -> String) -> R<Value> {
     Ok(Value::Int(n))
 }
 fn arg_err<T>(i: usize, op: &str, what: &str, v: &Value) -> R<T> {
-    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, fmt(v)))
+    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, pfmt(v)))
 }
 fn one_arg_err<T>(op: &str, what: &str, v: &Value) -> R<T> {
-    fail(format!("The argument of {} should be a {}, but instead it is:\n{}", op, what, fmt(v)))
+    fail(format!("The argument of {} should be a {}, but instead it is:\n{}", op, what, pfmt(v)))
 }
 fn tuple_of(v: Vec<Value>) -> Value {
     if v.is_empty() { empty_tuple() } else { Value::Tuple(TupleV::rc(v)) }
@@ -89,7 +94,7 @@ impl MB {
             };
         }
         let params: Vec<Param> = (0..arity).map(|i| Param { name: name(&format!("p{}", i)), arity: if bi.ops & (1 << i) != 0 { 1 } else { 0 } }).collect();
-        let def = Def::new(name(n), params, None, self.name, false, [0; 4]);
+        let def = Def::new(name(n), params, None, self.name, [0; 4]);
         def.builtin.set(Some(leak(bi)));
         let def = leak(def);
         self.info.syms.set(def.name, Sym::Def(def));
@@ -97,16 +102,19 @@ impl MB {
         self.info.own_defs.push(def);
     }
     fn op(&mut self, n: &str, arity: usize, f: NativeFn) {
-        self.add(n, arity, Builtin { f: BFn::Native(f), ops: 0, lazy: false, arith: 0 });
+        self.add(n, arity, Builtin { f: BFn::Native(f), ops: 0, lazy: false, raw: false, arith: 0 });
     }
     fn op_ops(&mut self, n: &str, arity: usize, ops: u32, f: NativeFn) {
-        self.add(n, arity, Builtin { f: BFn::Native(f), ops, lazy: false, arith: 0 });
+        self.add(n, arity, Builtin { f: BFn::Native(f), ops, lazy: false, raw: false, arith: 0 });
     }
     fn op_lazy(&mut self, n: &str, arity: usize, f: NativeFn) {
-        self.add(n, arity, Builtin { f: BFn::Native(f), ops: 0, lazy: true, arith: 0 });
+        self.add(n, arity, Builtin { f: BFn::Native(f), ops: 0, lazy: true, raw: false, arith: 0 });
+    }
+    fn op_raw(&mut self, n: &str, arity: usize, f: NativeFn) {
+        self.add(n, arity, Builtin { f: BFn::Native(f), ops: 0, lazy: true, raw: true, arith: 0 });
     }
     fn val(&mut self, n: &str, v: Value) {
-        self.add(n, 0, Builtin { f: BFn::Const(v), ops: 0, lazy: false, arith: 0 });
+        self.add(n, 0, Builtin { f: BFn::Const(v), ops: 0, lazy: false, raw: false, arith: 0 });
     }
     fn done(self) -> Rc<ModuleInfo> {
         Rc::new(self.info)
@@ -125,6 +133,7 @@ pub fn global_defs() -> OrdMap {
 }
 
 fn print(s: &str) {
+    crate::intern::note_effect();
     crate::eval::ev().host.borrow().print(&format!("{}\n", s));
 }
 /// Interns record field names in the order V8's insertion sort first compares them inside makeRecord
@@ -136,9 +145,17 @@ pub fn js_names(names: &[&str]) -> Vec<StrId> {
     names.iter().map(|n| str_id(n)).collect()
 }
 
+/// TLC's CounterExample value: the graph with these states, each <<position, state>>, and these steps,
+/// each <<state, action, state>>. (TLC meets the name `state` before `action`, in a module it always
+/// loads, so the fields are in that order unless the specification names them the other way round.)
+pub fn counterexample(states: Vec<Value>, actions: Vec<Value>) -> R<Value> {
+    let names = [str_id("state"), str_id("action")];
+    Ok(make_record(&names, vec![mk_set(states)?, mk_set(actions)?]))
+}
+
 fn bag_pairs<'a>(b: &'a Value, op: &str) -> R<(std::borrow::Cow<'a, [Value]>, &'a [Value])> {
     if !is_fcn(b) {
-        return fail(format!("Attempted to apply {} to the non-bag value:\n{}", op, fmt(b)));
+        return fail(format!("Attempted to apply {} to the non-bag value:\n{}", op, pfmt(b)));
     }
     Ok((domain_elems(b)?, fcn_values(b)?))
 }
@@ -146,6 +163,25 @@ fn bag_n(v: &Value) -> i64 {
     match v {
         Value::Int(i) => *i,
         _ => 0,
+    }
+}
+/// The count of an element where TLC reads it as an integer; `bag_n` is the lenient read `(-)` keeps.
+fn bag_count(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        _ => None,
+    }
+}
+/// TLC casts the two counts it adds to integers (Bags.BagUnion, BagOfAll): another value ends its Java
+/// method with a ClassCastException, which is a general error. The last line is ours.
+fn bag_sum(x: &Value, y: &Value, method: &str) -> R<Value> {
+    match (bag_count(x), bag_count(y)) {
+        (Some(a), Some(b)) => Ok(Value::Int(bag_add(a, b)?)),
+        (a, _) => fail(format!(
+            "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.Bags.{},\nbut it produced the following error:\nThe number of copies of an element is not an integer:\n{}",
+            method,
+            pfmt(if a.is_none() { x } else { y })
+        )),
     }
 }
 fn possible_counts(ev: &Evaluator) -> Value {
@@ -159,20 +195,13 @@ fn bag_add(x: i64, y: i64) -> R<i64> {
     }
     Ok(r)
 }
-/// A product / function set / record set that an empty component makes empty although another one is infinite.
-fn empty_product(x: &SetV) -> bool {
-    fn empty(y: &SetV) -> bool {
-        match &y.k {
-            SetK::Interval(lo, hi) => hi < lo,
-            SetK::Enum(e) => e.is_empty(),
-            _ => empty_product(y),
-        }
-    }
-    match &x.k {
-        SetK::Cross(ss) | SetK::RecSet(_, ss) => ss.iter().any(|s| empty(s)),
-        SetK::FcnSet(d, r) => empty(r) && !empty(d),
-        _ => false,
-    }
+/// The error of a value's method that TLC raises with Assert.fail (`count_msg`), as the Java method of
+/// a module's operator that met it reports it (MethodValue.apply); any other error as it is.
+fn java_wrapped<T>(r: R<T>, method: &str) -> R<T> {
+    r.or_else(|e| match count_msg(&e) {
+        Some(m) => fail(format!("Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{}", method, m)),
+        None => Err(e),
+    })
 }
 /// A set known to be empty without enumerating it (components are asked in order, like TLC).
 fn known_empty(x: &SetV) -> R<bool> {
@@ -231,7 +260,7 @@ fn finite_set<'a>(v: &'a Value, op: &str, i: usize, what: &str) -> R<&'a Rc<SetV
             return Ok(s);
         }
     }
-    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, fmt(v)))
+    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, pfmt(v)))
 }
 fn card_of(x: &SetV) -> R<i64> {
     if known_empty(x)? { Ok(0) } else { x.size() }
@@ -293,7 +322,7 @@ fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool)
                 let mid = (lo + hi) / 2;
                 let c = match scalar_cmp(&d0[mid], &d1[j]) {
                     Some(c) => c,
-                    None => compare(&d0[mid], &d1[j]).ok()?,
+                    None => compare_composite(&d0[mid], &d1[j]).ok()?,
                 };
                 match c {
                     Ordering::Less => lo = mid + 1,
@@ -342,7 +371,7 @@ fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool)
     while i < d0.len() && j < d1.len() {
         let c = match scalar_cmp(&d0[i], &d1[j]) {
             Some(c) => c,
-            None => compare(&d0[i], &d1[j]).ok()?,
+            None => compare_composite(&d0[i], &d1[j]).ok()?,
         };
         match c {
             Ordering::Less => {
@@ -390,7 +419,7 @@ pub(crate) fn bag_one(b: &Value, e: &Value, plus: bool) -> Option<Value> {
         let mid = (lo + hi) / 2;
         let c = match scalar_cmp(&d0[mid], e) {
             Some(c) => c,
-            None => compare(&d0[mid], e).ok()?,
+            None => compare_composite(&d0[mid], e).ok()?,
         };
         match c {
             Ordering::Less => lo = mid + 1,
@@ -470,6 +499,9 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if e < 0 {
             return fail(format!("The second argument of ^ should be a natural number, but instead it is:\n{}", e));
         }
+        if b == 0 && e == 0 {
+            return fail("0^0 is undefined.".into());
+        }
         let r = b.checked_pow(e.min(u32::MAX as i64) as u32).unwrap_or(i64::MAX);
         check_int(r, || format!("{}^{}", b, e))
     });
@@ -484,7 +516,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             return fail("The second argument of \\div is 0.".into());
         }
         let q = x / y;
-        Ok(Value::Int(if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }))
+        check_int(if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }, || format!("{} \\div {}", x, y))
     });
     m.op("%", 2, |_, a| {
         let (x, y) = (int(&a[0], "%", 0)?, int(&a[1], "%", 1)?);
@@ -554,6 +586,15 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(s[0].clone())
     });
     m.op("Tail", 1, |_, a| {
+        // (a string is a sequence of characters for Tail and SubSeq, as in TLC)
+        if let Value::Str(s) = &a[0] {
+            let st = string(*s);
+            let mut rest = st.chars();
+            if rest.next().is_none() {
+                return fail("Attempted to apply Tail to the empty sequence.".into());
+            }
+            return Ok(mk_str(rest.as_str()));
+        }
         let s = seq(&a[0], "Tail", 0)?;
         if s.is_empty() {
             return fail("Attempted to apply Tail to the empty sequence.".into());
@@ -561,38 +602,29 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(Value::Tuple(TupleV::rc(s[1..].to_vec())))
     });
     m.op("SubSeq", 3, |_, a| {
-        if let Value::Str(s) = &a[0] {
-            let (m, n) = (int(&a[1], "SubSeq", 1)?, int(&a[2], "SubSeq", 2)?);
-            let st = string(*s);
-            let chars: Vec<char> = st.chars().collect();
-            // anabasis: bounds outside the string fail as for a sequence, as in TLC, instead of
-            // being clamped
-            if m <= n && (m < 1 || n > chars.len() as i64) {
-                return fail(format!(
-                    "The {} argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
-                    if m < 1 { "second" } else { "third" },
-                    fmt(&a[0]),
-                    if m < 1 { m } else { n }
-                ));
-            }
-            let lo = (m - 1).clamp(0, chars.len() as i64) as usize;
-            let hi = n.clamp(0, chars.len() as i64) as usize;
-            let out: String = if lo < hi { chars[lo..hi].iter().collect() } else { String::new() };
-            return Ok(mk_str(&out));
-        }
-        let (s, m, n) = (seq(&a[0], "SubSeq", 0)?, int(&a[1], "SubSeq", 1)?, int(&a[2], "SubSeq", 2)?);
+        let chars: Option<Vec<char>> = match &a[0] {
+            Value::Str(s) => Some(string(*s).chars().collect()),
+            _ => None,
+        };
+        let len = match &chars {
+            Some(c) => c.len(),
+            None => seq(&a[0], "SubSeq", 0)?.len(),
+        } as i64;
+        let (m, n) = (int(&a[1], "SubSeq", 1)?, int(&a[2], "SubSeq", 2)?);
         if m > n {
-            return Ok(empty_tuple());
+            return Ok(if chars.is_some() { mk_str("") } else { empty_tuple() });
         }
-        if m < 1 || n > s.len() as i64 {
-            return fail(format!(
-                "The {} argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
-                if m < 1 { "second" } else { "third" },
-                fmt(&a[0]),
-                if m < 1 { m } else { n }
-            ));
+        // TLC asks the second argument first, then the third: each must be a position of the sequence
+        for (i, k) in [(1, m), (2, n)] {
+            if k < 1 || k > len {
+                return fail(format!("The {} argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}", ORD[i], pfmt(&a[0]), k));
+            }
         }
-        Ok(Value::Tuple(TupleV::rc(s[(m - 1) as usize..n as usize].to_vec())))
+        let (lo, hi) = ((m - 1) as usize, n as usize);
+        Ok(match &chars {
+            Some(c) => mk_str(&c[lo..hi].iter().collect::<String>()),
+            None => Value::Tuple(TupleV::rc(seq(&a[0], "SubSeq", 0)?[lo..hi].to_vec())),
+        })
     });
     m.op_ops("SelectSeq", 2, 0b10, |ev, a| {
         let s = seq(&a[0], "SelectSeq", 0)?;
@@ -601,7 +633,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             match ev.apply_op(&a[1], std::slice::from_ref(x))? {
                 Value::Bool(true) => out.push(x.clone()),
                 Value::Bool(false) => {}
-                r => return fail(format!("The second argument of SelectSeq must return a boolean, but it returned:\n{}", fmt(&r))),
+                r => return fail(format!("The second argument of SelectSeq must return a boolean, but it returned:\n{}", pfmt(&r))),
             }
         }
         Ok(Value::Tuple(TupleV::rc(out)))
@@ -609,18 +641,22 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     let sequences = m.done();
 
     let mut m = MB::new("FiniteSets", &[]);
-    m.op("IsFiniteSet", 1, |_, a| Ok(Value::Bool(set(&a[0], "IsFiniteSet", 0)?.finite())));
+    m.op("IsFiniteSet", 1, |_, a| {
+        let s = general(set(&a[0], "IsFiniteSet", 0))?;
+        Ok(Value::Bool(java_wrapped(s.tlc_finite(), "public static tlc2.value.IBoolValue tlc2.module.FiniteSets.IsFiniteSet(tlc2.value.impl.Value)")?))
+    });
     m.op("Cardinality", 1, |_, a| {
         let s = set(&a[0], "Cardinality", 0)?;
-        if !s.finite() {
-            if empty_product(s) {
-                return Ok(Value::Int(0));
-            }
-            return fail(format!("Attempted to compute the cardinality of the infinite set {}", fmt_set(s)));
+        // (TLC counts every set but an overridden value, which its Java method refuses itself)
+        if s.overridden() {
+            return fail(format!("Attempted to compute cardinality of the value\n{}", ppr(&fmt_set(s))));
         }
-        let n = s.size()?;
+        // What TLC cannot count, or cannot keep to count it, is the error of its Java method, in the
+        // words of the set that refuses (`SetV::counted`)
+        let java = "public static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value)";
+        let n = java_wrapped(s.counted(), java)?;
         if n > 2147483647 {
-            return fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\nOverflow when computing the number of elements in:\n{}", fmt_set(s)));
+            return java_wrapped(count_err(format!("Overflow when computing the number of elements in:\n{}", fmt_set(s))), java);
         }
         Ok(Value::Int(n))
     });
@@ -628,17 +664,18 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
 
     let mut m = MB::new("TLC", &[]);
     m.op("Print", 2, |_, a| {
-        print(&format!("{}  {}", fmt_checked(&a[0])?, fmt_checked(&a[1])?));
+        let java = "public static tlc2.value.impl.Value tlc2.module.TLC.Print(tlc2.value.impl.Value,tlc2.value.impl.Value)";
+        print(&format!("{}  {}", ppr(&java_wrapped(fmt_checked(&a[0]), java)?), ppr(&java_wrapped(fmt_checked(&a[1]), java)?)));
         Ok(a[1].clone())
     });
     m.op("PrintT", 1, |_, a| {
-        print(&fmt_checked(&a[0])?);
+        print(&ppr(&java_wrapped(fmt_checked(&a[0]), "public static tlc2.value.impl.Value tlc2.module.TLC.PrintT(tlc2.value.impl.Value)")?));
         Ok(Value::Bool(true))
     });
     m.op("Assert", 2, |_, a| match &a[0] {
         Value::Bool(true) => Ok(Value::Bool(true)),
-        Value::Bool(false) => err("assert", format!("The first argument of Assert evaluated to FALSE; the second argument was:\n{}", fmt(&a[1]))),
-        v => fail(format!("The first argument of Assert should be a boolean, but instead it is:\n{}", fmt(v))),
+        Value::Bool(false) => err("assert", format!("The first argument of Assert evaluated to FALSE; the second argument was:\n{}", pfmt(&a[1]))),
+        v => fail(format!("The first argument of Assert should be a boolean, but instead it is:\n{}", pfmt(v))),
     });
     m.op("JavaTime", 0, |ev, _| {
         let s = (ev.host.borrow().now_ms() / 1000.0).floor() as i64;
@@ -649,15 +686,18 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if let Value::Str(k) = &a[0] {
             let key = string(*k);
             // the registers and the search statistics depend on the order of exploration
-            // anabasis: TLCGet("config") returns run-constant fields (mode, deadlock, worker) and
-            // must report the requested -workers count rather than overwriting WORKERS to 1 (#158).
-            if !(matches!(&*key, "level" | "config" | "revision" | "spec") || key.starts_with("-D")) {
+            if !(matches!(&*key, "level" | "revision" | "spec") || key.starts_with("-D")) {
                 worker_impure("TLCGet");
+            }
+            // A specification that asks for the configuration (the number of workers, as a rule to
+            // assert that there is one) is searched with one worker, which is then what it is told.
+            if &*key == "config" {
+                crate::intern::set_workers(1);
             }
             if key.starts_with("s:") {
                 return match ev.registers.borrow().get(&RegKey::Str(*k)) {
                     Some(v) => Ok(v.clone()),
-                    None => fail(format!("TLCGet({}) was undefined.", key)),
+                    None => eval_err(format!("TLCGet({}) was undefined.", key)),
                 };
             }
             if &*key == "all" || &*key == "all:named" {
@@ -673,18 +713,16 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             }
             return match tlc_get(ev, &key) {
                 Some(v) => Ok(v),
-                None => fail(format!("TLCGet({}) is not supported.", fmt(&a[0]))),
+                None => eval_err(format!("TLCGet({}) is not supported.", fmt(&a[0]))),
             };
         }
         worker_impure("TLCGet");
-        match ev.registers.borrow().get(&reg_key(&a[0], "TLCGet")?) {
+        match ev.registers.borrow().get(&general(reg_key(&a[0], "TLCGet"))?) {
             Some(v) => Ok(v.clone()),
-            None => fail(format!("TLCGet({}) was undefined.", fmt(&a[0]))),
+            None => eval_err(format!("TLCGet({}) was undefined.", fmt(&a[0]))),
         }
     });
     m.op("TLCSet", 2, |ev, a| {
-        // anabasis: TLCSet mutates register state and must not be treated as a pure constant
-        ev.st_touch.set(ev.st_touch.get() + 1);
         if worker_impure("TLCSet") {
             return impure_err();
         }
@@ -703,10 +741,10 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op(":>", 2, |_, a| Ok(make_fcn(std::slice::from_ref(&a[0]), vec![a[1].clone()])));
     m.op("@@", 2, |_, a| {
         if !is_fcn(&a[0]) {
-            return fail(format!("The first argument of @@ should be a function, but instead it is:\n{}", fmt(&a[0])));
+            return fail(format!("The first argument of @@ should be a function, but instead it is:\n{}", pfmt(&a[0])));
         }
         if !is_fcn(&a[1]) {
-            return fail(format!("The second argument of @@ should be a function, but instead it is:\n{}", fmt(&a[1])));
+            return fail(format!("The second argument of @@ should be a function, but instead it is:\n{}", pfmt(&a[1])));
         }
         let (d0, v0, d1, v1) = (domain_elems(&a[0])?, fcn_values(&a[0])?, domain_elems(&a[1])?, fcn_values(&a[1])?);
         if d1.is_empty() {
@@ -714,6 +752,10 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         }
         if d0.is_empty() {
             return Ok(a[1].clone());
+        }
+        // (the usual `(k :> v) @@ f` over numbers or strings needs no sort: both domains are in order)
+        if let Some(f) = make_fcn_merged(&d0, v0, &d1, v1) {
+            return Ok(f);
         }
         // first function wins: list its pairs first; make_fcn_from_pairs keeps the first of equal keys (stable sort)
         let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(d0.len() + d1.len());
@@ -763,14 +805,45 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(Value::Tuple(TupleV::rc(s)))
     });
     m.op("RandomElement", 1, |ev, a| {
-        let s = set(&a[0], "RandomElement", 0)?.elems()?;
+        let x = set(&a[0], "RandomElement", 0)?;
+        // TLC builds the set, and refuses one whose elements it cannot count in 31 bits
+        let refused = |what: String| fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.TLC.RandomElement(tlc2.value.impl.Value),\nbut it produced the following error:\n{}", what));
+        match &x.k {
+            SetK::Interval(lo, hi) => {
+                if let Some(why) = x.counted().err().as_deref().and_then(count_msg) {
+                    return refused(why.to_string());
+                }
+                // (TLC takes the integer at the position drawn, IntervalValue.randomElement: the same
+                // draw and the same element as below, without the 2^31 - 1 integers in memory)
+                if hi >= lo {
+                    let n = (hi - lo + 1) as u64;
+                    return Ok(Value::Int(lo + ((ev.random() * n as f64) as u64).min(n - 1) as i64));
+                }
+            }
+            SetK::Subset(b) if b.enumerable() => match x.counted() {
+                Err(e) if count_msg(&e).is_some() => return refused(count_msg(&e).unwrap().to_string()),
+                n => drop(n?),
+            },
+            SetK::KSubset(k, b) if *k > 0 && b.enumerable() && x.size()? > i32::MAX as i64 => return refused(format!("k={} and n={}", k, b.size()?)),
+            _ => {}
+        }
+        // Of a set of subsets that is walked, the element at the position drawn is made directly: the
+        // same draw, and the same element, as from the set built.
+        if let Some((b, k)) = x.walked()? {
+            let n = x.size()? as u64;
+            if n == 0 {
+                return eval_err("Attempted to apply RandomElement to the empty set.".into());
+            }
+            return Ok(SetV::walked_at(b, k, ((ev.random() * n as f64) as u64).min(n - 1)));
+        }
+        let s = x.elems()?;
         if s.is_empty() {
-            return fail("Attempted to apply RandomElement to the empty set.".into());
+            return eval_err("Attempted to apply RandomElement to the empty set.".into());
         }
         Ok(s[((ev.random() * s.len() as f64) as usize).min(s.len() - 1)].clone())
     });
     m.val("Any", Value::Set(Rc::new(SetV::new(SetK::Any))));
-    m.op("ToString", 1, |_, a| Ok(mk_str(&fmt_checked(&a[0])?)));
+    m.op("ToString", 1, |_, a| Ok(mk_str(&java_wrapped(fmt_checked(&a[0]), "public static tlc2.value.impl.Value tlc2.module.TLC.ToString(tlc2.value.impl.Value)")?)));
     m.op("TLCEval", 1, |_, a| Ok(a[0].clone()));
     let tlc = m.done();
 
@@ -787,7 +860,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         match ev.unthunk(&a[1]) {
             Ok(_) => Ok(Value::Bool(false)),
             Err(e) => match &*e {
-                Fail::Tla(t) if t.kind == "eval" || t.kind == "assert" => {
+                Fail::Tla(t) if matches!(t.kind, "eval" | "count" | "count-coded" | "count-bound" | "deep" | "module" | "assert") => {
                     if let Value::Str(s) = &expected {
                         if *string(*s) == t.msg {
                             return Ok(Value::Bool(true));
@@ -813,13 +886,39 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     m.op("PickSuccessor", 1, |_, _| Ok(Value::Bool(true)));
     m.op("TLCNoOp", 1, |_, a| Ok(a[0].clone()));
-    // TLCCache(expr, closure): expr is evaluated once per (occurrence, closure value)
-    m.op_lazy("TLCCache", 2, |ev, a| {
+    // TLCCache(expr, closure), scoped as TLC scopes it, by the level SANY gives expr (`sany_level`): a
+    // constant expr is evaluated once per (occurrence, closure value), any other where it is used
+    // (TLC_NOTES 15)
+    m.op_raw("TLCCache", 2, |ev, a| {
         worker_impure("TLCCache");
-        let node = match &a[0] {
-            Value::Thunk(t) => t.e as *const crate::ast::Node as usize,
+        let t = match &a[0] {
+            Value::Thunk(t) => t,
             _ => return ev.unthunk(&a[0]),
         };
+        let node = t.e as *const crate::ast::Node as usize;
+        let known = ev.tlc_cache_kind.borrow().get(&node).copied();
+        let (level, effect) = match known {
+            Some(k) => k,
+            None => {
+                let k = (ev.sany_level(t.e, &t.ctx), crate::compile::may_have_effect(t.e));
+                ev.tlc_cache_kind.borrow_mut().insert(node, k);
+                k
+            }
+        };
+        match level {
+            0 => {}
+            1 => {
+                // TLC's states in model checking keep no cache: it evaluates the closure, expr, and then
+                // expr again as the operator's TLA+ definition, which shows when expr prints or counts.
+                // Its simulator keeps one per state; here expr is evaluated once per use there.
+                ev.unthunk(&a[1])?;
+                if effect && ev.stats.sim.get().is_none() {
+                    ev.eval(t.e, &t.ctx)?;
+                }
+                return ev.unthunk(&a[0]);
+            }
+            _ => return ev.unthunk(&a[0]),
+        }
         let key = (node, fmt(&ev.unthunk(&a[1])?));
         if let Some(v) = ev.tlc_cache.borrow().get(&key) {
             return Ok(v.clone());
@@ -829,12 +928,10 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(v)
     });
     m.op("TLCGetOrDefault", 2, |ev, a| {
-        ev.st_touch.set(ev.st_touch.get() + 1);
         worker_impure("TLCGetOrDefault");
         Ok(ev.registers.borrow().get(&reg_key(&a[0], "TLCGetOrDefault")?).cloned().unwrap_or_else(|| a[1].clone()))
     });
     m.op_ops("TLCGetAndSet", 4, 0b10, |ev, a| {
-        ev.st_touch.set(ev.st_touch.get() + 1);
         let key = reg_key(&a[0], "TLCGetAndSet")?;
         if worker_impure("TLCGetAndSet") {
             return impure_err();
@@ -851,16 +948,32 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         h.value(&unlazy(ev, &a[0])?)?;
         Ok(Value::Int(h.finish() as i32 as i64))
     });
+    // The behaviour that leads to the state: it depends on the order of the search, and is never the
+    // same in two states.
     m.op("Trace", 0, |ev, _| {
-        ev.st_touch.set(ev.st_touch.get() + 1);
-        fail("Trace is not available in this context.".into())
+        if worker_impure("Trace") {
+            return impure_err();
+        }
+        if ev.prime_depth.get() > 0 {
+            ev.pr_touch.set(ev.pr_touch.get() + 1);
+        } else {
+            ev.st_touch.set(ev.st_touch.get() + 1);
+        }
+        ev.trace()
     });
-    // Without a violation the counterexample is the empty graph, as in TLC. (After a violation a
-    // postcondition is not evaluated yet, so no other value is ever asked for.)
-    m.op("CounterExample", 0, |_, _| Ok(make_record(&[str_id("action"), str_id("state")], vec![Value::Set(empty_set()), Value::Set(empty_set())])));
+    // In a postcondition after a violation, the behaviour that violates (liveness.rs); anywhere else
+    // the empty graph, as in TLC.
+    m.op("CounterExample", 0, |ev, _| {
+        ev.st_touch.set(ev.st_touch.get() + 1);
+        let ce = ev.counterexample.borrow().clone();
+        match ce {
+            Some(v) => Ok(v),
+            None => counterexample(vec![], vec![]),
+        }
+    });
     // the states of a counterexample, a set of <<position, state>>, as the function position -> state
     m.op("ToTrace", 1, |ev, a| {
-        let bad = || fail(format!("The argument of ToTrace should be a counterexample, but instead it is:\n{}", fmt(&a[0])));
+        let bad = || fail(format!("The argument of ToTrace should be a counterexample, but instead it is:\n{}", pfmt(&a[0])));
         let states = match unlazy(ev, &a[0])? {
             Value::Record(r) => match r.get(str_id("state")) {
                 Some(Value::Set(s)) => s.clone(),
@@ -887,10 +1000,26 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         let e = set(&a[0], "SetToBag", 0)?.elems()?;
         Ok(make_fcn(e, e.iter().map(|_| Value::Int(1)).collect()))
     });
-    m.op("BagIn", 2, |_, a| Ok(Value::Bool(bsearch(&bag_pairs(&a[1], "BagIn")?.0, &a[0])?.is_some())));
+    m.op("BagIn", 2, |_, a| {
+        let (d, v) = bag_pairs(&a[1], "BagIn")?;
+        match bsearch(&d, &a[0])? {
+            // (an element with the count 0 is not in the bag)
+            Some(k) => match bag_count(&v[k]) {
+                Some(n) => Ok(Value::Bool(n > 0)),
+                None => arg_err(1, "BagIn", "bag", &a[1]),
+            },
+            None => Ok(Value::Bool(false)),
+        }
+    });
     m.val("EmptyBag", empty_tuple());
     m.op("\\oplus", 2, |_, a| {
         let ((d0, v0), (d1, v1)) = (bag_pairs(&a[0], "(+)")?, bag_pairs(&a[1], "(+)")?);
+        // TLC adds bags only (IsABag): every count a positive integer
+        for (i, v) in [v0, v1].into_iter().enumerate() {
+            if !v.iter().all(|x| matches!(x, Value::Int(n) if *n > 0)) {
+                return arg_err(i, "(+)", "bag", &a[i]);
+            }
+        }
         if let Some(v) = bag_merge(&d0, v0, &d1, v1, true) {
             return Ok(v);
         }
@@ -919,20 +1048,29 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         mk_bag(out)
     });
     m.op("BagUnion", 1, |_, a| {
-        let mut out: Vec<(Value, i64)> = vec![];
-        for b in set(&a[0], "BagUnion", 0)?.elems()? {
+        let s = set(&a[0], "BagUnion", 0)?.elems()?;
+        // TLC returns the element of a one-element set as it is, bag or not
+        if s.len() == 1 {
+            return Ok(s[0].clone());
+        }
+        // and keeps the count of an element that only one of the bags has, whatever it is
+        let mut out: Vec<(Value, Value)> = vec![];
+        for b in s {
+            if !is_fcn(b) {
+                return fail(format!("Attempted to apply BagUnion to the following set, whose\nelement is not a bag:\n{}", pfmt(&a[0])));
+            }
             let (d, v) = bag_pairs(b, "BagUnion")?;
             'next: for i in 0..d.len() {
                 for p in out.iter_mut() {
                     if val_eq(&p.0, &d[i])? {
-                        p.1 = bag_add(p.1, bag_n(&v[i]))?;
+                        p.1 = bag_sum(&p.1, &v[i], "BagUnion(tlc2.value.impl.Value)")?;
                         continue 'next;
                     }
                 }
-                out.push((d[i].clone(), bag_n(&v[i])));
+                out.push((d[i].clone(), v[i].clone()));
             }
         }
-        mk_bag(out)
+        make_fcn_from_pairs(out)
     });
     m.op("\\sqsubseteq", 2, |_, a| {
         let ((d0, v0), (d1, v1)) = (bag_pairs(&a[0], "\\sqsubseteq")?, bag_pairs(&a[1], "\\sqsubseteq")?);
@@ -945,7 +1083,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(Value::Bool(true))
     });
     m.op("SubBag", 1, |_, a| {
-        let (d, v) = bag_pairs(&a[0], "SubBag")?;
+        let (d, v) = general(bag_pairs(&a[0], "SubBag"))?;
         let mut out: Vec<Value> = vec![];
         let mut cur: Vec<(Value, i64)> = vec![];
         fn rec(d: &[Value], v: &[Value], i: usize, cur: &mut Vec<(Value, i64)>, out: &mut Vec<Value>) -> R<()> {
@@ -965,29 +1103,37 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     m.op_ops("BagOfAll", 2, 0b01, |ev, a| {
         let (d, v) = bag_pairs(&a[1], "BagOfAll")?;
-        let mut out: Vec<(Value, i64)> = vec![];
+        // (as BagUnion: a count that is not added to another is kept as it is)
+        let mut out: Vec<(Value, Value)> = vec![];
         'next: for i in 0..d.len() {
             let x = ev.apply_op(&a[0], std::slice::from_ref(&d[i]))?;
             for p in out.iter_mut() {
                 if val_eq(&p.0, &x)? {
-                    p.1 += bag_n(&v[i]);
+                    p.1 = bag_sum(&p.1, &v[i], "BagOfAll(tlc2.value.impl.Value,tlc2.value.impl.Value)")?;
                     continue 'next;
                 }
             }
-            out.push((x, bag_n(&v[i])));
+            out.push((x, v[i].clone()));
         }
-        mk_bag(out)
+        make_fcn_from_pairs(out)
     });
     m.op("BagCardinality", 1, |_, a| {
+        if !is_fcn(&a[0]) {
+            return fail(format!("Applying BagCardinality to the following value,\nwhich is not a function with a finite domain:\n{}", pfmt(&a[0])));
+        }
         let mut x = 0;
         for y in bag_pairs(&a[0], "BagCardinality")?.1 {
-            x = bag_add(x, bag_n(y))?;
+            match bag_count(y) {
+                Some(n) if n > 0 => x = bag_add(x, n)?,
+                _ => return fail(format!("Applying BagCardinality to the following value,\nwhich is not a bag:\n{}", pfmt(&a[0]))),
+            }
         }
         Ok(Value::Int(x))
     });
     m.op("CopiesIn", 2, |_, a| {
         let (d, v) = bag_pairs(&a[1], "CopiesIn")?;
         Ok(match bsearch(&d, &a[0])? {
+            Some(k) if bag_count(&v[k]).is_none() => return arg_err(1, "CopiesIn", "bag", &a[1]),
             Some(k) => v[k].clone(),
             None => Value::Int(0),
         })
@@ -998,7 +1144,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op("RandomSubset", 2, |ev, a| {
         let k = match &a[0] {
             Value::Int(k) => *k,
-            v => return fail(format!("The first argument of RandomSubset should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The first argument of RandomSubset should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let x = finite_set(&a[1], "RandomSubset", 1, "a finite set")?;
         if k < 0 {
@@ -1009,31 +1155,31 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op("RandomSetOfSubsets", 3, |ev, a| {
         let k = match &a[0] {
             Value::Int(k) if *k >= 0 => *k,
-            v => return fail(format!("The first argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The first argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let n1 = match &a[1] {
             Value::Int(k) if *k >= 0 => *k,
-            v => return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let x = finite_set(&a[2], "RandomSetOfSubsets", 2, "finite set")?;
         let n = card_of(x)?;
         too_many_picks(k, n, "RandomSetOfSubsets")?;
         if n < n1 {
-            return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer in range 0..Cardinality(S), but instead it is:\n{}", fmt(&a[1])));
+            return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer in range 0..Cardinality(S), but instead it is:\n{}", pfmt(&a[1])));
         }
         random_set_of_subsets(ev, k, if n == 0 { 0.0 } else { n1 as f64 / n as f64 }, x)
     });
     m.op("RandomSubsetSet", 3, |ev, a| {
         let k = match &a[0] {
             Value::Int(k) if *k >= 0 => *k,
-            v => return fail(format!("The first argument of RandomSubsetSetProbability should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The first argument of RandomSubsetSetProbability should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let p = match &a[1] {
             Value::Str(s) => string(*s).trim().parse::<f64>().unwrap_or(f64::NAN),
-            v => return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal representing a probability, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal representing a probability, but instead it is:\n{}", pfmt(v))),
         };
         if p.is_nan() || !(0.0..=1.0).contains(&p) {
-            return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal does not represent a parsable probability, but instead it is:\n{}", fmt(&a[1])));
+            return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal does not represent a parsable probability, but instead it is:\n{}", pfmt(&a[1])));
         }
         let x = finite_set(&a[2], "RandomSubsetSetProbability", 2, "finite set")?;
         too_many_picks(k, card_of(x)?, "RandomSubsetSetProbability")?;
@@ -1103,18 +1249,31 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
     }
     let ids = |names: &[&str]| -> Vec<StrId> { js_names(names) };
     Some(match k {
-        // anabasis: honor next_level when primed (for ALIAS final/lasso states, matching TLC 1.8.0).
-        "level" => Value::Int(if ev.prime_depth.get() > 0 { st.next_level.get().unwrap_or_else(|| st.level.get() + 1) } else { st.level.get() }),
+        // (in the state ENABLED makes up TLC has level 1: Tool.enabled starts from TLCState.Empty)
+        "level" if ev.prime_depth.get() > 0 && ev.in_enabled.get() > 0 => Value::Int(1),
+        "level" if ev.prime_depth.get() > 0 => Value::Int(st.next_level.get().unwrap_or(st.level.get() + 1)),
+        "level" => Value::Int(st.level.get()),
         "distinct" => Value::Int(st.distinct.get()),
         "generated" => Value::Int(st.generated.get()),
         "queue" => Value::Int(st.queue.get()),
         "diameter" => Value::Int(st.diameter.get()),
         "duration" => Value::Int(0),
         "config" if st.sim.get().is_some() => {
-            let (depth, traces, seed, aril) = st.sim.get().unwrap();
+            let (depth, traces, seed, aril, generate) = st.sim.get().unwrap();
+            let install = ev.host.borrow().install();
             make_record(
-                &ids(&["mode", "depth", "deadlock", "worker", "traces", "seed", "aril", "sched"]),
-                vec![mk_str("simulate"), Value::Int(depth), Value::Bool(st.check_deadlock.get()), Value::Int(1), Value::Int(traces), mk_str(&seed.to_string()), mk_str(&aril.to_string()), mk_str("random")],
+                &ids(&["mode", "depth", "deadlock", "worker", "traces", "seed", "aril", "sched", "install"]),
+                vec![
+                    mk_str(if generate { "generate" } else { "simulate" }),
+                    Value::Int(depth),
+                    Value::Bool(st.check_deadlock.get()),
+                    Value::Int(1),
+                    Value::Int(traces),
+                    mk_str(&seed.to_string()),
+                    mk_str(&aril.to_string()),
+                    mk_str("random"),
+                    mk_str(&install),
+                ],
             )
         }
         "stats" if st.sim.get().is_some() => make_record(
@@ -1129,16 +1288,32 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
                 Value::Int(-1),
             ],
         ),
-        // anabasis: match TLC 1.8.0's BFS TLCGet("config") record keys and types (#158).
-        "config" => make_record(
-            &ids(&["install", "mode", "deadlock", "seed", "fingerprint", "worker"]),
-            vec![mk_str(""), mk_str("bfs"), Value::Bool(st.check_deadlock.get()), mk_str("0"), mk_str("0"), Value::Int(crate::eval::WORKERS.load(std::sync::atomic::Ordering::Relaxed) as i64)],
-        ),
+        // (TLC: AbstractChecker.createConfig. The seed and the polynomial are strings; the seed is the 0
+        // of the first line of the output.)
+        "config" => {
+            let install = ev.host.borrow().install();
+            make_record(
+                &ids(&["mode", "deadlock", "worker", "seed", "fingerprint", "install"]),
+                vec![
+                    mk_str("bfs"),
+                    Value::Bool(st.check_deadlock.get()),
+                    Value::Int(crate::intern::workers() as i64),
+                    mk_str("0"),
+                    mk_str(&crate::community::fp_poly().to_string()),
+                    mk_str(&install),
+                ],
+            )
+        }
         "stats" => make_record(
             &ids(&["distinct", "generated", "queue", "diameter", "duration"]),
             vec![Value::Int(st.distinct.get()), Value::Int(st.generated.get()), Value::Int(st.queue.get()), Value::Int(st.diameter.get()), Value::Int(0)],
         ),
-        "revision" => make_record(&ids(&["tag", "count", "timestamp", "date", "calver"]), vec![mk_str("development"), Value::Int(0), Value::Int(0), mk_str(""), mk_str("everystate")]),
+        // The timestamp and the date are those of the TLC build everystate follows (README, "Which TLC"):
+        // specifications require a TLC that is recent enough with `TLCGet("revision").timestamp >= ...`.
+        "revision" => make_record(
+            &ids(&["tag", "count", "timestamp", "date", "calver"]),
+            vec![mk_str("development"), Value::Int(0), Value::Int(1794003837), mk_str("2026-11-06T22:23:57.662Z"), mk_str("everystate")],
+        ),
         "spec" => {
             let f = ev.spec_info.borrow();
             match f.as_ref() {
@@ -1158,6 +1333,17 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
 
 // ---- native overrides for bundled community modules ----
 const NO_CHOICE: &str = "Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.";
+thread_local! {
+    /// Where the definitions of FiniteSetsExt!Max and Min are (`apply_overrides`): TLC evaluates them, and
+    /// the message of the CHOOSE that fails on the empty set ends with that line.
+    static CHOOSE_AT: std::cell::RefCell<HashMap<&'static str, String>> = std::cell::RefCell::new(HashMap::new());
+}
+fn no_choice<T>(op: &str) -> R<T> {
+    eval_err(match CHOOSE_AT.with(|c| c.borrow().get(op).cloned()) {
+        Some(at) => format!("{}\n{}", NO_CHOICE, at),
+        None => NO_CHOICE.into(),
+    })
+}
 
 fn fold_function(ev: &Evaluator, op: &Value, base: &Value, fun: &Value) -> R<Value> {
     if !is_fcn(fun) {
@@ -1179,11 +1365,11 @@ fn expect_bool(v: Value, i: usize, op: &str, what: &str, test: &Value) -> R<bool
 fn read_text(path: &str) -> R<String> {
     let h = crate::eval::ev().host.borrow().clone();
     if !h.exists(path) {
-        return fail(format!("{} (No such file or directory)", path));
+        return eval_err(format!("{} (No such file or directory)", path));
     }
     match h.read_file(path) {
         Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
-        Err(e) => fail(e),
+        Err(e) => eval_err(e),
     }
 }
 
@@ -1197,7 +1383,7 @@ impl JsonReader {
         JsonReader { s: s.chars().collect(), i: 0 }
     }
     fn err<T>(&self, msg: &str) -> R<T> {
-        fail(format!("Malformed JSON: {} at offset {}", msg, self.i))
+        eval_err(format!("Malformed JSON: {} at offset {}", msg, self.i))
     }
     fn at(&self) -> Option<char> {
         self.s.get(self.i).copied()
@@ -1344,6 +1530,17 @@ impl JsonReader {
         let x: f64 = text.parse::<f64>().unwrap_or(0.0).trunc();
         Ok(Value::Int(if x.is_finite() { (x as i128) as i32 as i64 } else { 0 }))
     }
+    /// The four hexadecimal digits of a `\u` escape.
+    fn hex4(&mut self) -> R<u32> {
+        let h: String = self.s[self.i.min(self.s.len())..(self.i + 4).min(self.s.len())].iter().collect();
+        match u32::from_str_radix(&h, 16) {
+            Ok(cp) if h.len() == 4 => {
+                self.i += 4;
+                Ok(cp)
+            }
+            _ => self.err("bad \\u escape"),
+        }
+    }
     fn string(&mut self) -> R<String> {
         let mut o = String::new();
         self.i += 1;
@@ -1369,12 +1566,19 @@ impl JsonReader {
                 Some('b') => o.push('\x08'),
                 Some('f') => o.push('\x0c'),
                 Some('u') => {
-                    let h: String = self.s[self.i.min(self.s.len())..(self.i + 4).min(self.s.len())].iter().collect();
-                    match u32::from_str_radix(&h, 16) {
-                        Ok(cp) if h.len() == 4 => o.push(char::from_u32(cp).unwrap_or('\u{fffd}')),
-                        _ => return self.err("bad \\u escape"),
+                    let mut cp = self.hex4()?;
+                    // two escapes that are the halves of a pair are one character above U+FFFF
+                    if (0xD800..0xDC00).contains(&cp) && self.s[self.i..].starts_with(&['\\', 'u']) {
+                        let at = self.i;
+                        self.i += 2;
+                        let lo = self.hex4()?;
+                        if (0xDC00..0xE000).contains(&lo) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else {
+                            self.i = at;
+                        }
                     }
-                    self.i += 4;
+                    o.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                 }
                 Some(x @ ('"' | '\\' | '/' | '\'')) => o.push(x),
                 _ => return self.err("bad escape sequence"),
@@ -1390,7 +1594,7 @@ fn overrides() -> Vec<Ov> {
     // FoldSet(op, base, set): op(element, accumulator), elements in normalized order.
     v.push(("FiniteSetsExt", "FoldSet", 0b1, false, |ev, a| {
         let mut acc = a[1].clone();
-        for x in set(&a[2], "FoldSet", 2)?.elems()? {
+        for x in general(set(&a[2], "FoldSet", 2))?.elems()? {
             acc = ev.apply_op(&a[0], &[x.clone(), acc])?;
         }
         Ok(acc)
@@ -1401,16 +1605,32 @@ fn overrides() -> Vec<Ov> {
             x => return arg_err(0, "Quantify", "set", x),
         };
         let mut n = 0;
-        for x in s.elems()? {
+        let mut test = |x: &Value| -> R<()> {
             if expect_bool(ev.apply_op(&a[1], std::slice::from_ref(x))?, 1, "Quantify", "boolean-valued operator", &a[1])? {
                 n += 1;
+            }
+            Ok(())
+        };
+        match &s.k {
+            // (an interval is gone through without making its elements, a vector of 32 MB for
+            // 1..2000000; `elems` counts it first, and so does this)
+            SetK::Interval(lo, hi) => {
+                s.counted()?;
+                for i in *lo..=*hi {
+                    test(&Value::Int(i))?;
+                }
+            }
+            _ => {
+                for x in s.elems()? {
+                    test(x)?;
+                }
             }
         }
         Ok(Value::Int(n))
     }));
     v.push(("FiniteSetsExt", "SumSet", 0, false, |_, a| {
         let mut x: i64 = 0;
-        for y in set(&a[0], "SumSet", 0)?.elems()? {
+        for y in general(set(&a[0], "SumSet", 0))?.elems()? {
             let yi = int(y, "+", 0)?;
             let r = x + yi;
             if r > 2147483647 || r < -2147483648 {
@@ -1422,7 +1642,7 @@ fn overrides() -> Vec<Ov> {
     }));
     v.push(("FiniteSetsExt", "ProductSet", 0, false, |_, a| {
         let mut x: i64 = 1;
-        for y in set(&a[0], "ProductSet", 0)?.elems()? {
+        for y in general(set(&a[0], "ProductSet", 0))?.elems()? {
             let yi = int(y, "*", 0)?;
             let r = x.saturating_mul(yi);
             if r > 2147483647 || r < -2147483648 {
@@ -1435,7 +1655,7 @@ fn overrides() -> Vec<Ov> {
     v.push(("FiniteSetsExt", "Max", 0, false, |_, a| {
         let e = set(&a[0], "Max", 0)?.elems()?;
         if e.is_empty() {
-            return fail(NO_CHOICE.into());
+            return no_choice("Max");
         }
         let mut x = int(&e[0], ">=", 0)?;
         for y in e {
@@ -1446,7 +1666,7 @@ fn overrides() -> Vec<Ov> {
     v.push(("FiniteSetsExt", "Min", 0, false, |_, a| {
         let e = set(&a[0], "Min", 0)?.elems()?;
         if e.is_empty() {
-            return fail(NO_CHOICE.into());
+            return no_choice("Min");
         }
         let mut x = int(&e[0], "=<", 0)?;
         for y in e {
@@ -1761,7 +1981,7 @@ fn overrides() -> Vec<Ov> {
                 return Ok(tuple_of(out));
             }
         }
-        Ok(v0)
+        Ok(a[0].clone())
     }));
     v.push(("IOUtils", "IOEnv", 0, false, |ev, _| {
         let vars: Vec<(String, String)> = ev.host.borrow().env();
@@ -1822,14 +2042,14 @@ fn overrides() -> Vec<Ov> {
     v.push(("Json", "JsonDeserialize", 0, false, |_, a| {
         let path = match &a[0] {
             Value::Str(s) => string(*s),
-            x => return arg_err(0, "JsonDeserialize", "string", x),
+            x => return general(arg_err(0, "JsonDeserialize", "string", x)),
         };
         JsonReader::new(&read_text(&path)?).document()
     }));
     v.push(("Json", "ndJsonDeserialize", 0, false, |_, a| {
         let path = match &a[0] {
             Value::Str(s) => string(*s),
-            x => return arg_err(0, "ndJsonDeserialize", "string", x),
+            x => return general(arg_err(0, "ndJsonDeserialize", "string", x)),
         };
         let text = read_text(&path)?;
         let mut out = vec![];
@@ -1845,7 +2065,7 @@ fn overrides() -> Vec<Ov> {
     v.push(("VectorClocks", "CausalOrder", 0b1110, false, |ev, a| {
         let log = match &a[0] {
             Value::Tuple(t) => t,
-            x => return arg_err(0, "CausalOrder", "sequence", x),
+            x => return general(arg_err(0, "CausalOrder", "sequence", x)),
         };
         struct GN {
             value: Value,
@@ -1863,7 +2083,7 @@ fn overrides() -> Vec<Ov> {
             let time = ev.apply_fcn(&clock, &node_id, None)?;
             let hosts = match ev.apply_op(&a[3], std::slice::from_ref(&clock))? {
                 Value::Set(s) => s.elems()?.to_vec(),
-                x => return arg_err(3, "CausalOrder", "set", &x),
+                x => return general(arg_err(3, "CausalOrder", "set", &x)),
             };
             let k = fmt(&node_id);
             let idx = match keys.iter().position(|x| *x == k) {
@@ -1894,16 +2114,16 @@ fn overrides() -> Vec<Ov> {
                         Some(i) => i,
                         None => {
                             if compare(&Value::Int(0), &time)? == Ordering::Less {
-                                return fail(format!("CausalOrder: the log has no events of node {}, but a vector clock refers to its event {}.", fmt(other), fmt(&time)));
+                                return eval_err(format!("CausalOrder: the log has no events of node {}, but a vector clock refers to its event {}.", fmt(other), fmt(&time)));
                             }
                             continue;
                         }
                     };
                     if compare(&global[oi], &time)? == Ordering::Less {
                         global[oi] = time.clone();
-                        let pos = int(&time, "CausalOrder", 0)? - 1;
+                        let pos = general(int(&time, "CausalOrder", 0))? - 1;
                         if pos < 0 || pos as usize >= lists[oi].len() {
-                            return fail(format!("CausalOrder: the log lacks event {} of node {} (vector clocks must be continuous).", fmt(&time), fmt(other)));
+                            return eval_err(format!("CausalOrder: the log lacks event {} of node {} (vector clocks must be continuous).", fmt(&time), fmt(other)));
                         }
                         let parent = (oi, pos as usize);
                         if !lists[h][gi].parents.contains(&parent) {
@@ -1943,18 +2163,17 @@ fn overrides() -> Vec<Ov> {
     v
 }
 
-// anabasis: expose every (module, operator) pair replaced with native code, so `anabasis tla`
-// can compare its per-operator allow-list against the checker's overrides.
-pub fn native_overrides() -> Vec<(&'static str, &'static str)> {
-    overrides().into_iter().chain(crate::community::overrides()).map(|(m, op, ..)| (m, op)).collect()
-}
-
 /// Replaces the TLA+ definitions of loaded community modules by their native implementations.
 pub fn apply_overrides(loader: &Loader) {
     for (mname, op, ops, lazy, f) in overrides().into_iter().chain(crate::community::overrides()) {
         if let Some(m) = loader.modules.get(&name(mname)) {
             if let Some(Sym::Def(d)) = m.syms.get(name(op)) {
-                d.builtin.set(Some(leak(Builtin { f: BFn::Native(f), ops, lazy, arith: 0 })));
+                d.builtin.set(Some(leak(Builtin { f: BFn::Native(f), ops, lazy, raw: false, arith: 0 })));
+                crate::community::keep_definition(mname, op, d);
+                if mname == "FiniteSetsExt" && (op == "Max" || op == "Min") {
+                    let (loc, module) = crate::model::body_loc(Sym::Def(d));
+                    CHOOSE_AT.with(|c| c.borrow_mut().insert(op, crate::model::loc_str(&loc, &module)));
+                }
             }
         }
     }

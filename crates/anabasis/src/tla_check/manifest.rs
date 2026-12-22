@@ -62,6 +62,8 @@ pub struct Defaults {
     pub max_states: Option<u64>,
     /// Report a deadlock as a violation (default `false`).
     pub deadlock: Option<bool>,
+    /// The most workers one check may use (default: its share of `--workers`).
+    pub workers: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -78,6 +80,7 @@ pub struct Entry {
     pub timeout_s: Option<u64>,
     pub max_states: Option<u64>,
     pub deadlock: Option<bool>,
+    pub workers: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +108,7 @@ pub struct Check {
     pub timeout: Option<Duration>,
     pub max_states: Option<u64>,
     pub deadlock: bool,
+    pub workers: Option<usize>,
 }
 
 /// Which checks of the manifest to run.
@@ -259,6 +263,10 @@ impl Manifest {
             if max_states == Some(0) {
                 bail!("check '{}': max_states must be at least 1", entry.name);
             }
+            let workers = entry.workers.or(self.defaults.workers);
+            if workers == Some(0) {
+                bail!("check '{}': workers must be at least 1", entry.name);
+            }
             out.push(Check {
                 name: entry.name.clone(),
                 spec_label: entry.spec.to_string_lossy().into_owned(),
@@ -271,6 +279,7 @@ impl Manifest {
                 timeout: timeout_s.map(Duration::from_secs),
                 max_states,
                 deadlock: entry.deadlock.or(self.defaults.deadlock).unwrap_or(false),
+                workers,
             });
         }
         Ok(out)

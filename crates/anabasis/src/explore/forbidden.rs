@@ -145,7 +145,7 @@ impl<'a> ForbiddenCalls<'a> {
     }
 
     fn may_try(&self, action: &Action) -> bool {
-        self.templates.get(&action.name).is_some_and(|tpl| {
+        self.templates.get(action.part_name()).is_some_and(|tpl| {
             tpl.try_forbidden
                 // With no status for a refusal, no answer would be right.
                 && tpl.refused.as_ref().is_none_or(|list| !list.is_empty())
@@ -182,7 +182,7 @@ impl<'a> ForbiddenCalls<'a> {
         action: &Action,
         next: &BTreeMap<String, Value>,
     ) -> Option<Vec<Step>> {
-        let tpl = self.templates.get(&action.name)?;
+        let tpl = self.templates.get(action.part_name())?;
         let transition = transition_from_action(action, at.json.clone(), next.clone());
         expand_transition_steps(0, &transition, tpl).ok()
     }
@@ -307,7 +307,7 @@ impl<'a> ForbiddenCalls<'a> {
 }
 
 fn call_label(action: &Action) -> String {
-    format!("{}{}", action.name, action.params)
+    format!("{}{}", action.part_name(), action.part_params())
 }
 
 fn http_request(step: &Step) -> Option<HttpRequest> {
