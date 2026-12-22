@@ -180,6 +180,13 @@ const CHARGE: Race = Race {
     statuses: "[201, 409]",
     invariant: "SELECT count(*) <= 1 AS ok FROM charges",
 };
+/// Like `CHARGE`, but it answers with the transaction still open, and reads the database six
+/// times more.
+const AUDIT: Race = Race {
+    paths: ["/charge-audit", "/charge-audit"],
+    statuses: "[201, 409]",
+    invariant: "SELECT count(*) <= 1 AS ok FROM charges",
+};
 const DEPOSIT: Race = Race {
     paths: ["/deposit", "/deposit"],
     statuses: "[201]",
@@ -296,6 +303,91 @@ fn rate_by_chance() {
         let hits = exits.iter().filter(|e| **e == 1).count();
         println!("{} by chance: {hits}/20 {exits:?}", race.paths[1]);
     }
+}
+
+/// A green that did not switch at every command says so, and one that did says nothing.
+#[test]
+fn a_pass_that_did_not_try_every_single_switch_says_so() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+
+    let small = project.run(&CHARGE, "{ schedules: 2 }");
+    small.expect(0, "a small budget on the fixed version");
+    let reach = &small.json["interleave"]["reach"][0];
+    let (tried, total) = (&reach["switches_tried"], &reach["switches_total"]);
+    assert_eq!(reach["step"], "both", "{}", small.log);
+    assert_eq!(tried, 1, "{}", small.log);
+    let total = total.as_u64().expect("total");
+    assert!(total > 1, "{}", small.log);
+    assert_eq!(reach["total_at_least"], Value::Null, "{}", small.log);
+    let note = format!("only 1 of {total} single switches were tried");
+    for text in ["warning", "summary"] {
+        let text = small.json[text].as_str().unwrap_or_default();
+        assert!(text.contains(&note), "{note}: {}", small.log);
+        assert!(text.contains("raise schedules to"), "{}", small.log);
+    }
+
+    // As many schedules as it takes: the one that runs a request alone, and every switch.
+    let all = project.run(&CHARGE, &format!("{{ schedules: {} }}", total + 1));
+    all.expect(0, "a budget that covers every single switch");
+    let reach = &all.json["interleave"]["reach"][0];
+    assert_eq!(reach["switches_tried"], total, "{}", all.log);
+    assert_eq!(reach["switches_total"], total, "{}", all.log);
+    assert_eq!(all.json["warning"], Value::Null, "{}", all.log);
+    let summary = all.json["summary"].as_str().unwrap_or_default();
+    assert!(!summary.contains("single switch"), "{}", all.log);
+}
+
+/// What the service sends after it answered is in the order, but is not a switch to count: the
+/// request is already done when the other one is let go.
+#[test]
+fn commands_after_the_answer_are_not_counted_as_switches() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    let out = project.run(&AUDIT, "{ schedules: 30 }");
+    out.expect(0, "the fixed version, searched");
+    // The service reads six times after it answered: those commands are in `order`, and the
+    // request answers after 3 commands of its own (a read, an insert, an update).
+    let burst = out.burst();
+    let order: Vec<u64> = serde_json::from_value(burst["order"].clone()).unwrap();
+    let before: Vec<u64> = serde_json::from_value(burst["before_answer"].clone()).unwrap();
+    assert_eq!(before.len(), 2, "{}", out.log);
+    assert!(
+        before.iter().sum::<u64>() < order.len() as u64,
+        "{order:?} {before:?}"
+    );
+    // 3 commands before the answer give 2 single switches, not the 8 that `order` would give.
+    let reach = &out.json["interleave"]["reach"][0];
+    assert_eq!(reach["switches_total"], 2, "{}", out.log);
+    assert_eq!(reach["switches_tried"], 2, "{}", out.log);
+    assert_eq!(out.json["warning"], Value::Null, "{}", out.log);
+}
+
+/// An order that asks to interrupt a request that is already answered passes without testing what
+/// it was written for.
+#[test]
+fn an_interruption_that_could_not_happen_passes_with_a_warning() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    // Request 1 is asked to stop after its tenth command, and has answered long before.
+    let late = "{ order: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1] }";
+    let out = project.run(&CHARGE, late);
+    out.expect(0, "an interruption of a request that is answered");
+    assert_eq!(out.burst()["lock_waits"], 0, "{}", out.log);
+    let warning = out.json["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("the order interrupts request 1 after its command 10"),
+        "{}",
+        out.log
+    );
+    assert!(warning.contains("write down the new order"), "{}", out.log);
+
+    // Commands left over at the end of a stretch are not that: request 1 is never asked for again.
+    let long = "{ order: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2] }";
+    let out = project.run(&CHARGE, long);
+    out.expect(0, "an order with left over commands");
+    assert!(out.burst()["unmatched"].as_u64() > Some(0), "{}", out.log);
+    assert_eq!(out.json["warning"], Value::Null, "{}", out.log);
 }
 
 #[test]
@@ -458,9 +550,15 @@ fn work_in_the_background_does_not_disturb_a_race() {
         let what = format!("worker '{worker}'");
         let out = project.run(&race, "{ schedules: 10 }");
         out.expect(1, &what);
-        project.configure(&format!("FIXED: '1', WORKER: '{worker}'"));
-        let fixed = project.run(&race, "{ schedules: 10 }");
-        fixed.expect(0, &format!("{what}, fixed"));
+        // It adds nothing to the commands of the requests: as many switches as without it.
+        let switches = ["", worker].map(|worker| {
+            project.configure(&format!("FIXED: '1', WORKER: '{worker}'"));
+            let fixed = project.run(&race, "{ schedules: 10 }");
+            fixed.expect(0, &format!("{what}, fixed"));
+            assert_eq!(fixed.json["warning"], Value::Null, "{}", fixed.log);
+            fixed.json["interleave"]["reach"][0]["switches_total"].clone()
+        });
+        assert_eq!(switches[0], switches[1], "{what}");
     }
 }
 

@@ -17,9 +17,11 @@ use anyhow::{Context, Result};
 use super::wire::{self, Message};
 
 /// How long a request stays silent before a command that the service also sends by itself is taken
-/// as its own. It is short right after the request moved, because its next command comes at once.
-const SILENCE_AFTER_MOVE: Duration = Duration::from_millis(30);
-/// The same, when the request had been silent for a while: it may be computing, and a worker came.
+/// as its own. It is short right after the request moved, because its next command comes at once,
+/// on a connection that requests use.
+pub(super) const SILENCE_AFTER_MOVE: Duration = Duration::from_millis(30);
+/// The same, when a worker is more likely: the request had been silent for a while, as when it
+/// computes something, or no request is known to use this connection.
 /// Shorter than what makes the burst give up on a request.
 const SILENCE: Duration = Duration::from_millis(200);
 /// How soon after a move the next command of a request normally comes.
@@ -87,6 +89,8 @@ pub(super) enum Phase {
     Idle,
     /// A command is running in the database.
     Running,
+    /// A command waits here until its request tells whether it is its own.
+    Doubt,
     /// A command waits here to be released.
     Parked,
     /// The command waits in the database for a lock.
@@ -103,6 +107,8 @@ pub(super) struct Conn {
     pub(super) owner: Option<usize>,
     /// It has not run a command yet.
     fresh: bool,
+    /// A request used it, or asked for it: it is not the connection of a worker.
+    serves: bool,
     in_transaction: bool,
     /// The request that was running when the transaction, or the command outside one, began.
     suspect: Option<usize>,
@@ -183,13 +189,14 @@ impl BurstState {
         }
     }
 
-    /// Request `k` is the one that runs from here on, after its command `presumed` if it is one.
-    pub(super) fn run(&mut self, k: usize, presumed: Option<u64>) {
-        if self.running != Some(k) {
+    /// Request `k` is the one that runs from here on, after its command `presumed` if it is one, and
+    /// `alone` if no other command of it was waiting.
+    pub(super) fn run(&mut self, k: usize, presumed: Option<u64>, alone: bool) {
+        if self.running != Some(k) || !alone {
             self.released.clear();
         }
         self.running = Some(k);
-        self.released.extend(presumed);
+        self.released.extend(presumed.filter(|_| alone));
         self.moved_at = Instant::now();
     }
 
@@ -203,7 +210,9 @@ impl BurstState {
                     && !self.finished[k - 1]
                     && !conns.values().any(|c| {
                         // A presumed command may be of a worker.
-                        c.owner == Some(*k) && c.phase != Phase::Idle && c.whose != Whose::Presumed
+                        c.owner == Some(*k)
+                            && !matches!(c.phase, Phase::Idle | Phase::Doubt)
+                            && c.whose != Whose::Presumed
                     })
             })
         })
@@ -225,7 +234,11 @@ impl State {
                 refuted = true;
             }
         }
-        if let Some(burst) = self.burst.as_mut().filter(|b| b.running == Some(k)) {
+        if let Some(burst) = self
+            .burst
+            .as_mut()
+            .filter(|b| !b.open && b.running == Some(k))
+        {
             // After a worker was taken for this request, what came before it is in doubt too.
             let released = std::mem::take(&mut burst.released);
             if !refuted {
@@ -247,7 +260,7 @@ impl State {
             match (conn.phase, conn.whose) {
                 (Phase::Startup, _) => waits = true,
                 (_, Whose::Request) => return Elsewhere::GoesOn,
-                (Phase::Parked, _) => {}
+                (Phase::Parked | Phase::Doubt, _) => {}
                 _ => waits = true,
             }
         }
@@ -481,6 +494,7 @@ fn serve(mut client: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             pid: None,
             owner,
             fresh: true,
+            serves: false,
             in_transaction: false,
             suspect: owner,
             whose: Whose::Unknown,
@@ -653,11 +667,13 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         ..
     } = &mut *state;
     let Some(burst) = burst.as_mut().filter(|b| !b.open) else {
+        // Every transaction ends with the same words, so they do not tell whose it is.
+        let tells = !neutral && !wire::ends_transaction(sql);
         if let Some(conn) = conns.get_mut(&id) {
             conn.fresh = false;
+            conn.serves |= tells && *requested && !background_sql.contains(sql);
         }
-        // Every transaction ends with the same words, so they do not tell whose it is.
-        if !neutral && !*requested && !wire::ends_transaction(sql) {
+        if tells && !*requested {
             background_sql.insert(sql.to_string());
         }
         return;
@@ -686,6 +702,7 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         conn.refutable = true;
     }
     conn.fresh = false;
+    conn.serves |= opened_by.is_some();
     let Some(k) = conn.suspect else {
         conn.give_to_service();
         burst.passed(sql, neutral);
@@ -702,7 +719,12 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         (Whose::Service, false) => Whose::Presumed,
         (Whose::Unknown, true) => {
             let whose;
-            (state, whose) = tell_whose(id, k, state, shared);
+            conn.phase = Phase::Doubt;
+            let serves = conn.serves;
+            (state, whose) = tell_whose(id, k, serves, state, shared);
+            if let Some(conn) = state.conns.get_mut(&id) {
+                conn.phase = Phase::Idle;
+            }
             whose
         }
         // Still that transaction.
@@ -722,6 +744,8 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         burst.passed(sql, neutral);
         return;
     }
+    // A transaction the request went on without may still be of a worker.
+    conn.serves |= conn.whose != Whose::Service;
     conn.owner = Some(k);
     conn.whose = whose;
     conn.scheduled = true;
@@ -756,18 +780,20 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
 fn tell_whose<'a>(
     id: u64,
     k: usize,
+    serves: bool,
     mut state: MutexGuard<'a, State>,
     shared: &'a Shared,
 ) -> (MutexGuard<'a, State>, Whose) {
     let mut silent_since = Instant::now();
     let moved_at = state.burst.as_ref().map_or(silent_since, |b| b.moved_at);
-    let enough = if moved_at.elapsed() <= NEXT_COMMAND {
+    let enough = if serves && moved_at.elapsed() <= NEXT_COMMAND {
         SILENCE_AFTER_MOVE
     } else {
         SILENCE
     };
     // The burst waits for this too.
     state.last_activity = Some(silent_since);
+    shared.changed.notify_all();
     loop {
         if state.shutdown || state.burst.as_ref().is_none_or(|b| b.open) {
             return (state, Whose::Service);
