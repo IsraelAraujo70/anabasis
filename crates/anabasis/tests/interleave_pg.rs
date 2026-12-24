@@ -979,17 +979,17 @@ steps:
     .replace("SEED", pg_service::SEED);
     let raced = CHARGE.spec("{ schedules: 3 }");
 
-    // Each spec alone, in the order the suite gives them: specs that can share go together.
+    // In the order the suite gives them: the largest group that can share goes first.
     for (names, starts) in [
         // The first start is the one that builds the database template.
-        // The schedules of one search share theirs.
+        // The schedules of one search share theirs, and no search starts on what another left.
         (
             [("a", &plain), ("b", &plain), ("c", &raced)],
             vec![false, false, true],
         ),
         (
-            [("a", &raced), ("b", &plain), ("c", &plain)],
-            vec![false, true, false],
+            [("a", &raced), ("b", &raced), ("c", &plain)],
+            vec![false, true, true, false],
         ),
     ] {
         let Some(db) = Db::create() else { return };
