@@ -1,0 +1,21 @@
+# Models whose answers CI compares with TLC's (`scripts/tlc-diff.sh`), one per
+# feature of the checker. Relative to this file.
+version: 1
+checks:
+  - { name: queue, spec: Queue.tla, cfg: queue.cfg, expect: pass }
+  - { name: queue-symmetry, spec: Queue.tla, cfg: queue-symmetry.cfg, expect: pass }
+  - { name: queue-constraint, spec: Queue.tla, cfg: queue-constraint.cfg, expect: pass }
+  - { name: queue-view, spec: Queue.tla, cfg: queue-view.cfg, expect: pass }
+  - { name: queue-refines, spec: Queue.tla, cfg: queue-refines.cfg, expect: pass }
+  - { name: queue-fair, spec: Queue.tla, cfg: queue-fair.cfg, expect: pass }
+  - { name: values, spec: Values.tla, cfg: values.cfg, expect: pass }
+  - { name: queue-unfair, spec: Queue.tla, cfg: queue-unfair.cfg, expect: { violates: AllDone } }
+  - { name: queue-unlocked, spec: Queue.tla, cfg: queue-unlocked.cfg, expect: { violates: OneWorkerPerJob } }
+  - { name: queue-unlocked-symmetry, spec: Queue.tla, cfg: queue-unlocked-symmetry.cfg, expect: { violates: OneWorkerPerJob } }
+  - { name: queue-second-invariant, spec: Queue.tla, cfg: queue-second-invariant.cfg, expect: { violates: NeverCrashes } }
+  - { name: queue-initial-state, spec: Queue.tla, cfg: queue-initial-state.cfg, expect: { violates: StartsEmpty } }
+  - { name: queue-action-property, spec: Queue.tla, cfg: queue-action-property.cfg, expect: { violates: NeverRequeued } }
+  - { name: queue-deadlock, spec: Queue.tla, cfg: queue.cfg, deadlock: true, expect: { violates: Deadlock } }
+  # The wallet of the examples.
+  - { name: wallet-ledger, spec: ../../../../../examples/python-wallet/WalletLedger.tla, expect: pass }
+  - { name: wallet-ledger-no-guard, spec: ../../../../../examples/python-wallet/WalletLedgerNoGuard.tla, expect: { violates: AvailableNeverNegative } }

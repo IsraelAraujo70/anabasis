@@ -34,6 +34,7 @@ You need:
 - Node.js 24+ to run `node npm/scripts/versions.mjs`.
 - Python 3 to run the [`examples/python-wallet`](examples/python-wallet)
   example suite.
+- Optional: Java 11+ to [compare with TLC](#comparing-with-tlc).
 - Optional: local Postgres and Redis instances for the live integration suite
   (`crates/anabasis/tests/live_pg_redis.rs`), and Docker for container/compose
   tests.
@@ -62,6 +63,27 @@ ANABASIS_TEST_PG_ADMIN_URL="host=127.0.0.1 port=5432 user=postgres password=post
 ANABASIS_TEST_REDIS_PORT=6379 \
 cargo test --locked --test live_pg_redis -- --nocapture
 ```
+
+## Comparing with TLC
+
+The verdicts of `anabasis check` are meant to be those of
+[TLC](https://github.com/tlaplus/tlaplus), the reference TLA+ model checker.
+`scripts/tlc-diff.sh` runs both on every check of a manifest:
+
+```sh
+scripts/tlc-diff.sh --manifest crates/anabasis/tests/fixtures/tlc/checks.yaml   # what CI runs
+scripts/tlc-diff.sh --manifest your/checks.yaml --exclude-tag heavy --out result.jsonl
+```
+
+It needs Java 11 or later, and downloads TLC 1.7.4, pinned by SHA-256. It
+compares the verdict, the property that is violated and, when the model holds,
+the number of distinct states. Exit code `0`: all equal; `1`: something differs;
+`2`: something has no answer (a limit, an error in both, or a temporal property
+that TLC does not name because the configuration has several); `3`: invalid input.
+The limits of the manifest are ignored; `--timeout-s` and `--heap-mb` set those
+of the comparison.
+
+A change to the engine that a model can see needs a case in that corpus.
 
 ## What tests check
 

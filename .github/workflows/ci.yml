@@ -37,6 +37,23 @@ jobs:
           set -e
           [ "$code" = "1" ] || { echo "expected exit 1 for the unguarded model, got $code" >&2; exit 1; }
           grep -q "State 3: Action OpenAndDebit" "$out.stderr"
+      - name: anabasis and TLC give the same answers, and the comparison sees a difference
+        run: |
+          corpus=crates/anabasis/tests/fixtures/tlc/checks.yaml
+          scripts/tlc-diff.sh --manifest "$corpus"
+          # A TLC that miscounts by one digit, and one that blames another invariant.
+          fake="$RUNNER_TEMP/fake-java"
+          printf '%s\n' '#!/usr/bin/env bash' 'set -o pipefail' 'java "$@" | sed -E "$PLANT"' > "$fake"
+          chmod +x "$fake"
+          for plant in 's/([0-9]+) distinct states found/1\1 distinct states found/' 's/Invariant [A-Za-z]+ is/Invariant Planted is/'; do
+            set +e
+            PLANT="$plant" JAVA="$fake" scripts/tlc-diff.sh --manifest "$corpus" --name 'wallet-*' > "$fake.out"
+            code=$?
+            set -e
+            cat "$fake.out"
+            [ "$code" = "1" ] || { echo "expected exit 1 for $plant, got $code" >&2; exit 1; }
+            grep -q "1 equal, 1 different, 0 without an answer" "$fake.out"
+          done
 
   integration:
     runs-on: ubuntu-latest
