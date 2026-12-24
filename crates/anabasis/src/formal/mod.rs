@@ -26,6 +26,7 @@ mod coverage;
 mod model;
 mod params;
 mod projection;
+mod risk;
 
 #[cfg(test)]
 mod tests;
@@ -48,7 +49,8 @@ pub use conformance::{
 };
 pub use coverage::{
     CoveredAction, ModelCoverageReport, SuiteFormalRun, UncoveredAction, WitnessBudget,
-    WitnessStatus, WitnessStep, compute_model_coverage, compute_model_coverage_on_model,
+    WitnessStatus, WitnessStep, compute_model_coverage, compute_model_coverage_and_risk,
+    compute_model_coverage_and_risk_on_model, compute_model_coverage_on_model, risk_of_report,
 };
 pub use model::{
     FormalLoadError, FormalLoadErrorKind, LoadedModel, ModelSummary, ResolvedFormalPaths,
@@ -58,6 +60,8 @@ pub use projection::{
     ObservedBurstAction, ProjectedObservation, ProjectionContext, project_observation,
     project_observation_with_defaults, serialize_trace_jsonl,
 };
+pub(crate) use risk::order as risk_order;
+pub use risk::{ActionRisk, GapKind, IgnoredInvariant, InvariantReads, ModelRisk, RiskBasis};
 
 // -----------------------------------------------------------------------------
 // Dedicated per-check arena worker thread

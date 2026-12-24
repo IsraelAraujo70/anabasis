@@ -1,0 +1,335 @@
+//! Which uncovered TLA+ actions matter most, told from the model alone.
+//!
+//! An action is as risky as the invariants that watch what it changes: the more of them read a
+//! variable the action changes, the more the model can say about what the action does wrong, and the
+//! less is known about it while no run observed it. Nothing here is kept by hand: the variables an
+//! action changes are seen while the witness search walks the model, and the variables an invariant
+//! reads come from the text of the invariant. An invariant that reads every variable of the model
+//! (a type check, say) says nothing about one action in particular, and is left out of the count.
+//!
+//! The ranking only orders and explains. It never changes what is covered.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use everystate::model::Model;
+use everystate::stepmemo::state_reads;
+use serde::{Deserialize, Serialize};
+
+use crate::redact;
+
+use super::coverage::{ModelCoverageReport, UncoveredAction, WitnessStatus};
+
+/// What to do about an uncovered action. The order is not the ranking.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GapKind {
+    /// The model reaches it and no spec does: write one that follows the shortest path.
+    WriteSpec,
+    /// Runs only inferred it: observe a value it changes.
+    ObserveValue,
+    /// Runs only simulated it: let the service do it.
+    ServiceDoesIt,
+    /// Not reached within the witness budget: raise it, or see whether the model can fire it.
+    RaiseBudget,
+    /// No state of the model fires it: fix or remove the action.
+    ReviewModel,
+}
+
+impl GapKind {
+    /// `0` can be covered now, `1` needs a bigger search first, `2` is a problem of the model.
+    /// An action of a later tier never ranks above one of an earlier tier.
+    pub fn tier(self) -> u8 {
+        match self {
+            Self::WriteSpec | Self::ObserveValue | Self::ServiceDoesIt => 0,
+            Self::RaiseBudget => 1,
+            Self::ReviewModel => 2,
+        }
+    }
+}
+
+/// What an invariant reads, as told from its text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InvariantReads {
+    pub name: String,
+    pub reads: Vec<String>,
+}
+
+/// An invariant that is not counted, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IgnoredInvariant {
+    pub name: String,
+    pub why: String,
+}
+
+/// Where the risk of a model's actions comes from, so a position is never a bare number.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RiskBasis {
+    /// Invariants that count, with the variables each reads.
+    pub invariants: Vec<InvariantReads>,
+    /// Invariants that do not count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<IgnoredInvariant>,
+}
+
+/// One uncovered action with its risk, the reason for its place and the next step to cover it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionRisk {
+    pub action: String,
+    pub kind: GapKind,
+    /// Number of counted invariants that read a variable the action changes.
+    pub score: usize,
+    /// Those invariants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarded_by: Vec<String>,
+    /// Variables the action was seen to change while the model was searched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
+    /// How many of those variables some counted invariant reads (breaks a tie in `score`).
+    pub watched_changes: usize,
+    /// Steps of the shortest path from `Init`, when the model reaches the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_steps: Option<usize>,
+    /// Why the action is where it is.
+    pub reason: String,
+    /// What to do to cover it.
+    pub next_step: String,
+}
+
+/// The risk of every uncovered action of one model, most important first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelRisk {
+    pub basis: RiskBasis,
+    pub actions: Vec<ActionRisk>,
+}
+
+impl ActionRisk {
+    pub fn redacted(&self, secrets: &[String]) -> Self {
+        let t = |s: &str| redact::text(s, secrets);
+        Self {
+            action: t(&self.action),
+            kind: self.kind,
+            score: self.score,
+            guarded_by: self.guarded_by.iter().map(|g| t(g)).collect(),
+            changes: self.changes.iter().map(|c| t(c)).collect(),
+            watched_changes: self.watched_changes,
+            witness_steps: self.witness_steps,
+            reason: t(&self.reason),
+            next_step: t(&self.next_step),
+        }
+    }
+}
+
+impl ModelRisk {
+    pub fn redacted(&self, secrets: &[String]) -> Self {
+        let t = |s: &str| redact::text(s, secrets);
+        Self {
+            basis: RiskBasis {
+                invariants: self
+                    .basis
+                    .invariants
+                    .iter()
+                    .map(|i| InvariantReads {
+                        name: t(&i.name),
+                        reads: i.reads.iter().map(|r| t(r)).collect(),
+                    })
+                    .collect(),
+                ignored: self
+                    .basis
+                    .ignored
+                    .iter()
+                    .map(|i| IgnoredInvariant {
+                        name: t(&i.name),
+                        why: t(&i.why),
+                    })
+                    .collect(),
+            },
+            actions: self.actions.iter().map(|a| a.redacted(secrets)).collect(),
+        }
+    }
+}
+
+/// Position of two actions: coverable before the rest, then more invariants watching what it
+/// changes, then more of the changed variables watched, then the shorter path, then by the name of the action.
+pub(crate) fn order(a: &ActionRisk, b: &ActionRisk) -> std::cmp::Ordering {
+    a.kind
+        .tier()
+        .cmp(&b.kind.tier())
+        .then(b.score.cmp(&a.score))
+        .then(b.watched_changes.cmp(&a.watched_changes))
+        .then(
+            a.witness_steps
+                .unwrap_or(usize::MAX)
+                .cmp(&b.witness_steps.unwrap_or(usize::MAX)),
+        )
+        .then(a.action.cmp(&b.action))
+}
+
+/// Reads the invariants of `model`, and ranks the uncovered actions of `report`.
+/// `touched`: for each uncovered action, the variables (indexes in `model.vars`) it changed in some
+/// step the search of the model took.
+pub(super) fn build_model_risk(
+    model: &Model,
+    report: &ModelCoverageReport,
+    touched: &BTreeMap<String, BTreeSet<usize>>,
+) -> ModelRisk {
+    let nvars = model.vars.len();
+    let var_names: Vec<String> = model.vars.iter().map(|v| v.name.to_string()).collect();
+
+    let mut basis = RiskBasis::default();
+    let mut counted: Vec<(String, BTreeSet<usize>)> = Vec::new();
+    for inv in &model.invariants {
+        match state_reads(model.ev, inv, nvars) {
+            None => basis.ignored.push(IgnoredInvariant {
+                name: inv.name.clone(),
+                why: "what it reads could not be told".to_string(),
+            }),
+            Some(reads) if nvars > 1 && reads.len() == nvars => {
+                basis.ignored.push(IgnoredInvariant {
+                    name: inv.name.clone(),
+                    why: "reads every variable, so it says nothing about one action".to_string(),
+                })
+            }
+            Some(reads) => {
+                basis.invariants.push(InvariantReads {
+                    name: inv.name.clone(),
+                    reads: reads.iter().map(|&i| var_names[i].clone()).collect(),
+                });
+                counted.push((inv.name.clone(), reads.into_iter().collect()));
+            }
+        }
+    }
+
+    let inferred: BTreeSet<&str> = report
+        .inferred_actions
+        .iter()
+        .map(|a| a.action.as_str())
+        .collect();
+    let simulated: BTreeSet<&str> = report
+        .simulated_actions
+        .iter()
+        .map(|a| a.action.as_str())
+        .collect();
+
+    let mut actions: Vec<ActionRisk> = report
+        .uncovered_actions
+        .iter()
+        .map(|gap| {
+            let changed = touched.get(&gap.action).cloned().unwrap_or_default();
+            action_risk(
+                gap, &inferred, &simulated, &changed, &counted, &var_names, report,
+            )
+        })
+        .collect();
+    actions.sort_by(order);
+    ModelRisk { basis, actions }
+}
+
+fn action_risk(
+    gap: &UncoveredAction,
+    inferred: &BTreeSet<&str>,
+    simulated: &BTreeSet<&str>,
+    changed: &BTreeSet<usize>,
+    counted: &[(String, BTreeSet<usize>)],
+    var_names: &[String],
+    report: &ModelCoverageReport,
+) -> ActionRisk {
+    let witness_steps = gap.witness.as_ref().map(|w| w.len().saturating_sub(1));
+    let kind = match gap.status {
+        WitnessStatus::Unreachable => GapKind::ReviewModel,
+        WitnessStatus::UnreachableWithinBudget => GapKind::RaiseBudget,
+        WitnessStatus::Found if inferred.contains(gap.action.as_str()) => GapKind::ObserveValue,
+        WitnessStatus::Found if simulated.contains(gap.action.as_str()) => GapKind::ServiceDoesIt,
+        WitnessStatus::Found => GapKind::WriteSpec,
+    };
+
+    let guarded_by: Vec<String> = counted
+        .iter()
+        .filter(|(_, reads)| !reads.is_disjoint(changed))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let changes: Vec<String> = changed.iter().map(|&i| var_names[i].clone()).collect();
+    let watched_vars = changed
+        .iter()
+        .filter(|i| counted.iter().any(|(_, reads)| reads.contains(i)))
+        .count();
+
+    let reason = match kind {
+        GapKind::ReviewModel => format!(
+            "no state of the model fires it ({} states explored), so there is nothing to cover until the model is fixed",
+            gap.states_explored
+        ),
+        GapKind::RaiseBudget => format!(
+            "not reached within the witness budget (max_states={}, max_depth={}): its risk cannot be told yet",
+            report.budget.max_states, report.budget.max_depth
+        ),
+        _ if changes.is_empty() => {
+            "changes no variable of the model in any step the search took, so there is nothing for an invariant to watch".to_string()
+        }
+        _ if guarded_by.is_empty() => format!(
+            "changes {}, and no invariant reads them: the model cannot say what it does wrong",
+            list(&changes)
+        ),
+        _ => format!(
+            "changes {}, read by {} of {} invariants: {}",
+            list(&changes),
+            guarded_by.len(),
+            counted.len(),
+            list(&guarded_by)
+        ),
+    };
+
+    let path = witness_steps.map_or_else(String::new, |n| {
+        gap.witness
+            .as_ref()
+            .map(|w| {
+                let names: Vec<&str> = w
+                    .iter()
+                    .map(|s| s.action.as_deref().unwrap_or("Init"))
+                    .collect();
+                format!("{} ({n} steps)", names.join(" -> "))
+            })
+            .unwrap_or_default()
+    });
+    let next_step = match kind {
+        GapKind::WriteSpec => format!(
+            "write a spec that follows the shortest path {path}; `anabasis synthesize --mode suite-uncovered` drafts one from an action map"
+        ),
+        GapKind::ObserveValue => {
+            if changes.is_empty() {
+                format!(
+                    "runs only inferred it: make the service do it in a step the spec observes (shortest path {path})"
+                )
+            } else {
+                format!(
+                    "runs only inferred it: observe a value that shows {} changed (a read after the step, or the answer that says it happened)",
+                    list(&changes)
+                )
+            }
+        }
+        GapKind::ServiceDoesIt => format!(
+            "only the test does it, in place of something outside the service: drive it through the service so the service does it (shortest path {path})"
+        ),
+        GapKind::RaiseBudget => {
+            "raise the witness budget (`max_states`, `max_depth`) or check whether the model can fire it".to_string()
+        }
+        GapKind::ReviewModel => {
+            "review the model: fix the guard that keeps it from firing, or remove the action".to_string()
+        }
+    };
+
+    ActionRisk {
+        action: gap.action.clone(),
+        kind,
+        score: guarded_by.len(),
+        guarded_by,
+        changes,
+        witness_steps,
+        reason,
+        next_step,
+        watched_changes: watched_vars,
+    }
+}
+
+fn list(items: &[String]) -> String {
+    items.join(", ")
+}

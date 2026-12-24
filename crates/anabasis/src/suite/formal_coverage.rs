@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::formal::{self, ModelCoverageReport, SuiteFormalRun, WitnessBudget};
+use crate::formal::{
+    self, ActionRisk, ModelCoverageReport, ModelRisk, SuiteFormalRun, WitnessBudget, risk_order,
+};
 use crate::lifecycle::Workbench;
 use crate::redact;
 use crate::spec::FormalSpec;
@@ -23,6 +25,50 @@ pub struct FormalModelCoverage {
     /// Redacted [`ModelCoverageReport`] returned by [`formal::compute_model_coverage`].
     #[serde(flatten)]
     pub report: ModelCoverageReport,
+    /// Which uncovered actions matter most, and why (absent in reports written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<ModelRisk>,
+}
+
+/// One uncovered action in the order of [`SuiteOutput::uncovered_by_risk`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RankedGap {
+    /// Position in the list, from 1.
+    pub rank: usize,
+    /// Logical TLA+ spec reference of the model the action is in.
+    pub spec: String,
+    #[serde(flatten)]
+    pub risk: ActionRisk,
+}
+
+impl RankedGap {
+    pub fn redacted(&self) -> Self {
+        Self {
+            rank: self.rank,
+            spec: redact::text(&self.spec, &[]),
+            risk: self.risk.redacted(&[]),
+        }
+    }
+}
+
+/// Every uncovered action of every model, most important first: what can be covered now before
+/// what needs a bigger search before what the model cannot fire, then by [`ActionRisk::score`].
+/// A tie is broken by the shorter path, then by the name of the action and of the model.
+pub(super) fn rank_uncovered(coverage: &[FormalModelCoverage]) -> Vec<RankedGap> {
+    let mut all: Vec<(&str, &ActionRisk)> = coverage
+        .iter()
+        .filter_map(|c| c.risk.as_ref().map(|r| (c.spec.as_str(), r)))
+        .flat_map(|(spec, r)| r.actions.iter().map(move |a| (spec, a)))
+        .collect();
+    all.sort_by(|(sa, a), (sb, b)| risk_order(a, b).then_with(|| sa.cmp(sb)));
+    all.into_iter()
+        .enumerate()
+        .map(|(i, (spec, risk))| RankedGap {
+            rank: i + 1,
+            spec: spec.to_string(),
+            risk: risk.clone(),
+        })
+        .collect()
 }
 
 impl FormalModelCoverage {
@@ -30,6 +76,7 @@ impl FormalModelCoverage {
         Self {
             spec: redact::text(&self.spec, &[]),
             report: self.report.redacted(&[]),
+            risk: self.risk.as_ref().map(|r| r.redacted(&[])),
         }
     }
 }
@@ -167,18 +214,19 @@ pub(super) fn compute_suite_formal_coverage(
             respect_constraints: group.representative.constraints.unwrap_or(true),
             ..WitnessBudget::default()
         };
-        match formal::compute_model_coverage(
+        match formal::compute_model_coverage_and_risk(
             &group.representative,
             &workbench.config.formal,
             &search_roots,
             &group.runs,
             budget,
         ) {
-            Ok(report) => {
+            Ok((report, risk)) => {
                 coverage.push(
                     FormalModelCoverage {
                         spec: group.spec_label,
                         report,
+                        risk: Some(risk),
                     }
                     .redacted(),
                 );

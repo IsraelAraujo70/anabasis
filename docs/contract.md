@@ -1382,7 +1382,7 @@ Projection rules:
 | `pair` | Formal conformance participates in every run's `Pass`/`Fail`/`Inconclusive` verdict. A bug that breaks a TLA+ transition or invariant fails on `before` and passes on `after` → `Valid` (exit `0`). |
 | `mutant` | **A mutant is killed (`Fail`) if it breaks EITHER a concrete step assertion OR formal conformance (`mismatch` / `invariant`).** Formal `limit`/`error`/`trace-error` yields `Inconclusive`, never `Kills`. |
 | `mutant` with a folder | Evaluates every patch (2× clean + 2× mutated per patch), separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`, `Flaky`, `Inconclusive`, `NotRun`) to compute `combined_score_pct`, `concrete_score_pct`, and `formal_score_pct`, enforcing optional `--min-score` / `--min-formal-score` gates. |
-| `run <DIR>` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only what the service was seen to do in conforming runs is covered (see below). `inferred_actions` and `simulated_actions` are listed apart, and stay in `uncovered_actions` with their witness. |
+| `run <DIR>` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only what the service was seen to do in conforming runs is covered (see below). `inferred_actions` and `simulated_actions` are listed apart, and stay in `uncovered_actions` with their witness. `uncovered_by_risk` orders every uncovered action, with the reason and the next step of each (see below). |
 | `explore` | Uses `everystate` to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API (strict formal conformance always active), automatically delta-debug shrinking any `FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure into minimal `repro-<n>.yaml` + dual-track `repro-<n>-replay.{html,md}`. `gaps` in `explore.json` says why each uncovered action is uncovered. |
 | `pr-proof` | Aggregates formal action coverage from `suite.json` (covered actions only, `inferred_actions` and `simulated_actions` apart, with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into `pr-proof.json` + `pr-proof.md`, with the SHA-256 of each file and a secret audit. |
 | `replay` | Renders **two synchronized tracks** in `replay.html` and `replay.md`: (1) concrete execution steps (`steps.jsonl`) and (2) formal conformance trace (`formal.json`, showing matched observations, inferred hidden/stuttering steps, and full mismatch/invariant diagnostics `before`/`nearest`/`enabled`/`hints`). |
@@ -1400,6 +1400,48 @@ service do it. That depends on the step that observes it:
 Inferred and simulated actions stay in the total and in `uncovered_actions`, so
 they lower the percentage, and `--no-formal-regression` does not count them. An
 action that one run covers is covered, whatever the others did.
+
+**Uncovered actions by risk.** `suite.json` has `uncovered_by_risk`, every
+uncovered action of every model in the order to cover them, and each
+`formal_coverage` entry has `risk` with the same actions of its model and the
+`basis` of the numbers. `suite.md` opens the coverage with the first 15 that can
+be covered now. It only orders and explains: coverage, verdicts, exit codes and
+`--no-formal-regression` are the same without it, and a `suite.json` written
+before it reads as before.
+
+An action is as risky as the invariants that watch what it changes. Nothing is
+declared by hand:
+
+- *changes*: the variables whose value the action changes in the steps it takes
+  from the state of the witness search where it first fires (a variable it only
+  keeps with `UNCHANGED` is not one). Only the model decides it, never what else
+  is covered;
+- *guarded_by*: the invariants of the model that read one of those variables,
+  told from the text of the invariant. An invariant that reads every variable of
+  the model (a type check, say) says nothing about one action and is left out;
+  `basis.ignored` lists it, and any invariant whose reads could not be told;
+- *score*: how many invariants are in `guarded_by`. `watched_changes` (how many
+  of the changed variables some invariant reads) breaks a tie.
+
+Each entry has a `kind`, which is also its next step (`next_step`), and `reason`
+says why it is there:
+
+| `kind` | When | Next step |
+| --- | --- | --- |
+| `write_spec` | the model reaches it and no run did | follow the shortest path of the witness |
+| `observe_value` | runs only inferred it | observe a value it changes |
+| `service_does_it` | runs only simulated it | make the service do it, not the test |
+| `raise_budget` | not reached within the witness budget | raise `max_states`/`max_depth`, or see if the model can fire it |
+| `review_model` | no state of the model fires it | fix or remove the action |
+
+The order is: the first three kinds before `raise_budget` before `review_model`
+(what cannot be covered yet never ranks above what can), then a higher `score`,
+more `watched_changes`, the shorter witness, the name of the action and of the
+model. An action the model never fires has no `changes` and no score. With no
+invariant that reads anything, every score is `0` and the order is the shortest
+witness. The score is a count over one model, so it is not comparable between a
+model with many invariants and one with few; it ranks what to cover first, not
+how safe a model is.
 
 ### 5.4 Action Maps
 

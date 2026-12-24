@@ -4,7 +4,7 @@ use everystate::conform::REST_KEY;
 use serde_json::Value;
 
 use super::*;
-use crate::spec::{FormalMode, ObserveDefaults, ObserveSpec};
+use crate::spec::{FormalMode, FormalSpec, ObserveDefaults, ObserveSpec};
 use serde_json::json;
 
 #[test]
@@ -271,4 +271,52 @@ state:
         projected.state["status"],
         json!({ "t1": "APPROVED", "...": 0 })
     );
+}
+
+#[test]
+fn the_risk_of_an_action_does_not_depend_on_what_else_is_uncovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = "---- MODULE Risk ----\nEXTENDS Integers\nVARIABLES a, b\nvars == <<a, b>>\n\
+        Init == a = 0 /\\ b = 0\n\
+        Up == a < 2 /\\ a' = a + 1 /\\ UNCHANGED b\n\
+        Mark == b' = 1 /\\ UNCHANGED a\n\
+        Both == a = 2 /\\ a' = 0 /\\ b' = 1 - b\n\
+        Next == Up \\/ Mark \\/ Both\n\
+        Spec == Init /\\ [][Next]_vars\n\
+        Small == a >= 0\n====\n";
+    std::fs::write(dir.path().join("Risk.tla"), module).unwrap();
+    std::fs::write(
+        dir.path().join("Risk.cfg"),
+        "SPECIFICATION Spec\nINVARIANTS Small\n",
+    )
+    .unwrap();
+    let formal: FormalSpec =
+        serde_yaml::from_str("spec: Risk.tla\nhidden: 0\n").expect("formal spec");
+    let roots = vec![dir.path().to_path_buf()];
+    let risk_with = |covered: &'static [&'static str]| {
+        let (formal, roots) = (formal.clone(), roots.clone());
+        run_in_everystate_thread(move || {
+            let loaded = load_model(&formal, &Default::default(), &roots)?;
+            let mut report =
+                compute_model_coverage_on_model(&loaded, &[], WitnessBudget::default()).unwrap();
+            report
+                .uncovered_actions
+                .retain(|u| !covered.contains(&u.action.as_str()));
+            Ok(risk_of_report(&loaded, &report).unwrap())
+        })
+        .unwrap()
+    };
+    let all = risk_with(&[]);
+    let some = risk_with(&["Up", "Mark"]);
+    let both = |r: &ModelRisk| {
+        r.actions
+            .iter()
+            .find(|a| a.action == "Both")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(both(&all), both(&some));
+    assert_eq!(both(&all).changes, ["a", "b"]);
+    assert_eq!(both(&all).guarded_by, ["Small"]);
+    assert_eq!(some.actions.len(), 1);
 }

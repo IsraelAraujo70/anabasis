@@ -17,7 +17,7 @@ use crate::formal::{FormalReport, FormalStatus, WitnessStatus};
 use crate::redact;
 use crate::runner::{FORGED_IP_NOTICE, FormalSummary};
 
-use super::formal_coverage::FormalModelCoverage;
+use super::formal_coverage::{FormalModelCoverage, RankedGap, rank_uncovered};
 use super::replays::{FailedStep, ensure_destination_not_symlink};
 use super::scheduler::SuiteStatus;
 
@@ -150,12 +150,64 @@ pub struct SuiteOutput {
     /// Aggregated TLA+ action coverage and minimal uncovered-action witnesses per model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formal_coverage: Vec<FormalModelCoverage>,
+    /// Every uncovered action of every model, most important first (coverable ones, then those that
+    /// need a bigger search, then those the model cannot fire). Each says why it is where it is and
+    /// what to do next. Only orders: coverage and verdicts are the same without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_by_risk: Vec<RankedGap>,
     /// Non-fatal warnings if a referenced TLA+ model could not be loaded for coverage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formal_coverage_warnings: Vec<String>,
 }
 
+/// How many uncovered actions `suite.md` lists by risk before pointing at `suite.json`.
+const RISK_ROWS_IN_MARKDOWN: usize = 15;
+
 impl SuiteOutput {
+    /// The uncovered actions that matter most, with why and what to do next.
+    fn render_risk_section(&self, md: &mut String) {
+        if self.uncovered_by_risk.is_empty() {
+            return;
+        }
+        let tier = |t: u8| {
+            self.uncovered_by_risk
+                .iter()
+                .filter(|g| g.risk.kind.tier() == t)
+                .count()
+        };
+        md.push_str("\n### Uncovered actions by risk\n\n");
+        md.push_str(
+            "The risk of an action is the number of invariants of its model that read a variable the action changes (invariants that read every variable are left out). It only orders the list: coverage and verdicts do not depend on it.\n\n",
+        );
+        md.push_str("| # | Model | Action | Invariants | Why here | Next step |\n");
+        md.push_str("| ---: | --- | --- | ---: | --- | --- |\n");
+        let shown: Vec<&RankedGap> = self
+            .uncovered_by_risk
+            .iter()
+            .filter(|g| g.risk.kind.tier() == 0)
+            .take(RISK_ROWS_IN_MARKDOWN)
+            .collect();
+        for g in &shown {
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                g.rank,
+                md_inline_code(&g.spec, 60),
+                md_inline_code(&g.risk.action, 60),
+                g.risk.score,
+                md_prose(&g.risk.reason, 240),
+                md_prose(&g.risk.next_step, 240),
+            ));
+        }
+        let coverable = tier(0);
+        md.push_str(&format!(
+            "\n{} can be covered now ({} listed above), {} need a bigger witness search first, {} cannot be fired by the model. All of them, in this order, are in `uncovered_by_risk` of `suite.json`.\n",
+            coverable,
+            shown.len(),
+            tier(1),
+            tier(2),
+        ));
+    }
+
     /// Exit code per Contract Section 6.3:
     /// - `0`: all specs `Pass`
     /// - `1`: any `Fail` or `Flaky`
@@ -198,6 +250,11 @@ impl SuiteOutput {
                 .formal_coverage
                 .iter()
                 .map(FormalModelCoverage::redacted)
+                .collect(),
+            uncovered_by_risk: self
+                .uncovered_by_risk
+                .iter()
+                .map(RankedGap::redacted)
                 .collect(),
             formal_coverage_warnings: self
                 .formal_coverage_warnings
@@ -393,6 +450,7 @@ impl SuiteOutput {
         // Formal TLA+ coverage and minimal witnesses
         if !self.formal_coverage.is_empty() || !self.formal_coverage_warnings.is_empty() {
             md.push_str("\n## Formal TLA+ Coverage\n");
+            self.render_risk_section(&mut md);
             for cov in &self.formal_coverage {
                 let rep = &cov.report;
                 md.push_str(&format!(
@@ -448,7 +506,15 @@ impl SuiteOutput {
                         "| Uncovered Action | Status | Minimal Witness (`Init -> ...`) |\n",
                     );
                     md.push_str("| --- | --- | --- |\n");
-                    for gap in &rep.uncovered_actions {
+                    let position = |action: &str| {
+                        cov.risk
+                            .as_ref()
+                            .and_then(|r| r.actions.iter().position(|a| a.action == action))
+                            .unwrap_or(usize::MAX)
+                    };
+                    let mut gaps: Vec<_> = rep.uncovered_actions.iter().collect();
+                    gaps.sort_by_key(|g| position(&g.action));
+                    for gap in gaps {
                         let status_str = match gap.status {
                             WitnessStatus::Found => "witness found",
                             WitnessStatus::Unreachable => "unreachable",
@@ -542,6 +608,7 @@ pub fn build_suite_output(
         skipped_subdirs,
         forged_ip_specs,
         items,
+        uncovered_by_risk: rank_uncovered(&formal_coverage),
         formal_coverage,
         formal_coverage_warnings,
     }
