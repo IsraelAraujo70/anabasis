@@ -1,18 +1,20 @@
-//! Reusable environment for `anabasis run <DIR>` when `lifecycle.reuse_environment` is on.
+//! Reusable environment when `lifecycle.reuse_environment` is on.
 //!
-//! A suite worker keeps the services started for one spec (and the per-run containers) alive
-//! for the next spec that asks for *exactly* the same environment. Everything that carries
-//! state anabasis can reset still goes back to clean between specs: the database is re-cloned
-//! from its template, Redis is flushed, service logs are truncated, `lifecycle.reset` runs, and
-//! fake providers are stopped and started again. What it cannot reset is memory inside the
-//! services, which is why reuse is opt-in.
+//! A suite worker, a search of `interleave` or an `explore` keeps the services started for one
+//! run alive for the next run that asks for *exactly* the same environment. Everything that
+//! carries state anabasis can reset still goes back to clean between runs: the database is
+//! re-cloned from its template, Redis is flushed, service logs are truncated,
+//! `lifecycle.reset_reused` (or `reset`) runs, and fake providers are stopped and started again.
+//! What it cannot reset is memory inside the services, which is why reuse is opt-in.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde_json::json;
 
 use crate::containers::RunningContainers;
-use crate::interleave;
+use crate::interleave::{self, PgProxy};
 use crate::runner;
 use crate::spec::ReproductionSpec;
 
@@ -25,6 +27,8 @@ pub(super) struct WarmParts {
     pub(super) up_guard: Option<Level2ServicesGuard>,
     pub(super) managed_children: Vec<SlotManagedChild>,
     pub(super) containers: RunningContainers,
+    /// The proxy the services were started with. It goes last: they talk to it until they stop.
+    pub(super) pg_proxy: Option<Arc<PgProxy>>,
 }
 
 impl WarmParts {
@@ -33,13 +37,14 @@ impl WarmParts {
             up_guard: None,
             managed_children: Vec::new(),
             containers: RunningContainers::empty(),
+            pg_proxy: None,
         }
     }
 }
 
 impl Drop for WarmParts {
     fn drop(&mut self) {
-        // Field drops that follow: `up_guard` (runs `lifecycle.down`), then `containers`.
+        // Field drops that follow: `up_guard` (runs `lifecycle.down`), `containers`, `pg_proxy`.
         stop_managed_children(&mut self.managed_children);
     }
 }
@@ -49,7 +54,7 @@ struct WarmSlot {
     parts: WarmParts,
 }
 
-/// Holder for one suite worker's reusable environment. Not shared across threads.
+/// Holder for the reusable environment of one suite worker, search or `explore`. Not shared across threads.
 #[derive(Default)]
 pub struct WarmEnvironment {
     slot: RefCell<Option<WarmSlot>>,
@@ -68,7 +73,7 @@ impl WarmEnvironment {
         Self::default()
     }
 
-    /// `true` while a started environment is being kept for the next spec.
+    /// `true` while a started environment is being kept for the next run.
     pub fn is_warm(&self) -> bool {
         self.slot.borrow().is_some()
     }
@@ -119,9 +124,11 @@ pub(super) fn environment_key_for(
     sha: &str,
     required_services: &[String],
 ) -> String {
+    // The order a spec lists its services in says nothing.
+    let services: BTreeSet<&String> = required_services.iter().collect();
     json!({
         "sha": sha,
-        "services": required_services,
+        "services": services,
         "flags": spec.requires.flags,
         "env": spec.requires.env,
         "providers": spec.requires.providers,

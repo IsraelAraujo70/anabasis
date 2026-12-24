@@ -317,6 +317,7 @@ Each hook accepts either a shell command string or `{ command: String, cwd?: Str
 - `up`: Starts the requested services (`{{services}}` space-separated, `{{env_file}}` path to generated shell/dotenv file with validated `requires.env` + fake provider URLs).
 - `down`: Stops running services for the slot.
 - `reset`: Resets ephemeral infra between runs (e.g. recreate Kafka/Zookeeper containers, wipe service logs).
+- `reset_reused`: Runs instead of `reset` when the services were kept from the run before (`reuse_environment`). It has to empty what the services are still connected to and leave it running, because `up` does not run after it. See [6.5](#65-cause-timing-and-environment-reuse).
 - `teardown`: Tears down all slot infra and volumes (invoked by `anabasis down` or when rebuilding a stale template).
 
 Two settings next to the hooks:
@@ -571,7 +572,7 @@ steps:                             # non-empty; at least one proof step (or stri
   - `ttl_s`: `Option<u64>` (must be `>= 1` if present)
 - `fixtures`: `Vec<SqlFixture>` (`{ name, sql }`): each runs in its own
   transaction under the unprivileged database role after Redis seeding.
-- `fresh_environment`: `bool` (default `false`): with `lifecycle.reuse_environment` on, this spec never runs on a reused environment and nothing reuses its environment afterwards. A spec with `interleave` always behaves so. It changes nothing when reuse is off.
+- `fresh_environment`: `bool` (default `false`): with `lifecycle.reuse_environment` on, this spec never runs on a reused environment and nothing reuses its environment afterwards. So does each schedule of an `interleave`. It changes nothing when reuse is off.
 - `forge_origin_ip`: `bool` (default `false`):
   - When `true`, allows `x-forwarded-for` (up to 5 comma-separated literal IPs)
     and `x-real-ip` (1 literal IP) in HTTP step headers, restricted strictly to
@@ -767,7 +768,7 @@ delays messages, so every order it makes is one the service can meet by itself.
 
 | Field | Type | Description |
 |---|---|---|
-| `schedules` | `1..=500` | How many schedules to try. Each one is a whole clean run (reset, database clone, service start), and the search stops at the first one that fails. |
+| `schedules` | `1..=500` | How many schedules to try. Each one is a whole clean run (reset, database clone, service start), and the search stops at the first one that fails. With `lifecycle.reuse_environment` they can share the services (see *Reuse* below). |
 | `seed` | `u64` (default `0`) | Shuffles the schedules that have the same number of switches. `0` tries the earliest switch first. |
 | `order` | `Vec<usize>` | The requests, numbered from 1 as in `requests`, in the order in which their commands go. |
 
@@ -926,10 +927,29 @@ and the second try checks the same schedule. `phases` adds up every schedule.
 **In a suite.** The second attempt of a spec runs the same search, with the same
 schedules in the same order, so a race fails both and is `Fail`, not `Flaky`. An
 attempt that was not controlled (cause `spec` or `environment`) followed by `Pass`
-is `Pass` with a warning, as in Section 6.2. A spec with `interleave` never runs
-on a reused environment, and nothing reuses its environment afterwards
-(`lifecycle.reuse_environment`): its services were started with the address of a
-proxy that ends with the run. It behaves as with `requires.fresh_environment`.
+is `Pass` with a warning, as in Section 6.2.
+
+**Reuse.** With `lifecycle.reuse_environment` the schedules of one search share
+their services, and the proxy these were started with, instead of starting them
+once per schedule. Everything else goes back to clean before each one, as in
+Section 6.5. A single run (`order`) and the first schedule always start their own
+environment, and never one that another spec left.
+
+The switches are planned from the commands the first schedule sent, so a service
+that keeps something in memory (a cache it fills once) would not be stopped where
+the plan says. To rule that out, the first schedule is repeated on the kept
+services. Only when every request sends the same commands in the same order are
+they used for the rest. Otherwise every schedule starts its own environment, and
+the result has a `warning` that says so. This repeat is not counted in
+`schedules`. What it cannot see is memory that sends no command to the database.
+
+A schedule that does not pass on kept services is repeated at once on new ones,
+and that repeat is the result, with its `order`. When the repeat passes and the
+first one had blamed the product, the result is `Inconclusive` (exit `2`) with
+cause `product`, never `Pass` and never `Fail`: either the bug is intermittent, or
+the service remembered something. The search goes on, in case another schedule
+fails for good. A second attempt in a suite starts new services for every
+schedule.
 
 **Limits.** Only Postgres commands are ordered: what a request does in Redis, in
 a queue or in memory runs when it runs. A lease or lock that expires in less than
@@ -1608,8 +1628,9 @@ the command to run instead, with the arguments they were given.
   Writes `suite.json`, `suite.md`, and copies replays of non-passing specs into
   `<out>/replays/<id>.{html,md}`. Every non-passing item carries a `cause` and
   every item its time per phase (see [6.5](#65-cause-timing-and-environment-reuse)).
-  With `lifecycle.reuse_environment` specs that need the same environment run
-  back to back on one started environment; the report keeps file order.
+  With `lifecycle.reuse_environment` a worker goes on with the specs that need the
+  environment it has, and takes one another worker is on only when nothing else is
+  left; the report keeps file order.
 - `replay`: Regenerates `replay.html` and `replay.md` from `replay.json`,
   `steps.jsonl`, and optional `formal.json` in `<EVIDENCE_DIR>` without running
   services (no `anabasis.yaml` required). Rejects path traversal / symlinks
@@ -1757,12 +1778,35 @@ even when the checker had printed one.
 
 **Timing.** `suite.json` has `phases` per item (summed over its attempts) and `phase_totals`, in milliseconds: `teardown_ms` (`down` and stopping services/providers), `database_ms` (template check/clone, Redis flush), `startup_ms` (containers, `build`, `reset`, fake providers, `up`, health verification), `steps_ms`, `probes_ms` (formal observation probes), `formal_ms` (the conformance check). `run` prints the same `phases`. Specs may run in parallel, so totals can exceed `duration_ms`.
 
-**Environment reuse (`lifecycle.reuse_environment: true`, Level 2, `run <DIR>` only).** A worker keeps the services started for one spec, and the per-run containers, for the next spec that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). Between specs it still: truncates service logs, runs `lifecycle.reset`, recreates the database from its template, flushes Redis, and stops and starts fake providers again. It does **not** reset memory or caches inside the services, and a pool that does not reconnect after its database is recreated will fail the next spec, which is why reuse is off by default.
+**Environment reuse (`lifecycle.reuse_environment: true`, Level 2, off by default).** The services started for one run are kept for the next run that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). It applies between:
+
+- the specs of a folder (`run <DIR>`), for each worker;
+- the schedules of one `interleave`, with the conditions of [4.7](#47-interleave-the-order-of-concurrent-requests-in-postgres), also in `run <SPEC>`;
+- the runs of one `explore`, shrinking included.
+
+Between runs it still: runs `lifecycle.reset_reused` (or `reset`), recreates the database from its template, flushes Redis, truncates service logs, and stops and starts fake providers again. It does **not** reset memory or caches inside the services, and a pool that does not reconnect after its database is recreated will fail the next run, which is why reuse is off by default. A bug that only a process that has just started has (a cache filled by the first request) is looked for once per start, not once per run.
+
+**What `reset` removes does not come back.** Before a new environment, `reset` can throw a broker away because `up` starts another one. With kept services `up` does not run, so the same `reset` leaves them with no broker. They stay healthy, their consumers get nothing, and every spec that waits for a message times out. `reset_reused` is the hook for that case: it empties the broker and leaves it running.
+
+```yaml
+lifecycle:
+  up: ./up.sh                                    # starts the broker and the services
+  reset: docker compose rm -sfv kafka            # before `up`
+  reset_reused: node empty-topics.mjs            # instead of `reset`, with kept services
+  reuse_environment: true
+```
+
+- When there is no `reset_reused`, `reset` runs before every run, also with kept services.
+- With `database.template`, the database is dropped before `reset_reused` and made again after it. While the hook runs, the services can neither publish what the last run left in an outbox nor write to the database of the next run. A hook for a queue should wait until the consumers finished what they already took, and then delete the messages.
+- When `reset_reused` fails or times out, the kept environment is thrown away, a new one is started, and the run has a `warning`. So a hook that cannot tell that everything is empty should fail.
+
+**Verdicts.**
 
 - Reuse is checked with the services' healthchecks first; a service that died is replaced, never reused.
-- A spec that does not pass on a reused environment is repeated once, as its second attempt, on a brand-new one (the same single retry every failing spec gets, so no third execution), and the two attempts are classified as in [6.2](#62-subcommands): `Fail`/`Inconclusive` with cause `product` followed by `Pass` is `Flaky` (exit `1`, the failing attempt's evidence and cause cited), never `Pass`. The summary names both explanations, intermittent product behavior or state another spec left inside the service, and the remedy for the second: `requires.fresh_environment: true`. `Fail` on both is `Fail`. A reused attempt that was inconclusive for `environment`, `spec`, or `limit` reasons followed by `Pass` stays `Pass` with a warning. `attempts` is `2` and both attempts' evidence is kept. Reuse on or off never changes the status or exit code of an intermittent bug.
-- A passing run keeps its environment for the next spec; any other run tears it down. So does a run that leaves state anabasis cannot put back: a spec with a `clock` step, a chaos provider in play, or per-run containers/compose (suite-scoped containers are kept and their `setup` hooks re-run on every spec).
-- `pair` and `mutant` never reuse (neither across their sides nor between runs), and `run <SPEC>` always starts from scratch.
+- A spec of a folder that does not pass on a reused environment is repeated once, as its second attempt, on a brand-new one (the same single retry every failing spec gets, so no third execution), and the two attempts are classified as in [6.2](#62-subcommands): `Fail`/`Inconclusive` with cause `product` followed by `Pass` is `Flaky` (exit `1`, the failing attempt's evidence and cause cited), never `Pass`. The summary names both explanations, intermittent product behavior or state another spec left inside the service, and the remedy for the second: `requires.fresh_environment: true`. `Fail` on both is `Fail`. A reused attempt that was inconclusive for `environment`, `spec`, or `limit` reasons followed by `Pass` stays `Pass` with a warning. `attempts` is `2` and both attempts' evidence is kept. Reuse on or off never changes the status or exit code of an intermittent bug.
+- In `explore`, and for each schedule of an `interleave`, the repeat on a brand-new environment is part of the same run, and decides it. A failure of the product that the repeat does not show is `Inconclusive` with cause `product`. The evidence of the reused run is in a folder `reused`, inside the evidence of the run, or in a folder of its own when a file is run without `--out`.
+- A passing run keeps its environment for the next one; any other run tears it down. So does a run that leaves state anabasis cannot put back: a spec with a `clock` step, a chaos provider in play, or per-run containers/compose (suite-scoped containers are kept and their `setup` hooks re-run on every spec).
+- `pair` and `mutant` never reuse, neither across their sides nor between runs, nor between schedules. `run <SPEC>` always starts from scratch.
 
 ## 7. Evidence, Redaction & Replay Guarantees
 

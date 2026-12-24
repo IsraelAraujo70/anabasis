@@ -14,15 +14,24 @@ services:
 slots:
   default: 1
   max: 1
+  ports:
+    queue: 18111
   port_offset: { base: 20, step: 10 }
   env:
     API_PORT: "{{services.api.port}}"
     API_PID_FILE: "{{workdir}}/slots/slot-{{slot}}-api.pid"
     API_LOG_FILE: "{{workdir}}/slots/slot-{{slot}}-api.log"
+    QUEUE_PORT: "{{ports.queue}}"
+    QUEUE_PID_FILE: "{{workdir}}/slots/slot-{{slot}}-queue.pid"
 
 lifecycle:
   up: 'node "{{worktree}}/hooks/up.mjs"'
   down: 'node "{{worktree}}/hooks/down.mjs"'
+  # The broker goes back to clean in two ways. Before `up`, which starts a new one, it is thrown
+  # away. When the service is kept `up` does not run, so the broker is emptied and stays up:
+  # with `reset` alone, the kept service would have no broker, and no message would ever arrive.
+  reset: 'node "{{worktree}}/hooks/queue.mjs" remove'
+  reset_reused: 'node "{{worktree}}/hooks/queue.mjs" purge'
   # Keep the service up between specs that ask for the same environment. Database, Redis,
   # service logs, and fake providers still go back to clean between specs; memory inside the
   # service does not, so this is opt-in. A spec can opt out with `requires.fresh_environment`.

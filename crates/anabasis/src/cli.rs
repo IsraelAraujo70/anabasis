@@ -245,7 +245,7 @@ pub enum Command {
         #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_SHRINK_BUDGET)]
         shrink_budget: usize,
         /// Control the order of each concurrent burst in Postgres, trying N schedules per run
-        /// (each one in a clean environment). 0 leaves the order to chance.
+        /// (each one from a clean state). 0 leaves the order to chance.
         #[arg(long, value_name = "N", default_value_t = 0)]
         interleave: usize,
         /// Output directory for explore.json, explore.md, repro-<n>.yaml, and dual-track replays.
@@ -478,6 +478,7 @@ pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<
             out_dir: req.out,
             spec_dir: Some(spec_parent_dir(req.target)),
             skip_formal: req.no_formal,
+            reuse_between_schedules: true,
             ..RunOnceOptions::default()
         },
     )?;

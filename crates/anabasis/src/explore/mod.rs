@@ -31,7 +31,7 @@ use crate::containers::{self, RunningContainers};
 use crate::formal::FormalStatus;
 use crate::interleave;
 use crate::lifecycle::{
-    RunOnceOptions, SlotContext, SlotReservation, Workbench, attach_run_replay,
+    RunOnceOptions, SlotContext, SlotReservation, WarmEnvironment, Workbench, attach_run_replay,
 };
 use crate::runner::{Outcome, RunResult};
 use crate::spec::ReproductionSpec;
@@ -101,12 +101,14 @@ pub(super) struct InterleaveSearch {
     seed: u64,
 }
 
-/// RAII session state holding optional `scope: suite` containers and Level 2
-/// slot reservation across exploration iterations and shrinking runs.
+/// RAII session state holding the reusable environment, optional `scope: suite` containers and
+/// Level 2 slot reservation across exploration iterations and shrinking runs.
 ///
-/// Field declaration order guarantees `suite_containers` drops (removing Docker
-/// containers) BEFORE `reservation` drops (releasing the slot lock).
+/// Field declaration order guarantees that `warm` drops first (stopping the services), then
+/// `suite_containers` (removing Docker containers), and `reservation` (releasing the slot lock)
+/// last.
 pub(super) struct ExploreSession {
+    warm: Option<WarmEnvironment>,
     suite_containers: Option<RunningContainers>,
     reservation: Option<Arc<SlotReservation>>,
     startup_err: Option<String>,
@@ -177,6 +179,9 @@ impl ExploreSession {
         }
 
         Self {
+            warm: workbench
+                .reuse_environment_enabled()
+                .then(WarmEnvironment::new),
             suite_containers,
             reservation,
             startup_err,
@@ -208,6 +213,8 @@ pub(super) fn execute_candidate(
             spec_dir: Some(spec_dir),
             skip_formal: false,
             generate_replay: false,
+            warm: session.warm.as_ref(),
+            confirm_reused: true,
             ..RunOnceOptions::default()
         },
     )

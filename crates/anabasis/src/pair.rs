@@ -314,6 +314,8 @@ pub(crate) fn execute_side_run(
             // Both sides of a pair always start from scratch: state must never leak across them.
             warm: None,
             fresh_environment: false,
+            confirm_reused: false,
+            reuse_between_schedules: false,
         },
     ) {
         Ok(res) => res,

@@ -18,6 +18,11 @@ sed -i 's/reuse_environment: true/reuse_environment: false/' anabasis.yaml
 anabasis run specs --out .anabasis/suite-cold         # five starts, five times the startup
 ```
 
+`up` also starts a tiny message broker (`service/queue.mjs`), to show the two hooks that put one back
+to clean. `reset` throws it away, right before `up` starts another. A kept service is still connected
+to it and `up` does not run, so `reset_reused` empties it instead. With `reset` alone the service
+would stay healthy with no broker, and `GET /push/<message>` would never be consumed.
+
 Measured on one machine (debug build, 3 s boot):
 
 | | wall time | `startup_ms` | `teardown_ms` | `steps_ms` | service starts |
