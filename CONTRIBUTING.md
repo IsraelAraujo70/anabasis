@@ -83,6 +83,12 @@ that TLC does not name because the configuration has several); `3`: invalid inpu
 The limits of the manifest are ignored; `--timeout-s` and `--heap-mb` set those
 of the comparison.
 
+The order of strings is not part of TLA+, and TLC changed its own between 1.7.4
+and 1.8.0. The engine follows 1.8.0, so a violation may be reached after another
+number of states (a note in `--out`), and a model whose answer depends on which
+string `CHOOSE` takes may differ. To ask TLC 1.8.0, download its jar and pass
+`TLC_JAR=<jar>` and `--tlc-sha256 <hash>`.
+
 A change to the engine that a model can see needs a case in that corpus.
 
 ## What tests check
