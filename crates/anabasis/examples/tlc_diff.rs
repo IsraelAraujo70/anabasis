@@ -167,7 +167,8 @@ fn notes(a: Counts, t: Counts) -> Vec<String> {
         ),
     ]
     .iter()
-    .filter(|(_, x, y)| x != y)
+    // TLC leaves out some of them, such as all of a violation by an initial state.
+    .filter(|(_, x, y)| x != y && *y != 0)
     .map(|(what, x, y)| format!("{what}: anabasis {x}, TLC {y}"))
     .collect()
 }
@@ -497,6 +498,15 @@ mod tests {
         }
         let failed = read_tlc(&msg(2104, 1, "Assumption A is false."), Some(10)).0;
         assert_eq!(failed, Answer::Failed("Assumption A is false.".into()));
+    }
+
+    #[test]
+    fn a_number_tlc_does_not_print_is_no_difference() {
+        assert_eq!(notes(states(4), states(0)), Vec::<String>::new());
+        assert_eq!(
+            notes(states(4), states(5)),
+            ["distinct states: anabasis 4, TLC 5"]
+        );
     }
 
     #[test]
