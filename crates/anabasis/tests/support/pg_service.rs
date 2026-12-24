@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -284,6 +285,25 @@ fn answer(pool: &Pool, path: &str, fixed: bool) -> Answer {
             in_transaction(c, ReadCommitted, |tx| {
                 think();
                 charge(tx, lock)
+            })
+        }
+        // The first request of the process reads something that is remembered from then on.
+        "/charge-cached" => {
+            static READ: AtomicBool = AtomicBool::new(false);
+            if !READ.swap(true, Ordering::SeqCst) {
+                c.query(SESSION, &[])?;
+            }
+            in_transaction(c, ReadCommitted, |tx| charge(tx, lock))
+        }
+        // The process remembers that it charged, also when the order is another one by now.
+        "/charge-once" => {
+            static CHARGED: AtomicUsize = AtomicUsize::new(0);
+            let code = in_transaction(c, ReadCommitted, |tx| charge(tx, lock))?;
+            let charges = CHARGED.fetch_add(usize::from(code == 201), Ordering::SeqCst);
+            Ok(if code == 201 && charges > 0 {
+                500
+            } else {
+                code
             })
         }
         "/charge-loose" => charge_loose(c, fixed),

@@ -61,6 +61,9 @@ pub(super) struct State {
     requested: bool,
     /// Commands seen before that: what the service does by itself, in a worker or a health check.
     background_sql: BTreeSet<String>,
+    /// The service was kept from the run before, so what it sends before the first request may be
+    /// left over from the requests of that run. `background_sql` stays as the first run made it.
+    kept: bool,
     /// A client gave up because the proxy does not offer TLS.
     pub(super) tls_refused: bool,
 }
@@ -435,6 +438,14 @@ impl PgProxy {
     pub fn request_sent(&self) {
         self.shared.lock().requested = true;
     }
+
+    /// Another run begins with the same service, and with the database made again.
+    pub fn next_run(&self) {
+        let mut state = self.shared.lock();
+        state.requested = false;
+        state.kept = true;
+        state.last_activity = None;
+    }
 }
 
 impl Drop for PgProxy {
@@ -729,6 +740,7 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         burst,
         requested,
         background_sql,
+        kept,
         ..
     } = &mut *state;
     let Some(burst) = burst.as_mut().filter(|b| !b.open) else {
@@ -738,7 +750,8 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
             conn.fresh = false;
             conn.serves |= tells && *requested && !background_sql.contains(sql);
         }
-        if tells && !*requested {
+        let by_itself = !*kept || background_sql.contains(sql);
+        if tells && !*requested && by_itself {
             background_sql.insert(sql.to_string());
             if let Some(conn) = conns.get_mut(&id) {
                 conn.own.insert(sql.to_string());

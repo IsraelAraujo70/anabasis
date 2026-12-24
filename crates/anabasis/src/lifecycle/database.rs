@@ -268,6 +268,26 @@ impl Workbench {
         )))
     }
 
+    /// Drops the slot's database, when [`Self::clone_from_template`] will make it again. Until
+    /// then a service that is still running can neither read what the run before left there nor
+    /// write to what the next one gets.
+    pub(super) fn drop_cloned_database(&self, ctx: &SlotContext) -> Result<()> {
+        let Some(db) = &self.config.database else {
+            return Ok(());
+        };
+        let (Some(_), Some(dbname)) = (&db.template, &db.database) else {
+            return Ok(());
+        };
+        validate_pg_ident(dbname, "database.database")?;
+        let admin_url = ctx.database_admin_url(&self.config)?.ok_or_else(|| {
+            anyhow!("database.template requires database.admin_url or database.port")
+        })?;
+        postgres::Client::connect(&admin_url, postgres::NoTls)
+            .context("failed to connect to Postgres admin database to drop the last clone")?
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)"))?;
+        Ok(())
+    }
+
     /// Recreates the slot's target Postgres database from its clean template DB and
     /// guarantees the unprivileged role has schema/table/sequence grants.
     pub fn clone_from_template(&self, ctx: &SlotContext) -> Result<Option<String>> {

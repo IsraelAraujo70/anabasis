@@ -309,9 +309,16 @@ pub(crate) fn pin_orders(spec: &mut ReproductionSpec, summary: &InterleaveSummar
 }
 
 /// Runs `spec` once per schedule until one fails, or once when it does not search.
+///
+/// `run` is told whether it has to start a new environment. The first schedule always does: the
+/// others are planned from what the service sends there, and an `order` was written down there.
+/// `kept` says whether the services of the last run are still up. If so, the first schedule is
+/// repeated on them, and only a service that sends the same commands again is used for the rest: one
+/// that remembers something would not be stopped where the plan says.
 pub(crate) fn search(
     spec: &ReproductionSpec,
-    mut run: impl FnMut(&ReproductionSpec) -> Result<RunResult>,
+    kept: impl Fn() -> bool,
+    mut run: impl FnMut(&ReproductionSpec, bool) -> Result<RunResult>,
 ) -> Result<RunResult> {
     let mut searches: BTreeMap<String, (usize, Planner)> = BTreeMap::new();
     for (step, interleave) in steps(spec) {
@@ -323,8 +330,9 @@ pub(crate) fn search(
         }
     }
     if searches.is_empty() {
-        return run(spec);
+        return run(spec, is_used(spec));
     }
+    let more_than_one = searches.values().any(|(schedules, _)| *schedules > 1);
 
     let mut spec = spec.clone();
     let mut done = 0;
@@ -336,9 +344,15 @@ pub(crate) fn search(
     let mut latest: Option<RunResult> = None;
     let mut phases = PhaseTimings::default();
     let mut warnings: Vec<String> = Vec::new();
+    let mut fresh = true;
+    let mut compared = false;
+    let mut remembers = false;
     loop {
-        let mut something_new = false;
-        for step in &mut spec.steps {
+        // The first schedule once more, to compare.
+        let again = done == 1 && !compared && more_than_one && kept();
+        compared |= done == 1;
+        let mut something_new = again;
+        for step in spec.steps.iter_mut().filter(|_| !again) {
             if let Step::HttpConcurrent(s) = step
                 && let Some(interleave) = &mut s.interleave
                 && let Some((schedules, planner)) = searches.get_mut(&s.name)
@@ -353,13 +367,13 @@ pub(crate) fn search(
         if !something_new {
             break;
         }
-        done += 1;
-        let mut result = run(&spec)?;
+        done += usize::from(!again);
+        let mut result = run(&spec, fresh && !again)?;
         phases.add(&result.phases);
         if let Some(why) = disturbance(&result) {
             // Most often a moment in which the machine was busy.
             warnings.push(format!("schedule {done} was tried twice: {why}"));
-            result = run(&spec)?;
+            result = run(&spec, fresh && !again)?;
             phases.add(&result.phases);
         }
         // A step with `order` says the same at every schedule: once is enough.
@@ -371,13 +385,21 @@ pub(crate) fn search(
         result.phases = phases;
         result.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         if let Some(summary) = &mut result.interleave {
-            seen.insert(summary.orders());
-            for burst in &summary.bursts {
-                let report = &burst.report;
-                last.insert(
-                    burst.step.clone(),
-                    (report.order.clone(), report.before_answer.clone()),
-                );
+            let sent: BTreeMap<_, _> = summary
+                .bursts
+                .iter()
+                .map(|burst| {
+                    let report = &burst.report;
+                    let sent = (report.order.clone(), report.before_answer.clone());
+                    (burst.step.clone(), sent)
+                })
+                .collect();
+            if again {
+                remembers = result.reused_environment && sent != last;
+                fresh = remembers || !result.reused_environment;
+            } else {
+                seen.insert(summary.orders());
+                last.extend(sent);
             }
             summary.schedules = done;
             summary.orders = seen.len();
@@ -386,7 +408,7 @@ pub(crate) fn search(
         match result.outcome {
             Outcome::Fail => return Ok(result),
             // What stops the first schedule stops all of them.
-            Outcome::Inconclusive if done == 1 => return Ok(result),
+            Outcome::Inconclusive if done == 1 && !again => return Ok(result),
             // A schedule that took the service down says more than one that was not controlled.
             Outcome::Inconclusive => {
                 let known = inconclusive.as_ref().map(|r| r.cause);
@@ -398,6 +420,13 @@ pub(crate) fn search(
             }
             Outcome::Pass => latest = Some(result),
         }
+    }
+    if remembers {
+        warnings.push(
+            "every schedule started its own environment: a service kept from the first one did not \
+             send the same commands again, so it remembers something"
+                .into(),
+        );
     }
     let mut result = inconclusive
         .or(latest)
@@ -631,33 +660,38 @@ mod tests {
         warning: Option<&str>,
     ) -> RunResult {
         let mut runs = 0;
-        search(spec, |spec| {
-            runs += 1;
-            let bursts = super::steps(spec)
-                .map(|(step, interleave)| {
-                    let commands = commands.iter().find(|(name, _)| *name == step.name);
-                    let order = released(interleave.plan(), commands.expect("step").1);
-                    let before_answer = match answered.iter().find(|(name, _)| *name == step.name) {
-                        Some((_, n)) => n.to_vec(),
-                        None => (1..=step.requests.len())
-                            .map(|k| order.iter().filter(|o| **o == k).count())
-                            .collect(),
-                    };
-                    StepBurst {
-                        step: step.name.clone(),
-                        report: burst_report(order, before_answer),
-                    }
-                })
-                .collect();
-            let outcome = if fails_at == Some(runs) {
-                Outcome::Fail
-            } else {
-                Outcome::Pass
-            };
-            let mut result = result(outcome, bursts);
-            result.warning = warning.map(str::to_string);
-            Ok(result)
-        })
+        search(
+            spec,
+            || false,
+            |spec, _| {
+                runs += 1;
+                let bursts = super::steps(spec)
+                    .map(|(step, interleave)| {
+                        let commands = commands.iter().find(|(name, _)| *name == step.name);
+                        let order = released(interleave.plan(), commands.expect("step").1);
+                        let before_answer =
+                            match answered.iter().find(|(name, _)| *name == step.name) {
+                                Some((_, n)) => n.to_vec(),
+                                None => (1..=step.requests.len())
+                                    .map(|k| order.iter().filter(|o| **o == k).count())
+                                    .collect(),
+                            };
+                        StepBurst {
+                            step: step.name.clone(),
+                            report: burst_report(order, before_answer),
+                        }
+                    })
+                    .collect();
+                let outcome = if fails_at == Some(runs) {
+                    Outcome::Fail
+                } else {
+                    Outcome::Pass
+                };
+                let mut result = result(outcome, bursts);
+                result.warning = warning.map(str::to_string);
+                Ok(result)
+            },
+        )
         .expect("search")
     }
 

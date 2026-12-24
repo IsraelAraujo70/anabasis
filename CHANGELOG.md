@@ -12,6 +12,19 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - `scripts/tlc-diff.sh` compares `anabasis check` with TLC 1.7.4 on every check of a manifest: the verdict, the property violated and the number of distinct states. CI runs it on a small corpus (`crates/anabasis/tests/fixtures/tlc`).
 
+### Reusing the environment
+
+**Added**
+
+- **`lifecycle.reset_reused`:** runs instead of `lifecycle.reset` when the services were kept from the run before (`reuse_environment`). A `reset` that removes a broker for `up` to start another one left kept services without any, because `up` does not run for them: they stayed healthy and consumed nothing, and specs that wait for a message failed on their first attempt. The new hook empties the broker and leaves it running. The database is dropped before it and made again after it, so nothing of the last run is published or written meanwhile. If the hook fails, a new environment is started, with a `warning`. Without it nothing changes.
+- **`explore` and the schedules of `interleave` reuse the environment** when `lifecycle.reuse_environment` is on. A search starts its own environment, repeats its first schedule on the kept services, and goes on with them only if they send the same commands. What does not pass on kept services is repeated on new ones, and a failure that only the kept ones show is `Inconclusive` with cause `product`, never `Pass` or `Fail`. `pair` and `mutant` still never reuse.
+- `examples/warm-environment` has a message broker and shows both hooks.
+
+**Changed**
+
+- The logs of kept services are emptied after the database is recreated, not before, so what a service logs about losing its connections is not taken for the next spec's.
+- Library: `LifecycleConfig` has `reset_reused`, and `RunOnceOptions` has `confirm_reused` and `reuse_between_schedules`.
+
 ## 3.0.0 - 2026-12-22
 
 The TLA+ model is now the center: `anabasis check` finds the bug in the design, and `run` and

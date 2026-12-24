@@ -1,8 +1,8 @@
-// `lifecycle.down`: stops the service started by `up`.
+// `lifecycle.down`: stops the service and the broker started by `up`.
 import fs from 'node:fs';
 
-const pidFile = process.env.API_PID_FILE;
-if (pidFile && fs.existsSync(pidFile)) {
+for (const pidFile of [process.env.API_PID_FILE, process.env.QUEUE_PID_FILE]) {
+  if (!pidFile || !fs.existsSync(pidFile)) continue;
   const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
   if (Number.isInteger(pid) && pid > 0) {
     try {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::aws::ResolvedAwsConfig;
-use crate::cause::{PhaseTimings, millis};
+use crate::cause::{Cause, PhaseTimings, millis};
 use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{HookSpec, ServiceConfig};
 use crate::containers::RunningContainers;
@@ -43,6 +43,31 @@ enum WarmMode<'a> {
         warm: &'a WarmEnvironment,
         retain: bool,
     },
+}
+
+/// Moves the evidence of `result` from `dir` to `dir/reused`, to leave `dir` to the repeat.
+fn set_aside(dir: &Path, result: &mut RunResult) -> Result<()> {
+    let aside = dir.join("reused");
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::create_dir(&aside).with_context(|| format!("failed to create {}", aside.display()))?;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path != aside
+            && let Some(name) = path.file_name()
+        {
+            std::fs::rename(&path, aside.join(name))?;
+        }
+    }
+    for path in [
+        &mut result.evidence_dir,
+        &mut result.steps_dir,
+        &mut result.steps_file,
+    ] {
+        if let Ok(inside) = path.strip_prefix(dir) {
+            *path = aside.join(inside);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -336,25 +361,118 @@ impl Workbench {
     ///   healthchecks and dead-proxy, executes [`runner::execute`], and cleanly stops
     ///   services and fake providers on exit.
     ///
-    /// A step with `interleave.schedules` repeats all of this once per schedule.
+    /// A step with `interleave.schedules` repeats all of this once per schedule, and with
+    /// `lifecycle.reuse_environment` the schedules after the first may share their services.
     pub fn run_once(&self, spec: &ReproductionSpec, opts: RunOnceOptions<'_>) -> Result<RunResult> {
-        interleave::search(spec, |spec| {
+        self.check_sha(&opts)?;
+        let own = opts.reuse_between_schedules
+            && opts.warm.is_none()
+            && opts.reservation.is_none()
+            && self.reuse_environment_enabled()
+            && interleave::is_used(spec);
+        // Drop order: the services stop before the slot they run on is given back.
+        let own_reservation = if own { self.reserve_for(&opts)? } else { None };
+        let own_warm = own.then(WarmEnvironment::new);
+        let opts = RunOnceOptions {
+            reservation: opts.reservation.or(own_reservation.as_deref()),
+            warm: opts.warm.or(own_warm.as_ref()),
+            ..opts
+        };
+
+        let kept = || !opts.fresh_environment && opts.warm.is_some_and(WarmEnvironment::is_warm);
+        interleave::search(spec, kept, |spec, fresh| {
             if let Some(dir) = opts.out_dir.filter(|_| interleave::is_used(spec)) {
                 // A run that stops before its formal check leaves no report behind to replace it.
                 let _ = std::fs::remove_file(dir.join("formal.json"));
             }
-            self.run_clean(spec, opts.clone())
+            let opts = RunOnceOptions {
+                fresh_environment: opts.fresh_environment || fresh,
+                ..opts.clone()
+            };
+            let result = self.run_clean(spec, opts.clone())?;
+            if result.reused_environment
+                && result.outcome != Outcome::Pass
+                && (opts.confirm_reused || interleave::is_used(spec))
+            {
+                return self.confirm_in_new_environment(spec, result, opts);
+            }
+            Ok(result)
         })
     }
 
-    fn run_clean(&self, spec: &ReproductionSpec, opts: RunOnceOptions<'_>) -> Result<RunResult> {
-        if opts.sha.is_some() && self.repo.is_none() {
+    /// Repeats in a brand-new environment a run that did not pass in a reused one, so that state
+    /// the run before left in the services is not taken for a failure. The repeat decides, but a
+    /// failure of the product that it does not show is `Inconclusive`, and never a pass.
+    fn confirm_in_new_environment(
+        &self,
+        spec: &ReproductionSpec,
+        mut reused: RunResult,
+        opts: RunOnceOptions<'_>,
+    ) -> Result<RunResult> {
+        if let Some(dir) = opts.out_dir {
+            set_aside(dir, &mut reused)?;
+        }
+        let mut fresh = self.run_clean(
+            spec,
+            RunOnceOptions {
+                fresh_environment: true,
+                ..opts
+            },
+        )?;
+        let mut phases = reused.phases;
+        phases.add(&fresh.phases);
+        if fresh.outcome == Outcome::Pass
+            && (reused.outcome == Outcome::Fail || reused.cause == Some(Cause::Product))
+        {
+            reused.summary = format!(
+                "did not pass in a reused environment and passed in a new one: either the behavior \
+                 is intermittent, or state the run before left inside the service caused it (if \
+                 so, set `requires.fresh_environment: true`). What was seen: {}",
+                reused.summary
+            );
+            reused.outcome = Outcome::Inconclusive;
+            reused.cause = Some(Cause::Product);
+            reused.phases = phases;
+            // The repeat was already made.
+            reused.reused_environment = false;
+            return Ok(reused);
+        }
+        let note = format!(
+            "repeated in a new environment, because in a reused one it did not pass: {}",
+            reused.summary
+        );
+        fresh.warning = Some(match fresh.warning.take() {
+            Some(own) => format!("{own}; {note}"),
+            None => note,
+        });
+        fresh.phases = phases;
+        Ok(fresh)
+    }
+
+    fn check_sha(&self, opts: &RunOnceOptions<'_>) -> Result<()> {
+        if let Some(sha) = opts.sha
+            && self.repo.is_none()
+        {
             bail!(
-                "'anabasis run --sha {}' requires Level 2 configuration with 'repo' (or --repo)",
-                opts.sha.unwrap_or_default()
+                "'anabasis run --sha {sha}' requires Level 2 configuration with 'repo' (or --repo)"
             );
         }
+        Ok(())
+    }
 
+    /// Reserves one slot for the commit the options ask for, or for `HEAD`.
+    fn reserve_for(&self, opts: &RunOnceOptions<'_>) -> Result<Option<Arc<SlotReservation>>> {
+        let sha = if let Some(sha_ref) = opts.sha {
+            self.resolve_sha(sha_ref)?
+        } else if self.repo.is_some() {
+            self.resolve_sha("HEAD")?
+        } else {
+            String::new()
+        };
+        Ok(self.reserve_slots(&[sha.as_str()])?.pop())
+    }
+
+    fn run_clean(&self, spec: &ReproductionSpec, opts: RunOnceOptions<'_>) -> Result<RunResult> {
         if !self.config.is_level2() && opts.sha.is_none() && opts.reservation.is_none() {
             let mut result = runner::run_level1_full(
                 spec,
@@ -376,15 +494,7 @@ impl Workbench {
         let owned_reservation: Option<Arc<SlotReservation>> = if opts.reservation.is_some() {
             None
         } else {
-            let resolved_sha = if let Some(sha_ref) = opts.sha {
-                self.resolve_sha(sha_ref)?
-            } else if self.repo.is_some() {
-                self.resolve_sha("HEAD")?
-            } else {
-                String::new()
-            };
-            let mut reserved = self.reserve_slots(&[resolved_sha.as_str()])?;
-            reserved.pop()
+            self.reserve_for(&opts)?
         };
 
         let reservation = opts
@@ -411,9 +521,9 @@ impl Workbench {
         Ok(result)
     }
 
-    /// Runs one spec in `ctx`. With a [`WarmEnvironment`] in `opts` (suite workers only) the
-    /// run takes the environment kept from the previous spec when it matches; the suite repeats
-    /// a failure in a brand-new one (`opts.fresh_environment`) and classifies both runs.
+    /// Runs one spec in `ctx`. With a [`WarmEnvironment`] in `opts` the run takes the environment
+    /// kept from the previous one when it matches; a failure is repeated in a brand-new one
+    /// (`opts.fresh_environment`), by the suite, which classifies both runs, or by `run_once`.
     fn run_once_in_context(
         &self,
         spec: &ReproductionSpec,
@@ -426,14 +536,10 @@ impl Workbench {
         let mode = match warm {
             None => WarmMode::Off,
             // The spec opted out: never reuse, never keep.
-            // So did one with `interleave`: a kept environment was started without its proxy, and
-            // the next spec has no use for a service that talks to a proxy that is gone.
-            Some(warm) if spec.requires.fresh_environment || interleave::is_used(spec) => {
-                WarmMode::Fresh {
-                    warm,
-                    retain: false,
-                }
-            }
+            Some(warm) if spec.requires.fresh_environment => WarmMode::Fresh {
+                warm,
+                retain: false,
+            },
             Some(warm) if opts.fresh_environment => WarmMode::Fresh { warm, retain: true },
             Some(warm) => WarmMode::Reuse(warm),
         };
@@ -483,8 +589,20 @@ impl Workbench {
             }
             WarmMode::Off => None,
         };
-        let reused = parts.is_some();
         clock.lap(Phase::Teardown);
+        if let Some(kept) = &parts {
+            if let Some(proxy) = &kept.pg_proxy {
+                proxy.next_run();
+            }
+            if let Err(e) = self.empty_reused(ctx) {
+                warnings.push(format!(
+                    "started a new environment, because the kept one could not be emptied: {e:#}"
+                ));
+                parts = None;
+            }
+            clock.lap(Phase::Startup);
+        }
+        let reused = parts.is_some();
 
         let fail_early = |reason: String,
                           phases: PhaseTimings,
@@ -508,7 +626,7 @@ impl Workbench {
         }
 
         // 1. Stop any running services on this slot and clear old service log files. A reused
-        // environment keeps its services; their logs are truncated instead.
+        // environment keeps its services; their logs are truncated further down.
         if !reused {
             if let Some(down_hook) = self.config.lifecycle.as_ref().and_then(|l| l.down.as_ref())
                 && let Err(e) = self.run_hook(
@@ -539,13 +657,6 @@ impl Workbench {
                     &warnings,
                 );
             }
-        } else if let Err(e) = self.truncate_service_logs(ctx) {
-            clock.lap(Phase::Teardown);
-            return fail_early(
-                format!("reset service logs: {e:#}"),
-                clock.phases,
-                &warnings,
-            );
         }
         clock.lap(Phase::Teardown);
 
@@ -625,11 +736,11 @@ impl Workbench {
         }
 
         // 4. Optional ephemeral infra reset hook (e.g. recreate Kafka/Zookeeper). Runs on every
-        // spec, reused environment or not: it is how that infrastructure goes back to clean.
-        if let Some(reset_hook) = self
-            .config
-            .lifecycle
-            .as_ref()
+        // spec, reused environment or not: it is how that infrastructure goes back to clean. In a
+        // reused one `reset_reused`, which already ran, takes its place.
+        let lifecycle = self.config.lifecycle.as_ref();
+        if let Some(reset_hook) = lifecycle
+            .filter(|l| !reused || l.reset_reused.is_none())
             .and_then(|l| l.reset.as_ref())
             && let Err(e) = self.run_hook(
                 "reset",
@@ -667,6 +778,15 @@ impl Workbench {
             clock.lap(Phase::Database);
             return fail_early(
                 format!("redis flush_on_reset: {e:#}"),
+                clock.phases,
+                &warnings,
+            );
+        }
+        // After the database, so that what a kept service logged about losing it goes too.
+        if reused && let Err(e) = self.truncate_service_logs(ctx) {
+            clock.lap(Phase::Database);
+            return fail_early(
+                format!("reset service logs: {e:#}"),
                 clock.phases,
                 &warnings,
             );
@@ -772,12 +892,14 @@ impl Workbench {
                 }
             };
 
-        // A reused environment never serves a spec with `interleave`: its services were started
-        // without the proxy.
-        let pg_proxy = match ctx
-            .database_url(&self.config)
-            .and_then(|url| interleave::start(spec, url.as_deref()))
-        {
+        // The services of a reused environment go on with the proxy they were started with.
+        let started = match parts.pg_proxy.clone() {
+            Some(kept) => Ok(Some(kept)),
+            None => ctx
+                .database_url(&self.config)
+                .and_then(|url| interleave::start(spec, url.as_deref())),
+        };
+        let pg_proxy = match started {
             Ok(p) => p,
             Err(e) => {
                 clock.lap(Phase::Startup);
@@ -785,6 +907,7 @@ impl Workbench {
                     .map(|(r, reused)| (interleave::blame_spec(r), reused));
             }
         };
+        parts.pg_proxy = pg_proxy.clone();
 
         if reused {
             // Nothing to start.
@@ -1007,6 +1130,19 @@ impl Workbench {
             }
         }
         result.map(|r| (r, reused))
+    }
+
+    /// Runs `lifecycle.reset_reused`, with the database already gone: the services are still up, and
+    /// what they do meanwhile must not reach the next run.
+    fn empty_reused(&self, ctx: &SlotContext) -> Result<()> {
+        let lifecycle = self.config.lifecycle.as_ref();
+        let Some(hook) = lifecycle.and_then(|l| l.reset_reused.as_ref()) else {
+            return Ok(());
+        };
+        self.drop_cloned_database(ctx)?;
+        let none = BTreeMap::new();
+        self.run_hook("reset_reused", hook, ctx, &none, &none, &none, &[])?;
+        Ok(())
     }
 
     /// Longest total wait for a transient environment error (`lifecycle.transient_retry_s`).

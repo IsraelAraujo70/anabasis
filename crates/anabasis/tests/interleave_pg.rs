@@ -982,13 +982,14 @@ steps:
     // Each spec alone, in the order the suite gives them: specs that can share go together.
     for (names, starts) in [
         // The first start is the one that builds the database template.
+        // The schedules of one search share theirs.
         (
             [("a", &plain), ("b", &plain), ("c", &raced)],
-            vec![false, false, true, true, true],
+            vec![false, false, true],
         ),
         (
             [("a", &raced), ("b", &plain), ("c", &plain)],
-            vec![false, true, true, true, false],
+            vec![false, true, false],
         ),
     ] {
         let Some(db) = Db::create() else { return };
@@ -1002,6 +1003,139 @@ steps:
         assert_eq!(project.starts_with_proxy(), starts, "{}", out.log);
         for item in out.items() {
             assert_eq!(item["attempts"], 1, "{}", out.log);
+        }
+    }
+}
+
+const REUSE: &str = "  reuse_environment: true\n";
+
+const fn charge_at(path: &'static str) -> Race {
+    Race {
+        paths: [path, path],
+        ..CHARGE
+    }
+}
+
+/// With the services kept between schedules, a search finds the same race in the same order, and
+/// tries as much, as when each schedule starts its own.
+#[test]
+fn a_search_on_kept_services_says_the_same_as_on_new_ones() {
+    for race in [CHARGE, DEPOSIT, LEAVE, SHIP] {
+        for fixed in [0, 1] {
+            let results = [("", false), (REUSE, true)].map(|(lifecycle, reuses)| {
+                let db = Db::create()?;
+                let project = Level2::new(&db, fixed, lifecycle);
+                project.write("race", &race.spec("{ schedules: 12 }"));
+                let out = project.anabasis(&["run", "specs/race.yaml"]);
+                let what = format!("{} fixed={fixed} {lifecycle}", race.paths[1]);
+                out.expect(i32::from(fixed == 0), &what);
+                let starts = project.starts_with_proxy();
+                let schedules = out.json["interleave"]["schedules"].as_u64().unwrap();
+                if !reuses {
+                    // The first start is for the template.
+                    assert_eq!(starts.len() as u64, 1 + schedules, "{what}");
+                } else if fixed == 1 {
+                    assert_eq!(starts, [false, true], "{what}\n{}", out.log);
+                } else {
+                    // The one that fails is repeated on new services.
+                    assert!(starts.len() <= 3, "{what}: {starts:?}\n{}", out.log);
+                }
+                let interleave = &out.json["interleave"];
+                Some((schedules, out.order(), interleave["reach"].clone()))
+            });
+            assert_eq!(results[0], results[1], "{} fixed={fixed}", race.paths[1]);
+        }
+    }
+}
+
+/// A service that remembers something sends other commands the second time, and the plans were made
+/// from what it sent the first time. Every schedule then starts its own, as without reuse.
+#[test]
+fn a_service_that_remembers_is_not_kept_between_schedules() {
+    let race = charge_at("/charge-cached");
+    let Some(db) = Db::create() else { return };
+    let project = Level2::new(&db, 1, REUSE);
+    project.write("race", &race.spec("{ schedules: 4 }"));
+    let out = project.anabasis(&["run", "specs/race.yaml"]);
+    out.expect(0, "cached");
+    assert!(out.log.contains("it remembers something"), "{}", out.log);
+    // The template, the first schedule, which is repeated on its services, and three more.
+    assert_eq!(project.starts_with_proxy().len(), 5, "{}", out.log);
+}
+
+/// What the process remembers of the run before is neither a failure nor a pass.
+#[test]
+fn a_failure_only_kept_services_show_is_no_verdict() {
+    let race = charge_at("/charge-once");
+    let run = |lifecycle: &str, spec: &str, target: &str| {
+        let db = Db::create()?;
+        let project = Level2::new(&db, 1, lifecycle);
+        project.write("race", spec);
+        Some(project.anabasis(&["run", target]))
+    };
+    let spec = race.spec("{ schedules: 4 }");
+    let Some(cold) = run("", &spec, "specs/race.yaml") else {
+        return;
+    };
+    cold.expect(0, "without reuse");
+    let kept = run(REUSE, &spec, "specs/race.yaml").unwrap();
+    kept.expect(2, "with reuse");
+    assert_eq!(kept.json["cause"], "product", "{}", kept.log);
+    assert!(
+        kept.log.contains("requires.fresh_environment"),
+        "{}",
+        kept.log
+    );
+    let suite = run(REUSE, &spec, "specs").unwrap();
+    assert_eq!(suite.items()[0]["status"], "Flaky", "{}", suite.log);
+
+    // The remedy the message names.
+    let opted_out = spec.replacen("requires:\n", "requires:\n  fresh_environment: true\n", 1);
+    let opted_out = run(REUSE, &opted_out, "specs/race.yaml").unwrap();
+    opted_out.expect(0, "fresh_environment");
+}
+
+/// `explore` keeps its services too: same bugs, same walks, and one start.
+#[test]
+fn explore_on_kept_services_says_the_same_as_on_new_ones() {
+    for (fixed, exit) in [(1, 0), (0, 1)] {
+        for args in [&EXPLORE[..], &["--interleave", "0"]] {
+            let results = ["", REUSE].map(|lifecycle| {
+                let db = Db::create()?;
+                let project = Level2::new(&db, fixed, lifecycle);
+                std::fs::write(project.dir.path().join("Order.tla"), ORDER_TLA).unwrap();
+                let cfg = "SPECIFICATION Spec\nINVARIANT ChargedOnce\n";
+                std::fs::write(project.dir.path().join("Order.cfg"), cfg).unwrap();
+                std::fs::write(project.dir.path().join("action-map.yaml"), action_map()).unwrap();
+                let mut all = EXPLORE.to_vec();
+                if args.len() == 2 {
+                    // Without control the race shows up by chance, so only the correct version runs.
+                    if fixed == 0 {
+                        return None;
+                    }
+                    all[10] = args[1];
+                }
+                let out = project.anabasis(&all);
+                out.expect(exit, &format!("fixed={fixed} {lifecycle}"));
+                let starts = project.starts_with_proxy().len();
+                let said = [
+                    "passed_runs",
+                    "inconclusive_runs",
+                    "covered_actions",
+                    "interleave",
+                ]
+                .map(|key| out.json[key].clone());
+                Some((starts, said))
+            });
+            let [Some((cold, said)), Some((kept, said_kept))] = results else {
+                continue;
+            };
+            assert_eq!(said, said_kept);
+            // With the bug every run fails, and what failed is never kept.
+            assert!(
+                kept < cold || fixed == 0,
+                "{kept} starts, and {cold} without reuse"
+            );
         }
     }
 }

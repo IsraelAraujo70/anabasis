@@ -14,6 +14,18 @@ function log(line) {
   fs.appendFileSync(logFile, `${line}\n`);
 }
 
+const queue = (path) =>
+  fetch(`http://127.0.0.1:${process.env.QUEUE_PORT}/${path}`).then((answer) => answer.text());
+
+// The consumer: it logs each message it takes. Like most of them, it survives a broker that is
+// away, so the service stays healthy with nothing being consumed.
+let consuming = true;
+async function consume() {
+  const message = consuming ? await queue('pop').catch(() => '') : '';
+  if (message) log(`consumed:${message}`);
+  setTimeout(consume, 20);
+}
+
 // True the first time `name` is asked for, false ever after. The memory is a file next to the
 // log, not the process, so it survives restarts: this is intermittent behavior of the product,
 // not state anabasis could (or should) reset between specs.
@@ -25,6 +37,7 @@ function firstTime(name) {
 }
 
 setTimeout(() => {
+  consume();
   http
     .createServer((req, res) => {
       res.setHeader('content-type', 'application/json');
@@ -60,6 +73,16 @@ setTimeout(() => {
       } else if (req.url === '/boom') {
         res.statusCode = 500;
         res.end('{"error":"internal"}');
+      } else if (req.url === '/pause' || req.url === '/resume') {
+        // Whether the consumer takes messages: what is pushed while it does not stays in the broker.
+        consuming = req.url === '/resume';
+        res.end('{"ok":true}');
+      } else if (req.url.startsWith('/push/')) {
+        const answered = (status) => () => {
+          res.statusCode = status;
+          res.end('{}');
+        };
+        queue(req.url.slice(1)).then(answered(202), answered(503));
       } else if (req.url.startsWith('/mark/')) {
         log(`marker:${req.url.slice('/mark/'.length)}`);
         res.end('{"ok":true}');

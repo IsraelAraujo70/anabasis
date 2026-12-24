@@ -620,12 +620,18 @@ pub struct LifecycleConfig {
     pub down: Option<HookSpec>,
     #[serde(default)]
     pub reset: Option<HookSpec>,
+    /// Runs instead of `reset` when the services were kept from the run before
+    /// (`reuse_environment`): it empties what the services are still connected to, and leaves
+    /// it running. `up` does not run after it, so nothing would bring back what it removes.
+    #[serde(default)]
+    pub reset_reused: Option<HookSpec>,
     #[serde(default)]
     pub teardown: Option<HookSpec>,
-    /// Keep services (and per-run containers) up between consecutive specs of a folder that ask
-    /// for exactly the same environment (services, env, flags, providers). Database, Redis,
-    /// service logs, and fake providers still go back to clean between specs; process memory
-    /// and caches inside the services do not. Off by default. A spec can opt out with
+    /// Keep services up between consecutive runs that ask for exactly the same environment
+    /// (services, env, flags, providers): the specs of a folder, the schedules of an
+    /// `interleave`, and the runs of `explore`. Database, Redis, service logs, and fake
+    /// providers still go back to clean between runs; process memory and caches inside the
+    /// services do not. Off by default. A spec can opt out with
     /// `requires.fresh_environment: true`. `pair` and `mutant` never reuse.
     #[serde(default)]
     pub reuse_environment: bool,
@@ -1324,6 +1330,7 @@ impl ProjectConfig {
             ("up", &lc.up),
             ("down", &lc.down),
             ("reset", &lc.reset),
+            ("reset_reused", &lc.reset_reused),
             ("teardown", &lc.teardown),
         ];
         for (name, hook) in hooks {

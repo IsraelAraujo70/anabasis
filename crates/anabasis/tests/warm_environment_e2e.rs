@@ -90,6 +90,7 @@ impl Fixture {
         let mut yaml = std::fs::read_to_string(root.join("anabasis.yaml"))
             .unwrap()
             .replace("18110", &port.to_string())
+            .replace("18111", &(port + 1).to_string())
             // Boot delay for the service, and a short transient-retry wait for the give-up tests.
             .replace(
                 "  env:\n    API_PORT",
@@ -701,6 +702,139 @@ fn specs_with_different_environments_never_share_one() {
         out.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
         ["one", "two", "three"]
     );
+    assert_eq!(fx.starts(), 2);
+}
+
+// -----------------------------------------------------------------------------
+// A message broker the kept service is connected to
+// -----------------------------------------------------------------------------
+
+/// Sends the message `id`, and passes once the consumer of the service took it.
+fn message_spec(id: &str) -> String {
+    format!(
+        r#"id: {id}
+title: a message reaches the consumer
+source: warm-e2e
+requires: {{ services: [api] }}
+steps:
+  - {{ type: http, name: push, service: api, method: GET, path: /push/{id}, expect: {{ status: 202 }} }}
+  - type: wait_until
+    name: consumed
+    role: proof
+    timeout_s: 3
+    interval_s: 1
+    step: {{ type: log, name: consumed, service: api, contains: "consumed:{id}" }}
+"#
+    )
+}
+
+/// Leaves a message in the broker, which the consumer did not take.
+const LEAVES_A_MESSAGE: &str = r#"id: a-leaves
+title: leaves a message behind
+source: warm-e2e
+requires: { services: [api] }
+steps:
+  - { type: http, name: pause, service: api, method: GET, path: /pause, expect: { status: 200 } }
+  - { type: http, name: push, service: api, method: GET, path: /push/leftover, role: proof, expect: { status: 202 } }
+"#;
+
+/// Lets the consumer go on, and waits for a message of its own. `check` is about the leftover.
+fn after_leftover_spec(id: &str, check: &str) -> String {
+    format!(
+        r#"id: {id}
+title: looks for the message of the other spec
+source: warm-e2e
+requires: {{ services: [api] }}
+steps:
+  - {{ type: http, name: resume, service: api, method: GET, path: /resume, expect: {{ status: 200 }} }}
+  - {{ type: http, name: push, service: api, method: GET, path: /push/{id}, expect: {{ status: 202 }} }}
+  - type: wait_until
+    name: own message
+    timeout_s: 5
+    interval_s: 1
+    step: {{ type: log, name: own message, service: api, contains: "consumed:{id}" }}
+  - {{ type: log, name: leftover, role: proof, service: api, {check}: "consumed:leftover" }}
+"#
+    )
+}
+
+/// The trap `reset_reused` is for: `reset` throws the broker away for `up` to start a new one, and
+/// `up` does not run for a kept service, which stays healthy and consumes nothing.
+#[test]
+fn a_reset_that_removes_the_broker_leaves_a_kept_service_without_one() {
+    let fx = Fixture::new(|y| y.replace("  reset_reused:", "  # reset_reused:"), false);
+    fx.spec("1.yaml", &message_spec("one"));
+    fx.spec("2.yaml", &message_spec("two"));
+    let out = fx.suite();
+    let two = &out.items[1];
+    assert_eq!((out.items[0].attempts, two.attempts), (1, 2));
+    assert!(two.summary.contains("push"), "{}", two.summary);
+}
+
+#[test]
+fn a_broker_that_is_emptied_goes_on_serving_the_kept_service() {
+    let fx = Fixture::new(|y| y, false);
+    for id in ["one", "two", "three"] {
+        fx.spec(&format!("{id}.yaml"), &message_spec(id));
+    }
+    let out = fx.suite();
+    for item in &out.items {
+        assert_eq!(item.status, SuiteStatus::Pass, "{}", item.summary);
+        assert_eq!((item.attempts, &item.warning), (1, &None));
+    }
+    assert_eq!(fx.starts(), 1);
+}
+
+/// One spec leaves a message that the next one would take for its own result: green for the one that
+/// wants it, red for the one that must not see it.
+#[test]
+fn a_message_left_behind_changes_no_verdict() {
+    let leftover = |hook: &str| {
+        let hook = format!("reset_reused: {hook}");
+        let edit = |y: String| {
+            y.replace(
+                r#"reset_reused: 'node "{{worktree}}/hooks/queue.mjs" purge'"#,
+                &hook,
+            )
+        };
+        let fx = Fixture::new(edit, false);
+        fx.spec("1.yaml", LEAVES_A_MESSAGE);
+        fx.spec("2.yaml", &after_leftover_spec("b-wants", "contains"));
+        fx.spec(
+            "3.yaml",
+            LEAVES_A_MESSAGE.replace("a-leaves", "c-leaves").as_str(),
+        );
+        fx.spec("4.yaml", &after_leftover_spec("d-refuses", "not_contains"));
+        let out = fx.suite();
+        let verdicts = out.items.iter().map(|i| (i.status, i.attempts));
+        verdicts.collect::<Vec<_>>()
+    };
+    use SuiteStatus::{Fail, Flaky, Pass};
+    assert_eq!(
+        leftover(r#"'node "{{worktree}}/hooks/queue.mjs" purge'"#),
+        [(Pass, 1), (Fail, 2), (Pass, 1), (Pass, 1)]
+    );
+    // The same specs with a hook that empties nothing: both verdicts are wrong, so the ones above
+    // are the work of the hook.
+    assert_eq!(
+        leftover("'true'"),
+        [(Pass, 1), (Pass, 1), (Pass, 1), (Flaky, 2)]
+    );
+}
+
+#[test]
+fn an_environment_that_cannot_be_emptied_is_replaced() {
+    let fx = Fixture::new(
+        |y| y.replace("queue.mjs\" purge", "queue.mjs\" purge; exit 7"),
+        false,
+    );
+    fx.spec("1.yaml", &message_spec("one"));
+    fx.spec("2.yaml", &message_spec("two"));
+    let out = fx.suite();
+    let two = &out.items[1];
+    assert_eq!((two.status, two.attempts), (SuiteStatus::Pass, 1));
+    let warning = two.warning.as_deref().unwrap_or_default();
+    assert!(warning.contains("could not be emptied"), "{warning}");
     assert_eq!(fx.starts(), 2);
 }
 

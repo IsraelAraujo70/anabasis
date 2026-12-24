@@ -18,6 +18,18 @@ if (fs.existsSync(gate)) {
   }
 }
 
+// The broker, unless it is already there.
+if (!fs.existsSync(process.env.QUEUE_PID_FILE)) {
+  const queue = spawn(
+    process.execPath,
+    [path.join(process.env.ANABASIS_WORKTREE, 'service', 'queue.mjs')],
+    { env: process.env, detached: true, stdio: 'ignore' },
+  );
+  queue.unref();
+  fs.mkdirSync(path.dirname(process.env.QUEUE_PID_FILE), { recursive: true });
+  fs.writeFileSync(process.env.QUEUE_PID_FILE, String(queue.pid));
+}
+
 const child = spawn(
   process.execPath,
   [path.join(process.env.ANABASIS_WORKTREE, 'service', 'server.mjs')],

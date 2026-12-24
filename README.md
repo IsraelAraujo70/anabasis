@@ -140,6 +140,8 @@ pass, and every `run` that did not pass says whose fault it is (`cause`).
   `schedules` or another `seed`.
 - **`interleave` is slow.** Each order is a clean run, with the services started
   again: 20 orders of a service that takes 10 s to start are more than 3 minutes.
+  With `lifecycle.reuse_environment` the orders share the services, when these
+  send the same commands to the database as new ones do.
 
 ## Frozen
 

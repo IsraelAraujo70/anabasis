@@ -93,14 +93,20 @@ pub struct RunOnceOptions<'a> {
     /// Standalone `anabasis run` leaves this `true`; `pair` and `mutant` set this `false`
     /// so they emit one combined replay at the parent evidence directory.
     pub generate_replay: bool,
-    /// Reusable environment of a suite worker (`lifecycle.reuse_environment`). Only `run <DIR>`
-    /// sets it; `run` of a file, `pair` and `mutant` always start from scratch, and a
-    /// run inside a mutant worktree (`worktree_override`) ignores it.
+    /// Reusable environment of the caller (`lifecycle.reuse_environment`): a suite worker or an
+    /// `explore`, which also hold the slot (`reservation`) it lives on. `pair` and `mutant` always
+    /// start from scratch, and a run inside a mutant worktree (`worktree_override`) ignores it.
     pub warm: Option<&'a WarmEnvironment>,
     /// With `warm`: start a brand-new environment instead of reusing the kept one. The suite
     /// sets it on the repeat of a failed first attempt, so a failure seen in a reused
     /// environment is checked in a clean one and the two results are classified together.
     pub fresh_environment: bool,
+    /// Repeat in a brand-new environment, here and not in the caller, a run that did not pass in
+    /// a reused one. The schedules of an `interleave` always do.
+    pub confirm_reused: bool,
+    /// Without `warm`: keep the services between the schedules of an `interleave`, when
+    /// `lifecycle.reuse_environment` is on.
+    pub reuse_between_schedules: bool,
 }
 
 impl Default for RunOnceOptions<'_> {
@@ -118,6 +124,8 @@ impl Default for RunOnceOptions<'_> {
             generate_replay: true,
             warm: None,
             fresh_environment: false,
+            confirm_reused: false,
+            reuse_between_schedules: false,
         }
     }
 }
