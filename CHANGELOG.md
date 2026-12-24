@@ -6,6 +6,12 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Added**
+
+- `scripts/tlc-diff.sh` compares `anabasis check` with TLC 1.7.4 on every check of a manifest: the verdict, the property violated and the number of distinct states. CI runs it on a small corpus (`crates/anabasis/tests/fixtures/tlc`).
+
 ## 3.0.0 - 2026-12-22
 
 The TLA+ model is now the center: `anabasis check` finds the bug in the design, and `run` and

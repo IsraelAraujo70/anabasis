@@ -35,5 +35,10 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
 [dev-dependencies]
 tempfile.workspace = true
 
+# Its unit tests run with `cargo test`; the comparison itself needs Java.
+[[example]]
+name = "tlc_diff"
+test = true
+
 [lints]
 workspace = true
