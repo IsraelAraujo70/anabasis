@@ -133,6 +133,19 @@ pub struct ExploreReport {
     /// Why each action of `uncovered_actions` is there, and what would cover it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<CoverageGap>,
+    /// The actions the caller said have to happen (`--require`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_actions: Vec<String>,
+    /// Those no run saw the service do, each with the reason its `gaps` entry gives. Any one of
+    /// them keeps the result from being green.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_required: Vec<CoverageGap>,
+    /// Every walk turned on a random part of the actions (`--swarm`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub swarm: bool,
+    /// `--budget-min` ended the exploration before `--iterations` did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_by_budget: bool,
     pub bugs_found: usize,
     pub inconclusive_runs: usize,
     /// Requests for an action the model forbids in the state they were sent in.
@@ -156,14 +169,40 @@ impl ExploreReport {
     /// - `1` if one or more real bugs were discovered (`bugs_found > 0`).
     /// - `0` if no bugs were found and at least one iteration passed (`passed_runs > 0`).
     /// - `2` if no iteration passed (all runs were `Inconclusive` / environment errors).
+    /// - `4` if nothing went wrong, but an action given in `--require` was never seen done by
+    ///   the service.
     pub fn exit_code(&self) -> u8 {
         if self.bugs_found > 0 {
             crate::cli::EXIT_FAIL
         } else if self.passed_runs > 0 && !self.never_controlled() {
-            crate::cli::EXIT_OK
+            if self.missing_required.is_empty() {
+                crate::cli::EXIT_OK
+            } else {
+                crate::cli::EXIT_NOT_OBSERVED
+            }
         } else {
             crate::cli::EXIT_INCONCLUSIVE
         }
+    }
+
+    /// Says which of `required` no run saw the service do, with the reason of its gap.
+    pub(super) fn require(mut self, required: &[String]) -> Self {
+        self.required_actions = required.to_vec();
+        self.missing_required = required
+            .iter()
+            .filter(|action| !self.covered_actions.contains(action))
+            .map(|action| {
+                self.gaps
+                    .iter()
+                    .find(|gap| &gap.action == action)
+                    .cloned()
+                    .unwrap_or_else(|| CoverageGap {
+                        action: action.clone(),
+                        reason: "no run saw the service do it".to_string(),
+                    })
+            })
+            .collect();
+        self
     }
 
     /// `--interleave` was asked for, and no burst had its order controlled.
@@ -203,6 +242,21 @@ impl ExploreReport {
                     reason: redact::text(&gap.reason, &[]),
                 })
                 .collect(),
+            required_actions: self
+                .required_actions
+                .iter()
+                .map(|a| redact::text(a, &[]))
+                .collect(),
+            missing_required: self
+                .missing_required
+                .iter()
+                .map(|gap| CoverageGap {
+                    action: redact::text(&gap.action, &[]),
+                    reason: redact::text(&gap.reason, &[]),
+                })
+                .collect(),
+            swarm: self.swarm,
+            stopped_by_budget: self.stopped_by_budget,
             bugs_found: self.bugs_found,
             inconclusive_runs: self.inconclusive_runs,
             forbidden_calls: self.forbidden_calls,
@@ -231,6 +285,16 @@ impl ExploreReport {
             format!("FAIL ({} bug(s) discovered)", clean.bugs_found)
         } else if clean.passed_runs > 0 && clean.never_controlled() {
             "INCONCLUSIVE (no concurrent burst had its order controlled)".to_string()
+        } else if clean.passed_runs > 0 && !clean.missing_required.is_empty() {
+            let names: Vec<&str> = clean
+                .missing_required
+                .iter()
+                .map(|gap| gap.action.as_str())
+                .collect();
+            format!(
+                "NOT GREEN (no bug, but required action not seen done by the service: {})",
+                names.join(", ")
+            )
         } else if clean.passed_runs > 0 {
             "PASS (no bugs discovered)".to_string()
         } else {
@@ -250,6 +314,19 @@ impl ExploreReport {
             clean.total_actions,
             clean.coverage_pct
         ));
+        if clean.swarm {
+            md.push_str("| Swarm | each walk turned on a random part of the actions |\n");
+        }
+        if clean.stopped_by_budget {
+            md.push_str("| Time budget | reached: fewer iterations ran than asked |\n");
+        }
+        if !clean.required_actions.is_empty() {
+            md.push_str(&format!(
+                "| Required Actions | {} of {} seen done by the service |\n",
+                clean.required_actions.len() - clean.missing_required.len(),
+                clean.required_actions.len()
+            ));
+        }
         md.push_str(&format!("| Bugs Found | {} |\n", clean.bugs_found));
         md.push_str(&format!(
             "| Inconclusive Runs | {} |\n",
@@ -300,6 +377,18 @@ impl ExploreReport {
         } else {
             md.push_str("\n| Uncovered | Why |\n| --- | --- |\n");
             for gap in &clean.gaps {
+                md.push_str(&format!(
+                    "| `{}` | {} |\n",
+                    md_cell(&gap.action),
+                    md_cell(&gap.reason)
+                ));
+            }
+            md.push('\n');
+        }
+
+        if !clean.missing_required.is_empty() {
+            md.push_str("## Required Actions Not Seen\n\n| Required | Why |\n| --- | --- |\n");
+            for gap in &clean.missing_required {
                 md.push_str(&format!(
                     "| `{}` | {} |\n",
                     md_cell(&gap.action),
@@ -441,6 +530,10 @@ pub(super) fn build_explore_report(
         coverage_pct,
         simulated_actions,
         gaps,
+        required_actions: Vec::new(),
+        missing_required: Vec::new(),
+        swarm: false,
+        stopped_by_budget: false,
         bugs_found: shrunk_repros.len(),
         inconclusive_runs,
         forbidden_calls,

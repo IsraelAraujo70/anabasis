@@ -23,9 +23,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn wallet_action_map() -> ActionMap {
-    ActionMap::parse_str(
-        r#"id_prefix: wallet-explore
+fn wallet_map_yaml() -> &'static str {
+    r#"id_prefix: wallet-explore
 requires:
   services: [wallet]
 formal:
@@ -77,9 +76,11 @@ calls:
     POST: wallet/tx/refund
     body: { tx: "{{param.0}}" }
     expect: 200
-"#,
-    )
-    .unwrap()
+"#
+}
+
+fn wallet_action_map() -> ActionMap {
+    ActionMap::parse_str(wallet_map_yaml()).unwrap()
 }
 
 /// The actions the events of `trace` run, without the forbidden calls.
@@ -406,6 +407,9 @@ services:
         max_bugs: 1,
         shrink_budget: 10,
         interleave: 0,
+        swarm: false,
+        require: &[],
+        budget_min: None,
         out_dir: None,
     };
     assert!(validate_explore_options(&wb, &base).is_ok());
@@ -889,4 +893,154 @@ internal: [Approve]
         assert_eq!(again.unwrap().events.len(), trace.events.len());
     }
     assert!(seen > 0);
+}
+
+#[test]
+fn a_required_action_that_the_service_was_not_seen_doing_is_not_green() {
+    let declared: Vec<String> = ["Approve", "FailAndReverse", "OpenAndDebit", "Refund"]
+        .map(String::from)
+        .to_vec();
+    let map = wallet_action_map();
+    let tmp = tempfile::tempdir().unwrap();
+    let build = |seen: &SeenActions| {
+        build_explore_report(
+            "W.tla".to_string(),
+            1,
+            8,
+            3,
+            &declared,
+            &map,
+            seen,
+            8,
+            0,
+            0,
+            Duration::from_millis(1),
+            Vec::new(),
+            tmp.path().to_path_buf(),
+        )
+    };
+    // Every run conformed, and none of them showed the service doing `Refund`: it was only
+    // inferred. Without `--require` this is green.
+    let seen = SeenActions {
+        covered: ["Approve", "FailAndReverse", "OpenAndDebit"]
+            .map(String::from)
+            .into(),
+        inferred: ["Refund".to_string()].into(),
+        ..SeenActions::default()
+    };
+    let plain = build(&seen);
+    assert_eq!(plain.exit_code(), crate::cli::EXIT_OK);
+
+    let required = ["Refund".to_string(), "OpenAndDebit".to_string()];
+    let report = build(&seen).require(&required);
+    assert_eq!(report.exit_code(), crate::cli::EXIT_NOT_OBSERVED);
+    assert_eq!(report.missing_required.len(), 1);
+    assert_eq!(report.missing_required[0].action, "Refund");
+    assert_eq!(
+        report.missing_required[0].reason,
+        "only inferred: no value read shows what it did"
+    );
+    let md = report.render_markdown();
+    assert!(md.contains("NOT GREEN"), "{md}");
+    assert!(md.contains("Required Actions Not Seen"), "{md}");
+    let json: Value = serde_json::from_str(&serialize_redacted_json(&report).unwrap()).unwrap();
+    assert_eq!(json["missing_required"][0]["action"], "Refund");
+    assert_eq!(json["required_actions"], serde_json::json!(required));
+
+    // A simulated action is not a service doing it either.
+    let simulated = SeenActions {
+        simulated: ["Refund".to_string()].into(),
+        covered: seen.covered.clone(),
+        ..SeenActions::default()
+    };
+    let report = build(&simulated).require(&required);
+    assert_eq!(report.exit_code(), crate::cli::EXIT_NOT_OBSERVED);
+
+    // Seen by the service: green again. A bug still outranks it.
+    let all = SeenActions {
+        covered: declared.iter().cloned().collect(),
+        ..SeenActions::default()
+    };
+    let report = build(&all).require(&required);
+    assert_eq!(report.exit_code(), crate::cli::EXIT_OK);
+    assert!(report.missing_required.is_empty());
+    let mut bug = build(&seen).require(&required);
+    bug.bugs_found = 1;
+    assert_eq!(bug.exit_code(), crate::cli::EXIT_FAIL);
+
+    // Nothing passed: the environment is to blame, not the action.
+    let mut none = build(&seen).require(&required);
+    none.passed_runs = 0;
+    assert_eq!(none.exit_code(), crate::cli::EXIT_INCONCLUSIVE);
+}
+
+#[test]
+fn a_required_name_the_model_lacks_or_nothing_can_see_is_refused() {
+    let declared: Vec<String> = ["Approve", "FailAndReverse", "OpenAndDebit", "Refund"]
+        .map(String::from)
+        .to_vec();
+    let map = wallet_action_map();
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    let ok = check_required(&names(&["Refund", "Refund", "Approve"]), &declared, &map).unwrap();
+    assert_eq!(ok, names(&["Refund", "Approve"]));
+
+    let err = check_required(&names(&["Refnd"]), &declared, &map).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("'Refnd' is not an action of the model"),
+        "{err}"
+    );
+    assert!(err.contains("Approve, FailAndReverse"), "{err}");
+
+    // In the model, but not in the map: no run could see it.
+    let partial = ActionMap::parse_str(&wallet_map_yaml().replace(
+        "  Refund:\n    POST: wallet/tx/refund\n    body: { tx: \"{{param.0}}\" }\n    expect: 200\n",
+        "",
+    ))
+    .unwrap();
+    let err = check_required(&names(&["Refund"]), &declared, &partial).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not in the action map"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn a_swarm_walk_is_the_same_for_the_same_seed_and_turns_actions_off() {
+    let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+    let map = wallet_action_map();
+    let formal = build_probe_formal_spec(&wallet_tla, None, &map).unwrap();
+    let roots = vec![wallet_tla.parent().unwrap().to_path_buf()];
+    let walks = |seed: u64, swarm: bool, keep_on: &[&str]| {
+        let driver = ModelDriver::spawn_swarm(
+            formal.clone(),
+            FormalDefaults::default(),
+            roots.clone(),
+            &map,
+            seed,
+            swarm,
+        )
+        .unwrap();
+        let keep: BTreeSet<String> = keep_on.iter().map(|s| s.to_string()).collect();
+        (0..24)
+            .map(|_| {
+                let trace = driver
+                    .generate_trace_keeping(6, 0.0, &BTreeSet::new(), &keep)
+                    .unwrap();
+                called_actions(&trace)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let all = ["Approve", "FailAndReverse", "OpenAndDebit", "Refund"];
+    let a = walks(7, true, &[]);
+    assert_eq!(a, walks(7, true, &[]), "the same seed, the same walks");
+    assert_ne!(a, walks(8, true, &[]));
+    assert_ne!(a, walks(7, false, &[]), "the swarm changes the walks");
+    // Some walk leaves out an action that another one makes.
+    let distinct = |walk: &Vec<String>| walk.iter().collect::<BTreeSet<_>>().len();
+    assert!(a.iter().any(|walk| distinct(walk) < 4), "{a:?}");
+    // With nothing to turn off, it is the plain walk: the swarm draws apart from the walk.
+    assert_eq!(walks(7, true, &all), walks(7, false, &[]));
 }

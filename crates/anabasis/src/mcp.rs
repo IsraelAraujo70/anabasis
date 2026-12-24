@@ -530,6 +530,12 @@ struct ExploreArgs {
     #[serde(default)]
     interleave: usize,
     #[serde(default)]
+    swarm: bool,
+    #[serde(default)]
+    require: Vec<String>,
+    #[serde(default)]
+    budget_min: Option<u64>,
+    #[serde(default)]
     out: Option<PathBuf>,
 }
 
@@ -725,6 +731,9 @@ fn exec_explore(args: ExploreArgs) -> Result<(u8, Value)> {
             max_bugs: args.max_bugs,
             shrink_budget: args.shrink_budget,
             interleave: args.interleave,
+            swarm: args.swarm,
+            require: &args.require,
+            budget_min: args.budget_min,
             out_dir: args.out.as_deref(),
         },
     )?;
@@ -847,6 +856,9 @@ pub fn list_tools() -> Vec<Value> {
                     "max_bugs": { "type": "integer", "minimum": 1 },
                     "shrink_budget": { "type": "integer", "minimum": 0 },
                     "interleave": { "type": "integer", "minimum": 0, "description": "Schedules to try per run, controlling the order of each concurrent burst in Postgres (0 = off)." },
+                    "swarm": { "type": "boolean", "description": "Each walk turns on only a random half of the actions." },
+                    "require": { "type": "array", "items": { "type": "string" }, "description": "Actions the service has to be seen doing; if one is not, the exit code is 4." },
+                    "budget_min": { "type": "integer", "minimum": 1, "description": "Minutes after which no walk starts." },
                     "out": { "type": "string" },
                     "config": { "type": "string" },
                     "workdir": { "type": "string" },

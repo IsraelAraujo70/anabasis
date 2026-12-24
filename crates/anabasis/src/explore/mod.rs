@@ -91,7 +91,29 @@ pub struct ExploreOptions<'a> {
     pub shrink_budget: usize,
     /// Schedules to try per run with a concurrent burst; 0 leaves the order to chance.
     pub interleave: usize,
+    /// Each walk turns on only a random part of the actions of the map.
+    pub swarm: bool,
+    /// Actions that have to be seen done by the service: if one is not, the result is not green.
+    pub require: &'a [String],
+    /// Minutes after which no walk starts; `None` leaves it to `iterations`.
+    pub budget_min: Option<u64>,
     pub out_dir: Option<&'a Path>,
+}
+
+/// What `explore --dry-run` says of the walks it made: nothing is called, and no service starts.
+/// A walk counts every action it makes as seen, which is what a run that conforms would show.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WalkPlan {
+    pub spec: String,
+    pub seed: u64,
+    pub swarm: bool,
+    pub walks: usize,
+    pub steps: usize,
+    pub total_actions: usize,
+    pub actions: Vec<String>,
+    /// Different steps taken alone (a state, a call, the state it leads to). A burst is not one.
+    pub transitions: usize,
+    pub states: usize,
 }
 
 /// The search `--interleave` asks of every burst.
@@ -220,27 +242,114 @@ pub(super) fn execute_candidate(
     )
 }
 
-/// Validates inputs, compiles the TLA+ model, runs model-guided exploration
-/// against the live API, automatically shrinks discovered bugs, and writes
-/// `repro-<n>.yaml`, `repro-<n>-replay.{html,md}`, `explore.json`, and `explore.md`.
-pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<ExploreReport> {
-    validate_explore_options(workbench, &opts)?;
+/// Checks the options, loads the map, and compiles the model (an error here is exit `3`).
+fn open_model(
+    workbench: &Workbench,
+    opts: &ExploreOptions<'_>,
+) -> Result<(ActionMap, ModelDriver, Vec<String>)> {
+    validate_explore_options(workbench, opts)?;
 
     let action_map = ActionMap::load(opts.map)?;
     validate_action_map_against_config(&action_map, workbench)?;
 
     let probe_formal = build_probe_formal_spec(opts.spec, opts.cfg, &action_map)?;
     let model_search_roots = build_search_roots(workbench, opts.spec, opts.map);
-    let output_search_roots = build_output_search_roots(workbench);
 
-    // Pre-validate and compile the TLA+ model (returns Err -> exit 3 on any invalid TLA+/cfg).
-    let driver = ModelDriver::spawn(
+    let driver = ModelDriver::spawn_swarm(
         probe_formal,
         workbench.config.formal.clone(),
         model_search_roots,
         &action_map,
         opts.seed,
+        opts.swarm,
     )?;
+    let required = check_required(opts.require, &driver.info.declared_actions, &action_map)?;
+    Ok((action_map, driver, required))
+}
+
+/// The actions to require, once each. One that the model does not have, or that no run could
+/// see the service do, is refused before a service starts.
+fn check_required(
+    require: &[String],
+    declared: &[String],
+    action_map: &ActionMap,
+) -> Result<Vec<String>> {
+    let mut required: Vec<String> = Vec::new();
+    for action in require {
+        if !declared.contains(action) {
+            bail!(
+                "--require '{action}' is not an action of the model. Its actions are: {}.",
+                declared.join(", ")
+            );
+        }
+        if let Some(why) = action_map.cannot_exercise(action) {
+            bail!("--require '{action}' can never be seen done by the service: {why}");
+        }
+        if !required.contains(action) {
+            required.push(action.clone());
+        }
+    }
+    Ok(required)
+}
+
+/// Makes the walks of an exploration and says what they reach, without running any of them.
+pub fn plan_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<WalkPlan> {
+    let (_, driver, required) = open_model(workbench, &opts)?;
+    let mut actions: BTreeSet<String> = BTreeSet::new();
+    let mut edges: HashSet<(u64, String, u64)> = HashSet::new();
+    let mut states: HashSet<u64> = HashSet::new();
+    let mut steps = 0;
+    for _ in 0..opts.iterations {
+        let pending: BTreeSet<String> = required
+            .iter()
+            .filter(|a| !actions.contains(*a))
+            .cloned()
+            .collect();
+        let trace =
+            driver.generate_trace_keeping(opts.max_depth, opts.concurrency, &actions, &pending)?;
+        steps += trace.events.len();
+        states.extend(&trace.visited_state_hashes);
+        edges.extend(trace.edges.iter().cloned());
+        for event in &trace.events {
+            match event {
+                CandidateEvent::Sequential { transition, .. } => {
+                    actions.insert(transition.action.clone());
+                }
+                CandidateEvent::ConcurrentBurst { transitions, .. } => {
+                    actions.extend(transitions.iter().map(|t| t.action.clone()));
+                }
+                CandidateEvent::Forbidden { .. } => {}
+            }
+        }
+    }
+    Ok(WalkPlan {
+        spec: display_path(&driver.info.spec_path),
+        seed: opts.seed,
+        swarm: opts.swarm,
+        walks: opts.iterations,
+        steps,
+        total_actions: driver.info.declared_actions.len(),
+        actions: actions.into_iter().collect(),
+        transitions: edges.len(),
+        states: states.len(),
+    })
+}
+
+/// Validates inputs, compiles the TLA+ model, runs model-guided exploration
+/// against the live API, automatically shrinks discovered bugs, and writes
+/// `repro-<n>.yaml`, `repro-<n>-replay.{html,md}`, `explore.json`, and `explore.md`.
+pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<ExploreReport> {
+    let (action_map, driver, required) = open_model(workbench, &opts)?;
+    let output_search_roots = build_output_search_roots(workbench);
+    let deadline = opts
+        .budget_min
+        .map(|minutes| Instant::now() + std::time::Duration::from_secs(minutes.saturating_mul(60)));
+    let mut stopped_by_budget = false;
+    let finish = |report: ExploreReport, stopped_by_budget: bool| ExploreReport {
+        swarm: opts.swarm,
+        stopped_by_budget,
+        ..report.require(&required)
+    };
 
     let resolved_sha: Option<String> = match opts.sha {
         Some(sha_ref) => Some(workbench.resolve_sha(sha_ref)?),
@@ -296,6 +405,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             Vec::new(),
             out_dir.clone(),
         );
+        let report = finish(report, false);
         write_explore_outputs(&out_dir, &report)?;
         return Ok(report);
     }
@@ -310,7 +420,22 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let mut forbidden_calls = 0usize;
 
     'walks: for iter_idx in 1..=opts.iterations {
-        let mut trace = driver.generate_trace(opts.max_depth, opts.concurrency, &seen.any())?;
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            stopped_by_budget = true;
+            break;
+        }
+        // A swarm walk may turn off anything but what the service still has to be seen doing.
+        let pending: BTreeSet<String> = required
+            .iter()
+            .filter(|action| !seen.covered.contains(*action))
+            .cloned()
+            .collect();
+        let mut trace = driver.generate_trace_keeping(
+            opts.max_depth,
+            opts.concurrency,
+            &seen.any(),
+            &pending,
+        )?;
         if trace.events.is_empty() {
             inconclusive_runs += 1;
             executed_iterations += 1;
@@ -491,6 +616,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         out_dir.clone(),
     );
     report.interleave = interleaved;
+    let report = finish(report, stopped_by_budget);
 
     debug_assert_eq!(report.total_actions, total_actions);
     write_explore_outputs(&out_dir, &report)?;
@@ -515,6 +641,9 @@ pub(super) fn validate_explore_options(
     }
     if opts.max_bugs == 0 {
         bail!("--max-bugs must be at least 1");
+    }
+    if opts.budget_min == Some(0) {
+        bail!("--budget-min must be at least 1");
     }
     if opts.interleave > interleave::MAX_SCHEDULES {
         bail!(
