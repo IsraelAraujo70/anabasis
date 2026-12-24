@@ -1628,8 +1628,9 @@ the command to run instead, with the arguments they were given.
   Writes `suite.json`, `suite.md`, and copies replays of non-passing specs into
   `<out>/replays/<id>.{html,md}`. Every non-passing item carries a `cause` and
   every item its time per phase (see [6.5](#65-cause-timing-and-environment-reuse)).
-  With `lifecycle.reuse_environment` specs that need the same environment run
-  back to back on one started environment; the report keeps file order.
+  With `lifecycle.reuse_environment` a worker goes on with the specs that need the
+  environment it has, and takes one another worker is on only when nothing else is
+  left; the report keeps file order.
 - `replay`: Regenerates `replay.html` and `replay.md` from `replay.json`,
   `steps.jsonl`, and optional `formal.json` in `<EVIDENCE_DIR>` without running
   services (no `anabasis.yaml` required). Rejects path traversal / symlinks
@@ -1803,7 +1804,7 @@ lifecycle:
 
 - Reuse is checked with the services' healthchecks first; a service that died is replaced, never reused.
 - A spec of a folder that does not pass on a reused environment is repeated once, as its second attempt, on a brand-new one (the same single retry every failing spec gets, so no third execution), and the two attempts are classified as in [6.2](#62-subcommands): `Fail`/`Inconclusive` with cause `product` followed by `Pass` is `Flaky` (exit `1`, the failing attempt's evidence and cause cited), never `Pass`. The summary names both explanations, intermittent product behavior or state another spec left inside the service, and the remedy for the second: `requires.fresh_environment: true`. `Fail` on both is `Fail`. A reused attempt that was inconclusive for `environment`, `spec`, or `limit` reasons followed by `Pass` stays `Pass` with a warning. `attempts` is `2` and both attempts' evidence is kept. Reuse on or off never changes the status or exit code of an intermittent bug.
-- In `explore`, and for each schedule of an `interleave`, the repeat on a brand-new environment is part of the same run, and decides it. A failure of the product that the repeat does not show is `Inconclusive` with cause `product`. The evidence of the reused run is in `reused/`, inside the evidence of the run.
+- In `explore`, and for each schedule of an `interleave`, the repeat on a brand-new environment is part of the same run, and decides it. A failure of the product that the repeat does not show is `Inconclusive` with cause `product`. The evidence of the reused run is in a folder `reused`, inside the evidence of the run, or in a folder of its own when a file is run without `--out`.
 - A passing run keeps its environment for the next one; any other run tears it down. So does a run that leaves state anabasis cannot put back: a spec with a `clock` step, a chaos provider in play, or per-run containers/compose (suite-scoped containers are kept and their `setup` hooks re-run on every spec).
 - `pair` and `mutant` never reuse, neither across their sides nor between runs, nor between schedules. `run <SPEC>` always starts from scratch.
 

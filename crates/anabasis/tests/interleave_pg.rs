@@ -1059,6 +1059,8 @@ fn a_service_that_remembers_is_not_kept_between_schedules() {
     let out = project.anabasis(&["run", "specs/race.yaml"]);
     out.expect(0, "cached");
     assert!(out.log.contains("it remembers something"), "{}", out.log);
+    let first = out.json["interleave"]["schedules"].as_u64();
+    assert_eq!(first, Some(4), "{}", out.log);
     // The template, the first schedule, which is repeated on its services, and three more.
     assert_eq!(project.starts_with_proxy().len(), 5, "{}", out.log);
 }
@@ -1088,6 +1090,21 @@ fn a_failure_only_kept_services_show_is_no_verdict() {
     );
     let suite = run(REUSE, &spec, "specs").unwrap();
     assert_eq!(suite.items()[0]["status"], "Flaky", "{}", suite.log);
+
+    // Each failure keeps its evidence and its replay, and the files of the user stay where they are.
+    assert!(suite.items()[0]["replay"].is_string(), "{}", suite.log);
+    let Some(db) = Db::create() else { return };
+    let project = Level2::new(&db, 1, REUSE);
+    project.write("race", &spec);
+    let out = project.dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("notes.txt"), "mine").unwrap();
+    let result = project.anabasis(&["run", "specs/race.yaml", "--out", "out"]);
+    result.expect(2, "with --out");
+    assert!(out.join("notes.txt").is_file());
+    let steps = result.json["steps_file"].as_str().unwrap();
+    let steps = std::fs::read_to_string(project.dir.path().join(steps)).unwrap();
+    assert!(steps.contains("\"mismatch\""), "{steps}");
 
     // The remedy the message names.
     let opted_out = spec.replacen("requires:\n", "requires:\n  fresh_environment: true\n", 1);

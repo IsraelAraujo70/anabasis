@@ -8,6 +8,7 @@
 //! What it cannot reset is memory inside the services, which is why reuse is opt-in.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -123,9 +124,11 @@ pub(super) fn environment_key_for(
     sha: &str,
     required_services: &[String],
 ) -> String {
+    // The order a spec lists its services in says nothing.
+    let services: BTreeSet<&String> = required_services.iter().collect();
     json!({
         "sha": sha,
-        "services": required_services,
+        "services": services,
         "flags": spec.requires.flags,
         "env": spec.requires.env,
         "providers": spec.requires.providers,

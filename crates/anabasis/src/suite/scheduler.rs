@@ -1,6 +1,5 @@
 //! Parallel worker queue, retry-once classification, and budget enforcement for `anabasis run <DIR>`.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -252,14 +251,37 @@ where
     )
 }
 
-/// Like [`execute_queue_with_state`], starting specs in `order` (indexes into `specs`; every
-/// index exactly once) instead of file order. The returned items are always in `specs` order.
-/// The suite uses it to run specs that share an environment back to back. `run_attempt`
-/// also learns whether this is the repeat of a failed first attempt, which a reusing suite
+/// Which of the specs in `waiting` a worker starts next, when `environments[i]` is the environment of
+/// spec `i` and `held[w]` the one worker `w` has. It goes on with its own. Then it takes the largest
+/// group no other worker is on, and only when there is none it starts a second copy of one, for the
+/// group with the most specs left. File order decides the rest.
+fn next_spec(
+    waiting: &[usize],
+    environments: &[String],
+    held: &[Option<&str>],
+    worker: usize,
+) -> Option<usize> {
+    let of = |idx: usize| environments[idx].as_str();
+    let left = |env: &str| waiting.iter().filter(|i| of(**i) == env).count();
+    waiting
+        .iter()
+        .enumerate()
+        .max_by_key(|(at, idx)| {
+            let env = of(**idx);
+            let own = held[worker] == Some(env);
+            let free = !held.contains(&Some(env));
+            (own, free, left(env), std::cmp::Reverse(*at))
+        })
+        .map(|(at, _)| at)
+}
+
+/// Like [`execute_queue_with_state`], for workers that keep the environment of the last spec:
+/// `environments` has the one each spec needs, and a worker prefers the specs that need the one it
+/// has. The returned items are always in `specs` order. `run_attempt` also learns whether this is the repeat of a failed first attempt, which a reusing suite
 /// runs in a brand-new environment.
 pub fn execute_queue_ordered<S, Init, F>(
     specs: &[LoadedSpec],
-    order: Option<&[usize]>,
+    environments: Option<&[String]>,
     parallel: usize,
     budget: Option<Duration>,
     init_worker: Init,
@@ -270,21 +292,29 @@ where
     F: Fn(&mut S, &LoadedSpec, bool) -> Attempt + Sync,
 {
     let suite_start = Instant::now();
-    let queue: Mutex<VecDeque<usize>> = Mutex::new(match order {
-        Some(order) => order.iter().copied().collect(),
-        None => (0..specs.len()).collect(),
-    });
     let results: Mutex<Vec<Option<SuiteItem>>> = Mutex::new(vec![None; specs.len()]);
     let workers = parallel.max(1).min(specs.len().max(1));
+    let waiting: Vec<usize> = (0..specs.len()).collect();
+    let held: Vec<Option<&str>> = vec![None; workers];
+    let queue = Mutex::new((waiting, held));
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
+        for worker in 0..workers {
+            let (queue, results) = (&queue, &results);
+            let (init_worker, run_attempt) = (&init_worker, &run_attempt);
+            scope.spawn(move || {
                 let mut worker_state = init_worker();
                 loop {
                     let next_idx = {
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.pop_front()
+                        let (waiting, held) = &mut *q;
+                        let at = match environments {
+                            Some(environments) => next_spec(waiting, environments, held, worker),
+                            None => (!waiting.is_empty()).then_some(0),
+                        };
+                        let idx = at.map(|at| waiting.remove(at));
+                        held[worker] = idx.zip(environments).map(|(i, e)| e[i].as_str());
+                        idx
                     };
                     let Some(idx) = next_idx else {
                         return;
@@ -371,4 +401,31 @@ where
         .into_iter()
         .flatten()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The specs `worker` takes one after the other, by name.
+    fn taken(environments: &str, held: &[Option<&str>], worker: usize) -> String {
+        let environments: Vec<String> = environments.chars().map(String::from).collect();
+        let mut held = held.to_vec();
+        let mut waiting: Vec<usize> = (0..environments.len()).collect();
+        let mut taken = String::new();
+        while let Some(at) = next_spec(&waiting, &environments, &held, worker) {
+            let env = environments[waiting.remove(at)].as_str();
+            held[worker] = Some(env);
+            taken.push_str(env);
+        }
+        taken
+    }
+
+    #[test]
+    fn a_worker_goes_on_with_its_environment_and_leaves_the_others_theirs() {
+        assert_eq!(taken("abab", &[None], 0), "aabb");
+        assert_eq!(taken("abbcb", &[None], 0), "bbbac");
+        // Worker 1 is on `b`, the largest: worker 0 joins it only when nothing else is left.
+        assert_eq!(taken("abbcbb", &[Some("a"), Some("b")], 0), "acbbbb");
+    }
 }

@@ -346,7 +346,6 @@ pub(crate) fn search(
     let mut warnings: Vec<String> = Vec::new();
     let mut fresh = true;
     let mut compared = false;
-    let mut remembers = false;
     loop {
         // The first schedule once more, to compare.
         let again = done == 1 && !compared && more_than_one && kept();
@@ -395,8 +394,15 @@ pub(crate) fn search(
                 })
                 .collect();
             if again {
-                remembers = result.reused_environment && sent != last;
-                fresh = remembers || !result.reused_environment;
+                fresh = !result.reused_environment || sent != last;
+                if fresh && result.reused_environment {
+                    warnings.push(
+                        "every schedule started its own environment: a service kept from the first \
+                         one did not send the same commands again, so it remembers something"
+                            .into(),
+                    );
+                    result.warning = Some(warnings.join("; "));
+                }
             } else {
                 seen.insert(summary.orders());
                 last.extend(sent);
@@ -418,15 +424,10 @@ pub(crate) fn search(
                     inconclusive = Some(result);
                 }
             }
+            // The repeat of the first schedule only compares.
+            Outcome::Pass if again => {}
             Outcome::Pass => latest = Some(result),
         }
-    }
-    if remembers {
-        warnings.push(
-            "every schedule started its own environment: a service kept from the first one did not \
-             send the same commands again, so it remembers something"
-                .into(),
-        );
     }
     let mut result = inconclusive
         .or(latest)

@@ -22,8 +22,9 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 **Changed**
 
+- With `--parallel`, each worker of a suite that reuses the environment stays on one group of specs instead of sharing every group, so fewer environments are started. The order in which a spec lists its services no longer makes it another environment.
 - The logs of kept services are emptied after the database is recreated, not before, so what a service logs about losing its connections is not taken for the next spec's.
-- Library: `LifecycleConfig` has `reset_reused`, and `RunOnceOptions` has `confirm_reused` and `reuse_between_schedules`.
+- Library: `group_by_environment` is gone, and `execute_queue_ordered` takes the environment of each spec instead of an order; `LifecycleConfig` has `reset_reused`, and `RunOnceOptions` has `confirm_reused` and `reuse_between_schedules`.
 
 ## 3.0.0 - 2026-12-22
 

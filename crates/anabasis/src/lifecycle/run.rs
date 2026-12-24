@@ -45,24 +45,29 @@ enum WarmMode<'a> {
     },
 }
 
-/// Moves the evidence of `result` from `dir` to `dir/reused`, to leave `dir` to the repeat.
+/// Moves the evidence of `result` from `dir` to a new `dir/reused`, to leave `dir` to the repeat.
+/// `dir` may be a folder of the user, so only what a run writes is touched.
 fn set_aside(dir: &Path, result: &mut RunResult) -> Result<()> {
-    let aside = dir.join("reused");
-    let _ = std::fs::remove_dir_all(&aside);
-    std::fs::create_dir(&aside).with_context(|| format!("failed to create {}", aside.display()))?;
+    let aside = create_unique_dir(dir, "reused")?;
     for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path != aside
-            && let Some(name) = path.file_name()
-        {
-            std::fs::rename(&path, aside.join(name))?;
+        let entry = entry?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        let of_a_run = ["steps.jsonl", "formal.json", "providers.json"].contains(&&*text)
+            || ["replay.", "provider-", "service-", "chaos-"]
+                .iter()
+                .any(|prefix| text.starts_with(prefix));
+        if of_a_run && entry.file_type()?.is_file() {
+            std::fs::rename(entry.path(), aside.join(&name))?;
         }
     }
-    for path in [
+    let report = result.formal.as_mut().map(|f| &mut f.report_path);
+    let paths = [
         &mut result.evidence_dir,
         &mut result.steps_dir,
         &mut result.steps_file,
-    ] {
+    ];
+    for path in paths.into_iter().chain(&mut result.replay).chain(report) {
         if let Ok(inside) = path.strip_prefix(dir) {
             *path = aside.join(inside);
         }
