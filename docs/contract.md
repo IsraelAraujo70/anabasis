@@ -71,6 +71,7 @@ sequential implementation slices:
 | `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture | Slice 2–16A |
 | `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, Postgres template DB + unprivileged role, hook runner | Slice 3 / 16A |
 | `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) | v3 |
+| `stand_in.rs` | Serves the files of `providers/` of a flow file (Section 6.4.2) | v3 |
 | `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) | v3 |
 | `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 / 16A |
 | `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
@@ -2088,7 +2089,7 @@ readFrom(order, table('orders', 'id = {id}'), { paid: 'paid_at IS NOT NULL', sta
 |---|---|
 | `GET(path, { as, headers })` | JSON of the first service. A place is a dotted path (`data.items.0.status`). A 404 of a path with `{id}` says that the row does not exist |
 | `table(name, condition)` | The Postgres of `database`. `{id}` is a parameter, without quotes. A place is a column or any SQL (`count(*)`, `upper(state)`). With places, only the fields that have one are read there. All the tables are read in one statement, so they are of the same moment. A `NULL` is refused: say what it means |
-| `fake(name)` | What the stand-in of a provider knows. Not read yet |
+| `fake(name)` | What a file of `providers/` counted, only for a `one`: `calls`, an answer (`paid`: how many times it was given), a route (`POST /charges`: how many times it was called), or a sum of them, `calls - refused` |
 
 A `one` or `many` may be in several places. A field with a place of its own goes there, and
 the others go to the `readFrom` without places. A field that is `null` in a JSON is not read. A row that does not exist counts as the file
@@ -2123,8 +2124,31 @@ the order cannot be controlled, the requests are sent at the same moment and go 
 `--tries` times (default 1). The result says which of the two it was (`order`), and why. A green by
 chance is weaker, and a red by chance may not come back.
 
-**Not yet:** a flow that begins with `webhook`, `clock` or `someone`, and `called()` and
-`answers()` of a provider. A scenario with one of them is `not_run` (exit `2`).
+**Providers.** Each `providers/<name>.ts` that `answers(charge, '<name>')` names is served by the
+binary on a loopback port, and the variable of its `standsFor` has the address for the service.
+`{id}` of the path and `{body.amount}` of the request go into a reply; a text that is only one of
+them becomes the value itself, so a number stays one. The calls are in
+`provider-<name>.log.jsonl`. One that no route takes gets a 404, and a warning.
+
+- In a scenario with `charge.called()` or `charge.answers('paid')`, each call to a route with several
+  answers is held until the scenario answers, the oldest first. In the others, the route gives its
+  first answer.
+- A call of the test ends with its response, or once a stand-in holds what it asked. One that went on
+  to ask the provider was not refused, and is held to the design so. One that does neither, next to
+  one that is held, most likely waits for a lock of that one: after 2 seconds the scenario goes on.
+- `called()` and `answers()` wait for the call for `--until-s` seconds. `answers()` ends when the
+  service answers the call of the test, or asks a provider again. When no call of the test is open, as
+  with a consumer, nobody outside sees that end: it is taken from a service that looked the same for
+  half a second. After those, wait with `until` and not with `expect`.
+- What the service answers to a call once the provider had answered is in the report, and the design
+  does not say what it has to be. A 5xx there is a warning, and a call that is lost is exit `2`.
+- With two calls in a `together`, the requests go by chance: one that is held cannot be ordered in
+  the database.
+- With modes (`answers(charge, 'bank', { paid: 'default' })`) the program is yours, and goes in
+  the `providers` of the setup. A scenario cannot answer for it (`not_run`).
+
+**Not yet:** a flow that begins with `webhook`, `clock` or `someone`. A scenario with one of them is
+`not_run` (exit `2`).
 
 **Exit codes:** `3` when some scenario is `invalid`, then `1` when one failed, then `2` when one
 is `inconclusive` or `not_run`, and `0` when all passed. Other errors of the file or of the
@@ -2139,7 +2163,7 @@ added; `version` changes when one is renamed or goes away.
 | `version`, `experimental`, `file`, `sha`, `status`, `exit_code`, `out` | `status` as of a scenario |
 | `scenarios[]` | `name`, `text`, `file`, `line`, `kind` (`scenario` or `regression`), `status` (`passed`, `failed`, `inconclusive`, `not_run`, `invalid`), `cause` ([6.5](#65-cause-timing-and-environment-reuse)), `message`, `order`, `steps`, `claims`, `rules`, `not_read` (`what`, `why`), `warnings`, `evidence`, `replay`, `duration_ms` |
 | `scenarios[].order` | `{ by: "postgres", times, every_switch, orders }` or `{ by: "chance", times, why }`. Absent without `together` |
-| `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`method`, `path`, `persona`, `body`, `status`, `response`) |
+| `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`method`, `path`, `persona`, `body`, `status`, `response`), or `provider` (`name`, `call`, `answer`, `reply`) |
 | `scenarios[].claims[]` | Each `expect` and `until`: `kind`, `text`, `file`, `line`, `status`, `seen`, `expected`, `found`, `read`, `why`, `evidence` |
 | `scenarios[].rules[]` | Each `never` in that scenario: `text`, `file`, `line`, `status`, `seen`, `looks` and `checked` (how many times the service was read, and in how many it could tell), `read`, `why`, `evidence` |
 | `rules[]` | Each `never` over all the scenarios: `text`, `file`, `line`, `status`, `seen`, `read`, `why`, `evidence[]` |

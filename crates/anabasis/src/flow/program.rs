@@ -265,6 +265,7 @@ pub enum Sent {
 /// Where a `one`, a `many` or a topic is in the service.
 #[derive(Debug)]
 pub struct Reading {
+    pub at: At,
     /// `None` for a topic.
     pub of: Option<EntityId>,
     pub from: Origin,
@@ -357,6 +358,7 @@ pub enum SceneKind {
 #[derive(Debug)]
 pub struct StandIn {
     pub at: At,
+    pub provider: FunctionId,
     pub name: String,
     pub words: Vec<String>,
     pub has_modes: bool,

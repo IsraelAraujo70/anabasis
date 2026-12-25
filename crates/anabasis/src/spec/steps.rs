@@ -55,6 +55,31 @@ pub enum Step {
     /// A look at the service for a flow file. No YAML has it.
     #[serde(skip)]
     Look(LookStep),
+    /// The calls of a flow file that answers for a provider. No YAML has it.
+    #[serde(skip)]
+    Send(SendStep),
+    /// What a flow file says of a provider. No YAML has it.
+    #[serde(skip)]
+    Provider(ProviderStep),
+}
+
+/// Requests that go at the same moment, and may be held by a stand-in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendStep {
+    pub name: String,
+    pub requests: Vec<HttpRequest>,
+    pub within: std::time::Duration,
+}
+
+/// The service calls a provider, which answers this when there is an answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderStep {
+    pub name: String,
+    pub provider: String,
+    pub answer: Option<String>,
+    pub within: std::time::Duration,
+    /// What to read, to tell when the service stopped changing.
+    pub(crate) look: crate::flow::look::Look,
 }
 
 /// What a flow file asks of the service at a point of a scenario.
@@ -83,6 +108,8 @@ impl Step {
             Step::Chaos(s) => &s.name,
             Step::Clock(s) => &s.name,
             Step::Look(s) => &s.name,
+            Step::Send(s) => &s.name,
+            Step::Provider(s) => &s.name,
         }
     }
 
@@ -103,7 +130,7 @@ impl Step {
             Step::Sqs(s) => s.role,
             Step::Chaos(s) => s.effective_role(),
             Step::Clock(s) => s.role,
-            Step::Look(_) => Role::Proof,
+            Step::Look(_) | Step::Send(_) | Step::Provider(_) => Role::Proof,
         }
     }
 
@@ -122,7 +149,11 @@ impl Step {
             Step::Sqs(s) => s.observe.as_ref(),
             Step::Chaos(s) => s.observe.as_ref(),
             Step::Clock(s) => s.observe.as_ref(),
-            Step::Compute(_) | Step::Sleep(_) | Step::Look(_) => None,
+            Step::Compute(_)
+            | Step::Sleep(_)
+            | Step::Look(_)
+            | Step::Send(_)
+            | Step::Provider(_) => None,
         }
     }
 
@@ -146,7 +177,11 @@ impl Step {
             Step::Sqs(s) => Some(&mut s.observe),
             Step::Chaos(s) => Some(&mut s.observe),
             Step::Clock(s) => Some(&mut s.observe),
-            Step::Compute(_) | Step::Sleep(_) | Step::Look(_) => None,
+            Step::Compute(_)
+            | Step::Sleep(_)
+            | Step::Look(_)
+            | Step::Send(_)
+            | Step::Provider(_) => None,
         }
     }
 }

@@ -189,6 +189,14 @@ impl ReproductionSpec {
             formal.check_hidden_actions(config.formal.default_hidden)?;
             self.check_observations_without_action(formal, &config.formal)?;
         }
+        let providers = self.requires.providers.len() + self.requires.stand_ins.len();
+        if !self.requires.stand_ins.is_empty() && providers > config.providers.max_per_run {
+            bail!(
+                "{providers} providers stand in this run, and providers.max_per_run in \
+                 anabasis.yaml is {}",
+                config.providers.max_per_run
+            );
+        }
         if self.requires.providers.len() > config.providers.max_per_run {
             bail!(
                 "reproduction '{}' declares {} providers, exceeding config providers.max_per_run ({})",
@@ -232,6 +240,19 @@ impl ReproductionSpec {
                 active_chaos_vars.insert(cp.name.clone(), var.clone());
             } else {
                 active_chaos_vars.remove(&cp.name);
+            }
+        }
+        let mut taken: BTreeSet<&str> = (self.requires.env.keys().map(String::as_str))
+            .chain((self.requires.providers.iter()).filter_map(|p| p.env_var.as_deref()))
+            .chain(active_chaos_vars.values().map(String::as_str))
+            .collect();
+        for s in &self.requires.stand_ins {
+            if !taken.insert(&s.env_var) {
+                bail!(
+                    "providers/{}.ts stands for '{}', which something else already sets",
+                    s.name,
+                    s.env_var
+                );
             }
         }
         let mut seen_merged_vars = BTreeSet::new();
@@ -680,6 +701,7 @@ pub(crate) fn step_forges_origin_ip(step: &Step) -> bool {
     match step {
         Step::Http(h) => has_ip(&h.headers),
         Step::HttpConcurrent(s) => s.requests.iter().any(|r| has_ip(&r.headers)),
+        Step::Send(s) => s.requests.iter().any(|r| has_ip(&r.headers)),
         Step::WaitUntil(w) => step_forges_origin_ip(&w.step),
         _ => false,
     }
@@ -698,6 +720,9 @@ fn collect_step_services(step: &Step, out: &mut Vec<String>) {
                     out.push(svc.clone());
                 }
             }
+        }
+        Step::Send(s) => {
+            out.extend(s.requests.iter().filter_map(|r| r.service.clone()));
         }
         Step::Log(l) => out.push(l.service.clone()),
         Step::Chaos(c) => {
@@ -775,6 +800,7 @@ fn validate_step_against_config(
 
     match step {
         Step::Http(h) => check_req(&h.as_request(), &h.name),
+        Step::Send(s) => s.requests.iter().try_for_each(|r| check_req(r, &s.name)),
         Step::HttpConcurrent(s) => {
             for r in &s.requests {
                 check_req(r, &s.name)?;

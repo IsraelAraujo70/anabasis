@@ -9,12 +9,14 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::cause::Cause;
+use crate::env_guard::{self, EnvOrigin};
 use crate::flow::look::{Ask, Asks, Look};
 use crate::flow::{FlowFile, Scenic};
 use crate::lifecycle::Workbench;
 use crate::spec::{
     HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
-    LookStep, ReproductionSpec, Requires, Role, StatusExpect, StatusOneOf, Step,
+    LookStep, ProviderStep, ReproductionSpec, Requires, Role, SendStep, StatusExpect, StatusOneOf,
+    Step,
 };
 
 use super::report::{ScenarioRun, Status};
@@ -107,8 +109,13 @@ impl Plan {
                             "'{flow}' does not begin with a request, and nothing else begins a flow"
                         )
                     }
-                    Scenic::Provider => "nothing stands for a provider".into(),
-                    Scenic::Until | Scenic::Expect => return None,
+                    Scenic::Provider(None, _) => {
+                        return Some(format!(
+                            "line {line}: only a file of `providers/` can wait for the scenario to \
+                             answer: `answers(bank, 'bank')`, without modes"
+                        ));
+                    }
+                    Scenic::Provider(Some(_), _) | Scenic::Until | Scenic::Expect => return None,
                 };
                 Some(format!("line {line}: {what} in `run` yet"))
             })?;
@@ -132,10 +139,15 @@ impl Plan {
                 headers: headers.into_iter().collect(),
                 ..self.request(HttpMethod::Get, path)
             }),
-            Ask::Tables { .. } => None,
+            Ask::Tables { .. } | Ask::StandIn(_) => None,
         });
         let gets = gets.enumerate().map(|(n, r)| http(format!("read {n}"), r));
         spec.steps.extend(gets);
+        for s in &spec.requires.stand_ins {
+            let (var, guard) = (&s.env_var, &workbench.config.env_guard);
+            env_guard::validate_env(EnvOrigin::Env, var, "http://127.0.0.1:1", guard)
+                .with_context(|| format!("providers/{}.ts: standsFor", s.name))?;
+        }
         spec.validate()?;
         spec.validate_against_config(&workbench.config)
     }
@@ -172,6 +184,9 @@ impl Plan {
     ) -> (ReproductionSpec, Vec<Option<usize>>) {
         let mut steps = Vec::new();
         let mut of_step = Vec::new();
+        let mut requires = self.requires.clone();
+        requires.stand_ins = self.file.stand_ins(i);
+        let holds = requires.stand_ins.iter().any(|s| s.holds);
         let look = |name: String, asks: Asks| {
             Step::Look(LookStep {
                 name,
@@ -196,6 +211,12 @@ impl Plan {
                         })
                         .collect();
                     steps.push(match requests.len() {
+                        // A call may stay in the middle.
+                        _ if holds => Step::Send(SendStep {
+                            name: name.clone(),
+                            requests,
+                            within,
+                        }),
                         1 => http(name.clone(), requests.into_iter().next().expect("one")),
                         _ => Step::HttpConcurrent(HttpConcurrentStep {
                             name: name.clone(),
@@ -220,7 +241,17 @@ impl Plan {
                 }
                 Scenic::Until => steps.push(look(name, Asks::Until { step, within })),
                 Scenic::Expect => steps.push(look(name, Asks::Expect { step })),
-                Scenic::Provider => continue,
+                Scenic::Provider(provider, answer) => {
+                    steps.push(Step::Provider(ProviderStep {
+                        name: name.clone(),
+                        provider: provider.unwrap_or_default(),
+                        answer,
+                        within,
+                        look: self.look(i, Asks::Rules),
+                    }));
+                    of_step.push(Some(step));
+                    steps.push(look(format!("{name} (after it)"), Asks::Rules));
+                }
             }
             of_step.push(Some(step));
         }
@@ -230,7 +261,7 @@ impl Plan {
             title: self.file.scenario_text(i).0,
             source: self.file.label().to_string(),
             tags: Vec::new(),
-            requires: self.requires.clone(),
+            requires,
             formal: None,
             steps,
         };

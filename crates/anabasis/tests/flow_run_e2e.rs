@@ -394,3 +394,315 @@ fn what_cannot_run_is_refused_or_not_run() {
     std::fs::write(dir.path().join("a.yaml"), "").unwrap();
     run(dir.path(), &["a.yaml", "--tries", "2"]).says(3, &["need a flow file"]);
 }
+
+/// An order that a bank charges.
+const TILL: &str = r#"
+import json, os, threading, time, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+order = {"status": "OPEN"}
+lock = threading.Lock()
+MODE = os.environ.get("MODE", "")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask(path):
+    body = json.dumps({"amount": 4}).encode()
+    url = os.environ["BANK_URL"] + path
+    request = urllib.request.Request(url, body, {"content-type": "application/json"}, method="POST")
+    try:
+        with opener.open(request, timeout=20) as answer:
+            return answer.status, json.loads(answer.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+def charge():
+    status, body = ask("/charges/o1")
+    if MODE == "hangs":
+        time.sleep(30)
+    good = status == 201 and body == {"id": "ch_o1", "amount": 4}
+    order["status"] = "PAID" if good else "REFUSED"
+    if good and MODE != "quiet":
+        ask("/receipts")
+    if MODE == "nosy":
+        ask("/unknown")
+
+def pay():
+    if MODE.startswith("lock"):
+        with lock:
+            if order["status"] != "OPEN" and MODE != "locks but does not look":
+                return 409
+            order["status"] = "CHARGING"
+            charge()
+            return 200
+    with lock:
+        no = order["status"] not in (["OPEN", "CHARGING"] if MODE == "twice" else ["OPEN"])
+        if not no:
+            order["status"] = "CHARGING"
+    if no:
+        time.sleep(1.5 if MODE.endswith("slow no") else 0)
+        return 409
+    if MODE.startswith("later"):
+        threading.Thread(target=charge).start()
+        return 202
+    if MODE != "never":
+        charge()
+    return 200
+
+class Till(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def answer(self, status, body):
+        text = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text)
+    def do_GET(self):
+        self.answer(200, order)
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        self.answer(pay(), {})
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Till).serve_forever()
+"#;
+
+const TILL_FLOW: &str = "import { answers, expect, fake, flow, GET, never, one, oneOf, POST, provider, readFrom, refused, regression, scenario, service, together, until } from 'anabasis'
+
+const order = one('Order', { status: ['OPEN', 'CHARGING', 'PAID', 'REFUSED'] })
+const money = one('Money', { charged: 0, receipts: 0 })
+
+const charge = provider('bank', () => {
+  const answer = oneOf('paid', 'refused')
+  if (answer === 'paid') money.charged += 1
+  return answer
+})
+const pay = flow('pay', async () => {
+  await POST('/pay')
+  if (order.status !== 'OPEN') return refused()
+  order.status = 'CHARGING'
+  const answer = await charge()
+  order.status = answer === 'paid' ? 'PAID' : 'REFUSED'
+  if (answer === 'paid') money.receipts += 1
+})
+
+never('charged twice', () => money.charged > 1)
+never('paid for nothing', () => order.status === 'PAID' && money.charged === 0)
+
+scenario('paid', async () => {
+  await pay()
+  await charge.called()
+  expect(order.status).toBe('CHARGING')
+  await charge.answers('paid')
+  expect(order.status).toBe('PAID')
+  expect(money.receipts).toBe(1)
+})
+scenario('refused', async () => {
+  await pay()
+  await charge.answers('refused')
+  expect(order.status).toBe('REFUSED')
+})
+regression('a double click asks once', async () => {
+  await together(pay(), pay())
+  await charge.answers('paid')
+  expect(money.charged).toBe(1)
+})
+scenario('paid is over', async () => {
+  await pay()
+  await charge.answers('paid')
+  await until(() => order.status === 'PAID')
+  await together(pay(), pay())
+  expect(money.charged).toBe(1)
+})
+scenario('whatever the bank says', async () => {
+  await pay()
+  await until(() => order.status === 'PAID' || order.status === 'REFUSED')
+})
+
+service('till')
+answers(charge, 'bank')
+readFrom(order, GET('/order'))
+readFrom(money, fake('bank'), { charged: 'paid', receipts: 'POST /receipts' })
+";
+
+const BANK: &str = "import { on, reply, standsFor } from 'anabasis'
+standsFor('BANK_URL')
+on('POST /charges/{id}', {
+  paid: reply(201, { id: 'ch_{id}', amount: '{body.amount}' }),
+  refused: reply(422, { error: 'no' }),
+})
+on('POST /receipts', reply(204))
+";
+
+fn till(mode: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, bank) = (free_port(), free_port());
+    let config = format!(
+        "version: 2
+services:
+  till:
+    start: python3 till.py
+    port: {port}
+    healthcheck: {{ path: /health, interval_ms: 50 }}
+    env: {{ PORT: \"{port}\", MODE: \"{mode}\" }}
+providers: {{ port_base: {bank} }}
+"
+    );
+    std::fs::create_dir(dir.path().join("providers")).unwrap();
+    for (name, text) in [
+        ("anabasis.yaml", config.as_str()),
+        ("till.py", TILL),
+        ("till.ts", TILL_FLOW),
+        ("providers/bank.ts", BANK),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn a_scenario_answers_for_the_provider() {
+    let dir = till("");
+    let ran = run(dir.path(), &["till.ts"]);
+    ran.says(0, &["read money.receipts = 1, order.status = \"CHARGING\""]);
+    let paid = &ran.scenario("till.paid")["steps"];
+    // The call was held, and its response came with the answer.
+    assert_eq!(paid[0]["calls"][0]["status"], 200, "{}", ran.log);
+    assert_eq!(paid[1]["provider"]["call"]["path"], "/charges/o1");
+    let reply = &paid[3]["provider"]["reply"];
+    assert_eq!(reply["body"]["id"], "ch_o1");
+    assert_eq!(reply["body"]["amount"], 4);
+    let double = ran.scenario("till.a_double_click_asks_once");
+    let calls = double["steps"][0]["calls"].as_array().unwrap();
+    let mut told: Vec<_> = calls.iter().map(|c| c["status"].as_u64()).collect();
+    told.sort_unstable();
+    assert_eq!(told, [Some(200), Some(409)], "{}", ran.log);
+}
+
+#[test]
+fn a_call_that_waits_for_a_lock_or_answers_first_is_right_too() {
+    for mode in ["lock", "later", "later, and a slow no"] {
+        let dir = till(mode);
+        run(dir.path(), &["till.ts"]).says(0, &[]);
+    }
+}
+
+#[test]
+fn a_provider_asked_twice_or_never_is_a_failure() {
+    let dir = till("twice");
+    let ran = run(dir.path(), &["till.ts", "--name", "*once"]);
+    ran.says(
+        1,
+        &[
+            "of these 2 calls the design accepts 1, and 2 went on to ask the provider",
+            "order: by chance",
+        ],
+    );
+    // The second one waits for the lock of the first, which should not have asked.
+    let dir = till("locks but does not look");
+    let ran = run(dir.path(), &["till.ts", "--name", "*over"]);
+    ran.says(
+        1,
+        &["the design accepts 0, and 1 went on to ask the provider"],
+    );
+    let dir = till("hangs");
+    let ran = run(
+        dir.path(),
+        &["till.ts", "--name", "*.refused", "--until-s", "1"],
+    );
+    ran.says(1, &["neither answered the call nor asked again"]);
+    let dir = till("never");
+    let ran = run(
+        dir.path(),
+        &["till.ts", "--name", "*.refused", "--until-s", "1"],
+    );
+    ran.says(1, &["the service did not call 'bank'"]);
+    let dir = till("quiet");
+    let ran = run(dir.path(), &["till.ts", "--name", "*.paid"]);
+    ran.says(
+        1,
+        &[
+            "expected 1, found 0",
+            "money.receipts = 0  ← stand-in bank → POST /receipts",
+            "bank ← POST /charges/o1 {\"amount\":4} → 'paid' (201",
+        ],
+    );
+    let dir = till("nosy");
+    let ran = run(dir.path(), &["till.ts", "--name", "*.paid"]);
+    ran.says(0, &["the service called POST /unknown at 'bank'"]);
+}
+
+#[test]
+fn a_scenario_that_answers_is_held_to_the_same_rules() {
+    let change = |from: &str, to: &str| {
+        let dir = till("");
+        let flow = TILL_FLOW.replace(from, to);
+        assert_ne!(flow, TILL_FLOW);
+        std::fs::write(dir.path().join("till.ts"), flow).unwrap();
+        let setup = "requires: { env: { BANK_URL: 'http://127.0.0.1:9' } }";
+        std::fs::write(dir.path().join("till.setup.yaml"), setup).unwrap();
+        run(dir.path(), &["till.ts", "--name", "*.paid"])
+    };
+    let key = "POST('/pay', {}, { headers: { 'x-api-key': 'a real one' } })";
+    change("POST('/pay')", key).says(3, &["x-api-key"]);
+    let nobody = "POST('/pay', {}, { as: 'nobody' })";
+    change("POST('/pay')", nobody).says(3, &["unknown persona 'nobody'"]);
+    let ran = change(
+        "service, together, until } from 'anabasis'",
+        "service, setup, together, until } from 'anabasis'\nsetup('till.setup.yaml')",
+    );
+    ran.says(
+        3,
+        &["stands for 'BANK_URL', which something else already sets"],
+    );
+}
+
+/// The worker of the first call asks the bank, and the second call asks and waits for its turn.
+#[test]
+fn an_answer_does_not_wait_for_a_call_that_is_still_held() {
+    let dir = till("");
+    let both = "import http.server, json, os, threading, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+state = {'a': 'NEW', 'b': 'NEW'}
+def ask(name):
+    request = urllib.request.Request(os.environ['BANK_URL'] + '/charges/' + name, b'{}', method='POST')
+    opener.open(request, timeout=20).read()
+    state[name] = 'PAID'
+class S(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, body):
+        text = json.dumps(body).encode()
+        self.send_response(code); self.send_header('content-length', str(len(text))); self.end_headers()
+        self.wfile.write(text)
+    def do_GET(self): self.reply(200, state)
+    def do_POST(self):
+        name = self.path[-1]
+        if name == 'a':
+            threading.Thread(target=ask, args=(name,)).start()
+            return self.reply(202, {})
+        ask(name)
+        self.reply(200, {})
+http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), S).serve_forever()
+";
+    let flow = "import { answers, expect, flow, GET, never, one, oneOf, POST, provider, readFrom, scenario, service } from 'anabasis'
+const s = one('S', { a: ['NEW', 'PAID'], b: ['NEW', 'PAID'] })
+const bank = provider('bank', () => oneOf('paid'))
+const first = flow('first', async () => { await POST('/a'); await bank(); s.a = 'PAID' })
+const second = flow('second', async () => { await POST('/b'); await bank(); s.b = 'PAID' })
+never('second alone', () => s.b === 'PAID' && s.a === 'NEW')
+scenario('one by one', async () => {
+  await first()
+  await bank.called()
+  await second()
+  await bank.answers('paid')
+  await bank.answers('paid')
+  expect(s.b).toBe('PAID')
+})
+service('till')
+answers(bank, 'bank')
+readFrom(s, GET('/s'))
+";
+    std::fs::write(dir.path().join("till.py"), both).unwrap();
+    std::fs::write(dir.path().join("till.ts"), flow).unwrap();
+    let ran = run(dir.path(), &["till.ts", "--until-s", "4"]);
+    ran.says(0, &[]);
+}

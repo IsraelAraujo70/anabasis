@@ -1636,6 +1636,9 @@ impl Resolver {
         if self.stand_ins.iter().any(|s| s.name == name) {
             return refuse(call.at, format!("'{name}' already stands for a provider"));
         }
+        if self.stand_ins.iter().any(|s| s.provider == f) {
+            return refuse(call.at, format!("something already stands for `{n}`"));
+        }
         let mut words = self.words_of(f);
         if words.is_empty() {
             return refuse(args[0].at, NO_WORDS);
@@ -1666,6 +1669,7 @@ impl Resolver {
         }
         self.stand_ins.push(StandIn {
             at: call.at,
+            provider: f,
             name,
             words,
             has_modes,
@@ -1789,6 +1793,7 @@ impl Resolver {
             self.check_reading(source.at, e, &from, &fields)?;
         }
         self.readings.push(Reading {
+            at: call.at,
             of: entity,
             from,
             fields,
@@ -1805,6 +1810,7 @@ impl Resolver {
             (Origin::Route { .. }, Places::Named(all)) => all.iter().all(|(_, p)| has_id(p)),
             (Origin::Route { .. }, Places::Same) => false,
             (Origin::Table { condition, .. }, _) => has_id(condition),
+            // It is refused below.
             (Origin::Fake(_), _) => true,
         };
         if self.entities[e].rows.is_some() && !says_row {
@@ -1831,6 +1837,14 @@ impl Resolver {
             return refuse(
                 at,
                 "take `{id}` out of the quotes: it is a parameter, `id = {id}` or `id = 'ord-' || {id}`",
+            );
+        }
+        if let Origin::Fake(_) = from
+            && self.entities[e].rows.is_some()
+        {
+            return refuse(
+                at,
+                "a stand-in counts its calls in all, so it is only read for a `one`",
             );
         }
         if let Places::Pattern(p) = fields

@@ -99,6 +99,18 @@ pub(super) fn diagnose_transport_error(
             names.dedup();
             (names, format!("{} concurrent requests", c.requests.len()))
         }
+        Step::Send(s) => {
+            let names = s.requests.first().and_then(|r| r.service.clone());
+            (names.into_iter().collect(), "its requests".to_string())
+        }
+        Step::Provider(p) => (
+            p.look.service().into_iter().collect(),
+            format!("the answer of '{}'", p.provider),
+        ),
+        Step::Look(l) => (
+            l.look.service().into_iter().collect(),
+            "a look at it".to_string(),
+        ),
         _ => return (Cause::Environment, detail.to_string()),
     };
     let services: Vec<&ResolvedService> = services

@@ -94,6 +94,8 @@ pub const KNOWN_STEP_TYPES: &[&str] = &[
     "chaos",
     "clock",
     "look",
+    "send",
+    "provider",
 ];
 
 // -----------------------------------------------------------------------------
@@ -286,6 +288,8 @@ pub fn step_kind(step: &Step) -> &'static str {
         Step::Chaos(_) => "chaos",
         Step::Clock(_) => "clock",
         Step::Look(_) => "look",
+        Step::Send(_) => "send",
+        Step::Provider(_) => "provider",
     }
 }
 
@@ -1064,6 +1068,22 @@ fn step_summary_cell(line: &Value) -> String {
                 "clock".to_string()
             };
             md_inline_code(&format!("clock ({kind}): {act}"), 60)
+        }
+        "send" => match sent.as_array().map(Vec::as_slice) {
+            Some([one]) => {
+                let method = one["method"].as_str().unwrap_or("?");
+                let path = one["path"].as_str().unwrap_or("?");
+                md_inline_code(&format!("{method} {path}"), 90)
+            }
+            all => format!("{} concurrent requests", all.map_or(0, <[Value]>::len)),
+        },
+        "provider" => {
+            let name = sent["provider"].as_str().unwrap_or("?");
+            let text = match sent["answer"].as_str() {
+                Some(answer) => format!("{name} answers {answer}"),
+                None => format!("{name} is called"),
+            };
+            md_inline_code(&text, 60)
         }
         "look" => {
             let reads = received["seen"]["reads"].as_array().map_or(0, Vec::len);

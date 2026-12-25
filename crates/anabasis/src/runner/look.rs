@@ -68,29 +68,30 @@ pub(super) fn step_look(
         }
     };
     let sent = json!({
-        "asked": asks.iter().map(shown).collect::<Vec<_>>(),
+        "asked": asks.iter().map(shown_ask).collect::<Vec<_>>(),
         "looks": looks,
     });
     let mut received = json!({ "seen": seen });
     if let Asks::Answers { design, .. } = &look.asks {
-        received["answers"] = json!({ "design": design, "service": ctx.statuses });
+        received["answers"] = json!({ "design": design, "service": ctx.calls });
     }
     (outcome, sent, received, Value::Null)
 }
 
-fn shown(ask: &Ask) -> String {
+pub(super) fn shown_ask(ask: &Ask) -> String {
     match ask {
         Ask::Route { path, persona, .. } => match persona {
             Some(who) => format!("GET {path} as {who}"),
             None => format!("GET {path}"),
         },
+        Ask::StandIn(name) => format!("the counts of the stand-in '{name}'"),
         Ask::Tables { query, ids } if ids.is_empty() => query.clone(),
         Ask::Tables { query, ids } => format!("{query}\n-- with {ids:?}"),
     }
 }
 
 fn judge(ctx: &ExecCtx<'_>, look: &Look, seen: &Seen) -> StepOutcome {
-    match look.wrong(seen, &ctx.statuses) {
+    match look.wrong(seen, &ctx.calls, ctx.asked) {
         Err(why) if look.asks == Asks::Start => StepOutcome::SpecError(why),
         Err(why) => StepOutcome::Mismatch(why),
         Ok(what) => StepOutcome::Match(what),
@@ -101,10 +102,7 @@ fn judge(ctx: &ExecCtx<'_>, look: &Look, seen: &Seen) -> StepOutcome {
 /// not of the same moment, is looked at once more.
 fn see(ctx: &mut ExecCtx<'_>, look: &Look, asks: &[Ask]) -> std::result::Result<Seen, StepOutcome> {
     let mut once = || {
-        let mut came = BTreeMap::new();
-        for ask in asks {
-            came.insert(ask.clone(), fetch(ctx, look, ask)?);
-        }
+        let came = fetch_all(ctx, look, asks)?;
         let picture = look.picture(&came);
         let picture = picture.map_err(|why| StepOutcome::SpecError(why.0))?;
         Ok(look.see(&picture))
@@ -117,8 +115,24 @@ fn see(ctx: &mut ExecCtx<'_>, look: &Look, asks: &[Ask]) -> std::result::Result<
     Ok(seen)
 }
 
+pub(super) fn fetch_all(
+    ctx: &mut ExecCtx<'_>,
+    look: &Look,
+    asks: &[Ask],
+) -> std::result::Result<BTreeMap<Ask, Came>, StepOutcome> {
+    let each = asks.iter();
+    each.map(|ask| Ok((ask.clone(), fetch(ctx, look, ask)?)))
+        .collect()
+}
+
 fn fetch(ctx: &mut ExecCtx<'_>, look: &Look, ask: &Ask) -> std::result::Result<Came, StepOutcome> {
     match ask {
+        Ask::StandIn(name) => match ctx.target.stand_ins.get(name) {
+            Some(stand_in) => Ok(Came::Body(stand_in.counts())),
+            None => Err(StepOutcome::SpecError(format!(
+                "'{name}' is a program of your own, and `run` cannot ask what it counted"
+            ))),
+        },
         Ask::Tables { query, ids } => {
             query_sql_json_with(ctx.target.database_url.as_deref(), query, ids)
                 .map(Came::Body)

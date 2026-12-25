@@ -11,7 +11,7 @@ mod ast;
 pub(crate) mod look;
 mod names;
 mod program;
-mod providers;
+pub(crate) mod providers;
 mod resolve;
 mod scenes;
 mod steps;
@@ -23,7 +23,7 @@ mod tla;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -94,6 +94,8 @@ pub struct FlowFile {
     model: Model,
     /// For each action, the places that change each field.
     changes: Vec<Changes>,
+    /// What each file of `providers/` says, by name.
+    providers: BTreeMap<String, providers::File>,
     /// Where the generated model is, for who wants to see it.
     dist: PathBuf,
 }
@@ -189,7 +191,8 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
 
 /// The files that a flow file names: what stands for each provider, which has to
 /// give every answer of the design, and what a test needs before it begins.
-fn check_files(program: &Program, path: &Path) -> Read<()> {
+fn check_files(program: &Program, path: &Path) -> Read<BTreeMap<String, providers::File>> {
+    let mut all = BTreeMap::new();
     for (at, name) in &program.files {
         let file = path.parent().unwrap_or(Path::new("")).join(name);
         if !file.is_file() {
@@ -218,18 +221,42 @@ fn check_files(program: &Program, path: &Path) -> Read<()> {
             label: file.display().to_string(),
             text,
         };
-        let answers = match providers::read(&source.text) {
-            Ok(answers) => answers,
+        let read = match providers::read(&source.text) {
+            Ok(read) => read,
             Err(refusal) => return ast::refuse(s.at, source.say(&refusal)),
         };
-        if let Some(word) = s.words.iter().find(|w| !answers.contains(*w)) {
+        if let Some(word) = s
+            .words
+            .iter()
+            .find(|w| !read.answers().contains(w.as_str()))
+        {
             return ast::refuse(
                 s.at,
                 format!("no route of '{}' answers '{word}'", file.display()),
             );
         }
+        all.insert(s.name.clone(), read);
     }
-    Ok(())
+    for r in &program.readings {
+        let (program::Origin::Fake(name), program::Places::Named(places)) = (&r.from, &r.fields)
+        else {
+            continue;
+        };
+        let Some(file) = all.get(name) else { continue };
+        for (_, place) in places {
+            let terms = look::terms(place);
+            if let Some((_, wrong)) = terms.iter().find(|(_, what)| !file.counts(what)) {
+                return ast::refuse(
+                    r.at,
+                    format!(
+                        "'{name}' does not count '{wrong}': write `calls`, an answer, a route such \
+                         as `POST /charges`, or a sum of them, `calls - refused`"
+                    ),
+                );
+            }
+        }
+    }
+    Ok(all)
 }
 
 impl FlowFile {
@@ -258,10 +285,10 @@ impl FlowFile {
             Err(e) => bail!("failed to start the reader: {e}"),
         };
         let compiled = compiled.and_then(|all| {
-            check_files(&all.0, path)?;
-            Ok(all)
+            let providers = check_files(&all.0, path)?;
+            Ok((all, providers))
         });
-        let (program, model, changes) = match compiled {
+        let ((program, model, changes), providers) = match compiled {
             Ok(all) => all,
             Err(refusal) => bail!("{}", source.say(&refusal)),
         };
@@ -270,6 +297,7 @@ impl FlowFile {
             program,
             model,
             changes,
+            providers,
             dist: dist_of(path, stem),
         })
     }

@@ -842,6 +842,18 @@ impl Workbench {
             }
         };
 
+        // On the ports after those, always the same ones, so that a kept service finds them.
+        let stand_ins = &spec.requires.stand_ins;
+        let ports = (ctx.provider_port_base, spec.requires.providers.len());
+        let running_stand_ins =
+            match crate::stand_in::Running::start(stand_ins, ports, &evidence_dir) {
+                Ok(running) => running,
+                Err(e) => {
+                    clock.lap(Phase::Startup);
+                    return fail_early(format!("stand-ins: {e:#}"), clock.phases, &warnings);
+                }
+            };
+
         let merged_chaos = chaos::merge_chaos_configs(
             &self.config.chaos_providers,
             &spec.requires.chaos_providers,
@@ -884,6 +896,7 @@ impl Workbench {
         if let Some(chaos) = &running_chaos {
             provider_env.extend(chaos.env_vars());
         }
+        provider_env.extend(running_stand_ins.env_vars());
         let provider_records = running_providers
             .as_ref()
             .map(|p| p.records.clone())
@@ -1092,6 +1105,7 @@ impl Workbench {
             slot: ctx.slot,
             require_git_tracked_files: ctx.worktree.join(".git").exists(),
             skip_formal: opts.skip_formal,
+            stand_ins: running_stand_ins.handles(),
             pg_proxy,
         };
         clock.lap(Phase::Startup);
@@ -1107,8 +1121,13 @@ impl Workbench {
         // re-run on top of a running one).
         let leaves_unresettable_state = spec.steps.iter().any(|st| matches!(st, Step::Clock(_)))
             || running_chaos.is_some()
-            || !parts.containers.is_empty();
+            || !parts.containers.is_empty()
+            // A call that nobody answered goes on in the service, and one that waited for another
+            // may too.
+            || (spec.steps.iter()).any(|s| matches!(s, Step::Send(s) if s.requests.len() > 1))
+            || running_stand_ins.handles().values().any(|s| s.waiting().is_some());
         drop(running_providers);
+        drop(running_stand_ins);
         drop(running_chaos);
         let keep = !leaves_unresettable_state
             && match (&mode, &result) {

@@ -31,6 +31,7 @@ mod removed;
 pub mod replay;
 pub mod runner;
 pub mod spec;
+pub mod stand_in;
 pub mod suite;
 pub mod synthesize;
 pub mod tla_check;

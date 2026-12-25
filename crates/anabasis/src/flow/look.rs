@@ -38,6 +38,8 @@ pub enum Asks {
         step: usize,
         design: Option<BTreeSet<Vec<bool>>>,
     },
+    /// Only the `never`s.
+    Rules,
     /// The `until` of this step comes true in this time.
     Until { step: usize, within: Duration },
     /// The `expect` of this step.
@@ -69,6 +71,8 @@ pub enum Ask {
     /// One statement, so that all of it is of the same moment, and the ids that it takes as
     /// `$1`, `$2`...
     Tables { query: String, ids: Vec<String> },
+    /// What a stand-in counted.
+    StandIn(String),
 }
 
 /// What came back.
@@ -167,12 +171,46 @@ pub struct Picture {
     not_read: BTreeMap<Cell, String>,
 }
 
+/// What a call of the test was told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Told {
+    Status(u16),
+    /// Nothing yet: a stand-in holds what it asked.
+    Held,
+    /// Nothing yet, and nobody knows why.
+    Nothing,
+}
+
 /// Something in the service that the file does not know how to read.
 #[derive(Debug)]
 pub struct Unreadable(pub String);
 
 fn id_in(text: &str, id: Option<&str>) -> String {
     id.map_or_else(|| text.to_string(), |id| text.replace("{id}", id))
+}
+
+/// `calls - refused`, as what to add and what to take. A route has a space in it, and no sign
+/// between spaces.
+pub fn terms(text: &str) -> Vec<(i64, String)> {
+    let mut all = Vec::new();
+    let (mut sign, mut now) = (1, String::new());
+    for word in text.split_whitespace() {
+        match word {
+            "+" | "-" => {
+                all.push((sign, std::mem::take(&mut now)));
+                sign = if word == "+" { 1 } else { -1 };
+            }
+            word => {
+                if !now.is_empty() {
+                    now.push(' ');
+                }
+                now.push_str(word);
+            }
+        }
+    }
+    all.push((sign, now));
+    all
 }
 
 /// `{id}` in SQL is a parameter, so what is in an id never changes the statement.
@@ -320,7 +358,9 @@ impl Look {
                         ));
                     }
                 }
-                Origin::Fake(_) => {}
+                Origin::Fake(name) => {
+                    routes.insert(Ask::StandIn(name.clone()));
+                }
             }
         }
         let tables = (!tables.is_empty()).then(|| Ask::Tables {
@@ -352,11 +392,19 @@ impl Look {
                         out.not_read.insert(cell, why);
                         continue;
                     };
+                    let sum;
                     let (value, from) = match &reading.from {
                         Origin::Fake(name) => {
-                            let why = format!("only the stand-in '{name}' knows it");
-                            out.not_read.insert(cell, why);
-                            continue;
+                            let from = format!("stand-in {name} → {place}");
+                            let counts = match came.get(&Ask::StandIn(name.clone())) {
+                                Some(Came::Body(counts)) => counts,
+                                _ => &nothing,
+                            };
+                            let all = terms(&place).into_iter();
+                            let all = all.map(|(sign, what)| Some(sign * counts[what].as_i64()?));
+                            sum = all.sum::<Option<i64>>().map(Json::from);
+                            found.insert(i);
+                            (sum.as_ref(), from)
                         }
                         Origin::Route { path, who } => {
                             let place = id_in(&place, id);
@@ -481,7 +529,7 @@ impl Look {
     }
 
     /// What is as it should be, or what is not. A broken `never` says the most.
-    pub fn wrong(&self, seen: &Seen, statuses: &[u16]) -> Result<String, String> {
+    pub fn wrong(&self, seen: &Seen, calls: &[Told], asked: usize) -> Result<String, String> {
         if let Asks::Start = self.asks {
             return match &seen.claim {
                 Some(said) => Err(said.why.clone().unwrap_or_default()),
@@ -493,7 +541,7 @@ impl Look {
         }
         let mut wrong: Vec<String> = self.broken(seen).into_iter().collect();
         if let Asks::Answers { design, .. } = &self.asks {
-            wrong.extend(answered(design.as_ref(), statuses).err());
+            wrong.extend(answered(design.as_ref(), calls, asked).err());
         }
         if let Some(said) = seen.claim.as_ref().filter(|s| s.verdict == Verdict::Broken) {
             wrong.push(match (&said.expected, &said.found) {
@@ -538,7 +586,7 @@ impl Look {
         let step = |step: usize| &program.scenarios[self.scenario].steps[step].kind;
         let claim = match &self.asks {
             Asks::Start => self.starts(picture),
-            Asks::Answers { .. } => None,
+            Asks::Answers { .. } | Asks::Rules => None,
             Asks::Until { step: s, .. } => match step(*s) {
                 SceneKind::Until(is) => Some(self.said(is, picture, false)),
                 _ => None,
@@ -657,19 +705,45 @@ impl Look {
 }
 
 /// Whether the service answered the calls as the design may.
-fn answered(design: Option<&BTreeSet<Vec<bool>>>, statuses: &[u16]) -> Result<(), String> {
+/// Of the calls that were told nothing, at least `asked` went on to ask the provider.
+fn answered(
+    design: Option<&BTreeSet<Vec<bool>>>,
+    calls: &[Told],
+    asked: usize,
+) -> Result<(), String> {
+    let statuses = calls.iter().filter_map(|c| match c {
+        Told::Status(s) => Some(*s),
+        _ => None,
+    });
+    let statuses: Vec<u16> = statuses.collect();
     if let Some(status) = statuses.iter().find(|s| **s >= 500) {
         return Err(format!("the service answered {status}"));
     }
     let Some(design) = design else { return Ok(()) };
     let accepted: Vec<bool> = statuses.iter().map(|s| *s < 400).collect();
-    if design.contains(&accepted) {
+    let is_as = |way: &&Vec<bool>| {
+        let went_on = (way.iter().zip(calls))
+            .filter(|(accepts, told)| **accepts && **told == Told::Nothing)
+            .count();
+        let mut calls = way.iter().zip(calls);
+        went_on >= asked
+            && calls.all(|(accepts, told)| match told {
+                Told::Status(s) => *accepts == (*s < 400),
+                // It went on to ask the provider, so it was not refused.
+                Told::Held => *accepts,
+                Told::Nothing => true,
+            })
+    };
+    if design.iter().any(|way| is_as(&way)) {
         return Ok(());
     }
     let word = |accepted: &bool| if *accepted { "accepts" } else { "refuses" };
     Err(
-        match (statuses, design.iter().collect::<Vec<_>>().as_slice()) {
-            ([status], [only]) => {
+        match (
+            statuses.as_slice(),
+            design.iter().collect::<Vec<_>>().as_slice(),
+        ) {
+            ([status], [only]) if calls.len() == 1 => {
                 let hint = match status {
                     401 | 403 => ": check who asks, `{ as: '...' }`",
                     404 | 405 => ": check the path, or whether what it is about exists",
@@ -686,6 +760,19 @@ fn answered(design: Option<&BTreeSet<Vec<bool>>>, statuses: &[u16]) -> Result<()
                 let counts: Vec<_> = counts.iter().map(usize::to_string).collect();
                 let got: Vec<_> = statuses.iter().map(u16::to_string).collect();
                 let took = accepted.iter().filter(|a| **a).count();
+                let held = calls.iter().filter(|c| **c == Told::Held).count() + asked;
+                if held > 0 {
+                    let got = match got.is_empty() {
+                        true => String::new(),
+                        false => format!(", and it answered {} to the others", got.join(", ")),
+                    };
+                    return Err(format!(
+                        "of these {} calls the design accepts {}, and {held} went on to ask the \
+                         provider{got}",
+                        calls.len(),
+                        counts.join(" or ")
+                    ));
+                }
                 if design
                     .iter()
                     .any(|d| d.iter().filter(|a| **a).count() == took)
@@ -699,13 +786,13 @@ fn answered(design: Option<&BTreeSet<Vec<bool>>>, statuses: &[u16]) -> Result<()
                     return Err(format!(
                         "of these {} calls, in this order, the design {ways}, and the service \
                          answered {}",
-                        statuses.len(),
+                        calls.len(),
                         got.join(", ")
                     ));
                 }
                 format!(
                     "of these {} calls the design accepts {}, and the service answered {}",
-                    statuses.len(),
+                    calls.len(),
                     counts.join(" or "),
                     got.join(", ")
                 )
