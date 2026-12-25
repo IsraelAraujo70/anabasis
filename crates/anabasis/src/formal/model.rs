@@ -822,6 +822,33 @@ fn build_source_resolver(
     })
 }
 
+/// The files of `formal.priority_models` that no search root has, as one message each. A mark on a
+/// model that is not there is refused: left alone, it would rank nothing and say nothing.
+pub fn priority_model_problems(defaults: &FormalDefaults, search_roots: &[PathBuf]) -> Vec<String> {
+    defaults
+        .priority_models
+        .iter()
+        .filter(|m| resolve_file_candidate(m.trim(), search_roots, None).is_none())
+        .map(|m| {
+            format!(
+                "formal.priority_models '{m}' is not a TLA+ spec found in [{}]",
+                format_roots(search_roots)
+            )
+        })
+        .collect()
+}
+
+/// Where `formal.priority_models` are in `search_roots`, canonical, so they can be told from the
+/// specs of a suite whatever way each is written.
+pub fn priority_model_files(defaults: &FormalDefaults, search_roots: &[PathBuf]) -> Vec<PathBuf> {
+    defaults
+        .priority_models
+        .iter()
+        .filter_map(|m| resolve_file_candidate(m.trim(), search_roots, None))
+        .map(|p| p.canonicalize().unwrap_or(p))
+        .collect()
+}
+
 fn resolve_file_candidate(
     raw: &str,
     search_roots: &[PathBuf],

@@ -42,6 +42,7 @@ fn wallet_defaults() -> FormalDefaults {
         default_hidden: 0,
         default_stutter: true,
         default_limit: 100_000,
+        priority_models: Vec::new(),
     }
 }
 

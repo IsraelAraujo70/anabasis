@@ -353,6 +353,7 @@ any hidden path segment (`.*`), and any `*.env` file.
 | `default_hidden` | `u32` | `0` | `formal.hidden` of the specs that do not set it (`0..=64`). Above `0`, every formal spec needs `hidden_actions` (Section 5.1). |
 | `default_stutter` | `bool` | `true` | Default `ConformOptions.stutter`. |
 | `default_limit` | `usize` | `100000` | Default `ConformOptions.limit`. |
+| `priority_models` | `Vec<String>` | `[]` | TLA+ specs (`formal.spec` of the reproduction specs, found the way those are) whose model weighs more: the score of its uncovered actions counts twice in `uncovered_by_risk` (Section 5.3). Nothing else changes. Each entry has to be a file the project can find, listed once; `validate` and `run` refuse one that is not (exit `3`). |
 
 ### 3.9 Example: Level 1 (Minimal Plug-and-Play)
 
@@ -1443,6 +1444,16 @@ says why it is there:
 The order is: the first three kinds before `raise_budget` before `review_model`
 (what cannot be covered yet never ranks above what can), then a higher `score`,
 more `watched_changes`, the shorter witness, the name of the action and of the
+**Marking a model.** `formal.priority_models` (Section 3.8) lists the specs whose
+errors cost more, for what no model can say about itself, such as money leaving.
+It says priority, not what the priority is. The uncovered actions of a marked
+model rank with their score counted twice, so they move up among what can be
+covered now, and never above a different tier. The score shown is still the
+model's own; `reason` says that the mark counted, and the model's entry in
+`formal_coverage` has `priority: true`. With no mark the order is the one above,
+unchanged. Coverage, verdicts, exit codes and `--no-formal-regression` do not
+depend on it.
+
 model. An action the model never fires has no `changes` and no score. With no
 invariant of any weight, every score is `0` and the order is the shortest
 witness. The weights are relative to one model, so a score does not compare

@@ -41,7 +41,7 @@ pub use self::scheduler::{
     execute_queue_with_state,
 };
 
-use self::formal_coverage::compute_suite_formal_coverage;
+use self::formal_coverage::{check_priority_models, compute_suite_formal_coverage};
 use self::report::short_sha;
 
 /// Options controlling [`run_suite`].
@@ -109,6 +109,9 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
     let started = Instant::now();
     let sha_ref = resolved_sha.as_deref();
     let skip_formal = opts.skip_formal;
+    if !skip_formal {
+        check_priority_models(workbench, dir)?;
+    }
     let use_suite_containers = containers::has_suite_scoped_containers(&workbench.config);
     // `lifecycle.reuse_environment`: each worker keeps its services up between specs that need
     // the same environment, so a worker goes on with the specs that need the one it has.
