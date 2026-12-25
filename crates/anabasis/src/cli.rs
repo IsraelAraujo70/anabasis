@@ -1095,10 +1095,17 @@ pub fn validate_target(
         }
     };
 
-    let (formal_models, formal_errors) = match no_formal {
+    let (formal_models, mut formal_errors) = match no_formal {
         true => (Vec::new(), Vec::new()),
         false => check_models(workbench, &loaded_specs),
     };
+    if !no_formal {
+        let roots = build_validate_formal_search_roots(workbench, &workbench.config_dir);
+        formal_errors.extend(formal::priority_model_problems(
+            &workbench.config.formal,
+            &roots,
+        ));
+    }
 
     if !formal_errors.is_empty() {
         bail!(

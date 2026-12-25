@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::formal::{
-    self, ActionRisk, ModelCoverageReport, ModelRisk, SuiteFormalRun, WitnessBudget, risk_order,
+    self, ActionRisk, ModelCoverageReport, ModelRisk, PRIORITY_FACTOR, SuiteFormalRun,
+    WitnessBudget, mark_priority, risk_order_by,
 };
 use crate::lifecycle::Workbench;
 use crate::redact;
@@ -28,6 +29,14 @@ pub struct FormalModelCoverage {
     /// Which uncovered actions matter most, and why (absent in reports written before it existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<ModelRisk>,
+    /// The model is in `formal.priority_models`: the scores of its actions count more in
+    /// `uncovered_by_risk`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub priority: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One uncovered action in the order of [`SuiteOutput::uncovered_by_risk`].
@@ -55,15 +64,20 @@ impl RankedGap {
 /// what needs a bigger search before what the model cannot fire, then by [`ActionRisk::score`].
 /// A tie is broken by the shorter path, then by the name of the action and of the model.
 pub(super) fn rank_uncovered(coverage: &[FormalModelCoverage]) -> Vec<RankedGap> {
-    let mut all: Vec<(&str, &ActionRisk)> = coverage
+    let mut all: Vec<(&str, &ActionRisk, f64)> = coverage
         .iter()
-        .filter_map(|c| c.risk.as_ref().map(|r| (c.spec.as_str(), r)))
-        .flat_map(|(spec, r)| r.actions.iter().map(move |a| (spec, a)))
+        .filter_map(|c| {
+            let factor = if c.priority { PRIORITY_FACTOR } else { 1.0 };
+            c.risk.as_ref().map(|r| (c.spec.as_str(), r, factor))
+        })
+        .flat_map(|(spec, r, f)| r.actions.iter().map(move |a| (spec, a, f)))
         .collect();
-    all.sort_by(|(sa, a), (sb, b)| risk_order(a, b).then_with(|| sa.cmp(sb)));
+    all.sort_by(|(sa, a, fa), (sb, b, fb)| {
+        risk_order_by(a, a.score * fa, b, b.score * fb).then_with(|| sa.cmp(sb))
+    });
     all.into_iter()
         .enumerate()
-        .map(|(i, (spec, risk))| RankedGap {
+        .map(|(i, (spec, risk, _))| RankedGap {
             rank: i + 1,
             spec: spec.to_string(),
             risk: risk.clone(),
@@ -77,6 +91,7 @@ impl FormalModelCoverage {
             spec: redact::text(&self.spec, &[]),
             report: self.report.redacted(&[]),
             risk: self.risk.as_ref().map(|r| r.redacted(&[])),
+            priority: self.priority,
         }
     }
 }
@@ -96,6 +111,7 @@ struct FormalModelKey {
 
 struct FormalModelGroup {
     spec_label: String,
+    priority: bool,
     representative: FormalSpec,
     runs: Vec<SuiteFormalRun>,
 }
@@ -172,6 +188,16 @@ fn build_suite_formal_search_roots(
     roots
 }
 
+/// Refuses `formal.priority_models` that no search root has, before anything runs.
+pub(super) fn check_priority_models(workbench: &Workbench, suite_dir: &Path) -> anyhow::Result<()> {
+    let roots = build_suite_formal_search_roots(workbench, suite_dir, None);
+    let problems = formal::priority_model_problems(&workbench.config.formal, &roots);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!("{}", problems.join("\n"))
+}
+
 /// Groups formal reports across all specs in the suite by canonical TLA+ model key
 /// and calls [`formal::compute_model_coverage`] for each referenced model.
 pub(super) fn compute_suite_formal_coverage(
@@ -182,6 +208,7 @@ pub(super) fn compute_suite_formal_coverage(
     items: &[SuiteItem],
 ) -> (Vec<FormalModelCoverage>, Vec<String>) {
     let search_roots = build_suite_formal_search_roots(workbench, suite_dir, resolved_sha);
+    let priority_files = formal::priority_model_files(&workbench.config.formal, &search_roots);
     let mut groups: BTreeMap<FormalModelKey, FormalModelGroup> = BTreeMap::new();
 
     for (loaded, item) in specs.iter().zip(items.iter()) {
@@ -189,8 +216,10 @@ pub(super) fn compute_suite_formal_coverage(
             continue;
         };
         let key = canonical_formal_key(formal_spec, workbench, &search_roots);
+        let priority = priority_files.iter().any(|f| f == Path::new(&key.spec_key));
         let group = groups.entry(key).or_insert_with(|| FormalModelGroup {
             spec_label: formal_spec.spec.clone(),
+            priority,
             representative: formal_spec.clone(),
             runs: Vec::new(),
         });
@@ -221,12 +250,16 @@ pub(super) fn compute_suite_formal_coverage(
             &group.runs,
             budget,
         ) {
-            Ok((report, risk)) => {
+            Ok((report, mut risk)) => {
+                if group.priority {
+                    mark_priority(&mut risk);
+                }
                 coverage.push(
                     FormalModelCoverage {
                         spec: group.spec_label,
                         report,
                         risk: Some(risk),
+                        priority: group.priority,
                     }
                     .redacted(),
                 );

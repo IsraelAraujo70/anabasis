@@ -21,6 +21,7 @@ fn make_model_cov(
     FormalModelCoverage {
         spec: spec.to_string(),
         risk: None,
+        priority: false,
         report: ModelCoverageReport {
             spec_path: format!("tla/{spec}"),
             cfg_path: None,

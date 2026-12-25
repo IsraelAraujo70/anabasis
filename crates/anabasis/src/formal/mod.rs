@@ -54,14 +54,15 @@ pub use coverage::{
 };
 pub use model::{
     FormalLoadError, FormalLoadErrorKind, LoadedModel, ModelSummary, ResolvedFormalPaths,
-    format_tla_constant, load_model, resolve_formal_paths, validate_model, validate_spec_model,
+    format_tla_constant, load_model, priority_model_files, priority_model_problems,
+    resolve_formal_paths, validate_model, validate_spec_model,
 };
 pub use projection::{
     ObservedBurstAction, ProjectedObservation, ProjectionContext, project_observation,
     project_observation_with_defaults, serialize_trace_jsonl,
 };
-pub(crate) use risk::order as risk_order;
 pub use risk::{ActionRisk, GapKind, IgnoredInvariant, InvariantReads, ModelRisk, RiskBasis};
+pub(crate) use risk::{PRIORITY_FACTOR, mark_priority, order_by as risk_order_by};
 
 // -----------------------------------------------------------------------------
 // Dedicated per-check arena worker thread

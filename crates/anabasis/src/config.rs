@@ -738,6 +738,11 @@ pub struct FormalDefaults {
     pub default_stutter: bool,
     #[serde(default = "default_formal_limit")]
     pub default_limit: usize,
+    /// TLA+ specs (`formal.spec` of the reproduction specs) whose model weighs more: an error there
+    /// costs more. The uncovered actions of a marked model rank higher in `uncovered_by_risk`.
+    /// Nothing else changes. Each has to be a file the project can find.
+    #[serde(default)]
+    pub priority_models: Vec<String>,
 }
 
 impl Default for FormalDefaults {
@@ -747,6 +752,7 @@ impl Default for FormalDefaults {
             default_hidden: 0,
             default_stutter: true,
             default_limit: default_formal_limit(),
+            priority_models: Vec::new(),
         }
     }
 }
@@ -1511,6 +1517,16 @@ impl ProjectConfig {
         for p in &self.formal.library_paths {
             if p.trim().is_empty() || p.split('/').any(|s| s == "..") {
                 bail!("formal.library_paths '{p}': must be non-empty and free of '..'");
+            }
+        }
+        let mut marked = std::collections::BTreeSet::new();
+        for p in &self.formal.priority_models {
+            let key = p.trim().trim_start_matches("./");
+            if key.is_empty() || key.split('/').any(|s| s == "..") {
+                bail!("formal.priority_models '{p}': must be non-empty and free of '..'");
+            }
+            if !marked.insert(key.to_string()) {
+                bail!("formal.priority_models '{p}': listed more than once");
             }
         }
         Ok(())

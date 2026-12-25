@@ -1077,6 +1077,7 @@ fn model_with_risk(spec: &str, actions: Vec<formal::ActionRisk>) -> FormalModelC
             budget: formal::WitnessBudget::default(),
             states_explored: 0,
         },
+        priority: false,
         risk: Some(formal::ModelRisk {
             basis: formal::RiskBasis::default(),
             actions,
@@ -1173,4 +1174,107 @@ fn a_report_without_risk_is_the_report_it_was() {
     // A `suite.json` from before the ranking still reads.
     let back: SuiteOutput = serde_json::from_str(&json).unwrap();
     assert!(back.uncovered_by_risk.is_empty());
+}
+
+const MIN_CONFIG: &str = "version: 2\nservices:\n  api:\n    url: http://127.0.0.1:3000\n    healthcheck:\n      path: /health\n";
+
+#[test]
+fn a_marked_model_ranks_higher_but_never_above_what_cannot_be_covered_less() {
+    use formal::GapKind::{RaiseBudget, WriteSpec};
+    let build = |marked: bool| {
+        let mut high = model_with_risk(
+            "Marked",
+            vec![
+                risked("MarkedA", WriteSpec, 2, Some(3)),
+                risked("MarkedSlow", RaiseBudget, 3, None),
+            ],
+        );
+        if marked {
+            high.priority = true;
+            formal::mark_priority(high.risk.as_mut().unwrap());
+        }
+        let other = model_with_risk("Other", vec![risked("OtherA", WriteSpec, 3, Some(1))]);
+        output_with(vec![high, other])
+    };
+    let names = |o: &SuiteOutput| {
+        o.uncovered_by_risk
+            .iter()
+            .map(|g| g.risk.action.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // No mark: by score.
+    let plain = build(false);
+    assert_eq!(names(&plain), ["OtherA", "MarkedA", "MarkedSlow"]);
+    assert!(
+        plain
+            .uncovered_by_risk
+            .iter()
+            .all(|g| !g.risk.reason.contains("marked"))
+    );
+
+    // Marked: its 2 counts as 4, above the other model's 3. What needs a bigger search stays
+    // behind what can be covered now, whatever its score.
+    let marked = build(true);
+    assert_eq!(names(&marked), ["MarkedA", "OtherA", "MarkedSlow"]);
+    let first = &marked.uncovered_by_risk[0];
+    assert!(
+        first.risk.reason.contains("marked as priority"),
+        "{}",
+        first.risk.reason
+    );
+    assert!(first.risk.reason.contains("counts 2 times"));
+    assert_eq!(first.risk.score, 2.0, "the score shown is the model's own");
+    let other = &marked.uncovered_by_risk[1];
+    assert!(!other.risk.reason.contains("marked"));
+    assert!(marked.render_markdown().contains("marked as priority"));
+
+    let json = serialize_redacted_json(&marked).unwrap();
+    assert!(json.contains("\"priority\": true"));
+    assert!(
+        !serialize_redacted_json(&plain)
+            .unwrap()
+            .contains("priority")
+    );
+}
+
+#[test]
+fn a_mark_on_a_model_that_is_not_there_is_refused() {
+    let mut config = ProjectConfig::parse_str(MIN_CONFIG).unwrap();
+    config.formal.priority_models = vec!["formal/Gone.tla".to_string()];
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("formal")).unwrap();
+    std::fs::write(
+        dir.path().join("formal/Here.tla"),
+        "---- MODULE Here ----\n====\n",
+    )
+    .unwrap();
+    let roots = [dir.path().to_path_buf()];
+
+    let problems = formal::priority_model_problems(&config.formal, &roots);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("formal/Gone.tla"), "{}", problems[0]);
+
+    config.formal.priority_models = vec!["./formal/Here.tla".to_string()];
+    assert!(formal::priority_model_problems(&config.formal, &roots).is_empty());
+    assert_eq!(
+        formal::priority_model_files(&config.formal, &roots).len(),
+        1
+    );
+}
+
+#[test]
+fn priority_models_are_checked_when_the_config_is_read() {
+    let parse = |list: &str| {
+        ProjectConfig::parse_str(&format!("{MIN_CONFIG}formal:\n  priority_models: {list}\n"))
+    };
+    assert!(parse("[formal/A.tla, formal/B.tla]").is_ok());
+    assert!(
+        parse("[formal/A.tla, ./formal/A.tla]")
+            .unwrap_err()
+            .to_string()
+            .contains("more than once")
+    );
+    assert!(parse("[\"\"]").is_err());
+    assert!(parse("[../A.tla]").is_err());
 }

@@ -158,13 +158,39 @@ impl ModelRisk {
     }
 }
 
+/// How much the score of an action of a model marked as priority (`formal.priority_models`) counts.
+pub(crate) const PRIORITY_FACTOR: f64 = 2.0;
+
+/// Says on every action of `risk` that its model is marked as priority, and so its score counts
+/// [`PRIORITY_FACTOR`] times.
+pub(crate) fn mark_priority(risk: &mut ModelRisk) {
+    for action in &mut risk.actions {
+        action.reason = format!(
+            "{}; the model is marked as priority (formal.priority_models), so its score counts {PRIORITY_FACTOR} times",
+            action.reason
+        );
+    }
+}
+
 /// Position of two actions: coverable before the rest, then more invariants watching what it
 /// changes, then more of the changed variables watched, then the shorter path, then by the name of the action.
 pub(crate) fn order(a: &ActionRisk, b: &ActionRisk) -> std::cmp::Ordering {
+    order_by(a, a.score, b, b.score)
+}
+
+/// [`order`] with the scores to rank by: a model marked as priority counts its scores twice
+/// ([`PRIORITY_FACTOR`]), which moves its actions up within what can be covered, never above a
+/// different tier.
+pub(crate) fn order_by(
+    a: &ActionRisk,
+    score_a: f64,
+    b: &ActionRisk,
+    score_b: f64,
+) -> std::cmp::Ordering {
     a.kind
         .tier()
         .cmp(&b.kind.tier())
-        .then(b.score.total_cmp(&a.score))
+        .then(score_b.total_cmp(&score_a))
         .then(b.watched_changes.cmp(&a.watched_changes))
         .then(
             a.witness_steps

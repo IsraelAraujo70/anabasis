@@ -758,6 +758,68 @@ steps:
     );
     assert_eq!(code_nf, 0, "stdout:\n{stdout_nf}\nstderr:\n{stderr_nf}");
     assert!(parsed_nf.get("formal_coverage").is_none());
+
+    // A model marked as priority says so, in the model and in the reason of each action; the
+    // coverage and the verdicts are the same as before.
+    let with_mark = |marks: &str| {
+        let text = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(
+            root.join("anabasis.marked.yaml"),
+            text.replace(
+                "  default_limit: 50000\n",
+                &format!("  default_limit: 50000\n  priority_models: [{marks}]\n"),
+            ),
+        )
+        .unwrap();
+        root.join("anabasis.marked.yaml")
+    };
+    let marked_cfg = with_mark(&format!("\"{tla_str}\""));
+    let out_marked = root.join("marked-out");
+    let (code_m, stdout_m, parsed_m, stderr_m) = run_cli(
+        &marked_cfg,
+        &[
+            "run",
+            specs_dir.to_str().unwrap(),
+            "--out",
+            out_marked.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code_m, 0, "stdout:\n{stdout_m}\nstderr:\n{stderr_m}");
+    let cov_m = &parsed_m["formal_coverage"][0];
+    assert_eq!(cov_m["priority"], true);
+    assert_eq!(cov_m["covered_actions"], cov["covered_actions"]);
+    assert_eq!(cov_m["coverage_pct"], cov["coverage_pct"]);
+    assert_eq!(parsed_m["passed"], parsed["passed"]);
+    let ranked = parsed_m["uncovered_by_risk"].as_array().unwrap();
+    assert!(!ranked.is_empty());
+    assert!(
+        ranked
+            .iter()
+            .all(|g| g["reason"].as_str().unwrap().contains("marked as priority")),
+        "{ranked:?}"
+    );
+    assert!(parsed["uncovered_by_risk"][0].get("priority").is_none());
+    assert!(
+        parsed["uncovered_by_risk"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| !g["reason"].as_str().unwrap().contains("marked"))
+    );
+
+    // A mark on a model that is not there stops the run before anything starts.
+    let bad_cfg = with_mark("\"formal/Gone.tla\"");
+    let (code_bad, _, _, stderr_bad) = run_cli(
+        &bad_cfg,
+        &[
+            "run",
+            specs_dir.to_str().unwrap(),
+            "--out",
+            root.join("bad-out").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code_bad, 3, "stderr:\n{stderr_bad}");
+    assert!(stderr_bad.contains("formal/Gone.tla"), "{stderr_bad}");
 }
 
 // -----------------------------------------------------------------------------

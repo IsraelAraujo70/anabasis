@@ -42,6 +42,7 @@ fn make_model_coverage(
     FormalModelCoverage {
         spec: spec.to_string(),
         risk: None,
+        priority: false,
         report: ModelCoverageReport {
             spec_path: format!("models/{spec}"),
             cfg_path: None,
@@ -687,6 +688,7 @@ fn markdown_sanitizes_hostile_payloads_and_enforces_60k_ceiling() {
         cov_models.push(FormalModelCoverage {
             spec: model_name.clone(),
             risk: None,
+            priority: false,
             report: ModelCoverageReport {
                 spec_path: format!("tla/{model_name}"),
                 cfg_path: None,
