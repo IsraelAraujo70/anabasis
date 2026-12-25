@@ -1114,6 +1114,13 @@ formal:
   their own, is refused too.
 - An inferred step has `inferred: true` in `formal.json` and is not coverage
   (Section 5.3).
+- The orders of unobserved steps multiply, and with many of them the search passes
+  `limit`. The checker then searches again with `0`, `1`, ... unobserved steps, up to
+  the first number that passes the limit too. A trace that conforms with fewer of
+  them conforms with `hidden` of them, because the same behavior is there, so it
+  `conforms`, and `message` says with how many. One that does not is still `limit`,
+  never `mismatch`: the service may have taken more steps, and `message` says up to
+  how many were searched.
 - The service does not wait for the test to look, so a listed step may also come
   after the observed action: `observe: { action: OpenAndDebit }` matches a state
   in which an internal step already followed the debit.
@@ -1401,7 +1408,7 @@ Projection rules:
 | `mutant` | **A mutant is killed (`Fail`) if it breaks EITHER a concrete step assertion OR formal conformance (`mismatch` / `invariant`).** Formal `limit`/`error`/`trace-error` yields `Inconclusive`, never `Kills`. |
 | `mutant` with a folder | Evaluates every patch (2× clean + 2× mutated per patch), separating **concrete kills** from **formal TLA+ kills** (`KilledByBoth`, `KilledByFormalOnly`, `KilledByConcreteOnly`, `Survived`, `Flaky`, `Inconclusive`, `NotRun`) to compute `combined_score_pct`, `concrete_score_pct`, and `formal_score_pct`, enforcing optional `--min-score` / `--min-formal-score` gates. |
 | `run <DIR>` | Aggregates per-spec formal verdicts, collects concrete witness summaries, and computes **TLA+ action coverage** per spec (`covered_actions / total_actions`) in `suite.json` and `suite.md`. Only what the service was seen to do in conforming runs is covered (see below). `inferred_actions` and `simulated_actions` are listed apart, and stay in `uncovered_actions` with their witness. `uncovered_by_risk` orders every uncovered action, with the reason and the next step of each (see below). |
-| `explore` | Uses `everystate` to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API (strict formal conformance always active), automatically delta-debug shrinking any `FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure into minimal `repro-<n>.yaml` + dual-track `repro-<n>-replay.{html,md}`. `gaps` in `explore.json` says why each uncovered action is uncovered. |
+| `explore` | Uses `everystate` to drive coverage-guided sequential and concurrent (`http_concurrent`) traces against a live API (strict formal conformance always active), automatically delta-debug shrinking any `FormalStatus::Invariant`, `FormalStatus::Mismatch`, or concrete proof failure into minimal `repro-<n>.yaml` + dual-track `repro-<n>-replay.{html,md}`. `gaps` in `explore.json` says why each uncovered action is uncovered. A walk with a formal `limit`/`error`/`trace-error` has no answer, and is never a pass (Section 6.2). |
 | `pr-proof` | Aggregates formal action coverage from `suite.json` (covered actions only, `inferred_actions` and `simulated_actions` apart, with per-model baseline deltas and `--no-formal-regression` gate when `--baseline-suite` is supplied), `mutant_suite.json`, `pair.json`, `mutant.json`, and `explore.json` into `pr-proof.json` + `pr-proof.md`, with the SHA-256 of each file and a secret audit. |
 | `replay` | Renders **two synchronized tracks** in `replay.html` and `replay.md`: (1) concrete execution steps (`steps.jsonl`) and (2) formal conformance trace (`formal.json`, showing matched observations, inferred hidden/stuttering steps, and full mismatch/invariant diagnostics `before`/`nearest`/`enabled`/`hints`). |
 
@@ -1648,7 +1655,7 @@ the model gives waits until the model gives it.
 ```text
 anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
 anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--deadlock] [--out <DIR>]
-anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--dry-run] [--out <DIR>]
+anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--allow-unanswered <N|P%>] [--dry-run] [--out <DIR>]
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
@@ -1730,7 +1737,7 @@ the command to run instead, with the arguments they were given.
 - `down`: Stops running services and fake providers and tears down idle slot
   infrastructure (or a single `--slot N`) plus managed Docker containers (`anabasis.managed=true`).
 - `doctor`: Read-only environment health check (config, git repo, Docker daemon/images/compose, loopback ports, services) emitting structured JSON (`0` healthy, `1` unhealthy, `3` invalid config).
-- `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using an action map (Section 5.4). In `suite-uncovered` mode, actions that no spec made from the map could cover, and witnesses with an action that is not in it, are recorded in `skipped` while the others continue synthesizing.
+- `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using an action map (Section 5.4). In `suite-uncovered` mode, actions that no spec made from the map could cover, and witnesses with an action that is not in it, are recorded in `skipped` while the others continue synthesizing. A search that stopped at `--max-states` or `--max-depth` has `budget_exceeded: true` and exit code `2`, also when other specs were written: it does not say that there is nothing to find.
 - `explore`: Coverage-guided concurrency fuzzer driven directly by `everystate`
   over `--spec`/`--cfg` and `--map` (Section 5.4). Uses deterministic
   SplitMix64 PRNG (`--seed`, default `42`), injects commuting and competing
@@ -1743,7 +1750,23 @@ the command to run instead, with the arguments they were given.
   the `order` that failed; `interleave` in `explore.json` counts the runs and adds
   `switches_tried` and `switches_total` over all of them (`total_at_least` when the
   total is only what is known), and `explore.md` says once, not per run, when not
-  every single switch was tried. When no burst was controlled the exit code is `2`.
+  every single switch was tried. When no burst was controlled the exit code is `2`,
+  and a walk with a burst that was not has no answer.
+  A walk has no answer when its run is `Inconclusive`: the checker passed its limit, the
+  environment failed, the map or the model does not let it be judged, or the service went
+  down. With no bug, any of them makes the exit code `2`, however many passed.
+  `inconclusive_runs` counts them, and `unanswered` has, for each `cause` (Section 6.5), how
+  many `walks`, the `reason` and the `evidence` of the first, and what to do `next`;
+  `explore.md` has the same table. `--allow-unanswered <N|P%>` (default `0`) accepts up to
+  `N` of them, or `P%` of `iterations`, and the reports still say how many there were. It
+  never accepts one with cause `product`, nor makes a pass of a run in which nothing passed.
+  A walk that the environment cut short (cause `environment`) is made once more, on a new
+  environment, and the second run is the one that counts; `repeated_walks` says how many
+  were repeated, how many were `answered` then, and why the first was. After a repeat that
+  the environment also cut short, no walk is repeated until one has an answer. A walk that
+  begins where the model has nothing to ask of the service is in `empty_walks`, and is not
+  one without an answer. `status` is `pass`, `fail`, `inconclusive` or `not_observed`, as
+  the exit code.
   `--swarm` makes each walk turn on only a random half of the actions the test does
   (`calls` and `simulated`; an internal action is always on, and so is a `--require`d one that
   has not been seen yet); the same `--seed` gives the same walks, and a repro stands alone as
@@ -1804,13 +1827,13 @@ errors, which are mapped to `3` so they are never confused with `2`):
 
 | Exit Code | Meaning | `run` | `pair` / `mutant` | `explore` | `pr-proof` | `doctor` | `init` / `validate` / `synthesize` / `replay` / `down` / `mcp` |
 |---|---|---|---|---|---|---|---|
-| `0` | As expected | `Pass` / All `Pass` | `Valid` / `Kills` / Score gates met | No bugs found (≥1 pass) | `verified` / nothing changed | `healthy: true` | Valid / Completed |
+| `0` | As expected | `Pass` / All `Pass` | `Valid` / `Kills` / Score gates met | No bugs found, ≥1 pass, and no more walks without an answer than `--allow-unanswered` accepts (none by default) | `verified` / nothing changed | `healthy: true` | Valid / Completed |
 | `1` | Behavior Failure | `Fail` / `Flaky` | Failed verdict / gate missed / `Flaky` | ≥1 real bug discovered | `failed` / `failed_audit` / a file changed | `healthy: false` | — |
-| `2` | Inconclusive / Env Error | `Inconclusive` / `NotRun` | `Inconclusive` / budget expired | All iterations inconclusive | `inconclusive` | — | — |
+| `2` | Inconclusive / Env Error | `Inconclusive` / `NotRun` | `Inconclusive` / budget expired | Nothing passed, or a walk without an answer | `inconclusive` | — | `synthesize`: a search stopped at `--max-states` or `--max-depth` |
 | `3` | Invalid Input / Config / Refused | CLI, config, or invalid spec | CLI, config, spec, refused patch, or bad threshold | CLI, config, bad TLA+/map/options | CLI, missing/corrupt input, invalid flag combo | Invalid config | CLI, existing files without `--force`, invalid config/spec/TLA+/evidence |
 | `4` | `explore --require`: no bug, but a required action was never seen done | — | — | A required action is missing | — | — | — |
 
-`4` is used only by `explore --require`; the other commands never return it. A bug (`1`) outranks it, and a run in which nothing passed is `2`.
+`4` is used only by `explore --require`; the other commands never return it. A bug (`1`) outranks it, and so does `2`: the missing action may be in a walk without an answer.
 
 `--help` and `--version` exit with `0`.
 

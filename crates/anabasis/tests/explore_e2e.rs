@@ -1127,3 +1127,153 @@ fn explore_swarm_finds_the_race_and_its_repro_stands_alone() {
     ]);
     assert_eq!(ccode, 0, "{cjson}\n{cerr}");
 }
+
+// -----------------------------------------------------------------------------
+// Walks without an answer
+// -----------------------------------------------------------------------------
+
+/// A walk that the environment cut short is made again. If that fails too, it has no answer, and
+/// the other walks passing does not make it green.
+#[test]
+fn explore_with_a_walk_the_environment_cut_short_is_exit_2_unless_accepted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let flags = ["--iterations", "4", "--concurrency", "0", "--seed", "7"];
+    let explore = |drops: usize, name: &str, more: &[&str]| {
+        let server = WalletServer::start_dropping(WalletMode::Clean, drops);
+        let cfg = write_wallet_config(tmp.path(), server.port);
+        let extra = [&flags[..], more].concat();
+        explore_wallet(&cfg, tmp.path(), &tmp.path().join(name), &extra)
+    };
+
+    // Once: the second try answers, and the report says that there was one.
+    let (code, json, stderr) = explore(1, "once", &[]);
+    assert_eq!(code, 0, "{json}\n{stderr}");
+    assert_eq!(json["status"], "pass");
+    assert_eq!(json["inconclusive_runs"], 0);
+    assert_eq!(json["repeated_walks"]["walks"], 1);
+    assert_eq!(json["repeated_walks"]["answered"], 1);
+    assert!(
+        stderr.contains("| Repeated Walks | 1 made again"),
+        "{stderr}"
+    );
+
+    // Both times: three walks passed, and one has no answer.
+    let (code, json, stderr) = explore(2, "twice", &[]);
+    assert_eq!(code, 2, "{json}\n{stderr}");
+    assert_eq!(json["status"], "inconclusive");
+    assert_eq!(json["bugs_found"], 0);
+    assert_eq!(json["inconclusive_runs"], 1);
+    assert_eq!(json["unanswered"][0]["cause"], "environment");
+    assert_eq!(json["repeated_walks"]["answered"], 0);
+    assert!(stderr.contains("1 of 4 walks gave no answer"), "{stderr}");
+
+    let (code, json, stderr) = explore(2, "few", &["--allow-unanswered", "5%"]);
+    assert_eq!(code, 2, "{json}\n{stderr}");
+    let (code, json, stderr) = explore(2, "accepted", &["--allow-unanswered", "1"]);
+    assert_eq!(code, 0, "{json}\n{stderr}");
+    assert_eq!(json["status"], "pass");
+    assert_eq!(json["inconclusive_runs"], 1);
+    let (code, _, stderr) = explore(0, "bad", &["--allow-unanswered", "some"]);
+    assert_eq!(code, 3, "{stderr}");
+}
+
+/// `explore` on `WalletOutbox`, whose unobserved deliveries multiply between two reads.
+fn explore_outbox(mode: WalletMode, formal: &str) -> (i32, Value, String) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus");
+    let server = WalletServer::start(mode);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), server.port);
+    let map = std::fs::read_to_string(fixtures.join("outbox.map.yaml")).unwrap();
+    let map = map.replace("formal:\n", &format!("formal:\n{formal}"));
+    let map_path = tmp.path().join("map.yaml");
+    std::fs::write(&map_path, map).unwrap();
+    let (code, _, json, stderr) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--workdir",
+        tmp.path().to_str().unwrap(),
+        "explore",
+        "--spec",
+        fixtures.join("WalletOutbox.tla").to_str().unwrap(),
+        "--map",
+        map_path.to_str().unwrap(),
+        "--iterations",
+        "10",
+        "--seed",
+        "7",
+    ]);
+    (code, json, stderr)
+}
+
+/// With 16 unobserved steps the checker passes its limit in most walks. It used to stop there, and
+/// the few walks that passed made it green.
+#[test]
+fn explore_answers_a_walk_that_fewer_unobserved_steps_explain() {
+    let (code, json, stderr) = explore_outbox(WalletMode::Clean, "");
+    assert_eq!(code, 0, "{json}\n{stderr}");
+    assert_eq!(json["inconclusive_runs"], 0, "{stderr}");
+    assert_eq!(json["bugs_found"], 0);
+}
+
+/// What the checker could not judge is counted under `limit`, and is never green.
+#[test]
+fn explore_with_walks_over_the_limit_of_the_checker_is_exit_2() {
+    let (code, json, stderr) = explore_outbox(WalletMode::Clean, "  limit: 2\n");
+    assert_eq!(code, 2, "{json}\n{stderr}");
+    let without = json["inconclusive_runs"].as_u64().unwrap();
+    assert!(without > 0 && without < 10, "some passed: {json}");
+    assert_eq!(json["unanswered"][0]["cause"], "limit");
+    assert_eq!(json["unanswered"][0]["walks"], without);
+    let next = json["unanswered"][0]["next"].as_str().unwrap();
+    assert!(next.contains("raise formal.limit"), "{next}");
+}
+
+/// `run` over the same model: the clean service gets its answer, and a refund nobody approved is
+/// not taken for right. It is no proof of a bug either: with more unobserved steps than the checker
+/// could search, the service might be right.
+#[test]
+fn a_run_over_the_limit_passes_only_with_a_behavior_that_explains_it() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus");
+    let tmp = tempfile::tempdir().unwrap();
+    for file in ["WalletOutbox.tla", "WalletOutbox.cfg"] {
+        std::fs::copy(fixtures.join(file), tmp.path().join(file)).unwrap();
+    }
+    let spec = std::fs::read_to_string(fixtures.join("refund-before-approval.yaml")).unwrap();
+    let hidden = "WalletOutbox.cfg\n  hidden: 16\n  hidden_actions: [Deliver]";
+    let spec = spec
+        .replace("WalletLedger.tla", "WalletOutbox.tla")
+        .replace("WalletLedger.cfg", hidden);
+    // With both transactions open, the orders of their deliveries pass the limit.
+    let (before, refund) = spec.split_at(spec.find("  - type: http\n    name: refund").unwrap());
+    let (head, open) = before.split_at(before.find("  - type: http").unwrap());
+    let spec = [head, open, &open.replace("t1", "t2"), refund].concat();
+    let spec_path = tmp.path().join("spec.yaml");
+    std::fs::write(&spec_path, spec).unwrap();
+    for (mode, exit, status, says) in [
+        (WalletMode::Clean, 0, "conforms", "Found with up to 0"),
+        (
+            WalletMode::RefundWithoutApproval,
+            2,
+            "limit",
+            "nothing the model allows explains the trace",
+        ),
+    ] {
+        let server = WalletServer::start(mode);
+        let cfg = write_wallet_config(tmp.path(), server.port);
+        let out = tmp.path().join(status);
+        let (code, _, json, stderr) = run_bin(&[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--workdir",
+            tmp.path().to_str().unwrap(),
+            "run",
+            spec_path.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(code, exit, "{json}\n{stderr}");
+        assert_eq!(json["formal"]["status"], status);
+        let formal = std::fs::read_to_string(out.join("formal.json")).unwrap();
+        assert!(formal.contains(says), "{formal}");
+    }
+}

@@ -379,6 +379,22 @@ calls:
     );
     assert_eq!(njson["status"], "no_counterexample");
     assert!(njson.get("specs").is_none());
+
+    // A search that stopped at its limit: "not found" is no answer.
+    let (code, _, json, stderr) = run_bin(&[
+        "synthesize",
+        "--spec",
+        wallet_tla.to_str().unwrap(),
+        "--map",
+        map_path.to_str().unwrap(),
+        "--target-action",
+        "Refund",
+        "--max-depth",
+        "1",
+    ]);
+    assert_eq!(code, 2, "{json}\n{stderr}");
+    assert_eq!(json["status"], "unreachable_within_budget");
+    assert_eq!(json["budget_exceeded"], true);
 }
 
 #[test]

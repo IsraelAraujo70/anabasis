@@ -6,6 +6,23 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+An `explore` in which part of the walks had no answer is not green any more.
+
+**Changed (breaking)**
+
+- **`explore` exits `2`, not `0`, when a walk gave no answer and no bug was found.** It was `2` only when nothing passed, so an exploration in which the checker gave up on half of the walks was green. If a job turns red, `unanswered` in `explore.json` and a table in `explore.md` say how many walks, the cause (`limit`, `environment`, `spec` or `product`), the reason and what to do. `--allow-unanswered <N|P%>` (MCP: `allow_unanswered`) accepts a few, such as `1` or `5%`; the reports still say how many there were. It never accepts a walk with cause `product`, such as one that took the service down. A bug is still `1`, and `2` outranks the `4` of `--require`.
+- **`synthesize` exits `2`, not `0`, when a search stopped at `--max-states` or `--max-depth`** (`budget_exceeded`): not found there does not mean that there is nothing to find.
+- `pr-proof --explore` does not take an `explore.json` with walks without an answer as a pass, unless `explore` accepted them.
+- Library: `ExploreOptions.allow_unanswered`; `ExploreReport` has `status`, `unanswered`, `allow_unanswered`, `repeated_walks` and `empty_walks`.
+
+**Fixed**
+
+- **A trace with many unobserved steps is answered more often, in every command.** When the search with `formal.hidden` steps (16 in an action map) passes `formal.limit`, the checker searches again with fewer. If those explain the trace, it conforms, because the same behavior is allowed with more. If not, it is still `limit`, never a mismatch, and the message says how far it searched. On a wallet that also delivers to three channels unseen, 19 of 25 walks had no answer, and now none, in the same time. The defaults are the same.
+- **`explore` makes a walk again, once, when the environment cut it short**, and says so in `repeated_walks`.
+- The startup error of an `explore` whose environment never came up is in the reports.
+
 ## 3.2.0 - 2026-12-25
 
 Suites finish sooner. A run can stay under the rate limit of its services without paying a fixed

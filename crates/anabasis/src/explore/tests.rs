@@ -203,7 +203,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         &map,
         &seen,
         12,
-        0,
+        Vec::new(),
         9,
         Duration::from_millis(840),
         Vec::new(),
@@ -274,7 +274,7 @@ fn explore_report_json_markdown_and_exit_codes() {
             &map,
             &seen,
             3,
-            0,
+            Vec::new(),
             0,
             Duration::from_millis(1200),
             vec![ShrunkRepro {
@@ -349,7 +349,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         &map,
         &refused,
         8,
-        0,
+        Vec::new(),
         0,
         time,
         Vec::new(),
@@ -372,7 +372,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         &map,
         &SeenActions::default(),
         0,
-        3,
+        no_answers(Cause::Environment, 3),
         0,
         Duration::from_millis(50),
         Vec::new(),
@@ -410,6 +410,7 @@ services:
         swarm: false,
         require: &[],
         budget_min: None,
+        allow_unanswered: AllowUnanswered::default(),
         out_dir: None,
     };
     assert!(validate_explore_options(&wb, &base).is_ok());
@@ -912,7 +913,7 @@ fn a_required_action_that_the_service_was_not_seen_doing_is_not_green() {
             &map,
             seen,
             8,
-            0,
+            Vec::new(),
             0,
             Duration::from_millis(1),
             Vec::new(),
@@ -1043,4 +1044,104 @@ fn a_swarm_walk_is_the_same_for_the_same_seed_and_turns_actions_off() {
     assert!(a.iter().any(|walk| distinct(walk) < 4), "{a:?}");
     // With nothing to turn off, it is the plain walk: the swarm draws apart from the walk.
     assert_eq!(walks(7, true, &all), walks(7, false, &[]));
+}
+
+fn no_answers(cause: Cause, walks: usize) -> Vec<UnansweredWalks> {
+    let mut unanswered = Vec::new();
+    for _ in 0..walks {
+        let why = format!("no {} answer", cause.as_str());
+        unanswered::count(&mut unanswered, cause, why, None);
+    }
+    unanswered
+}
+
+#[test]
+fn walks_without_an_answer_are_not_green_unless_the_caller_accepts_them() {
+    let declared = vec!["OpenAndDebit".to_string()];
+    let seen = SeenActions {
+        covered: declared.iter().cloned().collect(),
+        ..SeenActions::default()
+    };
+    let build = |walks: usize, unanswered: Vec<UnansweredWalks>, allow: &str| {
+        let passed = walks - unanswered.iter().map(|u| u.walks).sum::<usize>();
+        let mut report = build_explore_report(
+            "W.tla".to_string(),
+            1,
+            walks,
+            3,
+            &declared,
+            &wallet_action_map(),
+            &seen,
+            passed,
+            unanswered,
+            0,
+            Duration::from_millis(1),
+            Vec::new(),
+            PathBuf::new(),
+        );
+        report.allow_unanswered = allow.parse().unwrap();
+        report
+    };
+    use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_NOT_OBSERVED, EXIT_OK};
+    let limit = |n| no_answers(Cause::Limit, n);
+    for (walks, unanswered, allow, exit) in [
+        (25, limit(0), "0", EXIT_OK),
+        (25, limit(13), "0", EXIT_INCONCLUSIVE),
+        (60, limit(1), "0", EXIT_INCONCLUSIVE),
+        (60, limit(1), "1", EXIT_OK),
+        (60, limit(2), "1", EXIT_INCONCLUSIVE),
+        (60, limit(3), "5%", EXIT_OK),
+        (60, limit(4), "5%", EXIT_INCONCLUSIVE),
+        // Accepting all of them is not a pass when none passed.
+        (3, limit(3), "100%", EXIT_INCONCLUSIVE),
+        // The service broke: that is never accepted.
+        (60, no_answers(Cause::Product, 1), "50%", EXIT_INCONCLUSIVE),
+    ] {
+        let label = format!("{walks} walks, {unanswered:?}, {allow}");
+        assert_eq!(build(walks, unanswered, allow).exit_code(), exit, "{label}");
+    }
+
+    let mut both = limit(13);
+    both.extend(no_answers(Cause::Environment, 2));
+    let mut report = build(25, both, "0");
+    let json: Value = serde_json::from_str(&serialize_redacted_json(&report).unwrap()).unwrap();
+    assert_eq!(json["status"], "inconclusive");
+    assert_eq!(json["inconclusive_runs"], 15);
+    assert_eq!(json["unanswered"][0]["cause"], "limit");
+    assert_eq!(json["unanswered"][0]["walks"], 13);
+    assert!(
+        json["unanswered"][0]["next"]
+            .as_str()
+            .unwrap()
+            .contains("formal.limit")
+    );
+    assert_eq!(json["unanswered"][1]["cause"], "environment");
+    let md = report.render_markdown();
+    assert!(md.contains("15 of 25 walks gave no answer"), "{md}");
+    assert!(md.contains("| 13 | limit | no limit answer |"), "{md}");
+
+    // It outranks a required action that was not seen, which may be in one of those walks. A bug
+    // outranks both.
+    let required = ["Refund".to_string()];
+    let report_4 = build(25, limit(0), "0").require(&required);
+    assert_eq!(report_4.exit_code(), EXIT_NOT_OBSERVED);
+    let report_2 = build(25, limit(1), "0").require(&required);
+    assert_eq!(report_2.exit_code(), EXIT_INCONCLUSIVE);
+    report.bugs_found = 1;
+    assert_eq!(report.exit_code(), EXIT_FAIL);
+
+    // What was accepted is still said.
+    let accepted = build(60, limit(1), "5%");
+    let md = accepted.render_markdown();
+    assert!(
+        md.contains("1 of 60 walks gave no answer, accepted by --allow-unanswered 5%"),
+        "{md}"
+    );
+    let json: Value = serde_json::from_str(&serialize_redacted_json(&accepted).unwrap()).unwrap();
+    assert_eq!(json["status"], "pass");
+    assert_eq!(json["allow_unanswered"], "5%");
+
+    for bad in ["", "-1", "1.5", "101%", "-1%", "-0%", "NaN%", "%", "few"] {
+        assert!(bad.parse::<AllowUnanswered>().is_err(), "{bad}");
+    }
 }
