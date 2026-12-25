@@ -100,12 +100,12 @@ pub fn write(
     let starts: Vec<Vec<Id>> = (program.entities.iter())
         .map(|e| {
             (e.fields.iter())
-                .map(|f| value(program, &f.start, terms, true))
+                .map(|f| value(program, &f.start, terms))
                 .collect()
         })
         .collect();
     let never: Vec<Id> = (program.nevers.iter())
-        .map(|n| value(program, &n.is, terms, false))
+        .map(|n| value(program, &n.is, terms))
         .collect();
     let terms = &*terms.borrow();
     let mut names = Names::default();
@@ -600,6 +600,23 @@ fn parts(term: &Term, out: &mut Vec<Id>) {
             out.extend(items);
         }
     }
+}
+
+/// The mutants that some step of the model looks at.
+pub fn mutants_in(trees: &[Tree], terms: &Terms) -> HashSet<MutantId> {
+    let mut todo = Vec::new();
+    trees.iter().for_each(|t| roots_of(t, &mut todo));
+    let (mut seen, mut found) = (HashSet::new(), HashSet::new());
+    while let Some(id) = todo.pop() {
+        if seen.insert(id) {
+            let term = terms.get(id);
+            if let Term::On(m) = term {
+                found.insert(*m);
+            }
+            parts(term, &mut todo);
+        }
+    }
+    found
 }
 
 fn roots_of(t: &Tree, out: &mut Vec<Id>) {

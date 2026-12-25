@@ -135,8 +135,9 @@ struct Walker<'a> {
     terms: &'a RefCell<Terms>,
     paths: &'a Cell<usize>,
     joins: bool,
-    /// Whether it reads how things start, which is data of the mutants.
-    starts: bool,
+    /// Whether it reads how things start, or a rule: what a mutant changes there
+    /// is its data, and never a defect of a flow.
+    outside: bool,
 }
 
 fn write(mut env: Env, var: Var, write: Write) -> Env {
@@ -163,7 +164,7 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
         terms,
         paths: &paths,
         joins,
-        starts: false,
+        outside: false,
     };
     let mut env = Env::default();
     if let Some(row) = flow.row {
@@ -181,13 +182,13 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
 }
 
 /// A value outside a flow: a rule, or how a field starts.
-pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>, starts: bool) -> Id {
+pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
     let walker = Walker {
         program,
         terms,
         paths: &Cell::new(0),
         joins: true,
-        starts,
+        outside: true,
     };
     walker.eval(value, &Env::default(), 0)
 }
@@ -211,11 +212,10 @@ impl<'a> Walker<'a> {
         self.terms.borrow_mut().add(term)
     }
 
-    /// Whether a mutant is on. How things start is its data, and so are the
-    /// constants that it swaps when it swaps functions too.
+    /// Whether a mutant is on. How things start and the rules are its data, and so
+    /// are the constants that it swaps beside a function that a flow uses.
     fn on(self, mutant: MutantId, constant: bool) -> Id {
-        let swaps = self.program.functions.iter().flat_map(|f| &f.swaps);
-        let data = self.starts || (constant && swaps.clone().any(|(m, _)| *m == mutant));
+        let data = self.outside || (constant && self.program.mutants[mutant].swaps_steps);
         self.term(match data {
             true => Term::Data(mutant),
             false => Term::On(mutant),

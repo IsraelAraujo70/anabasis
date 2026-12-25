@@ -28,7 +28,7 @@ use anyhow::{Context, Result, bail};
 
 use self::ast::{At, Read, Refusal};
 use self::program::Program;
-use self::steps::{Term, Tree, Var};
+use self::steps::{Tree, Var};
 pub use self::story::{Change, Growth, Moment, Story};
 use self::tla::Model;
 
@@ -124,8 +124,9 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
         .iter()
         .map(|f| steps::walk(&program, f, &terms))
         .collect::<Read<Vec<_>>>()?;
+    let changed = tla::mutants_in(&trees, &terms.borrow());
     for (m, mutant) in program.mutants.iter().enumerate() {
-        if !terms.borrow().has(&Term::On(m)) {
+        if !changed.contains(&m) {
             return ast::refuse(
                 mutant.at,
                 "this mutant changes nothing that a flow does, only the data or the rules at \

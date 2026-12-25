@@ -139,6 +139,8 @@ pub struct Mutant {
     pub label: String,
     /// The rules it breaks, each in a check of its own.
     pub breaks: Vec<usize>,
+    /// Whether it swaps a function that some flow uses.
+    pub swaps_steps: bool,
     pub at: At,
 }
 

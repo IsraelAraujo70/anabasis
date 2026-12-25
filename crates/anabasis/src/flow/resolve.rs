@@ -682,6 +682,7 @@ impl Resolver {
         self.mutants.push(Mutant {
             label,
             breaks: Vec::new(),
+            swaps_steps: false,
             at: call.at,
         });
         let is_swap = |r: &Self, e: &Expr| r.word_called(e) == Some("swap");
@@ -990,6 +991,13 @@ impl Resolver {
             });
         }
         self.check_sizes(&flows)?;
+        let mut steps = Uses::default();
+        flows.iter().for_each(|f| steps.steps(&f.steps));
+        for f in self.reach(steps).functions {
+            for (mutant, _) in &self.functions[&f].swaps {
+                self.mutants[*mutant].swaps_steps = true;
+            }
+        }
         let warnings = self.unused(&flows)?;
         let functions = (0..self.sources.len())
             .map(|f| self.functions.remove(&f).expect("every function was read"))

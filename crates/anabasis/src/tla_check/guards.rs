@@ -8,7 +8,7 @@
 use super::runner::{Actual, RunResult};
 use crate::flow::FlowFile;
 
-/// Past this many states of the design another whole search costs too much.
+/// States that these searches may take in all, and the design at most.
 pub const MAX_STATES: u64 = 2_000_000;
 
 /// The numbers of the guards that never refuse.
@@ -22,9 +22,12 @@ pub fn idle(file: &FlowFile, states: u64, run: impl Fn(&str) -> RunResult) -> Ve
     if states > MAX_STATES {
         return idle;
     }
-    while !left.is_empty() {
+    let mut spent = 0;
+    while !left.is_empty() && spent <= MAX_STATES {
         let rules: Vec<_> = left.iter().map(|(_, rule)| *rule).collect();
-        match run(&file.design_with(&rules)).actual {
+        let result = run(&file.design_with(&rules));
+        spent += result.distinct;
+        match result.actual {
             Actual::Violates { name, .. } if rules.contains(&name.as_str()) => {
                 left.retain(|(_, rule)| *rule != name);
             }

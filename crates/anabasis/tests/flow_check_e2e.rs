@@ -345,3 +345,72 @@ fn a_guard_that_is_taken_out_is_missed() {
         2
     );
 }
+
+/// The rule reads the same data as the start, and a mutant of the rule is not a defect.
+#[test]
+fn what_a_rule_reads_is_data_of_the_mutant() {
+    let head = "import { flow, many, mutant, never, one, POST, refused, swap } from 'anabasis'\n";
+    let pay = "const w = one('W', { left: opening, spent: 0 })
+const txs = many('Tx', 2, { paid: false })
+flow('pay', txs, async (tx) => {
+  await POST('/pay', { tx })
+  if (tx.paid || w.left < LIMIT) return refused()
+  w.left -= 4
+  if (!bug) w.spent += 4
+  tx.paid = true
+})
+";
+    let files = [
+        (
+            0,
+            "ok",
+            format!(
+                "const LIMIT = 4\nconst bug = mutant('m', 'lost')\nconst opening = bug ? 5 : 10\n{pay}\
+                 never('lost', () => w.left + w.spent !== opening)\n"
+            ),
+        ),
+        // The limit of the flow is the defect, and the function only says how things start.
+        (
+            0,
+            "ok",
+            format!(
+                "const bug = false\nconst LIMIT = 4\nconst first = () => 10\nconst opening = first()\n{pay}\
+                 never('below', () => w.left < 0)\n\
+                 mutant('m', 'below', swap(LIMIT, 0), swap(first, () => 5))\n"
+            ),
+        ),
+        // Only the rule is another one.
+        (
+            1,
+            "unexpected",
+            format!(
+                "const bug = false\nconst LIMIT = 4\nconst opening = 7\n{pay}\
+                 never('much', () => w.left < 5 - LIMIT)\nmutant('m', 'much', swap(LIMIT, 1))\n"
+            ),
+        ),
+        // The data alone are too much for the checker, which is not a time limit.
+        (
+            1,
+            "unexpected",
+            "const start = 1
+const cube = (x: number) => x * x * x
+const box = one('Box', { n: start, done: false })
+flow('step', async () => {
+  await POST('/step')
+  if (box.done) return
+  box.n = cube(box.n)
+  box.done = true
+})
+never('neg', () => box.n < 0)
+mutant('m', 'neg', swap(cube, () => -1), swap(start, 2000000000))
+"
+            .to_string(),
+        ),
+    ];
+    for (i, (exit, status, text)) in files.iter().enumerate() {
+        let dir = project(&[("x.ts", &format!("{head}{text}"))]);
+        let out = check(dir.path(), &["x.ts"]);
+        assert_eq!(code(&out), *exit, "file {i}: {}", stderr(&out));
+        assert_eq!(json(&out)["checks"][1]["status"], *status, "file {i}");
+    }
+}

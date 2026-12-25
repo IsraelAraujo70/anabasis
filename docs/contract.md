@@ -1971,8 +1971,8 @@ tags, folder and limits to all of them. `cfg`, `expect` and `deadlock` are refus
 for a flow file, and `defaults.deadlock` does not reach it: a flow that ends is not
 a deadlock. A file that cannot be read is one `invalid` check, and the others run.
 
-**A mutant that proves nothing.** How the fields start, and the constants that a
-mutant swaps beside a function, are its data, not its defect. When a mutant has data,
+**A mutant that proves nothing.** How the fields start, what a rule reads, and the
+constants that a mutant swaps beside a function of a flow are its data, not its defect. When a mutant has data,
 the design is also checked with them and without the defect: if it breaks the same
 sentence, the check fails and says so, because the mutant catches what is already
 there. A mutant that changes only data or rules, or swaps something that nothing uses,
@@ -1980,8 +1980,9 @@ is refused (exit `3`).
 
 **Warnings** change no verdict. They name what nothing uses, and each `return
 refused()` that never happens in any order of events: without that guard the design
-would be the same, so the data are too loose to need it. The second takes up to one
-more search of the design, and is left out above 2,000,000 states.
+would be the same, so the data are too loose to need it. The second
+searches the design again, within the time of the check and 2,000,000 states in all;
+what it could not answer gives no warning.
 
 **Limits.** Without others, 10,000,000 states, 300 seconds and 4096 MB for each check.
 A search that did not end is exit `2`, and its message names the field that grows

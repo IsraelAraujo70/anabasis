@@ -236,7 +236,17 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
     };
     let mut extra = report::Extra::default();
     if let Model::Flow(file, c) = &check.model {
-        let run = |cfg: &str| run_text((&check.spec, file.tla()), (&check.cfg, cfg), limits);
+        // The time of a check is for all that it asks.
+        let run = |cfg: &str| {
+            let mut limits = limits;
+            if let Some(all) = limits.timeout {
+                limits.timeout = all.checked_sub(started.elapsed());
+                if limits.timeout.is_none() {
+                    return RunResult::of(Actual::Budget(BudgetKind::Timeout));
+                }
+            }
+            run_text((&check.spec, file.tla()), (&check.cfg, cfg), limits)
+        };
         match &result.actual {
             Actual::Violates { .. } => extra.control = file.control(*c).map(run),
             Actual::Pass if check.expect == Expect::Pass => {

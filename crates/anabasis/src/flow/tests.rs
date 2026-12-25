@@ -725,6 +725,16 @@ fn what_nothing_uses_is_a_warning_and_a_mutant_of_it_is_refused() {
         9,
         "nothing uses `idle`",
     );
+    // The mutant is only where no path leads.
+    refused(
+        top("const bug = mutant('m', 'below zero')\nflow('f', async () => { await POST('/a'); if (w.on) { w.n = 1 }
+  if (!w.on) {
+    if (w.on) { if (bug) w.n = 2 }
+    return refused()
+  } })"),
+        8,
+        "changes nothing that a flow does",
+    );
     for mutant in [
         "const start = 1\nconst v = one('V', { n: start })\nmutant('m', 'below zero', swap(start, 2))",
         "\nconst bug = mutant('m', 'below zero')\nconst v = one('V', { n: bug ? 1 : 2 })",
