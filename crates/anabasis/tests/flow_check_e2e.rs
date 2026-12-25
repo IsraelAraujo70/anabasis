@@ -414,3 +414,58 @@ mutant('m', 'neg', swap(cube, () => -1), swap(start, 2000000000))
         assert_eq!(json(&out)["checks"][1]["status"], *status, "file {i}");
     }
 }
+
+/// Two requests at once, a provider and the time between them.
+#[test]
+fn a_race_is_told_run_by_run_with_what_the_provider_answered() {
+    let text = "import { commit, crashes, flow, never, one, oneOf, POST, provider } from 'anabasis'
+const order = one('Order', { status: ['NEW', 'PAID'] })
+const money = one('Money', { charges: 0 })
+const charge = provider('bank', () => {
+  money.charges += 1
+  return oneOf('paid', 'unknown')
+})
+flow('pay', async () => {
+  await POST('/pay')
+  if (order.status !== 'NEW') return
+  const answer = await charge()
+  if (answer === 'paid') order.status = 'PAID'
+})
+never('charged twice', () => money.charges > 1)
+";
+    let dir = project(&[("pay.ts", text)]);
+    let out = check(dir.path(), &["pay.ts"]);
+    assert_eq!(code(&out), 1);
+    let told = stderr(&out);
+    assert!(
+        told.contains("  1. pay.ts:9  'pay' (run 1)  await POST('/pay')\n"),
+        "{told}"
+    );
+    assert!(
+        told.contains(
+            "  'pay' (run 2)  const answer = await charge() -> 'paid'\n       money.charges: 1 -> 2   (line 5)"
+        ),
+        "{told}"
+    );
+    // The provider does its part and the process dies before the answer.
+    let dies = text
+        .replace("flow('pay', async", "flow('pay', { atOnce: 1 }, async")
+        .replace(
+            "money.charges += 1\n  return oneOf('paid', 'unknown')",
+            "money.charges += 1\n  return 'paid'",
+        )
+        .replace("never(", "crashes(1, { duringProvider: true })\nnever(")
+        .replace(", oneOf", "");
+    let dir = project(&[("pay.ts", &dies)]);
+    let out = check(dir.path(), &["pay.ts"]);
+    assert_eq!(code(&out), 1);
+    let told = stderr(&out);
+    assert!(
+        told.contains("  2. pay.ts:11  'pay'  the process dies at const answer = await charge()"),
+        "{told}"
+    );
+    assert_eq!(
+        json(&out)["checks"][0]["flow"]["story"]["steps"][1]["died"],
+        true
+    );
+}

@@ -115,8 +115,8 @@ fn names_fields_and_types_are_checked_without_a_typescript_compiler() {
         ("console.log(w.n)", "does not declare `console`"),
         ("w.n = other", "does not declare `other`"),
         ("await sleep(1)", "does not declare `sleep`"),
-        ("commit()", "`commit` is not supported yet"),
-        ("await commit()", "`commit` is not supported yet"),
+        ("defer()", "`defer` is not supported yet"),
+        ("await lastTry()", "`lastTry` is not supported yet"),
         ("if (w.n) w.n = 1", "a condition is true or false"),
         ("if (w.on && w.n) w.n = 1", "a condition is true or false"),
         ("w.on = !w.n", "a condition is true or false"),
@@ -187,12 +187,12 @@ fn an_await_that_is_missing_or_does_nothing_is_refused() {
     refused(
         top("flow('f', async () => {\n  POST('/a')\n})"),
         9,
-        "wait for the request",
+        "wait for it: `await POST(...)`",
     );
     refused(
         top("flow('f', async () => {\n  w.n = 1\n})"),
         9,
-        "a flow begins with the request",
+        "a flow begins with what starts it",
     );
 }
 
@@ -212,7 +212,7 @@ fn refused_says_the_truth_or_is_refused() {
     refused(
         top("function no() {\n  return refused()\n}\nflow('f', async () => { await POST('/a') })"),
         9,
-        "it goes in the flow",
+        "it goes in a flow that one starts",
     );
     refused(in_flow("return\n  w.n = 1"), 11, "this never happens");
     refused(in_flow("return 1"), 10, "nobody gets what a flow returns");
@@ -331,8 +331,8 @@ fn the_top_of_the_file_is_checked() {
             "a step is `await flow(...)`",
         ),
         (
-            "const g = flow('g', { atOnce: 2 }, async () => { await POST('/a') })",
-            "`atOnce`",
+            "const g = flow('g', { atOnce: 0 }, async () => { await POST('/a') })",
+            "`atOnce` is a number",
         ),
         (
             "const g = flow('g', { retries: 2 }, async () => { await POST('/a') })",
@@ -650,7 +650,7 @@ fn what_would_be_ignored_is_refused() {
     for (line, says) in [
         ("import 'anabasis'", "import the words"),
         (
-            "import type { clock } from 'anabasis'",
+            "import type { Each, flow } from 'anabasis'",
             "import it without `type`",
         ),
         ("type A = Nope", "the type `Nope`"),
@@ -759,4 +759,171 @@ fn what_nothing_uses_is_a_warning_and_a_mutant_of_it_is_refused() {
             "changes nothing that a flow does",
         );
     }
+}
+
+#[test]
+fn what_a_flow_may_wait_for_is_accepted() {
+    for body in [
+        "await commit()\n  w.n = 1",
+        "await until(() => w.on)\n  await clock('1 day'); await webhook('paid'); await someone('an operator')",
+        "const answer = await provider('paid', 'refused')\n  if (answer === 'paid') w.n = 1",
+        "w.s = await provider('A', 'B')",
+        "const word = oneOf('A', 'B')\n  w.s = word",
+        "if (maybe('it fails')) w.n = 1",
+        "if (w.on && !maybe('it fails') || maybe('both')) return\n  w.n = 1",
+        "const fails = maybe('it fails') && w.on\n  w.on = fails",
+        "if (w.n > 0) { await commit(); w.n = 1 }\n  down()",
+    ] {
+        if let Err(e) = in_flow(body) {
+            panic!("{body}\n{e}");
+        }
+    }
+}
+
+#[test]
+fn waiting_in_the_wrong_way_is_refused() {
+    for (body, says) in [
+        ("commit()", "wait for it: `await commit(...)`"),
+        ("clock('1 day')", "wait for it: `await clock(...)`"),
+        ("await commit(1)", "takes nothing"),
+        ("await clock()", "what happens is missing"),
+        ("await until(w.on)", "write `await until(() => ...)`"),
+        ("await until(() => w.n)", "a condition is true or false"),
+        ("await until(() => maybe('x'))", "`maybe` goes alone"),
+        ("await provider()", "say what it may be"),
+        ("await provider('a', 'a')", "'a' is here twice"),
+        (
+            "await provider('bank', () => 'a')",
+            "at the top of the file",
+        ),
+        ("await oneOf('a', 'b')", "leave the `await` out"),
+        ("await refused()", "leave the `await` out"),
+        (
+            "if ((await provider('a', 'b')) === 'a') w.n = 1",
+            "a line of its own",
+        ),
+        (
+            "if (await provider('a', 'b') === 'z') w.n = 1",
+            "a line of its own",
+        ),
+        ("w.n = 1 + (maybe('x') ? 1 : 2)", "`maybe` goes alone"),
+        ("w.on = w.on === maybe('x')", "`maybe` goes alone"),
+        ("maybe('x')", "`maybe` goes alone"),
+        ("if (maybe()) w.n = 1", "what may happen is missing"),
+        ("if (oneOf('A', 'B') === 'A') w.n = 1", "a line of its own"),
+        ("w.s = oneOf('A', 'Z')", "the place takes 'A', 'B', 'C'"),
+        ("w.on = running(more)", "nobody ever sees it running"),
+        ("w.on = running('up')", "with a function"),
+        ("crashes(1)", "`crashes` does not belong here"),
+        ("const n = await commit()", "this gives no value"),
+    ] {
+        refused(in_flow(body), 10, says);
+    }
+    // Something may change `w.n` while it waits, and this would write over it.
+    let add = "const five = provider('five', () => 5)\nflow('f', async () => {\n  await POST('/a')\n  w.n += await five()\n})";
+    refused(top(add), 11, "a change made meanwhile would be lost");
+    refused(
+        in_flow("await commit()\n  return refused()"),
+        11,
+        "after a wait nobody knows",
+    );
+    refused(
+        top("flow('f', async () => {\n  await clock('1 day')\n  return refused()\n})"),
+        10,
+        "answers a request",
+    );
+}
+
+#[test]
+fn providers_and_crashes_are_checked() {
+    let flow = "\nflow('f', async () => { await POST('/a'); await commit(); w.n = 1 })";
+    for (line, says) in [
+        (
+            "const p = provider('p')",
+            "write `provider('bank', () => { ... })` here",
+        ),
+        (
+            "const p = provider('p', async () => 'a')",
+            "takes and waits for nothing",
+        ),
+        (
+            "const p = provider('p', (a: number) => 'a')",
+            "takes and waits for nothing",
+        ),
+        (
+            "const p = provider('p', () => { w.n = 1 })",
+            "a provider answers something",
+        ),
+        ("crashes()", "say how many times"),
+        ("crashes(0)", "from 1 up"),
+        ("crashes(1, { always: true })", "no option `always`"),
+        ("crashes(1, { duringProvider: 1 })", "`true` or `false`"),
+        ("crashes(1, { duringProvider: w.on })", "read once"),
+        (
+            "const g = flow('g', { atOnce: 2 }, async () => { await POST('/g') })",
+            "this flow never waits",
+        ),
+    ] {
+        refused(top(&format!("{line}{flow}")), 8, says);
+    }
+    refused(
+        top(&format!("crashes(1)\ncrashes(1){flow}")),
+        9,
+        "here twice",
+    );
+    let call = "const p = provider('p', () => oneOf('a', 'b'))\nflow('f', async () => {\n  await POST('/a')\n  ";
+    refused(top(&format!("{call}const a = p() }})")), 11, "`await p()`");
+    refused(
+        top(&format!("{call}const a = await p(1) }})")),
+        11,
+        "takes nothing",
+    );
+}
+
+/// The steps and variables of the flow `f` that waits.
+fn names_of(model: &Model) -> (Vec<&str>, Vec<&str>) {
+    (
+        model.actions.iter().map(|a| a.name.as_str()).collect(),
+        model.variables.iter().map(|v| v.name.as_str()).collect(),
+    )
+}
+
+/// What a flow does not read again after a wait would only make more states.
+#[test]
+fn only_what_is_read_after_a_wait_is_kept() {
+    let model = in_flow(
+        "const used = w.n\n  const lost = row.k\n  if (lost > 9) return\n  await commit()\n  w.n = used",
+    )
+    .unwrap();
+    let (actions, variables) = names_of(&model);
+    assert_eq!(actions, ["F", "F_commit_13"]);
+    assert_eq!(
+        variables,
+        [
+            "w_n", "w_on", "w_s", "rows_k", "rows_s", "F_left", "F_at", "F_used"
+        ]
+    );
+}
+
+/// The same function waits in one place for each call, and a parameter that is
+/// not always the same is remembered.
+#[test]
+fn a_function_called_twice_waits_in_two_places() {
+    let file = |second: &str| {
+        top(&format!(
+            "async function add(k: number) {{\n  await commit()\n  w.n += k\n}}\nflow('f', async () => {{\n  await POST('/a')\n  await add(1)\n  {second}\n}})"
+        ))
+        .unwrap()
+    };
+    let model = file("await add(2)");
+    let (actions, variables) = names_of(&model);
+    assert_eq!(actions, ["F", "F_commit_9", "F_commit_9_2"]);
+    assert!(!variables.contains(&"F_k"), "{variables:?}");
+    assert!(model.tla.contains("w_n' = (w_n + 1)") && model.tla.contains("w_n' = (w_n + 2)"));
+    // One call with a value that depends on the path.
+    let model = file("let k = 1\n  if (w.on) k = 2\n  if (w.n > 5) k = 3\n  await add(k)");
+    assert!(names_of(&model).1.contains(&"F_k"), "{}", model.tla);
+    let two_paths = "let k = 1\n  if (w.on) { down(); k = 2 }\n  await add(k)";
+    let model = file(two_paths);
+    assert!(names_of(&model).1.contains(&"F_k"), "{}", model.tla);
 }

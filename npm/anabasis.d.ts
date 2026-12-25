@@ -19,10 +19,12 @@ export function one<const F extends Record<string, Start>>(name: string, fields:
 export function many<const F extends Record<string, Start>>(name: string, ids: number | readonly string[], fields: F): Many<Row<F>>
 
 type FlowOptions = {
+  /** How many runs may be in the middle at once, for a flow that waits (default 2: the double click). */
+  atOnce?: number
   /** How many times it may happen in all (default: any number). */
   times?: number
 }
-/** What the system does from one request to its answer. Nothing else gets in between two lines. */
+/** What the system does from what starts it to its end. Others get in only where it waits: at an `await`. */
 export function flow(name: string, body: () => Promise<unknown>): () => Promise<void>
 export function flow(name: string, options: FlowOptions, body: () => Promise<unknown>): () => Promise<void>
 export function flow<R>(name: string, each: Many<R>, body: (row: R) => Promise<unknown>): (id: string) => Promise<void>
@@ -36,6 +38,33 @@ export function PATCH(path: string, body?: Record<string, unknown>, options?: Re
 export function DELETE(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
 /** The API says no (4xx) and nothing changes: `return refused()`. */
 export function refused(): void
+
+/** Something that a provider tells us. It starts a flow, or a flow waits for it. */
+export function webhook(name: string): Promise<void>
+/** Time passes. It starts a flow, or a flow waits for it. */
+export function clock(what: string): Promise<void>
+/** A person changes the data by hand. It starts a flow, or a flow waits for it. */
+export function someone(what: string): Promise<void>
+/** The write is saved. Others may get in before the next line. */
+export function commit(): Promise<void>
+/** Waits until it is true. */
+export function until(is: () => boolean): Promise<void>
+
+/** Asks a provider, who answers one of these: `const answer = await provider('paid', 'refused')`. */
+export function provider<const A extends string>(...answers: [A, ...A[]]): Promise<A>
+/** A provider that also does something on its side, such as moving money. */
+export function provider<A>(name: string, does: () => A): () => Promise<A>
+/** One of these, any of them. */
+export function oneOf<const A extends string>(...values: [A, ...A[]]): A
+/** It may happen or not. */
+export function maybe(what: string): boolean
+/** The process dies while a flow waits, at most this many times in all. */
+export function crashes(times: number, options?: { duringProvider?: boolean }): void
+
+/** Some run waits inside this function now. */
+export function running(fn: (...args: never[]) => unknown): boolean
+/** No run is in the middle. */
+export function quiet(): boolean
 
 /** What must never be true, in any order of events. */
 export function never(what: string, is: () => boolean): void

@@ -14,5 +14,11 @@
   ],
   "one-step.ts": [
     {"mutant":null,"verdict":"pass","breaks":null,"states":2}
+  ],
+  "booking.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":42},
+    {"mutant":"asks the bank without holding the room","verdict":"violates","breaks":"sold twice","states":70},
+    {"mutant":"an unknown answer is not reviewed","verdict":"violates","breaks":"charged and nobody knows","states":31},
+    {"mutant":"the process dies while the bank is asked","verdict":"violates","breaks":"charged and nobody knows","states":32}
   ]
 }
