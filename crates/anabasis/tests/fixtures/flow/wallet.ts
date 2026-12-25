@@ -1,4 +1,4 @@
-import { flow, GET, livesIn, many, mutant, never, one, POST, refused, regression, scenario, service, together } from 'anabasis'
+import { flow, GET, readFrom, many, mutant, never, one, POST, refused, regression, scenario, service, together } from 'anabasis'
 
 const noGuard = mutant('debit without looking at the balance', 'negative balance')
 
@@ -61,5 +61,5 @@ regression('two debits of the same transaction', async () => {
 
 // Where it is in the service
 service('wallet')
-livesIn(wallet, GET('/state'))
-livesIn(txs, GET('/state'), '{field}.{id}')
+readFrom(wallet, GET('/state'))
+readFrom(txs, GET('/state'), '{field}.{id}')
