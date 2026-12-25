@@ -136,7 +136,7 @@ fn names_fields_and_types_are_checked_without_a_typescript_compiler() {
         ("w.s += 'A'", "only a number goes up or down"),
         ("let word = 'A'; w.s = word", "this is any text"),
         ("const k = 1; k = 2", "declare it with `let`"),
-        ("let k = 1; let k = 2", "already used here"),
+        ("let k = 1; let k = 2", "already used"),
         ("w = 1", "`w` cannot change"),
         ("row = 1", "does not change"),
         ("w.n = rows.k", "`rows` is many rows"),
@@ -464,22 +464,14 @@ fn functions_that_double_each_other_are_refused_and_not_tried() {
     let result = top(&format!(
         "{deep}flow('f', async () => {{ await POST('/a') }})"
     ));
-    refused(
-        result,
-        22,
-        "too large with everything that the functions call",
-    );
+    refused(result, 22, "too large with everything that it calls");
     let deep = (0..40).fold("function g0() { w.n = 1 }\n".to_string(), |all, i| {
         all + &format!("function g{}() {{ g{i}(); g{i}() }}\n", i + 1)
     });
     let result = top(&format!(
         "{deep}flow('f', async () => {{ await POST('/a') }})"
     ));
-    refused(
-        result,
-        23,
-        "too large with everything that the functions call",
-    );
+    refused(result, 22, "too large with everything that it calls");
 }
 
 #[test]
@@ -521,4 +513,167 @@ fn the_types_for_the_editor_have_the_same_words() {
     let mut ours = resolve::WORDS.to_vec();
     ours.sort_unstable();
     assert_eq!(words, ours);
+}
+
+/// The step of the flow `f`, as the model has it.
+fn step_of(model: &Model) -> &str {
+    model
+        .tla
+        .split("F(key) ==")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap()
+}
+
+/// As JavaScript does: the value before the call, and then what the call gives.
+#[test]
+fn a_value_that_goes_up_is_read_before_what_it_goes_up_by() {
+    let body = "w.n += bump()\n  let k = 1\n  k += bump()\n  row.k = k";
+    let model = top(&format!(
+        "function bump() {{ w.n = 100; return 5 }}\nflow('f', rows, async (row) => {{\n  await POST('/a')\n  {body}\n}})"
+    ))
+    .unwrap();
+    let step = step_of(&model);
+    assert!(step.contains("w_n' = 100"), "{step}");
+    assert!(step.contains("![key] = (1 + 5)]"), "{step}");
+    let model = top(
+        "function bump() { w.n = 100; return 5 }\nflow('f', rows, async (row) => {\n  await POST('/a')\n  w.n += bump()\n})",
+    )
+    .unwrap();
+    let step = step_of(&model);
+    assert!(step.contains("w_n' = (w_n + 5)"), "{step}");
+}
+
+#[test]
+fn refused_after_an_if_that_did_not_happen_is_accepted() {
+    in_flow("if (w.on) { w.n = 1 }\n  if (!w.on) return refused()").unwrap();
+    in_flow("if (w.s !== 'A') w.n = 1\n  if (w.s === 'A') return refused()").unwrap();
+    refused(
+        in_flow("if (w.on) { w.n = 1 }\n  if (w.on) return refused()"),
+        11,
+        "something already changed",
+    );
+}
+
+/// A mutant may not be ignored in part, nor take the process down.
+#[test]
+fn a_swap_that_cannot_be_followed_is_refused() {
+    let flow =
+        "\nflow('f', { times: LIMIT }, async () => { await POST('/a'); w.n = f(); w.s = WORD })
+const LIMIT = 1";
+    // `LIMIT` is read where the flow is, so it goes first.
+    let file = |swap: &str| {
+        top(&format!(
+            "const LIMIT = 2\nconst f = () => g()\nconst g = () => STEP\nconst STEP = 1\nconst FIRST = 'A'\nconst WORD = FIRST\nmutant('m', 'below zero', {swap}){}",
+            flow.split("\nconst LIMIT").next().unwrap()
+        ))
+    };
+    for (swap, says) in [
+        ("swap(f, () => f() + 1)", "it would never end"),
+        ("swap(g, () => f())", "it would never end"),
+        ("swap(STEP, STEP + 1)", "it would never end"),
+        ("swap(LIMIT, 3)", "the same with any mutant"),
+        ("swap(FIRST, 'B')", "swap that one"),
+    ] {
+        refused(file(swap), 14, says);
+    }
+    file("swap(g, () => STEP + 1), swap(WORD, 'B')").unwrap();
+    // The place that it goes to still takes only its words.
+    refused(file("swap(WORD, 'D')"), 15, "the place takes 'A', 'B', 'C'");
+    let declared = "function next(): 'A' | 'B' { return 'A' }
+mutant('m', 'below zero', swap(next, () => 'B'))
+flow('f', async () => { await POST('/a'); w.s = next() })";
+    top(declared).unwrap();
+}
+
+#[test]
+fn constants_and_swaps_count_for_the_size_too() {
+    let flow = "flow('f', async () => { await POST('/a'); w.n = a40 })";
+    let chain = (0..40).fold("const a0 = 1\n".to_string(), |all, i| {
+        all + &format!("const a{} = a{i} + a{i}\n", i + 1)
+    });
+    refused(top(&format!("{chain}{flow}")), 22, "too large");
+    let calls = |f: &str, n| {
+        (0..n)
+            .map(|_| format!("{f}()"))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let file = format!(
+        "const f = () => 1\nconst g = () => {}\nconst h = () => {}\nconst i = () => {}\nmutant('m', 'below zero', swap(f, () => {}))\nflow('f', async () => {{ await POST('/a'); w.n = i() }})",
+        calls("f", 40),
+        calls("g", 40),
+        calls("h", 40),
+        ["w.n"; 40].join(" + "),
+    );
+    refused(top(&file), 10, "too large");
+}
+
+#[test]
+fn what_would_be_ignored_is_refused() {
+    let flow = "\nflow('f', async () => { await POST('/a') })";
+    for (line, says) in [
+        ("import 'anabasis'", "import the words"),
+        (
+            "import type { clock } from 'anabasis'",
+            "import it without `type`",
+        ),
+        ("type A = Nope", "the type `Nope`"),
+        ("type A = A", "the type `A`"),
+        ("function a(this: number) { w.n = 1 }", "no `this`"),
+        ("never('x', (): boolean => w.on)", "leave the type out"),
+        (
+            "never('x', () => rows.some((r): boolean => r.k > 0))",
+            "leave the type out",
+        ),
+        ("scenario('s', async (a: number) => { })", "write the steps"),
+        (
+            "const g = flow('g', async (): Promise<void> => { await POST('/a') })",
+            "leave the type out",
+        ),
+        (
+            "const g = flow('g', async () => { await POST(12) })",
+            "the path is a text",
+        ),
+    ] {
+        refused(top(&format!("{line}{flow}")), 8, says);
+    }
+    // In JavaScript both lines fail: the inner name hides the outer one from the start.
+    refused(in_flow("const more = 1"), 10, "pick another");
+    refused(in_flow("const w = w.n + 1"), 10, "pick another");
+}
+
+#[test]
+fn a_let_inside_another_has_its_own_name() {
+    let model = top(
+        "const big = (r: Each<typeof rows>) => r.k + r.k + r.k + r.k + r.k + r.k
+flow('f', rows, async (row) => {
+  await POST('/a')
+  const has = rows.some((a) => big(a) > 0 && big(a) < 100)
+  w.n = rows.filter((c) => has && big(c) === 0 && big(c) < 100).length
+})",
+    )
+    .unwrap();
+    let lets = regex::Regex::new(r"(v\d+) ==").unwrap();
+    let mut names: Vec<_> = lets
+        .captures_iter(&model.tla)
+        .map(|c| c[1].to_string())
+        .collect();
+    let all = names.len();
+    names.sort();
+    names.dedup();
+    assert!(all >= 2 && names.len() == all, "{}", model.tla);
+}
+
+#[test]
+fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
+    let model = top("const a = mutant('INVARIANTS', 'below zero')\nconst b = mutant('design', 'below zero')\nflow('f', async () => { await POST('/a') })").unwrap();
+    assert!(
+        model.checks[1].cfg.contains("INVARIANTS_2 = TRUE"),
+        "{}",
+        model.checks[1].cfg
+    );
+    assert_ne!(model.checks[2].name, "design");
 }

@@ -157,3 +157,71 @@ pub struct Program {
     pub flows: Vec<Flow>,
     pub nevers: Vec<Never>,
 }
+
+/// What a piece of the program is made of, before what it calls is in its place.
+#[derive(Debug, Default)]
+pub struct Uses {
+    /// Each call and each constant, as many times as it is written.
+    pub functions: Vec<FunctionId>,
+    pub constants: Vec<ConstId>,
+    /// Whether it reads or changes a field.
+    pub state: bool,
+    pub parts: usize,
+}
+
+impl Uses {
+    pub fn value(&mut self, v: &Value) {
+        self.parts += 1;
+        match v {
+            Value::Lit(_) | Value::Defect(_) | Value::Local(_) => {}
+            Value::Const(c) => self.constants.push(*c),
+            Value::Field(_, _, row) => {
+                self.state = true;
+                row.iter().for_each(|r| self.value(r));
+            }
+            Value::Not(a) | Value::Minus(a) | Value::Rows(_, _, _, a) => self.value(a),
+            Value::Choose(a, b, c) => [a, b, c].into_iter().for_each(|v| self.value(v)),
+            Value::Binary(_, a, b) => [a, b].into_iter().for_each(|v| self.value(v)),
+            Value::Among(a, items) => {
+                self.value(a);
+                items.iter().for_each(|i| self.value(i));
+            }
+            Value::Call(f, args) => {
+                self.functions.push(*f);
+                args.iter().for_each(|a| self.value(a));
+            }
+        }
+    }
+
+    pub fn steps(&mut self, steps: &[Step]) {
+        for s in steps {
+            self.parts += 1;
+            match s {
+                Step::If(cond, yes, no) => {
+                    self.value(cond);
+                    self.steps(yes);
+                    self.steps(no);
+                }
+                Step::Local(_, _, value) => self.value(value),
+                Step::Field { row, value, .. } => {
+                    self.state = true;
+                    row.iter().for_each(|r| self.value(r));
+                    self.value(value);
+                }
+                Step::Do(f, args) => {
+                    self.functions.push(*f);
+                    args.iter().for_each(|a| self.value(a));
+                }
+                Step::Return(value) => value.iter().for_each(|v| self.value(v)),
+                Step::Refused(_) => {}
+            }
+        }
+    }
+
+    pub fn code(&mut self, code: &Code) {
+        match code {
+            Code::Value(v) => self.value(v),
+            Code::Steps(steps) => self.steps(steps),
+        }
+    }
+}

@@ -99,6 +99,7 @@ struct Walker<'a> {
     program: &'a Program,
     terms: &'a RefCell<Terms>,
     paths: &'a Cell<usize>,
+    joins: bool,
 }
 
 fn write(mut env: Env, var: Var, write: Write) -> Env {
@@ -113,11 +114,18 @@ fn write(mut env: Env, var: Var, write: Write) -> Env {
 }
 
 pub fn walk(program: &Program, flow: &Flow, terms: &RefCell<Terms>) -> Read<Tree> {
+    // A joined `if` writes in both its paths, so a `refused()` after it may seem
+    // to come after a change. Only without joins is that certain.
+    walk_with(program, flow, terms, true).or_else(|_| walk_with(program, flow, terms, false))
+}
+
+fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool) -> Read<Tree> {
     let paths = Cell::new(0);
     let walker = Walker {
         program,
         terms,
         paths: &paths,
+        joins,
     };
     let mut env = Env::default();
     if let Some(row) = flow.row {
@@ -140,6 +148,7 @@ pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
         program,
         terms,
         paths: &Cell::new(0),
+        joins: true,
     };
     walker.eval(value, &Env::default(), 0)
 }
@@ -165,6 +174,31 @@ impl<'a> Walker<'a> {
 
     fn bool(self, b: bool) -> Id {
         self.term(Term::Lit(Lit::Bool(b)))
+    }
+
+    /// What a condition says, and whether it says that it holds. Without joins,
+    /// `!a` and `a` are one fact, and so are `a !== b` and `a === b`.
+    fn fact(self, cond: Id) -> (Id, bool) {
+        if self.joins {
+            return (cond, true);
+        }
+        let term = self.terms.borrow().get(cond).clone();
+        match term {
+            Term::Not(a) => {
+                let (fact, holds) = self.fact(a);
+                (fact, !holds)
+            }
+            Term::Binary(Op::Different, a, b) => (self.term(Term::Binary(Op::Equal, a, b)), false),
+            _ => (cond, true),
+        }
+    }
+
+    /// Whether the condition was decided already in this path.
+    fn known(self, cond: Id, env: &Env) -> Option<bool> {
+        self.bool_of(cond).or_else(|| {
+            let (fact, holds) = self.fact(cond);
+            env.facts.get(&fact).map(|known| *known == holds)
+        })
     }
 
     fn lit_of(self, id: Id) -> Option<Lit> {
@@ -216,11 +250,14 @@ impl<'a> Walker<'a> {
             }
             Step::Local(..) | Step::Field { .. } => {
                 let value = changed_to(step).expect("it changes something");
+                // `a.n += f()` reads `a.n` before it calls `f`, which may change it.
+                let target = self.target(step, &env);
                 self.give(
                     value,
                     env,
                     Rc::new(move |e, v| {
-                        after(self.change(step, e, v.expect("the reader checked it")))
+                        let v = v.expect("the reader checked it");
+                        after(self.change(step, target, e, v))
                     }),
                 )
             }
@@ -302,34 +339,45 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn change(self, step: &Step, mut env: Env, value: Id) -> Env {
-        let with = |now: Id, op: SetOp| match op {
-            SetOp::To => value,
-            SetOp::Add => self.term(Term::Binary(Op::Plus, now, value)),
-            SetOp::Take => self.term(Term::Binary(Op::Minus, now, value)),
+    /// The row that a step changes, and the value there before it.
+    fn target(self, step: &Step, env: &Env) -> (Option<Id>, Option<Id>) {
+        match step {
+            Step::Local(id, _, _) => (None, env.locals.get(id).copied()),
+            Step::Field {
+                entity, field, row, ..
+            } => {
+                let row = row.as_ref().map(|r| self.eval(r, env, 0));
+                (row, Some(self.read(env, (*entity, *field), row)))
+            }
+            _ => (None, None),
+        }
+    }
+
+    fn change(self, step: &Step, target: (Option<Id>, Option<Id>), mut env: Env, by: Id) -> Env {
+        let (row, before) = target;
+        let new = |op: &SetOp| {
+            let op = match op {
+                SetOp::To => return by,
+                SetOp::Add => Op::Plus,
+                SetOp::Take => Op::Minus,
+            };
+            let before = before.expect("what goes up or down has a value");
+            self.term(Term::Binary(op, before, by))
         };
         match step {
             Step::Local(id, op, _) => {
-                let new = match op {
-                    SetOp::To => value,
-                    _ => with(env.locals[id], *op),
-                };
-                env.locals.insert(*id, new);
+                env.locals.insert(*id, new(op));
                 env
             }
             Step::Field {
                 entity,
                 field,
-                row,
                 op,
                 at,
                 ..
             } => {
-                let var = (*entity, *field);
-                let row = row.as_ref().map(|r| self.eval(r, &env, 0));
-                let value = with(self.read(&env, var, row), *op);
-                let at = vec![*at];
-                write(env, var, Write { row, value, at })
+                let (value, at) = (new(op), vec![*at]);
+                write(env, (*entity, *field), Write { row, value, at })
             }
             _ => unreachable!("only what changes something"),
         }
@@ -338,11 +386,11 @@ impl<'a> Walker<'a> {
     /// An `if` that only changes values is one value for each place, not two
     /// paths, so that the step stays small.
     fn join(self, cond: &Value, yes: &[Step], no: &[Step], env: &Env) -> Option<Env> {
-        if !self.only_changes(yes) || !self.only_changes(no) {
+        if !self.joins || !self.only_changes(yes) || !self.only_changes(no) {
             return None;
         }
         let cond = self.eval(cond, env, 0);
-        if let Some(known) = self.bool_of(cond).or_else(|| env.facts.get(&cond).copied()) {
+        if let Some(known) = self.known(cond, env) {
             return self.run(if known { yes } else { no }, env.clone());
         }
         let a = self.run(yes, env.clone())?;
@@ -410,7 +458,7 @@ impl<'a> Walker<'a> {
                 Step::If(cond, yes, no) => self.join(cond, yes, no, &env)?,
                 _ => {
                     let value = self.eval(changed_to(s)?, &env, 0);
-                    self.change(s, env, value)
+                    self.change(s, self.target(s, &env), env, value)
                 }
             };
         }
@@ -501,12 +549,13 @@ impl Walker<'_> {
         yes: impl FnOnce(Env) -> Read<Tree>,
         no: impl FnOnce(Env) -> Read<Tree>,
     ) -> Read<Tree> {
-        if let Some(known) = self.bool_of(cond).or_else(|| env.facts.get(&cond).copied()) {
+        if let Some(known) = self.known(cond, &env) {
             return if known { yes(env) } else { no(env) };
         }
         let (mut y, mut n) = (env.clone(), env);
-        y.facts.insert(cond, true);
-        n.facts.insert(cond, false);
+        let (fact, holds) = self.fact(cond);
+        y.facts.insert(fact, holds);
+        n.facts.insert(fact, !holds);
         let (yes, no) = (yes(y)?, no(n)?);
         if matches!((&yes, &no), (Tree::Off, Tree::Off)) {
             return Ok(Tree::Off);

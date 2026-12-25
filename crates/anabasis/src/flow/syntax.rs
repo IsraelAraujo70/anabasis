@@ -73,6 +73,9 @@ fn import(i: &ts::ImportDeclaration, out: &mut Vec<Item>) -> Read<()> {
     if i.source.value != "anabasis" {
         return refuse(at(i.span), "a flow file only imports from 'anabasis'");
     }
+    if i.specifiers.as_ref().is_none_or(|s| s.is_empty()) {
+        return refuse(at(i.span), "import the words that the file uses");
+    }
     for s in i.specifiers.iter().flatten() {
         let ts::ImportDeclarationSpecifier::ImportSpecifier(s) = s else {
             return refuse(
@@ -81,6 +84,10 @@ fn import(i: &ts::ImportDeclaration, out: &mut Vec<Item>) -> Read<()> {
             );
         };
         let name = s.local.name.to_string();
+        let type_only = i.import_kind.is_type() || s.import_kind.is_type();
+        if type_only && name != "Each" {
+            return refuse(at(s.span), "this is not a type: import it without `type`");
+        }
         if s.imported.name() != name.as_str() {
             return refuse(at(s.span), "the words of anabasis keep their names");
         }
@@ -157,6 +164,9 @@ fn function(f: &ts::Function) -> Read<Function> {
     }
     if let Some(p) = &f.type_parameters {
         return refuse(at(p.span), "a function here has no type parameters");
+    }
+    if let Some(this) = &f.this_param {
+        return refuse(at(this.span), "there is no `this` in a flow file");
     }
     let Some(body) = &f.body else {
         return refuse(at(f.span), "the function has no body");

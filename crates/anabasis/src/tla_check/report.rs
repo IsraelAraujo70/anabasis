@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -571,8 +572,11 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
     {
         bail!("refusing to write through the symlink '{}'", path.display());
     }
+    // Two runs may write the same file, and each has to rename its own.
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    tmp_name.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
     let mut file = File::create(&tmp)
         .with_context(|| format!("failed to create temp file '{}'", tmp.display()))?;

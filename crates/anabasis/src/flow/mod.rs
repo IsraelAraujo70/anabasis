@@ -194,7 +194,7 @@ impl FlowFile {
         let model = &self.model;
         let (mut tla, mut cfg) = (model.tla.trim_end().trim_end_matches('=').to_string(), {
             let cfg = self.cfg(check);
-            cfg[..cfg.find("INVARIANTS")?].to_string()
+            cfg[..=cfg.find("\nINVARIANTS\n")?].to_string()
         });
         cfg.push_str("INVARIANTS\n");
         let mut any = false;
@@ -284,7 +284,7 @@ impl FlowFile {
             };
             let _ = writeln!(
                 manifest,
-                "  - {{ name: {name}, spec: {}.tla, cfg: {}, expect: {expect} }}",
+                "  - {{ name: \"{name}\", spec: {}.tla, cfg: {}, expect: {expect} }}",
                 self.model.module,
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
@@ -307,7 +307,8 @@ impl FlowFile {
             let path = old.path();
             let ours = path.extension().is_some_and(|e| e == "cfg" || e == "tla");
             if ours && !files.iter().any(|(p, _)| *p == path) {
-                std::fs::remove_file(&path).with_context(failed)?;
+                // Another run may have taken it first.
+                let _ = std::fs::remove_file(&path);
             }
         }
         for (path, text) in &files {

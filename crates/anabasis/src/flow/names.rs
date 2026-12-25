@@ -73,6 +73,25 @@ const TAKEN: &[&str] = &[
     "COROLLARY",
     "PROVE",
     "ONLY",
+    // The words of a configuration file.
+    "INVARIANT",
+    "INVARIANTS",
+    "SPECIFICATION",
+    "PROPERTY",
+    "PROPERTIES",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "ACTION_CONSTRAINT",
+    "ACTION_CONSTRAINTS",
+    "INIT",
+    "NEXT",
+    "SYMMETRY",
+    "VIEW",
+    "CHECK_DEADLOCK",
+    "ALIAS",
+    "POSTCONDITION",
+    // The name of the first check.
+    "design",
 ];
 
 /// The text as part of a name: accents go, and what is not a letter or a digit is `_`.

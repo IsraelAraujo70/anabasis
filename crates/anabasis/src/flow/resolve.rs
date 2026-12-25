@@ -3,7 +3,8 @@
 //! a name that does not exist, a field that is not declared, a word that is not
 //! in a status or a missing `await` is found by this pass or by nobody.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use super::ast::{
     At, Body, Expr, ExprKind, Function as Source, Item, Op, Prop, Read, SetOp, Stmt, StmtKind,
@@ -11,7 +12,7 @@ use super::ast::{
 };
 use super::program::{
     Code, ConstId, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId, Mutant,
-    MutantId, Never, Over, Program, Step, Swappable, Type, Value, Version, Words,
+    MutantId, Never, Over, Program, Step, Swappable, Type, Uses, Value, Version, Words,
 };
 
 /// The word that says where something is in the service.
@@ -56,6 +57,9 @@ const MAX_ROWS: i64 = 100;
 /// function that calls another twice, which calls another twice, doubles each time.
 const MAX_SIZE: usize = 50_000;
 
+const CIRCLE: &str = "this uses what it takes the place of, so it would never end. Write the \
+                      whole of what it does";
+
 #[derive(Debug, Clone)]
 enum Named {
     Word(&'static str),
@@ -78,7 +82,6 @@ struct Signature {
     params: Vec<Type>,
     gives: Option<Type>,
     is_async: bool,
-    size: usize,
 }
 
 /// What is being read: it decides what may be written there.
@@ -104,6 +107,10 @@ struct Resolver {
     entities: Vec<Entity>,
     constants: Vec<Swappable<Value>>,
     constant_types: Vec<Type>,
+    constant_places: Vec<At>,
+    /// Constants that gave a name, a number of rows or another thing of which
+    /// the model has only one.
+    fixed_uses: RefCell<HashSet<ConstId>>,
     /// Functions as written, and once read, what they mean.
     sources: Vec<Source>,
     signatures: HashMap<FunctionId, Signature>,
@@ -116,10 +123,24 @@ struct Resolver {
     nevers: Vec<Never>,
     scenarios: Vec<String>,
     returns: Vec<(At, Option<Type>)>,
-    /// How large is what is being read, with what it calls.
-    size: usize,
+    aliases: Vec<TypeExpr>,
+    /// Swaps of functions, read once every constant has its values.
+    function_swaps: Vec<(MutantId, Expr)>,
     /// What is read once, before anything happens.
     starts: Vec<(At, Value)>,
+}
+
+#[derive(Default)]
+struct Reach {
+    functions: HashSet<FunctionId>,
+    constants: HashSet<ConstId>,
+    state: bool,
+}
+
+#[derive(Default)]
+struct Sizes {
+    functions: HashMap<FunctionId, usize>,
+    constants: HashMap<ConstId, usize>,
 }
 
 struct PendingFlow {
@@ -143,7 +164,10 @@ pub fn resolve(items: Vec<Item>) -> Read<Program> {
         match item {
             Item::Import { at, name } => r.import(at, &name)?,
             Item::Function { .. } => {}
-            Item::Type { at, name, ty } => r.name(at, &name, Named::Type(ty))?,
+            Item::Type { at, name, ty } => {
+                r.aliases.push(ty.clone());
+                r.name(at, &name, Named::Type(ty))?;
+            }
             Item::Const { at, name, value } => r.constant(at, name, value)?,
             Item::Call(call) => match r.word_called(&call) {
                 Some("flow") => {
@@ -159,6 +183,9 @@ pub fn resolve(items: Vec<Item>) -> Read<Program> {
         .partition(|c| r.word_called(c) == Some("mutant"));
     for call in &mutants {
         r.mutant(call, false)?;
+    }
+    for (mutant, call) in std::mem::take(&mut r.function_swaps) {
+        r.swap(mutant, &call)?;
     }
     r.finish(later)
 }
@@ -354,6 +381,7 @@ impl Resolver {
         match value {
             Value::Lit(l) => Some(l.clone()),
             Value::Const(c) if self.constants[*c].swaps.is_empty() => {
+                self.fixed_uses.borrow_mut().insert(*c);
                 self.fixed(&self.constants[*c].real)
             }
             _ => None,
@@ -362,22 +390,107 @@ impl Resolver {
 
     /// Whether the value depends on what the flows change.
     fn reads_state(&self, value: &Value) -> bool {
-        let any = |vs: &[Value]| vs.iter().any(|v| self.reads_state(v));
-        match value {
-            Value::Lit(_) | Value::Defect(_) | Value::Const(_) | Value::Local(_) => false,
-            Value::Field(..) => true,
-            Value::Not(a) | Value::Minus(a) | Value::Rows(_, _, _, a) => self.reads_state(a),
-            Value::Choose(a, b, c) => [a, b, c].iter().any(|v| self.reads_state(v)),
-            Value::Binary(_, a, b) => self.reads_state(a) || self.reads_state(b),
-            Value::Among(a, items) => self.reads_state(a) || any(items),
-            Value::Call(f, args) => {
-                let f = &self.functions[f];
-                any(args)
-                    || std::iter::once(&f.real)
-                        .chain(f.swaps.iter().map(|(_, v)| v))
-                        .any(|v| matches!(&v.code, Code::Value(v) if self.reads_state(v)))
+        let mut uses = Uses::default();
+        uses.value(value);
+        self.reach(uses).state
+    }
+
+    fn uses_of_function(&self, f: FunctionId) -> Uses {
+        let mut uses = Uses::default();
+        if let Some(f) = self.functions.get(&f) {
+            uses.code(&f.real.code);
+            f.swaps.iter().for_each(|(_, v)| uses.code(&v.code));
+        }
+        uses
+    }
+
+    fn uses_of_constant(&self, c: ConstId) -> Uses {
+        let mut uses = Uses::default();
+        uses.value(&self.constants[c].real);
+        (self.constants[c].swaps.iter()).for_each(|(_, v)| uses.value(v));
+        uses
+    }
+
+    /// Everything that these uses lead to, with any mutant.
+    fn reach(&self, from: Uses) -> Reach {
+        let mut all = Reach {
+            state: from.state,
+            ..Reach::default()
+        };
+        let mut todo = vec![from];
+        while let Some(uses) = todo.pop() {
+            all.state |= uses.state;
+            for f in uses.functions {
+                if all.functions.insert(f) {
+                    todo.push(self.uses_of_function(f));
+                }
+            }
+            for c in uses.constants {
+                if all.constants.insert(c) {
+                    todo.push(self.uses_of_constant(c));
+                }
             }
         }
+        all
+    }
+
+    /// How large each piece is once what it calls is in its place. There are no
+    /// circles by now.
+    fn check_sizes(&self, flows: &[Flow]) -> Read<()> {
+        let mut known = Sizes::default();
+        let mut check = |at: At, uses: Uses| {
+            if self.size(uses, &mut known) <= MAX_SIZE {
+                return Ok(());
+            }
+            refuse(
+                at,
+                "this is too large with everything that it calls in its place. What uses another \
+                 function or constant twice doubles it: keep the value in a `const` of the flow",
+            )
+        };
+        for (c, at) in self.constant_places.iter().enumerate() {
+            check(*at, self.uses_of_constant(c))?;
+        }
+        for (f, source) in self.sources.iter().enumerate() {
+            check(source.at, self.uses_of_function(f))?;
+        }
+        for (at, value) in &self.starts {
+            let mut uses = Uses::default();
+            uses.value(value);
+            check(*at, uses)?;
+        }
+        for f in flows {
+            let mut uses = Uses::default();
+            uses.steps(&f.steps);
+            check(f.at, uses)?;
+        }
+        for n in &self.nevers {
+            let mut uses = Uses::default();
+            uses.value(&n.is);
+            check(n.at, uses)?;
+        }
+        Ok(())
+    }
+
+    fn size(&self, uses: Uses, known: &mut Sizes) -> usize {
+        let mut size = uses.parts;
+        for f in uses.functions {
+            let of = match known.functions.get(&f) {
+                Some(of) => *of,
+                None => self.size(self.uses_of_function(f), known),
+            };
+            known.functions.insert(f, of);
+            size = size.saturating_add(of);
+        }
+        for c in uses.constants {
+            let of = match known.constants.get(&c) {
+                Some(of) => *of,
+                None => self.size(self.uses_of_constant(c), known),
+            };
+            known.constants.insert(c, of);
+            size = size.saturating_add(of);
+        }
+        size
     }
 
     fn start(&mut self, e: &Expr) -> Read<(Value, Type)> {
@@ -419,6 +532,7 @@ impl Resolver {
                     swaps: Vec::new(),
                 });
                 self.constant_types.push(ty);
+                self.constant_places.push(at);
                 Named::Const(self.constants.len() - 1)
             }
         };
@@ -555,7 +669,14 @@ impl Resolver {
                     "a mutant with `swap` is not a value: write it alone, without `const`",
                 );
             }
-            self.swap(id, a)?;
+            let of_constant = called(a).is_some_and(|(_, args)| {
+                matches!(args.first().map(|e| &e.kind), Some(ExprKind::Name(n))
+                    if matches!(self.lookup(n), Some(Named::Const(_))))
+            });
+            match of_constant {
+                true => self.swap(id, a)?,
+                false => self.function_swaps.push((id, a.clone())),
+            }
         }
         if !named && split == args.len() {
             return refuse(
@@ -595,7 +716,6 @@ impl Resolver {
                 if source.is_async != signature.is_async {
                     return refuse(other.at, "both are `async`, or none is");
                 }
-                self.size = 0;
                 let (version, _, found) = self.version(source, Some(&params))?;
                 let ok = match (&found, &gives) {
                     (Some(a), Some(b)) => fits(a, b),
@@ -615,6 +735,11 @@ impl Resolver {
                             say(&gives)
                         ),
                     );
+                }
+                let mut uses = Uses::default();
+                uses.code(&version.code);
+                if self.reach(uses).functions.contains(&f) {
+                    return refuse(other.at, CIRCLE);
                 }
                 let function = self.functions.get_mut(&f).expect("it was read");
                 // Whoever calls it was read as a caller of something that changes nothing.
@@ -638,6 +763,32 @@ impl Resolver {
                     let real = describe(&self.constant_types[c], &self.entities);
                     return refuse(other.at, format!("the real one is {real}"));
                 };
+                let mut uses = Uses::default();
+                uses.value(&value);
+                if self.reach(uses).constants.contains(&c) {
+                    return refuse(other.at, CIRCLE);
+                }
+                if self.fixed_uses.borrow().contains(&c) {
+                    return refuse(
+                        what.at,
+                        "this constant also gives a name, a text, `times` or how many rows there \
+                         are, which are the same with any mutant. Use another constant there",
+                    );
+                }
+                if both != self.constant_types[c] {
+                    // Who was read before knows only the words it had.
+                    let used = (0..self.constants.len())
+                        .map(|other| self.uses_of_constant(other))
+                        .chain(self.functions.keys().map(|f| self.uses_of_function(*f)))
+                        .any(|uses| uses.constants.contains(&c));
+                    if used {
+                        return refuse(
+                            what.at,
+                            "another constant or function was read with the words of this one: \
+                             swap that one",
+                        );
+                    }
+                }
                 self.constant_types[c] = both;
                 let constant = &mut self.constants[c];
                 if constant.swaps.iter().any(|(m, _)| *m == mutant) {
@@ -735,6 +886,9 @@ impl Resolver {
         for f in std::mem::take(&mut self.flows) {
             flows.push(self.flow_body(f)?);
         }
+        for ty in std::mem::take(&mut self.aliases) {
+            self.type_of(&ty)?;
+        }
         for call in &later {
             match self.word_called(call) {
                 Some("never") => self.never(call)?,
@@ -789,6 +943,7 @@ impl Resolver {
                 message: "there is no `flow`, so nothing ever happens".into(),
             });
         }
+        self.check_sizes(&flows)?;
         let functions = (0..self.sources.len())
             .map(|f| self.functions.remove(&f).expect("every function was read"))
             .collect();
@@ -812,10 +967,10 @@ impl Resolver {
             return refuse(call.at, "write `never('what', () => ...)`");
         };
         let is = match &rule.kind {
+            ExprKind::Function(f) if f.returns.is_some() => return Self::no_return_type(f),
             ExprKind::Function(f) => match &f.body {
                 Body::Value(v) if !f.is_async && f.params.is_empty() => {
                     self.scopes.push(HashMap::new());
-                    self.size = 0;
                     let is = self.condition(v)?;
                     self.scopes.pop();
                     is
@@ -855,7 +1010,10 @@ impl Resolver {
                     ..
                 },
             ] => match &f.body {
-                Body::Block(steps) if f.is_async && !steps.is_empty() => steps,
+                _ if f.returns.is_some() => return Self::no_return_type(f),
+                Body::Block(steps) if f.params.is_empty() && f.is_async && !steps.is_empty() => {
+                    steps
+                }
                 _ => return refuse(f.at, "write the steps: `async () => { await pay('t1') }`"),
             },
             _ => return refuse(call.at, "write `scenario('name', async () => { ... })`"),
@@ -986,9 +1144,7 @@ impl Resolver {
             return refuse(source.at, "a function that calls itself is not supported");
         }
         self.reading.push(id);
-        let outside = std::mem::take(&mut self.size);
         let (version, params, gives) = self.version(&source, None)?;
-        let size = std::mem::replace(&mut self.size, outside);
         self.reading.pop();
         self.signatures.insert(
             id,
@@ -997,7 +1153,6 @@ impl Resolver {
                 source,
                 params,
                 gives,
-                size,
             },
         );
         self.functions.insert(
@@ -1058,9 +1213,10 @@ impl Resolver {
                 (Code::Steps(steps), gives)
             }
         };
-        if let Some(t) = &source.returns {
-            self.check_return(t, source.is_async, &gives)?;
-        }
+        let gives = match &source.returns {
+            Some(t) => self.declared_return(t, source.is_async, gives)?,
+            None => gives,
+        };
         self.scopes = scopes;
         self.returns = returns;
         Ok((Version { params, code }, types, gives))
@@ -1112,24 +1268,43 @@ impl Resolver {
         Ok(all)
     }
 
-    fn check_return(&mut self, t: &TypeExpr, is_async: bool, gives: &Option<Type>) -> Read<()> {
+    /// What a function says that it gives, which the body has to fit.
+    fn declared_return(
+        &mut self,
+        t: &TypeExpr,
+        is_async: bool,
+        gives: Option<Type>,
+    ) -> Read<Option<Type>> {
         let inner = match (&t.kind, is_async) {
             (TypeKind::Promise(inner), true) => inner,
             (_, true) => return refuse(t.at, "an `async` function gives a `Promise<...>`"),
             _ => t,
         };
-        let ok = match (&inner.kind, gives) {
-            (TypeKind::Nothing, None) => true,
-            (TypeKind::Nothing, Some(_)) | (_, None) => false,
-            (_, Some(g)) => fits(g, &self.type_of(inner)?),
+        let says = match &inner.kind {
+            TypeKind::Nothing => None,
+            _ => Some(self.type_of(inner)?),
+        };
+        let ok = match (&gives, &says) {
+            (None, None) => true,
+            (Some(g), Some(s)) => fits(g, s),
+            _ => false,
         };
         if ok {
-            return Ok(());
+            return Ok(says);
         }
-        let found = gives
-            .as_ref()
-            .map_or("nothing".into(), |g| describe(g, &self.entities));
+        let found = gives.map_or("nothing".into(), |g| describe(&g, &self.entities));
         refuse(t.at, format!("the function gives {found}"))
+    }
+
+    /// Functions that anabasis calls: what they give is known.
+    fn no_return_type(f: &Source) -> Read<()> {
+        match &f.returns {
+            Some(t) => refuse(
+                t.at,
+                "leave the type out: what this function gives is known",
+            ),
+            None => Ok(()),
+        }
     }
 
     fn type_of(&mut self, t: &TypeExpr) -> Read<Type> {
@@ -1182,9 +1357,9 @@ impl Resolver {
     }
 
     fn flow_body(&mut self, f: PendingFlow) -> Read<Flow> {
+        Self::no_return_type(&f.source)?;
         self.scopes = vec![HashMap::new()];
         self.returns.clear();
-        self.size = 0;
         let row = match (f.source.params.as_slice(), f.each) {
             ([], _) => None,
             ([p], Some(e)) => {
@@ -1255,6 +1430,10 @@ impl Resolver {
         let Some(path) = args.first() else {
             return refuse(call.at, "the path is missing");
         };
+        // The row may be in it: `/orders/${order}`.
+        if !matches!(path.kind, ExprKind::Template(..)) {
+            self.text(Some(path), call, "the path")?;
+        }
         self.sent(path)?;
         if let Some(body) = args.get(1) {
             if !matches!(body.kind, ExprKind::Object(_)) {
@@ -1366,6 +1545,14 @@ impl Resolver {
             } => {
                 if let ExprKind::Function(f) = &value.kind {
                     return refuse(f.at, "write the function at the top of the file");
+                }
+                // In JavaScript the outer one is hidden from the start of the block,
+                // so a line above this one that reads it would fail.
+                if self.lookup(name).is_some() {
+                    return refuse(
+                        s.at,
+                        format!("the name `{name}` is already used: pick another"),
+                    );
                 }
                 let (v, found) = self.value(value, Position::Whole)?;
                 let ty = match ty {
@@ -1523,14 +1710,6 @@ impl Resolver {
     }
 
     fn arguments(&mut self, f: FunctionId, call: &Expr, args: &[Expr]) -> Read<Vec<Value>> {
-        self.size += self.signatures[&f].size;
-        if self.size > MAX_SIZE {
-            return refuse(
-                call.at,
-                "this is too large with everything that the functions call. A function that calls \
-                 another twice doubles it: keep the value in a `const`",
-            );
-        }
         let (count, names) = {
             let s = &self.signatures[&f];
             let names: Vec<_> = s.source.params.iter().map(|p| p.name.clone()).collect();
@@ -1557,7 +1736,6 @@ impl Resolver {
     }
 
     fn value(&mut self, e: &Expr, position: Position) -> Read<(Value, Type)> {
-        self.size += 1;
         if matches!(e.kind, ExprKind::Call(..) | ExprKind::Await(_))
             && let Some((f, args, gives)) = self.changing_call(e)?
         {
@@ -1813,6 +1991,7 @@ impl Resolver {
         else {
             return refuse(call.at, how);
         };
+        Self::no_return_type(f)?;
         let (Body::Value(body), [p], false) = (&f.body, f.params.as_slice(), f.is_async) else {
             return refuse(f.at, how);
         };

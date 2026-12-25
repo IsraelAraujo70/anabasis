@@ -1,7 +1,7 @@
 //! Writes the model as TLA+, with one configuration for each check. Nobody has
 //! to read it: what a check says comes from the flow file.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::Text;
@@ -60,6 +60,8 @@ const WORTH_A_NAME: u64 = 8;
 struct Writer<'t> {
     terms: &'t Terms,
     sizes: RefCell<HashMap<Id, Size>>,
+    /// Names given so far: a `LET` inside another may name the same term again.
+    lets: Cell<usize>,
     fields: Vec<Vec<String>>,
     rows: Vec<String>,
     mutants: Vec<String>,
@@ -123,6 +125,7 @@ pub fn write(
     let w = Writer {
         terms,
         sizes: RefCell::default(),
+        lets: Cell::new(0),
         fields,
         rows,
         mutants,
@@ -133,7 +136,7 @@ pub fn write(
     for (e, entity) in program.entities.iter().enumerate() {
         for (f, (name, start)) in w.fields[e].iter().zip(&starts[e]).enumerate() {
             let name = name.clone();
-            let start = w.term(*start, &Named::default());
+            let start = w.scope(None, *start, &Named::default());
             init.push(match entity.rows {
                 Some(_) => format!("{name} = [row \\in {} |-> {start}]", w.rows[e]),
                 None => format!("{name} = {start}"),
@@ -387,7 +390,8 @@ impl Writer<'_> {
         for (id, uses) in uses {
             let size = self.size(id);
             if uses > 1 && size.nodes >= WORTH_A_NAME && size.free.last().copied() == depth {
-                let name = format!("v{}", id.0);
+                self.lets.set(self.lets.get() + 1);
+                let name = format!("v{}", self.lets.get());
                 lets.push(format!("{name} == {}", self.term(id, &named)));
                 named.terms.insert(id, name);
             }
