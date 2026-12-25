@@ -58,7 +58,7 @@ sequential implementation slices:
 | Module | Responsibility | Owner Slice |
 |---|---|---|
 | `lib.rs` | Public module exports only | Slice 0 |
-| `main.rs` | Entrypoint calling `cli::run_from_env()` and mapping exit codes (`0`/`1`/`2`/`3`) | Slice 0 |
+| `main.rs` | Entrypoint calling `cli::run_from_env()` and mapping exit codes (`0`/`1`/`2`/`3`/`4`) | Slice 0 |
 | `cli.rs` | `clap` CLI definition, global flags, subcommands, dispatch | Slice 0–14B |
 | `config.rs` | `anabasis.yaml` schema (`services`, `containers`, `compose`, `aws`, `chaos_providers`, `clock`, `database`, `redis`, `personas`, `env_guard`, `providers`, `slots`, `lifecycle`, `mutant`, `formal`), loader, Level 1/2 validation | Slice 0–11 |
 | `spec/` | Reproduction YAML (`mod.rs`, `conditions.rs`, `formal.rs`, `steps.rs`, `validate.rs`, `validate_steps.rs`), `formal.observe_defaults`, `chaos` & `clock` steps | Slice 0–16A |
@@ -1561,7 +1561,7 @@ probes and projections are replaced, and a key set to `null` is taken out.
 `concurrency: { enabled, same_action_groups }`, which lets `synthesize` send
 consecutive calls of one action at the same time.
 
-**Two false alarms that come from the map.** Neither is a bug of the service:
+**Four false alarms that come from the map.** None is a bug of the service:
 
 - *The id is born on the server.* A probe names the first thing created `t1`,
   while the path of the walk may begin with `t2`, so the row read is not the one
@@ -1571,11 +1571,24 @@ consecutive calls of one action at the same time.
   every account approve, a path in which one is refused never happens, and a map
   that expects its effect fails on a run that is right. Expect only the effect
   of a path the fixture can take, and leave the other to the model.
+- *The service accepts a repeat that the model counts once.* A webhook or a
+  redelivery that is answered `201` again, with nothing new done, is a mismatch
+  (`request 2 answered 201, but its action did not take effect`) when `explore` sends
+  it twice together. Give the call `effect_optional: true`.
+- *The model leaves open a race that only time decides.* A request that the model lets
+  wait in a queue until something else happens (a refund asked before the payment is
+  approved) may end in either way, and the service takes one, by its retries and its
+  clock. `explore` plans one end, waits for it, and fails when the service took the other.
+  Take that start out of the walks with a `CONSTRAINT` in a configuration made for
+  `explore` (`--cfg`), as in the fixture case above.
 
 **Read `gaps` before trusting an `explore` with no bugs.** No bug only says that
 the walks that ran conformed; `gaps` says which actions no walk showed the
 service doing. A map has passed green without ever running its main action, and
 only `gaps` showed it.
+To make that a gate and not a thing to read, give the actions that have to happen
+to `--require` (Section 6.2): if one is not seen done by the service, the result is
+not green (exit `4`), with the reason `gaps` gives.
 
 **What the map leaves out** is reported. `explore` lists every uncovered action
 in `gaps` with the reason: not in the map, internal without a wait, simulated,
@@ -1607,7 +1620,7 @@ the model gives waits until the model gives it.
 ```text
 anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
 anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--deadlock] [--out <DIR>]
-anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--out <DIR>]
+anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--dry-run] [--out <DIR>]
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
@@ -1700,8 +1713,22 @@ the command to run instead, with the arguments they were given.
   the `order` that failed; `interleave` in `explore.json` counts the runs and adds
   `switches_tried` and `switches_total` over all of them (`total_at_least` when the
   total is only what is known), and `explore.md` says once, not per run, when not
-  every single switch was tried. When no burst was controlled the exit code is `2`. Writes `explore.json`, `explore.md`,
-  `repro-<n>.yaml`, and dual-track `repro-<n>-replay.{html,md}`.
+  every single switch was tried. When no burst was controlled the exit code is `2`.
+  `--swarm` makes each walk turn on only a random half of the actions the test does
+  (`calls` and `simulated`; an internal action is always on, and so is a `--require`d one that
+  has not been seen yet); the same `--seed` gives the same walks, and a repro stands alone as
+  without it. It is off by default: on the 20 action maps it was measured on, it reached more
+  of the model on some and less on others. `--require <ACTION>` (repeatable) says that the
+  service has to be seen doing that action: when no bug was found but one is missing from
+  `covered_actions` (so it was never seen done by the service, and being inferred or simulated
+  does not count), the exit code is `4`, `explore.json` has `required_actions` and
+  `missing_required` with the reason of each one's `gaps` entry, and `explore.md` says
+  `NOT GREEN`. A name that the model does not have, or that no run of the map could see done
+  (not in the map, `simulated`, or `internal` without a wait), is exit `3`, before a service
+  starts. `--budget-min <M>` starts no walk after `M` minutes (`stopped_by_budget` in
+  `explore.json`). `--dry-run` makes the walks of `--iterations` and prints what they reach
+  (`actions`, `transitions`, `states`) without starting any service. Writes `explore.json`,
+  `explore.md`, `repro-<n>.yaml`, and dual-track `repro-<n>-replay.{html,md}`.
 - `check`: Model-checks TLA+ on the embedded `everystate`, without an
   `anabasis.yaml` or any service. `check <MODEL.tla> [--cfg <FILE>]` checks one
   model that must hold (cfg defaults to `<MODEL>.cfg`) and prints the
@@ -1751,6 +1778,9 @@ errors, which are mapped to `3` so they are never confused with `2`):
 | `1` | Behavior Failure | `Fail` / `Flaky` | Failed verdict / gate missed / `Flaky` | ≥1 real bug discovered | `failed` / `failed_audit` / a file changed | `healthy: false` | — |
 | `2` | Inconclusive / Env Error | `Inconclusive` / `NotRun` | `Inconclusive` / budget expired | All iterations inconclusive | `inconclusive` | — | — |
 | `3` | Invalid Input / Config / Refused | CLI, config, or invalid spec | CLI, config, spec, refused patch, or bad threshold | CLI, config, bad TLA+/map/options | CLI, missing/corrupt input, invalid flag combo | Invalid config | CLI, existing files without `--force`, invalid config/spec/TLA+/evidence |
+| `4` | `explore --require`: no bug, but a required action was never seen done | — | — | A required action is missing | — | — | — |
+
+`4` is used only by `explore --require`; the other commands never return it. A bug (`1`) outranks it, and a run in which nothing passed is `2`.
 
 `--help` and `--version` exit with `0`.
 

@@ -14,6 +14,16 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - `scripts/tlc-diff.sh` compares `anabasis check` with TLC 1.7.4 on every check of a manifest: the verdict, the property violated and the number of distinct states. CI runs it on a small corpus (`crates/anabasis/tests/fixtures/tlc`).
 
+### Exploring every night
+
+**Added**
+
+- **`explore --require <ACTION>` (repeatable) is a gate.** If no bug was found but a required action was never seen done by the service (inferred and simulated do not count), the exit code is the new `4` (it was `0`), `explore.json` has `required_actions` and `missing_required` with the reason `gaps` gives for each, and `explore.md` says `NOT GREEN`. A bug is still `1`, and a run in which nothing passed is still `2`. A name that the model lacks, or that no run of the map could see done, is refused with exit `3` before a service starts. `pr-proof --explore` does not take such an `explore.json` as a pass.
+- **`explore --swarm`:** each walk turns on only a random half of the actions the test does; internal actions and required ones not yet seen stay on. The same `--seed` gives the same walks, and a repro stands alone as without it. Off by default: on 20 action maps it reached more transitions on 7, fewer on 8 and about the same (within 1%) on 5, so it is an option and not a better default (numbers in the pull request).
+- **`explore --budget-min <M>`:** no walk starts after `M` minutes (`stopped_by_budget` in `explore.json`).
+- **`explore --dry-run`:** makes the walks of `--iterations` and prints the actions, steps, states and transitions they reach, without starting a service.
+- MCP `anabasis_explore` takes `swarm`, `require` and `budget_min`.
+
 ### Reusing the environment
 
 **Added**

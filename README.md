@@ -88,6 +88,8 @@ Also useful:
   patch that plants the bug.
 - `explore --interleave <N>` controls the order of concurrent requests in
   Postgres instead of leaving it to chance. See [`examples/pg-race`](examples/pg-race).
+- `explore --swarm` makes each walk turn on a random half of the actions, `explore --budget-min <M>`
+  starts no walk after a deadline, and `explore --dry-run` prints what the walks reach without a service.
 - `anabasis check --manifest checks.yaml` runs many models with what each must
   find, so that a model that stopped catching its bug fails.
 
@@ -109,7 +111,8 @@ worktree and one database per run.
 
 The Action writes the report to the job summary and uploads the replays. Exit
 codes are the same everywhere: `0` as expected, `1` the service or the model is
-wrong, `2` no answer (environment or limit), `3` invalid input. `2` is never a
+wrong, `2` no answer (environment or limit), `3` invalid input, and `4` (only
+`explore --require`) no bug but a required action was never seen done. `2` and `4` are never a
 pass, and every `run` that did not pass says whose fault it is (`cause`).
 
 ## What a green does not prove
@@ -120,7 +123,9 @@ pass, and every `run` that did not pass says whose fault it is (`cause`).
   values and other orders were not tried. `explore` is not exhaustive. Read
   `gaps` in `explore.json` before trusting an `explore` with no bugs: it lists
   each action that no walk showed the service doing, and why. A map can pass
-  green without ever running its main action.
+  green without ever running its main action. `explore --require <ACTION>` turns
+  that into a gate: it exits `4`, not `0`, when a required action was never seen
+  done by the service.
 - **Only what you read is compared.** A wrong value in a column that no probe
   reads is not seen, and a variable of the model that no `observe` reads may have
   any value the model allows.

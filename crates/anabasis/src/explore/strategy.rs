@@ -28,6 +28,34 @@ pub(super) struct WorkerExplorerState {
     /// Apart from `rng`, so that the forbidden calls do not change which walks a seed gives.
     pub(super) forbidden_rng: SplitMix64,
     pub(super) forbidden_hits: ForbiddenHits,
+    /// With `--swarm`: the draw of which actions each walk turns on. Apart from `rng`, so that a
+    /// run without it keeps the walks its seed gave.
+    pub(super) swarm: Option<SplitMix64>,
+}
+
+/// Each action that the test does, on with a chance of one in two. An internal action stays on:
+/// it is how the service moves between two calls. An action in `keep_on` stays on too, and so
+/// does one if the draw would turn all of them off.
+fn draw_swarm(
+    rng: &mut SplitMix64,
+    action_map: &ActionMap,
+    keep_on: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let doable: Vec<&String> = action_map
+        .actions
+        .iter()
+        .filter(|(_, action)| action.how != How::Internal)
+        .map(|(name, _)| name)
+        .collect();
+    let mut on: BTreeSet<String> = doable
+        .iter()
+        .filter(|name| keep_on.contains(**name) || rng.next_f64() < 0.5)
+        .map(|name| (*name).clone())
+        .collect();
+    if on.is_empty() && !doable.is_empty() {
+        on.insert(doable[rng.gen_range(doable.len())].clone());
+    }
+    on
 }
 
 struct EnabledTransition {
@@ -54,9 +82,14 @@ pub(super) fn generate_guided_trace(
     max_depth: usize,
     concurrency: f64,
     confirmed_covered: &BTreeSet<String>,
+    keep_on: &BTreeSet<String>,
     st: &mut WorkerExplorerState,
 ) -> Result<CandidateTrace> {
     let nvars = model.vars.len();
+    let turned_on = st
+        .swarm
+        .as_mut()
+        .map(|rng| draw_swarm(rng, action_map, keep_on));
 
     // Pick Init state favoring least-visited initial states.
     let init_weights: Vec<f64> = st
@@ -78,6 +111,7 @@ pub(super) fn generate_guided_trace(
 
     let mut walk_actions: BTreeSet<String> = BTreeSet::new();
     let mut events: Vec<CandidateEvent> = Vec::new();
+    let mut edges: Vec<(u64, String, u64)> = Vec::new();
 
     let mut saved: BTreeSet<String> = BTreeSet::new();
 
@@ -122,6 +156,16 @@ pub(super) fn generate_guided_trace(
         enabled.retain(|e| {
             e.internal || !lost.contains(&e.action_label) || forbidden.is_one_request(e.act_idx)
         });
+        if let Some(on) = &turned_on {
+            // A state where the swarm leaves no call to make is not a dead end of the walk: it
+            // goes on with every action there.
+            let mut kept = enabled
+                .iter()
+                .filter(|e| e.internal || on.contains(&e.action_name));
+            if kept.any(|e| !e.silent) {
+                enabled.retain(|e| e.internal || on.contains(&e.action_name));
+            }
+        }
         if enabled.is_empty() {
             break;
         }
@@ -276,6 +320,7 @@ pub(super) fn generate_guided_trace(
             depth += 1;
             silent_run = 0;
         }
+        edges.push((cur_hash, chosen.action_label.clone(), chosen.succ_hash));
         cur_hash = chosen.succ_hash;
 
         forbidden.record_saved(&tr, &mut saved)?;
@@ -292,7 +337,8 @@ pub(super) fn generate_guided_trace(
         cur_json = next_json;
     }
 
-    drop_silent_tail(&mut events, action_map);
+    let dropped = drop_silent_tail(&mut events, action_map);
+    edges.truncate(edges.len() - dropped);
     Ok(CandidateTrace {
         root_name: model.root_name.clone(),
         spec_path: spec_path.to_path_buf(),
@@ -301,6 +347,7 @@ pub(super) fn generate_guided_trace(
         initial_state,
         events,
         visited_state_hashes,
+        edges,
     })
 }
 

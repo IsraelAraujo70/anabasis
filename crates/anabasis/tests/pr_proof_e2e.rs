@@ -960,6 +960,33 @@ fn verdict_matrix_covers_inconclusive_explore_findings_reported_and_open_bugs() 
     assert_eq!(exp_fail_bundle.overall_status, PrProofStatus::Failed);
     assert_eq!(exp_fail_bundle.exit_code(), EXIT_FAIL);
 
+    // 3b. No bug, but a required action was never seen done -> not a pass (exit 2)
+    let exp_missing_json = tmp.path().join("exp-missing/explore.json");
+    write_json(
+        &exp_missing_json,
+        &json!({
+            "spec": "Wallet.tla",
+            "iterations": 20,
+            "unique_states": 30,
+            "bugs_found": 0,
+            "shrunk_repros": [],
+            "required_actions": ["Refund"],
+            "missing_required": [{ "action": "Refund", "reason": "no walk that conforms got to it" }]
+        }),
+    );
+    let exp_missing_bundle = build_pr_proof(&PrProofOptions {
+        explore: Some(exp_missing_json),
+        sha: Some("1234abcd".to_string()),
+        out_dir: tmp.path().join("out-exp-missing"),
+        ..PrProofOptions::default()
+    })
+    .unwrap();
+    assert_eq!(
+        exp_missing_bundle.overall_status,
+        PrProofStatus::Inconclusive
+    );
+    assert_eq!(exp_missing_bundle.exit_code(), EXIT_INCONCLUSIVE);
+
     // 4. MutantSurvives / PairInconclusive priority check: Fail beats Inconclusive
     let pair_inc = tmp.path().join("pair-inc/pair.json");
     write_json(

@@ -415,8 +415,9 @@ pub(super) fn summarize_explore(
         Some("inconclusive" | "not_run" | "error") => LayerStatus::Inconclusive,
         Some("findings_reported" | "findingsreported") => LayerStatus::FindingsReported,
         Some("fail" | "failed") => LayerStatus::Fail,
-        Some("pass" | "clean" | "ok") if bugs_found == 0 => LayerStatus::Pass,
         _ if bugs_found > 0 => LayerStatus::Fail,
+        _ if !input.missing_required.is_empty() => LayerStatus::Inconclusive,
+        Some("pass" | "clean" | "ok") => LayerStatus::Pass,
         _ if input.iterations == 0 && input.unique_states == 0 && norm_status.is_none() => {
             LayerStatus::Inconclusive
         }

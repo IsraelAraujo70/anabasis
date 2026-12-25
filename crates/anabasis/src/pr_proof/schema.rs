@@ -518,4 +518,7 @@ pub(super) struct ExploreEvidenceInput {
     pub(super) status: Option<String>,
     #[serde(default)]
     pub(super) replay: Option<PathBuf>,
+    /// An action that had to be seen done and was not: no bug, and still not a pass.
+    #[serde(default)]
+    pub(super) missing_required: Vec<serde::de::IgnoredAny>,
 }

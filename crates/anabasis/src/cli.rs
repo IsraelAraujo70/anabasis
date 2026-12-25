@@ -5,6 +5,7 @@
 //! - `1`: behavior failure / invalid pair / surviving mutant / flaky
 //! - `2`: inconclusive / environment error
 //! - `3`: invalid input / CLI error / config error / refused mutant
+//! - `4`: `explore --require` only: no bug, but a required action was never seen done
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAIL: u8 = 1;
 pub const EXIT_INCONCLUSIVE: u8 = 2;
 pub const EXIT_INVALID_INPUT: u8 = 3;
+/// `explore --require`: no bug, but an action that had to happen was never seen done.
+pub const EXIT_NOT_OBSERVED: u8 = 4;
 
 /// Check a TLA+ model of a backend, hold the running service to it, and keep what breaks as a YAML regression.
 #[derive(Debug, Parser)]
@@ -248,6 +251,21 @@ pub enum Command {
         /// (each one from a clean state). 0 leaves the order to chance.
         #[arg(long, value_name = "N", default_value_t = 0)]
         interleave: usize,
+        /// Each walk turns on only a random half of the actions of the map (the same seed gives
+        /// the same walks), to reach combinations that a mix of all of them rarely does.
+        #[arg(long)]
+        swarm: bool,
+        /// An action that has to be seen done by the service. If it is not, the result is not
+        /// green (exit 4). Repeatable. A name the model lacks, or that no run could see, is
+        /// refused (exit 3).
+        #[arg(long = "require", value_name = "ACTION")]
+        require: Vec<String>,
+        /// Time budget in minutes: no walk starts after it.
+        #[arg(long, value_name = "M")]
+        budget_min: Option<u64>,
+        /// Make the walks and print what they reach, without calling any service.
+        #[arg(long)]
+        dry_run: bool,
         /// Output directory for explore.json, explore.md, repro-<n>.yaml, and dual-track replays.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -751,26 +769,38 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             max_bugs,
             shrink_budget,
             interleave,
+            swarm,
+            require,
+            budget_min,
+            dry_run,
             out,
         } => {
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
-            let report = crate::explore::run_explore(
-                &workbench,
-                crate::explore::ExploreOptions {
-                    spec: &spec,
-                    cfg: cfg.as_deref(),
-                    map: &map,
-                    sha: sha.as_deref(),
-                    iterations,
-                    max_depth,
-                    seed,
-                    concurrency,
-                    max_bugs,
-                    shrink_budget,
-                    interleave,
-                    out_dir: out.as_deref(),
-                },
-            )?;
+            let opts = crate::explore::ExploreOptions {
+                spec: &spec,
+                cfg: cfg.as_deref(),
+                map: &map,
+                sha: sha.as_deref(),
+                iterations,
+                max_depth,
+                seed,
+                concurrency,
+                max_bugs,
+                shrink_budget,
+                interleave,
+                swarm,
+                require: &require,
+                budget_min,
+                out_dir: out.as_deref(),
+            };
+            if dry_run {
+                let plan = crate::explore::plan_explore(&workbench, opts)?;
+                let rendered = serde_json::to_string_pretty(&plan)
+                    .context("failed to serialize explore plan JSON")?;
+                println!("{rendered}");
+                return Ok(EXIT_OK);
+            }
+            let report = crate::explore::run_explore(&workbench, opts)?;
             let md = report.render_markdown();
             eprint!("{md}");
             let rendered = crate::explore::serialize_redacted_json(&report)?;

@@ -28,6 +28,9 @@ use super::strategy::{
 /// Stack size (8 MiB) for the dedicated `everystate` model driver thread.
 const EVERYSTATE_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// Keeps the draw of `--swarm` apart from the walk's own: the same seed gives another sequence.
+const SWARM_SEED_SALT: u64 = 0x5eed_5a47_c0de_f00d;
+
 // -----------------------------------------------------------------------------
 // Deterministic PRNG (SplitMix64 — pure Rust, zero external crates)
 // -----------------------------------------------------------------------------
@@ -187,6 +190,9 @@ pub(crate) struct CandidateTrace {
     pub(crate) initial_state: BTreeMap<String, Value>,
     pub(crate) events: Vec<CandidateEvent>,
     pub(crate) visited_state_hashes: Vec<u64>,
+    /// Each step the walk took alone: the state it left, the call, the state it reached. A burst
+    /// is not in it.
+    pub(crate) edges: Vec<(u64, String, u64)>,
 }
 
 impl CandidateTrace {
@@ -215,6 +221,8 @@ enum ModelCmd {
         max_depth: usize,
         concurrency: f64,
         confirmed_covered: BTreeSet<String>,
+        /// With `swarm`, the actions the walk may not turn off.
+        keep_on: BTreeSet<String>,
         reply: mpsc::Sender<Result<CandidateTrace>>,
     },
     RegroundTrace {
@@ -231,12 +239,26 @@ pub(crate) struct ModelDriver {
 }
 
 impl ModelDriver {
+    #[cfg(test)]
     pub(crate) fn spawn(
         formal_spec: FormalSpec,
         defaults: FormalDefaults,
         search_roots: Vec<PathBuf>,
         action_map: &ActionMap,
         seed: u64,
+    ) -> Result<Self> {
+        Self::spawn_swarm(formal_spec, defaults, search_roots, action_map, seed, false)
+    }
+
+    /// As [`ModelDriver::spawn`]; with `swarm`, each walk turns on only a random part of the
+    /// actions.
+    pub(crate) fn spawn_swarm(
+        formal_spec: FormalSpec,
+        defaults: FormalDefaults,
+        search_roots: Vec<PathBuf>,
+        action_map: &ActionMap,
+        seed: u64,
+        swarm: bool,
     ) -> Result<Self> {
         let action_map = action_map.clone();
 
@@ -254,6 +276,7 @@ impl ModelDriver {
                         search_roots,
                         action_map,
                         seed,
+                        swarm,
                         init_tx,
                         cmd_rx,
                     );
@@ -272,11 +295,23 @@ impl ModelDriver {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn generate_trace(
         &self,
         max_depth: usize,
         concurrency: f64,
         confirmed_covered: &BTreeSet<String>,
+    ) -> Result<CandidateTrace> {
+        self.generate_trace_keeping(max_depth, concurrency, confirmed_covered, &BTreeSet::new())
+    }
+
+    /// As [`ModelDriver::generate_trace`]; `keep_on` are actions a swarm walk may not turn off.
+    pub(crate) fn generate_trace_keeping(
+        &self,
+        max_depth: usize,
+        concurrency: f64,
+        confirmed_covered: &BTreeSet<String>,
+        keep_on: &BTreeSet<String>,
     ) -> Result<CandidateTrace> {
         let tx = self
             .cmd_tx
@@ -287,6 +322,7 @@ impl ModelDriver {
             max_depth,
             concurrency,
             confirmed_covered: confirmed_covered.clone(),
+            keep_on: keep_on.clone(),
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("everystate model worker channel closed"))?;
@@ -333,6 +369,7 @@ fn run_model_worker(
     search_roots: Vec<PathBuf>,
     action_map: ActionMap,
     seed: u64,
+    swarm: bool,
     init_tx: mpsc::Sender<Result<ModelInitInfo>>,
     cmd_rx: mpsc::Receiver<ModelCmd>,
 ) {
@@ -433,6 +470,7 @@ fn run_model_worker(
         init_hits: vec![0usize; init_states.len()],
         forbidden_rng: SplitMix64::new(!seed),
         forbidden_hits: ForbiddenHits::default(),
+        swarm: swarm.then(|| SplitMix64::new(seed ^ SWARM_SEED_SALT)),
     };
 
     while let Ok(cmd) = cmd_rx.recv() {
@@ -441,6 +479,7 @@ fn run_model_worker(
                 max_depth,
                 concurrency,
                 confirmed_covered,
+                keep_on,
                 reply,
             } => {
                 let res = generate_guided_trace(
@@ -455,6 +494,7 @@ fn run_model_worker(
                     max_depth,
                     concurrency,
                     &confirmed_covered,
+                    &keep_on,
                     &mut state,
                 );
                 let _ = reply.send(res);
@@ -649,16 +689,20 @@ fn reground_plan(
         initial_state,
         events,
         visited_state_hashes,
+        edges: Vec::new(),
     }))
 }
 
 /// Removes the internal actions that nothing follows: no step would show them.
-pub(super) fn drop_silent_tail(events: &mut Vec<CandidateEvent>, action_map: &ActionMap) {
+pub(super) fn drop_silent_tail(events: &mut Vec<CandidateEvent>, action_map: &ActionMap) -> usize {
+    let mut dropped = 0;
     while let Some(CandidateEvent::Sequential { transition, .. }) = events.last()
         && action_map.is_silent(&transition.action)
     {
         events.pop();
+        dropped += 1;
     }
+    dropped
 }
 
 /// Whether the action is one request that may be sent together with others.

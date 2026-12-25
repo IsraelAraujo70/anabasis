@@ -910,3 +910,220 @@ internal:
         "{stderr}"
     );
 }
+
+// -----------------------------------------------------------------------------
+// `--require`, `--swarm`, `--budget-min` and `--dry-run`
+// -----------------------------------------------------------------------------
+
+/// `anabasis explore` on the wallet model with `extra` flags after the common ones.
+fn explore_wallet(cfg: &Path, tmp: &Path, out: &Path, extra: &[&str]) -> (i32, Value, String) {
+    let map_path = tmp.join("action_map.yaml");
+    std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
+    let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+    let mut args = vec![
+        "--config",
+        cfg.to_str().unwrap(),
+        "--workdir",
+        tmp.to_str().unwrap(),
+        "explore",
+        "--spec",
+        wallet_tla.to_str().unwrap(),
+        "--map",
+        map_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let (code, _, json, stderr) = run_bin(&args);
+    (code, json, stderr)
+}
+
+/// A walk of one step opens a transaction and goes no further: `Refund` is never reached, every
+/// run conforms, and without `--require` that is exit 0 and a line in `gaps` nobody reads.
+#[test]
+fn explore_required_action_never_seen_is_exit_4_where_it_was_green() {
+    let server = WalletServer::start(WalletMode::Clean);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), server.port);
+    let shallow = [
+        "--iterations",
+        "4",
+        "--max-depth",
+        "1",
+        "--seed",
+        "7",
+        "--concurrency",
+        "0",
+    ];
+    fn with<'a>(shallow: &[&'a str], more: &[&'a str]) -> Vec<&'a str> {
+        [shallow, more].concat()
+    }
+
+    let (code, json, stderr) = explore_wallet(
+        &cfg,
+        tmp.path(),
+        &tmp.path().join("a"),
+        &with(&shallow, &[]),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(json["covered_actions"], json!(["OpenAndDebit"]));
+    assert!(
+        json["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["action"] == "Refund")
+    );
+    assert!(json.get("missing_required").is_none());
+
+    let out = tmp.path().join("b");
+    let (code, json, stderr) = explore_wallet(
+        &cfg,
+        tmp.path(),
+        &out,
+        &with(&shallow, &["--require", "Refund"]),
+    );
+    assert_eq!(code, 4, "{json}\n{stderr}");
+    assert_eq!(json["bugs_found"], 0);
+    assert_eq!(json["required_actions"], json!(["Refund"]));
+    assert_eq!(json["missing_required"][0]["action"], "Refund");
+    let why = json["missing_required"][0]["reason"].as_str().unwrap();
+    assert!(why.contains("no walk that conforms got to it"), "{why}");
+    assert!(stderr.contains("NOT GREEN"), "{stderr}");
+    let on_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("explore.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["missing_required"][0]["action"], "Refund");
+
+    // What the service was seen doing is required without trouble, and listing it twice is fine.
+    let (code, json, stderr) = explore_wallet(
+        &cfg,
+        tmp.path(),
+        &tmp.path().join("c"),
+        &with(
+            &shallow,
+            &["--require", "OpenAndDebit", "--require", "OpenAndDebit"],
+        ),
+    );
+    assert_eq!(code, 0, "{json}\n{stderr}");
+    assert_eq!(json["required_actions"], json!(["OpenAndDebit"]));
+    assert!(json.get("missing_required").is_none());
+
+    // A name the model lacks is refused before a service is asked anything.
+    let (code, json, stderr) = explore_wallet(
+        &cfg,
+        tmp.path(),
+        &tmp.path().join("d"),
+        &with(&shallow, &["--require", "Refnd"]),
+    );
+    assert_eq!(code, 3, "{json}\n{stderr}");
+    assert!(
+        stderr.contains("'Refnd' is not an action of the model"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn explore_dry_run_walks_without_a_service_and_budget_zero_is_refused() {
+    // No server is started: a dry run asks nothing of the service.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), free_loopback_port());
+    let dry = [
+        "--dry-run",
+        "--iterations",
+        "10",
+        "--max-depth",
+        "6",
+        "--seed",
+        "7",
+    ];
+    let (code, plan, stderr) = explore_wallet(&cfg, tmp.path(), &tmp.path().join("x"), &dry);
+    assert_eq!(code, 0, "{plan}\n{stderr}");
+    assert_eq!(plan["walks"], 10);
+    assert_eq!(plan["swarm"], false);
+    assert_eq!(plan["total_actions"], 4);
+    assert!(plan["transitions"].as_u64().unwrap() > 4, "{plan}");
+    assert!(plan["actions"].as_array().unwrap().len() >= 3, "{plan}");
+
+    // The same seed reaches the same: the plan is the walks, not a sample of them.
+    let (_, again, _) = explore_wallet(&cfg, tmp.path(), &tmp.path().join("y"), &dry);
+    assert_eq!(plan, again);
+
+    let swarm = [dry.as_slice(), &["--swarm"]].concat();
+    let (code, swarmed, stderr) = explore_wallet(&cfg, tmp.path(), &tmp.path().join("z"), &swarm);
+    assert_eq!(code, 0, "{swarmed}\n{stderr}");
+    assert_eq!(swarmed["swarm"], true);
+    let (_, swarmed_again, _) = explore_wallet(&cfg, tmp.path(), &tmp.path().join("w"), &swarm);
+    assert_eq!(swarmed, swarmed_again);
+
+    let (code, _, stderr) = explore_wallet(
+        &cfg,
+        tmp.path(),
+        &tmp.path().join("v"),
+        &["--budget-min", "0"],
+    );
+    assert_eq!(code, 3, "{stderr}");
+    assert!(
+        stderr.contains("--budget-min must be at least 1"),
+        "{stderr}"
+    );
+}
+
+/// With `--swarm` the same seed gives the same walks, the race is still found, and its repro still
+/// fails on its own and passes on a clean service.
+#[test]
+fn explore_swarm_finds_the_race_and_its_repro_stands_alone() {
+    let buggy = WalletServer::start(WalletMode::DoubleRefundRace);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), buggy.port);
+    let out = tmp.path().join("swarm");
+    let (code, json, stderr) = explore_wallet(
+        &cfg,
+        tmp.path(),
+        &out,
+        &[
+            "--swarm",
+            "--iterations",
+            "60",
+            "--max-depth",
+            "8",
+            "--concurrency",
+            "0.5",
+            "--seed",
+            "7",
+            "--shrink-budget",
+            "20",
+        ],
+    );
+    assert_eq!(code, 1, "{json}\n{stderr}");
+    assert_eq!(json["swarm"], true);
+    assert_eq!(json["bugs_found"], 1);
+
+    let repro = out.join("repro-1.yaml");
+    let (rcode, _, rjson, rerr) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--workdir",
+        tmp.path().to_str().unwrap(),
+        "run",
+        repro.to_str().unwrap(),
+        "--out",
+        tmp.path().join("repro-buggy").to_str().unwrap(),
+    ]);
+    assert_eq!(rcode, 1, "{rjson}\n{rerr}");
+
+    let clean = WalletServer::start(WalletMode::Clean);
+    let clean_dir = tmp.path().join("clean");
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    let clean_cfg = write_wallet_config(&clean_dir, clean.port);
+    let (ccode, _, cjson, cerr) = run_bin(&[
+        "--config",
+        clean_cfg.to_str().unwrap(),
+        "--workdir",
+        tmp.path().to_str().unwrap(),
+        "run",
+        repro.to_str().unwrap(),
+        "--out",
+        tmp.path().join("repro-clean").to_str().unwrap(),
+    ]);
+    assert_eq!(ccode, 0, "{cjson}\n{cerr}");
+}

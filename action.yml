@@ -46,11 +46,11 @@ inputs:
 
 outputs:
   exit-code:
-    description: Exit code returned by `anabasis` (`0`, `1`, `2`, or `3`).
+    description: Exit code returned by `anabasis` (`0`, `1`, `2`, `3`, or `4`).
     value: ${{ steps.run.outputs.exit-code || steps.plan.outputs.exit-code }}
   outcome:
     description: >-
-      Human-readable outcome (`pass` / `valid` / `verified` / `healthy`, `fail`, `inconclusive`, or `invalid`).
+      Human-readable outcome (`pass` / `valid` / `verified` / `healthy`, `fail`, `inconclusive`, `not_observed` (an `explore --require` action was never seen done), or `invalid`).
     value: ${{ steps.run.outputs.outcome || steps.plan.outputs.outcome }}
   report:
     description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant.json`, `mutant_suite.json`, `check.json`, or stdout JSON).
@@ -212,6 +212,7 @@ runs:
             ;;
           1) outcome=fail ;;
           2) outcome=inconclusive ;;
+          4) outcome=not_observed ;;
           *) outcome=invalid ;;
         esac
 
