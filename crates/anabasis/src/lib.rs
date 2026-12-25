@@ -35,3 +35,7 @@ pub mod stand_in;
 pub mod suite;
 pub mod synthesize;
 pub mod tla_check;
+
+#[cfg(test)]
+#[path = "../tests/support/ports.rs"]
+mod test_ports;

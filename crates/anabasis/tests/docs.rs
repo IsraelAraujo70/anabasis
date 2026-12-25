@@ -1,8 +1,11 @@
 //! The commands and the snippets that the documentation shows, run as they are written.
 
+#[path = "support/ports.rs"]
+mod ports;
+
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
 
@@ -49,9 +52,8 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// The example service has a fixed port, so what may start it goes one at a time.
-fn port() -> MutexGuard<'static, ()> {
-    static PORT: Mutex<()> = Mutex::new(());
-    PORT.lock().unwrap_or_else(PoisonError::into_inner)
+fn port() -> File {
+    ports::fixed_port(18090)
 }
 
 /// The fenced block that follows `marker`.
@@ -115,7 +117,7 @@ fn guide_blocks(heading: &str) -> Vec<String> {
 
 /// A copy of the wallet example, and a spec of it with other steps.
 struct Wallet {
-    _port: MutexGuard<'static, ()>,
+    _port: File,
     _tmp: tempfile::TempDir,
     dir: PathBuf,
 }

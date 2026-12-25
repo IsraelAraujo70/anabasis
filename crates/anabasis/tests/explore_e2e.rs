@@ -16,9 +16,11 @@
 //! 4. CLI input validation (exit `3`), unreachable environment (exit `2`), and
 //!    seed determinism.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 mod support;
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -47,11 +49,6 @@ fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
     (code, stdout, parsed, stderr)
-}
-
-fn free_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn write_wallet_config(dir: &Path, port: u16) -> PathBuf {
@@ -591,7 +588,7 @@ INVARIANTS
 #[test]
 fn explore_invalid_inputs_exit_3_and_unreachable_service_exit_2() {
     let tmp = tempfile::tempdir().unwrap();
-    let dead_port = free_loopback_port();
+    let dead_port = ports::free_port();
     let cfg_path = write_wallet_config(tmp.path(), dead_port);
     let map_path = tmp.path().join("action_map.yaml");
     let workdir = tmp.path().join("workdir");
@@ -1026,7 +1023,7 @@ fn explore_required_action_never_seen_is_exit_4_where_it_was_green() {
 fn explore_dry_run_walks_without_a_service_and_budget_zero_is_refused() {
     // No server is started: a dry run asks nothing of the service.
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = write_wallet_config(tmp.path(), free_loopback_port());
+    let cfg = write_wallet_config(tmp.path(), ports::free_port());
     let dry = [
         "--dry-run",
         "--iterations",

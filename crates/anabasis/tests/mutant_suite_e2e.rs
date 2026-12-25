@@ -15,7 +15,9 @@
 //! 3. Clean baseline failure (`DoesNotPassClean`, exit 1, skips mutants) and
 //!    time budget expiry (`--budget-min 0` -> `NotRun`, exit 2).
 
-use std::net::{Ipv4Addr, TcpListener};
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -77,22 +79,6 @@ fn run_cli(config: &Path, args: &[&str]) -> (i32, String, Value, String) {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
     (code, stdout, parsed, stderr)
-}
-
-fn allocate_slot_ports(range_start: u16, offset_base: u16, offset_step: u16) -> (u16, u16) {
-    for candidate in range_start..(range_start + 1500) {
-        let p0 = candidate;
-        let p1 = candidate + offset_base + offset_step;
-        let prov0 = candidate + 5;
-        let prov1 = prov0 + offset_base + offset_step;
-        if [p0, p1, prov0, prov1]
-            .into_iter()
-            .all(|p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok())
-        {
-            return (p0, prov0);
-        }
-    }
-    panic!("failed to allocate free test ports starting at {range_start}");
 }
 
 fn write_node_hooks(hooks_dir: &Path, server_rel_path: &str) {
@@ -276,7 +262,7 @@ struct WalletHarness {
     sha: String,
 }
 
-fn setup_wallet_harness(port_range_start: u16) -> WalletHarness {
+fn setup_wallet_harness() -> WalletHarness {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let repo_dir = root.join("wallet-repo");
@@ -290,7 +276,7 @@ fn setup_wallet_harness(port_range_start: u16) -> WalletHarness {
 
     write_node_hooks(&hooks_dir, "apps/wallet/server.mjs");
 
-    let (api_port, prov_port) = allocate_slot_ports(port_range_start, 20, 10);
+    let (api_port, prov_port) = ports::slot_ports();
     let hooks_slash = hooks_dir.to_string_lossy().replace('\\', "/");
     let formal_dir = fixtures_formal_dir();
     let lib_slash = formal_dir.join("lib").to_string_lossy().replace('\\', "/");
@@ -458,7 +444,7 @@ steps:
 
 #[test]
 fn e2e_mutant_suite_classifies_four_mutants_and_enforces_formal_score_gates() {
-    let h = setup_wallet_harness(24100);
+    let h = setup_wallet_harness();
     let out_pass = h.root.join("out-pass");
 
     // 1. Run with thresholds that match exact scores (formal 50%, combined 75%) -> exit 0!
@@ -642,7 +628,7 @@ fn e2e_mutant_suite_classifies_four_mutants_and_enforces_formal_score_gates() {
 
 #[test]
 fn e2e_mutant_suite_prevalidation_refusal_clean_failure_and_budget_expiry() {
-    let h = setup_wallet_harness(24600);
+    let h = setup_wallet_harness();
 
     // 1. Out-of-range --min-formal-score -> exit 3 BEFORE creating slots/workdir.
     let (code, _, _, stderr) = run_cli(
@@ -757,7 +743,7 @@ steps:
 /// One spec and one patch give the verdict; a folder on either side gives the scores.
 #[test]
 fn e2e_mutant_takes_a_file_or_a_folder_on_either_side() {
-    let h = setup_wallet_harness(25400);
+    let h = setup_wallet_harness();
     let patch = h.mutants_dir.join("03-breaks-both.diff");
     let (spec, patch) = (h.spec_path.to_str().unwrap(), patch.to_str().unwrap());
 

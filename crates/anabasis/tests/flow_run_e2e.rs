@@ -1,5 +1,8 @@
 //! End-to-end tests of `anabasis run` on flow files: the real binary against real services.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -91,11 +94,6 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 struct Ran {
     exit: i32,
     json: Value,
@@ -138,7 +136,7 @@ fn wallet(buggy: bool, change: impl Fn(String) -> String) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let flows = dir.path().join("anabasis/flows");
     std::fs::create_dir_all(&flows).unwrap();
-    let port = free_port();
+    let port = ports::free_port();
     let race = if buggy { " --buggy-race" } else { "" };
     let config = format!(
         "version: 2
@@ -160,7 +158,7 @@ services:
 
 fn shop(mode: &str, change: impl Fn(String) -> String) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
+    let port = ports::free_port();
     let config = format!(
         "version: 2
 services:
@@ -540,7 +538,7 @@ on('POST /receipts', reply(204))
 
 fn till(mode: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let (port, bank) = (free_port(), free_port());
+    let (port, bank) = (ports::free_port(), ports::free_port());
     let config = format!(
         "version: 2
 services:
@@ -874,7 +872,7 @@ trigger(release, command('python3', 'job.py', '{id}', '{{services.desk.url}}'))
 fn a_flow_that_no_request_starts_has_a_trigger() {
     let desk = |clock: &str| {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = ports::free_port();
         let config = format!(
             "version: 2
 services:

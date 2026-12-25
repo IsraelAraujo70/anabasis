@@ -2,6 +2,9 @@
 //! API) against real loopback HTTP servers, real spawned fake providers, and a
 //! real loopback RESP2 Redis server.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -15,11 +18,6 @@ use anabasis::redis::{Resp, read_resp};
 use serde_json::{Value, json};
 
 const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 fn is_port_open(port: u16) -> bool {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -899,8 +897,8 @@ http.createServer(async (req, res) => {
     )
     .unwrap();
 
-    let api_port = pick_free_port();
-    let prov_port = pick_free_port();
+    let api_port = ports::free_port();
+    let prov_port = ports::free_port();
     let reset_marker = root.join("reset-ran.txt");
     let reset_cmd = if cfg!(windows) {
         "echo ok > reset-ran.txt"

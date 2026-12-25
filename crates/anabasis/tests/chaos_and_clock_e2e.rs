@@ -17,6 +17,9 @@
 //! 6. Ephemeral chaos provider port (`port: None`) injected via `env_var` into
 //!    a managed service started by `ServiceConfig.start`.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -28,11 +31,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 fn is_port_open(port: u16) -> bool {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -288,7 +286,7 @@ steps:
 #[test]
 fn e2e_chaos_timeout_after_accept_send_ambiguous() {
     let dir = tempfile::tempdir().unwrap();
-    let gw_port = pick_free_port();
+    let gw_port = ports::free_port();
     let webhooks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let wh_clone = Arc::clone(&webhooks);
 
@@ -917,7 +915,7 @@ steps:
 #[test]
 fn e2e_chaos_provider_env_var_injected_into_managed_service() {
     let dir = tempfile::tempdir().unwrap();
-    let svc_port = pick_free_port();
+    let svc_port = ports::free_port();
 
     let srv_script = dir.path().join("svc.mjs");
     std::fs::write(

@@ -13,6 +13,9 @@
 //! 4. Time budget (`--budget-min 0`) marking unstarted specs as `NotRun` -> exit `2`,
 //!    plus pre-validation refusal (exit `3`) before making any HTTP call.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -80,22 +83,6 @@ fn git_commit_all(repo: &Path, message: &str) -> String {
         ],
     );
     git_ok(repo, &["rev-parse", "HEAD"])
-}
-
-fn allocate_slot_ports(range_start: u16, offset_base: u16, offset_step: u16) -> (u16, u16) {
-    for candidate in range_start..(range_start + 1500) {
-        let p0 = candidate;
-        let p1 = candidate + offset_base + offset_step;
-        let prov0 = candidate + 5;
-        let prov1 = prov0 + offset_base + offset_step;
-        if [p0, p1, prov0, prov1]
-            .into_iter()
-            .all(|p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok())
-        {
-            return (p0, prov0);
-        }
-    }
-    panic!("failed to allocate free test ports starting at {range_start}");
 }
 
 // -----------------------------------------------------------------------------
@@ -912,7 +899,7 @@ if (pidFile && fs.existsSync(pidFile)) {
     )
     .unwrap();
 
-    let (api_port, prov_port) = allocate_slot_ports(39000, 20, 10);
+    let (api_port, prov_port) = ports::slot_ports();
     let hooks_slash = hooks_dir.to_string_lossy().replace('\\', "/");
     let cfg_path = root.join("anabasis.yaml");
     std::fs::write(

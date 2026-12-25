@@ -13,7 +13,9 @@
 //! 4. `anabasis run` generates `replay.html` (referenced in stdout JSON) and `anabasis replay <dir>`
 //!    regenerates `replay.html`/`replay.md` without requiring `anabasis.yaml` (exit 0 ok / exit 3 error).
 
-use std::net::{Ipv4Addr, TcpListener};
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -75,24 +77,6 @@ fn run_cli(config: &Path, args: &[&str]) -> (i32, String, Value, String) {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
     (code, stdout, parsed, stderr)
-}
-
-/// Picks non-overlapping free loopback ports for `api` and `providers` across slots 0 and 1
-/// within `[range_start, range_start + 1500)` so parallel tests never collide.
-fn allocate_slot_ports(range_start: u16, offset_base: u16, offset_step: u16) -> (u16, u16) {
-    for candidate in range_start..(range_start + 1500) {
-        let p0 = candidate;
-        let p1 = candidate + offset_base + offset_step;
-        let prov0 = candidate + 5;
-        let prov1 = prov0 + offset_base + offset_step;
-        if [p0, p1, prov0, prov1]
-            .into_iter()
-            .all(|p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok())
-        {
-            return (p0, prov0);
-        }
-    }
-    panic!("failed to allocate free test ports starting at {range_start}");
 }
 
 /// Writes cross-platform Node lifecycle hooks (`build.mjs`, `up.mjs`, `down.mjs`) that launch
@@ -216,7 +200,7 @@ srv.listen(port, '127.0.0.1');
 
     write_node_hooks(&hooks_dir, "apps/api/server.mjs");
 
-    let (api_port, prov_port) = allocate_slot_ports(31000, 20, 10);
+    let (api_port, prov_port) = ports::slot_ports();
     let hooks_slash = hooks_dir.to_string_lossy().replace('\\', "/");
     let cfg_path = root.join("anabasis.yaml");
     std::fs::write(
@@ -394,7 +378,7 @@ srv.listen(port, '127.0.0.1');
 
     write_node_hooks(&hooks_dir, "apps/api/server.mjs");
 
-    let (api_port, prov_port) = allocate_slot_ports(33000, 20, 10);
+    let (api_port, prov_port) = ports::slot_ports();
     let hooks_slash = hooks_dir.to_string_lossy().replace('\\', "/");
     let cfg_path = root.join("anabasis.yaml");
     std::fs::write(
@@ -703,7 +687,7 @@ srv.listen(port, '127.0.0.1');
 
     write_node_hooks(&hooks_dir, "apps/wallet/server.mjs");
 
-    let (api_port, prov_port) = allocate_slot_ports(35000, 20, 10);
+    let (api_port, prov_port) = ports::slot_ports();
     let hooks_slash = hooks_dir.to_string_lossy().replace('\\', "/");
     let formal_dir = fixtures_formal_dir();
     let lib_slash = formal_dir.join("lib").to_string_lossy().replace('\\', "/");
@@ -984,7 +968,7 @@ fn e2e_run_writes_replay_and_standalone_replay_command_regenerates_without_confi
     std::fs::create_dir_all(&hooks_dir).unwrap();
 
     // Minimal Level 1 managed server so `anabasis run` executes end-to-end.
-    let (api_port, _) = allocate_slot_ports(37000, 20, 10);
+    let (api_port, _) = ports::slot_ports();
     let server_js = root.join("echo-server.mjs");
     std::fs::write(
         &server_js,

@@ -13,6 +13,9 @@
 //!      without masking the concrete failure.
 //!    - Formal model load error in `strict` mode -> `Inconclusive` (exit 2).
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -329,27 +332,7 @@ fs.appendFileSync(
     )
     .unwrap();
 
-    // Find deterministic, non-overlapping free base ports whose slot-0 and slot-1 ports
-    // (with offset base=20, step=10) are all free and well below 65535.
-    let offset_base: u16 = 20;
-    let offset_step: u16 = 10;
-    let mut api_base_port = 0u16;
-    let mut provider_base_port = 0u16;
-    for candidate in 22000u16..30000 {
-        let p0 = candidate;
-        let p1 = candidate + offset_base + offset_step;
-        let prov0 = candidate + 5;
-        let prov1 = prov0 + offset_base + offset_step;
-        if [p0, p1, prov0, prov1]
-            .into_iter()
-            .all(|p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok())
-        {
-            api_base_port = p0;
-            provider_base_port = prov0;
-            break;
-        }
-    }
-    assert_ne!(api_base_port, 0, "failed to find free test ports");
+    let (api_base_port, provider_base_port) = ports::slot_ports();
     let cfg_path = root.join("anabasis.yaml");
     let hooks_slash = hooks_dir.to_string_lossy().replace('\\', "/");
 
@@ -379,7 +362,7 @@ providers:
 slots:
   default: 2
   max: 2
-  port_offset: {{ base: {offset_base}, step: {offset_step} }}
+  port_offset: {{ base: 20, step: 10 }}
   env:
     SLOT_NUM: "{{{{slot}}}}"
     API_PORT: "{{{{services.api.port}}}}"

@@ -9,6 +9,9 @@
 //! 4. `anabasis doctor` returning structured JSON + exit 0 (healthy), exit 1 (unhealthy),
 //!    and exit 3 (invalid config).
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -27,11 +30,6 @@ fn fixtures_formal_dir() -> PathBuf {
         .join("tests")
         .join("fixtures")
         .join("formal")
-}
-
-fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 fn run_cli(
@@ -739,7 +737,7 @@ fn e2e_doctor_healthy_unhealthy_and_invalid_config() {
             (404, "{}".to_string())
         }
     });
-    let free_port = pick_free_port();
+    let free_port = ports::free_port();
 
     // 1. Healthy config -> exit 0 + structured JSON.
     let healthy_cfg = root.join("healthy.yaml");
