@@ -1,8 +1,9 @@
-// The wallet of `server.py`: what each request does, and what must never happen.
+// The requests of `server.py`: what each request does, and what must never happen.
 // `anabasis check anabasis/flows/wallet.ts` tries every order of the requests.
 import { flow, GET, livesIn, many, mutant, never, one, POST, refused, scenario, service, swap } from 'anabasis'
 
-const opening = 10
+// Less than two debits, so that the second one has to be refused.
+const opening = 7
 
 const wallet = one('Wallet', { available: opening })
 const txs = many('Tx', ['t1', 't2'], {
@@ -51,7 +52,7 @@ never('refunded twice', () => txs.some((tx) => tx.refunds > 1))
 
 // ---- Defects that the rules have to catch ----
 
-mutant('debit without looking at the balance', 'negative balance', swap(enoughMoney, () => true), swap(opening, 5))
+mutant('debit without looking at the balance', 'negative balance', swap(enoughMoney, () => true))
 
 // ---- Paths for the service ----
 

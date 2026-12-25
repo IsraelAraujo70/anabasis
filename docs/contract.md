@@ -1755,7 +1755,7 @@ the command to run instead, with the arguments they were given.
 - `down`: Stops running services and fake providers and tears down idle slot
   infrastructure (or a single `--slot N`) plus managed Docker containers (`anabasis.managed=true`).
 - `doctor`: Read-only environment health check (config, git repo, Docker daemon/images/compose, loopback ports, services) emitting structured JSON (`0` healthy, `1` unhealthy, `3` invalid config).
-- `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using an action map (Section 5.4). In `suite-uncovered` mode, actions that no spec made from the map could cover, and witnesses with an action that is not in it, are recorded in `skipped` while the others continue synthesizing. A search that stopped at `--max-states` or `--max-depth` has `budget_exceeded: true` and exit code `2`, also when other specs were written: it does not say that there is nothing to find.
+- `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using an action map (Section 5.4). In `suite-uncovered` mode, actions that no spec made from the map could cover, and witnesses with an action that is not in it, are recorded in `skipped` while the others continue synthesizing. A search that stopped at `--max-states` or `--max-depth` has `budget_exceeded: true` and exit code `2`, also when other specs were written: it does not say that there is nothing to find. The limits are looked at every 1,024 states or so, so a search may go a little past them, and a model smaller than that is searched to the end.
 - `explore`: Coverage-guided concurrency fuzzer driven directly by `everystate`
   over `--spec`/`--cfg` and `--map` (Section 5.4). Uses deterministic
   SplitMix64 PRNG (`--seed`, default `42`), injects commuting and competing
@@ -1971,6 +1971,19 @@ tags, folder and limits to all of them. `cfg`, `expect` and `deadlock` are refus
 for a flow file, and `defaults.deadlock` does not reach it: a flow that ends is not
 a deadlock. A file that cannot be read is one `invalid` check, and the others run.
 
+**A mutant that proves nothing.** How the fields start, what a rule reads, and the
+constants that a mutant swaps beside a function of a flow are its data, not its defect. When a mutant has data,
+the design is also checked with them and without the defect: if it breaks the same
+sentence, the check fails and says so, because the mutant catches what is already
+there. A mutant that changes only data or rules, or swaps something that nothing uses,
+is refused (exit `3`).
+
+**Warnings** change no verdict. They name what nothing uses, and each `return
+refused()` that never happens in any order of events: without that guard the design
+would be the same, so the data are too loose to need it. The second
+searches the design again, within the time of the check and 2,000,000 states in all;
+what it could not answer gives no warning.
+
 **Limits.** Without others, 10,000,000 states, 300 seconds and 4096 MB for each check.
 A search that did not end is exit `2`, and its message names the field that grows
 and its lines, when a second small search finds a number that takes 20 steps or
@@ -1980,7 +1993,7 @@ more to get where it is.
 `breaks`, `story` for an unexpected violation (`never`, `line` and `steps`, each
 with `flow`, `row`, `line`, `text` and `changes`: `what`, `from`, `to`, `lines`),
 `growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
-sentences that no mutant breaks. The Markdown tells the same with the lines of the
+sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.
 
 **Generated model.** `anabasis/flows/pay.ts` leaves its TLA+, configurations and

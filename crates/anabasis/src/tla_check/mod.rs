@@ -15,6 +15,7 @@
 //! check (never read as a pass), `3` invalid input (manifest, spec, config).
 
 mod growth;
+mod guards;
 mod manifest;
 mod report;
 mod runner;
@@ -233,10 +234,31 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
             )
         }
     };
+    let mut extra = report::Extra::default();
+    if let Model::Flow(file, c) = &check.model {
+        // The time of a check is for all that it asks.
+        let run = |cfg: &str| {
+            let mut limits = limits;
+            if let Some(all) = limits.timeout {
+                limits.timeout = all.checked_sub(started.elapsed());
+                if limits.timeout.is_none() {
+                    return RunResult::of(Actual::Budget(BudgetKind::Timeout));
+                }
+            }
+            run_text((&check.spec, file.tla()), (&check.cfg, cfg), limits)
+        };
+        match &result.actual {
+            Actual::Violates { .. } => extra.control = file.control(*c).map(run),
+            Actual::Pass if check.expect == Expect::Pass => {
+                extra.idle_guards = guards::idle(file, result.distinct, run);
+            }
+            _ => {}
+        }
+    }
     let elapsed = started.elapsed();
-    let growth = match (&check.model, &result.actual) {
+    extra.growth = match (&check.model, &result.actual) {
         (Model::Flow(file, c), Actual::Budget(_)) => growth::find(file, *c, workers),
         _ => None,
     };
-    report::item_of(check, result, growth, workers, elapsed, full_trace)
+    report::item_of(check, result, extra, workers, elapsed, full_trace)
 }

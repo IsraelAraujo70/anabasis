@@ -2710,7 +2710,7 @@ impl<'a> Checker<'a> {
             }
             let t = t.unwrap_or(buf);
             if known {
-                assert!(matches!(self.eval_pred(p, s, Some(t)), Ok(true)), "action property {}: a step known to satisfy it does not", p.name);
+                assert!(matches!(self.eval_pred(p, s, Some(t)), Ok(true)) || self.ev.host.borrow().cancelled(), "action property {}: a step known to satisfy it does not", p.name);
                 continue;
             }
             // (`[A]_v`, in its two parts: a step that satisfies it is noted with what `A` gave)
@@ -2930,7 +2930,8 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let res = self.eval_invariant(i, s);
-            assert!(!known || matches!(res, Ok(true)), "invariant {}: a state known to satisfy it does not", self.model.invariants[i].name);
+            // (a run stopped from outside fails to evaluate anything)
+            assert!(!known || matches!(res, Ok(true)) || self.ev.host.borrow().cancelled(), "invariant {}: a state known to satisfy it does not", self.model.invariants[i].name);
             match (res, ids) {
                 (Ok(true), Some(row)) if !known => self.invariant_holds(i, row),
                 (Ok(true), _) => {}

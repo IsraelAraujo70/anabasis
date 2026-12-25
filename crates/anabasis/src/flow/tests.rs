@@ -1,6 +1,6 @@
 use super::*;
 
-const HEAD: &str = "import { DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const HEAD: &str = "import { clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
 const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
 const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
 const more = (by: number) => w.n + by
@@ -419,7 +419,8 @@ never('acao', () => a_b.c > 5)
 ",
     )
     .unwrap();
-    assert_eq!(model.actions, ["Next_2", "Next_3"]);
+    let actions: Vec<_> = model.actions.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(actions, ["Next_2", "Next_3"]);
     assert_eq!(model.rules, ["Never_acao", "Never_acao_2"]);
     let names: Vec<_> = model.variables.iter().map(|v| v.name.as_str()).collect();
     assert_eq!(names, ["a_b_c", "a_e", "a_b_c_2", "a_b_E", "a_b_is"]);
@@ -484,17 +485,29 @@ fn a_flow_with_too_many_paths_is_refused_and_not_tried() {
 
 #[test]
 fn the_values_that_the_checker_prints() {
-    let of = |text| story::cells(text);
-    let row = |id: &str, v: &str| (Some(id.to_string()), v.to_string());
-    assert_eq!(of("-3"), [(None, "-3".into())]);
-    assert_eq!(of("\"a, b\""), [(None, "a, b".into())]);
+    let of = |text| -> Vec<(String, String)> {
+        let cells = story::cells(text).into_iter();
+        cells.map(|(path, v)| (path.join("/"), v)).collect()
+    };
+    let at = |path: &str, v: &str| (path.to_string(), v.to_string());
+    assert_eq!(of("-3"), [at("", "-3")]);
+    assert_eq!(of("\"a, b\""), [at("", "a, b")]);
     assert_eq!(
         of("[t1 |-> \"A\", t2 |-> \"B\"]"),
-        [row("t1", "A"), row("t2", "B")]
+        [at("t1", "A"), at("t2", "B")]
     );
     assert_eq!(
         of("(\"a b\" :> \"x @@ y\" @@ \"c-d\" :> 1)"),
-        [row("a b", "x @@ y"), row("c-d", "1")]
+        [at("a b", "x @@ y"), at("c-d", "1")]
+    );
+    assert_eq!(
+        of("[t1 |-> <<\"idle\", \"a>>, [b\">>, t2 |-> <<\"-\", 2>>]"),
+        [
+            at("t1/1", "idle"),
+            at("t1/2", "a>>, [b"),
+            at("t2/1", "-"),
+            at("t2/2", "2")
+        ]
     );
 }
 
@@ -689,7 +702,7 @@ flow('f', rows, async (row) => {
 
 #[test]
 fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
-    let model = top("const a = mutant('INVARIANTS', 'below zero')\nconst b = mutant('design', 'below zero')\nflow('f', async () => { await POST('/a') })").unwrap();
+    let model = top("const a = mutant('INVARIANTS', 'below zero')\nconst b = mutant('design', 'below zero')\nflow('f', async () => { await POST('/a'); w.on = a || b })").unwrap();
     assert!(
         model.checks[1].cfg.contains("INVARIANTS_2 = TRUE"),
         "{}",
@@ -697,11 +710,53 @@ fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
     );
     assert_ne!(model.checks[2].name, "design");
     let model =
-        top("const a = mutant('TYPE', 'below zero')\nflow('f', async () => { await POST('/a') })")
+        top("const a = mutant('TYPE', 'below zero')\nflow('f', async () => { await POST('/a'); w.on = a })")
             .unwrap();
     assert!(
         model.checks[1].cfg.contains("TYPE_2 = TRUE"),
         "{}",
         model.checks[1].cfg
     );
+}
+
+#[test]
+fn what_nothing_uses_is_a_warning_and_a_mutant_of_it_is_refused() {
+    let flow = "\nflow('f', async () => { await POST('/a'); w.n = more(1); down(); await up() })";
+    let source = Text {
+        label: "x.ts".into(),
+        text: format!("{HEAD}const idle = () => w.n\nconst LIMIT = 1{flow}\n"),
+    };
+    let (program, ..) = compile(&source, "X".into()).unwrap();
+    let lines: Vec<_> = (program.warnings.iter())
+        .map(|(at, _)| source.place(*at).line)
+        .collect();
+    assert_eq!(lines, [8, 9]);
+    refused(
+        top(&format!(
+            "const idle = () => 1\nmutant('m', 'below zero', swap(idle, () => 2)){flow}"
+        )),
+        9,
+        "nothing uses `idle`",
+    );
+    // The mutant is only where no path leads.
+    refused(
+        top("const bug = mutant('m', 'below zero')\nflow('f', async () => { await POST('/a'); if (w.on) { w.n = 1 }
+  if (!w.on) {
+    if (w.on) { if (bug) w.n = 2 }
+    return refused()
+  } })"),
+        8,
+        "changes nothing that a flow does",
+    );
+    for mutant in [
+        "const start = 1\nconst v = one('V', { n: start })\nmutant('m', 'below zero', swap(start, 2))",
+        "\nconst bug = mutant('m', 'below zero')\nconst v = one('V', { n: bug ? 1 : 2 })",
+    ] {
+        let line = 8 + mutant.lines().position(|l| l.contains("mutant(")).unwrap();
+        refused(
+            top(&format!("{mutant}{flow}")),
+            line,
+            "changes nothing that a flow does",
+        );
+    }
 }

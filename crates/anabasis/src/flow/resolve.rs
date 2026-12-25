@@ -11,8 +11,9 @@ use super::ast::{
     TypeExpr, TypeKind, refuse,
 };
 use super::program::{
-    Code, ConstId, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId, Mutant,
-    MutantId, Never, Over, Program, Step, Swappable, Type, Uses, Value, Version, Wait, WaitKind, Words,
+    Code, ConstId, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId,
+    Mutant, MutantId, Never, Over, Program, Step, Swappable, Type, Uses, Value, Version, Wait,
+    WaitKind, Words,
 };
 
 /// The word that says where something is in the service.
@@ -150,6 +151,10 @@ struct Resolver {
     aliases: Vec<TypeExpr>,
     /// Each alias is read once: one made of two others doubles them.
     alias_types: HashMap<String, Type>,
+    /// How the fields start.
+    field_starts: Vec<Value>,
+    /// What the mutants swap, where they say it, with its name.
+    swapped: Vec<(At, String, Named)>,
     /// Swaps of functions, read once every constant has its values.
     function_swaps: Vec<(MutantId, Expr)>,
     /// What is read once, before anything happens.
@@ -504,6 +509,38 @@ impl Resolver {
         Ok(())
     }
 
+    /// Functions and constants that nothing uses. A mutant that swaps one of
+    /// them would seem to be there and change nothing.
+    fn unused(&self, flows: &[Flow]) -> Read<Vec<(At, String)>> {
+        let mut uses = Uses::default();
+        flows.iter().for_each(|f| uses.steps(&f.steps));
+        self.nevers.iter().for_each(|n| uses.value(&n.is));
+        self.field_starts.iter().for_each(|v| uses.value(v));
+        (self.crashes.iter()).for_each(|c| uses.value(&c.during_provider));
+        uses.constants.extend(self.fixed_uses.borrow().iter());
+        let used = self.reach(uses);
+        for (at, name, swapped) in &self.swapped {
+            let found = match swapped {
+                Named::Function(f) => used.functions.contains(f),
+                Named::Const(c) => used.constants.contains(c),
+                _ => true,
+            };
+            if !found {
+                return refuse(
+                    *at,
+                    format!("nothing uses `{name}`, so this mutant changes nothing there"),
+                );
+            }
+        }
+        let functions = (0..self.sources.len()).filter(|f| !used.functions.contains(f));
+        let constants = (0..self.constants.len()).filter(|c| !used.constants.contains(c));
+        let mut places: Vec<_> = functions.map(|f| self.sources[f].at).collect();
+        places.extend(constants.map(|c| self.constant_places[c]));
+        places.sort();
+        let say = |at| (at, "nothing uses this".to_string());
+        Ok(places.into_iter().map(say).collect())
+    }
+
     fn size(&self, uses: Uses, known: &mut Sizes) -> usize {
         let mut size = uses.parts;
         for f in uses.functions {
@@ -653,6 +690,7 @@ impl Resolver {
             )
         } else {
             let (value, ty) = self.start(&p.value)?;
+            self.field_starts.push(value.clone());
             let ty = match ty {
                 Type::Text(_) => Type::Text(Words::Any),
                 Type::Row(_) => return refuse(p.at, "a field does not keep a row"),
@@ -677,6 +715,7 @@ impl Resolver {
         self.mutants.push(Mutant {
             label,
             breaks: Vec::new(),
+            swaps_steps: false,
             at: call.at,
         });
         let is_swap = |r: &Self, e: &Expr| r.word_called(e) == Some("swap");
@@ -730,7 +769,10 @@ impl Resolver {
         let named = match &what.kind {
             ExprKind::Name(n) => match self.lookup(n) {
                 None => return self.unknown(what.at, n),
-                found => found,
+                Some(found) => {
+                    self.swapped.push((what.at, n.clone(), found.clone()));
+                    Some(found)
+                }
             },
             _ => None,
         };
@@ -922,7 +964,10 @@ impl Resolver {
             );
         };
         if source.is_async || !source.params.is_empty() {
-            return refuse(source.at, "a provider is a function that takes and waits for nothing");
+            return refuse(
+                source.at,
+                "a provider is a function that takes and waits for nothing",
+            );
         }
         let id = self.add_function((**source).clone());
         self.providers.push(id);
@@ -1057,6 +1102,14 @@ impl Resolver {
             });
         }
         self.check_sizes(&flows)?;
+        let mut steps = Uses::default();
+        flows.iter().for_each(|f| steps.steps(&f.steps));
+        for f in self.reach(steps).functions {
+            for (mutant, _) in &self.functions[&f].swaps {
+                self.mutants[*mutant].swaps_steps = true;
+            }
+        }
+        let warnings = self.unused(&flows)?;
         let functions = (0..self.sources.len())
             .map(|f| self.functions.remove(&f).expect("every function was read"))
             .collect();
@@ -1071,6 +1124,7 @@ impl Resolver {
             is_param: self.locals.iter().map(|l| l.is_param).collect(),
             locals: self.locals.into_iter().map(|l| l.name).collect(),
             running: self.running,
+            warnings,
         })
     }
 
@@ -1881,7 +1935,10 @@ impl Resolver {
             return Ok(None);
         }
         let args = self.arguments(f, call, args)?;
-        Ok(Some((Value::Call(f, args), self.signatures[&f].gives.clone())))
+        Ok(Some((
+            Value::Call(f, args),
+            self.signatures[&f].gives.clone(),
+        )))
     }
 
     fn choices(&mut self, call: &Expr, args: &[Expr]) -> Read<Vec<String>> {

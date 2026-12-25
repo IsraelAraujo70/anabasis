@@ -154,6 +154,20 @@ impl Value {
     }
 }
 
+/// Every `return refused()` of a list of steps.
+pub fn refusals(steps: &[Step], out: &mut Vec<At>) {
+    for s in steps {
+        match s {
+            Step::Refused(at) => out.push(*at),
+            Step::If(_, yes, no) => {
+                refusals(yes, out);
+                refusals(no, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Function {
     /// Whether it only gives a value. No mutant puts steps in the place of one.
     pub fn is_value(&self) -> bool {
@@ -166,6 +180,8 @@ pub struct Mutant {
     pub label: String,
     /// The rules it breaks, each in a check of its own.
     pub breaks: Vec<usize>,
+    /// Whether it swaps a function that some flow uses.
+    pub swaps_steps: bool,
     pub at: At,
 }
 
@@ -214,6 +230,8 @@ pub struct Program {
     pub is_param: Vec<bool>,
     /// Each `running(f)`, which needs a wait inside `f`.
     pub running: Vec<(FunctionId, At)>,
+    /// What is probably a mistake, though the file has a meaning.
+    pub warnings: Vec<(At, String)>,
 }
 
 /// What a piece of the program is made of, before what it calls is in its place.
@@ -231,11 +249,8 @@ impl Uses {
     pub fn value(&mut self, v: &Value) {
         self.parts += 1;
         match v {
-            Value::Lit(_)
-            | Value::Defect(_)
-            | Value::Local(_)
-            | Value::OneOf(_)
-            | Value::Maybe => {}
+            Value::Lit(_) | Value::Defect(_) | Value::Local(_) | Value::OneOf(_) | Value::Maybe => {
+            }
             Value::Quiet | Value::Running(_) => self.state = true,
             Value::Wait(w) => match &w.kind {
                 WaitKind::Until(v) => self.value(v),

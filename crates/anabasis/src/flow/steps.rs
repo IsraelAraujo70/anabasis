@@ -61,6 +61,9 @@ pub enum Term {
     /// The row of the `some`, `every` or `filter` at this depth.
     Each(usize),
     On(MutantId),
+    /// Whether the data are those of this mutant. A check of its data without
+    /// its defect has this one on and not the other.
+    Data(MutantId),
     /// A field after these writes, at a row when the entity has them.
     Read(Var, Vec<(Option<Id>, Id)>, Option<Id>),
     Not(Id),
@@ -90,6 +93,8 @@ pub type Writes = Vec<(Var, Vec<Write>)>;
 pub enum Tree<P = Stop> {
     /// This path is not a step: nothing changes, or it has to wait more.
     Off,
+    /// The request is refused here, which is not a step either.
+    Refused(At),
     Leaf(Writes, Option<P>),
     If(Id, Box<Tree<P>>, Box<Tree<P>>),
     /// Any of them. The words are what each one stands for in the file.
@@ -150,6 +155,34 @@ struct Draft<'a> {
     tree: Option<Tree>,
 }
 
+impl Tree {
+    /// Whether no path of it is a step.
+    pub fn is_off(&self) -> bool {
+        match self {
+            Tree::Off | Tree::Refused(_) => true,
+            Tree::Leaf(..) => false,
+            Tree::If(_, yes, no) => yes.is_off() && no.is_off(),
+            Tree::Or(all) => all.iter().all(|(_, t)| t.is_off()),
+        }
+    }
+
+    /// The conditions, held or not, that lead to each `refused()`.
+    pub fn refusals(&self, path: &mut Vec<(Id, bool)>, out: &mut Vec<(At, Vec<(Id, bool)>)>) {
+        match self {
+            Tree::Off | Tree::Leaf(..) => {}
+            Tree::Refused(at) => out.push((*at, path.clone())),
+            Tree::Or(all) => all.iter().for_each(|(_, t)| t.refusals(path, out)),
+            Tree::If(cond, yes, no) => {
+                for (tree, holds) in [(yes, true), (no, false)] {
+                    path.push((*cond, holds));
+                    tree.refusals(path, out);
+                    path.pop();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Env {
     writes: Writes,
@@ -173,6 +206,9 @@ struct Walker<'a> {
     terms: &'a RefCell<Terms>,
     paths: &'a Cell<usize>,
     joins: bool,
+    /// Whether it reads how things start, or a rule: what a mutant changes there
+    /// is its data, and never a defect of a flow.
+    outside: bool,
 }
 
 fn write(mut env: Env, var: Var, write: Write) -> Env {
@@ -199,6 +235,7 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
         terms,
         paths: &paths,
         joins,
+        outside: false,
     };
     let mut env = Env::default();
     if let Some(row) = flow.row {
@@ -225,7 +262,9 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
     }
     let mut pauses = Vec::new();
     for d in &drafts {
-        let crash = walker.crash(d)?.map(|raw| walker.arrive(raw, &mut Vec::new()));
+        let crash = walker
+            .crash(d)?
+            .map(|raw| walker.arrive(raw, &mut Vec::new()));
         pauses.push(crash);
     }
     let mut pauses: Vec<Pause> = drafts
@@ -252,6 +291,7 @@ pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
         terms,
         paths: &Cell::new(0),
         joins: true,
+        outside: true,
     };
     walker.eval(value, &Env::default(), 0)
 }
@@ -261,12 +301,12 @@ impl<'a> Walker<'a> {
     fn arrive(self, raw: Raw<'a>, drafts: &mut Vec<Draft<'a>>) -> Tree {
         match raw {
             Tree::Off => Tree::Off,
+            Tree::Refused(at) => Tree::Refused(at),
             Tree::Leaf(writes, None) => Tree::Leaf(writes, None),
             Tree::Leaf(writes, Some(from)) => {
                 let locals = from.locals.clone();
-                let known = |id: &Id| {
-                    matches!(self.terms.borrow().get(*id), Term::Lit(_) | Term::Key)
-                };
+                let known =
+                    |id: &Id| matches!(self.terms.borrow().get(*id), Term::Lit(_) | Term::Key);
                 let pause = match drafts.iter().position(|d| d.from.key == from.key) {
                     Some(i) => {
                         let draft = &mut drafts[i];
@@ -346,13 +386,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn provider(
-        self,
-        wait: &'a Wait,
-        f: FunctionId,
-        env: Env,
-        then: Give<'a>,
-    ) -> Read<Raw<'a>> {
+    fn provider(self, wait: &'a Wait, f: FunctionId, env: Env, then: Give<'a>) -> Read<Raw<'a>> {
         self.inline(std::ptr::from_ref(wait) as usize, f, &[], env, then)
     }
 
@@ -423,15 +457,17 @@ impl<'a> Walker<'a> {
         out: &mut BTreeSet<LocalId>,
     ) {
         match t {
-            Tree::Off => {}
+            Tree::Off | Tree::Refused(_) => {}
             Tree::Leaf(writes, stop) => {
                 for w in writes.iter().flat_map(|(_, w)| w) {
                     out.extend(self.kept_in(w.value, kept).iter());
-                    out.extend(w.row.iter().flat_map(|r| {
-                        self.kept_in(*r, kept).iter().copied().collect::<Vec<_>>()
-                    }));
+                    out.extend(
+                        w.row.iter().flat_map(|r| {
+                            self.kept_in(*r, kept).iter().copied().collect::<Vec<_>>()
+                        }),
+                    );
                 }
-                for stop in stop {
+                if let Some(stop) = stop {
                     for local in &pauses[stop.pause].keeps {
                         if let Some(value) = stop.locals.get(local) {
                             out.extend(self.kept_in(*value, kept).iter());
@@ -444,7 +480,9 @@ impl<'a> Walker<'a> {
                 self.reads(yes, pauses, kept, out);
                 self.reads(no, pauses, kept, out);
             }
-            Tree::Or(all) => all.iter().for_each(|(_, t)| self.reads(t, pauses, kept, out)),
+            Tree::Or(all) => all
+                .iter()
+                .for_each(|(_, t)| self.reads(t, pauses, kept, out)),
         }
     }
 
@@ -490,6 +528,16 @@ impl<'a> Walker<'a> {
 
     fn term(self, term: Term) -> Id {
         self.terms.borrow_mut().add(term)
+    }
+
+    /// Whether a mutant is on. How things start and the rules are its data, and so
+    /// are the constants that it swaps beside a function that a flow uses.
+    fn on(self, mutant: MutantId, constant: bool) -> Id {
+        let data = self.outside || (constant && self.program.mutants[mutant].swaps_steps);
+        self.term(match data {
+            true => Term::Data(mutant),
+            false => Term::On(mutant),
+        })
     }
 
     fn bool(self, b: bool) -> Id {
@@ -600,7 +648,7 @@ impl<'a> Walker<'a> {
                 }
                 if env.writes.is_empty() {
                     self.path_ends(*at)?;
-                    return Ok(Tree::Off);
+                    return Ok(Tree::Refused(*at));
                 }
                 refuse(
                     *at,
@@ -699,7 +747,7 @@ impl<'a> Walker<'a> {
         match swaps.split_first() {
             None => run(&function.real, env),
             Some(((mutant, other), more)) => self.branch(
-                self.term(Term::On(*mutant)),
+                self.on(*mutant, false),
                 env,
                 |e| run(other, e),
                 |e| self.versions(function, more, args, e, then.clone()),
@@ -754,11 +802,7 @@ impl<'a> Walker<'a> {
     /// An `if` that only changes values is one value for each place, not two
     /// paths, so that the step stays small.
     fn join(self, cond: &Value, yes: &[Step], no: &[Step], env: &Env) -> Option<Env> {
-        if !self.joins
-            || cond.is_choice()
-            || !self.only_changes(yes)
-            || !self.only_changes(no)
-        {
+        if !self.joins || cond.is_choice() || !self.only_changes(yes) || !self.only_changes(no) {
             return None;
         }
         let cond = self.eval(cond, env, 0);
@@ -845,10 +889,10 @@ impl<'a> Walker<'a> {
         let go = |v: &Value| self.eval(v, env, depth);
         match value {
             Value::Lit(l) => self.term(Term::Lit(l.clone())),
-            Value::Defect(m) => self.term(Term::On(*m)),
+            Value::Defect(m) => self.on(*m, false),
             Value::Const(c) => {
                 let constant = &self.program.constants[*c];
-                self.swapped(&constant.swaps, go(&constant.real), go)
+                self.swapped(&constant.swaps, true, go(&constant.real), go)
             }
             Value::Local(id) => env.locals[id],
             Value::Field(entity, field, row) => {
@@ -902,7 +946,7 @@ impl<'a> Walker<'a> {
                     }
                 };
                 let function = &self.program.functions[*f];
-                self.swapped(&function.swaps, version(&function.real), version)
+                self.swapped(&function.swaps, false, version(&function.real), version)
             }
         }
     }
@@ -932,6 +976,7 @@ impl Term {
             | Term::Key
             | Term::Each(_)
             | Term::On(_)
+            | Term::Data(_)
             | Term::Kept(_)
             | Term::Quiet
             | Term::Running(_) => {}
@@ -962,9 +1007,15 @@ fn changed_to(step: &Step) -> Option<&Value> {
 
 impl<'a> Walker<'a> {
     /// The real value, or what the mutant that is on puts in its place.
-    fn swapped<T>(self, swaps: &[(MutantId, T)], real: Id, eval: impl Fn(&T) -> Id) -> Id {
+    fn swapped<T>(
+        self,
+        swaps: &[(MutantId, T)],
+        constant: bool,
+        real: Id,
+        eval: impl Fn(&T) -> Id,
+    ) -> Id {
         swaps.iter().rev().fold(real, |real, (mutant, other)| {
-            self.term(Term::If(self.term(Term::On(*mutant)), eval(other), real))
+            self.term(Term::If(self.on(*mutant, constant), eval(other), real))
         })
     }
 
