@@ -139,7 +139,7 @@ export function answers<A extends string>(provider: Provider<A>, name: string, m
 type Source = { readonly source: unique symbol }
 /** A route that answers JSON. `{id}` is the id of the row, and a 404 there says that the row does not exist. */
 export function GET(path: string, options?: RequestOptions): Source
-/** A table, and the condition of its row: `table('orders', "id = '{id}'")`. */
+/** A table, and the condition of its row, where `{id}` is a parameter: `table('orders', 'id = {id}')`. */
 export function table(name: string, where: string): Source
 /** What only the stand-in of a provider knows, such as how many times it was called. */
 export function fake(name: string): Source

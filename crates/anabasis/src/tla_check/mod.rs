@@ -119,7 +119,15 @@ fn checks_of(spec: &Path, cfg: PathBuf, is_flow: bool) -> Vec<Check> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "model".into());
-    let check = Check {
+    let check = check_of(spec, cfg, name);
+    match is_flow {
+        true => check.of_flow(),
+        false => vec![check],
+    }
+}
+
+fn check_of(spec: &Path, cfg: PathBuf, name: String) -> Check {
+    Check {
         name,
         spec_label: spec.to_string_lossy().into_owned(),
         cfg_label: cfg.to_string_lossy().into_owned(),
@@ -133,26 +141,25 @@ fn checks_of(spec: &Path, cfg: PathBuf, is_flow: bool) -> Vec<Check> {
         deadlock: false,
         workers: None,
         model: Model::Files,
-    };
-    match is_flow {
-        true => check.of_flow(),
-        false => vec![check],
     }
 }
 
 /// These checks of a flow file, by name, in this order.
-pub(crate) fn run_flow_checks(spec: &Path, names: &[String]) -> Result<Vec<CheckItem>> {
+pub(crate) fn run_flow_checks(
+    file: &Arc<flow::FlowFile>,
+    spec: &Path,
+    stem: &str,
+    names: &[String],
+) -> Result<Vec<CheckItem>> {
     let options = CheckOptions {
         jobs: 1,
         ..CheckOptions::default()
     };
-    let mut checks = checks_of(spec, spec.with_extension("cfg"), true);
+    let whole = check_of(spec, spec.with_extension("cfg"), stem.to_string());
+    let mut checks = whole.of_file(file);
     checks.retain(|c| names.contains(&c.name));
     let place = |c: &Check| names.iter().position(|n| *n == c.name);
     checks.sort_by_key(place);
-    if checks.len() != names.len() {
-        bail!("'{}' changed while it was read", spec.display());
-    }
     Ok(execute(checks, "single", None, &options)?.checks)
 }
 

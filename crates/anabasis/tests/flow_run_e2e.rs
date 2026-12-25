@@ -16,6 +16,9 @@ MODE = os.environ.get("MODE", "")
 
 def work(order):
     time.sleep(0.3)
+    if MODE == "dips":
+        orders[order] = {"status": "ASKED", "charges": 2}
+        time.sleep(0.7)
     if MODE != "stuck":
         orders[order] = {"status": "paid" if MODE == "strange" else "PAID", "charges": 2 if MODE == "twice" else 1}
 
@@ -315,6 +318,11 @@ fn an_until_waits_and_gives_up_at_its_deadline() {
     let dir = shop("twice", |f| f);
     let ran = run(dir.path(), &["shop.ts", "--name", "*there"]);
     ran.says(1, &["never 'charged twice'", "orders[a].charges = 2"]);
+
+    // It is right again by the time that the `until` comes true.
+    let dir = shop("dips", |f| f);
+    let ran = run(dir.path(), &["shop.ts", "--name", "*there"]);
+    ran.says(1, &["never 'charged twice'"]);
 }
 
 #[test]

@@ -1811,14 +1811,22 @@ impl Resolver {
             return refuse(
                 at,
                 match from {
-                    Origin::Table { .. } => {
-                        "say which row it is: `table('orders', \"id = '{id}'\")`"
-                    }
+                    Origin::Table { .. } => "say which row it is: `table('orders', 'id = {id}')`",
                     _ => {
                         "say where each row is: `GET('/orders/{id}')`, or \
                          `readFrom(orders, GET('/state'), '{field}.{id}')`"
                     }
                 },
+            );
+        }
+        let quoted = |sql: &str| sql.contains("'{id}'");
+        if let Origin::Table { condition, .. } = from
+            && (quoted(condition)
+                || matches!(fields, Places::Named(all) if all.iter().any(|(_, p)| quoted(p))))
+        {
+            return refuse(
+                at,
+                "leave the quotes out: `{id}` is a parameter, `id = {id}`",
             );
         }
         if let Places::Pattern(p) = fields

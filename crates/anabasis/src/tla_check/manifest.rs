@@ -340,6 +340,11 @@ impl Check {
                 return vec![Check { model, ..self }];
             }
         };
+        self.of_file(&file)
+    }
+
+    /// The checks of a flow file that was read.
+    pub(super) fn of_file(self, file: &Arc<flow::FlowFile>) -> Vec<Check> {
         (0..file.checks())
             .map(|c| Check {
                 name: match file.check_name(c) {

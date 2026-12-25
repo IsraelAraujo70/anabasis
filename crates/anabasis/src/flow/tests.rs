@@ -322,6 +322,10 @@ fn the_top_of_the_file_is_checked() {
         ("readFrom(more, GET('/s'))", "is read somewhere"),
         ("readFrom(rows, GET('/s'))", "say where each row is"),
         ("readFrom(rows, table('r', 'true'))", "say which row it is"),
+        (
+            "readFrom(rows, table('r', \"id = '{id}'\"))",
+            "leave the quotes out",
+        ),
         ("readFrom(w, GET('/s'), 'data')", "say where the field goes"),
         (
             "readFrom(w, GET('/s')); readFrom(w, GET('/t'))",

@@ -11,7 +11,7 @@ use crate::cause::Cause;
 use crate::flow::look::{Ask, Asks, Came, Look, Seen, Verdict};
 use crate::spec::{HttpMethod, HttpRequest, LookStep};
 
-use super::data::query_sql_json;
+use super::data::query_sql_json_with;
 use super::http::{prepare_failure_outcome, prepare_http_request, send_http};
 use super::pace::paced;
 use super::{ExecCtx, StepOutcome};
@@ -41,16 +41,21 @@ pub(super) fn step_look(
             Err(_) => None,
         };
         let over = started.elapsed() >= within;
+        // What must never happen was seen, though it may be gone by the next look.
+        let broken = found.as_ref().ok().and_then(|seen| look.broken(seen));
         match found {
+            Ok(seen) if broken.is_some() => {
+                break (
+                    StepOutcome::Mismatch(broken.unwrap_or_default()),
+                    Some(seen),
+                );
+            }
             Ok(seen) if here == Some(Verdict::Broken) && over => {
-                let detail = match look.broken(&seen) {
-                    Some(rule) => rule,
-                    None => format!(
-                        "it did not come true in {} s: {}",
-                        within.as_secs(),
-                        look.shown(&seen, seen.claim.as_ref())
-                    ),
-                };
+                let detail = format!(
+                    "it did not come true in {} s: {}",
+                    within.as_secs(),
+                    look.shown(&seen, seen.claim.as_ref())
+                );
                 break (StepOutcome::Mismatch(detail), Some(seen));
             }
             Ok(seen) if here != Some(Verdict::Broken) => {
@@ -79,7 +84,8 @@ fn shown(ask: &Ask) -> String {
             Some(who) => format!("GET {path} as {who}"),
             None => format!("GET {path}"),
         },
-        Ask::Tables(query) => query.clone(),
+        Ask::Tables { query, ids } if ids.is_empty() => query.clone(),
+        Ask::Tables { query, ids } => format!("{query}\n-- with {ids:?}"),
     }
 }
 
@@ -104,7 +110,7 @@ fn see(ctx: &mut ExecCtx<'_>, look: &Look, asks: &[Ask]) -> std::result::Result<
         Ok(look.see(&picture))
     };
     let seen = once()?;
-    if !matches!(look.asks, Asks::Until { .. }) && look.is_torn(&seen) {
+    if look.is_torn(&seen) {
         sleep(AGAIN_AFTER);
         return once();
     }
@@ -113,15 +119,17 @@ fn see(ctx: &mut ExecCtx<'_>, look: &Look, asks: &[Ask]) -> std::result::Result<
 
 fn fetch(ctx: &mut ExecCtx<'_>, look: &Look, ask: &Ask) -> std::result::Result<Came, StepOutcome> {
     match ask {
-        Ask::Tables(query) => query_sql_json(ctx.target.database_url.as_deref(), query)
-            .map(Came::Body)
-            .map_err(|e| {
-                let detail = format!("reading the tables: {e:#}");
-                match Cause::of_error(&e) {
-                    Cause::Spec => StepOutcome::SpecError(detail),
-                    _ => StepOutcome::Error(detail),
-                }
-            }),
+        Ask::Tables { query, ids } => {
+            query_sql_json_with(ctx.target.database_url.as_deref(), query, ids)
+                .map(Came::Body)
+                .map_err(|e| {
+                    let detail = format!("reading the tables: {e:#}");
+                    match Cause::of_error(&e) {
+                        Cause::Spec => StepOutcome::SpecError(detail),
+                        _ => StepOutcome::Error(detail),
+                    }
+                })
+        }
         Ask::Route {
             path,
             persona,

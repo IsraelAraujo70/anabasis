@@ -66,8 +66,9 @@ pub enum Ask {
         persona: Option<String>,
         headers: Vec<(String, String)>,
     },
-    /// One statement, so that all of it is of the same moment.
-    Tables(String),
+    /// One statement, so that all of it is of the same moment, and the ids that it takes as
+    /// `$1`, `$2`...
+    Tables { query: String, ids: Vec<String> },
 }
 
 /// What came back.
@@ -174,6 +175,19 @@ fn id_in(text: &str, id: Option<&str>) -> String {
     id.map_or_else(|| text.to_string(), |id| text.replace("{id}", id))
 }
 
+/// `{id}` in SQL is a parameter, so what is in an id never changes the statement.
+fn bound(sql: &str, id: Option<&str>, ids: &mut Vec<String>) -> String {
+    let Some(id) = id else { return sql.to_string() };
+    let mut parts = sql.split("{id}");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        // One for each place: Postgres gives each parameter one type.
+        ids.push(id.to_string());
+        out.push_str(&format!("${}{part}", ids.len()));
+    }
+    out
+}
+
 fn quoted(name: &str) -> String {
     let plain = |part: &str| {
         !part.is_empty()
@@ -215,7 +229,16 @@ impl Look {
         }
     }
 
-    /// Where a field is read, the place that names it first.
+    /// Whether the value of a field is not to be shown.
+    fn is_secret(&self, (e, _, f): Cell) -> bool {
+        let place = self.place(e, f);
+        let place = place.as_ref().and_then(|(_, _, p)| p.rsplit('.').next());
+        is_secret_field(&self.program().entities[e].fields[f].name)
+            || place.is_some_and(is_secret_field)
+    }
+
+    /// Where a field is read: the place that names it, or else the one for all the fields. A
+    /// route that only names others is the last, and only when it cannot be of another row.
     fn place(&self, e: EntityId, f: usize) -> Option<(usize, &Reading, String)> {
         let of = || (self.program().readings.iter().enumerate()).filter(|(_, r)| r.of == Some(e));
         let named = of().find_map(|(i, r)| match &r.fields {
@@ -226,15 +249,23 @@ impl Look {
             _ => None,
         });
         let field = &self.program().entities[e].fields[f].name;
-        named.or_else(|| {
-            of().find_map(|(i, r)| match (&r.fields, &r.from) {
-                (Places::Same, _) | (Places::Named(_), Origin::Route { .. }) => {
-                    Some((i, r, field.clone()))
-                }
-                (Places::Pattern(p), _) => Some((i, r, p.replace("{field}", field))),
-                _ => None,
+        named
+            .or_else(|| {
+                of().find_map(|(i, r)| match &r.fields {
+                    Places::Same => Some((i, r, field.clone())),
+                    Places::Pattern(p) => Some((i, r, p.replace("{field}", field))),
+                    Places::Named(_) => None,
+                })
             })
-        })
+            .or_else(|| {
+                let one = self.program().entities[e].rows.is_none();
+                of().find_map(|(i, r)| match &r.from {
+                    Origin::Route { path, .. } if one || path.contains("{id}") => {
+                        Some((i, r, field.clone()))
+                    }
+                    _ => None,
+                })
+            })
     }
 
     fn is_named(&self, e: EntityId, f: usize) -> bool {
@@ -250,7 +281,7 @@ impl Look {
             path: id_in(path, id),
             persona: who.persona.clone(),
             headers: (who.headers.iter())
-                .map(|(name, value)| (name.clone(), text_of(value, id)))
+                .map(|(name, value)| (name.to_ascii_lowercase(), text_of(value, id)))
                 .collect(),
         }
     }
@@ -263,7 +294,7 @@ impl Look {
     /// Everything to ask for one picture of the service.
     pub fn asks(&self) -> Vec<Ask> {
         let mut routes = BTreeSet::new();
-        let mut tables = Vec::new();
+        let (mut tables, mut ids) = (Vec::new(), Vec::new());
         for (i, r) in self.program().readings.iter().enumerate() {
             let Some(e) = r.of else { continue };
             match &r.from {
@@ -273,10 +304,11 @@ impl Look {
                 }
                 Origin::Table { name, condition } => {
                     for (row, id) in self.rows(e) {
-                        let id = id.map(|id| id.replace('\'', "''"));
                         let columns = match &r.fields {
                             Places::Named(all) => (all.iter())
-                                .map(|(f, place)| format!("{} AS f{f}", quoted(place)))
+                                .map(|(f, place)| {
+                                    format!("{} AS f{f}", bound(&quoted(place), id, &mut ids))
+                                })
                                 .collect::<Vec<_>>()
                                 .join(", "),
                             _ => "*".into(),
@@ -284,7 +316,7 @@ impl Look {
                         tables.push(format!(
                             "(SELECT to_jsonb(r) FROM (SELECT {columns} FROM {} WHERE {}) r) AS {}",
                             quoted(name),
-                            id_in(condition, id.as_deref()),
+                            bound(condition, id, &mut ids),
                             Self::column(i, row)
                         ));
                     }
@@ -292,8 +324,10 @@ impl Look {
                 Origin::Fake(_) => {}
             }
         }
-        let tables = (!tables.is_empty())
-            .then(|| Ask::Tables(format!("SELECT\n  {}", tables.join(",\n  "))));
+        let tables = (!tables.is_empty()).then(|| Ask::Tables {
+            query: format!("SELECT\n  {}", tables.join(",\n  ")),
+            ids,
+        });
         routes.into_iter().chain(tables).collect()
     }
 
@@ -305,7 +339,7 @@ impl Look {
         };
         let nothing = Json::Null;
         let tables = came.iter().find_map(|(ask, came)| match (ask, came) {
-            (Ask::Tables(_), Came::Body(all)) => Some(all.get(0).unwrap_or(&nothing)),
+            (Ask::Tables { .. }, Came::Body(all)) => Some(all.get(0).unwrap_or(&nothing)),
             _ => None,
         });
         for (e, entity) in self.program().entities.iter().enumerate() {
@@ -329,7 +363,14 @@ impl Look {
                             let place = id_in(&place, id);
                             let from = format!("GET {} → {place}", id_in(path, id));
                             let value = match came.get(&Self::route(path, who, id)) {
-                                Some(Came::Body(body)) => crate::json_match::lookup(body, &place),
+                                Some(Came::Body(body)) => {
+                                    let value = crate::json_match::lookup(body, &place);
+                                    // The row is there, whatever it says of the field.
+                                    if value.is_some() || path.contains("{id}") {
+                                        found.insert(i);
+                                    }
+                                    value
+                                }
                                 _ => None,
                             };
                             (value, from)
@@ -360,6 +401,10 @@ impl Look {
                     match value.filter(|v| !v.is_null()) {
                         Some(raw) => {
                             let value = read(raw, &entity.fields[f].ty).map_err(|why| {
+                                let why = match self.is_secret(cell) {
+                                    true => "is not what the file has there".to_string(),
+                                    false => why,
+                                };
                                 Unreadable(format!("`{}` {why} ({from})", self.label(cell)))
                             })?;
                             found.insert(i);
@@ -380,9 +425,12 @@ impl Look {
                         out.values.insert(cell, (start, json, from, true));
                     } else if self.is_named(e, cell.2) {
                         let what = self.label(cell);
-                        return Err(Unreadable(format!("there is no `{what}` in {from}")));
+                        return Err(Unreadable(format!(
+                            "there is no `{what}` in {from}, or it is null"
+                        )));
                     } else {
-                        out.not_read.insert(cell, format!("it is not in {from}"));
+                        out.not_read
+                            .insert(cell, format!("it is not in {from}, or it is null"));
                     }
                 }
             }
@@ -479,7 +527,9 @@ impl Look {
             });
             places.collect::<BTreeSet<_>>().len() > 1
         };
-        (seen.rules.iter().chain(&seen.claim)).any(|s| s.verdict == Verdict::Broken && several(s))
+        // An `until` looks again by itself.
+        let claim = (seen.claim.iter()).filter(|_| !matches!(self.asks, Asks::Until { .. }));
+        (seen.rules.iter().chain(claim)).any(|s| s.verdict == Verdict::Broken && several(s))
     }
 
     pub fn see(&self, picture: &Picture) -> Seen {
@@ -508,7 +558,9 @@ impl Look {
                         }
                         _ => None,
                     };
-                    let secret = said.looked_at.iter().any(|w| is_secret_field(w));
+                    let secret = (eval.reads.borrow().iter())
+                        .chain(eval.unknown.borrow().iter())
+                        .any(|cell| self.is_secret(*cell));
                     if secret {
                         said.found = said.found.map(|_| REDACTED.into());
                         said.expected = said.expected.map(|_| REDACTED.into());
@@ -523,7 +575,7 @@ impl Look {
                 .map(|(cell, (_, raw, from, no_row))| {
                     let what = self.label(*cell);
                     Read {
-                        value: match is_secret_field(&what) {
+                        value: match self.is_secret(*cell) {
                             true => Json::from(REDACTED),
                             false => raw.clone(),
                         },
@@ -552,16 +604,20 @@ impl Look {
             let start = Eval::new(program, None).value(start, &HashMap::new())?;
             if *value != start {
                 let what = self.label(*cell);
+                let show = |v: &Val| match self.is_secret(*cell) {
+                    true => REDACTED.to_string(),
+                    false => v.shown(),
+                };
                 return Some(Said {
                     verdict: Verdict::Broken,
-                    expected: Some(start.shown()),
-                    found: Some(value.shown()),
+                    expected: Some(show(&start)),
+                    found: Some(show(value)),
                     why: Some(format!(
                         "before the first step `{what}` is {} in the service ({from}), and the \
                          file starts it as {}: make them the same, with `setup('...')` or in the \
                          file",
-                        value.shown(),
-                        start.shown()
+                        show(value),
+                        show(&start)
                     )),
                     looked_at: vec![what],
                 });
@@ -630,6 +686,24 @@ fn answered(design: Option<&BTreeSet<Vec<bool>>>, statuses: &[u16]) -> Result<()
                 counts.extend(design.iter().map(|d| d.iter().filter(|a| **a).count()));
                 let counts: Vec<_> = counts.iter().map(usize::to_string).collect();
                 let got: Vec<_> = statuses.iter().map(u16::to_string).collect();
+                let took = accepted.iter().filter(|a| **a).count();
+                if design
+                    .iter()
+                    .any(|d| d.iter().filter(|a| **a).count() == took)
+                {
+                    // As many as it may, and not the ones that it may.
+                    let ways = design.iter().map(|way| {
+                        let way: Vec<_> = way.iter().map(word).collect();
+                        way.join(" and ")
+                    });
+                    let ways = ways.collect::<Vec<_>>().join(", or ");
+                    return Err(format!(
+                        "of these {} calls, in this order, the design {ways}, and the service \
+                         answered {}",
+                        statuses.len(),
+                        got.join(", ")
+                    ));
+                }
                 format!(
                     "of these {} calls the design accepts {}, and the service answered {}",
                     statuses.len(),

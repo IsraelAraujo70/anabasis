@@ -1288,7 +1288,8 @@ fn validate(dir: &Path, config: &str, spec: &str, message: &str) {
 }
 
 /// `/charge` as a flow file, read from the tables.
-const CHARGE_TS: &str = "import { flow, never, one, POST, readFrom, refused, regression, service, setup, table, together } from 'anabasis'
+const CHARGE_TS: &str = "import { flow, many, never, one, POST, readFrom, refused, regression, service, setup, table, together } from 'anabasis'
+const accounts = many('Account', ['1', '2'], { balance: 0 })
 const order = one('Order', { status: ['open', 'paid'], charges: 0 })
 const charge = flow('charge', async () => {
   await POST('/charge')
@@ -1297,12 +1298,14 @@ const charge = flow('charge', async () => {
   order.charges += 1
 })
 never('charged twice', () => order.charges > 1)
+never('below zero', () => accounts.some((a) => a.balance < 0))
 regression('a double click charges once', async () => {
   await together(charge(), charge())
 })
 service('api')
 setup('seed.yaml')
 readFrom(order, table('orders', 'id = 1'))
+readFrom(accounts, table('accounts', 'id = {id}'))
 readFrom(order, table('charges', 'true'), { charges: 'count(*)' })
 ";
 
@@ -1367,4 +1370,18 @@ fn a_flow_file_leaves_to_chance_what_it_cannot_order() {
     assert_eq!(out.json["order"]["times"], 2, "{}", out.log);
     let why = out.json["order"]["why"].as_str().unwrap();
     assert!(why.contains("only 1 connection"), "{why}");
+}
+
+#[test]
+fn a_seed_that_fails_is_not_a_matter_of_order() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    project.write("charge.ts", CHARGE_TS);
+    let seed = "requires: { fixtures: [{ name: seed, sql: 'INSERT INTO nowhere VALUES (1)' }] }";
+    project.write("seed.yaml", seed);
+    let out = project.anabasis(&["run", "charge.ts"]);
+    out.expect(2, "a broken seed");
+    let scenario = &out.json["scenarios"][0];
+    assert_eq!(scenario["cause"], "spec", "{}", out.log);
+    assert_ne!(scenario["order"]["by"], "chance", "{}", out.log);
 }

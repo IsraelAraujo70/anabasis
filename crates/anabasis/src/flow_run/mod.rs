@@ -151,12 +151,12 @@ struct Design {
 fn ask_model(
     path: &Path,
     stem: &str,
-    file: &FlowFile,
+    file: &Arc<FlowFile>,
     chosen: &[usize],
 ) -> Result<BTreeMap<usize, Design>> {
     let names = chosen.iter().map(|i| file.scenario_name(*i));
     let names: Vec<String> = names.map(|name| format!("{stem}.{name}")).collect();
-    let checked = tla_check::run_flow_checks(path, &names)?;
+    let checked = tla_check::run_flow_checks(file, path, stem, &names)?;
     let mut all = BTreeMap::new();
     for (i, item) in chosen.iter().zip(checked) {
         let mut design = Design::default();
@@ -311,10 +311,8 @@ fn nothing_to_order(result: &RunResult) -> Option<String> {
     }
     match result.interleave.as_ref().and_then(|i| i.uncontrolled()) {
         Some((_, why)) => Some(why.to_string()),
-        // It did not get to the first look at the service.
-        None => {
-            (report::looks(&result.steps_file).ok()?.is_empty()).then(|| result.summary.clone())
-        }
+        // The environment did not start with the proxy, and nothing began.
+        None => (!report::began(&result.steps_file).ok()?).then(|| result.summary.clone()),
     }
 }
 

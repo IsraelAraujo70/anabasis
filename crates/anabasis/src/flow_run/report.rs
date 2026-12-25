@@ -227,11 +227,9 @@ fn lines(file: &Path) -> Result<Vec<Value>> {
         .with_context(|| format!("'{}' is not evidence", file.display()))
 }
 
-/// The looks that were made.
-pub(super) fn looks(file: &Path) -> Result<Vec<Value>> {
-    let mut all = lines(file)?;
-    all.retain(|l| l["type"] == "look");
-    Ok(all)
+/// Whether the environment was up, and the run began.
+pub(super) fn began(file: &Path) -> Result<bool> {
+    Ok(lines(file)?.iter().any(|l| l["type"] == "environment"))
 }
 
 fn relative(path: &Path, out: &Path) -> String {

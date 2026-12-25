@@ -132,7 +132,7 @@ impl Plan {
                 headers: headers.into_iter().collect(),
                 ..self.request(HttpMethod::Get, path)
             }),
-            Ask::Tables(_) => None,
+            Ask::Tables { .. } => None,
         });
         let gets = gets.enumerate().map(|(n, r)| http(format!("read {n}"), r));
         spec.steps.extend(gets);

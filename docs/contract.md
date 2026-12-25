@@ -2081,17 +2081,17 @@ service('wallet')                                // who answers, and others that
 setup('wallet.setup.yaml')                       // `requires` of a spec: rows, variables
 readFrom(wallet, GET('/state'))                  // each field under its own name
 readFrom(txs, GET('/state'), '{field}.{id}')     // a pattern for all the fields
-readFrom(order, table('orders', "id = '{id}'"), { paid: 'paid_at IS NOT NULL', status: 'status' })
+readFrom(order, table('orders', 'id = {id}'), { paid: 'paid_at IS NOT NULL', status: 'status' })
 ```
 
 | Place | How it is read |
 |---|---|
 | `GET(path, { as, headers })` | JSON of the first service. A place is a dotted path (`data.items.0.status`). A 404 of a path with `{id}` says that the row does not exist |
-| `table(name, condition)` | The Postgres of `database`. A place is a column or any SQL (`count(*)`, `upper(state)`). With places, only the fields that have one are read there. All the tables are read in one statement, so they are of the same moment. A `NULL` is refused: say what it means |
+| `table(name, condition)` | The Postgres of `database`. `{id}` is a parameter, without quotes. A place is a column or any SQL (`count(*)`, `upper(state)`). With places, only the fields that have one are read there. All the tables are read in one statement, so they are of the same moment. A `NULL` is refused: say what it means |
 | `fake(name)` | What the stand-in of a provider knows. Not read yet |
 
 A `one` or `many` may be in several places. A field with a place of its own goes there, and
-the others go to the `readFrom` without places. A row that does not exist counts as the file
+the others go to the `readFrom` without places. A field that is `null` in a JSON is not read. A row that does not exist counts as the file
 starts it, and is shown as such. Numbers are whole, a boolean is true or false, and a status
 has to be one of the words of the file: anything else stops the scenario (exit `2`), because a
 rule over it would say nothing.
@@ -2106,7 +2106,8 @@ rule over it would say nothing.
    or 3xx when it is accepted, 4xx for `refused()`. A 5xx always fails.
 4. After each step the service is read, and every `never` is held to it. When something seems
    wrong and it reads more than one place, which are not of the same moment, it is read once more.
-5. `until` reads again until it is true, for `--until-s` seconds (default 30). `expect` reads once.
+5. `until` reads again until it is true, for `--until-s` seconds (default 30), and stops at once when
+   a look finds a broken `never`. `expect` reads once.
 
 **Green needs proof.** `never`, `expect` and `until` are three-valued: what needs a field that
 nothing reads, or `quiet()` and `running(f)`, which nobody sees from outside, is `not_checked`, and
