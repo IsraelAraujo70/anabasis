@@ -179,6 +179,15 @@ mod tests {
                 "![t] = \"REFUNDED\"]",
                 "![t] = IF Told(t) THEN \"REFUNDED\" ELSE @]",
             ),
+            // A tuple around a variable is another value, and so a change.
+            (
+                "    /\\ UNCHANGED <<debits, sent>>",
+                "    /\\ UNCHANGED debits\n    /\\ sent' = <<sent>>",
+            ),
+            (
+                "    /\\ UNCHANGED <<debits, sent>>",
+                "    /\\ UNCHANGED debits\n    /\\ sent' = Told(t)",
+            ),
         ] {
             let edit = move |tla: String| {
                 assert!(tla.contains(from));
@@ -194,6 +203,7 @@ mod tests {
             "sent' = sent",
             "UNCHANGED sent",
             "UNCHANGED <<sent, <<>>>>",
+            "<<sent, available>>' = <<sent, available>>",
             "Quiet",
         ] {
             let edit = move |tla: String| {

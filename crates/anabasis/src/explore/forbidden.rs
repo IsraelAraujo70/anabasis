@@ -1,7 +1,7 @@
 //! Forbidden calls: requests for an action that the model does not allow in the current state.
 //! The API has to refuse them and change nothing.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -13,12 +13,13 @@ use everystate::intern::{Fail, Loc};
 use everystate::model::{Action, Model, expr_level};
 use everystate::value::Hasher;
 use serde_json::{Value, json};
+use serde_yaml::Value as Yaml;
 
 use crate::formal::{Relevance, Relevant};
 use crate::json_match;
 use crate::spec::{HttpRequest, Step};
 use crate::synthesize::{
-    ActionMap, How, TraceTransition, expand_transition_steps, hash_state, saved_vars,
+    ActionMap, How, MappedAction, TraceTransition, expand_transition_steps, hash_state, saved_vars,
     state_to_json_map, transition_from_action,
 };
 
@@ -35,6 +36,17 @@ const MAX_GUARD_CHARS: usize = 120;
 
 /// Most states looked at to know where the service may be after its internal actions.
 const MAX_INTERNAL_STATES: usize = 256;
+
+/// The same, before a service is accused of accepting a call that could not be judged so
+/// ([`ForbiddenCalls::thoroughly`]).
+const MAX_THOROUGH_STATES: usize = 20_000;
+
+/// An action whose request may be the one of a call.
+struct Other {
+    act_idx: usize,
+    /// The variables its request takes values from, if it does.
+    state_vars: Option<Vec<bool>>,
+}
 
 /// How many times each call was tried, so that the walks spread over states and actions.
 #[derive(Default)]
@@ -91,7 +103,10 @@ pub(super) struct ForbiddenCalls<'a> {
     ck: &'a Checker<'a>,
     spec_path: PathBuf,
     map: ActionMap,
+    /// The actions of `map` that ask the service, with only what makes their requests.
+    requests: BTreeMap<String, MappedAction>,
     relevance: OnceCell<Relevance>,
+    thorough: Cell<bool>,
     /// What `may_allow` said, by state, call and request.
     judged: RefCell<HashMap<(u64, String, String), MayAllow>>,
 }
@@ -107,10 +122,20 @@ impl<'a> ForbiddenCalls<'a> {
             model,
             ck,
             spec_path: spec_path.to_path_buf(),
+            requests: requests_of(&map),
             map,
             relevance: OnceCell::new(),
+            thorough: Cell::new(false),
             judged: RefCell::default(),
         }
+    }
+
+    /// Does `work` looking at many more states before it gives up on a call.
+    pub(super) fn thoroughly<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.thorough.set(true);
+        let done = work();
+        self.thorough.set(false);
+        done
     }
 
     /// Sometimes picks a call to try at `at`, the least tried ones first. The ones it had to pass
@@ -194,7 +219,7 @@ impl<'a> ForbiddenCalls<'a> {
             return Ok(Judged::NotSent);
         };
         let label = call_label(&self.model.actions[act_idx]);
-        let others = self.others_with(at, &label, &request);
+        let others = self.others_with(at, &label, &request)?;
         Ok(
             match self.may_allow(at.state, state_hash, &label, &request, &others)? {
                 MayAllow::Yes => Judged::NotSent,
@@ -207,29 +232,85 @@ impl<'a> ForbiddenCalls<'a> {
         )
     }
 
-    /// The other actions that ask the service, and whose request may be `request` in some state,
-    /// each with whether its request depends on the state.
+    /// The other actions that ask the service, and whose request may be `request` in some state.
     fn others_with(
         &self,
         at: &Position<'_>,
         label: &str,
         request: &HttpRequest,
-    ) -> Vec<(usize, bool)> {
-        let actions = self.model.actions.iter().enumerate();
-        actions
-            .filter(|(_, other)| !self.is_internal(other) && call_label(other) != label)
-            .filter_map(|(i, other)| {
-                let tpl = self.map.actions.get(other.part_name())?;
-                let text = serde_json::to_string(&tpl.steps).unwrap_or_default();
-                // `{{state.x}}` and `{{prev_state.x}}`
-                let by_state = text.contains("state");
-                let same = || {
-                    let steps = self.render(at.json, other, at.json).unwrap_or_default();
-                    steps.iter().filter_map(http_request).any(|r| r == *request)
-                };
-                (by_state || same()).then_some((i, by_state))
-            })
-            .collect()
+    ) -> Result<Vec<Other>> {
+        let request = serde_json::to_value(request)?;
+        let mut others = Vec::new();
+        for (act_idx, action) in self.model.actions.iter().enumerate() {
+            if self.is_internal(action) || call_label(action) == label {
+                continue;
+            }
+            let Some(tpl) = self.requests.get(action.part_name()) else {
+                continue;
+            };
+            let may_be = |step: &&Yaml| {
+                ["method", "service", "provider", "path"].iter().all(|key| {
+                    let text = step.get(*key).and_then(Yaml::as_str);
+                    text.is_none_or(|t| t.contains("{{") || Some(t) == request[*key].as_str())
+                })
+            };
+            let steps: Vec<&Yaml> = tpl.steps.iter().filter(may_be).collect();
+            if steps.is_empty() {
+                continue;
+            }
+            let state_vars = self.state_vars(&serde_json::to_string(&steps)?);
+            if state_vars.is_none() && !self.asks(action, at.json, at.json, &request) {
+                continue;
+            }
+            others.push(Other {
+                act_idx,
+                state_vars,
+            });
+        }
+        Ok(others)
+    }
+
+    /// The variables that `{{state.x}}` and `{{prev_state.x}}` name in `text`: all of them when a
+    /// name is not one of the model. `None` when the text has no such placeholder.
+    fn state_vars(&self, text: &str) -> Option<Vec<bool>> {
+        let mut vars = vec![false; self.model.vars.len()];
+        let mut any = false;
+        for (at, _) in text.match_indices("state.") {
+            let before = text[..at].trim_end_matches("prev_").trim_end();
+            if !before.ends_with("{{") {
+                continue;
+            }
+            any = true;
+            let rest = &text[at + "state.".len()..];
+            let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
+            let name = &rest[..end.unwrap_or(rest.len())];
+            let mut known = self.model.vars.iter();
+            match known.position(|v| v.name.to_string() == name) {
+                Some(var) => vars[var] = true,
+                None => vars.fill(true),
+            }
+        }
+        any.then_some(vars)
+    }
+
+    /// Whether a request of `action`, from the state `from` to `next`, is `request`. Also when it
+    /// cannot be told.
+    fn asks(
+        &self,
+        action: &Action,
+        from: &BTreeMap<String, Value>,
+        next: &BTreeMap<String, Value>,
+        request: &Value,
+    ) -> bool {
+        let Some(tpl) = self.requests.get(action.part_name()) else {
+            return false;
+        };
+        let transition = transition_from_action(action, from.clone(), next.clone());
+        let Ok(steps) = expand_transition_steps(0, &transition, tpl) else {
+            return true;
+        };
+        let mut requests = steps.iter().filter_map(http_request);
+        requests.any(|r| serde_json::to_value(r).is_ok_and(|r| r == *request))
     }
 
     /// Whether the call `label`, or `request` as one of `others`, may be enabled at `state` or after
@@ -241,20 +322,27 @@ impl<'a> ForbiddenCalls<'a> {
         state_hash: u64,
         label: &str,
         request: &HttpRequest,
-        others: &[(usize, bool)],
+        others: &[Other],
     ) -> Result<MayAllow> {
         let key = (
             state_hash,
             label.to_string(),
             serde_json::to_string(request)?,
         );
-        if let Some(known) = self.judged.borrow().get(&key) {
-            return Ok(*known);
+        match self.judged.borrow().get(&key) {
+            Some(MayAllow::Unknown) if self.thorough.get() => {}
+            Some(known) => return Ok(*known),
+            None => {}
         }
-        let by_state = others.iter().any(|(_, by_state)| *by_state);
+        let request = serde_json::to_value(request)?;
+        let mut vars = vec![false; self.model.vars.len()];
+        for named in others.iter().filter_map(|o| o.state_vars.as_ref()) {
+            vars.iter_mut().zip(named).for_each(|(v, n)| *v |= n);
+        }
+        let by_state = vars.contains(&true);
         let asked = self
             .with_label(label)
-            .chain(others.iter().map(|(i, _)| *i))
+            .chain(others.iter().map(|o| o.act_idx))
             .collect::<Vec<_>>();
         let allows = |reached: &Reached| {
             let json = by_state.then(|| state_to_json_map(self.model, &reached.state));
@@ -263,20 +351,19 @@ impl<'a> ForbiddenCalls<'a> {
                 if call_label(action) == label {
                     return true;
                 }
-                match (others.iter().find(|(other, _)| other == i), &json) {
-                    (None, _) => false,
-                    (Some((_, false)), _) | (_, None) => true,
-                    (Some(_), Some(json)) => {
-                        let after = state_to_json_map(self.model, succ);
-                        [&after, json].into_iter().any(|next| {
-                            let steps = self.render(json, action, next).unwrap_or_default();
-                            steps.iter().filter_map(http_request).any(|r| r == *request)
-                        })
-                    }
-                }
+                let Some(other) = others.iter().find(|o| o.act_idx == *i) else {
+                    return false;
+                };
+                let (Some(_), Some(json)) = (&other.state_vars, &json) else {
+                    return true;
+                };
+                let after = state_to_json_map(self.model, succ);
+                [&after, json]
+                    .into_iter()
+                    .any(|next| self.asks(action, json, next, &request))
             })
         };
-        let found = self.search(state, &asked, by_state, allows)?;
+        let found = self.search(state, &asked, vars, allows)?;
         self.judged.borrow_mut().insert(key, found);
         Ok(found)
     }
@@ -287,12 +374,13 @@ impl<'a> ForbiddenCalls<'a> {
     }
 
     /// Whether `found` holds at `state` or where internal actions lead from it. Two states that only
-    /// differ in what does not matter to the actions `asked` are one. With `whole`, all matters.
+    /// differ in what does not matter to the actions `asked` or `vars`
+    /// are one.
     fn search(
         &self,
         state: &StateRef,
         asked: &[usize],
-        whole: bool,
+        vars: Vec<bool>,
         found: impl Fn(&Reached) -> bool,
     ) -> Result<MayAllow> {
         let internal: Vec<bool> = self
@@ -302,10 +390,14 @@ impl<'a> ForbiddenCalls<'a> {
             .map(|a| self.is_internal(a))
             .collect();
         let relevance = self.relevance.get_or_init(|| Relevance::of(self.model));
-        let vars = vec![whole; self.model.vars.len()];
         let relevant = relevance.to(asked.iter().copied(), vars, &internal);
         let mut found_at = false;
-        let complete = self.reach(state, &relevant, |reached| {
+        let most = if self.thorough.get() {
+            MAX_THOROUGH_STATES
+        } else {
+            MAX_INTERNAL_STATES
+        };
+        let complete = self.reach(state, &relevant, most, |reached| {
             found_at = found(reached);
             found_at
         })?;
@@ -417,11 +509,12 @@ impl<'a> ForbiddenCalls<'a> {
                 {
                     continue;
                 }
+                let none = vec![false; self.model.vars.len()];
                 let without = |r: &Reached| {
                     let mut calls = r.successors.iter();
                     !calls.any(|(_, i)| call_label(&self.model.actions[*i]) == *label)
                 };
-                if self.search(state, &asked, false, without)? == MayAllow::Yes {
+                if self.search(state, &asked, none, without)? == MayAllow::Yes {
                     always.remove(label);
                 }
             }
@@ -466,7 +559,7 @@ impl<'a> ForbiddenCalls<'a> {
             actions: actions.map(|a| self.is_internal(a)).collect(),
         };
         let mut reached = Vec::new();
-        let complete = self.reach(state, &all, |one| {
+        let complete = self.reach(state, &all, MAX_INTERNAL_STATES, |one| {
             reached.push(Reached {
                 state: one.state.clone(),
                 successors: one.successors.clone(),
@@ -481,11 +574,12 @@ impl<'a> ForbiddenCalls<'a> {
     }
 
     /// Hands `stop` each state from `state` on through the actions of `relevant`, one for each value
-    /// of its variables, until it says so. False when there were more than `MAX_INTERNAL_STATES`.
+    /// of its variables, until it says so. False when there were more than `most`.
     fn reach(
         &self,
         state: &StateRef,
         relevant: &Relevant,
+        most: usize,
         mut stop: impl FnMut(&Reached) -> bool,
     ) -> Result<bool> {
         let fail = |e: Box<Fail>| self.fail(e);
@@ -500,7 +594,7 @@ impl<'a> ForbiddenCalls<'a> {
         let mut queue = VecDeque::from([state.clone()]);
         let mut looked_at = 0;
         while let Some(state) = queue.pop_front() {
-            if looked_at == MAX_INTERNAL_STATES {
+            if looked_at == most {
                 return Ok(false);
             }
             looked_at += 1;
@@ -664,6 +758,30 @@ impl<'a> ForbiddenCalls<'a> {
         }
         (!out.is_empty() && out.chars().count() <= MAX_GUARD_CHARS).then_some(out)
     }
+}
+
+fn requests_of(map: &ActionMap) -> BTreeMap<String, MappedAction> {
+    let is_answer = |key: &Yaml| {
+        let key = key.as_str().unwrap_or_default();
+        ["expect", "observe", "save", "name", "role"].contains(&key)
+    };
+    let mut requests = map.actions.clone();
+    for step in requests.values_mut().flat_map(|a| &mut a.steps) {
+        if let Yaml::Mapping(step) = step {
+            step.retain(|key, _| !is_answer(key));
+            if step.get("type").and_then(Yaml::as_str) == Some("http") {
+                let any = Yaml::Mapping([("status".into(), 200.into())].into_iter().collect());
+                step.insert("expect".into(), any);
+                step.insert("name".into(), "request".into());
+            }
+        }
+    }
+    for action in requests.values_mut() {
+        let http = |s: &Yaml| s.get("type").and_then(Yaml::as_str) == Some("http");
+        action.steps.retain(http);
+        action.observed = 0;
+    }
+    requests
 }
 
 enum Judged {

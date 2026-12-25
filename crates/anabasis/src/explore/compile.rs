@@ -282,10 +282,13 @@ fn forbidden_step(
             body: Vec::new(),
         },
         save: BTreeMap::new(),
-        observe: observe.map(|obs| ObserveSpec {
-            burst: vec![Some(burst)],
-            ..obs
-        }),
+        // The checker has to see a call that only it can judge, also when no value can be read.
+        observe: observe
+            .or_else(|| (!proven).then(ObserveSpec::default))
+            .map(|obs| ObserveSpec {
+                burst: vec![Some(burst)],
+                ..obs
+            }),
         ..http
     }
 }

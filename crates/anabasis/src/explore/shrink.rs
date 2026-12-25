@@ -133,11 +133,11 @@ pub(super) fn shrink_failing_trace(
         if *remaining == 0 || plan.is_empty() || !tested_plans.insert(plan.clone()) {
             return Ok(None);
         }
-        let Some(regrounded) = driver.reground_trace(init_index, plan)? else {
+        let Some(regrounded) = driver.reground_thoroughly(init_index, plan)? else {
             // Invalid in the TLA+ model: skip without consuming shrink budget!
             return Ok(None);
         };
-        if regrounded.events.is_empty() {
+        if regrounded.events.is_empty() || regrounded.ends_unproven() {
             return Ok(None);
         }
         trial_seq += 1;
@@ -191,7 +191,8 @@ pub(super) fn shrink_failing_trace(
                 best_trace = t;
                 best_result = r;
                 best_kind = k;
-                hi = mid;
+                // (what was regrounded may have lost its silent tail)
+                hi = mid.min(best_trace.events.len());
             } else {
                 lo = mid + 1;
             }

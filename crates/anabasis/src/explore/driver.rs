@@ -205,6 +205,12 @@ impl CandidateTrace {
         self.events.iter().map(CandidateEvent::plan).collect()
     }
 
+    /// The last event is a call that the model may allow, as far as could be told.
+    pub(super) fn ends_unproven(&self) -> bool {
+        let last = self.events.last();
+        matches!(last, Some(CandidateEvent::Forbidden { proven: false, .. }))
+    }
+
     pub(super) fn forbidden_calls(&self) -> usize {
         let is_forbidden = |ev: &&CandidateEvent| matches!(ev, CandidateEvent::Forbidden { .. });
         self.events.iter().filter(is_forbidden).count()
@@ -233,6 +239,7 @@ enum ModelCmd {
     RegroundTrace {
         init_index: usize,
         plan: Vec<EventPlan>,
+        thorough: bool,
         reply: mpsc::Sender<Result<Option<CandidateTrace>>>,
     },
 }
@@ -341,6 +348,24 @@ impl ModelDriver {
         init_index: usize,
         plan: Vec<EventPlan>,
     ) -> Result<Option<CandidateTrace>> {
+        self.reground(init_index, plan, false)
+    }
+
+    /// The same, looking at many more states to tell whether the model forbids the last call.
+    pub(super) fn reground_thoroughly(
+        &self,
+        init_index: usize,
+        plan: Vec<EventPlan>,
+    ) -> Result<Option<CandidateTrace>> {
+        self.reground(init_index, plan, true)
+    }
+
+    fn reground(
+        &self,
+        init_index: usize,
+        plan: Vec<EventPlan>,
+        thorough: bool,
+    ) -> Result<Option<CandidateTrace>> {
         let tx = self
             .cmd_tx
             .as_ref()
@@ -349,6 +374,7 @@ impl ModelDriver {
         tx.send(ModelCmd::RegroundTrace {
             init_index,
             plan,
+            thorough,
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("everystate model worker channel closed"))?;
@@ -507,20 +533,28 @@ fn run_model_worker(
             ModelCmd::RegroundTrace {
                 init_index,
                 plan,
+                thorough,
                 reply,
             } => {
-                let res = reground_plan(
-                    model,
-                    &ck,
-                    &loaded.spec_path,
-                    loaded.cfg_path.as_deref(),
-                    &init_states,
-                    respect_constraints,
-                    &action_map,
-                    &forbidden,
-                    init_index,
-                    &plan,
-                );
+                let work = || {
+                    reground_plan(
+                        model,
+                        &ck,
+                        &loaded.spec_path,
+                        loaded.cfg_path.as_deref(),
+                        &init_states,
+                        respect_constraints,
+                        &action_map,
+                        &forbidden,
+                        init_index,
+                        &plan,
+                    )
+                };
+                let res = if thorough {
+                    forbidden.thoroughly(work)
+                } else {
+                    work()
+                };
                 let _ = reply.send(res);
             }
         }

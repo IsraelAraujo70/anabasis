@@ -36,7 +36,7 @@ use crate::lifecycle::{
     RunOnceOptions, SlotContext, SlotReservation, WarmEnvironment, Workbench, attach_run_replay,
 };
 use crate::runner::{Outcome, RunResult};
-use crate::spec::ReproductionSpec;
+use crate::spec::{MAX_FORMAL_HIDDEN, ReproductionSpec};
 use crate::synthesize::{
     ActionMap, build_probe_formal_spec, display_path, refuse, render_and_validate_spec, slugify,
     step_problems,
@@ -587,6 +587,27 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                 let Some(initial_kind) = FailureKind::classify(&result) else {
                     continue;
                 };
+                // The checker only counts so many unobserved steps, and the service may have taken
+                // more: it is a bug only if the model forbids the call however many there were.
+                if trace.ends_unproven()
+                    && initial_kind != FailureKind::ConcreteProof
+                    && let Some((call, _)) = describe_forbidden_call(&trace, &result)
+                {
+                    let plan = trace.event_plans();
+                    match driver.reground_thoroughly(trace.init_index, plan)? {
+                        Some(proven) if !proven.ends_unproven() => trace = proven,
+                        _ => {
+                            let why = format!(
+                                "{call} was accepted where no {MAX_FORMAL_HIDDEN} unobserved steps \
+                                 allow it, and with more of them the model may: this could not be \
+                                 told"
+                            );
+                            let run_dir = Some(result.evidence_dir.as_path());
+                            unanswered::count(&mut unanswered, Cause::Limit, why, run_dir);
+                            continue;
+                        }
+                    }
+                }
                 let original_steps = compiled.spec.steps.len();
                 let next_bug_idx = shrunk_repros.len() + 1;
 

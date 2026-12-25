@@ -1263,6 +1263,91 @@ fn explore_asks_for_what_the_model_forbids_whatever_the_internal_actions_do() {
     }
 }
 
+/// What a call expects of the state after it is no part of its request, and does not keep the other
+/// calls from being made.
+#[test]
+fn explore_makes_forbidden_calls_next_to_one_that_checks_its_answer_against_the_state() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus");
+    let plain = "tx: \"{{param.0}}\" }, expect: 200 }";
+    let checked = "tx: \"{{param.0}}\" }, expect: { status: 200, body: [{ path: available, equals: \"{{state.available}}\" }] } }";
+    let map = std::fs::read_to_string(fixtures.join("outbox.map.yaml")).unwrap();
+    let map = map.replacen(plain, checked, 1);
+    assert!(map.contains("state.available}}"), "{map}");
+    let server = WalletServer::start(WalletMode::RefundWithoutApproval);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), server.port);
+    let map_path = tmp.path().join("map.yaml");
+    std::fs::write(&map_path, map).unwrap();
+    let (code, _, json, stderr) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--workdir",
+        tmp.path().to_str().unwrap(),
+        "explore",
+        "--spec",
+        fixtures.join("WalletOutbox.tla").to_str().unwrap(),
+        "--map",
+        map_path.to_str().unwrap(),
+        "--iterations",
+        "12",
+        "--seed",
+        "7",
+    ]);
+    assert_eq!(code, 1, "{json}\n{stderr}");
+}
+
+/// The model allows the call only after 260 steps that nobody sees, more than the checker may
+/// assume. A service that took them is right, and is not accused.
+#[test]
+fn explore_does_not_accuse_a_service_that_may_have_gone_further_than_was_looked_at() {
+    let server = WalletServer::start(WalletMode::Clean);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), server.port);
+    let tla = tmp.path().join("Ticking.tla");
+    let model = r#"---- MODULE Ticking ----
+EXTENDS Integers
+VARIABLES c, status
+Init == c = 0 /\ status = "NONE"
+Tick == c < 270 /\ c' = c + 1 /\ UNCHANGED status
+Open == c >= 260 /\ status = "NONE" /\ status' = "PROCESSING" /\ UNCHANGED c
+Spec == Init /\ [][Tick \/ Open]_<<c, status>>
+====
+"#;
+    std::fs::write(&tla, model).unwrap();
+    std::fs::write(tla.with_extension("cfg"), "SPECIFICATION Spec\n").unwrap();
+    let map = r#"requires: { services: [wallet] }
+formal:
+  probes: { wallet_state: { type: http, service: wallet, method: GET, path: /state } }
+  observe_defaults:
+    probes: [wallet_state]
+    state: { status: { from: probe.wallet_state.status.t1 } }
+  initial: {}
+calls:
+  Open: { POST: wallet/tx/open, body: { tx: t1 }, expect: 200 }
+internal: [Tick]
+"#;
+    let map_path = tmp.path().join("map.yaml");
+    std::fs::write(&map_path, map).unwrap();
+    let (code, _, json, stderr) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--workdir",
+        tmp.path().to_str().unwrap(),
+        "explore",
+        "--spec",
+        tla.to_str().unwrap(),
+        "--map",
+        map_path.to_str().unwrap(),
+        "--iterations",
+        "6",
+        "--seed",
+        "7",
+    ]);
+    assert_eq!(code, 2, "{json}\n{stderr}");
+    assert_eq!(json["bugs_found"], 0);
+    assert_eq!(json["unanswered"][0]["cause"], "limit", "{json}");
+}
+
 /// Here a refund does depend on the deliveries, which the service may have made by the time it
 /// arrives. The call is made as the last one of a walk, for the checker to judge, and what is passed
 /// over is said.

@@ -696,6 +696,8 @@ pub fn footprint(ev: &Evaluator, a: &crate::model::Action, nvars: usize) -> Opti
 }
 
 impl Reads<'_> {
+    /// (`variables`) where a tuple begins and ends
+    const TUPLE: [usize; 2] = [usize::MAX - 1, usize::MAX];
     /// `expr` for an action: what its conjuncts leave unchanged goes to `still` and is not read.
     fn step(&mut self, n: N, ctx: &C, still: &mut [bool], depth: u32) -> bool {
         let mut same = vec![];
@@ -712,14 +714,15 @@ impl Reads<'_> {
                 ok
             }
             E::Op(K::Unchanged, a) if self.variables(&a[0], ctx, &mut same, 0) => {
-                same.into_iter().for_each(|i| still[i] = true);
+                same.into_iter().filter(|i| !Self::TUPLE.contains(i)).for_each(|i| still[i] = true);
                 true
             }
             E::Op(K::Eq, a) => {
                 let mut left = vec![];
                 if let E::Op(K::Prime, v) = &a[0].e {
-                    if self.variables(&v[0], ctx, &mut left, 0) && self.variables(&a[1], ctx, &mut same, 0) && left.len() == 1 && left == same {
-                        still[left[0]] = true;
+                    // (tuple for tuple: `x' = <<x>>` changes `x`)
+                    if self.variables(&v[0], ctx, &mut left, 0) && self.variables(&a[1], ctx, &mut same, 0) && left == same {
+                        same.into_iter().filter(|i| !Self::TUPLE.contains(i)).for_each(|i| still[i] = true);
                         return true;
                     }
                 }
@@ -736,10 +739,16 @@ impl Reads<'_> {
             _ => self.expr(n, false, ctx),
         }
     }
-    /// The variables `n` is made of, when it is one, or a tuple of them, also behind a name.
+    /// The variables `n` is made of, when it is one, or a tuple of them, also behind a name. A tuple
+    /// is between two marks (`TUPLE`).
     fn variables(&self, n: N, ctx: &C, out: &mut Vec<usize>, depth: u32) -> bool {
         match &n.e {
-            E::Op(K::Tuple, parts) => parts.iter().all(|p| self.variables(p, ctx, out, depth)),
+            E::Op(K::Tuple, parts) => {
+                out.push(Self::TUPLE[0]);
+                let ok = parts.iter().all(|p| self.variables(p, ctx, out, depth));
+                out.push(Self::TUPLE[1]);
+                ok
+            }
             E::App { name, args, r, .. } if args.is_empty() && depth < 16 => match r.get() {
                 // (inside an instance a name may stand for something else)
                 Res::Decl(d) if d.is_var && self.ev.env_lookup(&base_of(ctx), *name).is_none() => match usize::try_from(d.idx.get()) {
