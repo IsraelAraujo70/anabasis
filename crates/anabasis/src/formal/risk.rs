@@ -1,11 +1,12 @@
 //! Which uncovered TLA+ actions matter most, told from the model alone.
 //!
-//! An action is as risky as the invariants that watch what it changes: the more of them read a
-//! variable the action changes, the more the model can say about what the action does wrong, and the
-//! less is known about it while no run observed it. Nothing here is kept by hand: the variables an
-//! action changes are seen while the witness search walks the model, and the variables an invariant
-//! reads come from the text of the invariant. An invariant that reads every variable of the model
-//! (a type check, say) says nothing about one action in particular, and is left out of the count.
+//! An action is as risky as the invariants that watch what it changes. Each invariant counts for
+//! what it can tell apart: its weight is the share of the model's actions that do not change
+//! anything it reads, so an invariant that nearly every action touches (a type check, say) weighs
+//! almost nothing, and one that only a few actions touch weighs almost one. The risk of an action is
+//! the sum of the weights of the invariants that read a variable it changes. Nothing is kept by
+//! hand: the variables an action changes are seen while the witness search walks the model, and
+//! the variables an invariant reads come from the text of the invariant.
 //!
 //! The ranking only orders and explains. It never changes what is covered.
 
@@ -48,10 +49,14 @@ impl GapKind {
 }
 
 /// What an invariant reads, as told from its text.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InvariantReads {
     pub name: String,
     pub reads: Vec<String>,
+    /// How many of the actions the model can fire change a variable it reads.
+    pub touched_by: usize,
+    /// Its weight, from `0` (every action touches it) to `1` (none does), to three decimals.
+    pub weight: f64,
 }
 
 /// An invariant that is not counted, and why.
@@ -62,8 +67,10 @@ pub struct IgnoredInvariant {
 }
 
 /// Where the risk of a model's actions comes from, so a position is never a bare number.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RiskBasis {
+    /// How many actions the model can fire (the search found a step of each).
+    pub actions_firing: usize,
     /// Invariants that count, with the variables each reads.
     pub invariants: Vec<InvariantReads>,
     /// Invariants that do not count.
@@ -72,12 +79,12 @@ pub struct RiskBasis {
 }
 
 /// One uncovered action with its risk, the reason for its place and the next step to cover it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActionRisk {
     pub action: String,
     pub kind: GapKind,
-    /// Number of counted invariants that read a variable the action changes.
-    pub score: usize,
+    /// Sum of the weights of the invariants that read a variable the action changes.
+    pub score: f64,
     /// Those invariants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guarded_by: Vec<String>,
@@ -96,7 +103,7 @@ pub struct ActionRisk {
 }
 
 /// The risk of every uncovered action of one model, most important first.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelRisk {
     pub basis: RiskBasis,
     pub actions: Vec<ActionRisk>,
@@ -124,6 +131,7 @@ impl ModelRisk {
         let t = |s: &str| redact::text(s, secrets);
         Self {
             basis: RiskBasis {
+                actions_firing: self.basis.actions_firing,
                 invariants: self
                     .basis
                     .invariants
@@ -131,6 +139,8 @@ impl ModelRisk {
                     .map(|i| InvariantReads {
                         name: t(&i.name),
                         reads: i.reads.iter().map(|r| t(r)).collect(),
+                        touched_by: i.touched_by,
+                        weight: i.weight,
                     })
                     .collect(),
                 ignored: self
@@ -154,7 +164,7 @@ pub(crate) fn order(a: &ActionRisk, b: &ActionRisk) -> std::cmp::Ordering {
     a.kind
         .tier()
         .cmp(&b.kind.tier())
-        .then(b.score.cmp(&a.score))
+        .then(b.score.total_cmp(&a.score))
         .then(b.watched_changes.cmp(&a.watched_changes))
         .then(
             a.witness_steps
@@ -165,8 +175,8 @@ pub(crate) fn order(a: &ActionRisk, b: &ActionRisk) -> std::cmp::Ordering {
 }
 
 /// Reads the invariants of `model`, and ranks the uncovered actions of `report`.
-/// `touched`: for each uncovered action, the variables (indexes in `model.vars`) it changed in some
-/// step the search of the model took.
+/// `touched`: for each action the model fires (covered or not), the variables (indexes in
+/// `model.vars`) it changes where it first fires.
 pub(super) fn build_model_risk(
     model: &Model,
     report: &ModelCoverageReport,
@@ -175,28 +185,34 @@ pub(super) fn build_model_risk(
     let nvars = model.vars.len();
     let var_names: Vec<String> = model.vars.iter().map(|v| v.name.to_string()).collect();
 
-    let mut basis = RiskBasis::default();
-    let mut counted: Vec<(String, BTreeSet<usize>)> = Vec::new();
+    let firing = touched.len();
+    let mut basis = RiskBasis {
+        actions_firing: firing,
+        ..RiskBasis::default()
+    };
+    let mut counted: Vec<(String, BTreeSet<usize>, f64)> = Vec::new();
     for inv in &model.invariants {
-        match state_reads(model.ev, inv, nvars) {
-            None => basis.ignored.push(IgnoredInvariant {
+        let Some(reads) = state_reads(model.ev, inv, nvars) else {
+            basis.ignored.push(IgnoredInvariant {
                 name: inv.name.clone(),
                 why: "what it reads could not be told".to_string(),
-            }),
-            Some(reads) if nvars > 1 && reads.len() == nvars => {
-                basis.ignored.push(IgnoredInvariant {
-                    name: inv.name.clone(),
-                    why: "reads every variable, so it says nothing about one action".to_string(),
-                })
-            }
-            Some(reads) => {
-                basis.invariants.push(InvariantReads {
-                    name: inv.name.clone(),
-                    reads: reads.iter().map(|&i| var_names[i].clone()).collect(),
-                });
-                counted.push((inv.name.clone(), reads.into_iter().collect()));
-            }
-        }
+            });
+            continue;
+        };
+        let reads: BTreeSet<usize> = reads.into_iter().collect();
+        let touched_by = touched.values().filter(|c| !c.is_disjoint(&reads)).count();
+        let weight = if firing == 0 {
+            0.0
+        } else {
+            round3(1.0 - touched_by as f64 / firing as f64)
+        };
+        basis.invariants.push(InvariantReads {
+            name: inv.name.clone(),
+            reads: reads.iter().map(|&i| var_names[i].clone()).collect(),
+            touched_by,
+            weight,
+        });
+        counted.push((inv.name.clone(), reads, weight));
     }
 
     let inferred: BTreeSet<&str> = report
@@ -229,7 +245,7 @@ fn action_risk(
     inferred: &BTreeSet<&str>,
     simulated: &BTreeSet<&str>,
     changed: &BTreeSet<usize>,
-    counted: &[(String, BTreeSet<usize>)],
+    counted: &[(String, BTreeSet<usize>, f64)],
     var_names: &[String],
     report: &ModelCoverageReport,
 ) -> ActionRisk {
@@ -242,15 +258,17 @@ fn action_risk(
         WitnessStatus::Found => GapKind::WriteSpec,
     };
 
-    let guarded_by: Vec<String> = counted
+    let mut guards: Vec<&(String, BTreeSet<usize>, f64)> = counted
         .iter()
-        .filter(|(_, reads)| !reads.is_disjoint(changed))
-        .map(|(name, _)| name.clone())
+        .filter(|(_, reads, w)| *w > 0.0 && !reads.is_disjoint(changed))
         .collect();
+    guards.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let guarded_by: Vec<String> = guards.iter().map(|g| g.0.clone()).collect();
+    let score = round3(guards.iter().map(|g| g.2).sum());
     let changes: Vec<String> = changed.iter().map(|&i| var_names[i].clone()).collect();
     let watched_vars = changed
         .iter()
-        .filter(|i| counted.iter().any(|(_, reads)| reads.contains(i)))
+        .filter(|i| counted.iter().any(|(_, reads, _)| reads.contains(i)))
         .count();
 
     let reason = match kind {
@@ -270,10 +288,11 @@ fn action_risk(
             list(&changes)
         ),
         _ => format!(
-            "changes {}, read by {} of {} invariants: {}",
+            "changes {}, read by {} of {} invariants (weight {:.2}): {}",
             list(&changes),
             guarded_by.len(),
             counted.len(),
+            score,
             list(&guarded_by)
         ),
     };
@@ -320,7 +339,7 @@ fn action_risk(
     ActionRisk {
         action: gap.action.clone(),
         kind,
-        score: guarded_by.len(),
+        score,
         guarded_by,
         changes,
         witness_steps,
@@ -328,6 +347,10 @@ fn action_risk(
         next_step,
         watched_changes: watched_vars,
     }
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
 }
 
 fn list(items: &[String]) -> String {

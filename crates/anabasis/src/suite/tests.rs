@@ -1052,7 +1052,7 @@ fn risked(
     formal::ActionRisk {
         action: action.to_string(),
         kind,
-        score,
+        score: score as f64,
         guarded_by: (0..score).map(|i| format!("Inv{i}")).collect(),
         changes: vec!["balance".to_string()],
         watched_changes: usize::from(score > 0),

@@ -2839,6 +2839,7 @@ Spec == Init /\ [][Next]_vars
 NonNegative == balance >= 0
 Tidy == balance <= 3 /\ log <= 2
 Shape == balance \in Int /\ note \in {0, 1} /\ log \in 0..2
+Shape2 == balance \in Int /\ log \in 0..2
 ====
 "#;
     std::fs::write(dir.path().join("Risk.tla"), module).unwrap();
@@ -2873,9 +2874,29 @@ fn uncovered_actions_are_ranked_by_the_invariants_that_watch_what_they_change() 
     let order: Vec<&str> = risk.actions.iter().map(|a| a.action.as_str()).collect();
     assert_eq!(order, ["Spend", "Audit", "Annotate", "Never"]);
 
+    // Three actions fire. NonNegative reads `balance`, which one of them changes (weight 2/3);
+    // Tidy reads `balance` and `log`, changed by two (1/3); Shape reads everything, so every
+    // action changes something it reads and it weighs nothing.
+    assert_eq!(risk.basis.actions_firing, 3);
+    let weights: Vec<(&str, usize, f64)> = risk
+        .basis
+        .invariants
+        .iter()
+        .map(|i| (i.name.as_str(), i.touched_by, i.weight))
+        .collect();
+    assert_eq!(
+        weights,
+        [
+            ("NonNegative", 1, 0.667),
+            ("Tidy", 2, 0.333),
+            ("Shape", 3, 0.0)
+        ]
+    );
+    assert!(risk.basis.ignored.is_empty());
+
     let spend = &risk.actions[0];
     assert_eq!(spend.kind, GapKind::WriteSpec);
-    assert_eq!(spend.score, 2);
+    assert_eq!(spend.score, 1.0);
     assert_eq!(spend.guarded_by, ["NonNegative", "Tidy"]);
     assert_eq!(spend.changes, ["balance"]);
     assert_eq!(spend.witness_steps, Some(1));
@@ -2888,11 +2909,12 @@ fn uncovered_actions_are_ranked_by_the_invariants_that_watch_what_they_change() 
     let audit = &risk.actions[1];
     assert_eq!(
         (audit.score, audit.guarded_by.as_slice()),
-        (1, ["Tidy".to_string()].as_slice())
+        (0.333, ["Tidy".to_string()].as_slice())
     );
 
+    // Only a type check reads `note`, and it weighs nothing.
     let annotate = &risk.actions[2];
-    assert_eq!(annotate.score, 0);
+    assert_eq!(annotate.score, 0.0);
     assert!(
         annotate.reason.contains("no invariant reads them"),
         "{}",
@@ -2903,23 +2925,37 @@ fn uncovered_actions_are_ranked_by_the_invariants_that_watch_what_they_change() 
     let never = &risk.actions[3];
     assert_eq!(never.kind, GapKind::ReviewModel);
     assert!(never.next_step.starts_with("review the model"));
+}
 
-    // An invariant that reads every variable is left out, and the basis says so.
-    assert_eq!(
+#[test]
+fn a_check_that_reads_almost_every_variable_weighs_less_than_a_sharp_invariant() {
+    // `Shape2` reads two of the three variables, as a type check that leaves one out would.
+    let (formal, dir) = risk_model(&["NonNegative", "Shape2"]);
+    let roots = [dir.path().to_path_buf()];
+    let (_, risk) = compute_model_coverage_and_risk(
+        &formal,
+        &wallet_defaults(),
+        &roots,
+        &[],
+        WitnessBudget::default(),
+    )
+    .unwrap();
+    let weight = |name: &str| {
         risk.basis
             .invariants
             .iter()
-            .map(|i| i.name.as_str())
-            .collect::<Vec<_>>(),
-        ["NonNegative", "Tidy"]
-    );
-    assert_eq!(risk.basis.ignored.len(), 1);
-    assert_eq!(risk.basis.ignored[0].name, "Shape");
+            .find(|i| i.name == name)
+            .unwrap()
+            .weight
+    };
+    assert!(weight("Shape2") < weight("NonNegative"));
+    // No name and no count of variables decides it: only how many actions touch what it reads.
+    assert_eq!((weight("Shape2"), weight("NonNegative")), (0.333, 0.667));
 }
 
 #[test]
 fn without_any_risk_signal_the_order_is_the_shortest_path_then_the_name() {
-    // The only invariant reads every variable, so none of them says anything about one action.
+    // The only invariant reads every variable, so every action touches it and it weighs nothing.
     let (formal, dir) = risk_model(&["Shape"]);
     let roots = [dir.path().to_path_buf()];
     let (_, risk) = compute_model_coverage_and_risk(
@@ -2930,8 +2966,8 @@ fn without_any_risk_signal_the_order_is_the_shortest_path_then_the_name() {
         WitnessBudget::default(),
     )
     .unwrap();
-    assert!(risk.basis.invariants.is_empty());
-    assert!(risk.actions.iter().all(|a| a.score == 0));
+    assert!(risk.basis.invariants.iter().all(|i| i.weight == 0.0));
+    assert!(risk.actions.iter().all(|a| a.score == 0.0));
     let order: Vec<&str> = risk.actions.iter().map(|a| a.action.as_str()).collect();
     assert_eq!(order, ["Annotate", "Audit", "Spend", "Never"]);
     assert!(risk.actions[2].reason.contains("no invariant reads them"));

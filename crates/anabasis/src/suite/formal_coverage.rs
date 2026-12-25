@@ -31,7 +31,7 @@ pub struct FormalModelCoverage {
 }
 
 /// One uncovered action in the order of [`SuiteOutput::uncovered_by_risk`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RankedGap {
     /// Position in the list, from 1.
     pub rank: usize,

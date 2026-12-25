@@ -177,9 +177,9 @@ impl SuiteOutput {
         };
         md.push_str("\n### Uncovered actions by risk\n\n");
         md.push_str(
-            "The risk of an action is the number of invariants of its model that read a variable the action changes (invariants that read every variable are left out). It only orders the list: coverage and verdicts do not depend on it.\n\n",
+            "The risk of an action is the sum of the weights of the invariants of its model that read a variable the action changes. An invariant weighs the share of the model's actions that do not change anything it reads, so one that nearly every action touches (a type check) weighs almost nothing. It only orders the list: coverage and verdicts do not depend on it.\n\n",
         );
-        md.push_str("| # | Model | Action | Invariants | Why here | Next step |\n");
+        md.push_str("| # | Model | Action | Risk | Why here | Next step |\n");
         md.push_str("| ---: | --- | --- | ---: | --- | --- |\n");
         let shown: Vec<&RankedGap> = self
             .uncovered_by_risk
@@ -189,7 +189,7 @@ impl SuiteOutput {
             .collect();
         for g in &shown {
             md.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {:.2} | {} | {} |\n",
                 g.rank,
                 md_inline_code(&g.spec, 60),
                 md_inline_code(&g.risk.action, 60),

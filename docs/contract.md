@@ -1409,19 +1409,25 @@ be covered now. It only orders and explains: coverage, verdicts, exit codes and
 `--no-formal-regression` are the same without it, and a `suite.json` written
 before it reads as before.
 
-An action is as risky as the invariants that watch what it changes. Nothing is
-declared by hand:
+An action is as risky as the invariants that watch what it changes, and an
+invariant counts for what it can tell apart. Nothing is declared by hand:
 
 - *changes*: the variables whose value the action changes in the steps it takes
   from the state of the witness search where it first fires (a variable it only
   keeps with `UNCHANGED` is not one). Only the model decides it, never what else
-  is covered;
-- *guarded_by*: the invariants of the model that read one of those variables,
-  told from the text of the invariant. An invariant that reads every variable of
-  the model (a type check, say) says nothing about one action and is left out;
-  `basis.ignored` lists it, and any invariant whose reads could not be told;
-- *score*: how many invariants are in `guarded_by`. `watched_changes` (how many
-  of the changed variables some invariant reads) breaks a tie.
+  is covered. It is looked at for every action the model fires, covered or not;
+- *weight* of an invariant (`basis.invariants`): the share of the actions the
+  model fires (`actions_firing`) that change nothing it reads, from `0` to `1`,
+  to three decimals. `touched_by` is how many do. An invariant that nearly every
+  action touches, such as a type check, weighs almost nothing, with no rule about
+  its name or about how many variables it reads. One that only reads what some
+  of the actions change weighs more, even if it is a type check: the rule cannot
+  tell them apart. An invariant whose reads could not be told is in
+  `basis.ignored`;
+- *guarded_by*: the invariants, with a weight above `0`, that read one of the
+  changed variables;
+- *score*: the sum of their weights, to three decimals. `watched_changes` (how
+  many of the changed variables some counted invariant reads) breaks a tie.
 
 Each entry has a `kind`, which is also its next step (`next_step`), and `reason`
 says why it is there:
@@ -1438,10 +1444,11 @@ The order is: the first three kinds before `raise_budget` before `review_model`
 (what cannot be covered yet never ranks above what can), then a higher `score`,
 more `watched_changes`, the shorter witness, the name of the action and of the
 model. An action the model never fires has no `changes` and no score. With no
-invariant that reads anything, every score is `0` and the order is the shortest
-witness. The score is a count over one model, so it is not comparable between a
-model with many invariants and one with few; it ranks what to cover first, not
-how safe a model is.
+invariant of any weight, every score is `0` and the order is the shortest
+witness. The weights are relative to one model, so a score does not compare
+exactly between models, and a model with many invariants tends to rank above one
+with few; the list does not interleave models, because that measured no better
+(see the pull request). It ranks what to cover first, not how safe a model is.
 
 ### 5.4 Action Maps
 
