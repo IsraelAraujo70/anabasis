@@ -131,9 +131,9 @@ pub fn write(
     let mut variables = Vec::new();
     let mut init = Vec::new();
     for (e, entity) in program.entities.iter().enumerate() {
-        for f in 0..entity.fields.len() {
-            let name = w.fields[e][f].clone();
-            let start = w.term(starts[e][f], &Named::default());
+        for (f, (name, start)) in w.fields[e].iter().zip(&starts[e]).enumerate() {
+            let name = name.clone();
+            let start = w.term(*start, &Named::default());
             init.push(match entity.rows {
                 Some(_) => format!("{name} = [row \\in {} |-> {start}]", w.rows[e]),
                 None => format!("{name} = {start}"),
