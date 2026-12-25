@@ -121,7 +121,7 @@ pub fn walk(program: &Program, flow: &Flow, terms: &RefCell<Terms>) -> Read<Tree
     };
     let mut env = Env::default();
     if let Some(row) = flow.row {
-        env.locals.insert(row, walker.new(Term::Key));
+        env.locals.insert(row, walker.term(Term::Key));
     }
     let end = move |env: Env| {
         walker.path_ends(flow.at)?;
@@ -159,12 +159,12 @@ impl<'a> Walker<'a> {
         )
     }
 
-    fn new(self, term: Term) -> Id {
+    fn term(self, term: Term) -> Id {
         self.terms.borrow_mut().add(term)
     }
 
     fn bool(self, b: bool) -> Id {
-        self.new(Term::Lit(Lit::Bool(b)))
+        self.term(Term::Lit(Lit::Bool(b)))
     }
 
     fn lit_of(self, id: Id) -> Option<Lit> {
@@ -190,7 +190,7 @@ impl<'a> Walker<'a> {
             return only.value;
         }
         let writes = writes.iter().map(|w| (w.row, w.value)).collect();
-        self.new(Term::Read(var, writes, row))
+        self.term(Term::Read(var, writes, row))
     }
 
     fn steps(self, list: &'a [Step], env: Env, next: Next<'a>, ret: Give<'a>) -> Read<Tree> {
@@ -278,7 +278,7 @@ impl<'a> Walker<'a> {
     ) -> Read<Tree> {
         let run = |version: &'a Version, mut env: Env| {
             for (p, a) in version.params.iter().zip(args) {
-                env.locals.insert(*p, a.clone());
+                env.locals.insert(*p, *a);
             }
             match &version.code {
                 Code::Value(v) => {
@@ -294,7 +294,7 @@ impl<'a> Walker<'a> {
         match swaps.split_first() {
             None => run(&function.real, env),
             Some(((mutant, other), more)) => self.branch(
-                self.new(Term::On(*mutant)),
+                self.term(Term::On(*mutant)),
                 env,
                 |e| run(other, e),
                 |e| self.versions(function, more, args, e, then.clone()),
@@ -304,15 +304,15 @@ impl<'a> Walker<'a> {
 
     fn change(self, step: &Step, mut env: Env, value: Id) -> Env {
         let with = |now: Id, op: SetOp| match op {
-            SetOp::To => value.clone(),
-            SetOp::Add => self.new(Term::Binary(Op::Plus, now, value.clone())),
-            SetOp::Take => self.new(Term::Binary(Op::Minus, now, value.clone())),
+            SetOp::To => value,
+            SetOp::Add => self.term(Term::Binary(Op::Plus, now, value)),
+            SetOp::Take => self.term(Term::Binary(Op::Minus, now, value)),
         };
         match step {
             Step::Local(id, op, _) => {
                 let new = match op {
-                    SetOp::To => value.clone(),
-                    _ => with(env.locals[id].clone(), *op),
+                    SetOp::To => value,
+                    _ => with(env.locals[id], *op),
                 };
                 env.locals.insert(*id, new);
                 env
@@ -327,7 +327,7 @@ impl<'a> Walker<'a> {
             } => {
                 let var = (*entity, *field);
                 let row = row.as_ref().map(|r| self.eval(r, &env, 0));
-                let value = with(self.read(&env, var, row.clone()), *op);
+                let value = with(self.read(&env, var, row), *op);
                 let at = vec![*at];
                 write(env, var, Write { row, value, at })
             }
@@ -351,7 +351,7 @@ impl<'a> Walker<'a> {
             if x == y {
                 x
             } else {
-                self.new(Term::If(cond.clone(), x, y))
+                self.term(Term::If(cond, x, y))
             }
         };
         let mut out = env.clone();
@@ -367,7 +367,7 @@ impl<'a> Walker<'a> {
             for (_, writes) in a.writes.iter().chain(&b.writes).filter(|(v, _)| *v == var) {
                 for w in writes {
                     if !rows.contains(&w.row) {
-                        rows.push(w.row.clone());
+                        rows.push(w.row);
                     }
                     at.extend(&w.at);
                 }
@@ -380,16 +380,13 @@ impl<'a> Walker<'a> {
                 return None;
             }
             for row in rows {
-                let value = pick(
-                    self.read(&a, var, row.clone()),
-                    self.read(&b, var, row.clone()),
-                );
+                let value = pick(self.read(&a, var, row), self.read(&b, var, row));
                 let at = at.clone();
                 out = write(out, var, Write { row, value, at });
             }
         }
         for id in env.locals.keys() {
-            let value = pick(a.locals[id].clone(), b.locals[id].clone());
+            let value = pick(a.locals[id], b.locals[id]);
             out.locals.insert(*id, value);
         }
         Some(out)
@@ -423,13 +420,13 @@ impl<'a> Walker<'a> {
     fn eval(self, value: &Value, env: &Env, depth: usize) -> Id {
         let go = |v: &Value| self.eval(v, env, depth);
         match value {
-            Value::Lit(l) => self.new(Term::Lit(l.clone())),
-            Value::Defect(m) => self.new(Term::On(*m)),
+            Value::Lit(l) => self.term(Term::Lit(l.clone())),
+            Value::Defect(m) => self.term(Term::On(*m)),
             Value::Const(c) => {
                 let constant = &self.program.constants[*c];
                 self.swapped(&constant.swaps, go(&constant.real), go)
             }
-            Value::Local(id) => env.locals[id].clone(),
+            Value::Local(id) => env.locals[id],
             Value::Field(entity, field, row) => {
                 self.read(env, (*entity, *field), row.as_ref().map(|r| go(r)))
             }
@@ -437,14 +434,14 @@ impl<'a> Walker<'a> {
                 let a = go(a);
                 match self.bool_of(a) {
                     Some(b) => self.bool(!b),
-                    None => self.new(Term::Not(a)),
+                    None => self.term(Term::Not(a)),
                 }
             }
             Value::Minus(a) => {
                 let a = go(a);
                 match self.lit_of(a) {
-                    Some(Lit::Number(n)) => self.new(Term::Lit(Lit::Number(-n))),
-                    _ => self.new(Term::Minus(a)),
+                    Some(Lit::Number(n)) => self.term(Term::Lit(Lit::Number(-n))),
+                    _ => self.term(Term::Minus(a)),
                 }
             }
             Value::Choose(c, a, b) => {
@@ -452,16 +449,16 @@ impl<'a> Walker<'a> {
                 match self.bool_of(c) {
                     Some(true) => go(a),
                     Some(false) => go(b),
-                    None => self.new(Term::If(c, go(a), go(b))),
+                    None => self.term(Term::If(c, go(a), go(b))),
                 }
             }
             Value::Binary(op, a, b) => self.binary(*op, go(a), go(b)),
-            Value::Among(a, items) => self.new(Term::Among(go(a), items.iter().map(go).collect())),
+            Value::Among(a, items) => self.term(Term::Among(go(a), items.iter().map(go).collect())),
             Value::Rows(over, entity, row, body) => {
                 let mut inner = env.clone();
-                inner.locals.insert(*row, self.new(Term::Each(depth)));
+                inner.locals.insert(*row, self.term(Term::Each(depth)));
                 let body = self.eval(body, &inner, depth + 1);
-                self.new(Term::Rows(*over, *entity, depth, body))
+                self.term(Term::Rows(*over, *entity, depth, body))
             }
             Value::Call(f, args) => {
                 let args: Vec<_> = args.iter().map(go).collect();
@@ -493,7 +490,7 @@ impl Walker<'_> {
     /// The real value, or what the mutant that is on puts in its place.
     fn swapped<T>(self, swaps: &[(MutantId, T)], real: Id, eval: impl Fn(&T) -> Id) -> Id {
         swaps.iter().rev().fold(real, |real, (mutant, other)| {
-            self.new(Term::If(self.new(Term::On(*mutant)), eval(other), real))
+            self.term(Term::If(self.term(Term::On(*mutant)), eval(other), real))
         })
     }
 
@@ -508,8 +505,8 @@ impl Walker<'_> {
             return if known { yes(env) } else { no(env) };
         }
         let (mut y, mut n) = (env.clone(), env);
-        y.facts.insert(cond.clone(), true);
-        n.facts.insert(cond.clone(), false);
+        y.facts.insert(cond, true);
+        n.facts.insert(cond, false);
         let (yes, no) = (yes(y)?, no(n)?);
         if matches!((&yes, &no), (Tree::Off, Tree::Off)) {
             return Ok(Tree::Off);
@@ -546,6 +543,6 @@ impl Walker<'_> {
             }
             _ => {}
         }
-        self.new(Term::Binary(op, a, b))
+        self.term(Term::Binary(op, a, b))
     }
 }

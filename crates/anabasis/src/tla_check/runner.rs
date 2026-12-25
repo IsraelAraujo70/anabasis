@@ -125,14 +125,20 @@ pub struct Limits {
     pub workers: usize,
 }
 
+/// Texts by file name. The folder does not count: the checker makes the path of
+/// a module absolute before it reads it, and not that of a configuration.
 type Files = Vec<(String, String)>;
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
 
 /// The checker's host: the real file system, output kept in memory, and the
 /// limits asked for through `cancelled` (the checker polls it while it runs, and
 /// passes the answer on to its workers).
 struct CheckHost {
     inner: NativeHost,
-    /// Files that are not read from the disk, by path.
+    /// Files that are not read from the disk.
     files: Files,
     out: Rc<RefCell<String>>,
     deadline: Option<Instant>,
@@ -172,7 +178,7 @@ impl MemoryLimit {
 
 impl Host for CheckHost {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        match self.files.iter().find(|(p, _)| p == path) {
+        match self.files.iter().find(|(name, _)| name == file_name(path)) {
             Some((_, text)) => Ok(text.clone().into_bytes()),
             None => self.inner.read_file(path),
         }
@@ -184,7 +190,7 @@ impl Host for CheckHost {
         self.inner.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
-        self.files.iter().any(|(p, _)| p == path) || self.inner.exists(path)
+        self.files.iter().any(|(name, _)| name == file_name(path)) || self.inner.exists(path)
     }
     fn env(&self) -> Vec<(String, String)> {
         self.inner.env()
@@ -250,7 +256,8 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
 
 /// Checks a model given as text. The paths are only its names.
 pub fn run_text(spec: (&Path, &str), cfg: (&Path, &str), limits: Limits) -> RunResult {
-    let file = |(path, text): (&Path, &str)| (path.to_string_lossy().into_owned(), text.into());
+    let file =
+        |(path, text): (&Path, &str)| (file_name(&path.to_string_lossy()).to_string(), text.into());
     run(spec.0, cfg.0, vec![file(spec), file(cfg)], limits)
 }
 

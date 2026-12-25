@@ -966,3 +966,26 @@ fn workers_are_shared_by_the_jobs_and_capped_by_the_manifest() {
         "{err:#}"
     );
 }
+
+/// Two runs may write the generated model of a flow file at the same time, so
+/// what is checked is never read back from the disk.
+#[test]
+fn a_model_given_as_text_is_not_read_from_the_disk() {
+    let cfg = cfg_for("Tiny");
+    let limits = Limits {
+        workers: 2,
+        ..Limits::default()
+    };
+    for dir in ["nowhere", "/nowhere", "./no/../where"] {
+        let (spec, conf) = (
+            Path::new(dir).join("Counter.tla"),
+            Path::new(dir).join("Counter.cfg"),
+        );
+        let result = run_text((&spec, COUNTER), (&conf, &cfg), limits);
+        let wanted = Actual::Violates {
+            kind: "invariant".into(),
+            name: "Tiny".into(),
+        };
+        assert_eq!(result.actual, wanted, "{dir}");
+    }
+}

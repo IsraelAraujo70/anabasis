@@ -166,6 +166,13 @@ fn the_generated_model_is_there_to_see_and_gives_the_same_answer() {
 }
 
 #[test]
+fn a_file_may_have_the_name_of_a_module_of_tla() {
+    let dir = project(&[("integers.ts", COUNTER)]);
+    let out = check(dir.path(), &["integers.ts", "--max-states", "50"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+}
+
+#[test]
 fn a_counter_without_a_limit_stops_and_says_which_field_grows() {
     let dir = project(&[("counter.ts", COUNTER)]);
     for (flag, value, budget) in [

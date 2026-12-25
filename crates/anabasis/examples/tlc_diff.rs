@@ -180,6 +180,7 @@ fn ask_anabasis(check: &Check, args: &Args) -> (Answer, Counts) {
         Limits {
             timeout: Some(Duration::from_secs(args.timeout_s)),
             max_states: None,
+            max_memory: None,
             check_deadlock: check.deadlock,
             workers: args.workers,
         },

@@ -16,7 +16,7 @@ inputs:
     description: >-
       A reproduction `*.yaml` or a folder of them (for `run`, `validate` and
       `mutant`), relative to `working-directory`. For `check`: a
-      `checks.yaml` manifest (`*.yaml`/`*.yml`) or one `*.tla` model. Optional
+      `checks.yaml` manifest (`*.yaml`/`*.yml`), one `*.tla` model or one `*.ts` flow file (experimental). Optional
       for `validate`; omitted for `pr-proof`, `explore`, and `doctor`.
     default: ''
   config:
@@ -143,7 +143,7 @@ runs:
 
         cmd=("$ANABASIS" --config "$CONFIG" --workdir "$workdir" "$COMMAND")
         if [ "$COMMAND" = check ] && [ -n "$TARGET" ]; then
-          # A manifest (`*.yaml`/`*.yml`) or a single `*.tla` model.
+          # A manifest (`*.yaml`/`*.yml`), or a single `*.tla` model or `*.ts` flow file.
           case "$TARGET" in
             *.yaml|*.yml) cmd+=(--manifest "$TARGET") ;;
             *) cmd+=("$TARGET") ;;

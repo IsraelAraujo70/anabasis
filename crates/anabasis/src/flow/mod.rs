@@ -149,7 +149,7 @@ impl FlowFile {
             label: label.to_string(),
             text: text.trim_start_matches('\u{feff}').to_string(),
         };
-        let module = names::capital(&names::slug(stem));
+        let module = names::module(stem);
         let (program, model, changes) = match compile(&source, module) {
             Ok(all) => all,
             Err(refusal) => bail!("{}", source.say(&refusal)),
@@ -212,7 +212,7 @@ impl FlowFile {
                 ),
                 false => within(&v.name),
             };
-            let _ = write!(tla, "grows_{i} == {rule}\n");
+            let _ = writeln!(tla, "grows_{i} == {rule}");
             let _ = writeln!(cfg, "  grows_{i}");
         }
         tla.push_str("====\n");

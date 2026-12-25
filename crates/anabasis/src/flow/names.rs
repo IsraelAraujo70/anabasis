@@ -117,6 +117,27 @@ pub fn capital(text: &str) -> String {
     }
 }
 
+/// The module of a file, which is not one that TLA+ already has.
+pub fn module(stem: &str) -> String {
+    const STANDARD: &[&str] = &[
+        "Integers",
+        "FiniteSets",
+        "Naturals",
+        "Sequences",
+        "Bags",
+        "Reals",
+        "TLC",
+        "TLCExt",
+        "Json",
+        "Randomization",
+    ];
+    let name = capital(&slug(stem));
+    match STANDARD.contains(&name.as_str()) {
+        true => format!("{name}_flow"),
+        false => name,
+    }
+}
+
 #[derive(Default)]
 pub struct Names(HashSet<String>);
 
