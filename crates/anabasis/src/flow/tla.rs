@@ -648,10 +648,24 @@ pub fn write(
     (model, changes)
 }
 
-/// The name of a check: a manifest takes 128 characters, with what goes around it.
+/// The name of a check. A manifest takes 128 characters, with what goes around
+/// it, so a long one keeps its first words, each of them whole.
 fn short(name: &str) -> String {
-    let name: String = name.to_lowercase().chars().take(80).collect();
-    name.trim_end_matches('_').to_string()
+    const MOST: usize = 80;
+    let mut out = String::new();
+    for word in name.to_lowercase().split('_') {
+        if out.len() + word.len() >= MOST {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('_');
+        }
+        out.push_str(word);
+    }
+    match out.is_empty() {
+        true => "check".into(),
+        false => out,
+    }
 }
 
 fn text(t: &str) -> String {
