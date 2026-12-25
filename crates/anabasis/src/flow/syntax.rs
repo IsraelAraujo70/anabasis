@@ -325,7 +325,11 @@ fn statement(s: &ts::Statement, out: &mut Vec<Stmt>) -> Read<()> {
         ts::Statement::FunctionDeclaration(_) => {
             return not("write the function at the top of the file");
         }
-        _ => return not("use `if`, `for...of`, `const`, `let`, assignments, `await`, `throw` and `return`"),
+        _ => {
+            return not(
+                "use `if`, `for...of`, `const`, `let`, assignments, `await`, `throw` and `return`",
+            );
+        }
     };
     out.push(Stmt { at: place, kind });
     Ok(())

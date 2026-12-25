@@ -11,10 +11,9 @@ use super::ast::{
     TypeExpr, TypeKind, refuse,
 };
 use super::program::{
-    Consumer, Topic, TopicId,
-    Code, ConstId, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId,
-    Mutant, MutantId, Never, Over, Program, Scenario, Scene, SceneKind, StandIn, Start, Step,
-    Swappable, Type, Uses, Value, Version, Wait, WaitKind, Words,
+    Code, ConstId, Consumer, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit,
+    LocalId, Mutant, MutantId, Never, Over, Program, Scenario, Scene, SceneKind, StandIn, Start,
+    Step, Swappable, Topic, TopicId, Type, Uses, Value, Version, Wait, WaitKind, Words,
 };
 
 /// The word that says where something is in the service.
@@ -822,7 +821,10 @@ impl Resolver {
             return refuse(call.at, format!("there is already a mutant '{label}'"));
         }
         let Some(ExprKind::List(items)) = args.get(1).map(|a| &a.kind) else {
-            return refuse(call.at, "write `combined('what', [one, other], 'what it breaks')`");
+            return refuse(
+                call.at,
+                "write `combined('what', [one, other], 'what it breaks')`",
+            );
         };
         let mut of = Vec::new();
         for i in items {
@@ -936,7 +938,10 @@ impl Resolver {
             }
         }
         let Some(retries) = retries else {
-            return refuse(call.at, "say how many `retries` a message has before the DLQ");
+            return refuse(
+                call.at,
+                "say how many `retries` a message has before the DLQ",
+            );
         };
         self.topics[topic].1.retries = retries;
         self.flows.push(PendingFlow {
@@ -1247,7 +1252,10 @@ impl Resolver {
             if !flows.iter().any(of) {
                 return refuse(
                     *at,
-                    format!("nobody reads the topic '{}': write a `consumer`", topic.label),
+                    format!(
+                        "nobody reads the topic '{}': write a `consumer`",
+                        topic.label
+                    ),
                 );
             }
         }
@@ -1387,7 +1395,10 @@ impl Resolver {
             let all = self.reach(uses);
             if all.throws || all.of_consumer {
                 let at = self.topics[dead.topic].0;
-                return refuse(at, "`onDeadLetter` of this topic does not throw nor try again");
+                return refuse(
+                    at,
+                    "`onDeadLetter` of this topic does not throw nor try again",
+                );
             }
         }
         Ok(())
@@ -1688,9 +1699,19 @@ impl Resolver {
                 Some(Named::Entity(e)) => Some(e),
                 Some(Named::Topic(_)) => None,
                 None => return self.unknown(thing.at, n),
-                _ => return refuse(thing.at, "only a `one`, a `many` or a topic lives somewhere"),
+                _ => {
+                    return refuse(
+                        thing.at,
+                        "only a `one`, a `many` or a topic lives somewhere",
+                    );
+                }
             },
-            _ => return refuse(thing.at, "only a `one`, a `many` or a topic lives somewhere"),
+            _ => {
+                return refuse(
+                    thing.at,
+                    "only a `one`, a `many` or a topic lives somewhere",
+                );
+            }
         };
         let (word, parts) = (self.word_called(source), called(source).map(|c| c.1));
         match (word, parts) {
@@ -2067,7 +2088,12 @@ impl Resolver {
         })
     }
 
-    fn consumer_body(&mut self, f: &PendingFlow, row: Option<LocalId>, list: &[Stmt]) -> Read<Flow> {
+    fn consumer_body(
+        &mut self,
+        f: &PendingFlow,
+        row: Option<LocalId>,
+        list: &[Stmt],
+    ) -> Read<Flow> {
         let (topic, retries, dead) = f.consumer.as_ref().expect("a consumer");
         let each = self.topics[*topic].1.each;
         // Not reading the message yet is the same as waiting with it in hand.
@@ -2091,7 +2117,10 @@ impl Resolver {
         };
         let steps = self.steps(rest, Place::Flow)?;
         if let Some((at, _)) = self.returns.iter().find(|(_, t)| t.is_some()) {
-            return refuse(*at, "nobody gets what a consumer returns: use `return` alone");
+            return refuse(
+                *at,
+                "nobody gets what a consumer returns: use `return` alone",
+            );
         }
         self.scopes.clear();
         let dead_letter = match dead {
@@ -2228,7 +2257,10 @@ impl Resolver {
             }
             StmtKind::Throw { defer: Some(e), .. } => {
                 if self.word_called(e) != Some("defer") {
-                    return refuse(e.at, "write `throw new Error('why')` or `throw defer('why')`");
+                    return refuse(
+                        e.at,
+                        "write `throw new Error('why')` or `throw defer('why')`",
+                    );
                 }
                 let (_, args) = called(e).expect("a call");
                 self.text(args.first(), e, "why")?;

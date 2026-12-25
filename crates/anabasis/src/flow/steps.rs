@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use super::ast::{At, Op, Read, SetOp, refuse};
 use super::program::{
-    Code, Consumer, EntityId, Flow, FunctionId, Lit, LocalId, MutantId, Over, Program, Step, Swappable, TopicId,
-    Value, Version, Wait, WaitKind,
+    Code, Consumer, EntityId, Flow, FunctionId, Lit, LocalId, MutantId, Over, Program, Step,
+    Swappable, TopicId, Value, Version, Wait, WaitKind,
 };
 
 /// A variable of the model.
@@ -350,7 +350,11 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
         })
         .collect();
     walker.keep_what_is_read(&mut pauses);
-    Ok(Walked { when, start, pauses })
+    Ok(Walked {
+        when,
+        start,
+        pauses,
+    })
 }
 
 /// A value outside a flow: a rule, or how a field starts.
@@ -475,13 +479,12 @@ impl<'a> Walker<'a> {
             Tree::Leaf(writes, None) => Tree::Leaf(writes, None),
             Tree::Leaf(writes, Some(from)) => {
                 let locals = from.locals.clone();
-                let known =
-                    |id: &Id|                    match self.terms.borrow().get(*id) {
-                        Term::Lit(_) => true,
-                        // The row of a message is only known when it is taken.
-                        Term::Key => self.consumer().is_none(),
-                        _ => false,
-                    };
+                let known = |id: &Id| match self.terms.borrow().get(*id) {
+                    Term::Lit(_) => true,
+                    // The row of a message is only known when it is taken.
+                    Term::Key => self.consumer().is_none(),
+                    _ => false,
+                };
                 let pause = match drafts.iter().position(|d| d.from.key == from.key) {
                     Some(i) => {
                         let draft = &mut drafts[i];
@@ -632,7 +635,10 @@ impl<'a> Walker<'a> {
         loop {
             let mut changed = false;
             for i in 0..pauses.len() {
-                let mut reads = BTreeSet::new();
+                // A message says of which row it is, also when nothing reads it
+                // any more: it is what tells one message from another.
+                let message = self.consumer().and_then(|_| self.flow?.row);
+                let mut reads: BTreeSet<LocalId> = message.into_iter().collect();
                 let trees = [Some(&pauses[i].tree), pauses[i].crash.as_ref()];
                 for t in trees.into_iter().flatten() {
                     self.reads(t, pauses, &mut kept, &mut reads);
@@ -660,8 +666,9 @@ impl<'a> Walker<'a> {
             Tree::Leaf(writes, stop) => {
                 for w in writes.iter().flat_map(|(_, w)| w) {
                     out.extend(self.kept_in(w.value, kept).iter());
-                    out.extend(w.path.iter().flat_map(|r| {
-                        self.kept_in(*r, kept).iter().copied().collect::<Vec<_>>()
+                    out.extend(
+                        w.path.iter().flat_map(|r| {
+                            self.kept_in(*r, kept).iter().copied().collect::<Vec<_>>()
                         }),
                     );
                 }
@@ -839,11 +846,12 @@ impl<'a> Walker<'a> {
                 )
             }
             Step::Do(value) => self.give(value, env, Rc::new(move |e, _| after(e))),
-            Step::Send { topic, row, at } => {
-                after(self.send(*topic, row.as_ref(), *at, env))
-            }
+            Step::Send { topic, row, at } => after(self.send(*topic, row.as_ref(), *at, env)),
             Step::Each(row, entity, body) => {
-                let ids = self.program.entities[*entity].rows.as_ref().expect("a many");
+                let ids = self.program.entities[*entity]
+                    .rows
+                    .as_ref()
+                    .expect("a many");
                 self.turn(step, (*row, body), ids, env, after, ret)
             }
             Step::Throw { defer, at } => self.throw(*defer, *at, env),
@@ -888,7 +896,8 @@ impl<'a> Walker<'a> {
         let Some((id, rest)) = ids.split_first() else {
             return after(env);
         };
-        env.locals.insert(row, self.term(Term::Lit(Lit::Text(id.clone()))));
+        env.locals
+            .insert(row, self.term(Term::Lit(Lit::Text(id.clone()))));
         // A wait inside is another place in each turn.
         let outside = env.calls.clone();
         env.calls.0.push((std::ptr::from_ref(step) as usize, None));

@@ -906,3 +906,128 @@ scenario('nobody', async () => { await nobody(); await next(); expect(txs.some((
     let again = check(dir.path(), &["--manifest", ".dist/pay/checks.yaml"]);
     assert_eq!(code(&again), 1, "{}", stderr(&again));
 }
+
+/// A message that fails is tried again, and the last time it goes to the DLQ.
+#[test]
+fn the_tries_of_a_message_are_told() {
+    let text = "import { consumer, finding, flow, many, never, POST, topic } from 'anabasis'
+const mails = many('Mail', ['m1', 'm2'], { sent: 0, dead: false })
+const asked = topic('mail.asked', mails)
+const twice = finding('the retry sends it again', 'sent twice')
+flow('ask', mails, { times: 1 }, async (mail) => {
+  await POST('/ask', { mail })
+  asked.send(mail)
+})
+consumer(asked, { retries: 1, onDeadLetter: (mail) => { mail.dead = true } }, async (mail) => {
+  if (mail.sent === 0 || twice) mail.sent += 1
+  throw new Error('the server is down')
+})
+never('sent twice', () => mails.some((m) => m.sent > 1))
+never('lost', () => mails.some((m) => m.dead))
+";
+    let dir = project(&[("mail.ts", text)]);
+    let out = check(dir.path(), &["mail.ts"]);
+    assert_eq!(code(&out), 1);
+    let report = json(&out);
+    let known = &report["checks"][1];
+    assert_eq!(known["flow"]["finding"], true);
+    assert!(
+        known["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("known and still open")
+    );
+    let steps = &report["checks"][0]["flow"]["story"]["steps"];
+    let said = |i: usize| steps[i]["messages"].clone();
+    assert_eq!(
+        said(0),
+        serde_json::json!(["a message about m1 waits in 'mail.asked'"])
+    );
+    assert_eq!(
+        said(1),
+        serde_json::json!(["the message about m1 goes to retry 1 of 'mail.asked'"])
+    );
+    assert_eq!(
+        said(2),
+        serde_json::json!(["this is retry 1 of the message"])
+    );
+    assert_eq!(steps[2]["consumer"], true);
+    assert_eq!(steps[2]["row"], "m1");
+    assert_eq!(steps[2]["changes"][0]["what"], "m1.dead");
+
+    // Once it is fixed, the finding says that it has nothing to show.
+    let fixed = text.replace("|| twice", "&& !twice");
+    let dir = project(&[("mail.ts", &fixed)]);
+    let report = json(&check(dir.path(), &["mail.ts"]));
+    let message = report["checks"][1]["message"].as_str().unwrap();
+    assert!(
+        message.contains("If it was fixed, take it out"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_topic_that_fills_for_ever_is_named() {
+    let text = "import { consumer, flow, never, one, POST, topic } from 'anabasis'
+const w = one('W', { n: 0 })
+const asked = topic('asked')
+flow('ask', async () => { await POST('/ask'); asked.send() })
+consumer(asked, { retries: 0 }, async () => { w.n = 1 })
+never('two', () => w.n > 1)
+";
+    let dir = project(&[("fill.ts", text)]);
+    let out = check(dir.path(), &["fill.ts", "--max-states", "500"]);
+    assert_eq!(code(&out), 2);
+    let growth = &json(&out)["checks"][0]["flow"]["growth"];
+    assert_eq!(growth["what"], "messages in 'asked'");
+    assert_eq!(growth["lines"], serde_json::json!([4]));
+}
+
+/// The consumers of a scenario work by themselves, so it waits for what they do.
+#[test]
+fn a_scenario_goes_through_a_queue_and_its_retries() {
+    let text = "import { consumer, expect, flow, never, one, oneOf, POST, provider, scenario, topic, until } from 'anabasis'
+const order = one('Order', { status: ['NEW', 'PAID', 'DEAD'], tries: 0 })
+const asked = topic('asked')
+const bank = provider('bank', () => oneOf('paid', 'down'))
+const pay = flow('pay', { times: 2 }, async () => { await POST('/pay'); asked.send() })
+consumer(asked, { retries: 1, onDeadLetter: () => { order.status = 'DEAD' } }, async () => {
+  const answer = await bank()
+  order.tries += 1
+  if (answer === 'down') throw new Error('down')
+  order.status = 'PAID'
+})
+never('many tries', () => order.tries > 4)
+scenario('down once', async () => {
+  await pay()
+  await bank.answers('down')
+  await bank.answers('paid')
+  expect(order.status).toBe('PAID')
+})
+scenario('down twice', async () => {
+  await pay()
+  await bank.answers('down')
+  await bank.answers('down')
+  await until(() => order.status === 'DEAD')
+  expect(order.tries).toBe(2)
+})
+scenario('too soon', async () => {
+  await pay()
+  expect(order.status).toBe('PAID')
+})
+";
+    let dir = project(&[("pay.ts", text)]);
+    let out = check(dir.path(), &["pay.ts"]);
+    let report = json(&out);
+    let status = |i: usize| report["checks"][i]["status"].clone();
+    assert_eq!(
+        [status(1), status(2), status(3)],
+        ["ok", "ok", "unexpected"],
+        "{report}"
+    );
+    // The request ended when the message was sent, and nobody had read it yet.
+    assert_eq!(
+        report["checks"][3]["flow"]["story"]["expect"]["found"],
+        "'NEW'"
+    );
+}

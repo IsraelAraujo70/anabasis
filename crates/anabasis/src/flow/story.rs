@@ -305,6 +305,9 @@ impl FlowFile {
             if let Some(Told::Nothing(_, id)) = told {
                 row = id.clone();
             }
+            // The row of the message that a consumer has in hand.
+            let message = flow.consumer.as_ref().and(flow.row);
+            let mut message_of = None;
             let (mut changes, mut messages) = (Vec::new(), Vec::new());
             for v in &self.model.variables {
                 let of = |s: &TraceStep| {
@@ -317,6 +320,11 @@ impl FlowFile {
                         .zip(of(after))
                         .filter(|(a, b)| a != b)
                 };
+                if let (Is::Kept(f, l), Some(m)) = (v.is, message)
+                    && (f, l) == (action.flow, m)
+                {
+                    message_of = Some((of(before), of(after)));
+                }
                 let (e, field) = match v.is {
                     Is::Field(Var::Field(e, f)) => (e, f),
                     Is::Field(Var::Queue(t)) => {
@@ -370,6 +378,13 @@ impl FlowFile {
                         lines: places.into_iter().flatten().map(|at| line(*at)).collect(),
                     });
                 }
+            }
+            if let (Some((before, after)), Some(run), None) = (message_of, &run, &row) {
+                let at = |all: Vec<(Vec<String>, String)>| {
+                    let mine = all.into_iter().find(|(path, _)| path.last() == Some(run));
+                    mine.map(|(_, id)| id).filter(|id| id != "-")
+                };
+                row = at(before).or_else(|| at(after));
             }
             let place = self.source.place(action.at);
             // With one run at a time, its number says nothing.

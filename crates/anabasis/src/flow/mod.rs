@@ -385,6 +385,9 @@ impl FlowFile {
         About {
             file: self.source.label.clone(),
             rules: self.program.nevers.len(),
+            finding: c
+                .mutant
+                .is_some_and(|(m, _)| self.program.mutants[m].finding),
             scenario: c.scenario.map(|i| {
                 let s = &self.program.scenarios[i];
                 (s.label.clone(), line(s.at))
@@ -520,6 +523,8 @@ pub struct About {
     pub file: String,
     /// How many `never` the file has.
     pub rules: usize,
+    /// The mutant is a bug that is known and still open.
+    pub finding: bool,
     /// The scenario that is followed, and its line.
     pub scenario: Option<(String, usize)>,
     /// The mutant that is on, and its line.

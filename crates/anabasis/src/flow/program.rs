@@ -130,7 +130,10 @@ pub enum Step {
     /// The same steps for each row, in order.
     Each(LocalId, EntityId, Vec<Step>),
     /// The flow ends with an error, or puts its message off.
-    Throw { defer: bool, at: At },
+    Throw {
+        defer: bool,
+        at: At,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -361,8 +364,8 @@ impl Uses {
     pub fn value(&mut self, v: &Value) {
         self.parts += 1;
         match v {
-            Value::Lit(_) | Value::Defect(_) | Value::Local(_)            | Value::OneOf(_)
-            | Value::Maybe => {}
+            Value::Lit(_) | Value::Defect(_) | Value::Local(_) | Value::OneOf(_) | Value::Maybe => {
+            }
             Value::LastTry => self.of_consumer = true,
             Value::Quiet | Value::Running(_) => self.state = true,
             Value::Wait(w) => match &w.kind {

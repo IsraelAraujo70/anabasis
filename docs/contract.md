@@ -1957,7 +1957,14 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `oneOf('a', 'b')` | Any of these words |
 | `maybe(what)` | It may happen or not. Alone, or with `&&`, `\|\|` and `!`, in an `if` or as a whole value |
 | `crashes(times, { duringProvider })` | The process may die while a flow waits, this many times in all. What was written stays, and the run is gone. While a provider is asked only with `duringProvider: true`, before or after it did its part |
-| `quiet()`, `running(f)` | No run is in the middle; some run waits inside `f` |
+| `quiet()`, `running(f)` | No run is in the middle and no message waits; some run waits inside `f` |
+| `topic(name, [rows])`, `asked.send([row])` | A topic of a queue, whose messages may be about a row. `send` goes with what is written beside it |
+| `consumer(topic, { retries, atOnce, onDeadLetter }, async (row) => ...)` | Reads a topic, one for each. A message is tried once and `retries` times more. An `await until(...)` in the first line is when it is taken |
+| `throw new Error(why)` | In a consumer the message goes to its next try and, after the last one, to the DLQ, once `onDeadLetter` ran. What was written stays |
+| `throw defer(why)` | The message comes back later, from the start, and no try is spent |
+| `lastTry()` | A `throw` now goes to the DLQ |
+| `finding(what, ...sentences)` | A mutant for a bug that is known and still open: `false` in the design, and its own check has to break the sentences |
+| `combined(what, [one, other], ...sentences)` | Mutants kept in constants that break the sentences only together |
 | `return refused()` | The API says no and nothing changes. Refused itself when something already changed in that path |
 | `never(sentence, () => ...)` | What must not be true in any order of events |
 | `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
@@ -1986,7 +1993,7 @@ It fails (exit `1`) when an `expect` finds something else in some order, told st
 step with the value that it found, or when no order gets past a step, with the line of
 the first one.
 
-Only the flows that it calls begin. Time passes only during an `until`: that is when
+Only the flows that it calls begin, and the consumers. Time passes only during an `until`: that is when
 the flows of `clock` may begin. What only a fault causes does not happen: a `maybe` is
 false and nobody dies, since a test cannot make them happen. The rules of the design see
 all of that. A `scenario` that does not end with `until` or `expect` says little, and
@@ -2003,7 +2010,13 @@ answer. The file has only `standsFor('BANK_URL')`, `on('POST /charges/{id}', { p
 reply(201, { ... }), refused: reply(422) })` and constants. It is data, and `check` does
 not serve it: it says whether it can be read and gives every answer of the provider.
 
-A flow uses `if`, `const`, `let`, `=`, `+=`, `-=`, `++`, `--`, `return`, functions of
+**Queues.** Messages of one topic and one try are taken one at a time, in any order,
+except while one of them waits for a provider. Two messages about the same thing are
+the same message twice. When the process dies, the message comes back at the same try.
+In a flow that no message starts, a `throw` ends the run; after a change in the same
+step it is refused, because whether an error undoes the change depends on the service.
+
+A flow uses `if`, `for (const row of rows)`, `const`, `let`, `=`, `+=`, `-=`, `++`, `--`, `return`, functions of
 the file, `=== !== < <= > >= + - * && || !`, `? :` and `['A', 'B'].includes(x)`.
 Anything else is an error with its line and what to write instead (exit `3`), and
 so are a name, field or word that does not exist, a value of another type, a
@@ -2038,10 +2051,10 @@ A search that did not end is exit `2`, and its message names the field that grow
 and its lines, when a second small search finds a number that takes 20 steps or
 more to get where it is.
 
-**Report.** An item of `check.json` has `flow`: `file`, `mutant` (`text`, `line`),
+**Report.** An item of `check.json` has `flow`: `file`, `mutant` (`text`, `line`), `finding`,
 `breaks`, `scenario` (`text`, `line`), `stops_at` for one that does not end, `story` for an unexpected violation (`never`, or `expect` with its `text` and what it
-`found`; `line`; and `steps`, each with `flow`, `row`, `run`, `line`, `text`, `answer`, `died`,
-`nothing` and `changes`: `what`, `from`, `to`, `lines`),
+`found`; `line`; and `steps`, each with `flow`, `consumer`, `row`, `run`, `line`, `text`, `answer`, `died`,
+`nothing`, `messages` and `changes`: `what`, `from`, `to`, `lines`),
 `growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
 sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.

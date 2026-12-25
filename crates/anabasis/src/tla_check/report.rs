@@ -86,6 +86,9 @@ pub struct FlowView {
     /// The mutant that is on; absent for the design.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mutant: Option<Sentence>,
+    /// The mutant is a `finding`: a bug that is known and still open.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub finding: bool,
     /// The `never` that the mutant must break.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breaks: Option<String>,
@@ -313,7 +316,14 @@ fn flow_view(
             1 => "the `never` does not happen".to_string(),
             n => format!("none of the {n} `never` happens"),
         },
+        (Actual::Pass, Some(b)) if about.finding => format!(
+            "this finding no longer breaks '{b}'. If it was fixed, take it out and keep a \
+             `regression`"
+        ),
         (Actual::Pass, Some(b)) => format!("this mutant no longer breaks '{b}'"),
+        (Actual::Violates { .. }, Some(b)) if *status == ItemStatus::Ok && about.finding => {
+            format!("known and still open: breaks '{b}'")
+        }
         (Actual::Violates { .. }, Some(b)) if *status == ItemStatus::Ok => {
             format!("breaks '{b}', as it must")
         }
@@ -351,6 +361,7 @@ fn flow_view(
             Some(_) => Vec::new(),
         },
         file: about.file,
+        finding: about.finding,
         mutant: about.mutant.map(sentence),
         breaks: about.breaks,
         scenario: about.scenario.map(sentence),
@@ -500,8 +511,14 @@ fn expected(item: &CheckItem) -> String {
         Some(FlowView {
             mutant: Some(m),
             breaks: Some(b),
+            finding,
             ..
-        }) => format!("the mutant '{}' breaks '{}'", md_cell(&m.text), md_cell(b)),
+        }) => format!(
+            "the {} '{}' breaks '{}'",
+            if *finding { "finding" } else { "mutant" },
+            md_cell(&m.text),
+            md_cell(b)
+        ),
         Some(FlowView {
             scenario: Some(s), ..
         }) => format!("the scenario '{}' goes as it says", md_cell(&s.text)),

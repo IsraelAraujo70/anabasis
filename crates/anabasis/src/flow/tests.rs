@@ -1,6 +1,6 @@
 use super::*;
 
-const HEAD: &str = "import { answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const HEAD: &str = "import { combined, consumer, defer, finding, lastTry, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
 const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
 const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
 const more = (by: number) => w.n + by
@@ -71,13 +71,12 @@ fn a_form_outside_the_subset_is_refused_with_its_line_and_what_to_write() {
             "for (let i = 0; i < 2; i++) w.n += 1",
             "a loop has no fixed end",
         ),
-        (
-            "for (const r of rows) r.k = 1",
-            "`for...of` is not supported yet",
-        ),
+        ("for (const r of w) r.k = 1", "has to be a `many`"),
+        ("for (let r of rows) r.k = 1", "a loop goes over the rows"),
+        ("for (const r of rows) { continue }", "goes over every row"),
         ("try { w.n = 1 } catch { w.n = 2 }", "there is no `try`"),
         ("switch (w.s) { case 'A': w.n = 1 }", "use `if`"),
-        ("throw new Error('no')", "`return refused()`"),
+        ("throw 'no'", "write `throw new Error("),
         ("const f = () => 1", "at the top of the file"),
         ("function f() {}", "at the top of the file"),
         ("var k = 1", "use `const` or `let`"),
@@ -115,8 +114,8 @@ fn names_fields_and_types_are_checked_without_a_typescript_compiler() {
         ("console.log(w.n)", "does not declare `console`"),
         ("w.n = other", "does not declare `other`"),
         ("await sleep(1)", "does not declare `sleep`"),
-        ("defer()", "`defer` is not supported yet"),
-        ("await lastTry()", "`lastTry` is not supported yet"),
+        ("defer('x')", "write `throw defer("),
+        ("await lastTry()", "leave the `await` out"),
         ("if (w.n) w.n = 1", "a condition is true or false"),
         ("if (w.on && w.n) w.n = 1", "a condition is true or false"),
         ("w.on = !w.n", "a condition is true or false"),
@@ -382,8 +381,8 @@ fn the_top_of_the_file_is_checked() {
 fn imports_are_checked() {
     for (line, says) in [
         (
-            "import { topic } from 'anabasis'",
-            "`topic` is not supported yet",
+            "import { queue } from 'anabasis'",
+            "anabasis has no word `queue`",
         ),
         (
             "import { flows } from 'anabasis'",
@@ -1067,4 +1066,134 @@ scenario('s', async () => { await run(); expect(more(1)).toBe(2) })")
     assert!(model.checks[1].control.is_none());
     assert!(!model.tla.contains("_data"), "{}", model.tla);
     assert!(!model.scenarios.unwrap().tla.contains("IF M "));
+}
+
+/// A consumer of `asked`, about nothing, with this body from line 12.
+fn in_consumer(body: &str) -> std::result::Result<Model, String> {
+    top(&format!(
+        "const asked = topic('asked')
+const about = topic('about', rows)
+flow('f', async () => {{ await POST('/a'); asked.send(); for (const r of rows) about.send(r) }})
+consumer(asked, {{ retries: 1 }}, async () => {{
+  {body}
+}})
+consumer(about, {{ retries: 0 }}, async (row) => {{ row.k = 1 }})"
+    ))
+}
+
+#[test]
+fn what_a_consumer_may_say_is_accepted() {
+    for body in [
+        "throw new Error('no')",
+        "w.n = 1\n  throw new Error(`no`)",
+        "if (lastTry()) w.n = 1\n  else throw defer('later')",
+        "await until(() => w.on)\n  w.n = 1",
+        "await commit()\n  asked.send()",
+        "for (const row of rows) { row.k = 1; about.send(row); await commit() }",
+        "for (const row of rows) if (row.k > 0) return\n  w.n = 1",
+    ] {
+        in_consumer(body).unwrap_or_else(|e| panic!("{body}\n{e}"));
+    }
+}
+
+#[test]
+fn queues_are_checked() {
+    for (body, says) in [
+        ("asked.send(1)", "about nothing"),
+        ("about.send()", "say of which row"),
+        ("about.send(1)", "the place takes a row of `rows`"),
+        ("await asked.send()", "`send` does not wait"),
+        ("asked.publish()", "a topic only has `send`"),
+        ("w.n = asked.length", "`asked` is not a value"),
+        ("return refused()", "answers a request"),
+        ("throw new Error(w.n)", "say why with a text"),
+        ("throw new TypeError('x')", "write `throw new Error("),
+        ("throw later('x')", "write `throw new Error("),
+        ("throw defer()", "why is missing"),
+        ("w.on = defer('x')", "write `throw defer("),
+        ("w.on = lastTry(1)", "takes nothing"),
+        ("throw new Error('x')\n  w.n = 1", "this never happens"),
+        ("return 1", "nobody gets what a consumer returns"),
+    ] {
+        let line = 12 + body.matches('\n').count();
+        refused(in_consumer(body), line, says);
+    }
+    let flow = "\nflow('f', async () => { await POST('/a') })";
+    for (lines, says) in [
+        ("const t = topic('t')", "nobody reads the topic 't'"),
+        ("const t = topic('t', w)", "has to be a `many`"),
+        (
+            "consumer(w, { retries: 1 }, async () => {})",
+            "`w` is not a topic",
+        ),
+        (
+            "const t = topic('t'); consumer(t, {}, async () => {})",
+            "say how many `retries`",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: -1 }, async () => {})",
+            "from 0 to",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1, dlq: 1 }, async () => {})",
+            "no option `dlq`",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1 }, () => {})",
+            "an `async` function",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1 }, async (m) => {})",
+            "about nothing",
+        ),
+        (
+            "const t = topic('t'); consumer(t, async () => {})",
+            "write `consumer(topic",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1, onDeadLetter: async () => { await up() } }, async () => {})",
+            "does not wait",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1, onDeadLetter: () => { throw new Error('x') } }, async () => {})",
+            "does not throw",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1 }, async () => {}); consumer(t, { retries: 1 }, async () => {})",
+            "already has a consumer",
+        ),
+        (
+            "const p = provider('p', () => { throw new Error('x') })",
+            "a provider answers",
+        ),
+        ("const a = finding('a')", "say which `never`"),
+        ("combined('c', [w, w], 'below zero')", "is not a mutant"),
+        (
+            "const a = mutant('a', 'below zero'); combined('c', [a], 'below zero')",
+            "two mutants or more",
+        ),
+        (
+            "const a = mutant('a', 'below zero'); combined('c', [a, a], 'below zero')",
+            "here twice",
+        ),
+    ] {
+        refused(top(&format!("{lines}{flow}")), 8, says);
+    }
+    let shared = "function no() { throw defer('x') }\nflow('f', async () => {\n  await POST('/a')\n  no()\n})";
+    refused(top(shared), 10, "only a `consumer`");
+    refused(
+        in_flow("w.n = 1\n  throw new Error('x')"),
+        11,
+        "whether an error undoes it depends",
+    );
+    in_flow("if (w.n > 0) throw new Error('x')\n  w.n = 1").unwrap();
+}
+
+/// Each turn of a loop is a wait of its own.
+#[test]
+fn a_loop_that_waits_waits_once_for_each_row() {
+    let model = in_flow("for (const r of rows) { await commit(); r.k = 1 }").unwrap();
+    let (actions, _) = names_of(&model);
+    assert_eq!(actions, ["F", "F_commit_10", "F_commit_10_2"]);
+    assert!(model.tla.contains("![\"row1\"] = 1") && model.tla.contains("![\"row2\"] = 1"));
 }

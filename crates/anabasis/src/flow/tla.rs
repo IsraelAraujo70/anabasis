@@ -350,7 +350,11 @@ pub fn write(
                 rows: f.each.map(|e| rows[e].clone()),
                 message: topic.map(|t| {
                     let tries = format!("0..{}", t.retries);
-                    (names.take(format!("{name}_try")), tries, t.each.map(|e| rows[e].clone()))
+                    (
+                        names.take(format!("{name}_try")),
+                        tries,
+                        t.each.map(|e| rows[e].clone()),
+                    )
                 }),
                 name,
             }
@@ -459,7 +463,13 @@ pub fn write(
          EXTENDS Integers, FiniteSets\n\n",
         source.label.replace(['\n', '\r'], " ")
     );
-    let mut constants: Vec<_> = w.mutants.iter().flatten().chain(w.data.values()).cloned().collect();
+    let mut constants: Vec<_> = w
+        .mutants
+        .iter()
+        .flatten()
+        .chain(w.data.values())
+        .cloned()
+        .collect();
     constants.extend(terms.has(&Term::Faults).then(|| FAULTS.to_string()));
     if !constants.is_empty() {
         out.push_str(&format!("CONSTANTS {}\n\n", constants.join(", ")));
