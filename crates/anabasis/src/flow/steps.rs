@@ -847,7 +847,7 @@ impl<'a> Walker<'a> {
             }
             Step::Do(value) => self.give(value, env, Rc::new(move |e, _| after(e))),
             Step::Send { topic, row, at } => after(self.send(*topic, row.as_ref(), *at, env)),
-            Step::Each(row, entity, body) => {
+            Step::Each(row, entity, _, body) => {
                 let ids = self.program.entities[*entity]
                     .rows
                     .as_ref()
@@ -1123,7 +1123,7 @@ impl<'a> Walker<'a> {
                 None => true,
             },
             Step::Send { .. } => true,
-            Step::Each(_, _, body) => self.only_changes(body),
+            Step::Each(_, _, _, body) => self.only_changes(body),
             _ => false,
         })
     }
@@ -1133,7 +1133,7 @@ impl<'a> Walker<'a> {
             env = match s {
                 Step::If(cond, yes, no) => self.join(cond, yes, no, &env)?,
                 Step::Send { topic, row, at } => self.send(*topic, row.as_ref(), *at, env),
-                Step::Each(row, entity, body) => {
+                Step::Each(row, entity, _, body) => {
                     for id in self.program.entities[*entity].rows.iter().flatten() {
                         let id = self.term(Term::Lit(Lit::Text(id.clone())));
                         env.locals.insert(*row, id);

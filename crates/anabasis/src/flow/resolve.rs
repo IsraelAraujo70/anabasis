@@ -76,7 +76,7 @@ const MAX_ROWS: i64 = 100;
 
 /// How large a flow or a function may be once what it calls is in its place. A
 /// function that calls another twice, which calls another twice, doubles each time.
-const MAX_SIZE: usize = 50_000;
+const MAX_SIZE: usize = 5_000;
 
 const NO_WORDS: &str = "it has to answer words that are known here: `return oneOf('paid', 'refused')`. A \
                         `let` with a text may be any text: say `let answer: 'paid' | 'refused'`";
@@ -482,12 +482,12 @@ impl Resolver {
             all.throws |= uses.throws;
             all.of_consumer |= uses.of_consumer;
             all.sends.extend(uses.sends);
-            for f in uses.functions {
+            for (f, _) in uses.functions {
                 if all.functions.insert(f) {
                     todo.push(self.uses_of_function(f));
                 }
             }
-            for c in uses.constants {
+            for (c, _) in uses.constants {
                 if all.constants.insert(c) {
                     todo.push(self.uses_of_constant(c));
                 }
@@ -547,7 +547,8 @@ impl Resolver {
         }
         self.field_starts.iter().for_each(|v| uses.value(v));
         (self.crashes.iter()).for_each(|c| uses.value(&c.during_provider));
-        uses.constants.extend(self.fixed_uses.borrow().iter());
+        uses.constants
+            .extend(self.fixed_uses.borrow().iter().map(|c| (*c, 1)));
         let used = self.reach(uses);
         for (at, name, swapped) in &self.swapped {
             let found = match swapped {
@@ -592,21 +593,21 @@ impl Resolver {
 
     fn size(&self, uses: Uses, known: &mut Sizes) -> usize {
         let mut size = uses.parts;
-        for f in uses.functions {
+        for (f, turns) in uses.functions {
             let of = match known.functions.get(&f) {
                 Some(of) => *of,
                 None => self.size(self.uses_of_function(f), known),
             };
             known.functions.insert(f, of);
-            size = size.saturating_add(of);
+            size = size.saturating_add(of.saturating_mul(turns));
         }
-        for c in uses.constants {
+        for (c, turns) in uses.constants {
             let of = match known.constants.get(&c) {
                 Some(of) => *of,
                 None => self.size(self.uses_of_constant(c), known),
             };
             known.constants.insert(c, of);
-            size = size.saturating_add(of);
+            size = size.saturating_add(of.saturating_mul(turns));
         }
         size
     }
@@ -708,6 +709,9 @@ impl Resolver {
             }
             if ids.is_empty() {
                 return refuse(count.at, "the list has no ids");
+            }
+            if ids.len() as i64 > MAX_ROWS {
+                return refuse(count.at, format!("at most {MAX_ROWS} ids"));
             }
             return Ok(ids);
         }
@@ -1064,7 +1068,7 @@ impl Resolver {
                             uses.value(start);
                             uses
                         }))
-                        .any(|uses| uses.constants.contains(&c));
+                        .any(|uses| uses.constants.iter().any(|(used, _)| *used == c));
                     if used {
                         return refuse(
                             what.at,
@@ -1259,7 +1263,6 @@ impl Resolver {
                 );
             }
         }
-        self.check_throws(&flows)?;
         for ty in std::mem::take(&mut self.aliases) {
             self.type_of(&ty)?;
         }
@@ -1336,6 +1339,7 @@ impl Resolver {
                 );
             }
         }
+        self.check_throws(&flows)?;
         self.check_sizes(&flows)?;
         let mut steps = Uses::default();
         flows.iter().for_each(|f| steps.flow(f));
@@ -1378,6 +1382,20 @@ impl Resolver {
                     "this flow gets to a `defer` or a `lastTry()`, and only a `consumer` has a \
                      message to put off or to try again",
                 );
+            }
+        }
+        let mut outside: Vec<(At, &Value)> = self.nevers.iter().map(|n| (n.at, &n.is)).collect();
+        outside.extend(self.starts.iter().map(|(at, v)| (*at, v)));
+        for scene in self.scenarios.iter().flat_map(|s| &s.steps) {
+            if let SceneKind::Until(is) | SceneKind::Expect { is, .. } = &scene.kind {
+                outside.push((scene.at, is));
+            }
+        }
+        for (at, value) in outside {
+            let mut uses = Uses::default();
+            uses.value(value);
+            if self.reach(uses).of_consumer {
+                return refuse(at, "only a `consumer` has a last try");
             }
         }
         for f in &self.providers {
@@ -2002,6 +2020,12 @@ impl Resolver {
             None => f.each,
         };
         let row = match (f.source.params.as_slice(), about) {
+            ([], Some(_)) if f.consumer.is_some() => {
+                return refuse(
+                    f.source.at,
+                    "the messages of this topic are about a row: take it, `async (row) => ...`",
+                );
+            }
             ([], _) => None,
             ([p], Some(e)) => {
                 if let Some(t) = &p.ty
@@ -2128,8 +2152,16 @@ impl Resolver {
                 return refuse(source.at, "`onDeadLetter` does not wait: leave `async` out");
             }
             Some(source) => {
+                Self::no_return_type(source)?;
                 let given: Vec<_> = each.map(Type::Row).into_iter().collect();
-                Some(self.version(source, Some(&given))?.0)
+                let (version, _, gives) = self.version(source, Some(&given))?;
+                if gives.is_some() {
+                    return refuse(
+                        source.at,
+                        "nobody gets what `onDeadLetter` gives: it only changes things",
+                    );
+                }
+                Some(version)
             }
             None => None,
         };
@@ -2279,7 +2311,8 @@ impl Resolver {
                 self.locals[row].is_param = true;
                 let body = self.block(body, place);
                 self.scopes.pop();
-                out.push(Step::Each(row, entity, body?));
+                let turns = self.entities[entity].rows.as_ref().map_or(0, Vec::len);
+                out.push(Step::Each(row, entity, turns, body?));
             }
             StmtKind::Block(list) => {
                 // Names were resolved, so the steps need no block of their own.

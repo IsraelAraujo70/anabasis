@@ -332,12 +332,13 @@ impl FlowFile {
                         for ((mut path, from), (_, to)) in changed() {
                             let level = path.pop().unwrap_or_default();
                             let about = path.pop();
-                            if own && row.is_none() {
+                            let more = to.parse::<i64>().ok() > from.parse::<i64>().ok();
+                            // The message that it takes, and not one that it sends.
+                            if own && !more && row.is_none() {
                                 row = about.clone();
                             }
                             let label = &self.program.topics[t].label;
                             let of = about.map(|a| format!(" about {a}")).unwrap_or_default();
-                            let more = to.parse::<i64>().ok() > from.parse::<i64>().ok();
                             messages.push(match (more, level.as_str()) {
                                 (true, "0") => format!("a message{of} waits in '{label}'"),
                                 (true, n) => {

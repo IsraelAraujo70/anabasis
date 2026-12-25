@@ -635,7 +635,11 @@ pub fn write(
                 }
             }
             if let (None, Some(when)) = (from, walked[f].when) {
-                guards.push(w.scope(None, when, &Named::default()));
+                let taken = Named {
+                    level: "level".into(),
+                    ..Named::default()
+                };
+                guards.push(w.scope(None, when, &taken));
             }
             for g in guards {
                 out.push_str(&format!("    /\\ {g}\n"));
@@ -1528,6 +1532,7 @@ struct Size {
 pub fn mutants_in(walked: &[Walked], terms: &Terms) -> HashSet<MutantId> {
     let mut todo = Vec::new();
     for w in walked {
+        todo.extend(w.when);
         roots_of(&w.start, &w.pauses, &mut todo);
         for p in &w.pauses {
             roots_of(&p.tree, &w.pauses, &mut todo);

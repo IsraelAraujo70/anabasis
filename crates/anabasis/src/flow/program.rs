@@ -127,8 +127,8 @@ pub enum Step {
         row: Option<Value>,
         at: At,
     },
-    /// The same steps for each row, in order.
-    Each(LocalId, EntityId, Vec<Step>),
+    /// The same steps for each row, in order. With how many rows there are.
+    Each(LocalId, EntityId, usize, Vec<Step>),
     /// The flow ends with an error, or puts its message off.
     Throw {
         defer: bool,
@@ -188,7 +188,7 @@ pub fn refusals(steps: &[Step], out: &mut Vec<At>) {
                 refusals(yes, out);
                 refusals(no, out);
             }
-            Step::Each(_, _, body) => refusals(body, out),
+            Step::Each(_, _, _, body) => refusals(body, out),
             _ => {}
         }
     }
@@ -344,11 +344,13 @@ pub struct Program {
 }
 
 /// What a piece of the program is made of, before what it calls is in its place.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Uses {
-    /// Each call and each constant, as many times as it is written.
-    pub functions: Vec<FunctionId>,
-    pub constants: Vec<ConstId>,
+    /// Each call and each constant that is written, and in how many turns of a loop.
+    pub functions: Vec<(FunctionId, usize)>,
+    pub constants: Vec<(ConstId, usize)>,
+    /// The turns of the loops around what is being read.
+    turns: usize,
     /// Whether it reads or changes a field.
     pub state: bool,
     /// Whether it asks for the last try, or puts a message off.
@@ -360,9 +362,24 @@ pub struct Uses {
     pub parts: usize,
 }
 
+impl Default for Uses {
+    fn default() -> Self {
+        Uses {
+            functions: Vec::new(),
+            constants: Vec::new(),
+            turns: 1,
+            state: false,
+            of_consumer: false,
+            throws: false,
+            sends: Vec::new(),
+            parts: 0,
+        }
+    }
+}
+
 impl Uses {
     pub fn value(&mut self, v: &Value) {
-        self.parts += 1;
+        self.parts = self.parts.saturating_add(self.turns);
         match v {
             Value::Lit(_) | Value::Defect(_) | Value::Local(_) | Value::OneOf(_) | Value::Maybe => {
             }
@@ -370,10 +387,10 @@ impl Uses {
             Value::Quiet | Value::Running(_) => self.state = true,
             Value::Wait(w) => match &w.kind {
                 WaitKind::Until(v) => self.value(v),
-                WaitKind::Provider(f) => self.functions.push(*f),
+                WaitKind::Provider(f) => self.functions.push((*f, self.turns)),
                 WaitKind::Turn | WaitKind::Answers(_) => {}
             },
-            Value::Const(c) => self.constants.push(*c),
+            Value::Const(c) => self.constants.push((*c, self.turns)),
             Value::Field(_, _, row) => {
                 self.state = true;
                 row.iter().for_each(|r| self.value(r));
@@ -386,7 +403,7 @@ impl Uses {
                 items.iter().for_each(|i| self.value(i));
             }
             Value::Call(f, args) => {
-                self.functions.push(*f);
+                self.functions.push((*f, self.turns));
                 args.iter().for_each(|a| self.value(a));
             }
         }
@@ -394,7 +411,7 @@ impl Uses {
 
     pub fn steps(&mut self, steps: &[Step]) {
         for s in steps {
-            self.parts += 1;
+            self.parts = self.parts.saturating_add(self.turns);
             match s {
                 Step::If(cond, yes, no) => {
                     self.value(cond);
@@ -415,7 +432,12 @@ impl Uses {
                     self.sends.push(*topic);
                     row.iter().for_each(|r| self.value(r));
                 }
-                Step::Each(_, _, body) => self.steps(body),
+                Step::Each(_, _, turns, body) => {
+                    let once = self.turns;
+                    self.turns = once.saturating_mul(*turns);
+                    self.steps(body);
+                    self.turns = once;
+                }
                 Step::Throw { defer, .. } => {
                     self.throws = true;
                     self.of_consumer |= *defer;

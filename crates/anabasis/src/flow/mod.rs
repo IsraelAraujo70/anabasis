@@ -39,6 +39,9 @@ pub const MAX_STATES: u64 = 10_000_000;
 pub const TIMEOUT_S: u64 = 300;
 pub const MAX_MEMORY_MB: u64 = 4096;
 
+/// Enough for a flow of the largest size that is accepted.
+const STACK_BYTES: usize = 1 << 30;
+
 /// The text of a file and the name it has in messages.
 #[derive(Debug)]
 pub struct Text {
@@ -240,7 +243,18 @@ impl FlowFile {
             text: text.trim_start_matches('\u{feff}').to_string(),
         };
         let module = names::module(stem);
-        let compiled = compile(&source, module).and_then(|all| {
+        // A long flow, or a loop over many rows, is walked step inside step.
+        let compiled = std::thread::scope(|scope| {
+            let walk = || compile(&source, module);
+            let thread = std::thread::Builder::new().stack_size(STACK_BYTES);
+            thread.spawn_scoped(scope, walk).map(|t| t.join())
+        });
+        let compiled = match compiled {
+            Ok(Ok(compiled)) => compiled,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(e) => bail!("failed to start the reader: {e}"),
+        };
+        let compiled = compiled.and_then(|all| {
             check_files(&all.0, path)?;
             Ok(all)
         });

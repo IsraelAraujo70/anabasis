@@ -437,11 +437,11 @@ fn a_value_changed_many_times_does_not_make_the_model_explode() {
     let model = in_flow(&lines).unwrap();
     assert!(model.tla.len() < 20_000, "{} bytes", model.tla.len());
     // And under a `some`, where a name has to stay inside.
-    let deep = (0..12).fold("const f0 = (n: number) => n\n".to_string(), |all, i| {
+    let deep = (0..8).fold("const f0 = (n: number) => n\n".to_string(), |all, i| {
         all + &format!("const f{} = (n: number) => f{i}(n) + f{i}(n)\n", i + 1)
     });
     let model = top(&format!(
-        "{deep}flow('f', async () => {{ await POST('/a') }})\nnever('x', () => rows.some((r) => f12(r.k) > 1))"
+        "{deep}flow('f', async () => {{ await POST('/a') }})\nnever('x', () => rows.some((r) => f8(r.k) > 1))"
     ));
     let size = model.unwrap().tla.len();
     assert!(size < 20_000, "{size} bytes");
@@ -469,14 +469,14 @@ fn functions_that_double_each_other_are_refused_and_not_tried() {
     let result = top(&format!(
         "{deep}flow('f', async () => {{ await POST('/a') }})"
     ));
-    refused(result, 22, "too large with everything that it calls");
+    refused(result, 18, "too large with everything that it calls");
     let deep = (0..40).fold("function g0() { w.n = 1 }\n".to_string(), |all, i| {
         all + &format!("function g{}() {{ g{i}(); g{i}() }}\n", i + 1)
     });
     let result = top(&format!(
         "{deep}flow('f', async () => {{ await POST('/a') }})"
     ));
-    refused(result, 22, "too large with everything that it calls");
+    refused(result, 18, "too large with everything that it calls");
 }
 
 #[test]
@@ -612,7 +612,7 @@ fn constants_and_swaps_count_for_the_size_too() {
     let chain = (0..40).fold("const a0 = 1\n".to_string(), |all, i| {
         all + &format!("const a{} = a{i} + a{i}\n", i + 1)
     });
-    refused(top(&format!("{chain}{flow}")), 22, "too large");
+    refused(top(&format!("{chain}{flow}")), 19, "too large");
     let calls = |f: &str, n| {
         (0..n)
             .map(|_| format!("{f}()"))
@@ -1166,6 +1166,30 @@ fn queues_are_checked() {
             "const p = provider('p', () => { throw new Error('x') })",
             "a provider answers",
         ),
+        (
+            "const t = topic('t', rows); consumer(t, { retries: 1 }, async () => {})",
+            "are about a row: take it",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1, onDeadLetter: () => w.n === 0 }, async () => {})",
+            "nobody gets what `onDeadLetter` gives",
+        ),
+        (
+            "const t = topic('t'); consumer(t, { retries: 1, onDeadLetter: (): void => { w.n = 1 } }, async () => {})",
+            "leave the type out",
+        ),
+        (
+            "never('x', () => w.on && lastTry())",
+            "only a `consumer` has a last try",
+        ),
+        (
+            "const v = one('V', { last: lastTry() })",
+            "only a `consumer` has a last try",
+        ),
+        (
+            "crashes(1, { duringProvider: lastTry() })",
+            "only a `consumer` has a last try",
+        ),
         ("const a = finding('a')", "say which `never`"),
         ("combined('c', [w, w], 'below zero')", "is not a mutant"),
         (
@@ -1187,6 +1211,47 @@ fn queues_are_checked() {
         "whether an error undoes it depends",
     );
     in_flow("if (w.n > 0) throw new Error('x')\n  w.n = 1").unwrap();
+}
+
+#[test]
+fn when_a_message_is_taken_is_part_of_what_a_consumer_does() {
+    let model = top("const early = mutant('m', 'below zero')
+const asked = topic('asked')
+flow('f', async () => { await POST('/a'); asked.send() })
+consumer(asked, { retries: 1 }, async () => {
+  await until(() => w.on || early || lastTry())
+  w.n = 1
+})")
+    .unwrap();
+    assert!(
+        model.tla.contains("(((w_on \\/ M) \\/ (level = 1)))")
+            || model.tla.contains("((w_on \\/ M) \\/ (level = 1))"),
+        "{}",
+        model.tla
+    );
+}
+
+/// A loop counts once for each row, and one inside another multiplies.
+#[test]
+fn loops_inside_loops_are_refused_and_not_tried() {
+    for body in [
+        "for (const a of many100) for (const b of many100) for (const c of many100) a.k += 1",
+        "if (w.on) for (const a of many100) for (const b of many100) a.k += 1",
+    ] {
+        let text = format!(
+            "const many100 = many('M', 100, {{ k: 0 }})\nflow('f', async () => {{\n  await POST('/a')\n  {body}\n}})"
+        );
+        refused(top(&text), 10, "too large with everything");
+    }
+    let ids = (0..101)
+        .map(|i| format!("'r{i}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    refused(
+        top(&format!("const a = many('A', [{ids}], {{ k: 0 }})")),
+        8,
+        "at most 100",
+    );
 }
 
 /// Each turn of a loop is a wait of its own.

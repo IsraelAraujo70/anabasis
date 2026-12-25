@@ -1031,3 +1031,28 @@ scenario('too soon', async () => {
         "'NEW'"
     );
 }
+
+/// A consumer that sends to its own topic is still about the message it has.
+#[test]
+fn a_consumer_is_told_with_its_own_row() {
+    let text = "import { commit, consumer, flow, many, never, one, POST, topic } from 'anabasis'
+const items = many('Item', ['item1', 'item2'], { status: ['NEW', 'DONE'] })
+const s = one('S', { bad: false })
+const q = topic('q', items)
+flow('start', items, { times: 1 }, async (item) => {
+  await POST('/start', { item })
+  item.status = 'DONE'
+  q.send(item)
+})
+consumer(q, { retries: 0 }, async (item) => {
+  await commit()
+  for (const other of items) if (other !== item && other.status === 'NEW') { q.send(other); s.bad = true }
+})
+never('bad', () => s.bad)
+";
+    let dir = project(&[("own.ts", text)]);
+    let report = json(&check(dir.path(), &["own.ts"]));
+    let steps = &report["checks"][0]["flow"]["story"]["steps"];
+    let rows: Vec<_> = (0..3).map(|i| steps[i]["row"].clone()).collect();
+    assert_eq!(rows, ["item1", "item1", "item1"], "{steps}");
+}
