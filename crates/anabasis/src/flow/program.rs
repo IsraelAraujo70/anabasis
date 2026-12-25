@@ -394,8 +394,16 @@ pub struct Never {
     pub at: At,
 }
 
+/// How far `check` searches, where the file says it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits {
+    pub states: Option<u64>,
+    pub memory_mb: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct Program {
+    pub limits: Option<Limits>,
     pub entities: Vec<Entity>,
     pub constants: Vec<Swappable<Value>>,
     pub functions: Vec<Function>,
