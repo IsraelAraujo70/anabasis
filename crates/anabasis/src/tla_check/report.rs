@@ -89,6 +89,12 @@ pub struct FlowView {
     /// The `never` that the mutant must break.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breaks: Option<String>,
+    /// The scenario that the design has to be able to follow to its end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<Sentence>,
+    /// The step that a scenario never gets past.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stops_at: Option<Sentence>,
     /// How a `never` happens, for an unexpected result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub story: Option<Story>,
@@ -111,6 +117,8 @@ pub struct Extra {
     pub control: Option<RunResult>,
     /// The guards of the design that never refuse.
     pub idle_guards: Vec<usize>,
+    /// The step, from 0, that a scenario never gets past.
+    pub stuck: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,7 +256,18 @@ fn flow_view(
         Actual::Violates { name, .. } if *status != ItemStatus::Ok => file.story(&told.trace, name),
         _ => None,
     };
+    let stops_at = extra.stuck.and_then(|step| file.scene(*c, step));
     let message = match (&result.actual, &about.breaks) {
+        (Actual::Violates { .. }, _) if about.scenario.is_some() => {
+            "the design follows it to its end".into()
+        }
+        (Actual::Pass, _) if about.scenario.is_some() => match &stops_at {
+            Some((text, line)) => format!(
+                "the design never gets past line {line} of this scenario: `{text}`. A flow that it \
+                 does not call does not begin, except those of `clock`"
+            ),
+            None => "the design never gets to the end of this scenario".into(),
+        },
         (Actual::Violates { .. }, Some(b)) if alone.is_some() => match &told.actual {
             Actual::Budget(kind) => format!(
                 "breaks '{b}', but the search of its data without its defect did not end \
@@ -288,19 +307,24 @@ fn flow_view(
         ),
         (Actual::Error(e) | Actual::Invalid(e), _) => format!("the checker failed: {e}"),
     };
+    let design = about.mutant.is_none() && about.scenario.is_none();
     let warnings = match about.mutant {
+        _ if !design => Vec::new(),
         None => file.warnings(&extra.idle_guards),
         Some(_) => Vec::new(),
     };
     let view = FlowView {
         warnings: warnings.into_iter().map(sentence).collect(),
         untested: match about.mutant {
+            _ if !design => Vec::new(),
             None => file.untested_rules().into_iter().map(sentence).collect(),
             Some(_) => Vec::new(),
         },
         file: about.file,
         mutant: about.mutant.map(sentence),
         breaks: about.breaks,
+        scenario: about.scenario.map(sentence),
+        stops_at: stops_at.map(sentence),
         story,
         growth,
     };
@@ -448,6 +472,9 @@ fn expected(item: &CheckItem) -> String {
             breaks: Some(b),
             ..
         }) => format!("the mutant '{}' breaks '{}'", md_cell(&m.text), md_cell(b)),
+        Some(FlowView {
+            scenario: Some(s), ..
+        }) => format!("the scenario '{}' can happen", md_cell(&s.text)),
         Some(_) => "no `never` happens".into(),
     }
 }

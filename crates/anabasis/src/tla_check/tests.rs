@@ -968,24 +968,25 @@ fn workers_are_shared_by_the_jobs_and_capped_by_the_manifest() {
 }
 
 /// Two runs may write the generated model of a flow file at the same time, so
-/// what is checked is never read back from the disk.
+/// what is checked is never read back from the disk. Nor is what it extends.
 #[test]
 fn a_model_given_as_text_is_not_read_from_the_disk() {
-    let cfg = cfg_for("Tiny");
     let limits = Limits {
         workers: 2,
         ..Limits::default()
     };
-    for dir in ["nowhere", "/nowhere", "./no/../where"] {
-        let (spec, conf) = (
-            Path::new(dir).join("Counter.tla"),
-            Path::new(dir).join("Counter.cfg"),
-        );
-        let result = run_text((&spec, COUNTER), (&conf, &cfg), limits);
+    let more = "---- MODULE More ----\nEXTENDS Counter\nTiny3 == n <= 1\n====\n";
+    let counter = ("Counter.tla".to_string(), COUNTER.to_string());
+    let more = ("More.tla".to_string(), more.to_string());
+    for (modules, rule) in [
+        (vec![counter.clone()], "Tiny"),
+        (vec![more, counter], "Tiny3"),
+    ] {
+        let result = run_text(modules, &cfg_for(rule), limits);
         let wanted = Actual::Violates {
             kind: "invariant".into(),
-            name: "Tiny".into(),
+            name: rule.into(),
         };
-        assert_eq!(result.actual, wanted, "{dir}");
+        assert_eq!(result.actual, wanted, "{rule}");
     }
 }

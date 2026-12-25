@@ -227,11 +227,7 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
             limits.max_memory = limits.max_memory.or(Some(flow::MAX_MEMORY_MB << 20));
             // A flow that ends is not a deadlock.
             limits.check_deadlock = false;
-            run_text(
-                (&check.spec, file.tla()),
-                (&check.cfg, file.cfg(*c)),
-                limits,
-            )
+            run_text(file.modules(*c), file.cfg(*c), limits)
         }
     };
     let mut extra = report::Extra::default();
@@ -245,10 +241,18 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
                     return RunResult::of(Actual::Budget(BudgetKind::Timeout));
                 }
             }
-            run_text((&check.spec, file.tla()), (&check.cfg, cfg), limits)
+            run_text(file.modules(*c), cfg, limits)
         };
         match &result.actual {
             Actual::Violates { .. } => extra.control = file.control(*c).map(run),
+            // The scenario does not end: the first step that it never gets past.
+            Actual::Pass if check.expect != Expect::Pass => {
+                let stops = file.stops(*c);
+                let last = stops.len();
+                let gets = |cfg: &String| matches!(run(cfg).actual, Actual::Violates { .. });
+                let past = stops.iter().skip(1).position(gets);
+                extra.stuck = Some(past.map_or(0, |i| last - 1 - i));
+            }
             Actual::Pass if check.expect == Expect::Pass => {
                 extra.idle_guards = guards::idle(file, result.distinct, run);
             }

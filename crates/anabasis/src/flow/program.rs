@@ -205,8 +205,55 @@ pub struct Flow {
     /// How many runs may be in the middle at once, when the file says it.
     pub at_once: Option<(i64, At)>,
     pub steps: Vec<Step>,
-    /// What starts it.
+    pub start: Start,
+    /// Where the file says what starts it.
     pub at: At,
+}
+
+/// What starts a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    Request,
+    /// Time, which passes by itself.
+    Clock,
+    /// A provider that calls, or a person.
+    Event,
+}
+
+/// A path that has to be possible, from its first step to its last.
+#[derive(Debug)]
+pub struct Scenario {
+    pub label: String,
+    pub at: At,
+    pub steps: Vec<Scene>,
+}
+
+#[derive(Debug)]
+pub struct Scene {
+    pub at: At,
+    pub kind: SceneKind,
+}
+
+#[derive(Debug)]
+pub enum SceneKind {
+    /// Flows that begin, in any order, each with its row.
+    Calls(Vec<(usize, Option<String>)>),
+    /// Some run waits for this provider.
+    Called(FunctionId),
+    /// The provider answers this.
+    Answers(FunctionId, String),
+    /// This is true, now or in a while.
+    Holds(Value),
+}
+
+/// What stands for a provider in a test: a file of `providers/`, or a program
+/// with a mode for each answer.
+#[derive(Debug)]
+pub struct StandIn {
+    pub at: At,
+    pub name: String,
+    pub words: Vec<String>,
+    pub has_modes: bool,
 }
 
 /// The process may die while a flow waits.
@@ -234,6 +281,10 @@ pub struct Program {
     pub flows: Vec<Flow>,
     pub nevers: Vec<Never>,
     pub crashes: Option<Crashes>,
+    pub scenarios: Vec<Scenario>,
+    pub stand_ins: Vec<StandIn>,
+    /// Files that have to exist beside this one.
+    pub files: Vec<(At, String)>,
     /// The names of the locals, by id.
     pub locals: Vec<String>,
     /// Whether each local is a parameter.

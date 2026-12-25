@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ast::{At, Op};
 use super::names::{Names, capital, slug};
-use super::program::{FunctionId, Lit, LocalId, MutantId, Over, Program, refusals};
+use super::program::{
+    FunctionId, Lit, LocalId, MutantId, Over, Program, SceneKind, Start, refusals,
+};
 use super::steps::{Id, Pause, Term, Terms, Tree, Var, Walked, value};
 use super::{Changes, Text};
 
@@ -41,10 +43,14 @@ pub struct Action {
     pub answer: Option<String>,
     /// The process died while it waited.
     pub crash: bool,
+    /// The place where it waited.
+    pause: Option<usize>,
 }
 
 #[derive(Debug)]
 pub struct ModelCheck {
+    /// The scenario that it follows, and not a rule.
+    pub scenario: Option<usize>,
     /// `None` for the design, or the mutant that is on and the rule it breaks.
     pub mutant: Option<(MutantId, usize)>,
     /// The name of the mutant in names of checks and files; empty for the design.
@@ -73,6 +79,20 @@ pub struct Model {
     pub rules: Vec<String>,
     pub checks: Vec<ModelCheck>,
     pub guards: Vec<Guard>,
+    /// The module with the scenarios, when there are some.
+    pub scenarios: Option<Scenarios>,
+}
+
+/// The scenarios as TLA+: each one is the model walked under its steps.
+#[derive(Debug)]
+pub struct Scenarios {
+    pub module: String,
+    pub tla: String,
+    /// For each scenario, the rule that says that it never gets to each step,
+    /// and last to its end.
+    pub never: Vec<Vec<String>>,
+    /// For each scenario, its configuration without the rules.
+    pub cfg: Vec<String>,
 }
 
 /// What has a name in this part of the model.
@@ -196,6 +216,15 @@ pub fn write(
         .collect();
     let never: Vec<Id> = (program.nevers.iter())
         .map(|n| value(program, &n.is, terms))
+        .collect();
+    let scenes: Vec<Vec<Option<Id>>> = (program.scenarios.iter())
+        .map(|s| {
+            let holds = |kind: &SceneKind| match kind {
+                SceneKind::Holds(is) => Some(value(program, is, terms)),
+                _ => None,
+            };
+            s.steps.iter().map(|s| holds(&s.kind)).collect()
+        })
         .collect();
     let terms = &*terms.borrow();
     let mut names = Names::default();
@@ -394,6 +423,7 @@ pub fn write(
             at,
             answer,
             crash,
+            pause: None,
         };
         steps.push((
             action(waiting.name.clone(), flow.at, None, false),
@@ -427,7 +457,8 @@ pub fn write(
                 steps.push((action(names.take(name), p.at, None, true), Some(i), tree));
             }
         }
-        for (action, from, tree) in steps {
+        for (mut action, from, tree) in steps {
+            action.pause = from;
             let params = waiting.params(waiting.waits());
             let (mut head, name) = (action.name.clone(), &action.name);
             if !params.is_empty() {
@@ -487,6 +518,11 @@ pub fn write(
             actions.push(action);
         }
     }
+    let scenarios = (!program.scenarios.is_empty()).then(|| {
+        w.scenarios(
+            program, walked, &flows, &actions, &next, &scenes, &module, &mut names,
+        )
+    });
     out.push_str("\nNext ==\n");
     for line in &next {
         out.push_str(&format!("    \\/ {line}\n"));
@@ -511,6 +547,7 @@ pub fn write(
         name: String::new(),
         cfg: w.cfg(On::Nothing, &rules),
         control: None,
+        scenario: None,
     }];
     let mut check_names = Names::default();
     for (m, mutant) in program.mutants.iter().enumerate() {
@@ -526,12 +563,24 @@ pub fn write(
                     format!("{name}-{}", i + 1)
                 },
                 cfg: w.cfg(On::Mutant(m), std::slice::from_ref(&rules[*rule])),
+                scenario: None,
                 control: (w.data.contains_key(&m))
                     .then(|| w.cfg(On::DataOf(m), std::slice::from_ref(&rules[*rule]))),
             });
         }
     }
+    for (i, scenario) in program.scenarios.iter().enumerate() {
+        let all = scenarios.as_ref().expect("there are scenarios");
+        checks.push(ModelCheck {
+            mutant: None,
+            name: check_names.take(slug(&scenario.label).to_lowercase()),
+            cfg: all.stops(i, scenario.steps.len()),
+            control: None,
+            scenario: Some(i),
+        });
+    }
     let model = Model {
+        scenarios,
         module,
         tla: out,
         variables,
@@ -557,7 +606,176 @@ fn hang(prefix: &str, lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+impl Scenarios {
+    /// The configuration that asks whether scenario `i` never gets past its
+    /// first `steps` steps.
+    pub fn stops(&self, i: usize, steps: usize) -> String {
+        format!(
+            "{}INVARIANTS\n  {}\n",
+            self.cfg[i],
+            self.never[i][steps - 1]
+        )
+    }
+}
+
 impl Writer<'_> {
+    /// A module where the model only does what a scenario lets it: the flows it
+    /// calls begin when it calls them, and a provider that it speaks for answers
+    /// what it says. What the system does by itself, and time, go on. Nobody dies.
+    #[allow(clippy::too_many_arguments)]
+    fn scenarios(
+        &self,
+        program: &Program,
+        walked: &[Walked],
+        flows: &[Waiting],
+        actions: &[Action],
+        next: &[String],
+        scenes: &[Vec<Option<Id>>],
+        model: &str,
+        names: &mut Names,
+    ) -> Scenarios {
+        let module = format!("{model}_scenarios");
+        let mut tla = format!(
+            "---- MODULE {module} ----\n\\* Generated, as {model}. The scenarios of the file.\n\
+             EXTENDS {model}\n\n\\* The step to do now, and its calls that have not begun.\n\
+             VARIABLES now, left\n"
+        );
+        // A request that is refused, or that changes nothing, is a call too.
+        let nothing: Vec<String> = (0..flows.len())
+            .map(|f| {
+                let mut paths = Vec::new();
+                walked[f].start.no_steps(&mut Vec::new(), &mut paths);
+                let ways = paths.iter().map(|(_, conds)| {
+                    let conds = conds.iter().map(|(cond, holds)| {
+                        let cond = self.scope(None, *cond, &Named::default());
+                        if *holds { cond } else { format!("~{cond}") }
+                    });
+                    let all: Vec<_> = conds.chain(["TRUE".to_string()]).collect();
+                    format!("({})", all.join(" /\\ "))
+                });
+                let ways: Vec<_> = ways.chain(["FALSE".to_string()]).collect();
+                let name = names.take(format!("Nothing_{}", flows[f].name));
+                let param = if flows[f].rows.is_some() { "(key)" } else { "" };
+                tla.push_str(&format!("\n{name}{param} == {}\n", ways.join(" \\/ ")));
+                name
+            })
+            .collect();
+        let (mut never, mut cfg) = (Vec::new(), Vec::new());
+        for (i, scenario) in program.scenarios.iter().enumerate() {
+            let speaks = |f: &FunctionId| {
+                (scenario.steps.iter())
+                    .any(|s| matches!(&s.kind, SceneKind::Answers(p, _) if p == f))
+            };
+            let provider = |a: &Action| {
+                let pause = a.pause.map(|p| &walked[a.flow].pauses[p])?;
+                pause.provider.filter(|_| !a.crash)
+            };
+            let alone = actions.iter().zip(next).filter(|(a, _)| match a.pause {
+                None => program.flows[a.flow].start == Start::Clock,
+                Some(_) => !a.crash && !provider(a).is_some_and(|f| speaks(&f)),
+            });
+            let name = names.take(format!("Scenario_{}", i + 1));
+            tla.push_str(&format!("\n{name}_calls == <<"));
+            let calls: Vec<_> = (scenario.steps.iter())
+                .map(|s| match &s.kind {
+                    SceneKind::Calls(all) => format!("1..{}", all.len()),
+                    _ => "{}".into(),
+                })
+                .chain(["{}".into()])
+                .collect();
+            tla.push_str(&format!("{}>>\n\n{name}_next ==\n", calls.join(", ")));
+            for (_, step) in alone {
+                tla.push_str(&format!("    \\/ ({step}) /\\ UNCHANGED <<now, left>>\n"));
+            }
+            let on = format!("now' = now + 1 /\\ left' = {name}_calls[now + 1]");
+            for (n, scene) in scenario.steps.iter().enumerate() {
+                let n = n + 1;
+                match &scene.kind {
+                    SceneKind::Calls(all) => {
+                        for (c, (f, id)) in all.iter().enumerate() {
+                            let (waiting, c) = (&flows[*f], c + 1);
+                            let id = id.as_ref().map(|id| text(id));
+                            let given = |run: Option<&str>| {
+                                let all: Vec<_> = id.as_deref().into_iter().chain(run).collect();
+                                match all.is_empty() {
+                                    true => String::new(),
+                                    false => format!("({})", all.join(", ")),
+                                }
+                            };
+                            let begins = match waiting.waits() {
+                                true => format!(
+                                    "\\E self \\in 1..{} : {}{}",
+                                    waiting.runs,
+                                    waiting.name,
+                                    given(Some("self"))
+                                ),
+                                false => format!("{}{}", waiting.name, given(None)),
+                            };
+                            tla.push_str(&format!(
+                                "    \\/ now = {n} /\\ {c} \\in left\n       /\\ \\/ {begins}\n          \
+                                 \\/ {}{} /\\ UNCHANGED vars\n       /\\ IF left = {{{c}}} THEN {on}\n          \
+                                 ELSE now' = now /\\ left' = left \\ {{{c}}}\n",
+                                nothing[*f],
+                                given(None),
+                            ));
+                        }
+                    }
+                    SceneKind::Called(p) => {
+                        let places = flows.iter().zip(walked).filter_map(|(w, walked)| {
+                            let at: Vec<_> = (walked.pauses.iter().zip(&w.places))
+                                .filter(|(pause, _)| pause.provider == Some(*p))
+                                .map(|(_, place)| place.as_str())
+                                .collect();
+                            let some = format!("\\in {{{}}}", at.join(", "));
+                            (!at.is_empty()).then(|| w.someone(&some))
+                        });
+                        let places: Vec<_> = places.chain(["FALSE".to_string()]).collect();
+                        tla.push_str(&format!(
+                            "    \\/ now = {n} /\\ ({}) /\\ {on} /\\ UNCHANGED vars\n",
+                            places.join(" \\/ ")
+                        ));
+                    }
+                    SceneKind::Answers(p, word) => {
+                        // An answer that depends on the state has no name of its own.
+                        let answers = actions.iter().zip(next).filter(|(a, _)| {
+                            provider(a) == Some(*p) && a.answer.as_ref().is_none_or(|a| a == word)
+                        });
+                        for (_, step) in answers {
+                            tla.push_str(&format!("    \\/ now = {n} /\\ ({step}) /\\ {on}\n"));
+                        }
+                    }
+                    SceneKind::Holds(_) => {
+                        let is = scenes[i][n - 1].expect("it was read");
+                        tla.push_str(&format!(
+                            "    \\/ now = {n} /\\ {} /\\ {on} /\\ UNCHANGED vars\n",
+                            self.scope(None, is, &Named::default())
+                        ));
+                    }
+                }
+            }
+            tla.push_str(&format!(
+                "\n{name} == Init /\\ now = 1 /\\ left = {name}_calls[1]\n    \
+                 /\\ [][{name}_next]_<<vars, now, left>>\n"
+            ));
+            let stops = (1..=scenario.steps.len()).map(|n| {
+                let stop = names.take(format!("Stops_{}_{n}", i + 1));
+                tla.push_str(&format!("\n{stop} == now # {}\n", n + 1));
+                stop
+            });
+            never.push(stops.collect());
+            let design = self.cfg(On::Nothing, &[]);
+            let constants = design.replace("SPECIFICATION Spec", &format!("SPECIFICATION {name}"));
+            cfg.push(constants.replace("INVARIANTS\n", ""));
+        }
+        tla.push_str("====\n");
+        Scenarios {
+            module,
+            tla,
+            never,
+            cfg,
+        }
+    }
+
     fn cfg(&self, on: On, rules: &[String]) -> String {
         let mut out = String::from("SPECIFICATION Spec\n");
         if !self.mutants.is_empty() {
@@ -683,25 +901,28 @@ impl Writer<'_> {
         let mut guards = Vec::new();
         for (f, flow) in program.flows.iter().enumerate() {
             let mut paths = Vec::new();
-            walked[f].start.refusals(&mut Vec::new(), &mut paths);
+            walked[f].start.no_steps(&mut Vec::new(), &mut paths);
             let mut places = Vec::new();
             refusals(&flow.steps, &mut places);
             for at in places {
-                let ways = paths.iter().filter(|(a, _)| *a == at).map(|(_, conds)| {
-                    let mut all: Vec<String> = Vec::new();
-                    all.extend(left[f].iter().map(|l| format!("{l} > 0")));
-                    // Without a free place the request does not come in now.
-                    all.extend(flows[f].waits().then(|| {
-                        let (at, slot, runs) = (&flows[f].at, flows[f].slot(), flows[f].runs);
-                        format!("(\\E self \\in 1..{runs} : {at}{slot} = {IDLE})")
-                    }));
-                    all.extend(conds.iter().map(|(cond, holds)| {
-                        let cond = self.scope(None, *cond, &Named::default());
-                        if *holds { cond } else { format!("~{cond}") }
-                    }));
-                    all.push("TRUE".into());
-                    format!("({})", all.join(" /\\ "))
-                });
+                let ways = paths
+                    .iter()
+                    .filter(|(a, _)| *a == Some(at))
+                    .map(|(_, conds)| {
+                        let mut all: Vec<String> = Vec::new();
+                        all.extend(left[f].iter().map(|l| format!("{l} > 0")));
+                        // Without a free place the request does not come in now.
+                        all.extend(flows[f].waits().then(|| {
+                            let (at, slot, runs) = (&flows[f].at, flows[f].slot(), flows[f].runs);
+                            format!("(\\E self \\in 1..{runs} : {at}{slot} = {IDLE})")
+                        }));
+                        all.extend(conds.iter().map(|(cond, holds)| {
+                            let cond = self.scope(None, *cond, &Named::default());
+                            if *holds { cond } else { format!("~{cond}") }
+                        }));
+                        all.push("TRUE".into());
+                        format!("({})", all.join(" /\\ "))
+                    });
                 let ways: Vec<_> = ways.collect();
                 let never = (!ways.is_empty()).then(|| {
                     let name = names.take(format!("Unrefused_{}", guards.len() + 1));

@@ -4,7 +4,6 @@
 //! small one asks, for a limit that doubles, whether some number passes it: a
 //! field that needs many steps to get there is one that goes up again and again.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::runner::{Actual, Limits, run_text};
@@ -30,8 +29,8 @@ pub fn find(file: &FlowFile, check: usize, workers: usize) -> Option<Growth> {
             check_deadlock: false,
             workers,
         };
-        let spec = file.tla_path();
-        let result = run_text((&spec, &tla), (Path::new("growth.cfg"), &cfg), limits);
+        let (name, _) = file.modules(check).swap_remove(0);
+        let result = run_text(vec![(name, tla)], &cfg, limits);
         let Actual::Violates { name, .. } = &result.actual else {
             return None;
         };

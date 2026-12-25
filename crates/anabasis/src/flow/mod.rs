@@ -10,6 +10,7 @@
 mod ast;
 mod names;
 mod program;
+mod providers;
 mod resolve;
 mod steps;
 mod story;
@@ -176,6 +177,51 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
     Ok((program, model, changes))
 }
 
+/// The files that a flow file names: what stands for each provider, which has to
+/// give every answer of the design, and what a test needs before it begins.
+fn check_files(program: &Program, path: &Path) -> Read<()> {
+    for (at, name) in &program.files {
+        let file = path.parent().unwrap_or(Path::new("")).join(name);
+        if !file.is_file() {
+            return ast::refuse(*at, format!("there is no file '{}'", file.display()));
+        }
+    }
+    for s in &program.stand_ins {
+        let file = project_of(path)
+            .join("providers")
+            .join(format!("{}.ts", s.name));
+        if s.has_modes {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            return ast::refuse(
+                s.at,
+                format!(
+                    "there is no '{}'. Write it, or say the mode of a program of your own for \
+                     each answer: `answers(charge, '{}', {{ paid: 'default' }})`",
+                    file.display(),
+                    s.name
+                ),
+            );
+        };
+        let source = Text {
+            label: file.display().to_string(),
+            text,
+        };
+        let answers = match providers::read(&source.text) {
+            Ok(answers) => answers,
+            Err(refusal) => return ast::refuse(s.at, source.say(&refusal)),
+        };
+        if let Some(word) = s.words.iter().find(|w| !answers.contains(*w)) {
+            return ast::refuse(
+                s.at,
+                format!("no route of '{}' answers '{word}'", file.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
 impl FlowFile {
     /// Reads a flow file. `label` is how messages name it. An error has the line
     /// and what to write instead.
@@ -190,7 +236,11 @@ impl FlowFile {
             text: text.trim_start_matches('\u{feff}').to_string(),
         };
         let module = names::module(stem);
-        let (program, model, changes) = match compile(&source, module) {
+        let compiled = compile(&source, module).and_then(|all| {
+            check_files(&all.0, path)?;
+            Ok(all)
+        });
+        let (program, model, changes) = match compiled {
             Ok(all) => all,
             Err(refusal) => bail!("{}", source.say(&refusal)),
         };
@@ -203,7 +253,8 @@ impl FlowFile {
         })
     }
 
-    /// The checks of the file: the design, and each mutant with each rule it breaks.
+    /// The checks of the file: the design, each mutant with each rule it breaks,
+    /// and each scenario.
     pub fn checks(&self) -> usize {
         self.model.checks.len()
     }
@@ -211,17 +262,46 @@ impl FlowFile {
     /// The name of a check after the name of the file; `None` for the design.
     pub fn check_name(&self, check: usize) -> Option<&str> {
         let c = &self.model.checks[check];
-        c.mutant.map(|_| c.name.as_str())
+        (c.mutant.is_some() || c.scenario.is_some()).then_some(c.name.as_str())
     }
 
-    /// The invariant that the check must violate; `None` when it must hold.
+    /// The invariant that the check must violate; `None` when it must hold. A
+    /// scenario has to violate the one that says that it never ends.
     pub fn must_break(&self, check: usize) -> Option<&str> {
+        if let (Some(i), Some(all)) = (self.model.checks[check].scenario, &self.model.scenarios) {
+            return all.never[i].last().map(String::as_str);
+        }
         let (_, rule) = self.model.checks[check].mutant?;
         Some(&self.model.rules[rule])
     }
 
-    pub fn tla(&self) -> &str {
-        &self.model.tla
+    /// The modules of a check by file name, the one to run first.
+    pub fn modules(&self, check: usize) -> Vec<(String, String)> {
+        let model = &self.model;
+        let mut all = vec![(format!("{}.tla", model.module), model.tla.clone())];
+        if let (Some(_), Some(s)) = (model.checks[check].scenario, &model.scenarios) {
+            all.insert(0, (format!("{}.tla", s.module), s.tla.clone()));
+        }
+        all
+    }
+
+    /// The configurations that ask whether a scenario never gets past its last
+    /// step, the one before, and so on to its first.
+    pub fn stops(&self, check: usize) -> Vec<String> {
+        match (self.model.checks[check].scenario, &self.model.scenarios) {
+            (Some(i), Some(all)) => (1..=all.never[i].len())
+                .rev()
+                .map(|steps| all.stops(i, steps))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The step of a scenario by its number, from 0, as the file has it.
+    pub fn scene(&self, check: usize, step: usize) -> Option<(String, usize)> {
+        let scenario = &self.program.scenarios[self.model.checks[check].scenario?];
+        let place = self.source.place(scenario.steps.get(step)?.at);
+        Some((place.text.to_string(), place.line))
     }
 
     pub fn cfg(&self, check: usize) -> &str {
@@ -232,6 +312,9 @@ impl FlowFile {
     /// `None` when the file has no numbers.
     pub fn numbers_within(&self, check: usize, limit: i64) -> Option<(String, String)> {
         let model = &self.model;
+        if model.checks[check].scenario.is_some() {
+            return None;
+        }
         let (mut tla, mut cfg) = (model.tla.trim_end().trim_end_matches('=').to_string(), {
             let cfg = self.cfg(check);
             cfg[..=cfg.find("\nINVARIANTS\n")?].to_string()
@@ -269,8 +352,8 @@ impl FlowFile {
         Some((entity.rows.is_some(), number))
     }
 
-    pub fn tla_path(&self) -> PathBuf {
-        self.dist.join(format!("{}.tla", self.model.module))
+    pub fn tla_path(&self, check: usize) -> PathBuf {
+        self.dist.join(&self.modules(check)[0].0)
     }
 
     pub fn cfg_path(&self, check: usize) -> PathBuf {
@@ -288,6 +371,10 @@ impl FlowFile {
         About {
             file: self.source.label.clone(),
             rules: self.program.nevers.len(),
+            scenario: c.scenario.map(|i| {
+                let s = &self.program.scenarios[i];
+                (s.label.clone(), line(s.at))
+            }),
             mutant: c.mutant.map(|(m, _)| {
                 let m = &self.program.mutants[m];
                 (m.label.clone(), line(m.at))
@@ -344,7 +431,10 @@ impl FlowFile {
     /// Writes the model next to the project, for who wants to see it or to run it
     /// with another checker. The check itself does not read these files.
     pub fn write_model(&self) -> Result<()> {
-        let mut files = vec![(self.tla_path(), self.model.tla.clone())];
+        let mut files = vec![(self.tla_path(0), self.model.tla.clone())];
+        if let Some(s) = &self.model.scenarios {
+            files.push((self.dist.join(format!("{}.tla", s.module)), s.tla.clone()));
+        }
         let mut manifest = format!(
             "# Generated from {}. Do not edit it: change that file.\nversion: 1\nchecks:\n",
             self.source.label.replace(['\n', '\r'], " ")
@@ -358,8 +448,8 @@ impl FlowFile {
             };
             let _ = writeln!(
                 manifest,
-                "  - {{ name: \"{name}\", spec: {}.tla, cfg: {}, expect: {expect} }}",
-                self.model.module,
+                "  - {{ name: \"{name}\", spec: {}, cfg: {}, expect: {expect} }}",
+                self.modules(c)[0].0,
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
             files.push((path, self.cfg(c).to_string()));
@@ -407,20 +497,25 @@ pub struct About {
     pub file: String,
     /// How many `never` the file has.
     pub rules: usize,
+    /// The scenario that is followed, and its line.
+    pub scenario: Option<(String, usize)>,
     /// The mutant that is on, and its line.
     pub mutant: Option<(String, usize)>,
     /// The sentence that the mutant must break.
     pub breaks: Option<String>,
 }
 
+/// `anabasis` for `anabasis/flows/pay.ts`, and its own folder for any other file.
+fn project_of(path: &Path) -> &Path {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    match dir.file_name().is_some_and(|n| n == "flows") {
+        true => dir.parent().unwrap_or(Path::new("")),
+        false => dir,
+    }
+}
+
 /// `anabasis/flows/pay.ts` has its model in `anabasis/.dist/pay`; any other
 /// file, in `.dist` next to it.
 fn dist_of(path: &Path, stem: &str) -> PathBuf {
-    let dir = path.parent().unwrap_or(Path::new(""));
-    let project = if dir.file_name().is_some_and(|n| n == "flows") {
-        dir.parent().unwrap_or(Path::new(""))
-    } else {
-        dir
-    };
-    project.join(".dist").join(stem)
+    project_of(path).join(".dist").join(stem)
 }

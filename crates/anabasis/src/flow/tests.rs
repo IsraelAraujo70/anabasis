@@ -1,6 +1,6 @@
 use super::*;
 
-const HEAD: &str = "import { clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const HEAD: &str = "import { answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
 const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
 const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
 const more = (by: number) => w.n + by
@@ -319,16 +319,16 @@ fn the_top_of_the_file_is_checked() {
             "without `const`",
         ),
         ("livesIn(w, GET('/s'), { x: 'y' })", "no field `x`"),
-        ("livesIn(w, POST('/s'))", "write `GET("),
+        ("livesIn(w, POST('/s'))", "write `GET('/path')`"),
         ("livesIn(more, GET('/s'))", "lives somewhere"),
         ("service()", "name the service"),
         (
             "scenario('s', async () => { await more(1) })",
-            "a step calls a flow",
+            "with a flow of this file",
         ),
         (
             "scenario('s', async () => { w.n = 1 })",
-            "a step is `await flow(...)`",
+            "a step is `await pay('t1')`",
         ),
         (
             "const g = flow('g', { atOnce: 0 }, async () => { await POST('/a') })",
@@ -523,7 +523,7 @@ fn the_types_for_the_editor_have_the_same_words() {
         .collect();
     words.sort_unstable();
     words.dedup();
-    let mut ours = resolve::WORDS.to_vec();
+    let mut ours = [resolve::WORDS, resolve::OF_PROVIDERS].concat();
     ours.sort_unstable();
     assert_eq!(words, ours);
 }
@@ -971,4 +971,75 @@ fn the_answer_of_a_provider_is_what_it_returns() {
     );
     let either = "if (w.on) return 'paid'; return 'lost'";
     assert_eq!(answers(either, "if (answer === 'paid') w.n = 1"), [None]);
+}
+
+#[test]
+fn the_steps_of_a_scenario_are_checked() {
+    let head = "const bank = provider('bank', () => oneOf('paid', 'lost'))\nconst count = provider('count', () => 1)
+const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n  await commit()\n  const a = await bank()\n  if (a === 'paid') row.k = 1\n  const n = await count()\n  w.n = n\n})\n";
+    let file = |line: &str| top(&format!("{head}{line}"));
+    let scene = |body: &str| {
+        file(&format!(
+            "scenario('s', async () => {{ await run('row1'); {body} }})"
+        ))
+    };
+    for body in [
+        "await bank.answers('paid')",
+        "await bank.called()",
+        "expect(w.n).toBe(1)",
+        "expect(rows.some((r) => r.k > 0)).toBe(true)",
+        "await until(() => w.s === 'B')",
+    ] {
+        scene(body).unwrap_or_else(|e| panic!("{body}\n{e}"));
+    }
+    for (body, says) in [
+        (
+            "await bank.answers('refused')",
+            "`bank` answers 'paid', 'lost', never 'refused'",
+        ),
+        ("await count.answers('1')", "never '1'"),
+        ("await bank.answers()", "write `await bank.answers('...')`"),
+        ("await bank.waits()", "write `await bank.answers('...')`"),
+        ("bank.called()", "a step is"),
+        ("await bank()", "a step is"),
+        ("await expect(w.n).toBe(1)", "without `await`"),
+        ("expect(w.n)", "write `expect("),
+        ("expect(w.n).toEqual(1)", "write `expect("),
+        ("expect(w.n).toBe('1')", "never equal"),
+        ("expect(w.s).toBe('Z')", "never equal"),
+        ("expect(1).toBe(1)", "reads nothing that changes"),
+        ("await until(() => true)", "reads nothing that changes"),
+        ("until(() => w.on)", "a step is"),
+        ("w.n = 1", "a step is"),
+        ("await commit()", "a step is"),
+    ] {
+        refused(scene(body), 19, says);
+    }
+    for (line, says) in [
+        (
+            "scenario('s', async () => { await bank.called() })",
+            "no flow begins here",
+        ),
+        ("answers(bank)", "is missing"),
+        ("answers(run, 'bank')", "not a provider of this file"),
+        ("answers(count, 'count')", "it has to answer words"),
+        ("answers(bank, '../bank')", "write only the name"),
+        (
+            "livesIn(w, fake('bank'))",
+            "say which provider it stands for",
+        ),
+        ("setup()", "the file is missing"),
+    ] {
+        refused(file(line), 19, says);
+    }
+    refused(
+        in_flow("expect(w.n).toBe(1)"),
+        10,
+        "`expect` goes in a `scenario`",
+    );
+    refused(
+        read("import { standsFor } from 'anabasis'"),
+        1,
+        "goes in `providers/<name>.ts`",
+    );
 }

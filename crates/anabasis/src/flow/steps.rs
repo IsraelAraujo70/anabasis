@@ -88,6 +88,9 @@ pub struct Write {
 
 pub type Writes = Vec<(Var, Vec<Write>)>;
 
+/// Conditions, and whether each one holds.
+pub type Conditions = Vec<(Id, bool)>;
+
 /// `P` is what is known about the place where a path waits.
 #[derive(Debug)]
 pub enum Tree<P = Stop> {
@@ -123,6 +126,8 @@ pub struct Pause {
     pub what: String,
     pub at: At,
     pub asks_provider: bool,
+    /// The provider that is asked, when it has a name.
+    pub provider: Option<FunctionId>,
     /// The functions it waits in.
     pub inside: Vec<FunctionId>,
     pub tree: Tree,
@@ -195,17 +200,19 @@ impl Tree {
         }
     }
 
-    /// The conditions, held or not, that lead to each `refused()`.
-    pub fn refusals(&self, path: &mut Vec<(Id, bool)>, out: &mut Vec<(At, Vec<(Id, bool)>)>) {
+    /// The conditions, held or not, that lead to each path that is not a step,
+    /// with its `refused()` when it is one.
+    pub fn no_steps(&self, path: &mut Vec<(Id, bool)>, out: &mut Vec<(Option<At>, Conditions)>) {
         match self {
-            Tree::Off | Tree::Leaf(..) => {}
-            Tree::Refused(at) => out.push((*at, path.clone())),
-            Tree::Or(all) => all.iter().for_each(|(_, t)| t.refusals(path, out)),
-            Tree::Answered(_, t) => t.refusals(path, out),
+            Tree::Leaf(..) => {}
+            Tree::Off => out.push((None, path.clone())),
+            Tree::Refused(at) => out.push((Some(*at), path.clone())),
+            Tree::Or(all) => all.iter().for_each(|(_, t)| t.no_steps(path, out)),
+            Tree::Answered(_, t) => t.no_steps(path, out),
             Tree::If(cond, yes, no) => {
                 for (tree, holds) in [(yes, true), (no, false)] {
                     path.push((*cond, holds));
-                    tree.refusals(path, out);
+                    tree.no_steps(path, out);
                     path.pop();
                 }
             }
@@ -304,6 +311,10 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
             what: d.from.wait.what.clone(),
             at: d.from.wait.at,
             asks_provider: d.from.wait.kind.asks_provider(),
+            provider: match &d.from.wait.kind {
+                WaitKind::Provider(f) => Some(*f),
+                _ => None,
+            },
             inside: d.from.inside,
             tree: d.tree.expect("every place was walked"),
             crash,

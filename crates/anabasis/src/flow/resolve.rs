@@ -12,8 +12,8 @@ use super::ast::{
 };
 use super::program::{
     Code, ConstId, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId,
-    Mutant, MutantId, Never, Over, Program, Step, Swappable, Type, Uses, Value, Version, Wait,
-    WaitKind, Words,
+    Mutant, MutantId, Never, Over, Program, Scenario, Scene, SceneKind, StandIn, Start, Step,
+    Swappable, Type, Uses, Value, Version, Wait, WaitKind, Words,
 };
 
 /// The word that says where something is in the service.
@@ -46,6 +46,10 @@ pub const WORDS: &[&str] = &[
     "scenario",
     "regression",
     "together",
+    "expect",
+    "answers",
+    "fake",
+    "setup",
     "service",
     "GET",
     "table",
@@ -53,9 +57,12 @@ pub const WORDS: &[&str] = &[
     "Each",
 ];
 
+/// Words of a file of `providers/`, which is not a flow file.
+pub const OF_PROVIDERS: &[&str] = &["standsFor", "on", "reply"];
+
 /// Words of the design that this version does not read yet.
 const LATER: &[&str] = &[
-    "topic", "consumer", "defer", "lastTry", "finding", "combined", "setup", "answers", "fake",
+    "topic", "consumer", "defer", "lastTry", "finding", "combined",
 ];
 
 const REQUESTS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
@@ -69,6 +76,12 @@ const MAX_ROWS: i64 = 100;
 /// How large a flow or a function may be once what it calls is in its place. A
 /// function that calls another twice, which calls another twice, doubles each time.
 const MAX_SIZE: usize = 50_000;
+
+const SCENE: &str = "a step is `await pay('t1')`, with a flow of this file, `await together(...)`, \
+                     `await charge.answers('paid')`, `await charge.called()`, `await until(() => \
+                     ...)` or `expect(...).toBe(...)`";
+const EXPECT: &str = "write `expect(order.status).toBe('PAID')`, without `await`. To wait for it, \
+                      `await until(() => order.status === 'PAID')`";
 
 const CIRCLE: &str = "this uses what it takes the place of, so it would never end. Write the \
                       whole of what it does";
@@ -146,7 +159,13 @@ struct Resolver {
     running: Vec<(FunctionId, At)>,
     /// Providers, whose functions have to answer without waiting.
     providers: Vec<FunctionId>,
-    scenarios: Vec<String>,
+    scenarios: Vec<Scenario>,
+    stand_ins: Vec<StandIn>,
+    files: Vec<(At, String)>,
+    /// The `regression`s, by place. They only have to stay possible.
+    regressions: HashSet<At>,
+    /// Where `livesIn` says `fake(name)`.
+    fakes: Vec<(At, String)>,
     returns: Vec<(At, Option<Type>)>,
     aliases: Vec<TypeExpr>,
     /// Each alias is read once: one made of two others doubles them.
@@ -321,6 +340,12 @@ impl Resolver {
             return refuse(
                 at,
                 format!("`{name}` is not supported yet by `anabasis check`"),
+            );
+        }
+        if OF_PROVIDERS.contains(&name) {
+            return refuse(
+                at,
+                format!("`{name}` goes in `providers/<name>.ts`, with what stands for a provider"),
             );
         }
         refuse(at, format!("anabasis has no word `{name}`"))
@@ -515,6 +540,11 @@ impl Resolver {
         let mut uses = Uses::default();
         flows.iter().for_each(|f| uses.steps(&f.steps));
         self.nevers.iter().for_each(|n| uses.value(&n.is));
+        for scene in self.scenarios.iter().flat_map(|s| &s.steps) {
+            if let SceneKind::Holds(is) = &scene.kind {
+                uses.value(is);
+            }
+        }
         self.field_starts.iter().for_each(|v| uses.value(v));
         (self.crashes.iter()).for_each(|c| uses.value(&c.during_provider));
         uses.constants.extend(self.fixed_uses.borrow().iter());
@@ -538,7 +568,19 @@ impl Resolver {
         places.extend(constants.map(|c| self.constant_places[c]));
         places.sort();
         let say = |at| (at, "nothing uses this".to_string());
-        Ok(places.into_iter().map(say).collect())
+        let mut all: Vec<_> = places.into_iter().map(say).collect();
+        for s in &self.scenarios {
+            let last = s.steps.last().map(|s| &s.kind);
+            if !self.regressions.contains(&s.at) && !matches!(last, Some(SceneKind::Holds(_))) {
+                all.push((
+                    s.at,
+                    "this scenario does not say how it ends, so it passes whatever happens: end \
+                     it with `await until(() => ...)` or `expect(...).toBe(...)`"
+                        .into(),
+                ));
+            }
+        }
+        Ok(all)
     }
 
     fn size(&self, uses: Uses, known: &mut Sizes) -> usize {
@@ -1051,6 +1093,15 @@ impl Resolver {
             match self.word_called(call) {
                 Some("never") => self.never(call)?,
                 Some("crashes") => self.crashes(call)?,
+                Some("answers") => self.stand_in(call)?,
+                Some("setup") => {
+                    let (_, args) = called(call).expect("a call");
+                    let file = self.text(args.first(), call, "the file")?;
+                    if let Some(extra) = args.get(1) {
+                        return refuse(extra.at, "there is an argument too many");
+                    }
+                    self.files.push((call.at, file));
+                }
                 Some("scenario" | "regression") => self.scenario(call, &flows)?,
                 Some("service") => {
                     let (_, args) = called(call).expect("a call");
@@ -1102,6 +1153,14 @@ impl Resolver {
                 message: "there is no `flow`, so nothing ever happens".into(),
             });
         }
+        for (at, name) in &self.fakes {
+            if !self.stand_ins.iter().any(|s| s.name == *name) {
+                return refuse(
+                    *at,
+                    format!("say which provider it stands for: `answers(charge, '{name}')`"),
+                );
+            }
+        }
         self.check_sizes(&flows)?;
         let mut steps = Uses::default();
         flows.iter().for_each(|f| steps.steps(&f.steps));
@@ -1122,6 +1181,9 @@ impl Resolver {
             flows,
             nevers: self.nevers,
             crashes: self.crashes,
+            scenarios: self.scenarios,
+            stand_ins: self.stand_ins,
+            files: self.files,
             is_param: self.locals.iter().map(|l| l.is_param).collect(),
             locals: self.locals.into_iter().map(|l| l.name).collect(),
             running: self.running,
@@ -1165,16 +1227,14 @@ impl Resolver {
         Ok(())
     }
 
-    /// A fixed path, run against the service by other commands. Here its calls
-    /// have to exist.
+    /// A fixed path. The model has to be able to follow it to its end.
     fn scenario(&mut self, call: &Expr, flows: &[Flow]) -> Read<()> {
         let (_, args) = called(call).expect("a call");
         let label = self.text(args.first(), call, "the name")?;
-        if self.scenarios.contains(&label) {
+        if self.scenarios.iter().any(|s| s.label == label) {
             return refuse(call.at, format!("there is already one named '{label}'"));
         }
-        self.scenarios.push(label);
-        let steps = match args {
+        let list = match args {
             [
                 _,
                 Expr {
@@ -1183,58 +1243,201 @@ impl Resolver {
                 },
             ] => match &f.body {
                 _ if f.returns.is_some() => return Self::no_return_type(f),
-                Body::Block(steps) if f.params.is_empty() && f.is_async && !steps.is_empty() => {
-                    steps
-                }
+                Body::Block(list) if f.params.is_empty() && f.is_async && !list.is_empty() => list,
                 _ => return refuse(f.at, "write the steps: `async () => { await pay('t1') }`"),
             },
             _ => return refuse(call.at, "write `scenario('name', async () => { ... })`"),
         };
-        for s in steps {
-            let StmtKind::Expr(Expr {
-                kind: ExprKind::Await(step),
-                ..
-            }) = &s.kind
-            else {
-                return refuse(s.at, "a step is `await flow(...)` or `await together(...)`");
+        let mut steps = Vec::new();
+        for s in list {
+            let StmtKind::Expr(e) = &s.kind else {
+                return refuse(s.at, SCENE);
             };
-            if self.word_called(step) == Some("together") {
+            let kind = self.scene(e, flows)?;
+            steps.push(Scene { at: s.at, kind });
+        }
+        if !steps.iter().any(|s| matches!(s.kind, SceneKind::Calls(_))) {
+            return refuse(call.at, "no flow begins here: `await pay('t1')`");
+        }
+        if self.word_called(call) == Some("regression") {
+            self.regressions.insert(call.at);
+        }
+        self.scenarios.push(Scenario {
+            label,
+            at: call.at,
+            steps,
+        });
+        Ok(())
+    }
+
+    fn scene(&mut self, e: &Expr, flows: &[Flow]) -> Read<SceneKind> {
+        // `expect(value).toBe(other)` waits for nothing.
+        let (step, waits) = match &e.kind {
+            ExprKind::Await(step) => (&**step, true),
+            _ => (e, false),
+        };
+        if let Some((callee, [other])) = called(step)
+            && let ExprKind::Field(on, method) = &callee.kind
+            && self.word_called(on) == Some("expect")
+        {
+            let (Some((_, [value])), "toBe", false) = (called(on), method.as_str(), waits) else {
+                return refuse(e.at, EXPECT);
+            };
+            let ((a, ta), (b, tb)) = (self.pure(value)?, self.pure(other)?);
+            self.may_be_equal(e.at, &ta, &tb)?;
+            let is = Value::Binary(Op::Equal, Box::new(a), Box::new(b));
+            return self.changes_sometime(value.at, is);
+        }
+        if self.word_called(step) == Some("expect") {
+            return refuse(e.at, EXPECT);
+        }
+        if !waits {
+            return refuse(e.at, SCENE);
+        }
+        if let Some((callee, args)) = called(step)
+            && let ExprKind::Field(on, method) = &callee.kind
+            && let ExprKind::Name(n) = &on.kind
+            && let Some(Named::Provider(f, _)) = self.lookup(n)
+        {
+            return match (method.as_str(), args) {
+                ("called", []) => Ok(SceneKind::Called(f)),
+                ("answers", [word]) => {
+                    let text = self.text(Some(word), step, "the answer")?;
+                    let words = self.words_of(f);
+                    if !words.contains(&text) {
+                        let all = quoted(&words);
+                        return refuse(word.at, format!("`{n}` answers {all}, never '{text}'"));
+                    }
+                    Ok(SceneKind::Answers(f, text))
+                }
+                _ => refuse(
+                    step.at,
+                    format!("write `await {n}.answers('...')` or `await {n}.called()`"),
+                ),
+            };
+        }
+        match self.word_called(step) {
+            Some("until") => {
+                let (_, args) = called(step).expect("a call");
+                match self.wait_for("until", step, step, args)? {
+                    (Value::Wait(w), _) => match w.kind {
+                        WaitKind::Until(is) => self.changes_sometime(step.at, is),
+                        _ => unreachable!("it is an `until`"),
+                    },
+                    _ => unreachable!("it is a wait"),
+                }
+            }
+            Some("together") => {
                 let (_, calls) = called(step).expect("a call");
                 if calls.len() < 2 {
                     return refuse(step.at, "`together` takes two calls or more");
                 }
-                for c in calls {
-                    self.start_of_flow(c, flows)?;
-                }
-            } else {
-                self.start_of_flow(step, flows)?;
+                let all: Read<Vec<_>> = (calls.iter())
+                    .map(|c| self.start_of_flow(c, flows))
+                    .collect();
+                Ok(SceneKind::Calls(all?))
             }
+            _ => Ok(SceneKind::Calls(vec![self.start_of_flow(step, flows)?])),
         }
+    }
+
+    fn changes_sometime(&self, at: At, is: Value) -> Read<SceneKind> {
+        if self.reads_state(&is) {
+            return Ok(SceneKind::Holds(is));
+        }
+        refuse(at, "this reads nothing that changes, so it says nothing")
+    }
+
+    /// The words that a provider may answer, when it answers words.
+    fn words_of(&self, f: FunctionId) -> Vec<String> {
+        match self.signatures.get(&f).and_then(|s| s.gives.as_ref()) {
+            Some(Type::Text(Words::These(words))) => words.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `answers(charge, 'bank')`: `providers/bank.ts` stands for the provider in
+    /// a test. With modes, a program that is not of anabasis does.
+    fn stand_in(&mut self, call: &Expr) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        let Some(ExprKind::Name(n)) = args.first().map(|a| &a.kind) else {
+            return refuse(call.at, "write `answers(charge, 'bank')`");
+        };
+        let f = match self.lookup(n) {
+            Some(Named::Provider(f, _)) => f,
+            None => return self.unknown(args[0].at, n),
+            _ => return refuse(args[0].at, format!("`{n}` is not a provider of this file")),
+        };
+        let name = self.text(args.get(1), call, "the name of what stands for it")?;
+        if name.contains(['/', '\\', '.']) {
+            return refuse(
+                args[1].at,
+                "write only the name: `providers/bank.ts` is 'bank'",
+            );
+        }
+        if self.stand_ins.iter().any(|s| s.name == name) {
+            return refuse(call.at, format!("'{name}' already stands for a provider"));
+        }
+        let mut words = self.words_of(f);
+        if words.is_empty() {
+            return refuse(
+                args[0].at,
+                "it has to answer words: `return oneOf('paid', 'refused')`",
+            );
+        }
+        let has_modes = match args.get(2) {
+            None => false,
+            Some(Expr {
+                kind: ExprKind::Object(props),
+                ..
+            }) => {
+                for p in props {
+                    if !words.contains(&p.name) {
+                        let all = quoted(&words);
+                        return refuse(p.at, format!("`{n}` answers {all}, never '{}'", p.name));
+                    }
+                    self.text(Some(&p.value), call, "the mode")?;
+                }
+                words.retain(|w| !props.iter().any(|p| p.name == *w));
+                if let Some(missing) = words.first() {
+                    return refuse(args[2].at, format!("the mode of '{missing}' is missing"));
+                }
+                true
+            }
+            Some(e) => return refuse(e.at, "write the mode of each answer: `{ paid: 'default' }`"),
+        };
+        if let Some(extra) = args.get(3) {
+            return refuse(extra.at, "there is an argument too many");
+        }
+        self.stand_ins.push(StandIn {
+            at: call.at,
+            name,
+            words,
+            has_modes,
+        });
         Ok(())
     }
 
-    fn start_of_flow(&mut self, step: &Expr, flows: &[Flow]) -> Read<()> {
+    fn start_of_flow(&mut self, step: &Expr, flows: &[Flow]) -> Read<(usize, Option<String>)> {
         let flow = called(step).and_then(|(callee, args)| match &callee.kind {
             ExprKind::Name(n) => match self.lookup(n) {
-                Some(Named::Flow(f)) => Some((&flows[f], args)),
+                Some(Named::Flow(f)) => Some((f, args)),
                 _ => None,
             },
             _ => None,
         });
-        let Some((flow, args)) = flow else {
-            return refuse(
-                step.at,
-                "a step calls a flow of this file: `const pay = flow(...)`",
-            );
+        let Some((f, args)) = flow else {
+            return refuse(step.at, SCENE);
         };
+        let flow = &flows[f];
         match (flow.each, args) {
-            (None, []) => Ok(()),
+            (None, []) => Ok((f, None)),
             (None, _) => refuse(step.at, format!("'{}' is not about a row", flow.label)),
             (Some(e), [id]) => {
                 let text = self.text(Some(id), step, "the id")?;
                 let rows = self.entities[e].rows.as_ref().expect("a many");
                 if rows.contains(&text) {
-                    return Ok(());
+                    return Ok((f, Some(text)));
                 }
                 refuse(
                     id.at,
@@ -1276,10 +1479,14 @@ impl Resolver {
                 self.text(Some(name), source, "the table")?;
                 self.text(Some(condition), source, "the condition")?;
             }
+            (Some("fake"), Some([name])) => {
+                let name = self.text(Some(name), source, "the name")?;
+                self.fakes.push((source.at, name));
+            }
             _ => {
                 return refuse(
                     source.at,
-                    "write `GET('/path')` or `table('name', 'condition')`",
+                    "write `GET('/path')`, `table('name', 'condition')` or `fake('bank')`",
                 );
             }
         }
@@ -1590,6 +1797,11 @@ impl Resolver {
             }
             _ => return refuse(first.at, begins),
         };
+        let begins = match word {
+            "clock" => Start::Clock,
+            w if REQUESTS.contains(&w) => Start::Request,
+            _ => Start::Event,
+        };
         let place = if REQUESTS.contains(&word) {
             self.request(start)?;
             Place::Request
@@ -1609,6 +1821,7 @@ impl Resolver {
             row,
             at_once: f.at_once,
             steps,
+            start: begins,
             at: start.at,
         })
     }
@@ -2271,6 +2484,9 @@ impl Resolver {
                 Some(Named::Word(w)) if REQUESTS.contains(&w) => {
                     refuse(e.at, "a request only starts a flow, in its first line")
                 }
+                Some(Named::Word("expect")) => {
+                    refuse(e.at, "`expect` goes in a `scenario` or a `regression`")
+                }
                 Some(Named::Word("quiet")) => match args.first() {
                     Some(a) => refuse(a.at, "`quiet()` takes nothing"),
                     None => Ok((Value::Quiet, Type::Bool)),
@@ -2302,6 +2518,9 @@ impl Resolver {
                 Some(_) => refuse(e.at, format!("`{n}` is not a function")),
                 None => self.unknown(callee.at, n),
             },
+            ExprKind::Field(on, _) if self.word_called(on) == Some("expect") => {
+                refuse(e.at, "`expect` goes in a `scenario` or a `regression`")
+            }
             ExprKind::Field(on, method) => match method.as_str() {
                 "some" => Ok((self.over(Over::Some, e, on, args)?, Type::Bool)),
                 "every" => Ok((self.over(Over::Every, e, on, args)?, Type::Bool)),
