@@ -1178,7 +1178,12 @@ fn explore_with_a_walk_the_environment_cut_short_is_exit_2_unless_accepted() {
 }
 
 /// `explore` on `WalletOutbox`, whose unobserved deliveries multiply between two reads.
-fn explore_outbox(mode: WalletMode, formal: &str) -> (i32, Value, String) {
+fn explore_outbox(
+    mode: WalletMode,
+    edit: impl Fn(String) -> String,
+    formal: &str,
+    seed: usize,
+) -> (i32, Value, String) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus");
     let server = WalletServer::start(mode);
     let tmp = tempfile::tempdir().unwrap();
@@ -1187,6 +1192,14 @@ fn explore_outbox(mode: WalletMode, formal: &str) -> (i32, Value, String) {
     let map = map.replace("formal:\n", &format!("formal:\n{formal}"));
     let map_path = tmp.path().join("map.yaml");
     std::fs::write(&map_path, map).unwrap();
+    let tla = std::fs::read_to_string(fixtures.join("WalletOutbox.tla")).unwrap();
+    let tla_path = tmp.path().join("WalletOutbox.tla");
+    std::fs::write(&tla_path, edit(tla)).unwrap();
+    std::fs::copy(
+        fixtures.join("WalletOutbox.cfg"),
+        tmp.path().join("WalletOutbox.cfg"),
+    )
+    .unwrap();
     let (code, _, json, stderr) = run_bin(&[
         "--config",
         cfg.to_str().unwrap(),
@@ -1194,43 +1207,96 @@ fn explore_outbox(mode: WalletMode, formal: &str) -> (i32, Value, String) {
         tmp.path().to_str().unwrap(),
         "explore",
         "--spec",
-        fixtures.join("WalletOutbox.tla").to_str().unwrap(),
+        tla_path.to_str().unwrap(),
         "--map",
         map_path.to_str().unwrap(),
         "--iterations",
-        "10",
+        "12",
         "--seed",
-        "7",
+        &seed.to_string(),
     ]);
     (code, json, stderr)
 }
 
 /// With 16 unobserved steps the checker passes its limit in most walks. It used to stop there, and
-/// the few walks that passed made it green.
+/// the few walks that passed made it green. Here the deliveries matter to an invariant, so they
+/// cannot be left out, and fewer of them explain each walk.
 #[test]
 fn explore_answers_a_walk_that_fewer_unobserved_steps_explain() {
-    let (code, json, stderr) = explore_outbox(WalletMode::Clean, "");
-    assert_eq!(code, 0, "{json}\n{stderr}");
-    assert_eq!(json["inconclusive_runs"], 0, "{stderr}");
-    assert_eq!(json["bugs_found"], 0);
+    for formal in ["", "  invariants: [SentInRange]\n"] {
+        let (code, json, stderr) = explore_outbox(WalletMode::Clean, |t| t, formal, 7);
+        assert_eq!(code, 0, "{json}\n{stderr}");
+        assert_eq!(json["inconclusive_runs"], 0, "{stderr}");
+        assert_eq!(json["bugs_found"], 0);
+    }
 }
 
 /// What the checker could not judge is counted under `limit`, and is never green.
 #[test]
 fn explore_with_walks_over_the_limit_of_the_checker_is_exit_2() {
-    let (code, json, stderr) = explore_outbox(WalletMode::Clean, "  limit: 2\n");
+    let formal = "  limit: 2\n  invariants: [SentInRange]\n";
+    let (code, json, stderr) = explore_outbox(WalletMode::Clean, |t| t, formal, 7);
     assert_eq!(code, 2, "{json}\n{stderr}");
     let without = json["inconclusive_runs"].as_u64().unwrap();
-    assert!(without > 0 && without < 10, "some passed: {json}");
+    assert!(without > 0 && without < 12, "some passed: {json}");
     assert_eq!(json["unanswered"][0]["cause"], "limit");
     assert_eq!(json["unanswered"][0]["walks"], without);
     let next = json["unanswered"][0]["next"].as_str().unwrap();
     assert!(next.contains("raise formal.limit"), "{next}");
 }
 
+/// The deliveries put the service in thousands of states, and `explore` made no forbidden call after
+/// the first transaction: a refund nobody approved was green with each of these seeds.
+#[test]
+fn explore_asks_for_what_the_model_forbids_whatever_the_internal_actions_do() {
+    for seed in [1, 2, 3, 7] {
+        let bug = WalletMode::RefundWithoutApproval;
+        let (code, json, stderr) = explore_outbox(bug, |t| t, "", seed);
+        assert_eq!(code, 1, "seed {seed}: {json}\n{stderr}");
+        let summary = json["shrunk_repros"][0]["summary"].as_str().unwrap();
+        assert!(summary.contains("PROCESSING"), "{summary}");
+        assert!(summary.contains("where the model forbids it"), "{summary}");
+
+        let (code, json, stderr) = explore_outbox(WalletMode::Clean, |t| t, "", seed);
+        assert_eq!(code, 0, "seed {seed}: {json}\n{stderr}");
+        assert!(json.get("forbidden_skipped").is_none(), "{json}");
+    }
+}
+
+/// Here a refund does depend on the deliveries, which the service may have made by the time it
+/// arrives. The call is made as the last one of a walk, for the checker to judge, and what is passed
+/// over is said.
+#[test]
+fn explore_says_which_forbidden_calls_it_could_not_make() {
+    let guard = "    /\\ refunds[t] = 0\n";
+    let staged = |tla: String| {
+        assert!(tla.contains(guard));
+        let delivered = "    /\\ \\A c \\in Channels : sent[t][c] = Steps\n";
+        tla.replace(
+            "    /\\ status[t] = \"APPROVED\"\n",
+            &format!("    /\\ status[t] = \"APPROVED\"\n{delivered}"),
+        )
+    };
+    let mut passed_over = 0;
+    for seed in 1..=4 {
+        let (code, json, stderr) = explore_outbox(WalletMode::Clean, staged, "", seed);
+        assert_ne!(code, 1, "seed {seed}: a false alarm: {json}\n{stderr}");
+        for skipped in json["forbidden_skipped"].as_array().into_iter().flatten() {
+            passed_over += 1;
+            assert_eq!(skipped["action"], "Refund");
+            assert!(stderr.contains("## Forbidden Calls Not Made"), "{stderr}");
+        }
+        let bug = WalletMode::RefundWithoutApproval;
+        let (_, json, _) = explore_outbox(bug, staged, "", seed);
+        let asked = json["forbidden_calls"].as_u64().unwrap();
+        assert!(asked > 0, "{json}");
+    }
+    assert!(passed_over > 0);
+}
+
 /// `run` over the same model: the clean service gets its answer, and a refund nobody approved is
-/// not taken for right. It is no proof of a bug either: with more unobserved steps than the checker
-/// could search, the service might be right.
+/// caught. When the deliveries matter to an invariant they cannot be left out, and then it is no
+/// proof of a bug: with more of them than the checker could search, the service might be right.
 #[test]
 fn a_run_over_the_limit_passes_only_with_a_behavior_that_explains_it() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus");
@@ -1238,29 +1304,29 @@ fn a_run_over_the_limit_passes_only_with_a_behavior_that_explains_it() {
     for file in ["WalletOutbox.tla", "WalletOutbox.cfg"] {
         std::fs::copy(fixtures.join(file), tmp.path().join(file)).unwrap();
     }
-    let spec = std::fs::read_to_string(fixtures.join("refund-before-approval.yaml")).unwrap();
+    let yaml = std::fs::read_to_string(fixtures.join("refund-before-approval.yaml")).unwrap();
     let hidden = "WalletOutbox.cfg\n  hidden: 16\n  hidden_actions: [Deliver]";
-    let spec = spec
-        .replace("WalletLedger.tla", "WalletOutbox.tla")
-        .replace("WalletLedger.cfg", hidden);
-    // With both transactions open, the orders of their deliveries pass the limit.
-    let (before, refund) = spec.split_at(spec.find("  - type: http\n    name: refund").unwrap());
-    let (head, open) = before.split_at(before.find("  - type: http").unwrap());
-    let spec = [head, open, &open.replace("t1", "t2"), refund].concat();
-    let spec_path = tmp.path().join("spec.yaml");
-    std::fs::write(&spec_path, spec).unwrap();
-    for (mode, exit, status, says) in [
-        (WalletMode::Clean, 0, "conforms", "Found with up to 0"),
-        (
-            WalletMode::RefundWithoutApproval,
-            2,
-            "limit",
-            "nothing the model allows explains the trace",
-        ),
+    let matter = "\n  invariants: [SentInRange]";
+    let bug = WalletMode::RefundWithoutApproval;
+    for (name, mode, more, exit, status, says) in [
+        ("a", WalletMode::Clean, "", 0, "conforms", "Without Deliver"),
+        ("b", bug, "", 1, "mismatch", "Without Deliver"),
+        ("c", WalletMode::Clean, matter, 0, "conforms", "up to 0"),
+        ("d", bug, matter, 2, "limit", "explains the trace"),
     ] {
+        let spec = yaml
+            .replace("WalletLedger.tla", "WalletOutbox.tla")
+            .replace("WalletLedger.cfg", &format!("{hidden}{more}"));
+        // With both transactions open, the orders of their deliveries pass the limit.
+        let refund = spec.find("  - type: http\n    name: refund").unwrap();
+        let (before, refund) = spec.split_at(refund);
+        let (head, open) = before.split_at(before.find("  - type: http").unwrap());
+        let spec = [head, open, &open.replace("t1", "t2"), refund].concat();
+        let spec_path = tmp.path().join("spec.yaml");
+        std::fs::write(&spec_path, spec).unwrap();
         let server = WalletServer::start(mode);
         let cfg = write_wallet_config(tmp.path(), server.port);
-        let out = tmp.path().join(status);
+        let out = tmp.path().join(name);
         let (code, _, json, stderr) = run_bin(&[
             "--config",
             cfg.to_str().unwrap(),
@@ -1271,9 +1337,9 @@ fn a_run_over_the_limit_passes_only_with_a_behavior_that_explains_it() {
             "--out",
             out.to_str().unwrap(),
         ]);
-        assert_eq!(code, exit, "{json}\n{stderr}");
-        assert_eq!(json["formal"]["status"], status);
+        assert_eq!(code, exit, "{name}: {json}\n{stderr}");
+        assert_eq!(json["formal"]["status"], status, "{name}");
         let formal = std::fs::read_to_string(out.join("formal.json")).unwrap();
-        assert!(formal.contains(says), "{formal}");
+        assert!(formal.contains(says), "{name}: {formal}");
     }
 }

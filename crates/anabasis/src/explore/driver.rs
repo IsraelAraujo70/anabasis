@@ -20,7 +20,7 @@ use crate::synthesize::{
     state_to_json_map, transition_from_action,
 };
 
-use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position};
+use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position, SkippedCall};
 use super::strategy::{
     WorkerExplorerState, execute_commuting_sequence, find_action_successor, generate_guided_trace,
 };
@@ -131,6 +131,9 @@ pub(crate) enum CandidateEvent {
         act_idx: usize,
         transition: TraceTransition,
         reason: String,
+        /// The model allows it in no state the service may be in. If that could not be told, the
+        /// checker has to judge the answer, and this is the last event.
+        proven: bool,
     },
 }
 
@@ -193,6 +196,8 @@ pub(crate) struct CandidateTrace {
     /// Each step the walk took alone: the state it left, the call, the state it reached. A burst
     /// is not in it.
     pub(crate) edges: Vec<(u64, String, u64)>,
+    /// Forbidden calls that the walk passed over.
+    pub(crate) skipped: Vec<SkippedCall>,
 }
 
 impl CandidateTrace {
@@ -595,7 +600,7 @@ fn reground_plan(
                     json: &cur_json,
                     saved: &saved,
                 };
-                let Some(event) = forbidden.reground(&at, *act_idx)? else {
+                let Some(event) = forbidden.reground(&at, *act_idx, pos + 1 == plan.len())? else {
                     return Ok(None);
                 };
                 events.push(event);
@@ -690,6 +695,7 @@ fn reground_plan(
         events,
         visited_state_hashes,
         edges: Vec::new(),
+        skipped: Vec::new(),
     }))
 }
 

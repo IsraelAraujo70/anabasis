@@ -1141,6 +1141,25 @@ fn walks_without_an_answer_are_not_green_unless_the_caller_accepts_them() {
     assert_eq!(json["status"], "pass");
     assert_eq!(json["allow_unanswered"], "5%");
 
+    // A refusal that was passed over is said, and one that no walk asked for is not green.
+    let mut passed_over = build(60, limit(0), "0");
+    passed_over.forbidden_skipped = vec![SkippedForbidden {
+        action: "Refund".to_string(),
+        times: 4,
+        reason: "why".to_string(),
+        never_asked: false,
+    }];
+    assert_eq!(passed_over.exit_code(), EXIT_OK);
+    let md = passed_over.render_markdown();
+    assert!(md.contains("| `Refund` | 4 | yes | why |"), "{md}");
+    passed_over.forbidden_skipped[0].never_asked = true;
+    assert_eq!(passed_over.exit_code(), EXIT_INCONCLUSIVE);
+    let md = passed_over.render_markdown();
+    assert!(
+        md.contains("never asked for where the model forbids it: Refund"),
+        "{md}"
+    );
+
     for bad in ["", "-1", "1.5", "101%", "-1%", "-0%", "NaN%", "%", "few"] {
         assert!(bad.parse::<AllowUnanswered>().is_err(), "{bad}");
     }

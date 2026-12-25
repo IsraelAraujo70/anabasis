@@ -1115,7 +1115,11 @@ formal:
 - An inferred step has `inferred: true` in `formal.json` and is not coverage
   (Section 5.3).
 - The orders of unobserved steps multiply, and with many of them the search passes
-  `limit`. The checker then searches again with `0`, `1`, ... unobserved steps, up to
+  `limit`. The checker then leaves out the listed actions that cannot make a difference:
+  the ones that change nothing that is observed, checked by the configuration, or read by
+  another action that matters, as told from the text of the model. The answer is the same
+  as with them, also when it is `mismatch`, and `formal.json` says which were left out. If
+  the search still passes the limit, it searches again with `0`, `1`, ... unobserved steps, up to
   the first number that passes the limit too. A trace that conforms with fewer of
   them conforms with `hidden` of them, because the same behavior is there, so it
   `conforms`, and `message` says with how many. One that does not is still `limit`,
@@ -1287,7 +1291,19 @@ calls:
   enables in that state (two outcomes of one request), or when it needs a
   variable that no earlier step saved. With `refused: []` it is never made.
 - Nor is it made when the model would allow it after some `internal` actions,
-  which the service may have done by the time the request arrives.
+  which the service may have done by the time the request arrives. `explore` looks at
+  up to 256 such states, and when there are more, only at what decides whether that
+  call is allowed: internal actions that cannot change it do not count.
+- When that is still too many states, the call is made as the last one of a walk. The
+  checker judges the answer against every internal step the model allows, so a service
+  that is right to accept it passes, and one the checker cannot judge has no answer.
+  If the same request may then be that of another action, it is not made.
+- `forbidden_skipped` in `explore.json`, and a table in `explore.md`, say which actions
+  were passed over for those two reasons, how many `times`, and whether no walk asked for
+  one at all (`never_asked`). That is not green (exit `2`), because nothing says that the
+  service refuses the action. `--allow-unanswered` does not accept it, since it is about
+  an action and not about a few walks: raise `--iterations`, give an internal action a
+  wait, or say `try_forbidden: false`.
 - The state is read through the probes of `formal.observe_defaults`,
   `formal.initial` and the action's own `observe`. Values taken from the
   response (`step.*`) and constants are left out, since they describe a success.
@@ -1829,7 +1845,7 @@ errors, which are mapped to `3` so they are never confused with `2`):
 |---|---|---|---|---|---|---|---|
 | `0` | As expected | `Pass` / All `Pass` | `Valid` / `Kills` / Score gates met | No bugs found, ≥1 pass, and no more walks without an answer than `--allow-unanswered` accepts (none by default) | `verified` / nothing changed | `healthy: true` | Valid / Completed |
 | `1` | Behavior Failure | `Fail` / `Flaky` | Failed verdict / gate missed / `Flaky` | ≥1 real bug discovered | `failed` / `failed_audit` / a file changed | `healthy: false` | — |
-| `2` | Inconclusive / Env Error | `Inconclusive` / `NotRun` | `Inconclusive` / budget expired | Nothing passed, or a walk without an answer | `inconclusive` | — | `synthesize`: a search stopped at `--max-states` or `--max-depth` |
+| `2` | Inconclusive / Env Error | `Inconclusive` / `NotRun` | `Inconclusive` / budget expired | Nothing passed, a walk without an answer, or a forbidden call only ever passed over | `inconclusive` | — | `synthesize`: a search stopped at `--max-states` or `--max-depth` |
 | `3` | Invalid Input / Config / Refused | CLI, config, or invalid spec | CLI, config, spec, refused patch, or bad threshold | CLI, config, bad TLA+/map/options | CLI, missing/corrupt input, invalid flag combo | Invalid config | CLI, existing files without `--force`, invalid config/spec/TLA+/evidence |
 | `4` | `explore --require`: no bug, but a required action was never seen done | — | — | A required action is missing | — | — | — |
 

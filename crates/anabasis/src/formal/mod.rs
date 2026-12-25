@@ -26,6 +26,7 @@ mod coverage;
 mod model;
 mod params;
 mod projection;
+mod relevance;
 mod risk;
 
 #[cfg(test)]
@@ -61,6 +62,7 @@ pub use projection::{
     ObservedBurstAction, ProjectedObservation, ProjectionContext, project_observation,
     project_observation_with_defaults, serialize_trace_jsonl,
 };
+pub(crate) use relevance::{Relevance, Relevant};
 pub use risk::{ActionRisk, GapKind, IgnoredInvariant, InvariantReads, ModelRisk, RiskBasis};
 pub(crate) use risk::{PRIORITY_FACTOR, mark_priority, order_by as risk_order_by};
 

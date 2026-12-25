@@ -22,6 +22,7 @@ use super::model::{
 };
 use super::params::{self, NamedAction, missing_params};
 use super::projection::{ObservedBurstAction, ProjectedObservation, action_label};
+use super::relevance::relevant_hidden;
 use super::run_in_everystate_thread;
 
 // -----------------------------------------------------------------------------
@@ -394,7 +395,8 @@ pub(crate) const LIMIT_ADVICE: &str = "Make fewer orders possible between two ob
 /// current thread.
 ///
 /// The orders of the unobserved steps multiply, so a search with `hidden: 16` may pass the limit
-/// where one with 2 ends. A trace that conforms with fewer unobserved steps conforms with more (the
+/// where one with 2 ends. First the actions that cannot make a difference are left out, which
+/// changes no answer (`relevance`). If that is not enough, fewer steps are allowed: a trace that conforms with fewer unobserved steps conforms with more (the
 /// same behavior is there), so that is an answer. One that does not conform with fewer may do so
 /// with more, so that is not, and the limit stands.
 pub fn check_formal_trace_on_model(
@@ -403,11 +405,29 @@ pub fn check_formal_trace_on_model(
     defaults: &FormalDefaults,
     observations: &[ProjectedObservation],
 ) -> Result<FormalReport> {
-    let options = effective_conform_options(formal, defaults);
+    let mut options = effective_conform_options(formal, defaults);
     let (hidden, limit) = (options.hidden, options.limit);
     let mut report = check_with(loaded, formal.mode, options.clone(), observations)?;
     if report.status != FormalStatus::Limit {
         return Ok(report);
+    }
+    if let Some((kept, out)) = without_effect(loaded, &options, observations) {
+        options.hidden_actions = Some(kept);
+        report = check_with(loaded, formal.mode, options.clone(), observations)?;
+        let note = format!(
+            "Without {out} among the unobserved steps, which changes nothing that is read, checked \
+             or needed by another action: with it the search passed the limit of {limit} states."
+        );
+        match (report.status, &mut report.diagnostics) {
+            (FormalStatus::Limit, _) => {}
+            (FormalStatus::Conforms, _) | (_, None) => {
+                report.message.push_str(&format!(" {note}"));
+            }
+            (_, Some(diagnostics)) => diagnostics.notes.push(note),
+        }
+        if report.status != FormalStatus::Limit {
+            return Ok(report);
+        }
     }
     let mut searched = None;
     for fewer in 0..hidden {
@@ -440,6 +460,39 @@ pub fn check_formal_trace_on_model(
         diagnostics.hints = vec![LIMIT_ADVICE.to_string()];
     }
     Ok(report)
+}
+
+/// The `hidden_actions` that can make a difference to this trace, and the names of the others, when
+/// there are others.
+fn without_effect(
+    loaded: &LoadedModel,
+    options: &ConformOptions,
+    observations: &[ProjectedObservation],
+) -> Option<(Vec<String>, String)> {
+    let hidden = options.hidden_actions.as_deref()?;
+    // Without `stutter`, an unobserved step may be needed only because something has to happen.
+    if options.hidden == 0 || !options.stutter {
+        return None;
+    }
+    let read: Vec<&str> = observations
+        .iter()
+        .flat_map(|o| o.state.keys().map(String::as_str))
+        .collect();
+    let named: Vec<&str> = observations
+        .iter()
+        .flat_map(|o| {
+            let burst = o.burst.iter().flatten().map(|b| b.action.as_str());
+            o.action.as_deref().into_iter().chain(burst)
+        })
+        .collect();
+    let kept = relevant_hidden(&loaded.model, hidden, &read, &named)?;
+    let out: Vec<&str> = hidden
+        .iter()
+        .filter(|h| !kept.contains(h))
+        .map(String::as_str)
+        .collect();
+    let out = (!out.is_empty()).then(|| out.join(", "))?;
+    Some((kept, out))
 }
 
 fn check_with(

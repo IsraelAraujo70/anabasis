@@ -77,4 +77,7 @@ AvailableNeverNegative == available >= 0
 DebitAtMostOnce == \A t \in Txs : debits[t] <= 1
 
 RefundAtMostOnce == \A t \in Txs : refunds[t] <= 1
+
+\* Not in the configuration: with it, the deliveries matter to the check.
+SentInRange == \A t \in Txs, c \in Channels : sent[t][c] <= Steps
 ====

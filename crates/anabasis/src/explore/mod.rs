@@ -44,7 +44,8 @@ use crate::synthesize::{
 
 pub use self::driver::SplitMix64;
 pub use self::report::{
-    ExploreReport, ExploreStatus, InterleaveTotals, ShrunkRepro, serialize_redacted_json,
+    ExploreReport, ExploreStatus, InterleaveTotals, ShrunkRepro, SkippedForbidden,
+    serialize_redacted_json,
 };
 pub use self::unanswered::{AllowUnanswered, RepeatedWalks, UnansweredWalks};
 
@@ -445,6 +446,8 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     // good, every walk would wait for it twice.
     let mut repeat_helps = true;
     let mut forbidden_calls = 0usize;
+    let mut skipped: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    let mut asked: BTreeSet<String> = BTreeSet::new();
 
     'walks: for iter_idx in 1..=opts.iterations {
         if deadline.is_some_and(|at| Instant::now() >= at) {
@@ -463,6 +466,11 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             &seen.any(),
             &pending,
         )?;
+        for call in &trace.skipped {
+            *skipped
+                .entry((call.action.clone(), call.reason))
+                .or_default() += 1;
+        }
         if trace.events.is_empty() {
             // The model has nothing to ask from there: no question, and so no missing answer.
             empty_walks += 1;
@@ -557,6 +565,10 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         }
         if result.outcome != Outcome::Inconclusive {
             forbidden_calls += trace.forbidden_calls();
+            asked.extend(trace.events.iter().filter_map(|event| match event {
+                CandidateEvent::Forbidden { transition, .. } => Some(transition.action.clone()),
+                _ => None,
+            }));
         }
 
         // Update coverage & unique states from executed runs.
@@ -677,6 +689,15 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     );
     report.interleave = interleaved;
     report.empty_walks = empty_walks;
+    report.forbidden_skipped = skipped
+        .into_iter()
+        .map(|((action, reason), times)| SkippedForbidden {
+            never_asked: !asked.contains(&action),
+            action,
+            times,
+            reason: reason.to_string(),
+        })
+        .collect();
     report.repeated_walks = (repeated.walks > 0).then_some(repeated);
     let report = finish(report, stopped_by_budget);
 
