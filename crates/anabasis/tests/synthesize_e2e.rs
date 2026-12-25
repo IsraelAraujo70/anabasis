@@ -395,6 +395,26 @@ calls:
     assert_eq!(code, 2, "{json}\n{stderr}");
     assert_eq!(json["status"], "unreachable_within_budget");
     assert_eq!(json["budget_exceeded"], true);
+
+    // This model has 8,508,889 states, and `--max-states` used to let the search see them all.
+    let fixtures = repo_root().join("crates/anabasis/tests/fixtures/corpus");
+    let outbox = |limit: &[&str]| {
+        let (tla, map) = (
+            fixtures.join("WalletOutbox.tla"),
+            fixtures.join("outbox.map.yaml"),
+        );
+        let mut args = vec!["synthesize", "--spec", tla.to_str().unwrap()];
+        args.extend(["--map", map.to_str().unwrap(), "--mode", "counterexample"]);
+        args.extend(limit);
+        run_bin(&args)
+    };
+    for limit in [["--max-states", "1000"], ["--max-depth", "3"]] {
+        let (code, _, json, stderr) = outbox(&limit);
+        assert_eq!(code, 2, "{limit:?}: {json}\n{stderr}");
+        assert_eq!(json["budget_exceeded"], true, "{json}");
+        let seen = json["states_explored"].as_u64().unwrap();
+        assert!(seen < 20_000, "{limit:?}: {seen} states");
+    }
 }
 
 #[test]

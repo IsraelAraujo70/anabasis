@@ -1,6 +1,7 @@
 //! Trace extraction modes (`counterexample`, `action`, `suite-uncovered`),
 //! bounded `everystate` worker orchestration, and TLA+ state/action conversion.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -242,6 +243,8 @@ struct BudgetedHost {
     ev: &'static Evaluator,
     max_states: usize,
     max_depth: usize,
+    /// It said to stop: from then on no evaluation can be trusted.
+    stopped: Rc<Cell<bool>>,
 }
 
 impl Host for BudgetedHost {
@@ -291,7 +294,9 @@ impl Host for BudgetedHost {
         let over_states = distinct > 0 && (distinct as usize) >= self.max_states;
         // `diameter` is 1-based (1 = Init, 2 = depth 1, ...).
         let over_depth = diameter > 0 && (diameter as usize) > self.max_depth.saturating_add(1);
-        over_states || over_depth || self.inner.cancelled()
+        let stop = self.stopped.get() || over_states || over_depth || self.inner.cancelled();
+        self.stopped.set(stop);
+        stop
     }
 
     fn has_cancel(&self) -> bool {
@@ -319,13 +324,17 @@ fn run_counterexample_check(
         action_map.check_names(&formal::declared_actions(model))?;
 
         let prev_host = model.ev.host.borrow().clone();
+        let stopped = Rc::new(Cell::new(false));
         let budgeted: HostRef = Rc::new(BudgetedHost {
             inner: prev_host,
             ev: model.ev,
             max_states,
             max_depth,
+            stopped: stopped.clone(),
         });
         *model.ev.host.borrow_mut() = budgeted;
+        // The model was loaded with a host that never stops a run, so nothing would ask this one.
+        everystate::eval::set_cancel_enabled(true);
 
         let mut ck = Checker::new(
             model,
@@ -343,17 +352,17 @@ fn run_counterexample_check(
         let states_explored = usize::try_from(res.distinct).unwrap_or(usize::MAX);
 
         match res.status {
+            _ if stopped.get() => Ok(CounterexampleOutcome::NoViolation {
+                spec_path: display_path(&loaded.spec_path),
+                cfg_path: loaded.cfg_path.as_deref().map(display_path),
+                states_explored,
+                budget_exceeded: true,
+            }),
             "ok" => Ok(CounterexampleOutcome::NoViolation {
                 spec_path: display_path(&loaded.spec_path),
                 cfg_path: loaded.cfg_path.as_deref().map(display_path),
                 states_explored,
                 budget_exceeded: false,
-            }),
-            "cancelled" => Ok(CounterexampleOutcome::NoViolation {
-                spec_path: display_path(&loaded.spec_path),
-                cfg_path: loaded.cfg_path.as_deref().map(display_path),
-                states_explored,
-                budget_exceeded: true,
             }),
             "invariant" | "invariant-init" | "implied-init" | "action-property" | "liveness" => {
                 let raw_trace = res.trace.ok_or_else(|| {
