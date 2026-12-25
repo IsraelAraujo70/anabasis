@@ -93,6 +93,9 @@ export function maybe(what: string): boolean
 /** The process dies while a flow waits, at most this many times in all. */
 export function crashes(times: number, options?: { duringProvider?: boolean }): void
 
+/** How far `check` searches this file: the default is 10,000,000 states and 4096 MB. More states take more memory. */
+export function limits(limits: { states?: number; memoryMb?: number }): void
+
 /** Some run waits inside this function now. */
 export function running(fn: (...args: never[]) => unknown): boolean
 /** No run is in the middle, and no message waits. */

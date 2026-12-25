@@ -320,6 +320,11 @@ impl FlowFile {
         self.model.checks.len()
     }
 
+    /// How far to search, in what the file says of itself.
+    pub fn limits(&self) -> program::Limits {
+        self.program.limits.unwrap_or_default()
+    }
+
     /// The name of a check after the name of the file; `None` for the design.
     pub fn check_name(&self, check: usize) -> Option<&str> {
         let c = &self.model.checks[check];
