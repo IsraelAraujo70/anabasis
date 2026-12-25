@@ -2,17 +2,90 @@
 
 # anabasis
 
-**Check a TLA+ model of your backend, hold the running service to it, and keep what breaks as a YAML regression.**
+**Say what your backend does and what must never happen. anabasis tries every order of events, and then holds the running service to it.**
 
 For teams whose backend has a flow that must not go wrong: money, stock,
 bookings, permissions. Races, missing guards and duplicated effects seldom show
-up in tests written one request at a time. A model lists what may happen, in any
-order, and anabasis compares the service with it. The service can be in any
-language: anabasis talks to it over HTTP, and to its database, cache and queues.
+up in tests written one request at a time. The service can be in any language:
+anabasis talks to it over HTTP, and to its database, cache and queues. It is one
+binary, with the model checker inside.
 
-It is one binary with the TLA+ checker inside. There is no Java to install.
+This is a flow file, in TypeScript. It is read and never run, so your service
+does not have to be in TypeScript:
 
-## The cycle
+<!-- The same as examples/python-wallet/anabasis/flows/double-click.ts, which crates/anabasis/tests/docs.rs checks. -->
+```ts
+import { type Each, expect, flow, GET, many, mutant, never, one, POST, readFrom, refused, regression, service, swap, together } from 'anabasis'
+
+// What there is, and how it starts.
+const wallet = one('Wallet', { available: 10 })
+const txs = many('Tx', ['t1', 't2'], { status: ['NONE', 'PROCESSING'], debits: 0 })
+const isNew = (tx: Each<typeof txs>) => tx.status === 'NONE'
+
+// What a request does.
+const open = flow('open', txs, async (tx) => {
+  await POST('/tx/open', { tx })
+  if (!isNew(tx) || wallet.available < 4) return refused()
+  wallet.available -= 4
+  tx.status = 'PROCESSING'
+  tx.debits += 1
+})
+
+// What must never happen, and a defect that this rule has to catch.
+never('debited twice', () => txs.some((tx) => tx.debits > 1))
+mutant('does not look at whether it is new', 'debited twice', swap(isNew, () => true))
+
+// A path to make against the service.
+regression('a double click debits once', async () => {
+  await together(open('t1'), open('t1'))
+  expect(wallet.available).toBe(6)
+})
+
+// Where to read these fields in the service.
+service('wallet')
+readFrom(wallet, GET('/state'))
+readFrom(txs, GET('/state'), '{field}.{id}')
+```
+
+Try it on the wallet of [`examples/python-wallet`](examples/python-wallet), a service in
+one Python file, with a second configuration that starts it with a race. You
+need Python 3 and Node.js.
+
+```sh
+npm install -g anabasis
+git clone --depth 1 https://github.com/IsraelAraujo70/anabasis
+cd anabasis/examples/python-wallet
+```
+
+<!-- Every command of the blocks marked "quickstart" is run by crates/anabasis/tests/docs.rs, with the exit code it shows. -->
+<!-- quickstart -->
+```sh
+# The design: every order of the requests, and whether the rule catches the defect.
+anabasis check anabasis/flows/double-click.ts
+
+# The service: the same double click, for real. With the race, it debits twice.
+anabasis run anabasis/flows/double-click.ts
+anabasis --config anabasis-buggy.yaml run anabasis/flows/double-click.ts      # exit 1
+```
+
+The last one says what happened, with the line of the file:
+
+```
+✗ a double click debits once — FAILED  (anabasis/flows/double-click.ts:22)
+    anabasis/flows/double-click.ts:23  await together(open('t1'), open('t1'))
+    never 'debited twice' (anabasis/flows/double-click.ts:18) happened
+      txs[t1].debits = 2  ← GET /state → debits.t1
+```
+
+Flow files are **experimental**: the format may change in any version. They also
+have providers, webhooks, queues with retries, time and crashes. See
+[a longer one](examples/python-wallet/anabasis/flows/wallet.ts) and the
+[contract](docs/contract.md#641-flow-files-ts-experimental).
+
+## With TLA+ and YAML
+
+The stable way, and the one with `explore`, which walks the model against the
+service by itself, and with `pair`, `mutant` and suites.
 
 1. **Write the model** of one flow, in TLA+, with the things that must never
    happen as invariants.
@@ -26,19 +99,8 @@ It is one binary with the TLA+ checker inside. There is no Java to install.
 5. **What it finds becomes a regression**: a small YAML spec that `run` repeats
    on your machine and in CI, without the model walk.
 
-## Quickstart
+In the same folder:
 
-[`examples/python-wallet`](examples/python-wallet) is a wallet service in one
-Python file, with its model, its action map, and a second configuration that
-starts the service with a race in it. You need Python 3 and Node.js.
-
-```sh
-npm install -g anabasis
-git clone --depth 1 https://github.com/IsraelAraujo70/anabasis
-cd anabasis/examples/python-wallet
-```
-
-<!-- Every command of the block below is run by crates/anabasis/tests/docs.rs, with the exit code it shows. -->
 <!-- quickstart -->
 ```sh
 # The model holds. The same model without the balance guard is caught, step by step.
@@ -94,11 +156,6 @@ Also useful:
 - `anabasis check --manifest checks.yaml` runs many models with what each must
   find, so that a model that stopped catching its bug fails.
 
-- **Experimental:** `anabasis check anabasis/flows/wallet.ts` checks a design written in TypeScript
-  instead of TLA+, and tells what breaks with the lines of that file. `anabasis run` on the same file
-  makes its scenarios against the running service, and says what it read there. No Node is needed. See [the wallet](examples/python-wallet/anabasis/flows/wallet.ts) and the
-  [contract](docs/contract.md#641-flow-files-ts-experimental).
-
 `anabasis --help` lists every command. The [contract](docs/contract.md) has the
 whole configuration, the spec format and the commands, including isolation by git
 worktree and one database per run.
@@ -109,9 +166,9 @@ worktree and one database per run.
 - uses: actions/checkout@v7
 - uses: actions/setup-node@v7
   with: { node-version: 24 }
-- uses: IsraelAraujo70/anabasis@v3.2.0
+- uses: IsraelAraujo70/anabasis@v4.0.0
   with: { command: check, target: checks.yaml }
-- uses: IsraelAraujo70/anabasis@v3.2.0
+- uses: IsraelAraujo70/anabasis@v4.0.0
   with: { command: run, target: specs }
 ```
 

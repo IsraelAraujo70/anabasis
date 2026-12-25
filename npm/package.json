@@ -1,6 +1,6 @@
 {
   "name": "anabasis",
-  "version": "3.2.0",
+  "version": "4.0.0",
   "description": "Check a TLA+ model of your backend, hold the running service to it, and keep what breaks as a YAML regression",
   "license": "MIT",
   "repository": {
@@ -21,10 +21,10 @@
     "node": ">=20"
   },
   "optionalDependencies": {
-    "@israelaraujo70/anabasis-darwin-arm64": "3.2.0",
-    "@israelaraujo70/anabasis-darwin-x64": "3.2.0",
-    "@israelaraujo70/anabasis-linux-arm64": "3.2.0",
-    "@israelaraujo70/anabasis-linux-x64": "3.2.0",
-    "@israelaraujo70/anabasis-win32-x64": "3.2.0"
+    "@israelaraujo70/anabasis-darwin-arm64": "4.0.0",
+    "@israelaraujo70/anabasis-darwin-x64": "4.0.0",
+    "@israelaraujo70/anabasis-linux-arm64": "4.0.0",
+    "@israelaraujo70/anabasis-linux-x64": "4.0.0",
+    "@israelaraujo70/anabasis-win32-x64": "4.0.0"
   }
 }

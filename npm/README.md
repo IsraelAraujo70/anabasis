@@ -10,6 +10,9 @@ difference as a small YAML spec. `anabasis run` repeats those specs as
 regressions, on your machine and in CI. The service can be in any language, and
 the TLA+ checker is inside the binary: there is no Java to install.
 
+A flow can also be written in TypeScript instead of TLA+ (experimental): `anabasis check` and
+`anabasis run` take `anabasis/flows/<flow>.ts`, and `import ... from 'anabasis'` gives its types to the editor.
+
 ```sh
 npm install -D anabasis
 npx anabasis init                                # anabasis.yaml, a first spec, a skill for coding agents
