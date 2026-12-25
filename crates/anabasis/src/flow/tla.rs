@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ast::{At, Op};
 use super::names::{Names, capital, slug};
-use super::program::{FunctionId, Lit, LocalId, MutantId, Over, Program, refusals};
-use super::steps::{Id, Pause, Term, Terms, Tree, Var, Walked, value};
+use super::program::{
+    FunctionId, Lit, LocalId, MutantId, Over, Program, Scene, SceneKind, Start, refusals,
+};
+use super::steps::{Id, Pause, Term, Terms, Tree, Var, Walked, real_value, value};
 use super::{Changes, Text};
 
 /// A variable of the model and what it is in the file.
@@ -41,10 +43,18 @@ pub struct Action {
     pub answer: Option<String>,
     /// The process died while it waited.
     pub crash: bool,
+    /// The place where it waited.
+    pause: Option<usize>,
+    /// Which branch of the choice there, when each is a step of its own.
+    branch: Option<usize>,
 }
 
 #[derive(Debug)]
 pub struct ModelCheck {
+    /// The scenario that it follows, and not a rule.
+    pub scenario: Option<usize>,
+    /// The `expect`s of the scenario, which hold in every order.
+    pub expects: Option<String>,
     /// `None` for the design, or the mutant that is on and the rule it breaks.
     pub mutant: Option<(MutantId, usize)>,
     /// The name of the mutant in names of checks and files; empty for the design.
@@ -73,7 +83,47 @@ pub struct Model {
     pub rules: Vec<String>,
     pub checks: Vec<ModelCheck>,
     pub guards: Vec<Guard>,
+    /// The module with the scenarios, when there are some.
+    pub scenarios: Option<Scenarios>,
 }
+
+/// The scenarios as TLA+: each one is the model walked under its steps.
+#[derive(Debug)]
+pub struct Scenarios {
+    pub module: String,
+    pub tla: String,
+    /// For each scenario, the rule that says that it never gets to each step,
+    /// and last to its end.
+    pub never: Vec<Vec<String>>,
+    /// For each scenario, the rules of its `expect`s, each with its step.
+    pub expects: Vec<Vec<(String, usize)>>,
+    /// For each scenario, its configuration without the rules.
+    pub cfg: Vec<String>,
+    /// What each step of the module is in the words of the file.
+    pub told: HashMap<String, Told>,
+}
+
+/// A step of a scenario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Told {
+    /// This action of the model, and the answer that the scenario asks for.
+    Action(usize, Option<String>),
+    /// A call of this flow that is refused, or changes nothing.
+    Nothing(usize, Option<String>),
+    /// The scenario goes on, and nothing happens in the system.
+    Silent,
+}
+
+/// What a step of a scenario asks about the state.
+#[derive(Default)]
+struct Asked {
+    is: Option<Id>,
+    /// The value that an `expect` looks at.
+    found: Option<Id>,
+}
+
+/// The variable with what the `expect` of the step finds.
+pub const FOUND: &str = "got";
 
 /// What has a name in this part of the model.
 #[derive(Clone, Default)]
@@ -87,6 +137,8 @@ struct Named {
 
 /// No run is there, or the local has no value now.
 const NOBODY: &str = "\"-\"";
+/// The constant that says whether what may go wrong does.
+const FAULTS: &str = "Faults";
 const IDLE: &str = "\"idle\"";
 /// Runs of a flow in the middle at once, when the file does not say: a double click.
 const AT_ONCE: i64 = 2;
@@ -151,6 +203,8 @@ struct Now<'a> {
     /// Where the run was waiting; `None` when it begins.
     from: Option<usize>,
     crash: bool,
+    /// The only answer that the provider may give.
+    only: Option<&'a str>,
 }
 
 /// A term used twice gets a name (`LET`) from this size up. Under it, the text
@@ -178,6 +232,8 @@ enum On {
     Mutant(MutantId),
     /// Its data, without its defect.
     DataOf(MutantId),
+    /// The design, when nothing goes wrong.
+    Scenario,
 }
 
 pub fn write(
@@ -197,9 +253,26 @@ pub fn write(
     let never: Vec<Id> = (program.nevers.iter())
         .map(|n| value(program, &n.is, terms))
         .collect();
+    let scenes: Vec<Vec<Asked>> = (program.scenarios.iter())
+        .map(|s| {
+            let asked = |kind: &SceneKind| match kind {
+                SceneKind::Until(is) => Asked {
+                    is: Some(real_value(program, is, terms)),
+                    found: None,
+                },
+                SceneKind::Expect { value: found, is } => Asked {
+                    is: Some(real_value(program, is, terms)),
+                    found: Some(real_value(program, found, terms)),
+                },
+                _ => Asked::default(),
+            };
+            s.steps.iter().map(|s| asked(&s.kind)).collect()
+        })
+        .collect();
     let terms = &*terms.borrow();
     let mut names = Names::default();
     names.take(module.clone());
+    names.take(FAULTS.into());
     let entity_names: Vec<_> = program.entities.iter().map(|e| slug(&e.name)).collect();
     let rows: Vec<String> = entity_names
         .iter()
@@ -343,9 +416,10 @@ pub fn write(
          EXTENDS Integers, FiniteSets\n\n",
         source.label.replace(['\n', '\r'], " ")
     );
-    if !w.mutants.is_empty() {
-        let all: Vec<_> = w.mutants.iter().chain(w.data.values()).cloned().collect();
-        out.push_str(&format!("CONSTANTS {}\n\n", all.join(", ")));
+    let mut constants: Vec<_> = w.mutants.iter().chain(w.data.values()).cloned().collect();
+    constants.extend(terms.has(&Term::Faults).then(|| FAULTS.to_string()));
+    if !constants.is_empty() {
+        out.push_str(&format!("CONSTANTS {}\n\n", constants.join(", ")));
     }
     for (e, entity) in program.entities.iter().enumerate() {
         if let Some(ids) = &entity.rows {
@@ -394,6 +468,8 @@ pub fn write(
             at,
             answer,
             crash,
+            pause: None,
+            branch: None,
         };
         steps.push((
             action(waiting.name.clone(), flow.at, None, false),
@@ -405,16 +481,22 @@ pub fn write(
             let answer = |tree: &Tree| {
                 let mut all = BTreeSet::new();
                 tree.answers(&mut all);
-                all.pop_first().filter(|_| all.is_empty())
+                let one = all.pop_first().filter(|_| all.is_empty())?;
+                match terms.get(one) {
+                    Term::Lit(Lit::Text(word)) => Some(word.clone()),
+                    _ => None,
+                }
             };
             // The same answer again is the one above the choice.
             let whole = answer(&p.tree);
             match p.tree.words().filter(|_| p.asks_provider) {
                 Some(all) => {
-                    for (word, tree) in all {
+                    for (b, (word, tree)) in all.into_iter().enumerate() {
                         let name = names.take(format!("{name}_{}", slug(word)));
                         let answer = whole.clone().or_else(|| answer(tree));
-                        steps.push((action(name, p.at, answer, false), Some(i), tree));
+                        let mut action = action(name, p.at, answer, false);
+                        action.branch = Some(b);
+                        steps.push((action, Some(i), tree));
                     }
                 }
                 None => {
@@ -427,7 +509,8 @@ pub fn write(
                 steps.push((action(names.take(name), p.at, None, true), Some(i), tree));
             }
         }
-        for (action, from, tree) in steps {
+        for (mut action, from, tree) in steps {
+            action.pause = from;
             let params = waiting.params(waiting.waits());
             let (mut head, name) = (action.name.clone(), &action.name);
             if !params.is_empty() {
@@ -477,6 +560,7 @@ pub fn write(
                 pauses,
                 from,
                 crash: action.crash,
+                only: None,
             };
             for line in w.step(tree, &variables, &now) {
                 out.push_str(&format!("    {line}\n"));
@@ -487,6 +571,11 @@ pub fn write(
             actions.push(action);
         }
     }
+    let scenarios = (!program.scenarios.is_empty()).then(|| {
+        w.scenarios(
+            program, walked, &flows, &actions, &variables, &scenes, &module, &mut names,
+        )
+    });
     out.push_str("\nNext ==\n");
     for line in &next {
         out.push_str(&format!("    \\/ {line}\n"));
@@ -511,10 +600,12 @@ pub fn write(
         name: String::new(),
         cfg: w.cfg(On::Nothing, &rules),
         control: None,
+        scenario: None,
+        expects: None,
     }];
     let mut check_names = Names::default();
     for (m, mutant) in program.mutants.iter().enumerate() {
-        let name = check_names.take(w.mutants[m].to_lowercase());
+        let name = check_names.take(short(&w.mutants[m]));
         for (i, rule) in mutant.breaks.iter().enumerate() {
             let name = name.clone();
             checks.push(ModelCheck {
@@ -526,12 +617,26 @@ pub fn write(
                     format!("{name}-{}", i + 1)
                 },
                 cfg: w.cfg(On::Mutant(m), std::slice::from_ref(&rules[*rule])),
+                scenario: None,
+                expects: None,
                 control: (w.data.contains_key(&m))
                     .then(|| w.cfg(On::DataOf(m), std::slice::from_ref(&rules[*rule]))),
             });
         }
     }
+    for (i, scenario) in program.scenarios.iter().enumerate() {
+        let all = scenarios.as_ref().expect("there are scenarios");
+        checks.push(ModelCheck {
+            mutant: None,
+            name: check_names.take(short(&slug(&scenario.label))),
+            cfg: all.stops(i, scenario.steps.len()),
+            control: None,
+            scenario: Some(i),
+            expects: all.expected(i),
+        });
+    }
     let model = Model {
+        scenarios,
         module,
         tla: out,
         variables,
@@ -541,6 +646,26 @@ pub fn write(
         guards,
     };
     (model, changes)
+}
+
+/// The name of a check. A manifest takes 128 characters, with what goes around
+/// it, so a long one keeps its first words, each of them whole.
+fn short(name: &str) -> String {
+    const MOST: usize = 80;
+    let mut out = String::new();
+    for word in name.to_lowercase().split('_') {
+        if out.len() + word.len() >= MOST {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('_');
+        }
+        out.push_str(word);
+    }
+    match out.is_empty() {
+        true => "check".into(),
+        false => out,
+    }
 }
 
 fn text(t: &str) -> String {
@@ -557,10 +682,371 @@ fn hang(prefix: &str, lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+impl Scenarios {
+    /// The configuration that holds every `expect` of scenario `i`.
+    pub fn expected(&self, i: usize) -> Option<String> {
+        let rules: Vec<_> = self.expects[i]
+            .iter()
+            .map(|(rule, _)| rule.as_str())
+            .collect();
+        let all = rules.join("\n  ");
+        (!rules.is_empty()).then(|| format!("{}INVARIANTS\n  {all}\n", self.cfg[i]))
+    }
+
+    /// The configuration that asks whether scenario `i` never gets past its
+    /// first `steps` steps.
+    pub fn stops(&self, i: usize, steps: usize) -> String {
+        format!(
+            "{}INVARIANTS\n  {}\n",
+            self.cfg[i],
+            self.never[i][steps - 1]
+        )
+    }
+}
+
 impl Writer<'_> {
+    /// A module where the model only does what a scenario lets it. The flows it
+    /// calls begin when it calls them, and a call ends when its run does, or when
+    /// it waits for a provider that the scenario speaks for. Time passes only
+    /// while the scenario waits for something. Nothing goes wrong and nobody dies.
+    #[allow(clippy::too_many_arguments)]
+    fn scenarios(
+        &self,
+        program: &Program,
+        walked: &[Walked],
+        flows: &[Waiting],
+        actions: &[Action],
+        variables: &[Variable],
+        scenes: &[Vec<Asked>],
+        model: &str,
+        names: &mut Names,
+    ) -> Scenarios {
+        let module = format!("{model}_scenarios");
+        let most = (program.scenarios.iter().flat_map(|s| &s.steps))
+            .map(|s| match &s.kind {
+                SceneKind::Calls(all) => all.len(),
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(1);
+        let mut tla = format!(
+            "---- MODULE {module} ----\n\\* Generated, as {model}. The scenarios of the file.\n\
+             EXTENDS {model}\n\n\\* The step to do now, its calls that have not begun, the run that each \
+             one began,\n\\* and what an `expect` finds.\nVARIABLES now, left, who, {FOUND}\n\n\
+             Nobody == [call \\in 1..{most} |-> 0]\n"
+        );
+        // A request that is refused, or that changes nothing, is a call too.
+        let nothing: Vec<String> = (0..flows.len())
+            .map(|f| {
+                let mut paths = Vec::new();
+                walked[f].start.no_steps(&mut Vec::new(), &mut paths);
+                let ways = paths.iter().map(|(_, conds)| {
+                    let conds = conds.iter().map(|(cond, holds)| {
+                        let cond = self.scope(None, *cond, &Named::default());
+                        if *holds { cond } else { format!("~{cond}") }
+                    });
+                    let all: Vec<_> = conds.chain(["TRUE".to_string()]).collect();
+                    format!("({})", all.join(" /\\ "))
+                });
+                let ways: Vec<_> = ways.chain(["FALSE".to_string()]).collect();
+                let name = names.take(format!("Nothing_{}", flows[f].name));
+                let param = if flows[f].rows.is_some() { "(key)" } else { "" };
+                tla.push_str(&format!("\n{name}{param} == {}\n", ways.join(" \\/ ")));
+                name
+            })
+            .collect();
+        let mut out = Scenarios {
+            module,
+            tla,
+            never: Vec::new(),
+            expects: Vec::new(),
+            cfg: Vec::new(),
+            told: HashMap::new(),
+        };
+        for (i, scenario) in program.scenarios.iter().enumerate() {
+            self.scenario(
+                (i, &scenario.steps, &scenes[i]),
+                (program, walked, flows, actions, variables),
+                &nothing,
+                names,
+                &mut out,
+            );
+        }
+        out.tla.push_str("====\n");
+        out
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn scenario(
+        &self,
+        (i, steps, asked): (usize, &[Scene], &[Asked]),
+        (program, walked, flows, actions, variables): (
+            &Program,
+            &[Walked],
+            &[Waiting],
+            &[Action],
+            &[Variable],
+        ),
+        nothing: &[String],
+        names: &mut Names,
+        out: &mut Scenarios,
+    ) {
+        let name = names.take(format!("Scenario_{}", i + 1));
+        let next_name = names.take(format!("{name}_next"));
+        let speaks = |f: FunctionId| {
+            (steps.iter()).any(|s| match s.kind {
+                SceneKind::Answers(p, _) | SceneKind::Called(p) => p == f,
+                _ => false,
+            })
+        };
+        let provider = |a: &Action| {
+            let pause = a.pause.map(|p| &walked[a.flow].pauses[p])?;
+            pause.provider.filter(|_| !a.crash)
+        };
+        let numbered = || steps.iter().enumerate().map(|(n, s)| (n + 1, &s.kind));
+        let calls = |n: usize| match steps.get(n - 1).map(|s| &s.kind) {
+            Some(SceneKind::Calls(all)) => format!("1..{}", all.len()),
+            _ => "{}".into(),
+        };
+        let plain = |id: Id| self.scope(None, id, &Named::default());
+        let on = |n: usize| {
+            format!(
+                "now' = {} /\\ left' = {} /\\ who' = Nobody",
+                n + 1,
+                calls(n + 1)
+            )
+        };
+
+        // What an `expect` finds, whenever the scenario is at it.
+        let found = asked
+            .iter()
+            .enumerate()
+            .filter_map(|(n, a)| Some((n + 1, a.found?)));
+        let found: Vec<_> = found
+            .map(|(n, id)| format!("now = {n} -> {}", plain(id)))
+            .collect();
+        // A `CASE` with nothing but `OTHER` is not TLA+.
+        let found = match found.is_empty() {
+            true => NOBODY.to_string(),
+            false => format!("CASE {} [] OTHER -> {NOBODY}", found.join(" [] ")),
+        };
+        let finds = names.take(format!("Finds_{}", i + 1));
+        out.tla.push_str(&format!("\n{finds} == {found}\n"));
+
+        let mut next: Vec<String> = Vec::new();
+        let (tla, told) = (&mut out.tla, &mut out.told);
+        let mut step = |wanted: String, params: &[(&str, String)], body: String, is: Told| {
+            let step = names.take(format!("S{}_{wanted}", i + 1));
+            let given: Vec<_> = params.iter().map(|(p, _)| *p).collect();
+            let any: Vec<_> = params
+                .iter()
+                .map(|(p, s)| format!("{p} \\in {s}"))
+                .collect();
+            let (head, all) = match params.is_empty() {
+                true => (step.clone(), step.clone()),
+                false => {
+                    let head = format!("{step}({})", given.join(", "));
+                    (head.clone(), format!("\\E {} : {head}", any.join(", ")))
+                }
+            };
+            tla.push_str(&format!("\n{head} == {body} /\\ {FOUND}' = {finds}'\n"));
+            next.push(all);
+            told.insert(step, is);
+        };
+        let invoked = |a: &Action| {
+            let params = flows[a.flow].params(flows[a.flow].waits());
+            let given: Vec<_> = params.iter().map(|(p, _)| *p).collect();
+            let call = match given.is_empty() {
+                true => a.name.clone(),
+                false => format!("{}({})", a.name, given.join(", ")),
+            };
+            (params, call)
+        };
+
+        // What the system does by itself, and time while the scenario waits.
+        let waits: Vec<_> = numbered()
+            .filter(|(_, kind)| matches!(kind, SceneKind::Until(_)))
+            .map(|(n, _)| n.to_string())
+            .collect();
+        for (a, action) in actions.iter().enumerate() {
+            let when = match action.pause {
+                None if program.flows[action.flow].start != Start::Clock || waits.is_empty() => {
+                    continue;
+                }
+                None => format!("now \\in {{{}}} /\\ ", waits.join(", ")),
+                Some(_) if action.crash || provider(action).is_some_and(speaks) => continue,
+                Some(_) => String::new(),
+            };
+            let (params, call) = invoked(action);
+            let body = format!("{when}{call} /\\ UNCHANGED <<now, left, who>>");
+            step(action.name.clone(), &params, body, Told::Action(a, None));
+        }
+        for (n, kind) in numbered() {
+            match kind {
+                SceneKind::Calls(all) => {
+                    let mut over = Vec::new();
+                    for (c, (f, id)) in all.iter().enumerate() {
+                        let (waiting, c) = (&flows[*f], c + 1);
+                        let id = id.as_ref().map(|id| text(id));
+                        let given = |run: Option<&str>| {
+                            let all: Vec<_> = id.as_deref().into_iter().chain(run).collect();
+                            match all.is_empty() {
+                                true => String::new(),
+                                false => format!("({})", all.join(", ")),
+                            }
+                        };
+                        let first = actions
+                            .iter()
+                            .position(|a| a.flow == *f && a.pause.is_none());
+                        let first = first.expect("every flow has its first step");
+                        let now = format!("now = {n} /\\ {c} \\in left");
+                        let rest = format!("now' = now /\\ left' = left \\ {{{c}}}");
+                        let (params, run, who) = match waiting.waits() {
+                            true => (
+                                vec![("self", format!("1..{}", waiting.runs))],
+                                Some("self"),
+                                format!("who' = [who EXCEPT ![{c}] = self]"),
+                            ),
+                            false => (Vec::new(), None, "who' = who".into()),
+                        };
+                        step(
+                            format!("call_{n}_{c}"),
+                            &params,
+                            format!(
+                                "{now} /\\ {}{} /\\ {rest} /\\ {who}",
+                                waiting.name,
+                                given(run)
+                            ),
+                            Told::Action(first, None),
+                        );
+                        step(
+                            format!("nothing_{n}_{c}"),
+                            &[],
+                            format!(
+                                "{now} /\\ ({}{}) /\\ UNCHANGED vars /\\ {rest} /\\ who' = who",
+                                nothing[*f],
+                                given(None)
+                            ),
+                            Told::Nothing(*f, all[c - 1].1.clone()),
+                        );
+                        if waiting.waits() {
+                            let held = walked[*f].pauses.iter().zip(&waiting.places);
+                            let held = held.filter(|(p, _)| p.provider.is_some_and(speaks));
+                            let mut places: Vec<_> = held.map(|(_, at)| at.as_str()).collect();
+                            places.push(IDLE);
+                            let row = id.as_ref().map(|id| format!("[{id}]")).unwrap_or_default();
+                            over.push(format!(
+                                "(IF who[{c}] = 0 THEN TRUE ELSE {}{row}[who[{c}]] \\in {{{}}})",
+                                waiting.at,
+                                places.join(", ")
+                            ));
+                        }
+                    }
+                    over.push("UNCHANGED vars".into());
+                    let body = format!(
+                        "now = {n} /\\ left = {{}} /\\ {} /\\ {}",
+                        over.join(" /\\ "),
+                        on(n)
+                    );
+                    step(format!("over_{n}"), &[], body, Told::Silent);
+                }
+                SceneKind::Called(p) => {
+                    let places = flows.iter().zip(walked).filter_map(|(w, walked)| {
+                        let at: Vec<_> = (walked.pauses.iter().zip(&w.places))
+                            .filter(|(pause, _)| pause.provider == Some(*p))
+                            .map(|(_, place)| place.as_str())
+                            .collect();
+                        let some = format!("\\in {{{}}}", at.join(", "));
+                        (!at.is_empty()).then(|| w.someone(&some))
+                    });
+                    let places: Vec<_> = places.chain(["FALSE".to_string()]).collect();
+                    let body = format!(
+                        "now = {n} /\\ ({}) /\\ {} /\\ UNCHANGED vars",
+                        places.join(" \\/ "),
+                        on(n)
+                    );
+                    step(format!("called_{n}"), &[], body, Told::Silent);
+                }
+                SceneKind::Answers(p, word) => {
+                    // The action of the model may have other answers in it.
+                    let asked = actions.iter().enumerate();
+                    for (a, action) in asked.filter(|(_, a)| provider(a) == Some(*p)) {
+                        if action.answer.as_ref().is_some_and(|a| a != word) {
+                            continue;
+                        }
+                        let (waiting, pauses) = (&flows[action.flow], &walked[action.flow].pauses);
+                        let from = action.pause.expect("it was asked in a pause");
+                        let now = Now {
+                            flow: action.flow,
+                            waiting,
+                            pauses,
+                            from: Some(from),
+                            crash: false,
+                            only: Some(word),
+                        };
+                        let tree = match (&pauses[from].tree, action.branch) {
+                            // The choice is of the flow, after one answer. All its
+                            // branches are here, under that answer.
+                            (Tree::Answered(..), Some(b)) if b > 0 => continue,
+                            (tree @ Tree::Answered(..), _) | (tree, None) => tree,
+                            (tree, Some(b)) => tree.words().expect("it is a choice")[b].1,
+                        };
+                        let (params, _) = invoked(action);
+                        let lines = self.step(tree, variables, &now).join("\n        ");
+                        let (at, slot) = (&waiting.at, waiting.slot());
+                        let body = format!(
+                            "\n    /\\ now = {n} /\\ {at}{slot} = {}\n    /\\ {}\n        {lines}\n    /\\ {}\n   ",
+                            waiting.places[from],
+                            "TRUE",
+                            on(n)
+                        );
+                        step(
+                            format!("answer_{n}"),
+                            &params,
+                            body,
+                            Told::Action(a, Some(word.clone())),
+                        );
+                    }
+                }
+                SceneKind::Until(_) | SceneKind::Expect { .. } => {
+                    let is = plain(asked[n - 1].is.expect("it was read"));
+                    let body = format!("now = {n} /\\ {is} /\\ {} /\\ UNCHANGED vars", on(n));
+                    step(format!("past_{n}"), &[], body, Told::Silent);
+                }
+            }
+        }
+        let next = next.join("\n    \\/ ");
+        out.tla.push_str(&format!(
+            "\n{next_name} ==\n    \\/ {next}\n\n{name} ==\n    \
+             /\\ Init /\\ now = 1 /\\ left = {} /\\ who = Nobody /\\ {FOUND} = {finds}\n    \
+             /\\ [][{next_name}]_<<vars, now, left, who, {FOUND}>>\n",
+            calls(1)
+        ));
+        let mut never = Vec::new();
+        let mut expects = Vec::new();
+        for (n, kind) in numbered() {
+            let stop = names.take(format!("Stops_{}_{n}", i + 1));
+            out.tla.push_str(&format!("\n{stop} == now # {}\n", n + 1));
+            never.push(stop);
+            if let SceneKind::Expect { .. } = kind {
+                let is = plain(asked[n - 1].is.expect("it was read"));
+                let rule = names.take(format!("Expects_{}_{n}", i + 1));
+                out.tla
+                    .push_str(&format!("\n{rule} == now = {n} => {is}\n"));
+                expects.push((rule, n - 1));
+            }
+        }
+        out.never.push(never);
+        out.expects.push(expects);
+        let design = self.cfg(On::Scenario, &[]);
+        let constants = design.replace("SPECIFICATION Spec", &format!("SPECIFICATION {name}"));
+        out.cfg.push(constants.replace("INVARIANTS\n", ""));
+    }
+
     fn cfg(&self, on: On, rules: &[String]) -> String {
         let mut out = String::from("SPECIFICATION Spec\n");
-        if !self.mutants.is_empty() {
+        let faults = self.terms.has(&Term::Faults);
+        if faults || !self.mutants.is_empty() {
             out.push_str("CONSTANTS\n");
         }
         let mut set = |name: &str, is: bool| {
@@ -572,6 +1058,9 @@ impl Writer<'_> {
         }
         for (m, name) in &self.data {
             set(name, on == On::Mutant(*m) || on == On::DataOf(*m));
+        }
+        if faults {
+            set(FAULTS, on != On::Scenario);
         }
         out.push_str("INVARIANTS\n");
         for r in rules {
@@ -633,7 +1122,30 @@ impl Writer<'_> {
                 }
                 out
             }
-            Tree::Answered(_, t) => self.tree(t, variables, now, named),
+            Tree::Answered(answer, t) => {
+                let mut out = Vec::new();
+                match (now.only, self.terms.get(*answer)) {
+                    (None, _) => {}
+                    (Some(only), Term::Lit(Lit::Text(word))) if word == only => {}
+                    (Some(_), Term::Lit(_)) => return vec!["/\\ FALSE".into()],
+                    (Some(only), _) => {
+                        out.push(format!(
+                            "/\\ {} = {}",
+                            self.term(*answer, named),
+                            text(only)
+                        ));
+                    }
+                }
+                out.extend(self.tree(t, variables, now, named));
+                out
+            }
+            Tree::May(faults, no, yes) => {
+                let mut wrong = vec![format!("/\\ {}", self.term(*faults, named))];
+                wrong.extend(self.tree(yes, variables, now, named));
+                let mut all = hang("\\/ ", self.tree(no, variables, now, named));
+                all.extend(hang("\\/ ", wrong));
+                hang("/\\ ", all)
+            }
             Tree::Or(all) => {
                 let rest = |t: &Tree| self.tree(t, variables, now, named);
                 let all = all.iter().flat_map(|(_, t)| hang("\\/ ", rest(t)));
@@ -683,25 +1195,28 @@ impl Writer<'_> {
         let mut guards = Vec::new();
         for (f, flow) in program.flows.iter().enumerate() {
             let mut paths = Vec::new();
-            walked[f].start.refusals(&mut Vec::new(), &mut paths);
+            walked[f].start.no_steps(&mut Vec::new(), &mut paths);
             let mut places = Vec::new();
             refusals(&flow.steps, &mut places);
             for at in places {
-                let ways = paths.iter().filter(|(a, _)| *a == at).map(|(_, conds)| {
-                    let mut all: Vec<String> = Vec::new();
-                    all.extend(left[f].iter().map(|l| format!("{l} > 0")));
-                    // Without a free place the request does not come in now.
-                    all.extend(flows[f].waits().then(|| {
-                        let (at, slot, runs) = (&flows[f].at, flows[f].slot(), flows[f].runs);
-                        format!("(\\E self \\in 1..{runs} : {at}{slot} = {IDLE})")
-                    }));
-                    all.extend(conds.iter().map(|(cond, holds)| {
-                        let cond = self.scope(None, *cond, &Named::default());
-                        if *holds { cond } else { format!("~{cond}") }
-                    }));
-                    all.push("TRUE".into());
-                    format!("({})", all.join(" /\\ "))
-                });
+                let ways = paths
+                    .iter()
+                    .filter(|(a, _)| *a == Some(at))
+                    .map(|(_, conds)| {
+                        let mut all: Vec<String> = Vec::new();
+                        all.extend(left[f].iter().map(|l| format!("{l} > 0")));
+                        // Without a free place the request does not come in now.
+                        all.extend(flows[f].waits().then(|| {
+                            let (at, slot, runs) = (&flows[f].at, flows[f].slot(), flows[f].runs);
+                            format!("(\\E self \\in 1..{runs} : {at}{slot} = {IDLE})")
+                        }));
+                        all.extend(conds.iter().map(|(cond, holds)| {
+                            let cond = self.scope(None, *cond, &Named::default());
+                            if *holds { cond } else { format!("~{cond}") }
+                        }));
+                        all.push("TRUE".into());
+                        format!("({})", all.join(" /\\ "))
+                    });
                 let ways: Vec<_> = ways.collect();
                 let never = (!ways.is_empty()).then(|| {
                     let name = names.take(format!("Unrefused_{}", guards.len() + 1));
@@ -835,6 +1350,7 @@ impl Writer<'_> {
             Term::Key => "key".into(),
             Term::Kept(local) => named.kept[local].clone(),
             Term::Quiet => self.quiet.clone(),
+            Term::Faults => FAULTS.into(),
             Term::Running(f) => self.running[f].clone(),
             Term::Each(depth) => named.rows[depth].clone(),
             Term::On(m) => self.mutants[*m].clone(),
@@ -939,6 +1455,13 @@ fn roots_of(t: &Tree, pauses: &[Pause], out: &mut Vec<Id>) {
             roots_of(no, pauses, out);
         }
         Tree::Or(all) => all.iter().for_each(|(_, t)| roots_of(t, pauses, out)),
-        Tree::Answered(_, t) => roots_of(t, pauses, out),
+        Tree::May(_, no, yes) => {
+            roots_of(no, pauses, out);
+            roots_of(yes, pauses, out);
+        }
+        Tree::Answered(answer, t) => {
+            out.push(*answer);
+            roots_of(t, pauses, out);
+        }
     }
 }

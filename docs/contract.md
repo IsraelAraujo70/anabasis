@@ -70,7 +70,7 @@ sequential implementation slices:
 | `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup | Slice 11 / 16A |
 | `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture | Slice 2–16A |
 | `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, Postgres template DB + unprivileged role, hook runner | Slice 3 / 16A |
-| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`) and the counterexample in the lines of the file (`story.rs`) | v3 |
+| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`) and the counterexample in the lines of the file (`story.rs`) | v3 |
 | `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 / 16A |
 | `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
 | `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` | Slice 5 |
@@ -1962,7 +1962,8 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `never(sentence, () => ...)` | What must not be true in any order of events |
 | `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
 | `const bug = mutant(what, ...sentences)` | The same as a value: `false` in the design, `true` in the check of the defect |
-| `scenario`, `regression`, `together`, `service`, `livesIn`, `GET`, `table` | For the service. `check` verifies the names, rows and fields they use, and nothing else |
+| `scenario(name, async () => { ... })`, `regression` | A path that the design has to be able to follow to its end (below) |
+| `service`, `setup`, `answers`, `livesIn`, `GET`, `table`, `fake` | For the service. `check` verifies the names, rows, fields and files they use, and nothing else |
 
 **Steps.** What is between two waits is one step: nothing else gets in. At each
 `await` any other flow, or another run of the same one, may. Every other run is
@@ -1970,6 +1971,37 @@ the same as this one, so two double clicks in the other order are one case. Afte
 wait a flow reads the fields again, and its locals are what they were. `refused()`
 goes before the first wait. `w.n += await f()` is refused, because it would write over
 a change made meanwhile. A function that calls another which waits is `async`.
+
+**Scenarios.** A scenario is one path, step by step, and a check of its own.
+
+| Step | Meaning |
+|---|---|
+| `await pay('t1')` | Begins a flow of the file. It ends when the run does, or when the run waits for a provider that this scenario speaks for. A call that is refused ends at once |
+| `await together(pay('t1'), pay('t1'))` | Begins several, in any order, and ends when all have |
+| `await bank.called()`, `await bank.answers('paid')` | A named provider was asked; it answers this. A provider with one of these in the scenario says nothing else |
+| `await until(() => ...)` | Waits for it to happen. It passes when some order of events gets there, and what comes after sees only the orders that did |
+| `expect(x).toBe(y)`, `expect(x).toBeOneOf([y, z])` | At this line it is so, in **every** order of events that gets here. Two results that are both right are written with `toBeOneOf` |
+
+It fails (exit `1`) when an `expect` finds something else in some order, told step by
+step with the value that it found, or when no order gets past a step, with the line of
+the first one.
+
+Only the flows that it calls begin. Time passes only during an `until`: that is when
+the flows of `clock` may begin. What only a fault causes does not happen: a `maybe` is
+false and nobody dies, since a test cannot make them happen. The rules of the design see
+all of that. A `scenario` that does not end with `until` or `expect` says little, and
+gets a warning. A `regression` may end anywhere, since the rules are what it is for.
+
+Against the service these words will mean the same: `until` asks again until a deadline,
+and `expect` looks once, at that moment. A call ends with its response, or once the
+stand-in of a provider holds it, and `answers` ends when the run that asked has got to
+its next wait or to its end.
+
+**Providers.** `answers(charge, 'bank')` names what stands for the provider in a test:
+`providers/bank.ts`, beside `flows`, or a program of your own with a mode for each
+answer. The file has only `standsFor('BANK_URL')`, `on('POST /charges/{id}', { paid:
+reply(201, { ... }), refused: reply(422) })` and constants. It is data, and `check` does
+not serve it: it says whether it can be read and gives every answer of the provider.
 
 A flow uses `if`, `const`, `let`, `=`, `+=`, `-=`, `++`, `--`, `return`, functions of
 the file, `=== !== < <= > >= + - * && || !`, `? :` and `['A', 'B'].includes(x)`.
@@ -1981,7 +2013,7 @@ each step, what the provider answered and where the process died. `as` and `!` t
 the editor are accepted and change nothing: types are checked without them.
 
 **Checks.** The design must hold (named after the file, or after the entry of the
-manifest), and each mutant must break each of its sentences, in a check of its own
+manifest), each scenario must be possible (`<name>.<scenario>`), and each mutant must break each of its sentences, in a check of its own
 (`<name>.<mutant>`, then `<name>.<mutant>-2`...). An entry of a manifest gives its
 tags, folder and limits to all of them. `cfg`, `expect` and `deadlock` are refused
 for a flow file, and `defaults.deadlock` does not reach it: a flow that ends is not
@@ -1994,7 +2026,8 @@ sentence, the check fails and says so, because the mutant catches what is alread
 there. A mutant that changes only data or rules, or swaps something that nothing uses,
 is refused (exit `3`).
 
-**Warnings** change no verdict. They name what nothing uses, and each `return
+**Warnings** change no verdict. They name what nothing uses, a scenario without an
+end, and each `return
 refused()` that never happens in any order of events: without that guard the design
 would be the same, so the data are too loose to need it. The second
 searches the design again, within the time of the check and 2,000,000 states in all;
@@ -2006,8 +2039,9 @@ and its lines, when a second small search finds a number that takes 20 steps or
 more to get where it is.
 
 **Report.** An item of `check.json` has `flow`: `file`, `mutant` (`text`, `line`),
-`breaks`, `story` for an unexpected violation (`never`, `line` and `steps`, each
-with `flow`, `row`, `run`, `line`, `text`, `answer`, `died` and `changes`: `what`, `from`, `to`, `lines`),
+`breaks`, `scenario` (`text`, `line`), `stops_at` for one that does not end, `story` for an unexpected violation (`never`, or `expect` with its `text` and what it
+`found`; `line`; and `steps`, each with `flow`, `row`, `run`, `line`, `text`, `answer`, `died`,
+`nothing` and `changes`: `what`, `from`, `to`, `lines`),
 `growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
 sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.

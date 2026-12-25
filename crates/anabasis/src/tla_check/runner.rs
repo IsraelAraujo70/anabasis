@@ -254,11 +254,16 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
     run(spec, cfg, Vec::new(), limits)
 }
 
-/// Checks a model given as text. The paths are only its names.
-pub fn run_text(spec: (&Path, &str), cfg: (&Path, &str), limits: Limits) -> RunResult {
-    let file =
-        |(path, text): (&Path, &str)| (file_name(&path.to_string_lossy()).to_string(), text.into());
-    run(spec.0, cfg.0, vec![file(spec), file(cfg)], limits)
+/// Checks a model given as text: its modules by file name, the one to run first,
+/// and its configuration.
+pub fn run_text(modules: Vec<(String, String)>, cfg: &str, limits: Limits) -> RunResult {
+    let Some((main, _)) = modules.first() else {
+        return RunResult::of(Actual::Invalid("there is no module".into()));
+    };
+    let name = main.clone();
+    let mut files = modules;
+    files.push(("model.cfg".into(), cfg.into()));
+    run(Path::new(&name), Path::new("model.cfg"), files, limits)
 }
 
 fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {

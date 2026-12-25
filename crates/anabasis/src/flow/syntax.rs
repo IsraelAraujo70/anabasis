@@ -14,13 +14,13 @@ use super::ast::{
 /// The largest whole number of the checker (32 bits, as in TLC).
 const MAX_NUMBER: f64 = 2_147_483_647.0;
 
-fn at(span: Span) -> At {
+pub fn at(span: Span) -> At {
     At(span.start)
 }
 
-pub fn read(text: &str) -> Read<Vec<Item>> {
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, text, SourceType::ts()).parse();
+/// Only the syntax of the file, in `allocator`.
+pub fn parse<'a>(allocator: &'a Allocator, text: &'a str) -> Read<ts::Program<'a>> {
+    let parsed = Parser::new(allocator, text, SourceType::ts()).parse();
     if let Some(first) = parsed.diagnostics.iter().next() {
         let place = first.labels.first().map(|l| At(l.offset()));
         return Err(Refusal {
@@ -31,8 +31,14 @@ pub fn read(text: &str) -> Read<Vec<Item>> {
     if let Some(d) = parsed.program.directives.first() {
         return refuse(at(d.span), "a text alone does nothing here");
     }
+    Ok(parsed.program)
+}
+
+pub fn read(text: &str) -> Read<Vec<Item>> {
+    let allocator = Allocator::default();
+    let program = parse(&allocator, text)?;
     let mut items = Vec::new();
-    for s in &parsed.program.body {
+    for s in &program.body {
         item(s, &mut items)?;
     }
     Ok(items)
@@ -73,6 +79,9 @@ fn import(i: &ts::ImportDeclaration, out: &mut Vec<Item>) -> Read<()> {
     if i.source.value != "anabasis" {
         return refuse(at(i.span), "a flow file only imports from 'anabasis'");
     }
+    if let Some(with) = &i.with_clause {
+        return refuse(at(with.span), "an import has nothing after its file");
+    }
     if i.specifiers.as_ref().is_none_or(|s| s.is_empty()) {
         return refuse(at(i.span), "import the words that the file uses");
     }
@@ -100,6 +109,9 @@ fn import(i: &ts::ImportDeclaration, out: &mut Vec<Item>) -> Read<()> {
 }
 
 fn constants(v: &ts::VariableDeclaration, out: &mut Vec<Item>) -> Read<()> {
+    if v.declare {
+        return refuse(at(v.span), "give it a value: nothing is declared elsewhere");
+    }
     if v.kind != ts::VariableDeclarationKind::Const {
         return refuse(
             at(v.span),
@@ -509,7 +521,7 @@ fn expr(e: &ts::Expression) -> Read<Expr> {
 }
 
 /// A text goes into the model as it is, so it stays on one line.
-fn plain(place: At, text: Option<&str>) -> Read<String> {
+pub fn plain(place: At, text: Option<&str>) -> Read<String> {
     match text {
         Some(text) if !text.chars().any(char::is_control) => Ok(text.to_string()),
         _ => refuse(

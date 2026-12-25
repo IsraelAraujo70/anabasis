@@ -76,6 +76,8 @@ pub enum Term {
     Kept(LocalId),
     Quiet,
     Running(FunctionId),
+    /// Whether what may go wrong does. In a scenario nothing does.
+    Faults,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,9 @@ pub struct Write {
 
 pub type Writes = Vec<(Var, Vec<Write>)>;
 
+/// Conditions, and whether each one holds.
+pub type Conditions = Vec<(Id, bool)>;
+
 /// `P` is what is known about the place where a path waits.
 #[derive(Debug)]
 pub enum Tree<P = Stop> {
@@ -99,8 +104,11 @@ pub enum Tree<P = Stop> {
     If(Id, Box<Tree<P>>, Box<Tree<P>>),
     /// Any of them. The words are what each one stands for in the file.
     Or(Vec<(Option<String>, Tree<P>)>),
-    /// What follows this answer of a provider.
-    Answered(String, Box<Tree<P>>),
+    /// A `maybe`: the first when it does not happen, and either when things may
+    /// go wrong, which the term says.
+    May(Id, Box<Tree<P>>, Box<Tree<P>>),
+    /// What follows this answer of a provider, which may depend on the state.
+    Answered(Id, Box<Tree<P>>),
 }
 
 /// Where a path stops: a wait of the flow, and the locals by then.
@@ -123,6 +131,8 @@ pub struct Pause {
     pub what: String,
     pub at: At,
     pub asks_provider: bool,
+    /// The provider that is asked, when it has a name.
+    pub provider: Option<FunctionId>,
     /// The functions it waits in.
     pub inside: Vec<FunctionId>,
     pub tree: Tree,
@@ -165,6 +175,7 @@ impl Tree {
             Tree::Leaf(..) => false,
             Tree::If(_, yes, no) => yes.is_off() && no.is_off(),
             Tree::Or(all) => all.iter().all(|(_, t)| t.is_off()),
+            Tree::May(_, no, yes) => no.is_off() && yes.is_off(),
             Tree::Answered(_, t) => t.is_off(),
         }
     }
@@ -181,31 +192,39 @@ impl Tree {
     }
 
     /// The answers of a provider that lead somewhere in it.
-    pub fn answers(&self, out: &mut BTreeSet<String>) {
+    pub fn answers(&self, out: &mut BTreeSet<Id>) {
         match self {
             Tree::Off | Tree::Refused(_) | Tree::Leaf(..) => {}
-            Tree::If(_, yes, no) => {
+            Tree::If(_, yes, no) | Tree::May(_, no, yes) => {
                 yes.answers(out);
                 no.answers(out);
             }
             Tree::Or(all) => all.iter().for_each(|(_, t)| t.answers(out)),
             Tree::Answered(answer, _) => {
-                out.insert(answer.clone());
+                out.insert(*answer);
             }
         }
     }
 
-    /// The conditions, held or not, that lead to each `refused()`.
-    pub fn refusals(&self, path: &mut Vec<(Id, bool)>, out: &mut Vec<(At, Vec<(Id, bool)>)>) {
+    /// The conditions, held or not, that lead to each path that is not a step,
+    /// with its `refused()` when it is one.
+    pub fn no_steps(&self, path: &mut Vec<(Id, bool)>, out: &mut Vec<(Option<At>, Conditions)>) {
         match self {
-            Tree::Off | Tree::Leaf(..) => {}
-            Tree::Refused(at) => out.push((*at, path.clone())),
-            Tree::Or(all) => all.iter().for_each(|(_, t)| t.refusals(path, out)),
-            Tree::Answered(_, t) => t.refusals(path, out),
+            Tree::Leaf(..) => {}
+            Tree::Off => out.push((None, path.clone())),
+            Tree::Refused(at) => out.push((Some(*at), path.clone())),
+            Tree::Or(all) => all.iter().for_each(|(_, t)| t.no_steps(path, out)),
+            Tree::Answered(_, t) => t.no_steps(path, out),
+            Tree::May(faults, no, yes) => {
+                no.no_steps(path, out);
+                path.push((*faults, true));
+                yes.no_steps(path, out);
+                path.pop();
+            }
             Tree::If(cond, yes, no) => {
                 for (tree, holds) in [(yes, true), (no, false)] {
                     path.push((*cond, holds));
-                    tree.refusals(path, out);
+                    tree.no_steps(path, out);
                     path.pop();
                 }
             }
@@ -239,6 +258,8 @@ struct Walker<'a> {
     /// Whether it reads how things start, or a rule: what a mutant changes there
     /// is its data, and never a defect of a flow.
     outside: bool,
+    /// Whether it reads the design as it is, without what the mutants change.
+    real: bool,
 }
 
 fn write(mut env: Env, var: Var, write: Write) -> Env {
@@ -266,6 +287,7 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
         paths: &paths,
         joins,
         outside: false,
+        real: false,
     };
     let mut env = Env::default();
     if let Some(row) = flow.row {
@@ -304,6 +326,10 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
             what: d.from.wait.what.clone(),
             at: d.from.wait.at,
             asks_provider: d.from.wait.kind.asks_provider(),
+            provider: match &d.from.wait.kind {
+                WaitKind::Provider(f) => Some(*f),
+                _ => None,
+            },
             inside: d.from.inside,
             tree: d.tree.expect("every place was walked"),
             crash,
@@ -316,12 +342,22 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
 
 /// A value outside a flow: a rule, or how a field starts.
 pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
+    outside(program, value, terms, false)
+}
+
+/// A value of a scenario, where no mutant is on.
+pub fn real_value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
+    outside(program, value, terms, true)
+}
+
+fn outside(program: &Program, value: &Value, terms: &RefCell<Terms>, real: bool) -> Id {
     let walker = Walker {
         program,
         terms,
         paths: &Cell::new(0),
         joins: true,
         outside: true,
+        real,
     };
     walker.eval(value, &Env::default(), 0)
 }
@@ -366,6 +402,11 @@ impl<'a> Walker<'a> {
                 let yes = self.arrive(*yes, drafts);
                 let no = self.arrive(*no, drafts);
                 Tree::If(cond, Box::new(yes), Box::new(no))
+            }
+            Tree::May(faults, no, yes) => {
+                let no = self.arrive(*no, drafts);
+                let yes = self.arrive(*yes, drafts);
+                Tree::May(faults, Box::new(no), Box::new(yes))
             }
             Tree::Answered(answer, t) => Tree::Answered(answer, Box::new(self.arrive(*t, drafts))),
             Tree::Or(all) => Tree::Or(
@@ -417,13 +458,13 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Remembers what the provider answered, when it is one known word.
+    /// Remembers what the provider answered.
     fn answered(self, then: Give<'a>) -> Give<'a> {
         Rc::new(move |env, answer| {
             let after = then(env, answer)?;
-            Ok(match answer.and_then(|a| self.lit_of(a)) {
-                Some(Lit::Text(word)) => Tree::Answered(word, Box::new(after)),
-                _ => after,
+            Ok(match answer {
+                Some(answer) => Tree::Answered(answer, Box::new(after)),
+                None => after,
             })
         })
     }
@@ -525,6 +566,10 @@ impl<'a> Walker<'a> {
             Tree::Or(all) => all
                 .iter()
                 .for_each(|(_, t)| self.reads(t, pauses, kept, out)),
+            Tree::May(_, no, yes) => {
+                self.reads(no, pauses, kept, out);
+                self.reads(yes, pauses, kept, out);
+            }
             Tree::Answered(_, t) => self.reads(t, pauses, kept, out),
         }
     }
@@ -729,7 +774,8 @@ impl<'a> Walker<'a> {
         match cond {
             Value::Maybe => {
                 let (no, yes) = (then(env.clone(), false)?, then(env, true)?);
-                Ok(Tree::Or(vec![(None, no), (None, yes)]))
+                let faults = self.term(Term::Faults);
+                Ok(Tree::May(faults, Box::new(no), Box::new(yes)))
             }
             Value::Not(a) => self.decide(a, env, Rc::new(move |e, is| then(e, !is))),
             Value::Binary(op, a, b) => {
@@ -932,6 +978,7 @@ impl<'a> Walker<'a> {
         let go = |v: &Value| self.eval(v, env, depth);
         match value {
             Value::Lit(l) => self.term(Term::Lit(l.clone())),
+            Value::Defect(_) if self.real => self.bool(false),
             Value::Defect(m) => self.on(*m, false),
             Value::Const(c) => {
                 let constant = &self.program.constants[*c];
@@ -1022,6 +1069,7 @@ impl Term {
             | Term::Data(_)
             | Term::Kept(_)
             | Term::Quiet
+            | Term::Faults
             | Term::Running(_) => {}
             Term::Read(_, writes, row) => {
                 out.extend(row);
@@ -1057,6 +1105,9 @@ impl<'a> Walker<'a> {
         real: Id,
         eval: impl Fn(&T) -> Id,
     ) -> Id {
+        if self.real {
+            return real;
+        }
         swaps.iter().rev().fold(real, |real, (mutant, other)| {
             self.term(Term::If(self.on(*mutant, constant), eval(other), real))
         })

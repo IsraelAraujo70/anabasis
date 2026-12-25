@@ -347,7 +347,7 @@ impl Check {
                     None => self.name.clone(),
                 },
                 cfg_label: file.cfg_path(c).to_string_lossy().into_owned(),
-                spec: file.tla_path(),
+                spec: file.tla_path(c),
                 cfg: file.cfg_path(c),
                 expect: match file.must_break(c) {
                     Some(rule) => Expect::Violates(rule.to_string()),

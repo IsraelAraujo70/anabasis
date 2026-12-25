@@ -86,6 +86,8 @@ fn every_file_gives_what_the_prototype_gave() {
             .as_array()
             .unwrap()
             .iter()
+            // The prototype did not look at them.
+            .filter(|c| c["flow"]["scenario"].is_null())
             .map(|c| {
                 serde_json::json!({
                     "mutant": c["flow"]["mutant"]["text"],
@@ -255,14 +257,16 @@ checks:
     // One that cannot be read does not keep the others from running.
     let all = run(&[]);
     assert_eq!(code(&all), 3);
-    assert_eq!(names(&all), ["ledger", "wallet", mutant, "broken"]);
-    assert_eq!(json(&all)["ok"], 3);
+    let scenario = "wallet.open_and_approve";
+    assert_eq!(names(&all)[..4], ["ledger", "wallet", mutant, scenario]);
+    assert_eq!(names(&all).last().unwrap(), "broken");
+    assert_eq!(json(&all)["ok"], 6);
     let good = run(&["--exclude-tag", "broken"]);
     assert_eq!(code(&good), 0, "{}", stderr(&good));
-    assert_eq!(names(&run(&["--tag", "flows"])), ["wallet", mutant]);
+    assert_eq!(names(&run(&["--tag", "flows"]))[..2], ["wallet", mutant]);
     assert_eq!(
         names(&run(&["--dir", "flows", "--name", "wallet*"])).len(),
-        2
+        5
     );
 
     for (from, to, says) in [
@@ -496,4 +500,409 @@ never('two inside', () => lock.inside > 1)
     };
     assert!(lock("2").is_null());
     assert_eq!(lock("1")[0]["line"], 5);
+}
+
+const SHOP: &str = "import { answers, commit, expect, flow, never, one, oneOf, POST, provider, refused, regression, scenario, together, until } from 'anabasis'
+const order = one('Order', { status: ['NEW', 'PAYING', 'PAID', 'REVIEW'] })
+const money = one('Money', { charges: 0 })
+const charge = provider('bank', () => {
+  const answer = oneOf('paid', 'unknown')
+  if (answer === 'paid') money.charges += 1
+  return answer
+})
+const pay = flow('pay', async () => {
+  await POST('/pay')
+  if (order.status !== 'NEW') return refused()
+  order.status = 'PAYING'
+  await commit()
+  const answer = await charge()
+  if (answer === 'paid') order.status = 'PAID'
+  else order.status = 'REVIEW'
+})
+never('charged twice', () => money.charges > 1)
+";
+
+/// The report of a shop with this scenario, which begins in line 19.
+fn scenario(shop: &str, body: &str) -> (i32, Value) {
+    let text = format!("{shop}scenario('s', async () => {{\n{body}\n}})\n");
+    let dir = project(&[("shop.ts", &text)]);
+    let out = check(dir.path(), &["shop.ts"]);
+    (code(&out), json(&out))
+}
+
+#[test]
+fn a_scenario_has_to_get_to_its_end() {
+    for body in [
+        "await pay(); await charge.answers('paid'); await until(() => order.status === 'PAID')",
+        "await pay(); await charge.called(); expect(order.status).toBe('PAYING')",
+        // The second is refused, and that is a step too.
+        "await together(pay(), pay()); await charge.answers('paid'); expect(money.charges).toBe(1)",
+        "await pay(); await pay(); await charge.answers('unknown'); expect(money.charges).toBe(0)",
+        // A call ends with its run.
+        "await pay(); expect(order.status).toBeOneOf(['PAID', 'REVIEW'])",
+    ] {
+        let (code, report) = scenario(SHOP, body);
+        assert_eq!(code, 0, "{body}\n{report}");
+        assert_eq!(report["checks"][1]["flow"]["scenario"]["text"], "s");
+        assert!(report["checks"][0]["flow"]["warnings"].is_null(), "{body}");
+    }
+    // The line is that of the step it never gets past.
+    for (line, body) in [
+        (
+            21,
+            "await pay()\nawait until(() => money.charges > 1)\nexpect(order.status).toBe('PAID')",
+        ),
+        // Nobody asks the bank before someone pays, nor twice.
+        (
+            20,
+            "await charge.called()\nawait pay()\nexpect(money.charges).toBe(0)",
+        ),
+        (
+            22,
+            "await pay()\nawait charge.answers('unknown')\nawait charge.called()",
+        ),
+        // The provider only says what the scenario makes it say.
+        (
+            21,
+            "await pay()\nawait until(() => order.status === 'PAID')\nawait charge.answers('paid')",
+        ),
+    ] {
+        let (code, report) = scenario(SHOP, body);
+        assert_eq!(code, 1, "{body}\n{report}");
+        assert_eq!(
+            report["checks"][1]["flow"]["stops_at"]["line"], line,
+            "{body}"
+        );
+    }
+    let (code, report) = scenario(SHOP, "await pay(); await charge.answers('paid')");
+    assert_eq!(code, 0);
+    let warning = &report["checks"][0]["flow"]["warnings"][0];
+    assert_eq!(warning["line"], 19);
+    assert!(
+        warning["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not say how it ends")
+    );
+}
+
+/// `expect` is about every order that gets to its line, and one that finds
+/// something else is told, with what it finds.
+#[test]
+fn an_expect_holds_in_every_order_that_gets_there() {
+    // It looks before it saves, so two clicks may both pay.
+    let race = SHOP.replace(
+        "  if (order.status !== 'NEW') return refused()\n",
+        "  const status = order.status; await commit(); if (status !== 'NEW') return\n",
+    );
+    assert_ne!(race, SHOP);
+    let twice = "await together(pay(), pay())\nawait until(() => order.status !== 'NEW')\nexpect(money.charges)";
+    let (code, report) = scenario(&race, &format!("{twice}.toBe(1)"));
+    assert_eq!(code, 1);
+    let item = &report["checks"][1];
+    let story = &item["flow"]["story"];
+    assert_eq!(story["expect"]["text"], "expect(money.charges).toBe(1)");
+    assert_ne!(story["expect"]["found"], "1");
+    assert_eq!(story["line"], 22);
+    assert!(story["steps"].as_array().unwrap().len() >= 2, "{story}");
+    assert!(item["flow"]["stops_at"].is_null());
+    // Some order gets there with 1, and that is not enough. Every result is.
+    let (_, report) = scenario(&race, &format!("{twice}.toBeOneOf([0, 1, 2])"));
+    assert_eq!(report["checks"][1]["status"], "ok", "{report}");
+
+    for (found, line, body) in [
+        (
+            "0",
+            22,
+            "await pay()\nawait charge.answers('unknown')\nexpect(money.charges).toBe(1)",
+        ),
+        // The bank may answer anything when the scenario does not say.
+        (
+            "'REVIEW'",
+            21,
+            "await pay()\nexpect(order.status).toBe('PAID')",
+        ),
+        // What comes after an `until` sees only the orders that it let through.
+        (
+            "1",
+            22,
+            "await pay()\nawait until(() => order.status === 'PAID')\nexpect(money.charges).toBe(0)",
+        ),
+        (
+            "'NEW'",
+            20,
+            "expect(order.status).toBe('PAID')\nawait pay()",
+        ),
+    ] {
+        let (code, report) = scenario(SHOP, body);
+        assert_eq!(code, 1, "{body}");
+        let story = &report["checks"][1]["flow"]["story"];
+        assert_eq!(story["expect"]["found"], found, "{body}\n{report}");
+        assert_eq!(story["line"], line, "{body}");
+    }
+}
+
+/// Time passes only while the scenario waits, and what may go wrong does not.
+#[test]
+fn a_scenario_does_not_meet_what_its_test_cannot_cause() {
+    let late = SHOP
+        .replace("import { ", "import { clock, crashes, maybe, ")
+        .replace("'REVIEW'] })", "'REVIEW'], late: false })")
+        .replace(
+            "  order.status = 'PAYING'\n",
+            "  if (maybe('the database fails')) return\n  order.status = 'PAYING'\n",
+        )
+        + "flow('late', async () => { await clock('1 day'); order.late = true })\ncrashes(1)\n";
+    let run = |body: &str| scenario(&late, body);
+    let paid = "await pay(); await charge.answers('paid'); expect(order.status).toBe('PAID')";
+    assert_eq!(run(&format!("{paid}; expect(order.late).toBe(false)")).0, 0);
+    assert_eq!(run(&format!("{paid}; await until(() => order.late)")).0, 0);
+    // The design has them: its own rules see the day pass and the database fail.
+    let (_, report) = run(paid);
+    assert!(report["checks"][0]["distinct_states"].as_u64().unwrap() > 10);
+}
+
+/// `providers/bank.ts` is data. `check` serves nothing, and says whether it fits.
+#[test]
+fn what_stands_for_a_provider_is_read_and_has_to_give_its_answers() {
+    let bank = "import { on, reply, standsFor } from 'anabasis'
+const headers = { bank: 'test', fee: 0.5, note: null }
+standsFor('BANK_URL')
+on('POST /charges/{order}', {
+  paid: reply(201, { ...headers, order: '{order}', items: [1, { amount: '{body.amount}' }] }),
+  unknown: reply(503),
+})
+on('GET /health', reply(200, { ok: true }))
+";
+    let run = |bank: Option<&str>, more: &str| {
+        let shop = format!("{SHOP}answers(charge, 'bank'{more})\n");
+        let mut files = vec![("anabasis/flows/shop.ts", shop.as_str())];
+        files.extend(bank.map(|b| ("anabasis/providers/bank.ts", b)));
+        let dir = project(&files);
+        let out = check(dir.path(), &["anabasis/flows/shop.ts"]);
+        (code(&out), stderr(&out))
+    };
+    assert_eq!(run(Some(bank), "").0, 0);
+    let modes = ", { paid: 'default', unknown: 'lost' }";
+    assert_eq!(run(None, modes).0, 0);
+    let without = |from: &str, to: &str| bank.replace(from, to);
+    for (bank, more, says) in [
+        (None, "", "there is no 'anabasis/providers/bank.ts'"),
+        (
+            None,
+            ", { paid: 'default' }",
+            "the mode of 'unknown' is missing",
+        ),
+        (
+            None,
+            ", { lost: 'default' }",
+            "`charge` answers 'paid', 'unknown', never 'lost'",
+        ),
+        (Some(without("unknown:", "lost:")), "", "answers 'unknown'"),
+        (
+            Some(without("reply(503)", "reply(Date.now())")),
+            "",
+            "bank.ts:6:18",
+        ),
+        (
+            Some(without("standsFor('BANK_URL')", "")),
+            "",
+            "which variable of the service",
+        ),
+        (
+            Some(without("GET /health", "/health")),
+            "",
+            "write the route as",
+        ),
+        (
+            Some(without("reply(200", "reply(20")),
+            "",
+            "a status, from 200 to 599",
+        ),
+        (
+            Some(without("...headers", "...nothing")),
+            "",
+            "does not declare `nothing`",
+        ),
+        (
+            Some(without("on('GET", "console.log('GET")),
+            "",
+            "a provider has `const`",
+        ),
+        (
+            Some(without("import {", "import type {")),
+            "",
+            "import the words",
+        ),
+        (Some(without("reply, ", "")), "", "import `reply`"),
+        (
+            Some(without("const headers", "const on")),
+            "",
+            "already used",
+        ),
+        (
+            Some(without("const headers", "const headers: Any")),
+            "",
+            "leave the type out",
+        ),
+        (
+            Some(without("standsFor('", "standsFor<string>('")),
+            "",
+            "a provider has `const`",
+        ),
+        (
+            Some(without("unknown:", "paid:")),
+            "",
+            "'paid' is here twice",
+        ),
+        (
+            Some(without("items: [1,", "items: [{ a: reply(200) },")),
+            "",
+            "does not go inside",
+        ),
+        (
+            Some(without("{ ok: true }", "{ ok: reply(200) }")),
+            "",
+            "does not go inside",
+        ),
+    ] {
+        let (code, told) = run(bank.as_deref(), more);
+        assert_eq!(code, 3, "{says}\n{told}");
+        assert!(told.contains(says), "wanted: {says}\n{told}");
+    }
+}
+
+/// An answer may depend on the state, or on a mutant that swaps the provider. The
+/// scenario gets the one that it asks for, or does not go on.
+#[test]
+fn a_provider_answers_what_the_scenario_says_and_nothing_else() {
+    let shop = |does: &str| {
+        SHOP.replace(
+            "const answer = oneOf('paid', 'unknown')\n  if (answer === 'paid') money.charges += 1\n  return answer",
+            does,
+        )
+    };
+    let ask = |does: &str, word: &str, status: &str| {
+        let body = format!(
+            "await pay()\nawait charge.answers('{word}')\nexpect(order.status).toBe('{status}')"
+        );
+        scenario(&shop(does), &body)
+    };
+    for does in [
+        "if (money.charges === 0) return 'paid'\n  return 'unknown'",
+        "return money.charges === 0 ? 'paid' : 'unknown'",
+    ] {
+        assert_eq!(ask(does, "paid", "PAID").0, 0, "{does}");
+        let (code, report) = ask(does, "unknown", "REVIEW");
+        assert_eq!(code, 1, "{does}");
+        let stops = &report["checks"][1]["flow"]["stops_at"];
+        assert!(
+            stops["text"]
+                .as_str()
+                .unwrap()
+                .contains("charge.answers('unknown')"),
+            "{report}"
+        );
+    }
+    let either = "if (money.charges > 5) return 'unknown'\n  return oneOf('paid', 'unknown')";
+    assert_eq!(ask(either, "paid", "PAID").0, 0);
+    assert_eq!(ask(either, "unknown", "REVIEW").0, 0);
+
+    // The flow chooses something right after the answer, which is another choice.
+    let then = "const answer = await charge()\n  const how = oneOf('a', 'b')\n  if (how === 'b') money.charges += 0\n";
+    let depends = shop("return money.charges === 0 ? 'paid' : 'unknown'")
+        .replace("const answer = await charge()\n", then);
+    let ask = |word: &str| {
+        scenario(
+            &depends,
+            &format!(
+                "await pay()\nawait charge.answers('{word}')\nexpect(order.status).toBe('REVIEW')"
+            ),
+        )
+    };
+    let (code, report) = ask("unknown");
+    assert_eq!(code, 1);
+    assert!(
+        !report["checks"][1]["flow"]["stops_at"].is_null(),
+        "{report}"
+    );
+    // The story says the answer that was asked for.
+    let (_, report) = ask("paid");
+    let steps = report["checks"][1]["flow"]["story"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(steps.last().unwrap()["answer"], "paid", "{report}");
+
+    let swapped = SHOP.replace(", until }", ", until, mutant, swap }")
+        + "mutant('m', 'charged twice', swap(charge, () => { money.charges += 2; return 'unknown' }))\n";
+    let (code, report) = scenario(
+        &swapped,
+        "await pay()\nawait charge.answers('paid')\nexpect(order.status).toBe('PAID')",
+    );
+    assert_eq!(code, 0, "{report}");
+}
+
+/// Without time to look for the line, no line is blamed.
+#[test]
+fn a_search_that_stops_early_blames_no_line() {
+    let text =
+        "import { commit, flow, many, never, one, POST, scenario, together, until } from 'anabasis'
+const rows = many('Row', 9, { n: 0 })
+const flag = one('Flag', { done: false })
+const work = flow('work', rows, { atOnce: 1 }, async (row) => {
+  await POST('/work', { row })
+  if (row.n >= 2) return
+  row.n += 1
+  await commit()
+  row.n += 1
+  await commit()
+})
+never('bad', () => flag.done)
+scenario('s', async () => {
+  await together(work('row1'), work('row2'), work('row3'), work('row4'), work('row5'), work('row6'))
+  await until(() => flag.done)
+})
+";
+    let dir = project(&[("work.ts", text)]);
+    // The whole path fits, and with the ones that look for the line it does not.
+    for limit in ["1", "2", "60"] {
+        let out = check(
+            dir.path(),
+            &["work.ts", "--timeout-s", limit, "--workers", "1"],
+        );
+        let report = json(&out);
+        let stops = &report["checks"][1]["flow"]["stops_at"];
+        assert!(stops.is_null() || stops["line"] == 15, "{limit}: {report}");
+    }
+}
+
+/// A refused call changes no row, and the story still says which it was about.
+#[test]
+fn a_refused_call_is_told_with_its_row() {
+    let text = "import { expect, flow, many, never, POST, refused, scenario } from 'anabasis'
+const txs = many('Tx', ['t1', 't2'], { status: ['NONE', 'PAID'] })
+const pay = flow('pay', txs, async (tx) => {
+  await POST('/pay', { tx })
+  if (tx.status !== 'NONE') return refused()
+  tx.status = 'PAID'
+})
+never('bad', () => txs.length > 2 && txs.some((t) => t.status === 'PAID'))
+scenario('nobody pays twice in a scenario with a name so long that no manifest would take it, however hard its author insists on it', async () => {
+  await pay('t1')
+  await pay('t1')
+  expect(txs.filter((t) => t.status === 'PAID').length).toBe(2)
+})
+const next = flow('scenario_1_next', async () => { await POST('/y') })
+const nobody = flow('nobody', async () => { await POST('/x') })
+scenario('nobody', async () => { await nobody(); await next(); expect(txs.some((t) => t.status === 'PAID')).toBe(false) })
+";
+    let dir = project(&[("pay.ts", text)]);
+    let out = check(dir.path(), &["pay.ts"]);
+    assert_eq!(code(&out), 1);
+    let told = stderr(&out);
+    let line = "  2. pay.ts:4  'pay' t1  await POST('/pay', { tx })  (nothing changes)";
+    assert!(told.contains(line), "{told}");
+    assert_eq!(json(&out)["checks"][2]["status"], "ok");
+    let again = check(dir.path(), &["--manifest", ".dist/pay/checks.yaml"]);
+    assert_eq!(code(&again), 1, "{}", stderr(&again));
 }

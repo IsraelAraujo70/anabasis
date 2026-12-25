@@ -89,6 +89,12 @@ pub struct FlowView {
     /// The `never` that the mutant must break.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breaks: Option<String>,
+    /// The scenario that the design has to be able to follow to its end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<Sentence>,
+    /// The step that a scenario never gets past.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stops_at: Option<Sentence>,
     /// How a `never` happens, for an unexpected result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub story: Option<Story>,
@@ -111,6 +117,10 @@ pub struct Extra {
     pub control: Option<RunResult>,
     /// The guards of the design that never refuse.
     pub idle_guards: Vec<usize>,
+    /// The step, from 0, that a scenario never gets past.
+    pub stuck: Option<usize>,
+    /// The `expect`s of a scenario, in every order.
+    pub expects: Option<RunResult>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,7 +244,13 @@ fn flow_view(
     let sentence = |(text, line)| Sentence { text, line };
     let growth = extra.growth;
     // A mutant proves something only if its data alone break nothing.
-    let alone = extra.control.as_ref().filter(|_| *status == ItemStatus::Ok);
+    let expects = extra.expects.as_ref();
+    let found = expects.and_then(|e| match &e.actual {
+        Actual::Violates { name, .. } => Some((e, name)),
+        _ => None,
+    });
+    let alone = extra.control.as_ref().or(expects);
+    let alone = alone.filter(|_| *status == ItemStatus::Ok);
     let alone = alone.filter(|control| control.actual != Actual::Pass);
     if let Some(control) = alone {
         *status = match &control.actual {
@@ -244,11 +260,41 @@ fn flow_view(
         };
     }
     let told = alone.unwrap_or(result);
+    if found.is_some() {
+        *status = ItemStatus::Unexpected;
+    }
     let story = match &told.actual {
+        _ if about.scenario.is_some() => {
+            found.and_then(|(e, name)| file.expected_story(*c, &e.trace, name))
+        }
         Actual::Violates { name, .. } if *status != ItemStatus::Ok => file.story(&told.trace, name),
         _ => None,
     };
+    let stops_at = extra.stuck.and_then(|step| file.scene(*c, step));
     let message = match (&result.actual, &about.breaks) {
+        _ if found.is_some() => match story.as_ref().and_then(|s| s.expect.as_ref()) {
+            Some(e) => format!("{} finds {} in some order of events", e.text, e.found),
+            None => "an `expect` finds something else in some order of events".into(),
+        },
+        (Actual::Violates { .. }, _) if about.scenario.is_some() => {
+            match alone.map(|e| &e.actual) {
+                None if expects.is_some() => {
+                    "the design gets to its end, and every `expect` holds in every order".into()
+                }
+                None => "the design gets to its end".into(),
+                Some(Actual::Error(e) | Actual::Invalid(e)) => {
+                    format!("the checker failed on its `expect`s: {e}")
+                }
+                Some(_) => "it can end, but the search of its `expect`s did not".into(),
+            }
+        }
+        (Actual::Pass, _) if about.scenario.is_some() => match &stops_at {
+            Some((text, line)) => format!(
+                "the design never gets past line {line} of this scenario: `{text}`. A flow that it \
+                 does not call does not begin, except those of `clock` during an `until`"
+            ),
+            None => "the design never gets to the end of this scenario".into(),
+        },
         (Actual::Violates { .. }, Some(b)) if alone.is_some() => match &told.actual {
             Actual::Budget(kind) => format!(
                 "breaks '{b}', but the search of its data without its defect did not end \
@@ -272,7 +318,10 @@ fn flow_view(
             format!("breaks '{b}', as it must")
         }
         (Actual::Violates { name, .. }, _) => match &story {
-            Some(s) => format!("never('{}') happens", s.never),
+            Some(s) => format!(
+                "never('{}') happens",
+                s.never.as_deref().unwrap_or_default()
+            ),
             None => format!("violates {name}"),
         },
         (Actual::Budget(kind), _) => format!(
@@ -288,19 +337,24 @@ fn flow_view(
         ),
         (Actual::Error(e) | Actual::Invalid(e), _) => format!("the checker failed: {e}"),
     };
+    let design = about.mutant.is_none() && about.scenario.is_none();
     let warnings = match about.mutant {
+        _ if !design => Vec::new(),
         None => file.warnings(&extra.idle_guards),
         Some(_) => Vec::new(),
     };
     let view = FlowView {
         warnings: warnings.into_iter().map(sentence).collect(),
         untested: match about.mutant {
+            _ if !design => Vec::new(),
             None => file.untested_rules().into_iter().map(sentence).collect(),
             Some(_) => Vec::new(),
         },
         file: about.file,
         mutant: about.mutant.map(sentence),
         breaks: about.breaks,
+        scenario: about.scenario.map(sentence),
+        stops_at: stops_at.map(sentence),
         story,
         growth,
     };
@@ -317,7 +371,7 @@ pub fn item_of(
 ) -> CheckItem {
     let (mut status, mut message) = judge(&check.expect, &result.actual, result.distinct);
     let mut flow = None;
-    let shown = extra.control.clone();
+    let shown = extra.control.clone().or(extra.expects.clone());
     if let Some((view, said)) = flow_view(check, &result, extra, &mut status) {
         (flow, message) = (Some(view), said);
     }
@@ -448,6 +502,9 @@ fn expected(item: &CheckItem) -> String {
             breaks: Some(b),
             ..
         }) => format!("the mutant '{}' breaks '{}'", md_cell(&m.text), md_cell(b)),
+        Some(FlowView {
+            scenario: Some(s), ..
+        }) => format!("the scenario '{}' goes as it says", md_cell(&s.text)),
         Some(_) => "no `never` happens".into(),
     }
 }

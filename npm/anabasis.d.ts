@@ -50,13 +50,20 @@ export function commit(): Promise<void>
 /** Waits until it is true. */
 export function until(is: () => boolean): Promise<void>
 
+type Provider<A> = {
+  (): Promise<A>
+  /** In a `scenario`: some run is waiting for this provider. */
+  called(): Promise<void>
+  /** In a `scenario`: waits for the call, and answers this. */
+  answers(answer: A): Promise<void>
+}
 /** Asks a provider, who answers one of these: `const answer = await provider('paid', 'refused')`. */
 export function provider<const A extends string>(...answers: [A, ...A[]]): Promise<A>
 /** A provider that also does something on its side, such as moving money. */
-export function provider<A>(name: string, does: () => A): () => Promise<A>
+export function provider<A>(name: string, does: () => A): Provider<A>
 /** One of these, any of them. */
 export function oneOf<const A extends string>(...values: [A, ...A[]]): A
-/** It may happen or not. */
+/** Something that may go wrong: it happens or not. In a `scenario` it does not. */
 export function maybe(what: string): boolean
 /** The process dies while a flow waits, at most this many times in all. */
 export function crashes(times: number, options?: { duringProvider?: boolean }): void
@@ -80,17 +87,37 @@ export function mutant(what: string, ...change: [breaks: string, ...more: string
 /** The same as a value to use inside a flow: false in the design, true in the check of this defect. */
 export function mutant(what: string, ...breaks: [string, ...string[]]): boolean
 
-/** One fixed path, for the service. */
+/** One fixed path, which the design has to be able to follow. End it with what has to be true: `expect` or `until`. */
 export function scenario(name: string, body: () => Promise<void>): void
 /** A bug that was found, kept so that it does not come back. */
 export function regression(name: string, body: () => Promise<void>): void
+/** Flows that begin at the same time, in any order. */
 export function together(...calls: Promise<void>[]): Promise<void>
+/**
+ * In a `scenario`: at this line the value is this, in every order of events that gets here.
+ * To wait for it, `await until(() => ...)`.
+ */
+export function expect<const T>(value: T): { toBe(other: NoInfer<T>): void; toBeOneOf(others: readonly NoInfer<T>[]): void }
 
 // Where it is in the service. `check` only looks at the names.
 /** The service that answers, and the others that have to be up. */
 export function service(...names: [string, ...string[]]): void
+/** A YAML file with the `requires` of a spec: the rows that exist before the test. */
+export function setup(file: string): void
+/** What stands for a provider in a test: `providers/<name>.ts`, or a program of your own with a mode for each answer. */
+export function answers<A extends string>(provider: Provider<A>, name: string, modes?: Record<A, string>): void
 type Source = { readonly source: unique symbol }
 export function GET(path: string): Source
 export function table(name: string, where: string): Source
+/** What only the stand-in of a provider knows, such as how many times it was called. */
+export function fake(name: string): Source
 /** `fields` says where a field is when it does not have the same name there. */
 export function livesIn(thing: unknown, source: Source, fields?: string | Record<string, string>): void
+
+// What goes in `providers/<name>.ts`: only data, which nothing runs. `{id}` comes from the path, `{body.x}` from the request.
+type Reply = { readonly reply: unique symbol }
+export function reply(status: number, body?: unknown): Reply
+/** The variable of the service that has the address of the provider. */
+export function standsFor(variable: string): void
+/** A route with one answer, or with several: then the call waits until the test chooses. */
+export function on(route: string, answer: Reply | Record<string, Reply>): void
