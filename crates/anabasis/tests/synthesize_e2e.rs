@@ -10,7 +10,9 @@
 //! 4. Concurrent grouping via `--concurrent` CLI flag producing a valid `http_concurrent` step.
 //! 5. Invalid CLI inputs returning exit `3`.
 
-use std::net::TcpListener;
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,11 +40,6 @@ fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
     (code, stdout, parsed, stderr)
-}
-
-fn free_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn has_python3() -> bool {
@@ -207,7 +204,7 @@ fn synthesize_refund_and_execute_against_real_python_wallet_server() {
     }
 
     // 2. Execute the freshly synthesized YAML for real against examples/python-wallet/server.py!
-    let port = free_loopback_port();
+    let port = ports::free_port();
     let cfg_path = write_isolated_wallet_config(tmp.path(), port);
     let workdir = tmp.path().join("workdir");
     let evidence_out = tmp.path().join("run-evidence");
@@ -516,7 +513,7 @@ fn cli_suite_uncovered_mode_synthesizes_and_runs_from_suite_json() {
     }
 
     // Also prove the suite-uncovered synthesized YAML executes cleanly against server.py!
-    let port = free_loopback_port();
+    let port = ports::free_port();
     let cfg_path = write_isolated_wallet_config(tmp.path(), port);
     let workdir = tmp.path().join("workdir");
     let evidence_out = tmp.path().join("evidence");

@@ -649,12 +649,6 @@ fn read_pid_cmdline(pid: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
-
-    fn pick_free_port() -> u16 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    }
 
     #[test]
     fn resolves_scripts_inside_search_paths_and_rejects_escapes() {
@@ -723,7 +717,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         )
         .unwrap();
 
-        let port = pick_free_port();
+        let port = crate::test_ports::free_port();
         let provider = FakeProvider {
             name: "echo".into(),
             script: "echo.mjs".into(),
@@ -824,7 +818,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
 
     #[test]
     fn wait_port_free_returns_once_the_port_is_released() {
-        let port = pick_free_port();
+        let port = crate::test_ports::free_port();
         let holder = hold_port(port, Duration::from_millis(300));
         assert!(is_port_busy(port));
         assert!(wait_port_free(port, Duration::from_secs(5)));
@@ -833,7 +827,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
 
     #[test]
     fn wait_port_free_gives_up_when_the_port_never_releases() {
-        let port = pick_free_port();
+        let port = crate::test_ports::free_port();
         let _holder = hold_port(port, Duration::from_secs(2));
         let started = Instant::now();
         assert!(!wait_port_free(port, Duration::from_millis(300)));
@@ -847,7 +841,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
     fn provider_start_reuses_a_port_that_frees_up_while_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let (provider, cfg) = listening_provider(dir.path());
-        let port = pick_free_port();
+        let port = crate::test_ports::free_port();
         let holder = hold_port(port, Duration::from_millis(500));
         let running = start_providers_waiting(
             &[provider],
@@ -868,7 +862,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
     fn provider_start_fails_with_a_clear_error_when_the_port_never_frees() {
         let dir = tempfile::tempdir().unwrap();
         let (provider, cfg) = listening_provider(dir.path());
-        let port = pick_free_port();
+        let port = crate::test_ports::free_port();
         let _holder = hold_port(port, Duration::from_secs(2));
         let err = start_providers_waiting(
             &[provider],
@@ -891,7 +885,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
     fn dropping_providers_releases_their_ports_before_returning() {
         let dir = tempfile::tempdir().unwrap();
         let (provider, cfg) = listening_provider(dir.path());
-        let port = pick_free_port();
+        let port = crate::test_ports::free_port();
         let running = start_providers(
             std::slice::from_ref(&provider),
             &cfg,
@@ -922,7 +916,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         )
         .unwrap();
 
-        let port = pick_free_port();
+        let port = crate::test_ports::free_port();
         let provider = FakeProvider {
             name: "open".into(),
             script: "open.mjs".into(),

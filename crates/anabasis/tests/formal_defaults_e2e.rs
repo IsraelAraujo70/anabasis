@@ -11,7 +11,9 @@
 //! 4. `anabasis explore` preserves `formal.observe_defaults` and emits compact DRY shrunk repros
 //!    when exploring with an `observe_defaults`-enabled action map.
 
-use std::net::TcpListener;
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,11 +40,6 @@ fn display_path_str(p: &Path) -> String {
     } else {
         s.into_owned()
     }
-}
-
-fn free_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
 }
 
 fn has_python3() -> bool {
@@ -138,7 +135,7 @@ fn python_wallet_specs_use_observe_defaults_and_pass_validate_and_suite() {
         tmp.path().join("WalletLedger.cfg"),
     )
     .unwrap();
-    let port = free_loopback_port();
+    let port = ports::free_port();
     let cfg_path = write_isolated_wallet_config(tmp.path(), port);
 
     // Offline validate against isolated config + specs dir.
@@ -198,7 +195,7 @@ fn run_applies_observe_defaults_nested_override_and_extra_probe_live() {
     )
     .unwrap();
 
-    let port = free_loopback_port();
+    let port = ports::free_port();
     let cfg_path = write_isolated_wallet_config(tmp.path(), port);
 
     // Passing spec: uses observe_defaults, overrides nested `status.t1` on step 2,
@@ -412,7 +409,7 @@ calls:
         return;
     }
 
-    let port = free_loopback_port();
+    let port = ports::free_port();
     let cfg_path = write_isolated_wallet_config(tmp.path(), port);
     let workdir = tmp.path().join("workdir");
     let (rcode, _rout, rjson, rerr) = run_bin(&[
@@ -440,7 +437,7 @@ fn explore_preserves_observe_defaults_and_runs_cleanly_live() {
     let example_dir = repo_root().join("examples/python-wallet");
     let wallet_tla = example_dir.join("WalletLedger.tla");
     let tmp = tempfile::tempdir().unwrap();
-    let port = free_loopback_port();
+    let port = ports::free_port();
     let cfg_path = write_isolated_wallet_config(tmp.path(), port);
 
     let map_path = tmp.path().join("explore_map_dry.yaml");
