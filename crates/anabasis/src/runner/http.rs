@@ -17,6 +17,7 @@ use crate::spec::{
 };
 
 use super::encoding::{build_multipart, parse_sri, resolve_basic_auth, sri_digest};
+use super::pace::paced;
 use super::template::{LoginFailure, LoginKind, resolve_persona_headers};
 use super::{
     ExecCtx, MAX_RESPONSE_BYTES, StepOutcome, describe_ok, describe_status_expect, method_name,
@@ -32,6 +33,13 @@ pub(super) struct PreparedRequest {
     pub(super) headers: Vec<(String, String)>,
     pub(super) body: PreparedBody,
     pub(super) sent_evidence: Value,
+}
+
+impl PreparedRequest {
+    /// Where it goes, for [`paced`].
+    pub(super) fn target(&self) -> (&str, &str) {
+        (self.method, &self.url)
+    }
 }
 
 pub(super) enum PreparedBody {
@@ -336,7 +344,12 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
     if ctx.config.http_delay_ms > 0 {
         sleep(Duration::from_millis(ctx.config.http_delay_ms));
     }
-    let response = match send_http(&ctx.agent, &prepared) {
+    let sent = paced(
+        ctx.config.http_rate_limit.as_ref(),
+        &[prepared.target()],
+        || send_http(&ctx.agent, &prepared),
+    );
+    let response = match sent {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -615,12 +628,16 @@ pub(super) fn step_http_concurrent(
         sleep(Duration::from_millis(ctx.config.http_delay_ms));
     }
 
+    let limit = ctx.config.http_rate_limit.as_ref();
+    let targets: Vec<_> = prepared.iter().map(PreparedRequest::target).collect();
     if let Some(interleave) = &s.interleave {
         let Some(proxy) = &ctx.target.pg_proxy else {
             let why = "interleave: no Postgres proxy was started".to_string();
             return (StepOutcome::Error(why), sent, Value::Null, Value::Null);
         };
-        let (shots, report) = send_interleaved(ctx, &prepared, proxy, interleave);
+        let (shots, report) = paced(limit, &targets, || {
+            send_interleaved(ctx, &prepared, proxy, interleave)
+        });
         let answers = check_shots(ctx, s, &prevalidated, sent, shots);
         ctx.bursts.push(StepBurst {
             step: s.name.clone(),
@@ -635,25 +652,27 @@ pub(super) fn step_http_concurrent(
     }
 
     let barrier = std::sync::Barrier::new(prepared.len());
-    let launch = Instant::now();
-    let shots: Vec<ConcurrentShot> = std::thread::scope(|scope| {
-        let handles: Vec<_> = prepared
-            .iter()
-            .map(|req| {
-                let (agent, barrier) = (&ctx.agent, &barrier);
-                scope.spawn(move || {
-                    barrier.wait();
-                    let sent_ms = launch.elapsed().as_millis();
-                    let resp = send_http(agent, req);
-                    let recv_ms = launch.elapsed().as_millis();
-                    (resp, sent_ms, recv_ms)
+    let shots: Vec<ConcurrentShot> = paced(limit, &targets, || {
+        let launch = Instant::now();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = prepared
+                .iter()
+                .map(|req| {
+                    let (agent, barrier) = (&ctx.agent, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let sent_ms = launch.elapsed().as_millis();
+                        let resp = send_http(agent, req);
+                        let recv_ms = launch.elapsed().as_millis();
+                        (resp, sent_ms, recv_ms)
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("concurrent http worker panicked"))
-            .collect()
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("concurrent http worker panicked"))
+                .collect()
+        })
     });
     check_shots(ctx, s, &prevalidated, sent, shots)
 }

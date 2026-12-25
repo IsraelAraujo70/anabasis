@@ -17,6 +17,7 @@ use super::data::query_sql_json;
 use super::exec::build_isolated_exec_command;
 use super::http::{prepare_http_request, send_http};
 use super::level1::resolve_under;
+use super::pace::paced;
 use super::template::{interpolate_runtime, interpolate_runtime_json};
 use super::{CapturedObservation, ExecCtx, RunTarget};
 
@@ -174,7 +175,12 @@ fn execute_probe(ctx: &mut ExecCtx<'_>, probe: &FormalProbe) -> Result<Value> {
             let prepared =
                 prepare_http_request(ctx, &req).map_err(|(e, _)| anyhow::anyhow!("{e}"))?;
             ctx.target.request_sent();
-            let resp = send_http(&ctx.agent, &prepared).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let resp = paced(
+                ctx.config.http_rate_limit.as_ref(),
+                &[prepared.target()],
+                || send_http(&ctx.agent, &prepared),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             if !(200..300).contains(&resp.status) {
                 bail!("http probe returned non-2xx status {}", resp.status);
             }

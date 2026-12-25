@@ -112,6 +112,7 @@ reset: "..."                  # optional Level 1 reset command between runs
 personas: { ... }             # optional map<persona_name, PersonaConfig>
 env_guard: { ... }            # optional EnvGuardConfig (safe defaults apply when omitted)
 http_delay_ms: 0              # optional delay (ms) before each sequential HTTP request (default 0)
+http_rate_limit: { max: 3, per_ms: 1000 }  # optional rate limit of the services, kept per route (see below)
 providers: { ... }            # optional ProvidersConfig
 chaos_providers: [ ... ]      # optional Vec<ChaosProviderConfig> (built-in loopback HTTP chaos proxy, frozen)
 clock: { ... }                # optional ClockConfig (virtual clock control endpoint/file, frozen)
@@ -128,6 +129,22 @@ All resolved paths (`config_dir`, `workdir`, `repo`, and `{{worktree}}`) are
 canonicalized when present on disk or cleanly absolutized when not yet created,
 so `{{workdir}}` and `{{worktree}}` always expand to absolute paths in both
 Level 1 and Level 2.
+
+**`http_rate_limit`.** When the services refuse more than `max` requests to one
+route in `per_ms` (at most `60000`), anabasis waits before the request that
+would be over, and only then: `http_delay_ms` pays for every request, also the
+first one to a route. It covers `http` and `http_concurrent` steps, persona
+logins and HTTP probes, and with `lifecycle.reuse_environment` it goes on
+counting from one run to the next. The requests of one `http_concurrent` still
+go at once, after there is room for all of them, or after an empty window when
+there are more than `max`. Which part of a path is an id cannot be told from the
+path, so requests with the same service, method and number of path segments
+share one limit: a request may wait for another route, and never goes over the
+limit of its own. Only specs that run in parallel against the same `url`, without
+a slot each, are not held back for each other. It never hides a refusal: a `429` is an answer like any
+other. A spec that proves this very limit sends the requests in one
+`http_concurrent`; one that proves a longer window (100 in a minute) goes over
+it as before.
 
 ### 3.2 `services`
 

@@ -15,6 +15,7 @@ use crate::spec::Condition;
 
 use super::encoding::base64_encode;
 use super::level1::run_shell_command;
+use super::pace::paced;
 use super::{ExecCtx, RunTarget, method_name};
 
 /// How a persona `http_login` failed when it reached the service at all.
@@ -295,20 +296,20 @@ pub(super) fn resolve_persona_headers(
             for (hk, hv) in &resolved_headers {
                 req = req.set(hk, hv);
             }
-            let response = match &resolved_body {
-                Some(val) => req.send_json(val),
-                None => req.call(),
-            };
-            let response = match response {
-                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-                Err(e) => {
-                    return Err(LoginFailure {
+            let target = [(method_name(*method), url.as_str())];
+            let response = paced(ctx.config.http_rate_limit.as_ref(), &target, || {
+                let sent = match &resolved_body {
+                    Some(val) => req.send_json(val),
+                    None => req.call(),
+                };
+                match sent {
+                    Ok(r) | Err(ureq::Error::Status(_, r)) => Ok(r),
+                    Err(e) => Err(LoginFailure {
                         kind: LoginKind::Transport,
                         message: format!("login request to {url} failed: {e}"),
-                    }
-                    .into());
+                    }),
                 }
-            };
+            })?;
             let status = response.status();
             let text = response
                 .into_string()

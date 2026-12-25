@@ -8,6 +8,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+**Added**
+
+- **`http_rate_limit: { max, per_ms }`** keeps the requests of a run under the rate limit of the services, per route, and waits only when a route is full. It replaces an `http_delay_ms` that was there for that reason and paid for every request. Off by default. Library: `ProjectConfig.http_rate_limit`.
+
 **Changed**
 
 - With `--parallel` above 1, a suite starts first the specs that may wait longest (`sleep` seconds and `wait_until` timeouts), so that a spec that waits for minutes does not start when the others are about to finish. With `lifecycle.reuse_environment` the environments with most left to wait start first. With one worker the order is the same as before.
