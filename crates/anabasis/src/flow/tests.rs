@@ -618,6 +618,14 @@ const LIMIT = 1";
         refused(file(swap), 14, says);
     }
     file("swap(g, () => STEP + 1), swap(WORD, 'B')").unwrap();
+    let whole = "const pay = flow('f', async () => { await POST('/a'); await up() })
+mutant('m', 'below zero', swap(pay, async () => { w.n -= 9 }))";
+    refused(
+        top(whole),
+        9,
+        "swaps a piece of a flow, and never the whole",
+    );
+    top(&whole.replace("swap(pay,", "swap(up,")).unwrap();
     // The place that it goes to still takes only its words.
     refused(file("swap(WORD, 'D')"), 15, "the place takes 'A', 'B', 'C'");
     let declared = "function next(): 'A' | 'B' { return 'A' }

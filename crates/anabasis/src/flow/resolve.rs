@@ -1012,7 +1012,8 @@ impl Resolver {
                 let ExprKind::Function(source) = &other.kind else {
                     return refuse(
                         other.at,
-                        "write the function that takes its place: `() => ...`",
+                        "write the function that takes its place here, whole, and not its name: \
+                         `() => ...`, or `async () => { ... }` when the real one is `async`",
                     );
                 };
                 self.function(f)?;
@@ -1107,9 +1108,17 @@ impl Resolver {
                 constant.swaps.push((mutant, value));
                 Ok(())
             }
+            Some(Named::Flow(_)) => refuse(
+                what.at,
+                "a mutant swaps a piece of a flow, and never the whole of it. Put the lines that \
+                 change in a function, `const debit = async () => { ... }`, call it in the flow, and \
+                 swap that one",
+            ),
             _ => refuse(
                 what.at,
-                "`swap` takes the name of a function or of a constant of this file",
+                "`swap` takes the name of a function or of a constant of this file. To change some \
+                 lines of a flow, put them in a function and swap it. For a status or a field, use \
+                 `const bug = mutant('...', '...')` and `if (bug)` in the flow",
             ),
         }
     }

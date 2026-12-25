@@ -723,13 +723,12 @@ impl ScenarioRun {
                 let _ = writeln!(out, "    read {}", read.join(", "));
             }
             let of = |status: &str| self.rules.iter().filter(|r| r.status == status).count();
-            let _ = writeln!(
-                out,
-                "    {} of {} `never` held, {} not put to the test",
-                of("held"),
-                self.rules.len(),
-                of("not_tried")
-            );
+            let untried = match of("not_tried") {
+                0 => String::new(),
+                n => format!(", {n} not put to the test"),
+            };
+            let (held, all) = (of("held"), self.rules.len());
+            let _ = writeln!(out, "    {held} of {all} `never` held{untried}");
         }
         match &self.order {
             Some(Order::Postgres {
