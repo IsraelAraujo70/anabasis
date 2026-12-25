@@ -47,6 +47,9 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// The file that the wallet of the examples needs beside it.
+const WALLET_SETUP: (&str, &str) = ("wallet.setup.yaml", "requires: {}");
+
 const COUNTER: &str = "import { flow, never, one, POST } from 'anabasis'
 const w = one('W', { n: 0 })
 flow('add', async () => {
@@ -110,7 +113,7 @@ fn the_wallet_has_the_states_of_the_model_written_by_hand() {
     // The example starts with less money, so that its guard has something to refuse.
     let same_money = flow.replace("opening = 7", "opening = 10");
     let same_money = same_money.replace("() => true)", "() => true), swap(opening, 5)");
-    let dir = project(&[("wallet.ts", &same_money)]);
+    let dir = project(&[("wallet.ts", &same_money), WALLET_SETUP]);
     let out = check(dir.path(), &["wallet.ts"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let flow = json(&out);
@@ -239,6 +242,7 @@ checks:
             "flows/wallet.ts",
             &read("anabasis/flows/wallet.ts").unwrap(),
         ),
+        ("flows/wallet.setup.yaml", WALLET_SETUP.1),
         ("flows/broken.ts", "const x = 1"),
         ("checks.yaml", manifest),
     ]);
@@ -260,13 +264,13 @@ checks:
     let scenario = "wallet.open_and_approve";
     assert_eq!(names(&all)[..4], ["ledger", "wallet", mutant, scenario]);
     assert_eq!(names(&all).last().unwrap(), "broken");
-    assert_eq!(json(&all)["ok"], 6);
+    assert_eq!(json(&all)["ok"], 7);
     let good = run(&["--exclude-tag", "broken"]);
     assert_eq!(code(&good), 0, "{}", stderr(&good));
     assert_eq!(names(&run(&["--tag", "flows"]))[..2], ["wallet", mutant]);
     assert_eq!(
         names(&run(&["--dir", "flows", "--name", "wallet*"])).len(),
-        5
+        6
     );
 
     for (from, to, says) in [
@@ -295,7 +299,7 @@ fn a_guard_that_is_taken_out_is_missed() {
     let path = root().join("examples/python-wallet/anabasis/flows/wallet.ts");
     let wallet = std::fs::read_to_string(path).unwrap();
     let run = |text: &str| {
-        let dir = project(&[("wallet.ts", text)]);
+        let dir = project(&[("wallet.ts", text), WALLET_SETUP]);
         check(dir.path(), &["wallet.ts"])
     };
     let whole = run(&wallet);

@@ -1,0 +1,4 @@
+# What the service has before each scenario of `wallet.ts`.
+requires:
+  env:
+    WALLET_BALANCE: "7" # `opening` there

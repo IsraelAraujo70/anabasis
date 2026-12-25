@@ -15,7 +15,7 @@ import threading
 import time
 import urllib.request
 
-INITIAL_BALANCE = 10
+INITIAL_BALANCE = int(os.environ.get("WALLET_BALANCE", "10"))
 AMOUNT = 3
 FEE = 1
 REQUIRED = AMOUNT + FEE

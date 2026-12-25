@@ -1,0 +1,678 @@
+//! What a run of a flow file found, for people and for programs (`flow-run.json`, a public
+//! format: section 6.4.2 of the contract).
+//!
+//! Everything about the service comes from the evidence of the run (`steps.jsonl`), which was
+//! redacted on its way to the disk.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::cause::Cause;
+use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_OK};
+use crate::flow::FlowFile;
+use crate::flow::look::{NotRead, Read, Said, Seen, Verdict};
+use crate::interleave::InterleaveSummary;
+use crate::redact;
+use crate::runner::{Outcome, RunResult};
+
+use super::{plan::Plan, seen_in};
+
+/// Version of `flow-run.json`.
+const VERSION: u32 = 1;
+/// The most of a body that a person is shown.
+const BODY_SHOWN: usize = 160;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Passed,
+    Failed,
+    /// Nobody knows: the environment, a limit, or nothing that could be read.
+    Inconclusive,
+    /// It needs something that `run` does not do.
+    NotRun,
+    /// The file is wrong: the design does not follow this path.
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Scenario,
+    Regression,
+    Expect,
+    Until,
+}
+
+/// A sentence of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Place {
+    pub text: String,
+    pub file: String,
+    pub line: usize,
+}
+
+/// Where the proof is: a line of `steps.jsonl`, from the folder of the report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Evidence {
+    pub scenario: String,
+    pub file: String,
+    /// The `step` of the line.
+    pub step: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowRun {
+    pub version: u32,
+    pub experimental: bool,
+    pub file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    pub status: Status,
+    pub exit_code: u8,
+    /// Folder of the report and of the evidence.
+    pub out: String,
+    pub scenarios: Vec<ScenarioRun>,
+    /// Each `never` of the file, over all the scenarios that ran.
+    pub rules: Vec<RuleRun>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScenarioRun {
+    /// As in `check`, for `--name`.
+    pub name: String,
+    #[serde(flatten)]
+    pub place: Place,
+    pub kind: Kind,
+    pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// How the requests of a `together` were ordered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<Order>,
+    pub steps: Vec<StepRun>,
+    /// Its `expect`s and `until`s.
+    pub claims: Vec<ClaimRun>,
+    pub rules: Vec<ScenarioRule>,
+    /// Fields that nothing could read.
+    pub not_read: Vec<NotRead>,
+    pub warnings: Vec<String>,
+    /// `steps.jsonl` and `replay.html`, from the folder of the report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum Order {
+    /// anabasis chose which request goes at each command of Postgres.
+    Postgres {
+        /// Clean runs, each in another order.
+        times: usize,
+        /// Each request was stopped before each of its commands, with another one going first.
+        every_switch: bool,
+        /// The order of the run that this result describes, by request, from 1.
+        orders: Vec<Vec<usize>>,
+    },
+    /// The requests were sent together, and went as they arrived.
+    Chance { times: usize, why: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StepRun {
+    pub line: usize,
+    pub text: String,
+    /// `ok`, `wrong`, `error` or `not_reached`.
+    pub result: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Call>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Call {
+    pub method: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub body: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub response: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClaimRun {
+    pub kind: Kind,
+    #[serde(flatten)]
+    pub place: Place,
+    /// `held`, `broken`, `not_checked` or `not_reached`.
+    pub status: &'static str,
+    /// The service was read, and said yes or no.
+    pub seen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found: Option<String>,
+    pub read: Vec<Read>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+}
+
+/// A `never` in one scenario.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScenarioRule {
+    #[serde(flatten)]
+    pub place: Place,
+    /// `held`, `broken`, `not_checked` or `not_reached`.
+    pub status: &'static str,
+    pub seen: bool,
+    /// How many times the service was looked at, and how many of them could tell.
+    pub looks: usize,
+    pub checked: usize,
+    /// What it read when it was broken, or the last time.
+    pub read: Vec<Read>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+}
+
+/// A `never` over all the scenarios.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleRun {
+    #[serde(flatten)]
+    pub place: Place,
+    pub status: &'static str,
+    pub seen: bool,
+    pub read: Vec<Read>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub evidence: Vec<Evidence>,
+}
+
+fn word(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Held => "held",
+        Verdict::Broken => "broken",
+        Verdict::NotChecked => "not_checked",
+    }
+}
+
+fn read_by(seen: &Seen, said: &Said) -> Vec<Read> {
+    let of = |r: &&Read| said.looked_at.contains(&r.what);
+    seen.reads.iter().filter(of).cloned().collect()
+}
+
+/// The lines of `steps.jsonl`.
+fn lines(file: &Path) -> Result<Vec<Value>> {
+    let text = std::fs::read_to_string(file)
+        .with_context(|| format!("failed to read '{}'", file.display()))?;
+    let lines = text.lines().map(serde_json::from_str);
+    lines
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("'{}' is not evidence", file.display()))
+}
+
+/// The looks that were made.
+pub(super) fn looks(file: &Path) -> Result<Vec<Value>> {
+    let mut all = lines(file)?;
+    all.retain(|l| l["type"] == "look");
+    Ok(all)
+}
+
+fn relative(path: &Path, out: &Path) -> String {
+    let path = path.strip_prefix(out).unwrap_or(path);
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn calls_of(line: &Value) -> Vec<Call> {
+    let one = |sent: &Value, received: &Value| {
+        let call: Option<Call> = serde_json::from_value(sent.clone()).ok();
+        call.map(|call| Call {
+            status: received["status"].as_u64().map(|s| s as u16),
+            response: match &received["body"] {
+                Value::Null => received["error"].clone(),
+                body => body.clone(),
+            },
+            ..call
+        })
+    };
+    match (&line["sent"], &line["received"]) {
+        (Value::Array(sent), received) => (sent.iter().enumerate())
+            .filter_map(|(k, sent)| one(sent, &received[k]))
+            .collect(),
+        (sent, received) => one(sent, received).into_iter().collect(),
+    }
+}
+
+impl ScenarioRun {
+    pub(super) fn new(file: &FlowFile, stem: &str, i: usize) -> Self {
+        let (text, line, regression) = file.scenario_text(i);
+        let place = |(text, line)| Place {
+            text,
+            file: file.label().to_string(),
+            line,
+        };
+        let steps = file.scenes(i);
+        ScenarioRun {
+            name: format!("{stem}.{}", file.scenario_name(i)),
+            place: place((text, line)),
+            kind: match regression {
+                true => Kind::Regression,
+                false => Kind::Scenario,
+            },
+            status: Status::NotRun,
+            cause: None,
+            message: None,
+            order: None,
+            claims: (steps.iter())
+                .filter_map(|(line, text, scene)| {
+                    let kind = match scene {
+                        crate::flow::Scenic::Until => Kind::Until,
+                        crate::flow::Scenic::Expect => Kind::Expect,
+                        _ => return None,
+                    };
+                    Some(ClaimRun {
+                        kind,
+                        place: place((text.clone(), *line)),
+                        status: "not_reached",
+                        seen: false,
+                        expected: None,
+                        found: None,
+                        read: Vec::new(),
+                        why: None,
+                        evidence: None,
+                    })
+                })
+                .collect(),
+            steps: (steps.into_iter())
+                .map(|(line, text, _)| StepRun {
+                    line,
+                    text,
+                    result: "not_reached",
+                    calls: Vec::new(),
+                })
+                .collect(),
+            rules: (file.nevers().into_iter())
+                .map(|never| ScenarioRule {
+                    place: place(never),
+                    status: "not_reached",
+                    seen: false,
+                    looks: 0,
+                    checked: 0,
+                    read: Vec::new(),
+                    why: None,
+                    evidence: None,
+                })
+                .collect(),
+            not_read: Vec::new(),
+            warnings: Vec::new(),
+            evidence: None,
+            replay: None,
+            duration_ms: 0,
+        }
+    }
+
+    pub(super) fn stop(&mut self, status: Status, cause: Option<Cause>, why: String) {
+        self.status = status;
+        self.cause = cause;
+        self.message = Some(redact::text(&why, &[]));
+    }
+
+    /// Takes what a run found. `of_step` says of which step of the scenario each step was.
+    pub(super) fn fill(
+        &mut self,
+        plan: &Plan,
+        i: usize,
+        of_step: &[Option<usize>],
+        result: &RunResult,
+        out: &Path,
+    ) -> Result<()> {
+        let mut fresh = plan.blank(i);
+        fresh.warnings.append(&mut self.warnings);
+        *self = fresh;
+        self.duration_ms = u64::try_from(result.duration_ms).unwrap_or(u64::MAX);
+        self.cause = result.cause;
+        self.message = (result.outcome != Outcome::Pass).then(|| result.summary.clone());
+        self.status = match result.outcome {
+            Outcome::Pass => Status::Passed,
+            Outcome::Fail => Status::Failed,
+            Outcome::Inconclusive => Status::Inconclusive,
+        };
+        self.warnings.extend(result.warning.clone());
+        self.replay = result.replay.as_deref().map(|p| relative(p, out));
+        if !result.steps_file.is_file() {
+            return Ok(());
+        }
+        let file = relative(&result.steps_file, out);
+        self.evidence = Some(file.clone());
+        for line in lines(&result.steps_file)? {
+            let step = line["step"].as_u64().unwrap_or(0);
+            let at = (step as usize).checked_sub(1).and_then(|s| of_step.get(s));
+            let at = at.copied().flatten();
+            if let Some(at) = at {
+                let of = &mut self.steps[at];
+                of.result = match line["verdict"].as_str() {
+                    Some("match") => "ok",
+                    Some("mismatch") => "wrong",
+                    _ => "error",
+                };
+                if line["type"] != "look" {
+                    of.calls = calls_of(&line);
+                }
+            }
+            if let Some(seen) = seen_in(&line) {
+                let evidence = Evidence {
+                    scenario: self.name.clone(),
+                    file: file.clone(),
+                    step,
+                };
+                self.take(at, seen, &evidence);
+            }
+        }
+        self.hold_to_proof();
+        Ok(())
+    }
+
+    fn take(&mut self, at: Option<usize>, seen: Seen, evidence: &Evidence) {
+        // The first look only compares the start.
+        let claim = at.and_then(|at| {
+            let line = &self.steps[at];
+            let same = |c: &&mut ClaimRun| {
+                c.place.line == line.line && c.place.text == line.text && c.status == "not_reached"
+            };
+            self.claims.iter_mut().find(same)
+        });
+        if let (Some(claim), Some(said)) = (claim, &seen.claim) {
+            claim.status = word(said.verdict);
+            claim.seen = said.verdict != Verdict::NotChecked;
+            claim.expected.clone_from(&said.expected);
+            claim.found.clone_from(&said.found);
+            claim.read = read_by(&seen, said);
+            claim.why.clone_from(&said.why);
+            claim.evidence = Some(evidence.clone());
+        }
+        for (rule, said) in self.rules.iter_mut().zip(&seen.rules) {
+            rule.looks += 1;
+            if said.verdict != Verdict::NotChecked {
+                rule.checked += 1;
+                rule.seen = true;
+            }
+            if rule.status == "broken" {
+                continue;
+            }
+            // Once that nobody can tell is enough for it not to be held.
+            if rule.status == "not_checked" && said.verdict == Verdict::Held {
+                continue;
+            }
+            rule.status = word(said.verdict);
+            rule.read = read_by(&seen, said);
+            rule.why.clone_from(&said.why);
+            rule.evidence = Some(evidence.clone());
+        }
+        self.not_read = seen.not_read;
+    }
+
+    /// A green needs that something of what it says was read in a row that is there.
+    fn hold_to_proof(&mut self) {
+        let unchecked = self.claims.iter().filter(|c| c.status == "not_checked");
+        let unchecked: Vec<String> = unchecked
+            .map(|c| {
+                let why = c.why.as_deref().unwrap_or_default();
+                format!(
+                    "not checked, line {}: `{}`: {why}",
+                    c.place.line, c.place.text
+                )
+            })
+            .collect();
+        if self.status == Status::Passed {
+            let real = |read: &[Read]| read.iter().any(|r| !r.no_row);
+            let said = match self.claims.is_empty() {
+                true => self.rules.iter().any(|r| r.seen),
+                false => self.claims.iter().any(|c| c.seen),
+            };
+            let any_row = (self.claims.iter()).any(|c| real(&c.read))
+                || self.rules.iter().any(|r| real(&r.read));
+            if !(said && any_row) {
+                let what = match (said, self.claims.is_empty()) {
+                    (true, _) => "no row that it is about is in the service",
+                    (false, true) => "no `never` could be read in the service",
+                    (false, false) => "nothing that it expects could be read in the service",
+                };
+                self.status = Status::Inconclusive;
+                self.cause = Some(Cause::Spec);
+                self.message = Some(format!(
+                    "nothing failed, but {what}, so this shows nothing: see `readFrom`"
+                ));
+            }
+        }
+        self.warnings.extend(unchecked);
+    }
+
+    /// For the terminal.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        let (mark, word) = match self.status {
+            Status::Passed => ("✓", "passed"),
+            Status::Failed => ("✗", "FAILED"),
+            Status::Inconclusive => ("?", "INCONCLUSIVE"),
+            Status::NotRun => ("-", "NOT RUN"),
+            Status::Invalid => ("!", "INVALID"),
+        };
+        let _ = writeln!(
+            out,
+            "{mark} {} — {word}  ({}:{})",
+            self.place.text, self.place.file, self.place.line
+        );
+        if self.status != Status::Passed {
+            let at = (self.steps.iter()).find(|s| s.result == "wrong" || s.result == "error");
+            if let Some(at) = at {
+                let _ = writeln!(out, "    {}:{}  {}", self.place.file, at.line, at.text);
+            }
+            let broken = self.rules.iter().filter(|r| r.status == "broken");
+            let mut told = false;
+            for r in broken {
+                told = true;
+                let _ = writeln!(
+                    out,
+                    "    never '{}' ({}:{}) happened",
+                    r.place.text, r.place.file, r.place.line
+                );
+                push_reads(&mut out, &r.read);
+            }
+            for c in self.claims.iter().filter(|c| c.status == "broken") {
+                told = true;
+                match (&c.expected, &c.found) {
+                    (Some(expected), Some(found)) => {
+                        let _ = writeln!(out, "    expected {expected}, found {found}");
+                    }
+                    _ => out.push_str("    it did not come true\n"),
+                }
+                push_reads(&mut out, &c.read);
+            }
+            if let Some(message) = self.message.as_ref().filter(|_| !told) {
+                let _ = writeln!(out, "    {message}");
+            }
+            let calls: Vec<_> = (self.steps.iter())
+                .flat_map(|s| s.calls.iter().map(move |c| (s.line, c)))
+                .collect();
+            if !calls.is_empty() {
+                out.push_str("    calls\n");
+            }
+            for (line, c) in calls {
+                let body = match &c.body {
+                    Value::Null => String::new(),
+                    body => format!(" {}", short(body)),
+                };
+                let who = (c.persona.as_ref()).map_or(String::new(), |p| format!(" as {p}"));
+                let status = c.status.map_or("no answer".into(), |s| s.to_string());
+                let _ = writeln!(
+                    out,
+                    "      line {line}  {} {}{who}{body} → {status} {}",
+                    c.method,
+                    c.path,
+                    short(&c.response)
+                );
+            }
+        } else {
+            let mut read = BTreeSet::new();
+            let claims = self.claims.iter().flat_map(|c| &c.read);
+            read.extend(claims.map(|r| format!("{} = {}", r.what, r.value)));
+            if !read.is_empty() {
+                let read: Vec<_> = read.into_iter().collect();
+                let _ = writeln!(out, "    read {}", read.join(", "));
+            }
+            let held = self.rules.iter().filter(|r| r.status == "held").count();
+            let _ = writeln!(
+                out,
+                "    {held} of {} `never` held at each step",
+                self.rules.len()
+            );
+        }
+        match &self.order {
+            Some(Order::Postgres {
+                times,
+                every_switch,
+                orders,
+            }) => {
+                let every = match every_switch {
+                    true => ", with every single switch",
+                    false => "",
+                };
+                let _ = writeln!(out, "    order: chosen in Postgres, {times} runs{every}");
+                if self.status == Status::Failed {
+                    let _ = writeln!(out, "      it fails in the order {orders:?}");
+                }
+            }
+            Some(Order::Chance { times, why }) => {
+                let _ = writeln!(
+                    out,
+                    "    order: by chance, {times} time(s), because {why}. It depends on who \
+                     arrives first: `--tries N` repeats it"
+                );
+            }
+            None => {}
+        }
+        for r in self.rules.iter().filter(|r| r.status == "not_checked") {
+            let why = r.why.as_deref().unwrap_or_default();
+            let _ = writeln!(out, "    not checked: never '{}': {why}", r.place.text);
+        }
+        for w in &self.warnings {
+            let _ = writeln!(out, "    warning: {w}");
+        }
+        if let (Some(replay), true) = (&self.replay, self.status != Status::Passed) {
+            let _ = writeln!(out, "    replay: {replay}");
+            let _ = writeln!(
+                out,
+                "    again:  anabasis run {} --name '{}'",
+                self.place.file, self.name
+            );
+        }
+        out
+    }
+}
+
+fn push_reads(out: &mut String, reads: &[Read]) {
+    for r in reads {
+        let row = if r.no_row { "  (there is no row)" } else { "" };
+        let _ = writeln!(out, "      {} = {}  ← {}{row}", r.what, r.value, r.from);
+    }
+}
+
+fn short(v: &Value) -> String {
+    let text = match v {
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(BODY_SHOWN) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
+impl Order {
+    pub(super) fn controlled(summary: &InterleaveSummary) -> Order {
+        Order::Postgres {
+            times: summary.schedules,
+            every_switch: !summary.reach.is_empty() && summary.reach.iter().all(|r| r.complete()),
+            orders: (summary.bursts.iter())
+                .map(|b| b.report.order.clone())
+                .collect(),
+        }
+    }
+}
+
+impl FlowRun {
+    pub(super) fn new(
+        file: &FlowFile,
+        label: String,
+        sha: Option<String>,
+        out: &Path,
+        scenarios: Vec<ScenarioRun>,
+    ) -> Self {
+        let rules = (file.nevers().into_iter().enumerate())
+            .map(|(n, (text, line))| {
+                let all: Vec<&ScenarioRule> = scenarios.iter().map(|s| &s.rules[n]).collect();
+                let with = |status: &str| all.iter().find(|r| r.status == status).copied();
+                let of = ["broken", "held", "not_checked"]
+                    .iter()
+                    .find_map(|s| with(s));
+                let status = of.map_or("not_reached", |r| r.status);
+                let same = all.iter().filter(|r| r.status == status);
+                RuleRun {
+                    place: Place {
+                        text,
+                        file: label.clone(),
+                        line,
+                    },
+                    status,
+                    seen: all.iter().any(|r| r.seen),
+                    read: of.map(|r| r.read.clone()).unwrap_or_default(),
+                    why: of.and_then(|r| r.why.clone()),
+                    evidence: same.filter_map(|r| r.evidence.clone()).collect(),
+                }
+            })
+            .collect();
+        let has = |status: Status| scenarios.iter().any(|s| s.status == status);
+        let (status, exit_code) = if has(Status::Invalid) {
+            (Status::Invalid, EXIT_INVALID_INPUT)
+        } else if has(Status::Failed) {
+            (Status::Failed, EXIT_FAIL)
+        } else if has(Status::Inconclusive) || has(Status::NotRun) {
+            (Status::Inconclusive, EXIT_INCONCLUSIVE)
+        } else {
+            (Status::Passed, EXIT_OK)
+        };
+        FlowRun {
+            version: VERSION,
+            experimental: true,
+            file: label,
+            sha,
+            status,
+            exit_code,
+            out: out.to_string_lossy().into_owned(),
+            scenarios,
+            rules,
+        }
+    }
+
+    /// Writes `flow-run.json` in the folder of the evidence.
+    pub(super) fn write(&self, out: &Path) -> Result<()> {
+        let text = serde_json::to_string_pretty(self)?;
+        crate::tla_check::write_atomic(&out.join("flow-run.json"), &text)
+    }
+}

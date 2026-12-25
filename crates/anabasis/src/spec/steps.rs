@@ -52,6 +52,16 @@ pub enum Step {
     Sqs(SqsStep),
     Chaos(ChaosStep),
     Clock(ClockStep),
+    /// A look at the service for a flow file. No YAML has it.
+    #[serde(skip)]
+    Look(LookStep),
+}
+
+/// What a flow file asks of the service at a point of a scenario.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LookStep {
+    pub name: String,
+    pub(crate) look: crate::flow::look::Look,
 }
 
 impl Step {
@@ -72,6 +82,7 @@ impl Step {
             Step::Sqs(s) => &s.name,
             Step::Chaos(s) => &s.name,
             Step::Clock(s) => &s.name,
+            Step::Look(s) => &s.name,
         }
     }
 
@@ -92,6 +103,7 @@ impl Step {
             Step::Sqs(s) => s.role,
             Step::Chaos(s) => s.effective_role(),
             Step::Clock(s) => s.role,
+            Step::Look(_) => Role::Proof,
         }
     }
 
@@ -110,7 +122,7 @@ impl Step {
             Step::Sqs(s) => s.observe.as_ref(),
             Step::Chaos(s) => s.observe.as_ref(),
             Step::Clock(s) => s.observe.as_ref(),
-            Step::Compute(_) | Step::Sleep(_) => None,
+            Step::Compute(_) | Step::Sleep(_) | Step::Look(_) => None,
         }
     }
 
@@ -134,7 +146,7 @@ impl Step {
             Step::Sqs(s) => Some(&mut s.observe),
             Step::Chaos(s) => Some(&mut s.observe),
             Step::Clock(s) => Some(&mut s.observe),
-            Step::Compute(_) | Step::Sleep(_) => None,
+            Step::Compute(_) | Step::Sleep(_) | Step::Look(_) => None,
         }
     }
 }

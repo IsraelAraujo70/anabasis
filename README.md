@@ -95,8 +95,8 @@ Also useful:
   find, so that a model that stopped catching its bug fails.
 
 - **Experimental:** `anabasis check anabasis/flows/wallet.ts` checks a design written in TypeScript
-  instead of TLA+, and tells what breaks with the lines of that file. Nothing runs it, and it needs
-  no Node. See [the wallet](examples/python-wallet/anabasis/flows/wallet.ts) and the
+  instead of TLA+, and tells what breaks with the lines of that file. `anabasis run` on the same file
+  makes its scenarios against the running service, and says what it read there. No Node is needed. See [the wallet](examples/python-wallet/anabasis/flows/wallet.ts) and the
   [contract](docs/contract.md#641-flow-files-ts-experimental).
 
 `anabasis --help` lists every command. The [contract](docs/contract.md) has the

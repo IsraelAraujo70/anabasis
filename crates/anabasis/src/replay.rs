@@ -93,6 +93,7 @@ pub const KNOWN_STEP_TYPES: &[&str] = &[
     "sqs",
     "chaos",
     "clock",
+    "look",
 ];
 
 // -----------------------------------------------------------------------------
@@ -284,6 +285,7 @@ pub fn step_kind(step: &Step) -> &'static str {
         Step::Sqs(_) => "sqs",
         Step::Chaos(_) => "chaos",
         Step::Clock(_) => "clock",
+        Step::Look(_) => "look",
     }
 }
 
@@ -1062,6 +1064,10 @@ fn step_summary_cell(line: &Value) -> String {
                 "clock".to_string()
             };
             md_inline_code(&format!("clock ({kind}): {act}"), 60)
+        }
+        "look" => {
+            let reads = received["seen"]["reads"].as_array().map_or(0, Vec::len);
+            format!("looked at the service: {reads} fields")
         }
         other => md_prose(&other.replace('_', " "), 40),
     }

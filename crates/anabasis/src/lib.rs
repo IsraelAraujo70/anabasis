@@ -13,6 +13,7 @@ pub mod containers;
 pub mod env_guard;
 pub mod explore;
 pub mod flow;
+pub mod flow_run;
 pub mod formal;
 pub mod init;
 pub mod interleave;

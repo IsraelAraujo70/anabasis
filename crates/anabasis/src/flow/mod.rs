@@ -8,10 +8,12 @@
 //! not supported is an error with its line, never ignored.
 
 mod ast;
+pub(crate) mod look;
 mod names;
 mod program;
 mod providers;
 mod resolve;
+mod scenes;
 mod steps;
 mod story;
 mod syntax;
@@ -29,6 +31,7 @@ use anyhow::{Context, Result, bail};
 
 use self::ast::{At, Read, Refusal};
 use self::program::Program;
+pub(crate) use self::scenes::Scenic;
 use self::steps::{Tree, Var};
 pub use self::story::{Change, Expected, Growth, Moment, Story};
 use self::tla::Model;

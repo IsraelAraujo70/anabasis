@@ -320,7 +320,7 @@ fn check_raw_expect(bytes: &[u8], raw: &RawExpect) -> Option<String> {
 
 /// A request that could not be prepared is the spec's fault (undefined variable, bad path)
 /// unless it was a persona login that failed against the service itself.
-fn prepare_failure_outcome(ctx: &mut ExecCtx<'_>, detail: String) -> StepOutcome {
+pub(super) fn prepare_failure_outcome(ctx: &mut ExecCtx<'_>, detail: String) -> StepOutcome {
     match ctx.persona_failure.take() {
         Some(LoginKind::Transport) => StepOutcome::Error(detail),
         Some(LoginKind::ServerError) => StepOutcome::ServerError(detail),

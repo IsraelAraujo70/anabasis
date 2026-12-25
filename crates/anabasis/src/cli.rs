@@ -91,13 +91,28 @@ pub enum Command {
     ///
     /// A file runs once. A folder runs all its *.yaml (not recursive), repeats once what did not
     /// pass, and writes suite.json and suite.md with the TLA+ action coverage.
+    ///
+    /// A flow file (.ts, experimental) makes each of its `scenario` and `regression` against the
+    /// service, and writes flow-run.json.
     Run {
-        /// A reproduction *.yaml, or a folder of them.
-        #[arg(value_name = "SPEC|DIR")]
+        /// A reproduction *.yaml, a folder of them, or a flow file (*.ts).
+        #[arg(value_name = "SPEC|DIR|FLOW")]
         target: PathBuf,
         /// Git commit/ref to test (Level 2).
         #[arg(long)]
         sha: Option<String>,
+        /// Flow file only: run the scenarios with this name; `*` matches any run of characters
+        /// (repeatable).
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Flow file only: how many clean runs to give a scenario with a `together`. With Postgres
+        /// each one takes the requests in another order (at most N, 20 by default). Without it they
+        /// go as they arrive (N times, 1 by default).
+        #[arg(long, value_name = "N")]
+        tries: Option<usize>,
+        /// Flow file only: seconds that each `until` waits [default: 30].
+        #[arg(long, value_name = "S")]
+        until_s: Option<u64>,
         /// Output directory: evidence and replay of a file, suite.json and suite.md of a folder.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -454,17 +469,28 @@ pub(crate) struct RunRequest<'a> {
     pub budget_min: Option<u64>,
     pub tags: &'a [String],
     pub list: bool,
+    pub names: &'a [String],
+    pub tries: Option<usize>,
+    pub until_s: Option<u64>,
 }
 
 /// Answer of [`run_target`]: a file gives one run, a folder gives a suite.
 pub(crate) enum RunReport {
     Spec(Box<RunResult>),
     Folder(Box<SuiteOutput>),
+    Flow(Box<crate::flow_run::FlowRun>),
     List(SuiteListOutput),
 }
 
 /// Runs a spec file once, or every spec of a folder.
 pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<RunReport> {
+    let is_flow = req.target.is_file() && crate::flow::is_flow(req.target);
+    if !is_flow && (!req.names.is_empty() || req.tries.is_some() || req.until_s.is_some()) {
+        bail!(
+            "'name', 'tries' and 'until-s' need a flow file (.ts), and '{}' is not one",
+            req.target.display()
+        );
+    }
     if req.target.is_dir() {
         if req.list {
             return crate::suite::list_suite_specs(workbench, req.target, req.tags)
@@ -491,6 +517,20 @@ pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<
             "'parallel', 'budget-min', 'tag' and 'list' need a folder of specs, and '{}' is not a folder",
             req.target.display()
         );
+    }
+    if is_flow {
+        if req.no_formal {
+            bail!("'no-formal' is for a spec with `formal:`, and a flow file has none");
+        }
+        let options = crate::flow_run::FlowRunOptions {
+            sha: req.sha,
+            out: req.out,
+            names: req.names,
+            tries: req.tries,
+            until_s: req.until_s.unwrap_or(crate::flow_run::DEFAULT_UNTIL_S),
+        };
+        let output = crate::flow_run::run_flow(workbench, req.target, &options)?;
+        return Ok(RunReport::Flow(Box::new(output)));
     }
     if let Some(sha_ref) = req.sha
         && workbench.repo.is_none()
@@ -560,6 +600,9 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             budget_min,
             tags,
             list,
+            names,
+            tries,
+            until_s,
         } => {
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
             let report = run_target(
@@ -573,6 +616,9 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     budget_min,
                     tags: &tags,
                     list,
+                    names: &names,
+                    tries,
+                    until_s,
                 },
             )?;
             match report {
@@ -586,6 +632,10 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     eprint!("{}", output.render_markdown());
                     println!("{}", crate::suite::serialize_redacted_json(&output)?);
                     Ok(output.exit_code())
+                }
+                RunReport::Flow(output) => {
+                    println!("{}", serde_json::to_string_pretty(&output)?);
+                    Ok(output.exit_code)
                 }
                 RunReport::List(listed) => {
                     eprint!("{}", listed.render_table());

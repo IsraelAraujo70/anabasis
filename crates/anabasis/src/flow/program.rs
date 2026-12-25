@@ -228,8 +228,65 @@ pub struct Flow {
     pub steps: Vec<Step>,
     pub consumer: Option<Consumer>,
     pub start: Start,
+    /// What a test sends to start it, when a request does.
+    pub request: Option<Request>,
     /// Where the file says what starts it.
     pub at: At,
+}
+
+/// A request to the service. The model does not use it.
+#[derive(Debug)]
+pub struct Request {
+    pub method: &'static str,
+    pub path: Sent,
+    pub body: Option<Sent>,
+    pub who: Who,
+}
+
+/// Who asks, and what goes in the headers.
+#[derive(Debug, Default)]
+pub struct Who {
+    pub persona: Option<String>,
+    pub headers: Vec<(String, Sent)>,
+}
+
+/// What a request sends.
+#[derive(Debug)]
+pub enum Sent {
+    Fixed(Lit),
+    /// The id of the row that the flow is about.
+    Row,
+    List(Vec<Sent>),
+    Object(Vec<(String, Sent)>),
+    /// These, one after the other, as one text.
+    Text(Vec<Sent>),
+}
+
+/// Where a `one`, a `many` or a topic is in the service.
+#[derive(Debug)]
+pub struct Reading {
+    /// `None` for a topic.
+    pub of: Option<EntityId>,
+    pub from: Origin,
+    pub fields: Places,
+}
+
+#[derive(Debug)]
+pub enum Origin {
+    Route { path: String, who: Who },
+    Table { name: String, condition: String },
+    Fake(String),
+}
+
+/// Where each field is there.
+#[derive(Debug)]
+pub enum Places {
+    /// Under its own name.
+    Same,
+    /// `'{field}.{id}'`
+    Pattern(String),
+    /// These fields, each in its place.
+    Named(Vec<(usize, String)>),
 }
 
 /// What starts a flow.
@@ -269,6 +326,8 @@ pub struct Topic {
 #[derive(Debug)]
 pub struct Scenario {
     pub label: String,
+    /// It is a `regression`.
+    pub regression: bool,
     pub at: At,
     pub steps: Vec<Scene>,
 }
@@ -331,7 +390,10 @@ pub struct Program {
     pub crashes: Option<Crashes>,
     pub scenarios: Vec<Scenario>,
     pub stand_ins: Vec<StandIn>,
-    /// Files that have to exist beside this one.
+    /// The services, the one that answers first.
+    pub services: Vec<String>,
+    pub readings: Vec<Reading>,
+    /// The files with what exists before a test, beside this one.
     pub files: Vec<(At, String)>,
     /// The names of the locals, by id.
     pub locals: Vec<String>,
