@@ -294,7 +294,7 @@ fn check_required(
 
 /// Makes the walks of an exploration and says what they reach, without running any of them.
 pub fn plan_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<WalkPlan> {
-    let (_, driver, required) = open_model(workbench, &opts)?;
+    let (action_map, driver, required) = open_model(workbench, &opts)?;
     let mut actions: BTreeSet<String> = BTreeSet::new();
     let mut edges: HashSet<(u64, String, u64)> = HashSet::new();
     let mut states: HashSet<u64> = HashSet::new();
@@ -307,13 +307,19 @@ pub fn plan_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<W
             .collect();
         let trace =
             driver.generate_trace_keeping(opts.max_depth, opts.concurrency, &actions, &pending)?;
-        steps += trace.events.len();
+        steps += trace
+            .events
+            .iter()
+            .filter(|e| !matches!(e, CandidateEvent::Forbidden { .. }))
+            .count();
         states.extend(&trace.visited_state_hashes);
         edges.extend(trace.edges.iter().cloned());
         for event in &trace.events {
             match event {
                 CandidateEvent::Sequential { transition, .. } => {
-                    actions.insert(transition.action.clone());
+                    if !action_map.is_silent(&transition.action) {
+                        actions.insert(transition.action.clone());
+                    }
                 }
                 CandidateEvent::ConcurrentBurst { transitions, .. } => {
                     actions.extend(transitions.iter().map(|t| t.action.clone()));
@@ -341,9 +347,9 @@ pub fn plan_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<W
 pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<ExploreReport> {
     let (action_map, driver, required) = open_model(workbench, &opts)?;
     let output_search_roots = build_output_search_roots(workbench);
-    let deadline = opts
-        .budget_min
-        .map(|minutes| Instant::now() + std::time::Duration::from_secs(minutes.saturating_mul(60)));
+    let deadline = opts.budget_min.and_then(|minutes| {
+        Instant::now().checked_add(std::time::Duration::from_secs(minutes.saturating_mul(60)))
+    });
     let mut stopped_by_budget = false;
     let finish = |report: ExploreReport, stopped_by_budget: bool| ExploreReport {
         swarm: opts.swarm,

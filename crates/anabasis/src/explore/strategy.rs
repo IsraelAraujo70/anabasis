@@ -151,6 +151,11 @@ pub(super) fn generate_guided_trace(
             // The checker would not find its way through more of them.
             enabled.retain(|e| !e.silent);
         }
+        // Calls the service may have disabled by itself: only the answer to a request tells.
+        let lost = forbidden.may_be_lost(&cur_state)?;
+        enabled.retain(|e| {
+            e.internal || !lost.contains(&e.action_label) || forbidden.is_one_request(e.act_idx)
+        });
         if let Some(on) = &turned_on {
             // A state where the swarm leaves no call to make is not a dead end of the walk: it
             // goes on with every action there.
@@ -161,11 +166,6 @@ pub(super) fn generate_guided_trace(
                 enabled.retain(|e| e.internal || on.contains(&e.action_name));
             }
         }
-        // Calls the service may have disabled by itself: only the answer to a request tells.
-        let lost = forbidden.may_be_lost(&cur_state)?;
-        enabled.retain(|e| {
-            e.internal || !lost.contains(&e.action_label) || forbidden.is_one_request(e.act_idx)
-        });
         if enabled.is_empty() {
             break;
         }
@@ -337,7 +337,8 @@ pub(super) fn generate_guided_trace(
         cur_json = next_json;
     }
 
-    drop_silent_tail(&mut events, action_map);
+    let dropped = drop_silent_tail(&mut events, action_map);
+    edges.truncate(edges.len() - dropped);
     Ok(CandidateTrace {
         root_name: model.root_name.clone(),
         spec_path: spec_path.to_path_buf(),

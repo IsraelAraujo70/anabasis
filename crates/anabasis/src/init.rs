@@ -212,7 +212,7 @@ simulated:               # the test does it, in place of a provider, a person or
 ## Reading a result
 
 - Exit codes: `0` as expected, `1` the service or the model is wrong (also a flaky run or a surviving
-  mutant), `2` inconclusive, `3` invalid input. `2` is not a pass.
+  mutant), `2` inconclusive, `3` invalid input, `4` (only `explore --require`) no bug but a required action was never seen done. `2` and `4` are not a pass.
 - A `run` that did not pass has a `cause`: `product`, `environment`, `spec` or `limit`. Only `product`
   is a bug in the service. `Flaky` is a failure.
 - A green run covers the actions listed as covered, with the values and orders it tried.

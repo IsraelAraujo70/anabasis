@@ -58,7 +58,7 @@ sequential implementation slices:
 | Module | Responsibility | Owner Slice |
 |---|---|---|
 | `lib.rs` | Public module exports only | Slice 0 |
-| `main.rs` | Entrypoint calling `cli::run_from_env()` and mapping exit codes (`0`/`1`/`2`/`3`) | Slice 0 |
+| `main.rs` | Entrypoint calling `cli::run_from_env()` and mapping exit codes (`0`/`1`/`2`/`3`/`4`) | Slice 0 |
 | `cli.rs` | `clap` CLI definition, global flags, subcommands, dispatch | Slice 0–14B |
 | `config.rs` | `anabasis.yaml` schema (`services`, `containers`, `compose`, `aws`, `chaos_providers`, `clock`, `database`, `redis`, `personas`, `env_guard`, `providers`, `slots`, `lifecycle`, `mutant`, `formal`), loader, Level 1/2 validation | Slice 0–11 |
 | `spec/` | Reproduction YAML (`mod.rs`, `conditions.rs`, `formal.rs`, `steps.rs`, `validate.rs`, `validate_steps.rs`), `formal.observe_defaults`, `chaos` & `clock` steps | Slice 0–16A |

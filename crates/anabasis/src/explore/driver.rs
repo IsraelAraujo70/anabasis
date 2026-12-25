@@ -694,12 +694,15 @@ fn reground_plan(
 }
 
 /// Removes the internal actions that nothing follows: no step would show them.
-pub(super) fn drop_silent_tail(events: &mut Vec<CandidateEvent>, action_map: &ActionMap) {
+pub(super) fn drop_silent_tail(events: &mut Vec<CandidateEvent>, action_map: &ActionMap) -> usize {
+    let mut dropped = 0;
     while let Some(CandidateEvent::Sequential { transition, .. }) = events.last()
         && action_map.is_silent(&transition.action)
     {
         events.pop();
+        dropped += 1;
     }
+    dropped
 }
 
 /// Whether the action is one request that may be sent together with others.

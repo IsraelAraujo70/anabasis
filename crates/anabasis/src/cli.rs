@@ -5,6 +5,7 @@
 //! - `1`: behavior failure / invalid pair / surviving mutant / flaky
 //! - `2`: inconclusive / environment error
 //! - `3`: invalid input / CLI error / config error / refused mutant
+//! - `4`: `explore --require` only: no bug, but a required action was never seen done
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
