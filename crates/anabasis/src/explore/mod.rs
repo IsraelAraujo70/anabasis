@@ -369,7 +369,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             ..report.require(&required)
         };
         report.status = report.verdict();
-        report
+        report.redacted()
     };
 
     let resolved_sha: Option<String> = match opts.sha {
@@ -506,8 +506,16 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                 Ok((run_dir, run))
             };
             let (mut run_dir, mut run) = attempt(false)?;
-            if repeat_helps && let Some((Cause::Environment, why)) = no_answer(&run) {
+            // A run on kept services that did not pass was already repeated on new ones.
+            let mut again = session.warm.as_ref().and_then(WarmEnvironment::take_repeat);
+            if again.is_none()
+                && repeat_helps
+                && let Some((Cause::Environment, why)) = no_answer(&run)
+            {
                 (run_dir, run) = attempt(true)?;
+                again = Some(why);
+            }
+            if let Some(why) = again {
                 if repeated.walks == 0 {
                     repeated.reason = why;
                 }

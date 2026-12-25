@@ -1141,7 +1141,7 @@ fn walks_without_an_answer_are_not_green_unless_the_caller_accepts_them() {
     assert_eq!(json["status"], "pass");
     assert_eq!(json["allow_unanswered"], "5%");
 
-    for bad in ["", "-1", "1.5", "101%", "-1%", "NaN%", "%", "few"] {
+    for bad in ["", "-1", "1.5", "101%", "-1%", "-0%", "NaN%", "%", "few"] {
         assert!(bad.parse::<AllowUnanswered>().is_err(), "{bad}");
     }
 }

@@ -58,6 +58,8 @@ struct WarmSlot {
 #[derive(Default)]
 pub struct WarmEnvironment {
     slot: RefCell<Option<WarmSlot>>,
+    /// Why a run here was repeated in a new environment, when the environment was to blame.
+    repeated: RefCell<Option<String>>,
 }
 
 impl std::fmt::Debug for WarmEnvironment {
@@ -76,6 +78,15 @@ impl WarmEnvironment {
     /// `true` while a started environment is being kept for the next run.
     pub fn is_warm(&self) -> bool {
         self.slot.borrow().is_some()
+    }
+
+    pub(super) fn note_repeat(&self, why: &str) {
+        *self.repeated.borrow_mut() = Some(why.to_string());
+    }
+
+    /// Why a run since the last call was already repeated because the environment failed.
+    pub(crate) fn take_repeat(&self) -> Option<String> {
+        self.repeated.borrow_mut().take()
     }
 
     /// Tears down any kept environment.

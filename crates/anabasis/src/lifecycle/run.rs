@@ -417,6 +417,12 @@ impl Workbench {
         if let Some(dir) = opts.out_dir {
             set_aside(dir, &mut reused)?;
         }
+        if reused.outcome == Outcome::Inconclusive
+            && reused.cause == Some(Cause::Environment)
+            && let Some(warm) = opts.warm
+        {
+            warm.note_repeat(&reused.summary);
+        }
         let mut fresh = self.run_clean(
             spec,
             RunOnceOptions {

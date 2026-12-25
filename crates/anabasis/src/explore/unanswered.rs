@@ -67,7 +67,7 @@ impl FromStr for AllowUnanswered {
             Some(percent) => percent
                 .parse()
                 .ok()
-                .filter(|p| (0.0..=100.0).contains(p))
+                .filter(|p: &f64| (0.0..=100.0).contains(p) && p.is_sign_positive())
                 .map(Self::Percent),
             None => text.parse().ok().map(Self::Walks),
         };

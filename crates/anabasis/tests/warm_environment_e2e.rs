@@ -1108,3 +1108,66 @@ steps:
     }
     assert_eq!(out.causes.spec, 2);
 }
+
+/// A walk on kept services that the environment cut short is repeated by the run itself. The report
+/// of `explore` says so, and does not repeat it a third time.
+#[test]
+fn explore_counts_the_repeat_of_a_walk_on_kept_services_and_makes_no_other() {
+    use anabasis::explore::{AllowUnanswered, ExploreOptions, run_explore};
+
+    // The second request to one process is dropped, or every one after the first ever.
+    for (drops, answered, exit) in [("(hits += 1) > 1", 1, 0), ("!firstTime('ping')", 0, 2)] {
+        let fx = Fixture::new(|y| y, false);
+        let service = fx.root.join("service/server.mjs");
+        let code = std::fs::read_to_string(&service).unwrap();
+        let ping = format!(
+            "if (req.url === '/ping') {{ if ({drops}) req.socket.destroy(); else res.end('{{}}'); }} else if (req.url === '/health') {{"
+        );
+        let edited = code.replacen("if (req.url === '/health') {", &ping, 1);
+        assert_ne!(code, edited);
+        std::fs::write(&service, edited).unwrap();
+        let (tla, map) = (fx.root.join("Ping.tla"), fx.root.join("map.yaml"));
+        let model = "---- MODULE Ping ----\nEXTENDS Integers\nVARIABLES name, n\n\
+            Init == name = \"warm-example\" /\\ n = 0\n\
+            Ping == n < 9 /\\ n' = n + 1 /\\ UNCHANGED name\n\
+            Spec == Init /\\ [][Ping]_<<name, n>>\n====\n";
+        std::fs::write(&tla, model).unwrap();
+        std::fs::write(fx.root.join("Ping.cfg"), "SPECIFICATION Spec\n").unwrap();
+        let actions = r#"requires: { services: [api] }
+formal:
+  probes: { info: { type: http, service: api, method: GET, path: /info } }
+  observe_defaults: { probes: [info], state: { name: { from: probe.info.service } } }
+  initial: {}
+calls:
+  Ping: { GET: api/ping, expect: 200, has_effect: true }
+"#;
+        std::fs::write(&map, actions).unwrap();
+        let report = run_explore(
+            &fx.workbench,
+            ExploreOptions {
+                spec: &tla,
+                cfg: None,
+                map: &map,
+                sha: None,
+                iterations: 2,
+                max_depth: 1,
+                seed: 7,
+                concurrency: 0.0,
+                max_bugs: 1,
+                shrink_budget: 0,
+                interleave: 0,
+                swarm: false,
+                require: &[],
+                budget_min: None,
+                allow_unanswered: AllowUnanswered::default(),
+                out_dir: None,
+            },
+        )
+        .unwrap();
+        let md = report.render_markdown();
+        let repeated = report.repeated_walks.as_ref().expect("a repeat");
+        assert_eq!((repeated.walks, repeated.answered), (1, answered), "{md}");
+        assert_eq!(report.exit_code(), exit, "{md}");
+        assert_eq!(fx.starts(), 2, "{md}");
+    }
+}

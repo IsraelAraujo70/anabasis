@@ -1255,7 +1255,7 @@ fn a_run_over_the_limit_passes_only_with_a_behavior_that_explains_it() {
             WalletMode::RefundWithoutApproval,
             2,
             "limit",
-            "nothing explains the trace",
+            "nothing the model allows explains the trace",
         ),
     ] {
         let server = WalletServer::start(mode);

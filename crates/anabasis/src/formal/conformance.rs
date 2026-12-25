@@ -432,7 +432,7 @@ pub fn check_formal_trace_on_model(
     if let Some(fewer) = searched {
         report.message.push_str(&format!(
             " With up to {fewer} unobserved step(s) before each observation the search ends and \
-             nothing explains the trace: either the service took more of them, or it is wrong."
+             nothing the model allows explains the trace: either the service took more of them, or it is wrong."
         ));
     }
     if let Some(diagnostics) = &mut report.diagnostics {
