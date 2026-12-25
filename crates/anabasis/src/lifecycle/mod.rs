@@ -107,6 +107,8 @@ pub struct RunOnceOptions<'a> {
     /// Without `warm`: keep the services between the schedules of an `interleave`, when
     /// `lifecycle.reuse_environment` is on.
     pub reuse_between_schedules: bool,
+    /// Leave in the evidence of a run that did not pass what its services wrote in their logs.
+    pub service_logs: bool,
 }
 
 impl Default for RunOnceOptions<'_> {
@@ -126,6 +128,7 @@ impl Default for RunOnceOptions<'_> {
             fresh_environment: false,
             confirm_reused: false,
             reuse_between_schedules: false,
+            service_logs: false,
         }
     }
 }

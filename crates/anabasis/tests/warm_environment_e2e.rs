@@ -6,7 +6,9 @@
 //! run only when `ANABASIS_TEST_PG_ADMIN_URL` and `ANABASIS_TEST_REDIS_PORT` are set, like
 //! `live_pg_redis`; the CI `integration` job sets both.
 
-use std::net::{Ipv4Addr, TcpListener};
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -36,18 +38,6 @@ fn copy_dir(from: &Path, to: &Path) {
             copy_dir(&entry.path(), &target);
         } else {
             std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
-/// A free port block per fixture: tests run in parallel, so each takes its own range.
-fn free_base_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(31000);
-    loop {
-        let candidate = NEXT.fetch_add(50, Ordering::SeqCst);
-        assert!(candidate < 60000, "no free port block");
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, candidate)).is_ok() {
-            return candidate;
         }
     }
 }
@@ -86,7 +76,7 @@ impl Fixture {
         let specs = root.join("specs");
         std::fs::create_dir_all(&specs).unwrap();
 
-        let port = free_base_port();
+        let port = ports::free_ports(50);
         let mut yaml = std::fs::read_to_string(root.join("anabasis.yaml"))
             .unwrap()
             .replace("18110", &port.to_string())

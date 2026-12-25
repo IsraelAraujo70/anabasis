@@ -109,6 +109,9 @@ pub struct ScenarioRun {
     pub evidence: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<String>,
+    /// What its services wrote, when it did not pass.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
     pub duration_ms: u64,
 }
 
@@ -420,6 +423,7 @@ impl ScenarioRun {
             warnings: Vec::new(),
             evidence: None,
             replay: None,
+            logs: Vec::new(),
             duration_ms: 0,
         }
     }
@@ -452,6 +456,12 @@ impl ScenarioRun {
         };
         self.warnings.extend(result.warning.clone());
         self.replay = result.replay.as_deref().map(|p| relative(p, out));
+        if result.outcome != Outcome::Pass {
+            let logs = (plan.services())
+                .map(|name| result.evidence_dir.join(format!("service-{name}.log")))
+                .filter(|log| log.metadata().is_ok_and(|m| m.len() > 0));
+            self.logs = logs.map(|log| relative(&log, out)).collect();
+        }
         if !result.steps_file.is_file() {
             return Ok(());
         }
@@ -751,6 +761,9 @@ impl ScenarioRun {
         }
         for w in &self.warnings {
             let _ = writeln!(out, "    warning: {w}");
+        }
+        for log in &self.logs {
+            let _ = writeln!(out, "    log:    {log}");
         }
         if let (Some(replay), true) = (&self.replay, self.status != Status::Passed) {
             let _ = writeln!(out, "    replay: {replay}");

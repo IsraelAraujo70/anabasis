@@ -1,5 +1,8 @@
 //! End-to-end tests of `anabasis run` on flow files: the real binary against real services.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -91,11 +94,6 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 struct Ran {
     exit: i32,
     json: Value,
@@ -138,7 +136,7 @@ fn wallet(buggy: bool, change: impl Fn(String) -> String) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let flows = dir.path().join("anabasis/flows");
     std::fs::create_dir_all(&flows).unwrap();
-    let port = free_port();
+    let port = ports::free_port();
     let race = if buggy { " --buggy-race" } else { "" };
     let config = format!(
         "version: 2
@@ -160,7 +158,7 @@ services:
 
 fn shop(mode: &str, change: impl Fn(String) -> String) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
+    let port = ports::free_port();
     let config = format!(
         "version: 2
 services:
@@ -551,7 +549,7 @@ on('POST /receipts', reply(204))
 
 fn till(mode: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let (port, bank) = (free_port(), free_port());
+    let (port, bank) = (ports::free_port(), ports::free_port());
     let config = format!(
         "version: 2
 services:
@@ -885,7 +883,7 @@ trigger(release, command('python3', 'job.py', '{id}', '{{services.desk.url}}'))
 fn a_flow_that_no_request_starts_has_a_trigger() {
     let desk = |clock: &str| {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = ports::free_port();
         let config = format!(
             "version: 2
 services:
@@ -997,4 +995,76 @@ never('charged twice'";
     );
     assert_eq!(ran.json["rules"][0]["status"], "not_tried");
     assert_eq!(ran.json["rules"][0]["seen"], true);
+}
+
+/// What a service says when it starts: its configuration, and a line of JSON.
+const TALKS: &str = r#"
+import os, sys
+print("db", os.environ.get("DB_URL"), "key", os.environ.get("BANK_SECRET"), flush=True)
+print('{"msg": "up", "password": "hunter22"}', flush=True)
+"#;
+
+#[test]
+fn a_scenario_that_fails_keeps_what_its_services_wrote() {
+    let talks = |dir: &TempDir, config: &str| {
+        std::fs::write(dir.path().join("shop.py"), format!("{TALKS}{SHOP}")).unwrap();
+        let path = dir.path().join("anabasis.yaml");
+        let old = std::fs::read_to_string(&path).unwrap();
+        let env =
+            "env: { DB_URL: \"postgres://u:pw-123456@127.0.0.1/x\", BANK_SECRET: \"sk-abcdef\", ";
+        std::fs::write(
+            path,
+            old.replace("env: { ", env)
+                .replace("    start: python3 shop.py\n", config),
+        )
+        .unwrap();
+    };
+    let start = "    start: python3 shop.py\n";
+    let to_file = "    start: python3 shop.py\n    log_file: logs/shop.log\n";
+    for config in [start, to_file] {
+        let dir = shop("broken", |f| f);
+        talks(&dir, config);
+        let ran = run(dir.path(), &["shop.ts", "--name", "*refused"]);
+        ran.says(
+            1,
+            &["log:    shop.the_second_one_is_refused/service-shop.log"],
+        );
+        let log = ran.json["scenarios"][0]["logs"][0].as_str().unwrap();
+        let text = std::fs::read_to_string(dir.path().join("out").join(log)).unwrap();
+        assert!(
+            text.contains("db postgres://u:<redacted>@127.0.0.1/x key <redacted>"),
+            "{text}"
+        );
+        assert!(text.contains("up") && !text.contains("hunter22"), "{text}");
+    }
+
+    // One that passes says nothing of them, and what is in its folder is redacted too.
+    let dir = shop("", |f| f);
+    talks(&dir, start);
+    let ran = run(dir.path(), &["shop.ts", "--name", "*refused"]);
+    ran.says(0, &[]);
+    assert_eq!(ran.json["scenarios"][0]["logs"], Value::Null);
+    let log = dir
+        .path()
+        .join("out/shop.the_second_one_is_refused/service-shop.log");
+    assert!(!std::fs::read_to_string(log).unwrap().contains("sk-abcdef"));
+
+    // The hook starts it and it dies: nobody else knows why it does not answer.
+    let dir = shop("", |f| f);
+    let path = dir.path().join("anabasis.yaml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let config = config
+        .replace("    start: python3 shop.py\n", "    log_file: shop.log\n")
+        .replace("interval_ms: 50", "interval_ms: 50, timeout_s: 1");
+    let up = format!("{config}lifecycle:\n  up: sh up.sh\n");
+    std::fs::write(&path, up).unwrap();
+    let hook = "python3 -c 'raise SystemExit(\"the port is taken\")' > shop.log 2>&1 &\n";
+    std::fs::write(dir.path().join("up.sh"), hook).unwrap();
+    let ran = run(dir.path(), &["shop.ts", "--name", "*refused"]);
+    ran.says(2, &["did not return status 200", "service-shop.log"]);
+    let log = ran.json["scenarios"][0]["logs"][0]
+        .as_str()
+        .expect(&ran.log);
+    let text = std::fs::read_to_string(dir.path().join("out").join(log)).unwrap();
+    assert_eq!(text, "the port is taken\n");
 }

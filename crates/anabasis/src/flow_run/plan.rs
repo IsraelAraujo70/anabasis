@@ -93,6 +93,11 @@ impl Plan {
         })
     }
 
+    /// Every service that has to be up.
+    pub fn services(&self) -> impl Iterator<Item = &str> {
+        self.requires.services.iter().map(String::as_str)
+    }
+
     pub fn blank(&self, i: usize) -> ScenarioRun {
         ScenarioRun::new(&self.file, &self.stem, i)
     }

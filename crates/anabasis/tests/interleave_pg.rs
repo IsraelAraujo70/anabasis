@@ -3,6 +3,9 @@
 //!
 //! Activated by `ANABASIS_TEST_PG_ADMIN_URL`, like `live_pg_redis.rs`.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 #[path = "support/pg_service.rs"]
 mod pg_service;
 
@@ -87,8 +90,7 @@ struct Project<'a> {
 impl<'a> Project<'a> {
     fn new(db: &'a Db, service_env: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port = ports::free_port();
         let project = Self { db, dir, port };
         project.configure(service_env);
         project
@@ -871,7 +873,6 @@ impl<'a> Level2<'a> {
             .status();
         assert!(git.unwrap().success());
         let admin: postgres::Config = db.admin.parse().unwrap();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let config = format!(
             "version: 2
 repo: repo
@@ -893,7 +894,7 @@ lifecycle:
   up: \"sh {dir}/up.sh\"
   down: \"if [ -f {dir}/pid ]; then kill $(cat {dir}/pid); rm {dir}/pid; fi\"
 {lifecycle}",
-            port = listener.local_addr().unwrap().port(),
+            port = ports::free_port(),
             pg_port = admin.get_ports()[0],
             name = db.name,
             admin = db.admin,

@@ -316,6 +316,7 @@ pub(crate) fn execute_side_run(
             fresh_environment: false,
             confirm_reused: false,
             reuse_between_schedules: false,
+            service_logs: false,
         },
     ) {
         Ok(res) => res,
