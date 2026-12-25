@@ -40,6 +40,7 @@ impl Data {
 #[derive(Default)]
 struct Reader {
     names: HashMap<String, Data>,
+    imported: BTreeSet<String>,
     answers: BTreeSet<String>,
     routes: BTreeSet<String>,
     stands_for: bool,
@@ -89,6 +90,7 @@ impl Reader {
                         let says = "the words of a provider are `standsFor`, `on` and `reply`";
                         return refuse(at(s.span()), says);
                     }
+                    self.imported.insert(s.local().name.to_string());
                 }
                 match i.source.value == "anabasis" {
                     true => Ok(()),
@@ -108,6 +110,9 @@ impl Reader {
                         return refuse(at(d.span), "write one name and its value");
                     };
                     let data = self.data(value)?;
+                    if self.imported.contains(name.name.as_str()) {
+                        return refuse(at(d.span), "this name is already used");
+                    }
                     if self.names.insert(name.name.to_string(), data).is_some() {
                         return refuse(at(d.span), "this name is already used");
                     }
@@ -122,9 +127,22 @@ impl Reader {
         }
     }
 
+    /// A call to a word that the file imports.
+    fn word<'b, 'a>(&self, e: &'b ts::Expression<'a>) -> Read<Option<Call<'b, 'a>>> {
+        let call = called(e);
+        if let Some((word, _)) = &call
+            && ["standsFor", "on", "reply"].contains(word)
+            && !self.imported.contains(*word)
+        {
+            let says = format!("import `{word}`: `import {{ {word} }} from 'anabasis'`");
+            return refuse(at(e.span()), says);
+        }
+        Ok(call)
+    }
+
     fn call(&mut self, e: &ts::Expression) -> Read<()> {
         let here = at(e.span());
-        match called(e) {
+        match self.word(e)? {
             Some(("standsFor", args)) => {
                 let [name] = args.as_slice() else {
                     return refuse(here, "write `standsFor('BANK_URL')`");
@@ -211,7 +229,7 @@ impl Reader {
                 Ok(Data::Other)
             }
             ts::Expression::ObjectExpression(o) => self.object(o),
-            _ => match called(e) {
+            _ => match self.word(e)? {
                 Some(("reply", args)) => {
                     let (Some(status), true) = (args.first(), args.len() <= 2) else {
                         return refuse(here, "write `reply(201, { ... })`");
@@ -268,8 +286,10 @@ impl Reader {
     }
 }
 
+type Call<'b, 'a> = (&'b str, Vec<&'b ts::Expression<'a>>);
+
 /// A call to a word, with its arguments.
-fn called<'a, 'b>(e: &'b ts::Expression<'a>) -> Option<(&'b str, Vec<&'b ts::Expression<'a>>)> {
+fn called<'b, 'a>(e: &'b ts::Expression<'a>) -> Option<Call<'b, 'a>> {
     let ts::Expression::CallExpression(c) = e else {
         return None;
     };

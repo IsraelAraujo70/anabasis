@@ -395,6 +395,11 @@ fn imports_are_checked() {
             "import { readFile } from 'node:fs'",
             "only imports from 'anabasis'",
         ),
+        (
+            "import { flow } from 'anabasis' with { a: 'b' }",
+            "nothing after its file",
+        ),
+        ("declare const w: number", "nothing is declared elsewhere"),
         ("const w = one('W', { n: 0 })", "import `one`"),
         ("const w = ", "not valid TypeScript"),
     ] {
@@ -998,7 +1003,7 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
             "await bank.answers('refused')",
             "`bank` answers 'paid', 'lost', never 'refused'",
         ),
-        ("await count.answers('1')", "never '1'"),
+        ("await count.answers('1')", "it has to answer words"),
         ("await bank.answers()", "write `await bank.answers('...')`"),
         ("await bank.waits()", "write `await bank.answers('...')`"),
         ("bank.called()", "a step is"),
@@ -1025,6 +1030,10 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
             "no flow begins here",
         ),
         ("answers(bank)", "is missing"),
+        (
+            "scenario('s', async () => { await run('row1'); await count.answers('1') })",
+            "it has to answer words",
+        ),
         ("answers(run, 'bank')", "not a provider of this file"),
         ("answers(count, 'count')", "it has to answer words"),
         ("answers(bank, '../bank')", "write only the name"),

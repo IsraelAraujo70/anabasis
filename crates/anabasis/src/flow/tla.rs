@@ -106,8 +106,8 @@ pub struct Scenarios {
 /// A step of a scenario.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
-    /// This action of the model.
-    Action(usize),
+    /// This action of the model, and the answer that the scenario asks for.
+    Action(usize, Option<String>),
     /// A call of this flow that is refused, or changes nothing.
     Nothing(usize, Option<String>),
     /// The scenario goes on, and nothing happens in the system.
@@ -792,6 +792,7 @@ impl Writer<'_> {
         out: &mut Scenarios,
     ) {
         let name = names.take(format!("Scenario_{}", i + 1));
+        let next_name = names.take(format!("{name}_next"));
         let speaks = |f: FunctionId| {
             (steps.iter()).any(|s| match s.kind {
                 SceneKind::Answers(p, _) | SceneKind::Called(p) => p == f,
@@ -878,7 +879,7 @@ impl Writer<'_> {
             };
             let (params, call) = invoked(action);
             let body = format!("{when}{call} /\\ UNCHANGED <<now, left, who>>");
-            step(action.name.clone(), &params, body, Told::Action(a));
+            step(action.name.clone(), &params, body, Told::Action(a, None));
         }
         for (n, kind) in numbered() {
             match kind {
@@ -916,7 +917,7 @@ impl Writer<'_> {
                                 waiting.name,
                                 given(run)
                             ),
-                            Told::Action(first),
+                            Told::Action(first, None),
                         );
                         step(
                             format!("nothing_{n}_{c}"),
@@ -983,9 +984,12 @@ impl Writer<'_> {
                             crash: false,
                             only: Some(word),
                         };
-                        let tree = match (pauses[from].tree.words(), action.branch) {
-                            (Some(all), Some(b)) => all[b].1,
-                            _ => &pauses[from].tree,
+                        let tree = match (&pauses[from].tree, action.branch) {
+                            // The choice is of the flow, after one answer. All its
+                            // branches are here, under that answer.
+                            (Tree::Answered(..), Some(b)) if b > 0 => continue,
+                            (tree @ Tree::Answered(..), _) | (tree, None) => tree,
+                            (tree, Some(b)) => tree.words().expect("it is a choice")[b].1,
                         };
                         let (params, _) = invoked(action);
                         let lines = self.step(tree, variables, &now).join("\n        ");
@@ -996,7 +1000,12 @@ impl Writer<'_> {
                             "TRUE",
                             on(n)
                         );
-                        step(format!("answer_{n}"), &params, body, Told::Action(a));
+                        step(
+                            format!("answer_{n}"),
+                            &params,
+                            body,
+                            Told::Action(a, Some(word.clone())),
+                        );
                     }
                 }
                 SceneKind::Until(_) | SceneKind::Expect { .. } => {
@@ -1008,9 +1017,9 @@ impl Writer<'_> {
         }
         let next = next.join("\n    \\/ ");
         out.tla.push_str(&format!(
-            "\n{name}_next ==\n    \\/ {next}\n\n{name} ==\n    \
+            "\n{next_name} ==\n    \\/ {next}\n\n{name} ==\n    \
              /\\ Init /\\ now = 1 /\\ left = {} /\\ who = Nobody /\\ {FOUND} = {finds}\n    \
-             /\\ [][{name}_next]_<<vars, now, left, who, {FOUND}>>\n",
+             /\\ [][{next_name}]_<<vars, now, left, who, {FOUND}>>\n",
             calls(1)
         ));
         let mut never = Vec::new();

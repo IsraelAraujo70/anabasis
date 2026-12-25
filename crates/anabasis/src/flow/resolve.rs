@@ -77,6 +77,8 @@ const MAX_ROWS: i64 = 100;
 /// function that calls another twice, which calls another twice, doubles each time.
 const MAX_SIZE: usize = 50_000;
 
+const NO_WORDS: &str = "it has to answer words that are known here: `return oneOf('paid', 'refused')`. A \
+                        `let` with a text may be any text: say `let answer: 'paid' | 'refused'`";
 const SCENE: &str = "a step is `await pay('t1')`, with a flow of this file, `await together(...)`, \
                      `await charge.answers('paid')`, `await charge.called()`, `await until(() => \
                      ...)` or `expect(...).toBe(...)`";
@@ -1322,6 +1324,9 @@ impl Resolver {
                 ("answers", [word]) => {
                     let text = self.text(Some(word), step, "the answer")?;
                     let words = self.words_of(f);
+                    if words.is_empty() {
+                        return refuse(on.at, NO_WORDS);
+                    }
                     if !words.contains(&text) {
                         let all = quoted(&words);
                         return refuse(word.at, format!("`{n}` answers {all}, never '{text}'"));
@@ -1401,10 +1406,7 @@ impl Resolver {
         }
         let mut words = self.words_of(f);
         if words.is_empty() {
-            return refuse(
-                args[0].at,
-                "it has to answer words: `return oneOf('paid', 'refused')`",
-            );
+            return refuse(args[0].at, NO_WORDS);
         }
         let has_modes = match args.get(2) {
             None => false,

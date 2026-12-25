@@ -734,6 +734,12 @@ on('GET /health', reply(200, { ok: true }))
             "",
             "import the words",
         ),
+        (Some(without("reply, ", "")), "", "import `reply`"),
+        (
+            Some(without("const headers", "const on")),
+            "",
+            "already used",
+        ),
         (
             Some(without("const headers", "const headers: Any")),
             "",
@@ -802,6 +808,31 @@ fn a_provider_answers_what_the_scenario_says_and_nothing_else() {
     assert_eq!(ask(either, "paid", "PAID").0, 0);
     assert_eq!(ask(either, "unknown", "REVIEW").0, 0);
 
+    // The flow chooses something right after the answer, which is another choice.
+    let then = "const answer = await charge()\n  const how = oneOf('a', 'b')\n  if (how === 'b') money.charges += 0\n";
+    let depends = shop("return money.charges === 0 ? 'paid' : 'unknown'")
+        .replace("const answer = await charge()\n", then);
+    let ask = |word: &str| {
+        scenario(
+            &depends,
+            &format!(
+                "await pay()\nawait charge.answers('{word}')\nexpect(order.status).toBe('REVIEW')"
+            ),
+        )
+    };
+    let (code, report) = ask("unknown");
+    assert_eq!(code, 1);
+    assert!(
+        !report["checks"][1]["flow"]["stops_at"].is_null(),
+        "{report}"
+    );
+    // The story says the answer that was asked for.
+    let (_, report) = ask("paid");
+    let steps = report["checks"][1]["flow"]["story"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(steps.last().unwrap()["answer"], "paid", "{report}");
+
     let swapped = SHOP.replace(", until }", ", until, mutant, swap }")
         + "mutant('m', 'charged twice', swap(charge, () => { money.charges += 2; return 'unknown' }))\n";
     let (code, report) = scenario(
@@ -861,8 +892,9 @@ scenario('nobody pays twice in a scenario with a name so long that no manifest w
   await pay('t1')
   expect(txs.filter((t) => t.status === 'PAID').length).toBe(2)
 })
+const next = flow('scenario_1_next', async () => { await POST('/y') })
 const nobody = flow('nobody', async () => { await POST('/x') })
-scenario('nobody', async () => { await nobody(); expect(txs.some((t) => t.status === 'PAID')).toBe(false) })
+scenario('nobody', async () => { await nobody(); await next(); expect(txs.some((t) => t.status === 'PAID')).toBe(false) })
 ";
     let dir = project(&[("pay.ts", text)]);
     let out = check(dir.path(), &["pay.ts"]);

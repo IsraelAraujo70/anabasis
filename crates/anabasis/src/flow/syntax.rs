@@ -79,6 +79,9 @@ fn import(i: &ts::ImportDeclaration, out: &mut Vec<Item>) -> Read<()> {
     if i.source.value != "anabasis" {
         return refuse(at(i.span), "a flow file only imports from 'anabasis'");
     }
+    if let Some(with) = &i.with_clause {
+        return refuse(at(with.span), "an import has nothing after its file");
+    }
     if i.specifiers.as_ref().is_none_or(|s| s.is_empty()) {
         return refuse(at(i.span), "import the words that the file uses");
     }
@@ -106,6 +109,9 @@ fn import(i: &ts::ImportDeclaration, out: &mut Vec<Item>) -> Read<()> {
 }
 
 fn constants(v: &ts::VariableDeclaration, out: &mut Vec<Item>) -> Read<()> {
+    if v.declare {
+        return refuse(at(v.span), "give it a value: nothing is declared elsewhere");
+    }
     if v.kind != ts::VariableDeclarationKind::Const {
         return refuse(
             at(v.span),

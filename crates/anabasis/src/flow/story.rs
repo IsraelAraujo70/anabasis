@@ -281,7 +281,7 @@ impl FlowFile {
             let told = (model.scenarios.as_ref()).and_then(|s| s.told.get(name));
             let f = match told {
                 Some(Told::Silent) => continue,
-                Some(Told::Action(f)) => *f,
+                Some(Told::Action(f, _)) => *f,
                 Some(Told::Nothing(flow, _)) => {
                     let of = |a: &super::tla::Action| a.flow == *flow;
                     model.actions.iter().position(of)?
@@ -343,7 +343,10 @@ impl FlowFile {
             let run = run.filter(|_| flow.at_once.is_none_or(|(n, _)| n > 1));
             steps.push(Moment {
                 run,
-                answer: action.answer.clone(),
+                answer: match told {
+                    Some(Told::Action(_, Some(word))) => Some(word.clone()),
+                    _ => action.answer.clone(),
+                },
                 died: action.crash,
                 nothing: matches!(told, Some(Told::Nothing(..))),
                 flow: flow.label.clone(),
