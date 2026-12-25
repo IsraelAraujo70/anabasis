@@ -244,13 +244,13 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
             run_text(file.modules(*c), cfg, limits)
         };
         if matches!(result.actual, Actual::Pass | Actual::Violates { .. }) {
-            extra.expects = file.expects(*c).map(&run);
+            extra.expects = file.expects(*c).map(run);
         }
         let wrong = extra.expects.as_ref().map(|e| &e.actual);
         match &result.actual {
             // What an `expect` finds says more than where the scenario stops.
             _ if matches!(wrong, Some(Actual::Violates { .. })) => {}
-            Actual::Violates { .. } => extra.control = file.control(*c).map(&run),
+            Actual::Violates { .. } => extra.control = file.control(*c).map(run),
             // The scenario does not end: the first step that it never gets past.
             Actual::Pass if check.expect != Expect::Pass => {
                 let stops = file.stops(*c);
