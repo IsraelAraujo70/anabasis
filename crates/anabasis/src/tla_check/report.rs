@@ -341,7 +341,8 @@ fn flow_view(
             match &growth {
                 Some(g) => g.say(),
                 None => "No field was seen growing, so there may be too many cases: use fewer \
-                         rows, or `times` in a flow"
+                         rows, or `times` in a flow. If they are all needed, `limits({ states, \
+                         memoryMb })` in the file goes further"
                     .into(),
             }
         ),

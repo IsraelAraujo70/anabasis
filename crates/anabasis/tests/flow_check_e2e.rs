@@ -200,6 +200,43 @@ fn a_counter_without_a_limit_stops_and_says_which_field_grows() {
 }
 
 #[test]
+fn a_file_says_how_far_to_search_it() {
+    let small = |limit: &str| {
+        format!(
+            "{}\nlimits({{ {limit} }})\n",
+            COUNTER.replace("import { ", "import { limits, ")
+        )
+    };
+    let budget = |dir: &TempDir, args: &[&str]| {
+        let out = check(dir.path(), args);
+        assert_eq!(code(&out), 2, "{}", stderr(&out));
+        let item = json(&out)["checks"][0].clone();
+        (
+            item["actual"]["budget"].clone(),
+            item["distinct_states"].as_u64(),
+        )
+    };
+    let dir = project(&[("counter.ts", &small("states: 3_000"))]);
+    let (by, file) = budget(&dir, &["counter.ts"]);
+    assert_eq!(by, "max_states");
+    // A flag lowers it, and does not raise it.
+    let (_, lower) = budget(&dir, &["counter.ts", "--max-states", "1000"]);
+    let (_, higher) = budget(&dir, &["counter.ts", "--max-states", "900000"]);
+    assert!(
+        lower < file && higher == file,
+        "{lower:?} {file:?} {higher:?}"
+    );
+    // The manifest goes before it.
+    let checks = "version: 1\ndefaults: { max_states: 6000 }\nchecks: [{ name: counter, spec: counter.ts }]\n";
+    std::fs::write(dir.path().join("checks.yaml"), checks).unwrap();
+    let (_, manifest) = budget(&dir, &["--manifest", "checks.yaml"]);
+    assert!(manifest > file, "{manifest:?} {file:?}");
+
+    let dir = project(&[("counter.ts", &small("memoryMb: 1"))]);
+    assert_eq!(budget(&dir, &["counter.ts"]).0, "max_memory");
+}
+
+#[test]
 fn a_file_that_cannot_be_read_says_its_line_and_exits_three() {
     let typo = COUNTER.replace("w.n += 1", "w.count += 1");
     let dir = project(&[("counter.ts", &typo), ("ok.ts", COUNTER)]);

@@ -358,6 +358,7 @@ impl Check {
                     Some(rule) => Expect::Violates(rule.to_string()),
                     None => Expect::Pass,
                 },
+                max_states: self.max_states.or(file.limits().states),
                 model: Model::Flow(file.clone(), c),
                 ..self.clone()
             })

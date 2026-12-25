@@ -252,7 +252,9 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
                 .timeout
                 .or(Some(Duration::from_secs(flow::TIMEOUT_S)));
             limits.max_states = limits.max_states.or(Some(flow::MAX_STATES));
-            limits.max_memory = limits.max_memory.or(Some(flow::MAX_MEMORY_MB << 20));
+            let memory_mb = tighter(file.limits().memory_mb, options.max_memory_mb);
+            let memory_mb = memory_mb.unwrap_or(flow::MAX_MEMORY_MB);
+            limits.max_memory = Some(memory_mb.saturating_mul(1 << 20));
             // A flow that ends is not a deadlock.
             limits.check_deadlock = false;
             run_text(file.modules(*c), file.cfg(*c), limits)

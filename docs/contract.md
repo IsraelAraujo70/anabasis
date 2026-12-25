@@ -1964,6 +1964,7 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `oneOf('a', 'b')` | Any of these words |
 | `maybe(what)` | It may happen or not. Alone, or with `&&`, `\|\|` and `!`, in an `if` or as a whole value |
 | `crashes(times, { duringProvider })` | The process may die while a flow waits, this many times in all. What was written stays, and the run is gone. While a provider is asked only with `duringProvider: true`, before or after it did its part |
+| `limits({ states, memoryMb })` | How far `check` searches this file (below) |
 | `quiet()`, `running(f)` | No run is in the middle and no message waits; some run waits inside `f` |
 | `topic(name, [rows])`, `asked.send([row])` | A topic of a queue, whose messages may be about a row. `send` goes with what is written beside it |
 | `consumer(topic, { retries, atOnce, onDeadLetter }, async (row) => ...)` | Reads a topic, one for each. A message is tried once and `retries` times more. An `await until(...)` in the first line is when it is taken |
@@ -2056,7 +2057,11 @@ would be the same, so the data are too loose to need it. The second
 searches the design again, within the time of the check and 2,000,000 states in all;
 what it could not answer gives no warning.
 
-**Limits.** Without others, 10,000,000 states, 300 seconds and 4096 MB for each check.
+**Limits.** Without others, 10,000,000 states, 300 seconds and 4096 MB for each check. A file that
+needs more says so: `limits({ states: 40_000_000, memoryMb: 16_000 })`, for each of its checks, also
+in `run`. Raise both: 10,000,000 states of a small flow already take over 3 GB. `max_states` of a
+manifest, in the entry or in `defaults`, goes before `states`, and `--max-states` and `--max-memory-mb` only lower
+what the file or the manifest says.
 A search that did not end is exit `2`, and its message names the field that grows
 and its lines, when a second small search finds a number that takes 20 steps or
 more to get where it is.

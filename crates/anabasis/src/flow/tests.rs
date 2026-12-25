@@ -1,6 +1,6 @@
 use super::*;
 
-const HEAD: &str = "import { command, sql, trigger, combined, consumer, defer, finding, lastTry, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, readFrom, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const HEAD: &str = "import { command, sql, trigger, combined, consumer, defer, finding, lastTry, limits, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, readFrom, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
 const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
 const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
 const more = (by: number) => w.n + by
@@ -885,6 +885,11 @@ fn providers_and_crashes_are_checked() {
             "a provider answers something",
         ),
         ("crashes()", "say how many times"),
+        ("limits()", "write `limits({ states:"),
+        ("limits({})", "write `limits({ states:"),
+        ("limits({ states: 0 })", "1 or more"),
+        ("limits({ seconds: 9 })", "no option `seconds`"),
+        ("limits({ states: 9 }); limits({ states: 9 })", "here twice"),
         ("crashes(0)", "from 1 up"),
         ("crashes(1, { always: true })", "no option `always`"),
         ("crashes(1, { duringProvider: 1 })", "`true` or `false`"),

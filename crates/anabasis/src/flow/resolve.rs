@@ -11,10 +11,10 @@ use super::ast::{
     TypeExpr, TypeKind, refuse,
 };
 use super::program::{
-    Code, ConstId, Consumer, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit,
-    LocalId, Mutant, MutantId, Never, Origin, Over, Places, Program, Reading, Request, Scenario,
-    Scene, SceneKind, Sent, StandIn, Start, Step, Swappable, Topic, TopicId, Trigger, Type, Uses,
-    Value, Version, Wait, WaitKind, Who, Words,
+    Code, ConstId, Consumer, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Limits,
+    Lit, LocalId, Mutant, MutantId, Never, Origin, Over, Places, Program, Reading, Request,
+    Scenario, Scene, SceneKind, Sent, StandIn, Start, Step, Swappable, Topic, TopicId, Trigger,
+    Type, Uses, Value, Version, Wait, WaitKind, Who, Words,
 };
 
 /// The word that says where something is in the service.
@@ -39,6 +39,7 @@ pub const WORDS: &[&str] = &[
     "oneOf",
     "maybe",
     "crashes",
+    "limits",
     "running",
     "quiet",
     "topic",
@@ -165,6 +166,7 @@ struct Resolver {
     topics: Vec<(At, Topic)>,
     nevers: Vec<Never>,
     crashes: Option<Crashes>,
+    limits: Option<Limits>,
     running: Vec<(FunctionId, At)>,
     /// Providers, whose functions have to answer without waiting.
     providers: Vec<FunctionId>,
@@ -1229,6 +1231,41 @@ impl Resolver {
         }
     }
 
+    /// `limits({ states: 40_000_000, memoryMb: 16_000 })`
+    fn limits(&mut self, call: &Expr) -> Read<()> {
+        const WRITE: &str = "write `limits({ states: 40_000_000, memoryMb: 16_000 })`";
+        let (_, args) = called(call).expect("a call");
+        if self.limits.is_some() {
+            return refuse(call.at, "`limits` is here twice");
+        }
+        let [
+            Expr {
+                kind: ExprKind::Object(props),
+                ..
+            },
+        ] = args
+        else {
+            return refuse(call.at, WRITE);
+        };
+        let mut limits = Limits::default();
+        for p in props {
+            let limit = match p.name.as_str() {
+                "states" => &mut limits.states,
+                "memoryMb" => &mut limits.memory_mb,
+                other => return refuse(p.at, format!("`limits` has no option `{other}`")),
+            };
+            match p.value.kind {
+                ExprKind::Number(n @ 1..) => *limit = Some(n.unsigned_abs()),
+                _ => return refuse(p.value.at, "this is a whole number, 1 or more"),
+            }
+        }
+        if props.is_empty() {
+            return refuse(call.at, WRITE);
+        }
+        self.limits = Some(limits);
+        Ok(())
+    }
+
     fn crashes(&mut self, call: &Expr) -> Read<()> {
         let (_, args) = called(call).expect("a call");
         if self.crashes.is_some() {
@@ -1318,6 +1355,7 @@ impl Resolver {
             match self.word_called(call) {
                 Some("never") => self.never(call)?,
                 Some("crashes") => self.crashes(call)?,
+                Some("limits") => self.limits(call)?,
                 Some("combined") => self.combined(call)?,
                 Some("answers") => self.stand_in(call)?,
                 Some("setup") => {
@@ -1406,6 +1444,7 @@ impl Resolver {
             .map(|f| self.functions.remove(&f).expect("every function was read"))
             .collect();
         Ok(Program {
+            limits: self.limits,
             entities: self.entities,
             constants: self.constants,
             functions,
