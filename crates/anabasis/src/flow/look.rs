@@ -180,6 +180,8 @@ pub enum Told {
     Held,
     /// Nothing yet, and nobody knows why.
     Nothing,
+    /// It was not a request: it was done, and nobody answers.
+    Done,
 }
 
 /// Something in the service that the file does not know how to read.
@@ -214,7 +216,7 @@ pub fn terms(text: &str) -> Vec<(i64, String)> {
 }
 
 /// `{id}` in SQL is a parameter, so what is in an id never changes the statement.
-fn bound(sql: &str, id: Option<&str>, ids: &mut Vec<String>) -> String {
+pub(super) fn bound(sql: &str, id: Option<&str>, ids: &mut Vec<String>) -> String {
     let Some(id) = id else { return sql.to_string() };
     let mut parts = sql.split("{id}");
     let mut out = parts.next().unwrap_or_default().to_string();
@@ -731,7 +733,7 @@ fn answered(
                 Told::Status(s) => *accepts == (*s < 400),
                 // It went on to ask the provider, so it was not refused.
                 Told::Held => *accepts,
-                Told::Nothing => true,
+                Told::Nothing | Told::Done => true,
             })
     };
     if design.iter().any(|way| is_as(&way)) {

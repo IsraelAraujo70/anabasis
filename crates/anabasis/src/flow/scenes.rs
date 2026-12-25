@@ -5,20 +5,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value as Json;
 
 use super::FlowFile;
-use super::look::{json_of, text_of};
-use super::program::SceneKind;
+use super::look::{bound, json_of, text_of};
+use super::program::{SceneKind, Trigger};
 use crate::spec::HttpMethod;
 use crate::stand_in::StandIn;
 
 /// A step of a scenario.
 pub(crate) enum Scenic {
-    /// The name of each flow that begins, and its request when one starts it.
-    Calls(Vec<(String, Option<Sends>)>),
+    /// Flows that begin.
+    Calls(Vec<Begins>),
     /// `called()`, or `answers(...)`, of what stands for a provider. `None` when nothing that
     /// `run` serves does.
     Provider(Option<String>, Option<String>),
     Until,
     Expect,
+}
+
+/// What makes a flow begin.
+pub(crate) enum Begins {
+    Request(Sends),
+    Sql {
+        query: String,
+        ids: Vec<String>,
+    },
+    Command {
+        all: Vec<String>,
+        id: Option<String>,
+    },
+    /// Time, in seconds.
+    Passes(i64),
+    /// Nothing that is known, and what to write.
+    Nothing(String),
+}
+
+/// `10 minutes`, in seconds.
+fn seconds(text: &str) -> Option<i64> {
+    let (n, unit) = text.trim().split_once(' ')?;
+    let one = match unit.trim().trim_end_matches('s') {
+        "second" => 1,
+        "minute" => 60,
+        "hour" => 3_600,
+        "day" => 86_400,
+        _ => return None,
+    };
+    n.parse::<i64>().ok().filter(|n| *n > 0)?.checked_mul(one)
 }
 
 pub(crate) struct Sends {
@@ -82,7 +112,7 @@ impl FlowFile {
                 let scene = match &s.kind {
                     SceneKind::Calls(all) => Scenic::Calls(
                         (all.iter())
-                            .map(|(f, id)| self.sends(*f, id.as_deref()))
+                            .map(|(f, id)| self.begins(*f, id.as_deref()))
                             .collect(),
                     ),
                     SceneKind::Called(p) => Scenic::Provider(self.stands_for(*p), None),
@@ -126,9 +156,35 @@ impl FlowFile {
         self.program.stand_ins.iter().filter_map(of).collect()
     }
 
-    fn sends(&self, flow: usize, id: Option<&str>) -> (String, Option<Sends>) {
+    fn begins(&self, flow: usize, id: Option<&str>) -> Begins {
         let flow = &self.program.flows[flow];
-        let request = flow.request.as_ref().map(|r| Sends {
+        let r = match &flow.trigger {
+            Some(Trigger::Request(r)) => r,
+            Some(Trigger::Sql(sql)) => {
+                let mut ids = Vec::new();
+                let query = bound(sql, id, &mut ids);
+                return Begins::Sql { query, ids };
+            }
+            Some(Trigger::Command(all)) => {
+                return Begins::Command {
+                    all: all.clone(),
+                    id: id.map(String::from),
+                };
+            }
+            None => {
+                let passes = flow.passes.as_deref();
+                if let Some(seconds) = passes.and_then(seconds) {
+                    return Begins::Passes(seconds);
+                }
+                let name = flow.name.as_deref().unwrap_or("it");
+                return Begins::Nothing(format!(
+                    "nothing tells how a test makes '{}' begin: write `trigger({name}, POST(...))`, \
+                     `trigger({name}, sql('...'))` or `trigger({name}, command('...'))`",
+                    flow.label
+                ));
+            }
+        };
+        Begins::Request(Sends {
             method: match r.method {
                 "PUT" => HttpMethod::Put,
                 "PATCH" => HttpMethod::Patch,
@@ -141,8 +197,7 @@ impl FlowFile {
             headers: (r.who.headers.iter())
                 .map(|(name, value)| (name.to_ascii_lowercase(), text_of(value, id)))
                 .collect(),
-        });
-        (flow.label.clone(), request)
+        })
     }
 
     /// The question of what the design answers to the calls of a scenario, when these are the

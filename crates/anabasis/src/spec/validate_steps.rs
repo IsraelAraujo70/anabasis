@@ -83,7 +83,7 @@ impl ReproductionSpec {
         let conditions: &[Condition] = match step {
             Step::Look(_) | Step::Provider(_) => &[],
             Step::Send(s) => {
-                for request in &s.requests {
+                for request in s.requests() {
                     self.validate_http_request(request).with_context(ctx)?;
                 }
                 &[]

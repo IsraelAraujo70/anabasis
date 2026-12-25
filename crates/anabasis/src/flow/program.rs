@@ -228,13 +228,27 @@ pub struct Flow {
     pub steps: Vec<Step>,
     pub consumer: Option<Consumer>,
     pub start: Start,
-    /// What a test sends to start it, when a request does.
-    pub request: Option<Request>,
+    /// The name of its constant.
+    pub name: Option<String>,
+    /// How a test makes it begin, when it is known.
+    pub trigger: Option<Trigger>,
+    /// What passes, for one that time starts: `10 minutes`.
+    pub passes: Option<String>,
     /// Where the file says what starts it.
     pub at: At,
 }
 
-/// A request to the service. The model does not use it.
+/// How a test makes a flow begin. The model does not use it.
+#[derive(Debug)]
+pub enum Trigger {
+    Request(Request),
+    /// One statement, where `{id}` is a parameter.
+    Sql(String),
+    /// A program and its arguments, without a shell.
+    Command(Vec<String>),
+}
+
+/// A request to the service.
 #[derive(Debug)]
 pub struct Request {
     pub method: &'static str,
@@ -523,6 +537,70 @@ impl Uses {
         match code {
             Code::Value(v) => self.value(v),
             Code::Steps(steps) => self.steps(steps),
+        }
+    }
+}
+
+impl Sent {
+    /// `{id}` in a text is the row.
+    fn with_row(self) -> Sent {
+        match self {
+            Sent::Fixed(Lit::Text(t)) if t == "{id}" => Sent::Row,
+            Sent::Fixed(Lit::Text(t)) if t.contains("{id}") => {
+                let mut all = Vec::new();
+                for (i, part) in t.split("{id}").enumerate() {
+                    if i > 0 {
+                        all.push(Sent::Row);
+                    }
+                    all.push(Sent::Fixed(Lit::Text(part.to_string())));
+                }
+                Sent::Text(all)
+            }
+            Sent::List(all) => Sent::List(all.into_iter().map(Sent::with_row).collect()),
+            Sent::Text(all) => Sent::Text(all.into_iter().map(Sent::with_row).collect()),
+            Sent::Object(all) => {
+                let all = all.into_iter().map(|(name, s)| (name, s.with_row()));
+                Sent::Object(all.collect())
+            }
+            other => other,
+        }
+    }
+
+    fn says_row(&self) -> bool {
+        match self {
+            Sent::Row => true,
+            Sent::Fixed(_) => false,
+            Sent::List(all) | Sent::Text(all) => all.iter().any(Sent::says_row),
+            Sent::Object(all) => all.iter().any(|(_, s)| s.says_row()),
+        }
+    }
+}
+
+impl Request {
+    pub fn with_row(self) -> Request {
+        let headers = self.who.headers.into_iter();
+        Request {
+            path: self.path.with_row(),
+            body: self.body.map(Sent::with_row),
+            who: Who {
+                headers: headers.map(|(name, s)| (name, s.with_row())).collect(),
+                ..self.who
+            },
+            ..self
+        }
+    }
+}
+
+impl Trigger {
+    pub fn says_id(&self) -> bool {
+        match self {
+            Trigger::Request(r) => {
+                let body = r.body.as_ref().is_some_and(Sent::says_row);
+                let headers = r.who.headers.iter().any(|(_, s)| s.says_row());
+                r.path.says_row() || body || headers
+            }
+            Trigger::Sql(sql) => sql.contains("{id}"),
+            Trigger::Command(all) => all.iter().any(|a| a.contains("{id}")),
         }
     }
 }

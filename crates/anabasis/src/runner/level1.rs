@@ -531,8 +531,8 @@ pub(crate) fn infer_required_services(
                 }
             }
             Step::Send(s) => {
-                set.extend(s.requests.iter().filter_map(|r| r.service.clone()));
-                for p in s.requests.iter().filter_map(|r| r.persona.as_ref()) {
+                set.extend(s.requests().filter_map(|r| r.service.clone()));
+                for p in s.requests().filter_map(|r| r.persona.as_ref()) {
                     collect_persona(p, config, set);
                 }
             }

@@ -701,7 +701,7 @@ pub(crate) fn step_forges_origin_ip(step: &Step) -> bool {
     match step {
         Step::Http(h) => has_ip(&h.headers),
         Step::HttpConcurrent(s) => s.requests.iter().any(|r| has_ip(&r.headers)),
-        Step::Send(s) => s.requests.iter().any(|r| has_ip(&r.headers)),
+        Step::Send(s) => s.requests().any(|r| has_ip(&r.headers)),
         Step::WaitUntil(w) => step_forges_origin_ip(&w.step),
         _ => false,
     }
@@ -722,7 +722,7 @@ fn collect_step_services(step: &Step, out: &mut Vec<String>) {
             }
         }
         Step::Send(s) => {
-            out.extend(s.requests.iter().filter_map(|r| r.service.clone()));
+            out.extend(s.requests().filter_map(|r| r.service.clone()));
         }
         Step::Log(l) => out.push(l.service.clone()),
         Step::Chaos(c) => {
@@ -800,7 +800,7 @@ fn validate_step_against_config(
 
     match step {
         Step::Http(h) => check_req(&h.as_request(), &h.name),
-        Step::Send(s) => s.requests.iter().try_for_each(|r| check_req(r, &s.name)),
+        Step::Send(s) => s.requests().try_for_each(|r| check_req(r, &s.name)),
         Step::HttpConcurrent(s) => {
             for r in &s.requests {
                 check_req(r, &s.name)?;

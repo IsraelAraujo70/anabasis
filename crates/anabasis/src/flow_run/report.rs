@@ -153,10 +153,26 @@ pub struct Asked {
     pub reply: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What made a flow begin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Call {
-    pub method: String,
-    pub path: String,
+    /// `http`, `sql`, `command` or `clock`.
+    #[serde(default)]
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    /// The texts of `$1`, `$2`...
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// How much time passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -252,13 +268,53 @@ fn relative(path: &Path, out: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+impl Call {
+    fn shown(&self) -> String {
+        match self.by.as_str() {
+            "sql" => {
+                let with = match self.with.is_empty() {
+                    true => String::new(),
+                    false => format!(" with {:?}", self.with),
+                };
+                format!("SQL {}{with}", self.sql.as_deref().unwrap_or("?"))
+            }
+            "command" => format!("$ {}", self.command.join(" ")),
+            "clock" => format!("the clock goes on {} s", self.seconds.unwrap_or(0)),
+            _ => {
+                let body = match &self.body {
+                    Value::Null => String::new(),
+                    body => format!(" {}", short(body)),
+                };
+                let who = (self.persona.as_ref()).map_or(String::new(), |p| format!(" as {p}"));
+                let of = |t: &Option<String>| t.clone().unwrap_or("?".into());
+                format!("{} {}{who}{body}", of(&self.method), of(&self.path))
+            }
+        }
+    }
+}
+
 fn calls_of(line: &Value) -> Vec<Call> {
+    if line["type"] == "clock" {
+        return vec![Call {
+            by: "clock".into(),
+            seconds: line["sent"]["action"]["advance"]["seconds"].as_i64(),
+            status: line["received"]["status"].as_u64().map(|s| s as u16),
+            response: line["received"]["body"].clone(),
+            ..Call::default()
+        }];
+    }
     let one = |sent: &Value, received: &Value| {
         let call: Option<Call> = serde_json::from_value(sent.clone()).ok();
         call.map(|call| Call {
+            by: match (&call.sql, call.command.is_empty()) {
+                (Some(_), _) => "sql".into(),
+                (None, false) => "command".into(),
+                (None, true) => "http".into(),
+            },
             status: received["status"].as_u64().map(|s| s as u16),
             response: match &received["body"] {
-                Value::Null => received["error"].clone(),
+                Value::Null if received["done"].is_null() => received["error"].clone(),
+                Value::Null => received["done"].clone(),
                 body => body.clone(),
             },
             ..call
@@ -428,10 +484,11 @@ impl ScenarioRun {
             };
             call.status = r["status"].as_u64().map(|s| s as u16);
             call.response = match &r["body"] {
+                Value::Null if !r["done"].is_null() => r["done"].clone(),
                 Value::Null => r["error"].clone(),
                 body => body.clone(),
             };
-            if call.status.is_none_or(|s| s >= 500) {
+            if r["done"].is_null() && call.status.is_none_or(|s| s >= 500) {
                 let status = call.status.map_or("nothing".into(), |s| s.to_string());
                 self.warnings.push(format!(
                     "line {line}: the service answered {status} once the provider had answered"
@@ -586,19 +643,13 @@ impl ScenarioRun {
                     );
                 }
                 for c in &step.calls {
-                    let body = match &c.body {
-                        Value::Null => String::new(),
-                        body => format!(" {}", short(body)),
+                    let status = match (c.status, c.by.as_str()) {
+                        (Some(s), _) => s.to_string(),
+                        (None, "http") => "no answer".into(),
+                        (None, _) => String::new(),
                     };
-                    let who = (c.persona.as_ref()).map_or(String::new(), |p| format!(" as {p}"));
-                    let status = c.status.map_or("no answer".into(), |s| s.to_string());
-                    let _ = writeln!(
-                        out,
-                        "      line {line}  {} {}{who}{body} → {status} {}",
-                        c.method,
-                        c.path,
-                        short(&c.response)
-                    );
+                    let (what, response) = (c.shown(), short(&c.response));
+                    let _ = writeln!(out, "      line {line}  {what} → {status} {response}");
                 }
             }
         } else {

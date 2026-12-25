@@ -1070,12 +1070,14 @@ fn step_summary_cell(line: &Value) -> String {
             md_inline_code(&format!("clock ({kind}): {act}"), 60)
         }
         "send" => match sent.as_array().map(Vec::as_slice) {
+            Some([one]) if one["sql"].is_string() => "sql".to_string(),
+            Some([one]) if one["command"].is_array() => "command".to_string(),
             Some([one]) => {
                 let method = one["method"].as_str().unwrap_or("?");
                 let path = one["path"].as_str().unwrap_or("?");
                 md_inline_code(&format!("{method} {path}"), 90)
             }
-            all => format!("{} concurrent requests", all.map_or(0, <[Value]>::len)),
+            all => format!("{} at the same moment", all.map_or(0, <[Value]>::len)),
         },
         "provider" => {
             let name = sent["provider"].as_str().unwrap_or("?");
