@@ -98,7 +98,7 @@ for (const { platform, name, file } of verified) {
 
 const main = path.join(stage, 'anabasis');
 fs.mkdirSync(path.join(main, 'bin'), { recursive: true });
-for (const f of ['package.json', 'platforms.json', 'README.md', 'bin/anabasis.js']) {
+for (const f of ['package.json', 'platforms.json', 'README.md', 'anabasis.d.ts', 'bin/anabasis.js']) {
   fs.copyFileSync(path.join(npmDir, f), path.join(main, f));
 }
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(main, 'LICENSE'));

@@ -24,6 +24,7 @@ const STACK_HEADROOM_BYTES: usize = 16 * 1024 * 1024;
 pub enum BudgetKind {
     Timeout,
     MaxStates,
+    MaxMemory,
 }
 
 impl BudgetKind {
@@ -31,6 +32,7 @@ impl BudgetKind {
         match self {
             BudgetKind::Timeout => "timeout",
             BudgetKind::MaxStates => "max_states",
+            BudgetKind::MaxMemory => "max_memory",
         }
     }
 }
@@ -98,7 +100,7 @@ pub struct RunResult {
 }
 
 impl RunResult {
-    fn of(actual: Actual) -> RunResult {
+    pub(super) fn of(actual: Actual) -> RunResult {
         RunResult {
             actual,
             distinct: 0,
@@ -114,6 +116,8 @@ pub struct Limits {
     pub timeout: Option<Duration>,
     /// The search may reach this many distinct states and no more.
     pub max_states: Option<u64>,
+    /// The memory of the process may grow by this many bytes while it runs.
+    pub max_memory: Option<u64>,
     pub check_deadlock: bool,
     /// Threads the search may use (`0` counts as 1). They change how long a
     /// check takes, never what it finds: the checker expands states in the same
@@ -121,20 +125,63 @@ pub struct Limits {
     pub workers: usize,
 }
 
+/// Texts by file name. The folder does not count: the checker makes the path of
+/// a module absolute before it reads it, and not that of a configuration.
+type Files = Vec<(String, String)>;
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// The checker's host: the real file system, output kept in memory, and the
 /// limits asked for through `cancelled` (the checker polls it while it runs, and
 /// passes the answer on to its workers).
 struct CheckHost {
     inner: NativeHost,
+    /// Files that are not read from the disk.
+    files: Files,
     out: Rc<RefCell<String>>,
     deadline: Option<Instant>,
     max_states: Option<u64>,
+    memory: Option<MemoryLimit>,
     tripped: Rc<Cell<Option<BudgetKind>>>,
+}
+
+/// A limit on what the process holds. Asking the system costs more than the
+/// other limits, so it is asked now and then.
+struct MemoryLimit {
+    bytes: u64,
+    next: Cell<Instant>,
+}
+
+const MEMORY_EVERY: Duration = Duration::from_millis(20);
+
+impl MemoryLimit {
+    /// Memory that an earlier check gave back may still be held by the process,
+    /// so only what is taken from now on counts.
+    fn new(more: u64) -> Option<MemoryLimit> {
+        Some(MemoryLimit {
+            bytes: everystate::memlimit::used()?.saturating_add(more),
+            next: Cell::new(Instant::now()),
+        })
+    }
+
+    fn passed(&self) -> bool {
+        let now = Instant::now();
+        if now < self.next.get() {
+            return false;
+        }
+        self.next.set(now + MEMORY_EVERY);
+        everystate::memlimit::used().is_some_and(|used| used > self.bytes)
+    }
 }
 
 impl Host for CheckHost {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.inner.read_file(path)
+        match self.files.iter().find(|(name, _)| name == file_name(path)) {
+            Some((_, text)) => Ok(text.clone().into_bytes()),
+            None => self.inner.read_file(path),
+        }
     }
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
         self.inner.write_file(path, data)
@@ -143,7 +190,7 @@ impl Host for CheckHost {
         self.inner.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
-        self.inner.exists(path)
+        self.files.iter().any(|(name, _)| name == file_name(path)) || self.inner.exists(path)
     }
     fn env(&self) -> Vec<(String, String)> {
         self.inner.env()
@@ -172,6 +219,10 @@ impl Host for CheckHost {
             self.tripped.set(Some(BudgetKind::Timeout));
             return true;
         }
+        if self.memory.as_ref().is_some_and(MemoryLimit::passed) {
+            self.tripped.set(Some(BudgetKind::MaxMemory));
+            return true;
+        }
         if let Some(max) = self.max_states {
             let distinct = everystate::eval::ev().stats.distinct.get();
             if u64::try_from(distinct).is_ok_and(|d| d > max) {
@@ -185,7 +236,7 @@ impl Host for CheckHost {
         self.max_states
     }
     fn has_cancel(&self) -> bool {
-        self.deadline.is_some() || self.max_states.is_some()
+        self.deadline.is_some() || self.max_states.is_some() || self.memory.is_some()
     }
 }
 
@@ -200,12 +251,23 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
             )));
         }
     }
+    run(spec, cfg, Vec::new(), limits)
+}
+
+/// Checks a model given as text. The paths are only its names.
+pub fn run_text(spec: (&Path, &str), cfg: (&Path, &str), limits: Limits) -> RunResult {
+    let file =
+        |(path, text): (&Path, &str)| (file_name(&path.to_string_lossy()).to_string(), text.into());
+    run(spec.0, cfg.0, vec![file(spec), file(cfg)], limits)
+}
+
+fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
     let spec = spec.to_string_lossy().into_owned();
     let cfg = cfg.to_string_lossy().into_owned();
     let handle = std::thread::Builder::new()
         .name("anabasis-check".into())
         .stack_size(CHECK_THREAD_STACK_BYTES)
-        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, limits)));
+        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, files, limits)));
     let handle = match handle {
         Ok(h) => h,
         Err(e) => {
@@ -227,16 +289,18 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
     }
 }
 
-fn run_in_arena(spec: &str, cfg: &str, limits: Limits) -> RunResult {
+fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResult {
     // Without a limit, runaway recursion in a spec overflows the thread and aborts the whole process.
     everystate::eval::set_stack_limit(CHECK_THREAD_STACK_BYTES - STACK_HEADROOM_BYTES);
     let out = Rc::new(RefCell::new(String::new()));
     let tripped = Rc::new(Cell::new(None));
     let host: HostRef = Rc::new(CheckHost {
         inner: NativeHost,
+        files,
         out: out.clone(),
         deadline: limits.timeout.and_then(|t| Instant::now().checked_add(t)),
         max_states: limits.max_states,
+        memory: limits.max_memory.and_then(MemoryLimit::new),
         tripped: tripped.clone(),
     });
     let mut argv = vec!["-json".to_string(), "-config".to_string(), cfg.to_string()];

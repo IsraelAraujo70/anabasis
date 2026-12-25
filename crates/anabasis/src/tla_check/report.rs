@@ -5,15 +5,17 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::CheckOptions;
 use super::manifest::{Check, Expect, Shard};
 use super::runner::{Actual, RunResult, TraceStep};
+use super::{CheckOptions, Model};
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_OK};
+use crate::flow::{Growth, Story};
 use crate::redact;
 
 /// Hard character ceiling for `check.md` (below GitHub's 65,536-char comment limit).
@@ -72,6 +74,36 @@ pub struct CheckItem {
     /// for a single model); an expected violation reports only `trace_len`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<Vec<TraceStep>>,
+    /// The check in the words of its flow file, when it comes from one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<FlowView>,
+}
+
+/// What a check of a flow file says, with the lines of that file.
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowView {
+    pub file: String,
+    /// The mutant that is on; absent for the design.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mutant: Option<Sentence>,
+    /// The `never` that the mutant must break.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breaks: Option<String>,
+    /// How a `never` happens, for an unexpected result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub story: Option<Story>,
+    /// The field that grows, when the search did not end and one was found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub growth: Option<Growth>,
+    /// The `never` that no mutant breaks: nothing shows that they can catch something.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub untested: Vec<Sentence>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Sentence {
+    pub text: String,
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,14 +207,77 @@ pub fn judge(expect: &Expect, actual: &Actual, states: u64) -> (ItemStatus, Stri
     }
 }
 
+/// The result of a check of a flow file, in the words of the file.
+fn flow_view(
+    check: &Check,
+    result: &RunResult,
+    growth: Option<Growth>,
+    status: ItemStatus,
+) -> Option<(FlowView, String)> {
+    let Model::Flow(file, c) = &check.model else {
+        return None;
+    };
+    let about = file.about(*c);
+    let sentence = |(text, line)| Sentence { text, line };
+    let story = match &result.actual {
+        Actual::Violates { name, .. } if status != ItemStatus::Ok => {
+            file.story(&result.trace, name)
+        }
+        _ => None,
+    };
+    let message = match (&result.actual, &about.breaks) {
+        (Actual::Pass, None) => match about.rules {
+            1 => "the `never` does not happen".to_string(),
+            n => format!("none of the {n} `never` happens"),
+        },
+        (Actual::Pass, Some(b)) => format!("this mutant no longer breaks '{b}'"),
+        (Actual::Violates { .. }, Some(b)) if status == ItemStatus::Ok => {
+            format!("breaks '{b}', as it must")
+        }
+        (Actual::Violates { name, .. }, _) => match &story {
+            Some(s) => format!("never('{}') happens", s.never),
+            None => format!("violates {name}"),
+        },
+        (Actual::Budget(kind), _) => format!(
+            "the search did not end (stopped by the {} limit at {} states). {}",
+            kind.label(),
+            result.distinct,
+            match &growth {
+                Some(g) => g.say(),
+                None => "No field was seen growing, so there may be too many cases: use fewer \
+                         rows, or `times` in a flow"
+                    .into(),
+            }
+        ),
+        (Actual::Error(e) | Actual::Invalid(e), _) => format!("the checker failed: {e}"),
+    };
+    let view = FlowView {
+        untested: match about.mutant {
+            None => file.untested_rules().into_iter().map(sentence).collect(),
+            Some(_) => Vec::new(),
+        },
+        file: about.file,
+        mutant: about.mutant.map(sentence),
+        breaks: about.breaks,
+        story,
+        growth,
+    };
+    Some((view, message))
+}
+
 pub fn item_of(
     check: &Check,
     result: RunResult,
+    growth: Option<Growth>,
     workers: usize,
     elapsed: Duration,
     full_trace: bool,
 ) -> CheckItem {
-    let (status, message) = judge(&check.expect, &result.actual, result.distinct);
+    let (status, mut message) = judge(&check.expect, &result.actual, result.distinct);
+    let mut flow = None;
+    if let Some((view, said)) = flow_view(check, &result, growth, status) {
+        (flow, message) = (Some(view), said);
+    }
     let keep_trace = !result.trace.is_empty() && (full_trace || status == ItemStatus::Unexpected);
     let trace_len = result.trace.len();
     CheckItem {
@@ -201,6 +296,7 @@ pub fn item_of(
         workers,
         trace_len,
         trace: keep_trace.then_some(result.trace),
+        flow,
     }
 }
 
@@ -226,6 +322,7 @@ pub fn not_run(check: &Check) -> CheckItem {
         workers: 0,
         trace_len: 0,
         trace: None,
+        flow: None,
     }
 }
 
@@ -292,6 +389,24 @@ fn format_duration_ms(ms: u64) -> String {
 fn md_cell(text: &str) -> String {
     let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     redact::text(&single_line, &[]).replace('|', "\\|")
+}
+
+/// What was expected, as a cell of a table.
+fn expected(item: &CheckItem) -> String {
+    match &item.flow {
+        None => format!("`{}`", md_cell(&item.expect.label())),
+        Some(FlowView {
+            mutant: Some(m),
+            breaks: Some(b),
+            ..
+        }) => format!("the mutant '{}' breaks '{}'", md_cell(&m.text), md_cell(b)),
+        Some(_) => "no `never` happens".into(),
+    }
+}
+
+fn push_text(md: &mut String, text: &str) {
+    let text = redact::text(text, &[]).replace("```", "'''");
+    let _ = writeln!(md, "```text\n{}\n```\n", text.trim_end());
 }
 
 fn push_trace(md: &mut String, trace: &[TraceStep]) {
@@ -362,15 +477,24 @@ impl CheckOutput {
                     status_word(item.status),
                     md_cell(&item.name)
                 );
-                let _ = writeln!(md, "- Expected: `{}`", md_cell(&item.expect.label()));
+                // A flow file that cannot be read: the message is its line and what to write.
+                if item.status == ItemStatus::Invalid && item.message.contains('\n') {
+                    push_text(&mut md, &item.message);
+                    continue;
+                }
+                let _ = writeln!(md, "- Expected: {}", expected(item));
                 let _ = writeln!(md, "- Result: {}", md_cell(&item.message));
-                let _ = writeln!(
-                    md,
-                    "- Spec: `{}`, config: `{}`\n",
-                    md_cell(&item.spec),
-                    md_cell(&item.cfg)
-                );
-                if let Some(trace) = &item.trace {
+                let (spec, cfg) = (md_cell(&item.spec), md_cell(&item.cfg));
+                let _ = match &item.flow {
+                    // Nothing above needs it: it is there for who wants to see it.
+                    Some(_) => writeln!(md, "- File: `{spec}` (generated model: `{cfg}`)\n"),
+                    None => writeln!(md, "- Spec: `{spec}`, config: `{cfg}`\n"),
+                };
+                if let Some(flow) = &item.flow {
+                    if let Some(story) = &flow.story {
+                        push_text(&mut md, &story.render());
+                    }
+                } else if let Some(trace) = &item.trace {
                     md.push_str("Counterexample:\n\n");
                     push_trace(&mut md, trace);
                 }
@@ -387,13 +511,24 @@ impl CheckOutput {
             for item in met {
                 let _ = writeln!(
                     md,
-                    "| `{}` | `{}` | {} | {} |",
+                    "| `{}` | {} | {} | {} |",
                     md_cell(&item.name),
-                    md_cell(&item.expect.label()),
+                    expected(item),
                     item.distinct_states,
                     format_duration_ms(item.duration_ms)
                 );
             }
+            md.push('\n');
+        }
+        let untested: Vec<String> = (self.checks.iter())
+            .filter_map(|c| c.flow.as_ref())
+            .flat_map(|f| f.untested.iter().map(|s| (&f.file, s)))
+            .map(|(file, s)| format!("- {}:{} '{}'\n", md_cell(file), s.line, md_cell(&s.text)))
+            .collect();
+        if !untested.is_empty() {
+            md.push_str("## No mutant breaks these\n\n");
+            md.push_str("Nothing shows that these `never` can catch something:\n\n");
+            md.push_str(&untested.concat());
             md.push('\n');
         }
         truncate_markdown(md)
@@ -431,14 +566,17 @@ pub fn write_outputs(dir: &Path, output: &CheckOutput) -> Result<()> {
     write_atomic(&dir.join("check.md"), &output.render_markdown())
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
         bail!("refusing to write through the symlink '{}'", path.display());
     }
+    // Two runs may write the same file, and each has to rename its own.
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    tmp_name.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
     let mut file = File::create(&tmp)
         .with_context(|| format!("failed to create temp file '{}'", tmp.display()))?;

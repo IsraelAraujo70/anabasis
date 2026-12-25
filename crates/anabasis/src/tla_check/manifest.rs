@@ -3,10 +3,14 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use super::Model;
+use crate::flow;
 
 /// What a check must find for the manifest entry to count as met.
 /// Written `expect: pass` or `expect: { violates: <Invariant> }`.
@@ -70,13 +74,14 @@ pub struct Defaults {
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub name: String,
-    /// The `.tla` file, relative to the manifest.
+    /// The `.tla` file, or a flow file (`.ts`), relative to the manifest.
     pub spec: PathBuf,
     /// The `.cfg` file, relative to the manifest (default: `<spec>.cfg` next to the spec).
     pub cfg: Option<PathBuf>,
     #[serde(default)]
     pub tags: Vec<String>,
-    pub expect: Expect,
+    /// Required for a `.tla`. A flow file says itself what must happen.
+    pub expect: Option<Expect>,
     pub timeout_s: Option<u64>,
     pub max_states: Option<u64>,
     pub deadlock: Option<bool>,
@@ -109,6 +114,8 @@ pub struct Check {
     pub max_states: Option<u64>,
     pub deadlock: bool,
     pub workers: Option<usize>,
+    /// Where the model comes from.
+    pub model: Model,
 }
 
 /// Which checks of the manifest to run.
@@ -231,7 +238,7 @@ impl Manifest {
             if !seen.insert(entry.name.clone()) {
                 bail!("duplicate check name '{}'", entry.name);
             }
-            if let Expect::Violates(inv) = &entry.expect
+            if let Some(Expect::Violates(inv)) = &entry.expect
                 && !valid_ident(inv)
             {
                 bail!(
@@ -244,17 +251,6 @@ impl Manifest {
                     bail!("check '{}': invalid tag '{tag}'", entry.name);
                 }
             }
-            if entry.spec.extension().and_then(|e| e.to_str()) != Some("tla") {
-                bail!(
-                    "check '{}': spec '{}' is not a .tla file",
-                    entry.name,
-                    entry.spec.display()
-                );
-            }
-            let cfg = entry
-                .cfg
-                .clone()
-                .unwrap_or_else(|| entry.spec.with_extension("cfg"));
             let timeout_s = entry.timeout_s.or(self.defaults.timeout_s);
             if timeout_s == Some(0) {
                 bail!("check '{}': timeout_s must be at least 1", entry.name);
@@ -267,22 +263,100 @@ impl Manifest {
             if workers == Some(0) {
                 bail!("check '{}': workers must be at least 1", entry.name);
             }
-            out.push(Check {
+            let check = Check {
                 name: entry.name.clone(),
                 spec_label: entry.spec.to_string_lossy().into_owned(),
-                cfg_label: cfg.to_string_lossy().into_owned(),
+                cfg_label: String::new(),
                 dir: relative_dir(&entry.spec),
                 spec: base.join(&entry.spec),
-                cfg: base.join(cfg),
+                cfg: PathBuf::new(),
                 tags: entry.tags.clone(),
-                expect: entry.expect.clone(),
+                expect: Expect::Pass,
                 timeout: timeout_s.map(Duration::from_secs),
                 max_states,
-                deadlock: entry.deadlock.or(self.defaults.deadlock).unwrap_or(false),
+                deadlock: false,
                 workers,
+                model: Model::Files,
+            };
+            if flow::is_flow(&entry.spec) {
+                for (field, given) in [
+                    ("expect", entry.expect.is_some()),
+                    ("cfg", entry.cfg.is_some()),
+                    ("deadlock", entry.deadlock.is_some()),
+                ] {
+                    if given {
+                        bail!(
+                            "check '{}': `{field}` is not for a flow file, which says itself what \
+                             must happen",
+                            entry.name
+                        );
+                    }
+                }
+                for c in check.of_flow() {
+                    if c.name != entry.name && !seen.insert(c.name.clone()) {
+                        bail!("duplicate check name '{}'", c.name);
+                    }
+                    out.push(c);
+                }
+                continue;
+            }
+            if entry.spec.extension().and_then(|e| e.to_str()) != Some("tla") {
+                bail!(
+                    "check '{}': spec '{}' is not a .tla file nor a flow file (.ts)",
+                    entry.name,
+                    entry.spec.display()
+                );
+            }
+            let Some(expect) = entry.expect.clone() else {
+                bail!("check '{}': `expect` is missing", entry.name);
+            };
+            let cfg = entry
+                .cfg
+                .clone()
+                .unwrap_or_else(|| entry.spec.with_extension("cfg"));
+            out.push(Check {
+                cfg_label: cfg.to_string_lossy().into_owned(),
+                cfg: base.join(cfg),
+                expect,
+                deadlock: entry.deadlock.or(self.defaults.deadlock).unwrap_or(false),
+                ..check
             });
         }
         Ok(out)
+    }
+}
+
+impl Check {
+    /// The checks of the flow file in `spec`: the design, with this name, and
+    /// each mutant, with its own after it. A file that cannot be read is one
+    /// check, which says why.
+    pub(super) fn of_flow(self) -> Vec<Check> {
+        let read = flow::FlowFile::load(&self.spec, &self.spec_label)
+            .and_then(|file| file.write_model().map(|()| Arc::new(file)));
+        let file = match read {
+            Ok(file) => file,
+            Err(e) => {
+                let model = Model::Unreadable(format!("{e:#}"));
+                return vec![Check { model, ..self }];
+            }
+        };
+        (0..file.checks())
+            .map(|c| Check {
+                name: match file.check_name(c) {
+                    Some(mutant) => format!("{}.{mutant}", self.name),
+                    None => self.name.clone(),
+                },
+                cfg_label: file.cfg_path(c).to_string_lossy().into_owned(),
+                spec: file.tla_path(),
+                cfg: file.cfg_path(c),
+                expect: match file.must_break(c) {
+                    Some(rule) => Expect::Violates(rule.to_string()),
+                    None => Expect::Pass,
+                },
+                model: Model::Flow(file.clone(), c),
+                ..self.clone()
+            })
+            .collect()
     }
 }
 

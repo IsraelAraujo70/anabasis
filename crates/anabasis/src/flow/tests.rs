@@ -1,0 +1,707 @@
+use super::*;
+
+const HEAD: &str = "import { DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
+const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
+const more = (by: number) => w.n + by
+const up = async () => { w.n += 1 }
+function down() { w.n -= 1 }
+never('below zero', () => w.n < 0)
+";
+
+fn read(text: &str) -> std::result::Result<Model, String> {
+    let source = Text {
+        label: "x.ts".into(),
+        text: text.into(),
+    };
+    compile(&source, "X".into())
+        .map(|(_, model, _)| model)
+        .map_err(|r| source.say(&r))
+}
+
+fn top(body: &str) -> std::result::Result<Model, String> {
+    read(&format!("{HEAD}{body}\n"))
+}
+
+/// The body of a flow that is about a row; its first line is line 10.
+fn in_flow(body: &str) -> std::result::Result<Model, String> {
+    top(&format!(
+        "const run = flow('f', rows, {{ times: 1 }}, async (row) => {{\n  await POST('/a', {{ row }})\n  {body}\n}})"
+    ))
+}
+
+/// Refused at this line, with a message that has this text.
+fn refused(result: std::result::Result<Model, String>, line: usize, says: &str) {
+    let error = match result {
+        Ok(model) => panic!("accepted, wanted: {says}\n{}", model.tla),
+        Err(e) => e,
+    };
+    assert!(
+        error.starts_with(&format!("x.ts:{line}:")) && error.contains(says),
+        "wanted line {line}: {says}\ngot: {error}"
+    );
+}
+
+#[test]
+fn what_a_flow_may_say_is_accepted() {
+    for body in [
+        "if (w.n === 0) { w.n = 1 } else if (w.on) w.n = 2\n  else { w.n -= 1 }",
+        "let k = 1; k += w.n; w.n = k",
+        "let word: 'A' | 'B' = 'A'; if (w.on) word = 'B'; w.s = word",
+        "await up(); down(); w.n = more(2)",
+        "w.on = rows.every((x) => x.k >= 0) || ['A', 'B'].includes(w.s)",
+        "w.n = rows.filter((x) => x !== row && x.s === 'X').length + rows.length",
+        "if ((w.s as string) === 'B') w.n++",
+        "row.s = w.on ? 'X' : 'Y'",
+        // tsc keeps `w.s` as 'A' after this `if` and refuses the next line, which is right.
+        "if (w.s !== 'A') return\n  down()\n  if (w.s === 'B') w.n = 1",
+        "if (row.k > 0) return refused()\n  row.k = 1",
+    ] {
+        if let Err(e) = in_flow(body) {
+            panic!("{body}\n{e}");
+        }
+    }
+}
+
+#[test]
+fn a_form_outside_the_subset_is_refused_with_its_line_and_what_to_write() {
+    for (body, says) in [
+        ("while (w.n < 2) w.n += 1", "a loop has no fixed end"),
+        (
+            "for (let i = 0; i < 2; i++) w.n += 1",
+            "a loop has no fixed end",
+        ),
+        (
+            "for (const r of rows) r.k = 1",
+            "`for...of` is not supported yet",
+        ),
+        ("try { w.n = 1 } catch { w.n = 2 }", "there is no `try`"),
+        ("switch (w.s) { case 'A': w.n = 1 }", "use `if`"),
+        ("throw new Error('no')", "`return refused()`"),
+        ("const f = () => 1", "at the top of the file"),
+        ("function f() {}", "at the top of the file"),
+        ("var k = 1", "use `const` or `let`"),
+        ("let k", "give it a value"),
+        ("const { n } = w", "one name here, not a pattern"),
+        ("w.n === 3", "a value that nobody uses"),
+        ("more(1)", "a value that nobody uses"),
+        ("'text'", "a value that nobody uses"),
+        ("w.n *= 2", "use `=`, `+=` or `-=`"),
+        ("w.n = 0.5", "only whole numbers"),
+        ("w.n = 3000000000", "too big"),
+        ("w.n = w.n / 2", "the operators are"),
+        ("w.n = w.n % 2", "the operators are"),
+        ("w.on = w.n == 1", "`===`"),
+        ("w.n = w?.n", "not `?.`"),
+        ("w.n = w.n ?? 1", "`??` has nothing to do"),
+        ("w.n = null", "there is no `null`"),
+        ("w['n'] = 1", "only a `let` or a field"),
+        ("w.n = w['n']", "name the field"),
+        ("w.n = (w.on = true) ? 1 : 2", "a line of its own"),
+        ("w.n = [1, 2].length", "a list only goes in"),
+        ("w.s = `a\nb`", "a text has no line breaks"),
+    ] {
+        refused(in_flow(body), 10, says);
+    }
+}
+
+#[test]
+fn names_fields_and_types_are_checked_without_a_typescript_compiler() {
+    for (body, says) in [
+        ("w.x = 1", "`w` has no field `x`. It has n, on, s"),
+        ("w.n = w.total", "`w` has no field `total`"),
+        ("row.n = 1", "`rows` has no field `n`"),
+        ("w.n = Date.now()", "does not declare `Date`"),
+        ("console.log(w.n)", "does not declare `console`"),
+        ("w.n = other", "does not declare `other`"),
+        ("await sleep(1)", "does not declare `sleep`"),
+        ("commit()", "`commit` is not supported yet"),
+        ("await commit()", "`commit` is not supported yet"),
+        ("if (w.n) w.n = 1", "a condition is true or false"),
+        ("if (w.on && w.n) w.n = 1", "a condition is true or false"),
+        ("w.on = !w.n", "a condition is true or false"),
+        (
+            "if (w.s === 'D') w.n = 1",
+            "never equal: one side is 'A', 'B', 'C', the other is 'D'",
+        ),
+        ("if (['A', 'D'].includes(w.s)) w.n = 1", "never equal"),
+        ("if (w.s === 1) w.n = 1", "never equal"),
+        (
+            "w.s = 'D'",
+            "this is 'D', and the place takes 'A', 'B', 'C'",
+        ),
+        ("w.n = 'A'", "the place takes a number"),
+        ("w.n = true", "the place takes a number"),
+        ("w.n = w.s < 'B' ? 1 : 2", "has to be a number"),
+        ("w.s += 'A'", "only a number goes up or down"),
+        ("let word = 'A'; w.s = word", "this is any text"),
+        ("const k = 1; k = 2", "declare it with `let`"),
+        ("let k = 1; let k = 2", "already used"),
+        ("w = 1", "`w` cannot change"),
+        ("row = 1", "does not change"),
+        ("w.n = rows.k", "`rows` is many rows"),
+        ("rows.k = 1", "`rows` is many rows"),
+        ("w.n = w", "name one of its fields"),
+        ("w.n = more", "call it, `more()`"),
+        ("w.n = more()", "`by` is missing"),
+        ("w.n = more(1, 2)", "an argument too many"),
+        ("w.n = more('A')", "the place takes a number"),
+        ("w.n = down()", "this gives no value"),
+        ("w.n = 1 + rows.map((x) => x.k)", "there is no `map`"),
+        ("w.on = rows.some((x) => x.z)", "no field `z`"),
+        (
+            "w.on = rows.some((x) => { return true })",
+            "write one expression",
+        ),
+        ("w.on = w.some((x) => true)", "has to be a `many`"),
+        ("w.n = w.on ? 1 : 'A'", "the two sides give different types"),
+    ] {
+        refused(in_flow(body), 10, says);
+    }
+}
+
+#[test]
+fn an_await_that_is_missing_or_does_nothing_is_refused() {
+    refused(
+        in_flow("up()"),
+        10,
+        "`up` is `async`: call it with `await up(...)`",
+    );
+    refused(in_flow("await down()"), 10, "`down` does not wait");
+    refused(
+        in_flow("w.n = 1 + (await up())"),
+        10,
+        "does more than give a value",
+    );
+    refused(
+        in_flow("await POST('/b')"),
+        10,
+        "a request only starts a flow",
+    );
+    refused(in_flow("POST('/b')"), 10, "a request only starts a flow");
+    refused(
+        in_flow("run('row1')"),
+        10,
+        "a flow does not start another flow",
+    );
+    refused(
+        top("flow('f', async () => {\n  POST('/a')\n})"),
+        9,
+        "wait for the request",
+    );
+    refused(
+        top("flow('f', async () => {\n  w.n = 1\n})"),
+        9,
+        "a flow begins with the request",
+    );
+}
+
+#[test]
+fn refused_says_the_truth_or_is_refused() {
+    refused(
+        in_flow("w.n = 1\n  return refused()"),
+        11,
+        "something already changed",
+    );
+    refused(
+        in_flow("if (w.on) down()\n  if (w.n > 0) return refused()"),
+        11,
+        "something already changed",
+    );
+    refused(in_flow("if (w.n > 0) refused()"), 10, "`return refused()`");
+    refused(
+        top("function no() {\n  return refused()\n}\nflow('f', async () => { await POST('/a') })"),
+        9,
+        "it goes in the flow",
+    );
+    refused(in_flow("return\n  w.n = 1"), 11, "this never happens");
+    refused(in_flow("return 1"), 10, "nobody gets what a flow returns");
+}
+
+#[test]
+fn code_that_no_flow_reaches_is_checked_too() {
+    let flow = "\nflow('f', async () => { await POST('/a') })";
+    for (function, says) in [
+        ("const unused = () => w.x > 1", "no field `x`"),
+        ("function unused() { w.s = 'D' }", "the place takes"),
+        ("function unused(a) { w.n = a }", "say the type of `a`"),
+        ("function unused(a: Date) { w.n = 1 }", "the type `Date`"),
+        (
+            "function unused() { if (w.on) return 1 }",
+            "nothing in another",
+        ),
+        (
+            "function unused() { if (w.on) return 1; return 'A' }",
+            "another `return` gives",
+        ),
+        (
+            "function unused(): number { return 'A' }",
+            "the function gives 'A'",
+        ),
+        ("function unused() { unused() }", "calls itself"),
+        ("const a = () => b()\nconst b = () => a()", "calls itself"),
+        ("const w2 = w.n", "read once, before anything happens"),
+        ("const w2 = more(1)", "read once, before anything happens"),
+        ("const w = 1", "already used in this file"),
+        ("let k = 1", "use `const`"),
+        ("w.n = 1", "at the top of a flow file"),
+        ("more(1)", "nothing runs here"),
+        ("class A {}", "at the top of a flow file"),
+        ("interface A {}", "no interfaces"),
+        ("one('X', { n: 0 })", "does not belong at the top"),
+    ] {
+        refused(top(&format!("{function}{flow}")), 8, says);
+    }
+}
+
+#[test]
+fn the_top_of_the_file_is_checked() {
+    let flow = "\nflow('f', async () => { await POST('/a') })";
+    for (line, says) in [
+        ("const a = one('A', {})", "no fields"),
+        ("const a = one('A', { s: [] })", "needs its words"),
+        ("const a = one('A', { s: ['X', 'X'] })", "twice"),
+        ("const a = one('A', { n: 0, n: 1 })", "twice"),
+        ("const a = one('A', { n: w.n })", "read once"),
+        ("const a = one('A')", "write its fields"),
+        ("const a = many('A', 0, { n: 0 })", "from 1 up"),
+        ("const a = many('A', 1000, { n: 0 })", "at most 100"),
+        ("const a = many('A', ['x', 'x'], { n: 0 })", "twice"),
+        ("const a = POST('/a')", "gives no value to keep"),
+        (
+            "never('below zero', () => w.on)",
+            "already a `never('below zero')`",
+        ),
+        ("never('x', () => w.n)", "a condition is true or false"),
+        ("never('x', () => { return w.on })", "one expression"),
+        ("never('x', async () => w.on)", "one expression"),
+        ("never('x')", "write `never("),
+        (
+            "never('x', () => rows.length > 1)",
+            "reads nothing that changes",
+        ),
+        ("const m = mutant('m')", "say which `never` it breaks"),
+        (
+            "const m = mutant('m', 'nope')",
+            "there is no `never('nope', ...)`",
+        ),
+        ("mutant('m', 'below zero')", "this mutant changes nothing"),
+        (
+            "mutant('m', 'below zero', swap(w, 1))",
+            "a function or of a constant",
+        ),
+        (
+            "mutant('m', 'below zero', swap(more, 1))",
+            "the function that takes its place",
+        ),
+        (
+            "mutant('m', 'below zero', swap(more, () => true))",
+            "the real one gives a number",
+        ),
+        (
+            "mutant('m', 'below zero', swap(more, (a, b) => 1))",
+            "more parameters",
+        ),
+        (
+            "mutant('m', 'below zero', swap(more, () => { return 1 }))",
+            "has to be too",
+        ),
+        (
+            "mutant('m', 'below zero', swap(up, () => {}))",
+            "both are `async`",
+        ),
+        (
+            "mutant('m', 'below zero', swap(nope, () => 1))",
+            "does not declare `nope`",
+        ),
+        (
+            "const m = mutant('m', 'below zero', swap(more, () => 1))",
+            "without `const`",
+        ),
+        ("livesIn(w, GET('/s'), { x: 'y' })", "no field `x`"),
+        ("livesIn(w, POST('/s'))", "write `GET("),
+        ("livesIn(more, GET('/s'))", "lives somewhere"),
+        ("service()", "name the service"),
+        (
+            "scenario('s', async () => { await more(1) })",
+            "a step calls a flow",
+        ),
+        (
+            "scenario('s', async () => { w.n = 1 })",
+            "a step is `await flow(...)`",
+        ),
+        (
+            "const g = flow('g', { atOnce: 2 }, async () => { await POST('/a') })",
+            "`atOnce`",
+        ),
+        (
+            "const g = flow('g', { retries: 2 }, async () => { await POST('/a') })",
+            "no option `retries`",
+        ),
+        (
+            "const g = flow('g', w, async () => { await POST('/a') })",
+            "has to be a `many`",
+        ),
+        ("const g = flow('g', () => { })", "an `async` function"),
+        (
+            "const g = flow('g', async (row) => { await POST('/a') })",
+            "not about a row",
+        ),
+        (
+            "const g = flow('g', async () => { await POST('/a', { n: w.n }) })",
+            "fixed values",
+        ),
+        (
+            "const g = flow('g', async () => { await POST('/a', {}, { by: 'me' }) })",
+            "no option `by`",
+        ),
+    ] {
+        refused(top(&format!("{line}{flow}")), 8, says);
+    }
+    let run = "const run = flow('f', rows, async (row) => { await POST('/a', { row }) })\n";
+    for (line, says) in [
+        (
+            "scenario('s', async () => { await run('t9') })",
+            "The ids are 'row1', 'row2'",
+        ),
+        (
+            "scenario('s', async () => { await run() })",
+            "say which row",
+        ),
+        ("regression('s', async () => { run('row1') })", "a step is"),
+        (
+            "scenario('s', async () => { await together(run('row1')) })",
+            "two calls or more",
+        ),
+    ] {
+        refused(top(&format!("{run}{line}")), 9, says);
+    }
+}
+
+#[test]
+fn imports_are_checked() {
+    for (line, says) in [
+        (
+            "import { topic } from 'anabasis'",
+            "`topic` is not supported yet",
+        ),
+        (
+            "import { flows } from 'anabasis'",
+            "anabasis has no word `flows`",
+        ),
+        ("import { flow as f } from 'anabasis'", "keep their names"),
+        ("import * as a from 'anabasis'", "by name"),
+        (
+            "import { readFile } from 'node:fs'",
+            "only imports from 'anabasis'",
+        ),
+        ("const w = one('W', { n: 0 })", "import `one`"),
+        ("const w = ", "not valid TypeScript"),
+    ] {
+        refused(read(line), 1, says);
+    }
+    let nothing = read("import { one } from 'anabasis'\n").unwrap_err();
+    assert!(nothing.contains("there is no `never`"), "{nothing}");
+    let nothing = read(HEAD).unwrap_err();
+    assert!(nothing.contains("there is no `flow`"), "{nothing}");
+}
+
+#[test]
+fn names_that_would_meet_in_the_model_stay_apart() {
+    let model = read(
+        "import { flow, never, one, POST } from 'anabasis'
+const a = one('A', { b_c: 0, 'é': 0 })
+const a_b = one('A_B', { c: 0, E: 0, 'is': 0 })
+flow('next', async () => { await POST('/a'); a.b_c = 1 })
+flow('Next!', async () => { await POST('/a'); a_b.c = 1 })
+never('ação', () => a.b_c > 5)
+never('acao', () => a_b.c > 5)
+",
+    )
+    .unwrap();
+    assert_eq!(model.actions, ["Next_2", "Next_3"]);
+    assert_eq!(model.rules, ["Never_acao", "Never_acao_2"]);
+    let names: Vec<_> = model.variables.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["a_b_c", "a_e", "a_b_c_2", "a_b_E", "a_b_is"]);
+}
+
+/// Each line uses the last value three times: as text it would triple 60 times.
+#[test]
+fn a_value_changed_many_times_does_not_make_the_model_explode() {
+    let lines = "if (w.n < 3) w.n += 1\n  if (w.n > 5) w.n -= 1\n  ".repeat(30);
+    let model = in_flow(&lines).unwrap();
+    assert!(model.tla.len() < 20_000, "{} bytes", model.tla.len());
+    // And under a `some`, where a name has to stay inside.
+    let deep = (0..12).fold("const f0 = (n: number) => n\n".to_string(), |all, i| {
+        all + &format!("const f{} = (n: number) => f{i}(n) + f{i}(n)\n", i + 1)
+    });
+    let model = top(&format!(
+        "{deep}flow('f', async () => {{ await POST('/a') }})\nnever('x', () => rows.some((r) => f12(r.k) > 1))"
+    ));
+    let size = model.unwrap().tla.len();
+    assert!(size < 20_000, "{size} bytes");
+}
+
+/// Found by comparing random files with the prototype, which has this defect.
+#[test]
+fn a_some_over_a_value_that_has_a_some_of_its_own() {
+    let model = in_flow(
+        "w.on = rows.some((x) => x.k > 0)\n  w.n = rows.filter((x) => w.on && x.k > w.n).length",
+    );
+    let tla = model.unwrap().tla;
+    let step = tla.split("w_n' = ").nth(1).unwrap().lines().next().unwrap();
+    let row = regex::Regex::new(r"x\d+ \\in").unwrap();
+    let rows: Vec<_> = row.find_iter(step).map(|m| m.as_str()).collect();
+    assert_eq!(rows.len(), 2, "{step}");
+    assert_ne!(rows[0], rows[1], "{step}");
+}
+
+#[test]
+fn functions_that_double_each_other_are_refused_and_not_tried() {
+    let deep = (0..40).fold("const f0 = (n: number) => n\n".to_string(), |all, i| {
+        all + &format!("const f{} = (n: number) => f{i}(n) + f{i}(n)\n", i + 1)
+    });
+    let result = top(&format!(
+        "{deep}flow('f', async () => {{ await POST('/a') }})"
+    ));
+    refused(result, 22, "too large with everything that it calls");
+    let deep = (0..40).fold("function g0() { w.n = 1 }\n".to_string(), |all, i| {
+        all + &format!("function g{}() {{ g{i}(); g{i}() }}\n", i + 1)
+    });
+    let result = top(&format!(
+        "{deep}flow('f', async () => {{ await POST('/a') }})"
+    ));
+    refused(result, 22, "too large with everything that it calls");
+}
+
+#[test]
+fn a_flow_with_too_many_paths_is_refused_and_not_tried() {
+    let lines =
+        "if (w.on) down()\n  if (w.n > 1) down()\n  if (w.n > 2) down()\n  w.on = !w.on\n  "
+            .repeat(12);
+    refused(in_flow(&lines), 9, "more than 20000 paths");
+}
+
+#[test]
+fn the_values_that_the_checker_prints() {
+    let of = |text| story::cells(text);
+    let row = |id: &str, v: &str| (Some(id.to_string()), v.to_string());
+    assert_eq!(of("-3"), [(None, "-3".into())]);
+    assert_eq!(of("\"a, b\""), [(None, "a, b".into())]);
+    assert_eq!(
+        of("[t1 |-> \"A\", t2 |-> \"B\"]"),
+        [row("t1", "A"), row("t2", "B")]
+    );
+    assert_eq!(
+        of("(\"a b\" :> \"x @@ y\" @@ \"c-d\" :> 1)"),
+        [row("a b", "x @@ y"), row("c-d", "1")]
+    );
+}
+
+/// The editor reads `npm/anabasis.d.ts`: a word there that the reader does not
+/// know would look right until `check`.
+#[test]
+fn the_types_for_the_editor_have_the_same_words() {
+    let types = include_str!("../../../../npm/anabasis.d.ts");
+    let exported = regex::Regex::new(r"(?m)^export (?:function|type) (\w+)").unwrap();
+    let mut words: Vec<_> = exported
+        .captures_iter(types)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    let mut ours = resolve::WORDS.to_vec();
+    ours.sort_unstable();
+    assert_eq!(words, ours);
+}
+
+/// The step of the flow `f`, as the model has it.
+fn step_of(model: &Model) -> &str {
+    model
+        .tla
+        .split("F(key) ==")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap()
+}
+
+/// As JavaScript does: the value before the call, and then what the call gives.
+#[test]
+fn a_value_that_goes_up_is_read_before_what_it_goes_up_by() {
+    let body = "w.n += bump()\n  let k = 1\n  k += bump()\n  row.k = k";
+    let model = top(&format!(
+        "function bump() {{ w.n = 100; return 5 }}\nflow('f', rows, async (row) => {{\n  await POST('/a')\n  {body}\n}})"
+    ))
+    .unwrap();
+    let step = step_of(&model);
+    assert!(step.contains("w_n' = 100"), "{step}");
+    assert!(step.contains("![key] = (1 + 5)]"), "{step}");
+    let model = top(
+        "function bump() { w.n = 100; return 5 }\nflow('f', rows, async (row) => {\n  await POST('/a')\n  w.n += bump()\n})",
+    )
+    .unwrap();
+    let step = step_of(&model);
+    assert!(step.contains("w_n' = (w_n + 5)"), "{step}");
+}
+
+#[test]
+fn refused_after_an_if_that_did_not_happen_is_accepted() {
+    in_flow("if (w.on) { w.n = 1 }\n  if (!w.on) return refused()").unwrap();
+    in_flow("if (w.on === true) w.n = 1\n  if (w.on !== true) return refused()").unwrap();
+    in_flow("if (w.s !== 'A') w.n = 1\n  if (w.s === 'A') return refused()").unwrap();
+    refused(
+        in_flow("if (w.on) { w.n = 1 }\n  if (w.on) return refused()"),
+        11,
+        "something already changed",
+    );
+}
+
+/// A mutant may not be ignored in part, nor take the process down.
+#[test]
+fn a_swap_that_cannot_be_followed_is_refused() {
+    let flow =
+        "\nflow('f', { times: LIMIT }, async () => { await POST('/a'); w.n = f(); w.s = WORD })
+const LIMIT = 1";
+    // `LIMIT` is read where the flow is, so it goes first.
+    let file = |swap: &str| {
+        top(&format!(
+            "const LIMIT = 2\nconst f = () => g()\nconst g = () => STEP\nconst STEP = 1\nconst FIRST = 'A'\nconst WORD = FIRST\nmutant('m', 'below zero', {swap}){}",
+            flow.split("\nconst LIMIT").next().unwrap()
+        ))
+    };
+    for (swap, says) in [
+        ("swap(f, () => f() + 1)", "it would never end"),
+        ("swap(g, () => f())", "it would never end"),
+        ("swap(STEP, STEP + 1)", "it would never end"),
+        ("swap(LIMIT, 3)", "the same with any mutant"),
+        ("swap(FIRST, 'B')", "was read with the words it has"),
+    ] {
+        refused(file(swap), 14, says);
+    }
+    file("swap(g, () => STEP + 1), swap(WORD, 'B')").unwrap();
+    // The place that it goes to still takes only its words.
+    refused(file("swap(WORD, 'D')"), 15, "the place takes 'A', 'B', 'C'");
+    let declared = "function next(): 'A' | 'B' { return 'A' }
+mutant('m', 'below zero', swap(next, () => 'B'))
+flow('f', async () => { await POST('/a'); w.s = next() })";
+    top(declared).unwrap();
+}
+
+#[test]
+fn constants_and_swaps_count_for_the_size_too() {
+    let flow = "flow('f', async () => { await POST('/a'); w.n = a40 })";
+    let chain = (0..40).fold("const a0 = 1\n".to_string(), |all, i| {
+        all + &format!("const a{} = a{i} + a{i}\n", i + 1)
+    });
+    refused(top(&format!("{chain}{flow}")), 22, "too large");
+    let calls = |f: &str, n| {
+        (0..n)
+            .map(|_| format!("{f}()"))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let file = format!(
+        "const f = () => 1\nconst g = () => {}\nconst h = () => {}\nconst i = () => {}\nmutant('m', 'below zero', swap(f, () => {}))\nflow('f', async () => {{ await POST('/a'); w.n = i() }})",
+        calls("f", 40),
+        calls("g", 40),
+        calls("h", 40),
+        ["w.n"; 40].join(" + "),
+    );
+    refused(top(&file), 10, "too large");
+}
+
+#[test]
+fn types_made_of_types_are_read_once() {
+    let types = (0..60).fold("type T0 = 'A'\n".to_string(), |all, i| {
+        all + &format!("type T{} = T{i} | T{i}\n", i + 1)
+    });
+    top(&format!(
+        "{types}flow('f', async () => {{ await POST('/a') }})"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_swap_does_not_get_a_word_past_the_type_of_a_start() {
+    let file =
+        "const a = 'A'\nconst only = (s: 'A') => s === 'A'\nconst v = one('V', { ok: only(a) })
+mutant('m', 'below zero', swap(a, 'B'))\nflow('f', async () => { await POST('/a') })";
+    refused(top(file), 11, "was read with the words it has");
+}
+
+#[test]
+fn what_would_be_ignored_is_refused() {
+    let flow = "\nflow('f', async () => { await POST('/a') })";
+    for (line, says) in [
+        ("import 'anabasis'", "import the words"),
+        (
+            "import type { clock } from 'anabasis'",
+            "import it without `type`",
+        ),
+        ("type A = Nope", "the type `Nope`"),
+        ("type A = A", "the type `A`"),
+        ("function a(this: number) { w.n = 1 }", "no `this`"),
+        ("never('x', (): boolean => w.on)", "leave the type out"),
+        (
+            "never('x', () => rows.some((r): boolean => r.k > 0))",
+            "leave the type out",
+        ),
+        ("scenario('s', async (a: number) => { })", "write the steps"),
+        (
+            "const g = flow('g', async (): Promise<void> => { await POST('/a') })",
+            "leave the type out",
+        ),
+        (
+            "const g = flow('g', async () => { await POST(12) })",
+            "the path is a text",
+        ),
+    ] {
+        refused(top(&format!("{line}{flow}")), 8, says);
+    }
+    // In JavaScript both lines fail: the inner name hides the outer one from the start.
+    refused(in_flow("const more = 1"), 10, "pick another");
+    refused(in_flow("const w = w.n + 1"), 10, "pick another");
+}
+
+#[test]
+fn a_let_inside_another_has_its_own_name() {
+    let model = top(
+        "const big = (r: Each<typeof rows>) => r.k + r.k + r.k + r.k + r.k + r.k
+flow('f', rows, async (row) => {
+  await POST('/a')
+  const has = rows.some((a) => big(a) > 0 && big(a) < 100)
+  w.n = rows.filter((c) => has && big(c) === 0 && big(c) < 100).length
+})",
+    )
+    .unwrap();
+    let lets = regex::Regex::new(r"(v\d+) ==").unwrap();
+    let mut names: Vec<_> = lets
+        .captures_iter(&model.tla)
+        .map(|c| c[1].to_string())
+        .collect();
+    let all = names.len();
+    names.sort();
+    names.dedup();
+    assert!(all >= 2 && names.len() == all, "{}", model.tla);
+}
+
+#[test]
+fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
+    let model = top("const a = mutant('INVARIANTS', 'below zero')\nconst b = mutant('design', 'below zero')\nflow('f', async () => { await POST('/a') })").unwrap();
+    assert!(
+        model.checks[1].cfg.contains("INVARIANTS_2 = TRUE"),
+        "{}",
+        model.checks[1].cfg
+    );
+    assert_ne!(model.checks[2].name, "design");
+    let model =
+        top("const a = mutant('TYPE', 'below zero')\nflow('f', async () => { await POST('/a') })")
+            .unwrap();
+    assert!(
+        model.checks[1].cfg.contains("TYPE_2 = TRUE"),
+        "{}",
+        model.checks[1].cfg
+    );
+}

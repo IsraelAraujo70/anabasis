@@ -37,6 +37,10 @@ jobs:
           set -e
           [ "$code" = "1" ] || { echo "expected exit 1 for the unguarded model, got $code" >&2; exit 1; }
           grep -q "State 3: Action OpenAndDebit" "$out.stderr"
+      - name: TLC gives the same answers on the model generated from a flow file
+        run: |
+          ./target/debug/anabasis check examples/python-wallet/anabasis/flows/wallet.ts > /dev/null
+          scripts/tlc-diff.sh --manifest examples/python-wallet/anabasis/.dist/wallet/checks.yaml
       - name: anabasis and TLC give the same answers, and the comparison sees a difference
         run: |
           corpus=crates/anabasis/tests/fixtures/tlc/checks.yaml

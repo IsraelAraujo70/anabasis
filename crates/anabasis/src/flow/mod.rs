@@ -1,0 +1,343 @@
+//! Flow files (experimental): one TypeScript file says what a backend does and
+//! what must never happen, and `anabasis check` searches every order of events.
+//!
+//! The file is read, never run, and there is no Node. `syntax.rs` keeps the part
+//! of TypeScript that a flow may use, `resolve.rs` checks names and types,
+//! `steps.rs` walks each flow, `tla.rs` writes the model that the checker runs,
+//! and `story.rs` tells a violation with the lines of the file. A form that is
+//! not supported is an error with its line, never ignored.
+
+mod ast;
+mod names;
+mod program;
+mod resolve;
+mod steps;
+mod story;
+mod syntax;
+mod tla;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use self::ast::{At, Read, Refusal};
+use self::program::Program;
+use self::steps::{Tree, Var};
+pub use self::story::{Change, Growth, Moment, Story};
+use self::tla::Model;
+
+/// Limits of a check of a flow file when nobody gives another: past them a flow
+/// most likely grows for ever.
+pub const MAX_STATES: u64 = 10_000_000;
+pub const TIMEOUT_S: u64 = 300;
+pub const MAX_MEMORY_MB: u64 = 4096;
+
+/// The text of a file and the name it has in messages.
+#[derive(Debug)]
+pub struct Text {
+    label: String,
+    text: String,
+}
+
+struct Place<'a> {
+    line: usize,
+    column: usize,
+    text: &'a str,
+}
+
+impl Text {
+    fn place(&self, at: At) -> Place<'_> {
+        let at = (at.0 as usize).min(self.text.len());
+        let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = self.text[at..]
+            .find('\n')
+            .map_or(self.text.len(), |i| at + i);
+        Place {
+            line: self.text[..start].matches('\n').count() + 1,
+            column: self.text[start..at].chars().count() + 1,
+            text: self.text[start..end].trim(),
+        }
+    }
+
+    fn say(&self, refusal: &Refusal) -> String {
+        match refusal.at {
+            Some(at) => {
+                let p = self.place(at);
+                format!(
+                    "{}:{}:{}  {}\n    {}",
+                    self.label, p.line, p.column, refusal.message, p.text
+                )
+            }
+            None => format!("{}  {}", self.label, refusal.message),
+        }
+    }
+}
+
+/// A flow file that was read, and its model.
+#[derive(Debug)]
+pub struct FlowFile {
+    source: Text,
+    program: Program,
+    model: Model,
+    /// For each flow, the places that change each field.
+    changes: Vec<HashMap<Var, Vec<At>>>,
+    /// Where the generated model is, for who wants to see it.
+    dist: PathBuf,
+}
+
+/// Whether the path is a flow file, by its extension.
+pub fn is_flow(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "ts")
+}
+
+fn changes(tree: &Tree, out: &mut HashMap<Var, Vec<At>>) {
+    match tree {
+        Tree::Off => {}
+        Tree::Leaf(writes) => {
+            for (var, all) in writes {
+                let places = out.entry(*var).or_default();
+                places.extend(all.iter().flat_map(|w| &w.at));
+                places.sort();
+                places.dedup();
+            }
+        }
+        Tree::If(_, yes, no) => {
+            changes(yes, out);
+            changes(no, out);
+        }
+    }
+}
+
+type Compiled = (Program, Model, Vec<HashMap<Var, Vec<At>>>);
+
+fn compile(source: &Text, module: String) -> Read<Compiled> {
+    let program = resolve::resolve(syntax::read(&source.text)?)?;
+    let terms = RefCell::default();
+    let trees = program
+        .flows
+        .iter()
+        .map(|f| steps::walk(&program, f, &terms))
+        .collect::<Read<Vec<_>>>()?;
+    let model = tla::write(&program, &trees, &terms, source, module);
+    let changes = trees
+        .iter()
+        .map(|t| {
+            let mut out = HashMap::new();
+            changes(t, &mut out);
+            out
+        })
+        .collect();
+    Ok((program, model, changes))
+}
+
+impl FlowFile {
+    /// Reads a flow file. `label` is how messages name it. An error has the line
+    /// and what to write instead.
+    pub fn load(path: &Path, label: &str) -> Result<FlowFile> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read the flow file '{}'", path.display()))?;
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            bail!("'{}' has no name", path.display());
+        };
+        let source = Text {
+            label: label.to_string(),
+            text: text.trim_start_matches('\u{feff}').to_string(),
+        };
+        let module = names::module(stem);
+        let (program, model, changes) = match compile(&source, module) {
+            Ok(all) => all,
+            Err(refusal) => bail!("{}", source.say(&refusal)),
+        };
+        Ok(FlowFile {
+            source,
+            program,
+            model,
+            changes,
+            dist: dist_of(path, stem),
+        })
+    }
+
+    /// The checks of the file: the design, and each mutant with each rule it breaks.
+    pub fn checks(&self) -> usize {
+        self.model.checks.len()
+    }
+
+    /// The name of a check after the name of the file; `None` for the design.
+    pub fn check_name(&self, check: usize) -> Option<&str> {
+        let c = &self.model.checks[check];
+        c.mutant.map(|_| c.name.as_str())
+    }
+
+    /// The invariant that the check must violate; `None` when it must hold.
+    pub fn must_break(&self, check: usize) -> Option<&str> {
+        let (_, rule) = self.model.checks[check].mutant?;
+        Some(&self.model.rules[rule])
+    }
+
+    pub fn tla(&self) -> &str {
+        &self.model.tla
+    }
+
+    pub fn cfg(&self, check: usize) -> &str {
+        &self.model.checks[check].cfg
+    }
+
+    /// The model with other rules: each number of the file stays within `limit`.
+    /// `None` when the file has no numbers.
+    pub fn numbers_within(&self, check: usize, limit: i64) -> Option<(String, String)> {
+        let model = &self.model;
+        let (mut tla, mut cfg) = (model.tla.trim_end().trim_end_matches('=').to_string(), {
+            let cfg = self.cfg(check);
+            cfg[..=cfg.find("\nINVARIANTS\n")?].to_string()
+        });
+        cfg.push_str("INVARIANTS\n");
+        let mut any = false;
+        for (i, v) in model.variables.iter().enumerate() {
+            let Some((rows, true)) = self.number(v.is) else {
+                continue;
+            };
+            any = true;
+            let within = |x: &str| format!("({x} <= {limit} /\\ {x} >= 0 - {limit})");
+            let rule = match rows {
+                true => format!(
+                    "\\A row \\in DOMAIN {0} : {1}",
+                    v.name,
+                    within(&format!("{}[row]", v.name))
+                ),
+                false => within(&v.name),
+            };
+            let _ = writeln!(tla, "grows_{i} == {rule}");
+            let _ = writeln!(cfg, "  grows_{i}");
+        }
+        tla.push_str("====\n");
+        any.then_some((tla, cfg))
+    }
+
+    /// Whether the variable has rows, and whether it is a number that may grow.
+    fn number(&self, is: tla::Is) -> Option<(bool, bool)> {
+        let tla::Is::Field((e, f)) = is else {
+            return None;
+        };
+        let entity = &self.program.entities[e];
+        let number = entity.fields[f].ty == program::Type::Number;
+        Some((entity.rows.is_some(), number))
+    }
+
+    pub fn tla_path(&self) -> PathBuf {
+        self.dist.join(format!("{}.tla", self.model.module))
+    }
+
+    pub fn cfg_path(&self, check: usize) -> PathBuf {
+        let module = &self.model.module;
+        self.dist.join(match self.check_name(check) {
+            Some(name) => format!("{module}-{name}.cfg"),
+            None => format!("{module}.cfg"),
+        })
+    }
+
+    /// What the check is about, in the words of the file.
+    pub fn about(&self, check: usize) -> About {
+        let c = &self.model.checks[check];
+        let line = |at| self.source.place(at).line;
+        About {
+            file: self.source.label.clone(),
+            rules: self.program.nevers.len(),
+            mutant: c.mutant.map(|(m, _)| {
+                let m = &self.program.mutants[m];
+                (m.label.clone(), line(m.at))
+            }),
+            breaks: c
+                .mutant
+                .map(|(_, rule)| self.program.nevers[rule].label.clone()),
+        }
+    }
+
+    /// The rules that no mutant breaks: nothing shows that they can catch something.
+    pub fn untested_rules(&self) -> Vec<(String, usize)> {
+        let nevers = self.program.nevers.iter().enumerate();
+        nevers
+            .filter(|(n, _)| !self.program.mutants.iter().any(|m| m.breaks.contains(n)))
+            .map(|(_, n)| (n.label.clone(), self.source.place(n.at).line))
+            .collect()
+    }
+
+    /// Writes the model next to the project, for who wants to see it or to run it
+    /// with another checker. The check itself does not read these files.
+    pub fn write_model(&self) -> Result<()> {
+        let mut files = vec![(self.tla_path(), self.model.tla.clone())];
+        let mut manifest = format!(
+            "# Generated from {}. Do not edit it: change that file.\nversion: 1\nchecks:\n",
+            self.source.label.replace(['\n', '\r'], " ")
+        );
+        for c in 0..self.checks() {
+            let path = self.cfg_path(c);
+            let name = self.check_name(c).unwrap_or("design");
+            let expect = match self.must_break(c) {
+                Some(rule) => format!("{{ violates: {rule} }}"),
+                None => "pass".into(),
+            };
+            let _ = writeln!(
+                manifest,
+                "  - {{ name: \"{name}\", spec: {}.tla, cfg: {}, expect: {expect} }}",
+                self.model.module,
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+            files.push((path, self.cfg(c).to_string()));
+        }
+        files.push((self.dist.join("checks.yaml"), manifest));
+        let failed = || format!("failed to write the model in '{}'", self.dist.display());
+        std::fs::create_dir_all(&self.dist).with_context(failed)?;
+        if let Some(all) = self.dist.parent() {
+            let ignore = all.join(".gitignore");
+            if !ignore.exists() {
+                std::fs::write(&ignore, "*\n").with_context(failed)?;
+            }
+        }
+        // A mutant that is gone from the file leaves no configuration behind.
+        for old in std::fs::read_dir(&self.dist)
+            .with_context(failed)?
+            .flatten()
+        {
+            let path = old.path();
+            let ours = path.extension().is_some_and(|e| e == "cfg" || e == "tla");
+            if ours && !files.iter().any(|(p, _)| *p == path) {
+                // Another run may have taken it first.
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        for (path, text) in &files {
+            crate::tla_check::write_atomic(path, text).with_context(failed)?;
+        }
+        Ok(())
+    }
+}
+
+/// What one check of a flow file is about.
+#[derive(Debug, Clone)]
+pub struct About {
+    pub file: String,
+    /// How many `never` the file has.
+    pub rules: usize,
+    /// The mutant that is on, and its line.
+    pub mutant: Option<(String, usize)>,
+    /// The sentence that the mutant must break.
+    pub breaks: Option<String>,
+}
+
+/// `anabasis/flows/pay.ts` has its model in `anabasis/.dist/pay`; any other
+/// file, in `.dist` next to it.
+fn dist_of(path: &Path, stem: &str) -> PathBuf {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let project = if dir.file_name().is_some_and(|n| n == "flows") {
+        dir.parent().unwrap_or(Path::new(""))
+    } else {
+        dir
+    };
+    project.join(".dist").join(stem)
+}

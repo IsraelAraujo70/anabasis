@@ -1,0 +1,2028 @@
+//! Gives each name its meaning and checks every type, in all the code of the
+//! file, including what no flow reaches. There is no TypeScript compiler here:
+//! a name that does not exist, a field that is not declared, a word that is not
+//! in a status or a missing `await` is found by this pass or by nobody.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use super::ast::{
+    At, Body, Expr, ExprKind, Function as Source, Item, Op, Prop, Read, SetOp, Stmt, StmtKind,
+    TypeExpr, TypeKind, refuse,
+};
+use super::program::{
+    Code, ConstId, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId, Mutant,
+    MutantId, Never, Over, Program, Step, Swappable, Type, Uses, Value, Version, Words,
+};
+
+/// The word that says where something is in the service.
+const LIVES_IN: &str = "livesIn";
+
+/// What a flow file may import.
+pub const WORDS: &[&str] = &[
+    "one",
+    "many",
+    "flow",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "refused",
+    "never",
+    "mutant",
+    "swap",
+    "scenario",
+    "regression",
+    "together",
+    "service",
+    "GET",
+    "table",
+    LIVES_IN,
+    "Each",
+];
+
+/// Words of the design that this version does not read yet.
+const LATER: &[&str] = &[
+    "provider", "oneOf", "maybe", "commit", "until", "webhook", "clock", "someone", "crashes",
+    "running", "quiet", "topic", "consumer", "defer", "lastTry", "finding", "combined", "setup",
+    "answers", "fake",
+];
+
+const REQUESTS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
+
+/// Ids that `many('Tx', 100, ...)` may make; the search is hopeless long before.
+const MAX_ROWS: i64 = 100;
+
+/// How large a flow or a function may be once what it calls is in its place. A
+/// function that calls another twice, which calls another twice, doubles each time.
+const MAX_SIZE: usize = 50_000;
+
+const CIRCLE: &str = "this uses what it takes the place of, so it would never end. Write the \
+                      whole of what it does";
+
+#[derive(Debug, Clone)]
+enum Named {
+    Word(&'static str),
+    Entity(EntityId),
+    Const(ConstId),
+    Function(FunctionId),
+    Flow(usize),
+    Defect(MutantId),
+    Type(TypeExpr),
+    Local(LocalId),
+}
+
+struct Local {
+    ty: Type,
+    changes: bool,
+}
+
+struct Signature {
+    source: Source,
+    params: Vec<Type>,
+    gives: Option<Type>,
+    is_async: bool,
+}
+
+/// What is being read: it decides what may be written there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Flow,
+    Function,
+}
+
+/// Where a call that changes something may be: alone in its line, or as the
+/// whole value of one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Whole,
+    Part,
+}
+
+#[derive(Default)]
+struct Resolver {
+    names: HashMap<String, Named>,
+    scopes: Vec<HashMap<String, LocalId>>,
+    locals: Vec<Local>,
+    entities: Vec<Entity>,
+    constants: Vec<Swappable<Value>>,
+    constant_types: Vec<Type>,
+    constant_places: Vec<At>,
+    /// Constants that gave a name, a number of rows or another thing of which
+    /// the model has only one.
+    fixed_uses: RefCell<HashSet<ConstId>>,
+    /// Functions as written, and once read, what they mean.
+    sources: Vec<Source>,
+    signatures: HashMap<FunctionId, Signature>,
+    functions: HashMap<FunctionId, Function>,
+    reading: Vec<FunctionId>,
+    mutants: Vec<Mutant>,
+    /// The sentences each mutant breaks, until the rules are known.
+    breaks: Vec<Vec<(At, String)>>,
+    flows: Vec<PendingFlow>,
+    nevers: Vec<Never>,
+    scenarios: Vec<String>,
+    returns: Vec<(At, Option<Type>)>,
+    aliases: Vec<TypeExpr>,
+    /// Each alias is read once: one made of two others doubles them.
+    alias_types: HashMap<String, Type>,
+    /// Swaps of functions, read once every constant has its values.
+    function_swaps: Vec<(MutantId, Expr)>,
+    /// What is read once, before anything happens.
+    starts: Vec<(At, Value)>,
+}
+
+#[derive(Default)]
+struct Reach {
+    functions: HashSet<FunctionId>,
+    constants: HashSet<ConstId>,
+    state: bool,
+}
+
+#[derive(Default)]
+struct Sizes {
+    functions: HashMap<FunctionId, usize>,
+    constants: HashMap<ConstId, usize>,
+}
+
+struct PendingFlow {
+    label: String,
+    each: Option<EntityId>,
+    times: Option<i64>,
+    source: Source,
+}
+
+pub fn resolve(items: Vec<Item>) -> Read<Program> {
+    let mut r = Resolver::default();
+    let mut later = Vec::new();
+    // Functions may be used above the line that declares them.
+    for item in &items {
+        if let Item::Function { name, function } = item {
+            let id = r.add_function(function.clone());
+            r.name(function.at, name, Named::Function(id))?;
+        }
+    }
+    for item in items {
+        match item {
+            Item::Import { at, name } => r.import(at, &name)?,
+            Item::Function { .. } => {}
+            Item::Type { at, name, ty } => {
+                r.aliases.push(ty.clone());
+                r.name(at, &name, Named::Type(ty))?;
+            }
+            Item::Const { at, name, value } => r.constant(at, name, value)?,
+            Item::Call(call) => match r.word_called(&call) {
+                Some("flow") => {
+                    r.flow(&call)?;
+                }
+                _ => later.push(call),
+            },
+        }
+    }
+    // What a mutant puts in place of a constant is a value that it may have.
+    let (mutants, later): (Vec<_>, Vec<_>) = later
+        .into_iter()
+        .partition(|c| r.word_called(c) == Some("mutant"));
+    for call in &mutants {
+        r.mutant(call, false)?;
+    }
+    for (mutant, call) in std::mem::take(&mut r.function_swaps) {
+        r.swap(mutant, &call)?;
+    }
+    r.finish(later)
+}
+
+fn called(call: &Expr) -> Option<(&Expr, &[Expr])> {
+    match &call.kind {
+        ExprKind::Call(callee, args) => Some((callee, args)),
+        _ => None,
+    }
+}
+
+fn quoted(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| format!("'{w}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn describe(ty: &Type, entities: &[Entity]) -> String {
+    match ty {
+        Type::Number => "a number".into(),
+        Type::Bool => "true or false".into(),
+        Type::Text(Words::Any) => "any text".into(),
+        Type::Text(Words::These(w)) => quoted(w),
+        Type::Row(e) => format!("a row of `{}`", entities[*e].name),
+    }
+}
+
+/// Whether a value of type `from` may go where `to` is expected.
+fn fits(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (Type::Text(_), Type::Text(Words::Any)) => true,
+        (Type::Text(Words::These(a)), Type::Text(Words::These(b))) => {
+            a.iter().all(|w| b.contains(w))
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// Whether two values could ever be equal.
+fn comparable(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Text(Words::These(a)), Type::Text(Words::These(b))) => {
+            a.iter().any(|w| b.contains(w))
+        }
+        (Type::Text(_), Type::Text(_)) => true,
+        (a, b) => a == b,
+    }
+}
+
+/// The type of a value that is one or the other.
+fn either(a: &Type, b: &Type) -> Option<Type> {
+    match (a, b) {
+        (Type::Text(Words::These(a)), Type::Text(Words::These(b))) => {
+            let mut all = a.clone();
+            all.extend(b.iter().filter(|w| !a.contains(w)).cloned());
+            Some(Type::Text(Words::These(all)))
+        }
+        (Type::Text(_), Type::Text(_)) => Some(Type::Text(Words::Any)),
+        (a, b) => (a == b).then(|| a.clone()),
+    }
+}
+
+/// A text written in the file: a `let` that starts with it may take any other.
+fn is_text_written(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Text(_) | ExprKind::Template(..) => true,
+        ExprKind::Choose(_, a, b) => is_text_written(a) || is_text_written(b),
+        _ => false,
+    }
+}
+
+fn always_ends(steps: &[Step]) -> bool {
+    match steps.last() {
+        Some(Step::Return(_) | Step::Refused(_)) => true,
+        Some(Step::If(_, yes, no)) => always_ends(yes) && always_ends(no),
+        _ => false,
+    }
+}
+
+impl Resolver {
+    // ---- names ----
+
+    fn name(&mut self, at: At, name: &str, is: Named) -> Read<()> {
+        if self.names.contains_key(name) {
+            return refuse(
+                at,
+                format!("the name `{name}` is already used in this file"),
+            );
+        }
+        self.names.insert(name.to_string(), is);
+        Ok(())
+    }
+
+    fn import(&mut self, at: At, name: &str) -> Read<()> {
+        if let Some(word) = WORDS.iter().find(|w| **w == name) {
+            return self.name(at, name, Named::Word(word));
+        }
+        if LATER.contains(&name) {
+            return refuse(
+                at,
+                format!("`{name}` is not supported yet by `anabasis check`"),
+            );
+        }
+        refuse(at, format!("anabasis has no word `{name}`"))
+    }
+
+    fn lookup(&self, name: &str) -> Option<Named> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(id) = scope.get(name) {
+                return Some(Named::Local(*id));
+            }
+        }
+        self.names.get(name).cloned()
+    }
+
+    /// The word that a call uses, when it is one of anabasis.
+    fn word_called(&self, call: &Expr) -> Option<&'static str> {
+        let (callee, _) = called(call)?;
+        match &callee.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Word(w)) => Some(w),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn unknown<T>(&self, at: At, name: &str) -> Read<T> {
+        if WORDS.contains(&name) {
+            return refuse(
+                at,
+                format!("import `{name}`: `import {{ {name} }} from 'anabasis'`"),
+            );
+        }
+        if LATER.contains(&name) {
+            return refuse(
+                at,
+                format!("`{name}` is not supported yet by `anabasis check`"),
+            );
+        }
+        refuse(
+            at,
+            format!(
+                "this file does not declare `{name}`. A flow file is read, never run, so nothing \
+                 of JavaScript or Node is here"
+            ),
+        )
+    }
+
+    fn local(&mut self, at: At, name: &str, ty: Type, changes: bool) -> Read<LocalId> {
+        let id = self.locals.len();
+        self.locals.push(Local { ty, changes });
+        let scope = self.scopes.last_mut().expect("a scope is open");
+        if scope.insert(name.to_string(), id).is_some() {
+            return refuse(at, format!("the name `{name}` is already used here"));
+        }
+        Ok(id)
+    }
+
+    fn add_function(&mut self, source: Source) -> FunctionId {
+        self.sources.push(source);
+        self.sources.len() - 1
+    }
+
+    // ---- what is fixed when the file is read ----
+
+    /// A text known before anything happens: a name, a path, a word.
+    fn text(&mut self, e: Option<&Expr>, call: &Expr, what: &str) -> Read<String> {
+        let Some(e) = e else {
+            return refuse(call.at, format!("{what} is missing"));
+        };
+        let (value, _) = self.pure(e)?;
+        match self.fixed(&value) {
+            Some(Lit::Text(t)) if !t.trim().is_empty() => Ok(t),
+            _ => refuse(e.at, format!("{what} is a text written in this file")),
+        }
+    }
+
+    fn number(&mut self, e: &Expr, what: &str) -> Read<i64> {
+        let (value, _) = self.pure(e)?;
+        match self.fixed(&value) {
+            Some(Lit::Number(n)) if n >= 1 => Ok(n),
+            _ => refuse(
+                e.at,
+                format!("{what} is a number from 1 up, written in this file"),
+            ),
+        }
+    }
+
+    fn fixed(&self, value: &Value) -> Option<Lit> {
+        match value {
+            Value::Lit(l) => Some(l.clone()),
+            Value::Const(c) if self.constants[*c].swaps.is_empty() => {
+                self.fixed_uses.borrow_mut().insert(*c);
+                self.fixed(&self.constants[*c].real)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the value depends on what the flows change.
+    fn reads_state(&self, value: &Value) -> bool {
+        let mut uses = Uses::default();
+        uses.value(value);
+        self.reach(uses).state
+    }
+
+    fn uses_of_function(&self, f: FunctionId) -> Uses {
+        let mut uses = Uses::default();
+        if let Some(f) = self.functions.get(&f) {
+            uses.code(&f.real.code);
+            f.swaps.iter().for_each(|(_, v)| uses.code(&v.code));
+        }
+        uses
+    }
+
+    fn uses_of_constant(&self, c: ConstId) -> Uses {
+        let mut uses = Uses::default();
+        uses.value(&self.constants[c].real);
+        (self.constants[c].swaps.iter()).for_each(|(_, v)| uses.value(v));
+        uses
+    }
+
+    /// Everything that these uses lead to, with any mutant.
+    fn reach(&self, from: Uses) -> Reach {
+        let mut all = Reach {
+            state: from.state,
+            ..Reach::default()
+        };
+        let mut todo = vec![from];
+        while let Some(uses) = todo.pop() {
+            all.state |= uses.state;
+            for f in uses.functions {
+                if all.functions.insert(f) {
+                    todo.push(self.uses_of_function(f));
+                }
+            }
+            for c in uses.constants {
+                if all.constants.insert(c) {
+                    todo.push(self.uses_of_constant(c));
+                }
+            }
+        }
+        all
+    }
+
+    /// How large each piece is once what it calls is in its place. There are no
+    /// circles by now.
+    fn check_sizes(&self, flows: &[Flow]) -> Read<()> {
+        let mut known = Sizes::default();
+        let mut check = |at: At, uses: Uses| {
+            if self.size(uses, &mut known) <= MAX_SIZE {
+                return Ok(());
+            }
+            refuse(
+                at,
+                "this is too large with everything that it calls in its place. What uses another \
+                 function or constant twice doubles it: keep the value in a `const` of the flow",
+            )
+        };
+        for (c, at) in self.constant_places.iter().enumerate() {
+            check(*at, self.uses_of_constant(c))?;
+        }
+        for (f, source) in self.sources.iter().enumerate() {
+            check(source.at, self.uses_of_function(f))?;
+        }
+        for (at, value) in &self.starts {
+            let mut uses = Uses::default();
+            uses.value(value);
+            check(*at, uses)?;
+        }
+        for f in flows {
+            let mut uses = Uses::default();
+            uses.steps(&f.steps);
+            check(f.at, uses)?;
+        }
+        for n in &self.nevers {
+            let mut uses = Uses::default();
+            uses.value(&n.is);
+            check(n.at, uses)?;
+        }
+        Ok(())
+    }
+
+    fn size(&self, uses: Uses, known: &mut Sizes) -> usize {
+        let mut size = uses.parts;
+        for f in uses.functions {
+            let of = match known.functions.get(&f) {
+                Some(of) => *of,
+                None => self.size(self.uses_of_function(f), known),
+            };
+            known.functions.insert(f, of);
+            size = size.saturating_add(of);
+        }
+        for c in uses.constants {
+            let of = match known.constants.get(&c) {
+                Some(of) => *of,
+                None => self.size(self.uses_of_constant(c), known),
+            };
+            known.constants.insert(c, of);
+            size = size.saturating_add(of);
+        }
+        size
+    }
+
+    fn start(&mut self, e: &Expr) -> Read<(Value, Type)> {
+        let (value, ty) = self.pure(e)?;
+        self.must_be_fixed(e.at, &value)?;
+        // A mutant read later may swap a function that this value calls.
+        self.starts.push((e.at, value.clone()));
+        Ok((value, ty))
+    }
+
+    fn must_be_fixed(&self, at: At, value: &Value) -> Read<()> {
+        if self.reads_state(value) {
+            return refuse(
+                at,
+                "this is read once, before anything happens. To read what changes, write a \
+                 function: `() => ...`",
+            );
+        }
+        Ok(())
+    }
+
+    // ---- the top of the file ----
+
+    fn constant(&mut self, at: At, name: String, value: Expr) -> Read<()> {
+        if let ExprKind::Function(f) = value.kind {
+            let id = self.add_function(*f);
+            return self.name(at, &name, Named::Function(id));
+        }
+        let is = match self.word_called(&value) {
+            Some("one") => Named::Entity(self.entity(&name, &value, false)?),
+            Some("many") => Named::Entity(self.entity(&name, &value, true)?),
+            Some("mutant") => Named::Defect(self.mutant(&value, true)?),
+            Some("flow") => Named::Flow(self.flow(&value)?),
+            Some(word) => return refuse(value.at, format!("`{word}` gives no value to keep")),
+            None => {
+                let (v, ty) = self.start(&value)?;
+                self.constants.push(Swappable {
+                    real: v,
+                    swaps: Vec::new(),
+                });
+                self.constant_types.push(ty);
+                self.constant_places.push(at);
+                Named::Const(self.constants.len() - 1)
+            }
+        };
+        self.name(at, &name, is)
+    }
+
+    fn entity(&mut self, name: &str, call: &Expr, many: bool) -> Read<EntityId> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the name")?;
+        let mut rows = None;
+        if many {
+            let Some(count) = args.get(1) else {
+                return refuse(call.at, "say how many, or the list of ids");
+            };
+            rows = Some(self.ids(&label, count)?);
+        }
+        let expected = if many { 3 } else { 2 };
+        let Some(Expr {
+            kind: ExprKind::Object(props),
+            ..
+        }) = args.get(expected - 1)
+        else {
+            return refuse(
+                call.at,
+                "write its fields: `{ status: ['NEW', 'DONE'], count: 0 }`",
+            );
+        };
+        if args.len() > expected {
+            return refuse(args[expected].at, "there is an argument too many");
+        }
+        if props.is_empty() {
+            return refuse(call.at, "it has no fields, so nothing in it can change");
+        }
+        let fields = props.iter().map(|p| self.field(p)).collect::<Read<_>>()?;
+        self.entities.push(Entity {
+            name: name.to_string(),
+            rows,
+            fields,
+        });
+        Ok(self.entities.len() - 1)
+    }
+
+    fn ids(&mut self, label: &str, count: &Expr) -> Read<Vec<String>> {
+        if let ExprKind::List(items) = &count.kind {
+            let mut ids: Vec<String> = Vec::new();
+            for i in items {
+                let id = self.text(Some(i), count, "an id")?;
+                if ids.contains(&id) {
+                    return refuse(i.at, format!("the id '{id}' is here twice"));
+                }
+                ids.push(id);
+            }
+            if ids.is_empty() {
+                return refuse(count.at, "the list has no ids");
+            }
+            return Ok(ids);
+        }
+        let n = self.number(count, "how many")?;
+        if n > MAX_ROWS {
+            return refuse(
+                count.at,
+                format!("at most {MAX_ROWS}. Two of each are enough to find a race"),
+            );
+        }
+        let stem = super::names::slug(label).to_lowercase();
+        Ok((1..=n).map(|i| format!("{stem}{i}")).collect())
+    }
+
+    fn field(&mut self, p: &Prop) -> Read<Field> {
+        let (ty, start) = if let ExprKind::List(items) = &p.value.kind {
+            let mut words: Vec<String> = Vec::new();
+            for i in items {
+                let word = self.text(Some(i), &p.value, "a word")?;
+                if words.contains(&word) {
+                    return refuse(i.at, format!("the word '{word}' is here twice"));
+                }
+                words.push(word);
+            }
+            let Some(first) = words.first().cloned() else {
+                return refuse(p.at, "a status needs its words, and starts with the first");
+            };
+            (
+                Type::Text(Words::These(words)),
+                Value::Lit(Lit::Text(first)),
+            )
+        } else {
+            let (value, ty) = self.start(&p.value)?;
+            let ty = match ty {
+                Type::Text(_) => Type::Text(Words::Any),
+                Type::Row(_) => return refuse(p.at, "a field does not keep a row"),
+                other => other,
+            };
+            (ty, value)
+        };
+        Ok(Field {
+            name: p.name.clone(),
+            ty,
+            start,
+        })
+    }
+
+    fn mutant(&mut self, call: &Expr, named: bool) -> Read<MutantId> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the defect")?;
+        if self.mutants.iter().any(|m| m.label == label) {
+            return refuse(call.at, format!("there is already a mutant '{label}'"));
+        }
+        let id = self.mutants.len();
+        self.mutants.push(Mutant {
+            label,
+            breaks: Vec::new(),
+            at: call.at,
+        });
+        let is_swap = |r: &Self, e: &Expr| r.word_called(e) == Some("swap");
+        let split = args[1..]
+            .iter()
+            .position(|a| is_swap(self, a))
+            .map_or(args.len(), |i| i + 1);
+        let mut breaks = Vec::new();
+        for a in &args[1..split] {
+            breaks.push((a.at, self.text(Some(a), call, "what it breaks")?));
+        }
+        if breaks.is_empty() {
+            return refuse(call.at, "say which `never` it breaks");
+        }
+        self.breaks.push(breaks);
+        for a in &args[split..] {
+            if !is_swap(self, a) {
+                return refuse(a.at, "after the first `swap(...)` there are only others");
+            }
+            if named {
+                return refuse(
+                    call.at,
+                    "a mutant with `swap` is not a value: write it alone, without `const`",
+                );
+            }
+            let of_constant = called(a).is_some_and(|(_, args)| {
+                matches!(args.first().map(|e| &e.kind), Some(ExprKind::Name(n))
+                    if matches!(self.lookup(n), Some(Named::Const(_))))
+            });
+            match of_constant {
+                true => self.swap(id, a)?,
+                false => self.function_swaps.push((id, a.clone())),
+            }
+        }
+        if !named && split == args.len() {
+            return refuse(
+                call.at,
+                "this mutant changes nothing: say what is different with it, \
+                 `swap(enough, () => true)`",
+            );
+        }
+        Ok(id)
+    }
+
+    /// `swap(name, other)`: with this mutant, `name` is `other`.
+    fn swap(&mut self, mutant: MutantId, call: &Expr) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        let [what, other] = args else {
+            return refuse(call.at, "write `swap(name, other)`");
+        };
+        let named = match &what.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                None => return self.unknown(what.at, n),
+                found => found,
+            },
+            _ => None,
+        };
+        let twice = "this mutant already swaps it";
+        match named {
+            Some(Named::Function(f)) => {
+                let ExprKind::Function(source) = &other.kind else {
+                    return refuse(
+                        other.at,
+                        "write the function that takes its place: `() => ...`",
+                    );
+                };
+                self.function(f)?;
+                let signature = &self.signatures[&f];
+                let (params, gives) = (signature.params.clone(), signature.gives.clone());
+                if source.is_async != signature.is_async {
+                    return refuse(other.at, "both are `async`, or none is");
+                }
+                let (version, _, found) = self.version(source, Some(&params))?;
+                let ok = match (&found, &gives) {
+                    (Some(a), Some(b)) => fits(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !ok {
+                    let say = |t: &Option<Type>| {
+                        t.as_ref()
+                            .map_or("nothing".into(), |t| describe(t, &self.entities))
+                    };
+                    return refuse(
+                        other.at,
+                        format!(
+                            "this gives {}, and the real one gives {}",
+                            say(&found),
+                            say(&gives)
+                        ),
+                    );
+                }
+                let mut uses = Uses::default();
+                uses.code(&version.code);
+                if self.reach(uses).functions.contains(&f) {
+                    return refuse(other.at, CIRCLE);
+                }
+                let function = self.functions.get_mut(&f).expect("it was read");
+                // Whoever calls it was read as a caller of something that changes nothing.
+                if matches!(function.real.code, Code::Value(_))
+                    && matches!(version.code, Code::Steps(_))
+                {
+                    return refuse(
+                        other.at,
+                        "the real one is one expression, so this one has to be too: `() => ...`",
+                    );
+                }
+                if function.swaps.iter().any(|(m, _)| *m == mutant) {
+                    return refuse(what.at, twice);
+                }
+                function.swaps.push((mutant, version));
+                Ok(())
+            }
+            Some(Named::Const(c)) => {
+                let (value, ty) = self.start(other)?;
+                let Some(both) = either(&self.constant_types[c], &ty) else {
+                    let real = describe(&self.constant_types[c], &self.entities);
+                    return refuse(other.at, format!("the real one is {real}"));
+                };
+                let mut uses = Uses::default();
+                uses.value(&value);
+                if self.reach(uses).constants.contains(&c) {
+                    return refuse(other.at, CIRCLE);
+                }
+                if self.fixed_uses.borrow().contains(&c) {
+                    return refuse(
+                        what.at,
+                        "this constant also gives a name, a text, `times` or how many rows there \
+                         are, which are the same with any mutant. Use another constant there",
+                    );
+                }
+                if both != self.constant_types[c] {
+                    // Who was read before knows only the words it had.
+                    let used = (0..self.constants.len())
+                        .map(|other| self.uses_of_constant(other))
+                        .chain(self.functions.keys().map(|f| self.uses_of_function(*f)))
+                        .chain(self.starts.iter().map(|(_, start)| {
+                            let mut uses = Uses::default();
+                            uses.value(start);
+                            uses
+                        }))
+                        .any(|uses| uses.constants.contains(&c));
+                    if used {
+                        return refuse(
+                            what.at,
+                            "what uses this constant was read with the words it has: swap that, \
+                             or give it one of the same words",
+                        );
+                    }
+                }
+                self.constant_types[c] = both;
+                let constant = &mut self.constants[c];
+                if constant.swaps.iter().any(|(m, _)| *m == mutant) {
+                    return refuse(what.at, twice);
+                }
+                constant.swaps.push((mutant, value));
+                Ok(())
+            }
+            _ => refuse(
+                what.at,
+                "`swap` takes the name of a function or of a constant of this file",
+            ),
+        }
+    }
+
+    fn flow(&mut self, call: &Expr) -> Read<usize> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the name")?;
+        if self.flows.iter().any(|f| f.label == label) {
+            return refuse(call.at, format!("there is already a flow '{label}'"));
+        }
+        let Some((
+            Expr {
+                kind: ExprKind::Function(source),
+                ..
+            },
+            middle,
+        )) = args[1..].split_last()
+        else {
+            return refuse(
+                call.at,
+                "a flow ends with its function: `flow('pay', async () => { ... })`",
+            );
+        };
+        if !source.is_async {
+            return refuse(source.at, "a flow is an `async` function");
+        }
+        let (mut each, mut times) = (None, None);
+        for (i, a) in middle.iter().enumerate() {
+            match &a.kind {
+                ExprKind::Object(props) if i + 1 == middle.len() => {
+                    for p in props {
+                        match p.name.as_str() {
+                            "times" => times = Some(self.number(&p.value, "`times`")?),
+                            "atOnce" => {
+                                return refuse(
+                                    p.at,
+                                    "`atOnce` is not supported yet: this flow never waits, so \
+                                     each run ends before another begins",
+                                );
+                            }
+                            other => {
+                                return refuse(p.at, format!("a flow has no option `{other}`"));
+                            }
+                        }
+                    }
+                }
+                _ if i == 0 => each = Some(self.many(a)?),
+                _ => {
+                    return refuse(
+                        a.at,
+                        "write `flow(name, rows, { times }, async (row) => ...)`",
+                    );
+                }
+            }
+        }
+        self.flows.push(PendingFlow {
+            label,
+            each,
+            times,
+            source: (**source).clone(),
+        });
+        Ok(self.flows.len() - 1)
+    }
+
+    fn many(&mut self, e: &Expr) -> Read<EntityId> {
+        if let ExprKind::Name(n) = &e.kind {
+            match self.lookup(n) {
+                Some(Named::Entity(id)) if self.entities[id].rows.is_some() => return Ok(id),
+                None => return self.unknown(e.at, n),
+                _ => {}
+            }
+        }
+        refuse(e.at, "this has to be a `many`")
+    }
+
+    fn finish(mut self, later: Vec<Expr>) -> Read<Program> {
+        for f in 0..self.sources.len() {
+            self.function(f)?;
+        }
+        for (at, value) in &self.starts {
+            self.must_be_fixed(*at, value)?;
+        }
+        let mut flows = Vec::new();
+        for f in std::mem::take(&mut self.flows) {
+            flows.push(self.flow_body(f)?);
+        }
+        for ty in std::mem::take(&mut self.aliases) {
+            self.type_of(&ty)?;
+        }
+        for call in &later {
+            match self.word_called(call) {
+                Some("never") => self.never(call)?,
+                Some("scenario" | "regression") => self.scenario(call, &flows)?,
+                Some("service") => {
+                    let (_, args) = called(call).expect("a call");
+                    if args.is_empty() {
+                        return refuse(call.at, "name the service");
+                    }
+                    for a in args {
+                        self.text(Some(a), call, "a service")?;
+                    }
+                }
+                Some(LIVES_IN) => self.lives_in(call)?,
+                Some(word) => {
+                    return refuse(
+                        call.at,
+                        format!("`{word}` does not belong at the top of a flow file"),
+                    );
+                }
+                None => {
+                    let (callee, _) = called(call).expect("a call");
+                    if let ExprKind::Name(n) = &callee.kind
+                        && self.lookup(n).is_none()
+                    {
+                        return self.unknown(callee.at, n);
+                    }
+                    return refuse(call.at, "nothing runs here: this call does nothing");
+                }
+            }
+        }
+        for (m, breaks) in std::mem::take(&mut self.breaks).into_iter().enumerate() {
+            for (at, sentence) in breaks {
+                let Some(rule) = self.nevers.iter().position(|n| n.label == sentence) else {
+                    return refuse(at, format!("there is no `never('{sentence}', ...)`"));
+                };
+                if self.mutants[m].breaks.contains(&rule) {
+                    return refuse(at, "this rule is here twice");
+                }
+                self.mutants[m].breaks.push(rule);
+            }
+        }
+        if self.nevers.is_empty() {
+            return Err(super::ast::Refusal {
+                at: None,
+                message: "there is no `never`, so nothing would be checked".into(),
+            });
+        }
+        if flows.is_empty() {
+            return Err(super::ast::Refusal {
+                at: None,
+                message: "there is no `flow`, so nothing ever happens".into(),
+            });
+        }
+        self.check_sizes(&flows)?;
+        let functions = (0..self.sources.len())
+            .map(|f| self.functions.remove(&f).expect("every function was read"))
+            .collect();
+        Ok(Program {
+            entities: self.entities,
+            constants: self.constants,
+            functions,
+            mutants: self.mutants,
+            flows,
+            nevers: self.nevers,
+        })
+    }
+
+    fn never(&mut self, call: &Expr) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the sentence")?;
+        if self.nevers.iter().any(|n| n.label == label) {
+            return refuse(call.at, format!("there is already a `never('{label}')`"));
+        }
+        let [_, rule] = args else {
+            return refuse(call.at, "write `never('what', () => ...)`");
+        };
+        let is = match &rule.kind {
+            ExprKind::Function(f) if f.returns.is_some() => return Self::no_return_type(f),
+            ExprKind::Function(f) => match &f.body {
+                Body::Value(v) if !f.is_async && f.params.is_empty() => {
+                    self.scopes.push(HashMap::new());
+                    let is = self.condition(v)?;
+                    self.scopes.pop();
+                    is
+                }
+                _ => return refuse(rule.at, "a `never` is one expression: `() => ...`"),
+            },
+            _ => return refuse(rule.at, "a `never` is one expression: `() => ...`"),
+        };
+        if !self.reads_state(&is) {
+            return refuse(
+                rule.at,
+                "this rule reads nothing that changes, so it would say the same always",
+            );
+        }
+        self.nevers.push(Never {
+            label,
+            is,
+            at: call.at,
+        });
+        Ok(())
+    }
+
+    /// A fixed path, run against the service by other commands. Here its calls
+    /// have to exist.
+    fn scenario(&mut self, call: &Expr, flows: &[Flow]) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the name")?;
+        if self.scenarios.contains(&label) {
+            return refuse(call.at, format!("there is already one named '{label}'"));
+        }
+        self.scenarios.push(label);
+        let steps = match args {
+            [
+                _,
+                Expr {
+                    kind: ExprKind::Function(f),
+                    ..
+                },
+            ] => match &f.body {
+                _ if f.returns.is_some() => return Self::no_return_type(f),
+                Body::Block(steps) if f.params.is_empty() && f.is_async && !steps.is_empty() => {
+                    steps
+                }
+                _ => return refuse(f.at, "write the steps: `async () => { await pay('t1') }`"),
+            },
+            _ => return refuse(call.at, "write `scenario('name', async () => { ... })`"),
+        };
+        for s in steps {
+            let StmtKind::Expr(Expr {
+                kind: ExprKind::Await(step),
+                ..
+            }) = &s.kind
+            else {
+                return refuse(s.at, "a step is `await flow(...)` or `await together(...)`");
+            };
+            if self.word_called(step) == Some("together") {
+                let (_, calls) = called(step).expect("a call");
+                if calls.len() < 2 {
+                    return refuse(step.at, "`together` takes two calls or more");
+                }
+                for c in calls {
+                    self.start_of_flow(c, flows)?;
+                }
+            } else {
+                self.start_of_flow(step, flows)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_of_flow(&mut self, step: &Expr, flows: &[Flow]) -> Read<()> {
+        let flow = called(step).and_then(|(callee, args)| match &callee.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Flow(f)) => Some((&flows[f], args)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some((flow, args)) = flow else {
+            return refuse(
+                step.at,
+                "a step calls a flow of this file: `const pay = flow(...)`",
+            );
+        };
+        match (flow.each, args) {
+            (None, []) => Ok(()),
+            (None, _) => refuse(step.at, format!("'{}' is not about a row", flow.label)),
+            (Some(e), [id]) => {
+                let text = self.text(Some(id), step, "the id")?;
+                let rows = self.entities[e].rows.as_ref().expect("a many");
+                if rows.contains(&text) {
+                    return Ok(());
+                }
+                refuse(
+                    id.at,
+                    format!("there is no '{text}'. The ids are {}", quoted(rows)),
+                )
+            }
+            (Some(_), _) => refuse(step.at, "say which row: `await open('t1')`"),
+        }
+    }
+
+    /// Where something is in the service. `check` does not read it, so it only
+    /// has to name what exists.
+    fn lives_in(&mut self, call: &Expr) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        let (thing, source, how) = match args {
+            [t, s] => (t, s, None),
+            [t, s, h] => (t, s, Some(h)),
+            _ => {
+                return refuse(
+                    call.at,
+                    format!("write `{LIVES_IN}(wallet, GET('/state'))`"),
+                );
+            }
+        };
+        let entity = match &thing.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Entity(e)) => e,
+                None => return self.unknown(thing.at, n),
+                _ => return refuse(thing.at, "only a `one` or a `many` lives somewhere"),
+            },
+            _ => return refuse(thing.at, "only a `one` or a `many` lives somewhere"),
+        };
+        let (word, parts) = (self.word_called(source), called(source).map(|c| c.1));
+        match (word, parts) {
+            (Some("GET"), Some([path])) => {
+                self.text(Some(path), source, "the path")?;
+            }
+            (Some("table"), Some([name, condition])) => {
+                self.text(Some(name), source, "the table")?;
+                self.text(Some(condition), source, "the condition")?;
+            }
+            _ => {
+                return refuse(
+                    source.at,
+                    "write `GET('/path')` or `table('name', 'condition')`",
+                );
+            }
+        }
+        match how {
+            Some(Expr {
+                kind: ExprKind::Object(props),
+                ..
+            }) => {
+                for p in props {
+                    let fields = &self.entities[entity].fields;
+                    if !fields.iter().any(|f| f.name == p.name) {
+                        return self.no_field(p.at, entity, &p.name);
+                    }
+                    self.text(Some(&p.value), call, "where the field is")?;
+                }
+            }
+            Some(e) => {
+                self.text(Some(e), call, "where the fields are")?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    // ---- functions ----
+
+    /// Reads a function the first time that something needs it.
+    fn function(&mut self, id: FunctionId) -> Read<()> {
+        if self.functions.contains_key(&id) {
+            return Ok(());
+        }
+        let source = self.sources[id].clone();
+        if self.reading.contains(&id) {
+            return refuse(source.at, "a function that calls itself is not supported");
+        }
+        self.reading.push(id);
+        let (version, params, gives) = self.version(&source, None)?;
+        self.reading.pop();
+        self.signatures.insert(
+            id,
+            Signature {
+                is_async: source.is_async,
+                source,
+                params,
+                gives,
+            },
+        );
+        self.functions.insert(
+            id,
+            Function {
+                real: version,
+                swaps: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// One body with its parameters. `given` are the types that the parameters
+    /// have when the body does not say them.
+    fn version(
+        &mut self,
+        source: &Source,
+        given: Option<&[Type]>,
+    ) -> Read<(Version, Vec<Type>, Option<Type>)> {
+        // The body sees the names of the file, not those of who calls it.
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let returns = std::mem::take(&mut self.returns);
+        if let Some(given) = given
+            && source.params.len() > given.len()
+        {
+            return refuse(source.at, "it has more parameters than the real one");
+        }
+        let (mut params, mut types) = (Vec::new(), Vec::new());
+        for (i, p) in source.params.iter().enumerate() {
+            let expected = given.map(|g| &g[i]);
+            let ty = match (&p.ty, expected) {
+                (Some(t), expected) => {
+                    let ty = self.type_of(t)?;
+                    if expected.is_some_and(|e| !fits(e, &ty)) {
+                        return refuse(p.at, "the real one has another type here");
+                    }
+                    ty
+                }
+                (None, Some(e)) => e.clone(),
+                (None, None) => {
+                    return refuse(
+                        p.at,
+                        format!(
+                            "say the type of `{0}`: `{0}: number`, or `{0}: Each<typeof rows>`",
+                            p.name
+                        ),
+                    );
+                }
+            };
+            params.push(self.local(p.at, &p.name, ty.clone(), true)?);
+            types.push(ty);
+        }
+        let (code, gives) = match &source.body {
+            Body::Value(e) => self.short_body(e)?,
+            Body::Block(list) => {
+                let steps = self.steps(list, Place::Function)?;
+                let gives = self.given_back(source.at, &steps)?;
+                (Code::Steps(steps), gives)
+            }
+        };
+        let gives = match &source.returns {
+            Some(t) => self.declared_return(t, source.is_async, gives)?,
+            None => gives,
+        };
+        self.scopes = scopes;
+        self.returns = returns;
+        Ok((Version { params, code }, types, gives))
+    }
+
+    /// `() => expression`. A call to a function that changes something is a step.
+    fn short_body(&mut self, e: &Expr) -> Read<(Code, Option<Type>)> {
+        if let Some((f, args, gives)) = self.changing_call(e)? {
+            let step = match gives {
+                Some(_) => Step::Return(Some(Value::Call(f, args))),
+                None => Step::Do(f, args),
+            };
+            return Ok((Code::Steps(vec![step]), gives));
+        }
+        let (value, ty) = self.pure(e)?;
+        Ok((Code::Value(value), Some(ty)))
+    }
+
+    /// The type that the `return`s of a body give, which has to be the same in every path.
+    fn given_back(&mut self, at: At, steps: &[Step]) -> Read<Option<Type>> {
+        let returns = std::mem::take(&mut self.returns);
+        let mut all: Option<Type> = None;
+        for (at, ty) in &returns {
+            all = match (all, ty) {
+                (None, ty) => ty.clone(),
+                (Some(a), Some(b)) => match either(&a, b) {
+                    Some(t) => Some(t),
+                    None => {
+                        return refuse(
+                            *at,
+                            format!(
+                                "this gives {}, and another `return` gives {}",
+                                describe(b, &self.entities),
+                                describe(&a, &self.entities)
+                            ),
+                        );
+                    }
+                },
+                (a, None) => a,
+            };
+        }
+        let silent = returns.iter().find(|(_, t)| t.is_none()).map(|(at, _)| *at);
+        if all.is_some() && (silent.is_some() || !always_ends(steps)) {
+            return refuse(
+                silent.unwrap_or(at),
+                "this function gives a value in one path and nothing in another",
+            );
+        }
+        Ok(all)
+    }
+
+    /// What a function says that it gives, which the body has to fit.
+    fn declared_return(
+        &mut self,
+        t: &TypeExpr,
+        is_async: bool,
+        gives: Option<Type>,
+    ) -> Read<Option<Type>> {
+        let inner = match (&t.kind, is_async) {
+            (TypeKind::Promise(inner), true) => inner,
+            (_, true) => return refuse(t.at, "an `async` function gives a `Promise<...>`"),
+            _ => t,
+        };
+        let says = match &inner.kind {
+            TypeKind::Nothing => None,
+            _ => Some(self.type_of(inner)?),
+        };
+        let ok = match (&gives, &says) {
+            (None, None) => true,
+            (Some(g), Some(s)) => fits(g, s),
+            _ => false,
+        };
+        if ok {
+            return Ok(says);
+        }
+        let found = gives.map_or("nothing".into(), |g| describe(&g, &self.entities));
+        refuse(t.at, format!("the function gives {found}"))
+    }
+
+    /// Functions that anabasis calls: what they give is known.
+    fn no_return_type(f: &Source) -> Read<()> {
+        match &f.returns {
+            Some(t) => refuse(
+                t.at,
+                "leave the type out: what this function gives is known",
+            ),
+            None => Ok(()),
+        }
+    }
+
+    fn type_of(&mut self, t: &TypeExpr) -> Read<Type> {
+        match &t.kind {
+            TypeKind::Number => Ok(Type::Number),
+            TypeKind::Boolean => Ok(Type::Bool),
+            TypeKind::Text => Ok(Type::Text(Words::Any)),
+            TypeKind::Word(w) => Ok(Type::Text(Words::These(vec![w.clone()]))),
+            TypeKind::Union(all) => {
+                let mut out: Option<Type> = None;
+                for one in all {
+                    let ty = self.type_of(one)?;
+                    out = match out {
+                        None => Some(ty),
+                        Some(before) => match either(&before, &ty) {
+                            Some(both) => Some(both),
+                            None => return refuse(one.at, "a value has one type only"),
+                        },
+                    };
+                }
+                Ok(out.expect("a union has members"))
+            }
+            TypeKind::Each(rows) => {
+                if !matches!(self.names.get("Each"), Some(Named::Word(_))) {
+                    return self.unknown(t.at, "Each");
+                }
+                let e = Expr {
+                    at: t.at,
+                    kind: ExprKind::Name(rows.clone()),
+                };
+                Ok(Type::Row(self.many(&e)?))
+            }
+            TypeKind::Alias(name) if self.alias_types.contains_key(name) => {
+                Ok(self.alias_types[name].clone())
+            }
+            TypeKind::Alias(name) => match self.names.get(name).cloned() {
+                Some(Named::Type(ty)) => {
+                    // An alias of itself would never end.
+                    let this = self.names.remove(name).expect("it is there");
+                    let found = self.type_of(&ty);
+                    self.names.insert(name.clone(), this);
+                    let found = found?;
+                    self.alias_types.insert(name.clone(), found.clone());
+                    Ok(found)
+                }
+                _ => refuse(
+                    t.at,
+                    format!("this file does not declare the type `{name}`"),
+                ),
+            },
+            TypeKind::Nothing | TypeKind::Promise(_) => {
+                refuse(t.at, "this is not the type of a value")
+            }
+        }
+    }
+
+    fn flow_body(&mut self, f: PendingFlow) -> Read<Flow> {
+        Self::no_return_type(&f.source)?;
+        self.scopes = vec![HashMap::new()];
+        self.returns.clear();
+        let row = match (f.source.params.as_slice(), f.each) {
+            ([], _) => None,
+            ([p], Some(e)) => {
+                if let Some(t) = &p.ty
+                    && self.type_of(t)? != Type::Row(e)
+                {
+                    return refuse(t.at, "this flow is about a row of its `many`");
+                }
+                Some(self.local(p.at, &p.name, Type::Row(e), false)?)
+            }
+            ([p], None) => {
+                return refuse(
+                    p.at,
+                    "this flow is not about a row: say which, `flow('name', rows, async (row) => ...)`",
+                );
+            }
+            ([_, p, ..], _) => return refuse(p.at, "a flow has one parameter, its row"),
+        };
+        let Body::Block(list) = &f.source.body else {
+            return refuse(
+                f.source.at,
+                "write the flow in a block: `async () => { ... }`",
+            );
+        };
+        let begins = "a flow begins with the request that starts it: `await POST('/path')`";
+        let Some((first, rest)) = list.split_first() else {
+            return refuse(f.source.at, begins);
+        };
+        let request = match &first.kind {
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Await(call),
+                ..
+            }) if self
+                .word_called(call)
+                .is_some_and(|w| REQUESTS.contains(&w)) =>
+            {
+                call
+            }
+            StmtKind::Expr(call)
+                if self
+                    .word_called(call)
+                    .is_some_and(|w| REQUESTS.contains(&w)) =>
+            {
+                return refuse(call.at, "wait for the request: `await POST(...)`");
+            }
+            _ => return refuse(first.at, begins),
+        };
+        self.request(request)?;
+        let steps = self.steps(rest, Place::Flow)?;
+        if let Some((at, _)) = self.returns.iter().find(|(_, t)| t.is_some()) {
+            return refuse(*at, "nobody gets what a flow returns: use `return` alone");
+        }
+        self.scopes.clear();
+        Ok(Flow {
+            label: f.label,
+            each: f.each,
+            times: f.times,
+            row,
+            steps,
+            at: request.at,
+        })
+    }
+
+    /// `POST(path, body, options)`. The model does not use what it sends, so it
+    /// only has to be something a test can send.
+    fn request(&mut self, call: &Expr) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        let Some(path) = args.first() else {
+            return refuse(call.at, "the path is missing");
+        };
+        // The row may be in it: `/orders/${order}`.
+        if !matches!(path.kind, ExprKind::Template(..)) {
+            self.text(Some(path), call, "the path")?;
+        }
+        self.sent(path)?;
+        if let Some(body) = args.get(1) {
+            if !matches!(body.kind, ExprKind::Object(_)) {
+                return refuse(body.at, "the body is an object: `{ amount: 1 }`");
+            }
+            self.sent(body)?;
+        }
+        match args.get(2) {
+            Some(Expr {
+                kind: ExprKind::Object(props),
+                ..
+            }) => {
+                for p in props {
+                    match (p.name.as_str(), &p.value.kind) {
+                        ("as", _) => {
+                            self.text(Some(&p.value), call, "who asks")?;
+                        }
+                        ("headers", ExprKind::Object(_)) => self.sent(&p.value)?,
+                        ("headers", _) => return refuse(p.at, "write the headers as an object"),
+                        (other, _) => {
+                            return refuse(p.at, format!("a request has no option `{other}`"));
+                        }
+                    }
+                }
+            }
+            Some(e) => return refuse(e.at, "the options are an object: `{ as: 'admin' }`"),
+            None => {}
+        }
+        match args.get(3) {
+            Some(extra) => refuse(extra.at, "there is an argument too many"),
+            None => Ok(()),
+        }
+    }
+
+    fn sent(&mut self, e: &Expr) -> Read<()> {
+        match &e.kind {
+            ExprKind::Object(props) => props.iter().try_for_each(|p| self.sent(&p.value)),
+            ExprKind::List(items) => items.iter().try_for_each(|i| self.sent(i)),
+            ExprKind::Template(_, values) => values.iter().try_for_each(|v| self.sent(v)),
+            _ => {
+                let (value, ty) = self.pure(e)?;
+                if matches!(ty, Type::Row(_)) || self.fixed(&value).is_some() {
+                    return Ok(());
+                }
+                refuse(e.at, "a request sends fixed values or the row of the flow")
+            }
+        }
+    }
+
+    // ---- steps ----
+
+    fn block(&mut self, list: &[Stmt], place: Place) -> Read<Vec<Step>> {
+        self.scopes.push(HashMap::new());
+        let steps = self.steps(list, place);
+        self.scopes.pop();
+        steps
+    }
+
+    fn steps(&mut self, list: &[Stmt], place: Place) -> Read<Vec<Step>> {
+        let mut out = Vec::new();
+        for s in list {
+            if always_ends(&out) {
+                return refuse(s.at, "this never happens: every path above has returned");
+            }
+            self.step(s, place, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn step(&mut self, s: &Stmt, place: Place, out: &mut Vec<Step>) -> Read<()> {
+        match &s.kind {
+            StmtKind::Block(list) => {
+                // Names were resolved, so the steps need no block of their own.
+                out.extend(self.block(list, place)?);
+            }
+            StmtKind::If(cond, yes, no) => {
+                let cond = self.condition(cond)?;
+                let yes = self.block(yes, place)?;
+                let no = self.block(no, place)?;
+                out.push(Step::If(cond, yes, no));
+            }
+            StmtKind::Return(None) => {
+                self.returns.push((s.at, None));
+                out.push(Step::Return(None));
+            }
+            StmtKind::Return(Some(e)) if self.word_called(e) == Some("refused") => {
+                let (_, args) = called(e).expect("a call");
+                if let Some(a) = args.first() {
+                    return refuse(a.at, "`refused()` takes nothing");
+                }
+                if place != Place::Flow {
+                    return refuse(
+                        e.at,
+                        "`refused()` answers a request, so it goes in the flow",
+                    );
+                }
+                out.push(Step::Refused(e.at));
+            }
+            StmtKind::Return(Some(e)) => {
+                let (value, ty) = self.value(e, Position::Whole)?;
+                self.returns.push((s.at, Some(ty)));
+                out.push(Step::Return(Some(value)));
+            }
+            StmtKind::Let {
+                name,
+                changes,
+                ty,
+                value,
+            } => {
+                if let ExprKind::Function(f) = &value.kind {
+                    return refuse(f.at, "write the function at the top of the file");
+                }
+                // In JavaScript the outer one is hidden from the start of the block,
+                // so a line above this one that reads it would fail.
+                if self.lookup(name).is_some() {
+                    return refuse(
+                        s.at,
+                        format!("the name `{name}` is already used: pick another"),
+                    );
+                }
+                let (v, found) = self.value(value, Position::Whole)?;
+                let ty = match ty {
+                    Some(t) => {
+                        let ty = self.type_of(t)?;
+                        self.must_fit(value.at, &found, &ty)?;
+                        ty
+                    }
+                    None if *changes && is_text_written(value) => Type::Text(Words::Any),
+                    None => found,
+                };
+                let id = self.local(s.at, name, ty, *changes)?;
+                out.push(Step::Local(id, SetOp::To, v));
+            }
+            StmtKind::Set(target, op, e) => {
+                let (value, found) = self.value(e, Position::Whole)?;
+                let (step, ty) = self.change(target, *op, value)?;
+                if *op != SetOp::To && (ty != Type::Number || found != Type::Number) {
+                    return refuse(s.at, "only a number goes up or down");
+                }
+                self.must_fit(e.at, &found, &ty)?;
+                out.push(step);
+            }
+            StmtKind::Expr(e) => {
+                if self.word_called(e) == Some("refused") {
+                    return refuse(
+                        e.at,
+                        "write `return refused()`, so that nothing else happens",
+                    );
+                }
+                match self.changing_call(e)? {
+                    Some((f, args, _)) => out.push(Step::Do(f, args)),
+                    None => {
+                        self.pure(e)?;
+                        return refuse(
+                            e.at,
+                            "this form is not part of a flow: a value that nobody uses",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, target: &Expr, op: SetOp, value: Value) -> Read<(Step, Type)> {
+        if let ExprKind::Name(n) = &target.kind {
+            return match self.lookup(n) {
+                Some(Named::Local(id)) if self.locals[id].changes => {
+                    Ok((Step::Local(id, op, value), self.locals[id].ty.clone()))
+                }
+                Some(Named::Local(_)) => refuse(
+                    target.at,
+                    format!("`{n}` does not change: declare it with `let`"),
+                ),
+                None => self.unknown(target.at, n),
+                _ => refuse(target.at, format!("`{n}` cannot change")),
+            };
+        }
+        match self.pure(target)? {
+            (Value::Field(entity, field, row), ty) => Ok((
+                Step::Field {
+                    entity,
+                    field,
+                    row: row.map(|r| *r),
+                    op,
+                    value,
+                    at: target.at,
+                },
+                ty,
+            )),
+            _ => refuse(target.at, "this cannot change"),
+        }
+    }
+
+    fn must_fit(&self, at: At, from: &Type, to: &Type) -> Read<()> {
+        if fits(from, to) {
+            return Ok(());
+        }
+        refuse(
+            at,
+            format!(
+                "this is {}, and the place takes {}",
+                describe(from, &self.entities),
+                describe(to, &self.entities)
+            ),
+        )
+    }
+
+    // ---- values ----
+
+    fn condition(&mut self, e: &Expr) -> Read<Value> {
+        let (value, ty) = self.pure(e)?;
+        if ty != Type::Bool {
+            return refuse(
+                e.at,
+                "a condition is true or false: compare it with something, such as `> 0`",
+            );
+        }
+        Ok(value)
+    }
+
+    /// A call to a function that does more than give a value, with or without `await`.
+    #[allow(clippy::type_complexity)]
+    fn changing_call(&mut self, e: &Expr) -> Read<Option<(FunctionId, Vec<Value>, Option<Type>)>> {
+        let (call, waits) = match &e.kind {
+            ExprKind::Await(inner) => (&**inner, true),
+            _ => (e, false),
+        };
+        let function = called(call).and_then(|(callee, args)| match &callee.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Function(f)) => Some((f, n.clone(), args)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some((f, name, args)) = function else {
+            if !waits {
+                return Ok(None);
+            }
+            return match self.word_called(call) {
+                Some(w) if REQUESTS.contains(&w) => {
+                    refuse(call.at, "a request only starts a flow, in its first line")
+                }
+                _ => {
+                    if let Some((callee, _)) = called(call)
+                        && let ExprKind::Name(n) = &callee.kind
+                        && self.lookup(n).is_none()
+                    {
+                        return self.unknown(callee.at, n);
+                    }
+                    refuse(e.at, "a flow does not know how to wait for this")
+                }
+            };
+        };
+        self.function(f)?;
+        let is_async = self.signatures[&f].is_async;
+        if is_async && !waits {
+            return refuse(
+                call.at,
+                format!("`{name}` is `async`: call it with `await {name}(...)`"),
+            );
+        }
+        if waits && !is_async {
+            return refuse(
+                e.at,
+                format!("`{name}` does not wait: leave the `await` out"),
+            );
+        }
+        if !is_async && self.functions[&f].is_value() {
+            return Ok(None);
+        }
+        let args = self.arguments(f, call, args)?;
+        Ok(Some((f, args, self.signatures[&f].gives.clone())))
+    }
+
+    fn arguments(&mut self, f: FunctionId, call: &Expr, args: &[Expr]) -> Read<Vec<Value>> {
+        let (count, names) = {
+            let s = &self.signatures[&f];
+            let names: Vec<_> = s.source.params.iter().map(|p| p.name.clone()).collect();
+            (s.params.len(), names)
+        };
+        if args.len() > count {
+            return refuse(args[count].at, "there is an argument too many");
+        }
+        if args.len() < count {
+            return refuse(call.at, format!("`{}` is missing", names[args.len()]));
+        }
+        let mut out = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let (value, ty) = self.pure(a)?;
+            let to = self.signatures[&f].params[i].clone();
+            self.must_fit(a.at, &ty, &to)?;
+            out.push(value);
+        }
+        Ok(out)
+    }
+
+    fn pure(&mut self, e: &Expr) -> Read<(Value, Type)> {
+        self.value(e, Position::Part)
+    }
+
+    fn value(&mut self, e: &Expr, position: Position) -> Read<(Value, Type)> {
+        if matches!(e.kind, ExprKind::Call(..) | ExprKind::Await(_))
+            && let Some((f, args, gives)) = self.changing_call(e)?
+        {
+            if position == Position::Part {
+                return refuse(
+                    e.at,
+                    "this call does more than give a value: give it a line of its own, \
+                     `const answer = ...`",
+                );
+            }
+            return match gives {
+                Some(ty) => Ok((Value::Call(f, args), ty)),
+                None => refuse(e.at, "this gives no value"),
+            };
+        }
+        let boxed = Box::new;
+        match &e.kind {
+            ExprKind::Number(n) => Ok((Value::Lit(Lit::Number(*n)), Type::Number)),
+            ExprKind::Bool(b) => Ok((Value::Lit(Lit::Bool(*b)), Type::Bool)),
+            ExprKind::Text(t) => Ok(written(t.clone())),
+            ExprKind::Template(texts, values) => {
+                let mut all = texts[0].clone();
+                for (v, after) in values.iter().zip(&texts[1..]) {
+                    let (value, _) = self.pure(v)?;
+                    match self.fixed(&value) {
+                        Some(Lit::Text(t)) => all.push_str(&t),
+                        Some(Lit::Number(n)) => all.push_str(&n.to_string()),
+                        _ => return refuse(v.at, "a text is fixed: only constants go in it"),
+                    }
+                    all.push_str(after);
+                }
+                Ok(written(all))
+            }
+            ExprKind::Name(n) => self.named_value(e.at, n),
+            ExprKind::Field(on, name) => self.field_value(e.at, on, name),
+            ExprKind::Not(a) => Ok((Value::Not(boxed(self.condition(a)?)), Type::Bool)),
+            ExprKind::Minus(a) => Ok((Value::Minus(boxed(self.whole(a)?)), Type::Number)),
+            ExprKind::Choose(c, a, b) => {
+                let c = self.condition(c)?;
+                let (a, ta) = self.pure(a)?;
+                let at = b.at;
+                let (b, tb) = self.pure(b)?;
+                match either(&ta, &tb) {
+                    Some(ty) => Ok((Value::Choose(boxed(c), boxed(a), boxed(b)), ty)),
+                    None => refuse(at, "the two sides give different types"),
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                let ty = match op {
+                    Op::Plus | Op::Minus | Op::Times => Type::Number,
+                    _ => Type::Bool,
+                };
+                let (a, b) = match op {
+                    Op::And | Op::Or => (self.condition(a)?, self.condition(b)?),
+                    Op::Equal | Op::Different => {
+                        let (va, ta) = self.pure(a)?;
+                        let (vb, tb) = self.pure(b)?;
+                        self.may_be_equal(e.at, &ta, &tb)?;
+                        (va, vb)
+                    }
+                    _ => (self.whole(a)?, self.whole(b)?),
+                };
+                Ok((Value::Binary(*op, boxed(a), boxed(b)), ty))
+            }
+            ExprKind::Call(callee, args) => self.call_value(e, callee, args),
+            ExprKind::List(_) => refuse(e.at, "a list only goes in `['A', 'B'].includes(value)`"),
+            ExprKind::Object(_) => refuse(e.at, "an object is not a value of a flow"),
+            ExprKind::Function(_) => refuse(e.at, "a function is not a value of a flow"),
+            ExprKind::Await(_) => refuse(e.at, "a flow does not know how to wait for this"),
+        }
+    }
+
+    fn may_be_equal(&self, at: At, a: &Type, b: &Type) -> Read<()> {
+        if comparable(a, b) {
+            return Ok(());
+        }
+        refuse(
+            at,
+            format!(
+                "these are never equal: one side is {}, the other is {}",
+                describe(a, &self.entities),
+                describe(b, &self.entities)
+            ),
+        )
+    }
+
+    /// A value that has to be a number.
+    fn whole(&mut self, e: &Expr) -> Read<Value> {
+        let (value, ty) = self.pure(e)?;
+        if ty != Type::Number {
+            let found = describe(&ty, &self.entities);
+            return refuse(e.at, format!("this has to be a number, and it is {found}"));
+        }
+        Ok(value)
+    }
+
+    fn named_value(&mut self, at: At, name: &str) -> Read<(Value, Type)> {
+        match self.lookup(name) {
+            Some(Named::Local(id)) => Ok((Value::Local(id), self.locals[id].ty.clone())),
+            Some(Named::Const(id)) => Ok((Value::Const(id), self.constant_types[id].clone())),
+            Some(Named::Defect(id)) => Ok((Value::Defect(id), Type::Bool)),
+            Some(Named::Entity(id)) => match self.entities[id].rows {
+                Some(_) => refuse(
+                    at,
+                    format!(
+                        "`{name}` is many rows: use `some`, `every`, `filter(...).length` or `length`"
+                    ),
+                ),
+                None => refuse(
+                    at,
+                    format!("`{name}` is the whole thing: name one of its fields"),
+                ),
+            },
+            Some(Named::Function(_)) => {
+                refuse(at, format!("`{name}` is a function: call it, `{name}()`"))
+            }
+            Some(_) => refuse(at, format!("`{name}` is not a value")),
+            None => self.unknown(at, name),
+        }
+    }
+
+    fn field_value(&mut self, at: At, on: &Expr, name: &str) -> Read<(Value, Type)> {
+        if name == "length" {
+            // `rows.length` and `rows.filter(...).length`
+            if let ExprKind::Name(n) = &on.kind
+                && let Some(Named::Entity(id)) = self.lookup(n)
+                && let Some(rows) = &self.entities[id].rows
+            {
+                return Ok((Value::Lit(Lit::Number(rows.len() as i64)), Type::Number));
+            }
+            if let Some((callee, args)) = called(on)
+                && let ExprKind::Field(rows, method) = &callee.kind
+                && method == "filter"
+            {
+                let value = self.over(Over::Count, on, rows, args)?;
+                return Ok((value, Type::Number));
+            }
+        }
+        let (entity, row) = match &on.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Entity(id)) if self.entities[id].rows.is_none() => (id, None),
+                Some(Named::Entity(_)) => {
+                    return refuse(
+                        at,
+                        format!("`{n}` is many rows: use `{n}.some((row) => row.{name} ...)`"),
+                    );
+                }
+                _ => self.row(on)?,
+            },
+            _ => self.row(on)?,
+        };
+        let found = self.entities[entity]
+            .fields
+            .iter()
+            .position(|f| f.name == name);
+        match found {
+            Some(f) => {
+                let ty = self.entities[entity].fields[f].ty.clone();
+                Ok((Value::Field(entity, f, row), ty))
+            }
+            None => self.no_field(at, entity, name),
+        }
+    }
+
+    fn row(&mut self, on: &Expr) -> Read<(EntityId, Option<Box<Value>>)> {
+        match self.pure(on)? {
+            (row, Type::Row(e)) => Ok((e, Some(Box::new(row)))),
+            _ => refuse(on.at, "only a `one` or a row has fields"),
+        }
+    }
+
+    fn no_field<T>(&self, at: At, entity: EntityId, name: &str) -> Read<T> {
+        let e = &self.entities[entity];
+        let all: Vec<_> = e.fields.iter().map(|f| f.name.as_str()).collect();
+        refuse(
+            at,
+            format!(
+                "`{}` has no field `{name}`. It has {}",
+                e.name,
+                all.join(", ")
+            ),
+        )
+    }
+
+    fn call_value(&mut self, e: &Expr, callee: &Expr, args: &[Expr]) -> Read<(Value, Type)> {
+        match &callee.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Function(f)) => {
+                    // `changing_call` has read it, and it only gives a value.
+                    let args = self.arguments(f, e, args)?;
+                    let gives = self.signatures[&f].gives.clone().expect("it is a value");
+                    Ok((Value::Call(f, args), gives))
+                }
+                Some(Named::Flow(_)) => refuse(e.at, "a flow does not start another flow"),
+                Some(Named::Word("refused")) => {
+                    refuse(e.at, "`refused()` goes alone: `return refused()`")
+                }
+                Some(Named::Word(w)) if REQUESTS.contains(&w) => {
+                    refuse(e.at, "a request only starts a flow, in its first line")
+                }
+                Some(Named::Word(w)) => refuse(e.at, format!("`{w}` does not belong here")),
+                Some(_) => refuse(e.at, format!("`{n}` is not a function")),
+                None => self.unknown(callee.at, n),
+            },
+            ExprKind::Field(on, method) => match method.as_str() {
+                "some" => Ok((self.over(Over::Some, e, on, args)?, Type::Bool)),
+                "every" => Ok((self.over(Over::Every, e, on, args)?, Type::Bool)),
+                "filter" => refuse(e.at, "count the rows: `rows.filter(...).length`"),
+                "includes" => {
+                    let (ExprKind::List(items), [value]) = (&on.kind, args) else {
+                        return refuse(e.at, "write `['A', 'B'].includes(value)`");
+                    };
+                    let (value, ty) = self.pure(value)?;
+                    let mut among = Vec::new();
+                    for i in items {
+                        let (v, t) = self.pure(i)?;
+                        self.may_be_equal(i.at, &t, &ty)?;
+                        among.push(v);
+                    }
+                    Ok((Value::Among(Box::new(value), among), Type::Bool))
+                }
+                _ => {
+                    if let ExprKind::Name(n) = &on.kind
+                        && self.lookup(n).is_none()
+                    {
+                        return self.unknown(on.at, n);
+                    }
+                    refuse(
+                        e.at,
+                        format!(
+                            "this expression is not supported: there is no `{method}`, only \
+                             `some`, `every`, `filter(...).length` and `includes`"
+                        ),
+                    )
+                }
+            },
+            _ => refuse(
+                e.at,
+                "this expression is not supported: call a function by its name",
+            ),
+        }
+    }
+
+    fn over(&mut self, over: Over, call: &Expr, rows: &Expr, args: &[Expr]) -> Read<Value> {
+        let entity = self.many(rows)?;
+        let how = "write one expression: `(row) => ...`";
+        let [
+            Expr {
+                kind: ExprKind::Function(f),
+                ..
+            },
+        ] = args
+        else {
+            return refuse(call.at, how);
+        };
+        Self::no_return_type(f)?;
+        let (Body::Value(body), [p], false) = (&f.body, f.params.as_slice(), f.is_async) else {
+            return refuse(f.at, how);
+        };
+        if let Some(t) = &p.ty
+            && self.type_of(t)? != Type::Row(entity)
+        {
+            return refuse(t.at, "this is a row of another `many`");
+        }
+        self.scopes.push(HashMap::new());
+        let row = self.local(p.at, &p.name, Type::Row(entity), false)?;
+        let body = self.condition(body)?;
+        self.scopes.pop();
+        Ok(Value::Rows(over, entity, row, Box::new(body)))
+    }
+}
+
+fn written(text: String) -> (Value, Type) {
+    (
+        Value::Lit(Lit::Text(text.clone())),
+        Type::Text(Words::These(vec![text])),
+    )
+}

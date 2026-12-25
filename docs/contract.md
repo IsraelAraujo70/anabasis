@@ -70,6 +70,7 @@ sequential implementation slices:
 | `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup | Slice 11 / 16A |
 | `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture | Slice 2–16A |
 | `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, Postgres template DB + unprivileged role, hook runner | Slice 3 / 16A |
+| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`) and the counterexample in the lines of the file (`story.rs`) | v3 |
 | `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 / 16A |
 | `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
 | `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` | Slice 5 |
@@ -1669,8 +1670,9 @@ the model gives waits until the model gives it.
 ### 6.2 Subcommands
 
 ```text
-anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--out <DIR>]
-anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--budget-min <M>] [--deadlock] [--out <DIR>]
+anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
+anabasis check <FLOW.ts> [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
+anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--budget-min <M>] [--deadlock] [--out <DIR>]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--allow-unanswered <N|P%>] [--dry-run] [--out <DIR>]
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
@@ -1801,13 +1803,15 @@ the command to run instead, with the arguments they were given.
 - `check`: Model-checks TLA+ on the embedded `everystate`, without an
   `anabasis.yaml` or any service. `check <MODEL.tla> [--cfg <FILE>]` checks one
   model that must hold (cfg defaults to `<MODEL>.cfg`) and prints the
-  counterexample step by step; `check --manifest <checks.yaml>` runs the list in
+  counterexample step by step; `check <FLOW.ts>` (experimental) checks a flow file
+  (§6.4.1); `check --manifest <checks.yaml>` runs the list in
   §6.4 and holds every result against its expectation. Selection: `--name`
   (exact or `*` patterns), `--tag`, `--exclude-tag`, `--dir` (all repeatable)
   and `--shard K/N` (deterministic; entries expecting `pass` and entries
   expecting a violation are dealt round-robin separately, in manifest order).
   Limits: `--timeout-s` / `--max-states` cap every check (an entry may ask for
-  less), `--budget-min` stops starting checks after a deadline, `--deadlock`
+  less), `--max-memory-mb` caps what the process may take during a check (looked at
+  as the search runs; checks running at the same time share it), `--budget-min` stops starting checks after a deadline, `--deadlock`
   reports deadlocks (off by default). `--jobs N` runs N checks at once (default
   1) and `--workers N` sets the workers in all (default: the cores of the
   machine), which the running checks share: with 4 cores, `--jobs 2` gives each
@@ -1856,7 +1860,7 @@ errors, which are mapped to `3` so they are never confused with `2`):
 `check` follows the same four codes: `0` every check is what its manifest
 expects; `1` a result differs (an expected `pass` that is violated, an expected
 violation that passes or is violated by another invariant, or a checker error);
-`2` a time or state limit (or `--budget-min`) stopped a check, which never
+`2` a time, state or memory limit (or `--budget-min`) stopped a check, which never
 counts as a pass; `3` invalid input (manifest, missing or unparsable spec or
 configuration, a selector that matches nothing). When several apply the run
 exits with the most serious: `3`, then `1`, then `2`.
@@ -1877,6 +1881,8 @@ checks:
     tags: [smoke]               # optional
     expect: pass                # or: { violates: AvailableNeverNegative }
     # timeout_s, max_states, deadlock, workers: optional per-entry overrides
+  - name: wallet                # a flow file (experimental): no `expect`, `cfg` nor `deadlock`
+    spec: anabasis/flows/wallet.ts
 ```
 
 `expect: pass` means no invariant, property or assertion is violated.
@@ -1908,6 +1914,79 @@ whatever it would have found past them, and one with exactly that many does. The
 limit is looked at as the search runs, so a stopped check may report somewhat
 more states than it. A check stopped by the time limit has no verdict either,
 even when the checker had printed one.
+
+#### 6.4.1 Flow Files (`.ts`, experimental)
+
+> Experimental: the format may change in any version until flow files also reach
+> the running service (`explore` and `run` do not read them yet).
+
+One TypeScript file says what the backend does and what must never happen. It is
+read, never run, by the binary itself: there is no Node, and the service may be in
+any language. Files go in `anabasis/flows/<flow>.ts`.
+[`examples/python-wallet/anabasis/flows/wallet.ts`](../examples/python-wallet/anabasis/flows/wallet.ts)
+is a whole one. `import ... from 'anabasis'` finds its types in the npm package,
+for the editor only.
+
+```ts
+import { flow, many, mutant, never, one, POST, refused, swap } from 'anabasis'
+
+const wallet = one('Wallet', { available: 7 })
+const txs = many('Tx', 2, { status: ['NONE', 'PAID'] })
+const enough = () => wallet.available >= 4
+
+flow('pay', txs, async (tx) => {
+  await POST('/pay', { tx })
+  if (tx.status !== 'NONE' || !enough()) return refused()
+  wallet.available -= 4
+  tx.status = 'PAID'
+})
+
+never('negative balance', () => wallet.available < 0)
+mutant('pays without looking at the balance', 'negative balance', swap(enough, () => true))
+```
+
+| Word | Meaning |
+|---|---|
+| `one(name, fields)` | One thing. A field starts with a whole number, `true`/`false`, a text, or a list of words: a status, which starts as the first |
+| `many(name, n or ids, fields)` | Several of the same thing. Read with `some`, `every`, `filter(...).length` and `length` |
+| `flow(name, [rows], [{ times }], async (row) => ...)` | What one request does, from `await POST/PUT/PATCH/DELETE(...)` in its first line to its end, with nothing in between. `times`: how often it may happen in all (default: any number) |
+| `return refused()` | The API says no and nothing changes. Refused itself when something already changed in that path |
+| `never(sentence, () => ...)` | What must not be true in any order of events |
+| `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
+| `const bug = mutant(what, ...sentences)` | The same as a value: `false` in the design, `true` in the check of the defect |
+| `scenario`, `regression`, `together`, `service`, `livesIn`, `GET`, `table` | For the service. `check` verifies the names, rows and fields they use, and nothing else |
+
+A flow uses `if`, `const`, `let`, `=`, `+=`, `-=`, `++`, `--`, `return`, functions of
+the file, `=== !== < <= > >= + - * && || !`, `? :` and `['A', 'B'].includes(x)`.
+Anything else is an error with its line and what to write instead (exit `3`), and
+so are a name, field or word that does not exist, a value of another type, a
+missing `await`, code that never runs, and a flow with more than 20,000 paths. The
+whole file is checked, also functions that nothing calls. `as` and `!` that quiet
+the editor are accepted and change nothing: types are checked without them.
+
+**Checks.** The design must hold (named after the file, or after the entry of the
+manifest), and each mutant must break each of its sentences, in a check of its own
+(`<name>.<mutant>`, then `<name>.<mutant>-2`...). An entry of a manifest gives its
+tags, folder and limits to all of them. `cfg`, `expect` and `deadlock` are refused
+for a flow file, and `defaults.deadlock` does not reach it: a flow that ends is not
+a deadlock. A file that cannot be read is one `invalid` check, and the others run.
+
+**Limits.** Without others, 10,000,000 states, 300 seconds and 4096 MB for each check.
+A search that did not end is exit `2`, and its message names the field that grows
+and its lines, when a second small search finds a number that takes 20 steps or
+more to get where it is.
+
+**Report.** An item of `check.json` has `flow`: `file`, `mutant` (`text`, `line`),
+`breaks`, `story` for an unexpected violation (`never`, `line` and `steps`, each
+with `flow`, `row`, `line`, `text` and `changes`: `what`, `from`, `to`, `lines`),
+`growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
+sentences that no mutant breaks. The Markdown tells the same with the lines of the
+file.
+
+**Generated model.** `anabasis/flows/pay.ts` leaves its TLA+, configurations and
+manifest in `anabasis/.dist/pay/` (`.dist/pay/` next to a file that is not in a
+`flows` folder), kept out of git by a `.gitignore` of its own. It is there to be
+read or given to another checker. The check does not read it back.
 
 ---
 

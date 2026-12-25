@@ -1,0 +1,18 @@
+{
+  "wallet.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":25},
+    {"mutant":"debit without looking at the balance","verdict":"violates","breaks":"negative balance","states":4}
+  ],
+  "stock.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":60},
+    {"mutant":"reserves without looking at what is left","verdict":"pass","breaks":null,"states":60},
+    {"mutant":"a cancelled order keeps its units","verdict":"violates","breaks":"units lost","states":7},
+    {"mutant":"a cancelled order keeps its units","verdict":"violates","breaks":"closed with units out","states":17}
+  ],
+  "below-zero.ts": [
+    {"mutant":null,"verdict":"violates","breaks":"below zero","states":3}
+  ],
+  "one-step.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":2}
+  ]
+}

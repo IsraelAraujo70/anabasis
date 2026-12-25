@@ -94,6 +94,11 @@ Also useful:
 - `anabasis check --manifest checks.yaml` runs many models with what each must
   find, so that a model that stopped catching its bug fails.
 
+- **Experimental:** `anabasis check anabasis/flows/wallet.ts` checks a design written in TypeScript
+  instead of TLA+, and tells what breaks with the lines of that file. Nothing runs it, and it needs
+  no Node. See [the wallet](examples/python-wallet/anabasis/flows/wallet.ts) and the
+  [contract](docs/contract.md#641-flow-files-ts-experimental).
+
 `anabasis --help` lists every command. The [contract](docs/contract.md) has the
 whole configuration, the spec format and the commands, including isolation by git
 worktree and one database per run.

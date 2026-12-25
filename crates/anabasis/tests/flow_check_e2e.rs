@@ -1,0 +1,283 @@
+//! End-to-end tests of `anabasis check` on flow files, through the real binary.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flow")
+}
+
+/// A project with these files, given as (path, text).
+fn project(files: &[(&str, &str)]) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn check(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .arg("check")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run anabasis")
+}
+
+fn json(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+const COUNTER: &str = "import { flow, never, one, POST } from 'anabasis'
+const w = one('W', { n: 0 })
+flow('add', async () => {
+  await POST('/add')
+  w.n += 1
+})
+never('below zero', () => w.n < 0)
+";
+
+/// `prototype.json` has what the prototype of the format found in these files:
+/// the verdict, the rule and the number of states of each check, in order.
+#[test]
+fn every_file_gives_what_the_prototype_gave() {
+    let text = std::fs::read_to_string(fixtures().join("prototype.json")).unwrap();
+    let recorded: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(fixtures())
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f.ends_with(".ts"))
+        .collect();
+    files.sort();
+    assert!(
+        files.iter().eq(recorded.keys()),
+        "every file has its results"
+    );
+    for (file, expected) in &recorded {
+        let text = std::fs::read_to_string(fixtures().join(file)).unwrap();
+        let dir = project(&[(file, &text)]);
+        let report = json(&check(dir.path(), &[file]));
+        // The names of the rules in the model are not the same in the two.
+        let sentence = |c: &Value| match c["flow"]["story"]["never"].as_str() {
+            Some(s) => Value::from(s),
+            None if c["actual"]["verdict"] == "violates" => c["flow"]["breaks"].clone(),
+            None => Value::Null,
+        };
+        let found: Vec<Value> = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "mutant": c["flow"]["mutant"]["text"],
+                    "verdict": c["actual"]["verdict"],
+                    "breaks": sentence(c),
+                    "states": c["distinct_states"],
+                })
+            })
+            .collect();
+        assert_eq!(&Value::from(found), expected, "{file}");
+    }
+}
+
+/// The example has its mutant outside the flows (`swap`), and the prototype's
+/// file has it inside. Both are the wallet of `WalletLedger.tla`.
+#[test]
+fn the_wallet_has_the_states_of_the_model_written_by_hand() {
+    let wallet = root().join("examples/python-wallet");
+    let flow = std::fs::read_to_string(wallet.join("anabasis/flows/wallet.ts")).unwrap();
+    let dir = project(&[("wallet.ts", &flow)]);
+    let out = check(dir.path(), &["wallet.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let flow = json(&out);
+    let by_hand = json(&check(&wallet, &["WalletLedger.tla"]));
+    assert_eq!(by_hand["checks"][0]["distinct_states"], 25);
+    assert_eq!(flow["checks"][0]["distinct_states"], 25);
+    assert_eq!(flow["checks"][1]["flow"]["breaks"], "negative balance");
+    assert_eq!(flow["checks"][1]["distinct_states"], 4);
+}
+
+#[test]
+fn a_violation_is_told_with_the_lines_of_the_file() {
+    let text = std::fs::read_to_string(fixtures().join("below-zero.ts")).unwrap();
+    let dir = project(&[("anabasis/flows/below-zero.ts", &text)]);
+    let file = "anabasis/flows/below-zero.ts";
+    let out = check(dir.path(), &[file]);
+    assert_eq!(code(&out), 1);
+    let told = stderr(&out);
+    for line in [
+        format!("{file}:11  never('below zero') happens in 2 steps:"),
+        format!("  2. {file}:7  'withdraw'  await POST('/withdraw', {{ amount: 3 }})"),
+        "       account.balance: 2 -> -1   (line 8)".into(),
+    ] {
+        assert!(told.contains(&line), "wanted: {line}\n{told}");
+    }
+    let story = &json(&out)["checks"][0]["flow"]["story"];
+    assert_eq!(story["line"], 11);
+    assert_eq!(story["steps"][1]["changes"][0]["lines"][0], 8);
+}
+
+#[test]
+fn the_generated_model_is_there_to_see_and_gives_the_same_answer() {
+    let wallet = std::fs::read_to_string(fixtures().join("wallet.ts")).unwrap();
+    let dir = project(&[("anabasis/flows/wallet.ts", &wallet)]);
+    let out = check(dir.path(), &["anabasis/flows/wallet.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let dist = dir.path().join("anabasis/.dist");
+    assert_eq!(
+        std::fs::read_to_string(dist.join(".gitignore")).unwrap(),
+        "*\n"
+    );
+    let manifest = dist.join("wallet/checks.yaml");
+    let again = check(dir.path(), &["--manifest", manifest.to_str().unwrap()]);
+    assert_eq!(code(&again), 0, "{}", stderr(&again));
+    for (a, b) in [(0, 25), (1, 4)] {
+        assert_eq!(json(&again)["checks"][a]["distinct_states"], b);
+    }
+    // A mutant that left the file leaves nothing behind.
+    let without = COUNTER.replace("n += 1", "n = 1");
+    std::fs::write(dir.path().join("anabasis/flows/wallet.ts"), without).unwrap();
+    assert_eq!(code(&check(dir.path(), &["anabasis/flows/wallet.ts"])), 0);
+    let cfgs = std::fs::read_dir(dist.join("wallet")).unwrap();
+    assert_eq!(
+        cfgs.count(),
+        3,
+        "the model, one configuration and the manifest"
+    );
+}
+
+#[test]
+fn a_file_may_have_the_name_of_a_module_of_tla() {
+    let dir = project(&[("integers.ts", COUNTER)]);
+    let out = check(dir.path(), &["integers.ts", "--max-states", "50"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+}
+
+#[test]
+fn a_counter_without_a_limit_stops_and_says_which_field_grows() {
+    let dir = project(&[("counter.ts", COUNTER)]);
+    for (flag, value, budget) in [
+        ("--max-states", "2000", "max_states"),
+        ("--max-memory-mb", "1", "max_memory"),
+    ] {
+        let out = check(dir.path(), &["counter.ts", flag, value]);
+        assert_eq!(code(&out), 2, "{}", stderr(&out));
+        let report = json(&out);
+        let item = &report["checks"][0];
+        assert_eq!(item["actual"]["budget"], budget);
+        assert_eq!(item["flow"]["growth"]["what"], "w.n");
+        assert_eq!(item["flow"]["growth"]["lines"], serde_json::json!([5]));
+        let message = item["message"].as_str().unwrap();
+        assert!(message.contains("`w.n` grows"), "{message}");
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_read_says_its_line_and_exits_three() {
+    let typo = COUNTER.replace("w.n += 1", "w.count += 1");
+    let dir = project(&[("counter.ts", &typo), ("ok.ts", COUNTER)]);
+    let out = check(dir.path(), &["counter.ts"]);
+    assert_eq!(code(&out), 3);
+    let told = stderr(&out);
+    assert!(
+        told.contains("counter.ts:5:3  `w` has no field `count`. It has n\n    w.count += 1"),
+        "{told}"
+    );
+    for args in [
+        vec!["ok.ts", "--cfg", "ok.cfg"],
+        vec!["ok.ts", "--deadlock"],
+        vec!["ok.ts", "--max-memory-mb", "0"],
+        vec!["missing.ts"],
+        vec!["ok.js"],
+    ] {
+        assert_eq!(code(&check(dir.path(), &args)), 3, "{args:?}");
+    }
+}
+
+#[test]
+fn a_manifest_takes_flow_files_and_models_together() {
+    let read = |p: &str| std::fs::read_to_string(root().join("examples/python-wallet").join(p));
+    let manifest = "version: 1
+checks:
+  - { name: ledger, spec: Ledger.tla, expect: pass, tags: [hand] }
+  - { name: wallet, spec: flows/wallet.ts, tags: [flows] }
+  - { name: broken, spec: flows/broken.ts, tags: [broken] }
+";
+    let dir = project(&[
+        (
+            "Ledger.tla",
+            &read("WalletLedger.tla")
+                .unwrap()
+                .replace("WalletLedger", "Ledger"),
+        ),
+        ("Ledger.cfg", &read("WalletLedger.cfg").unwrap()),
+        (
+            "flows/wallet.ts",
+            &read("anabasis/flows/wallet.ts").unwrap(),
+        ),
+        ("flows/broken.ts", "const x = 1"),
+        ("checks.yaml", manifest),
+    ]);
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--manifest", "checks.yaml"];
+        args.extend(extra);
+        check(dir.path(), &args)
+    };
+    let names = |out: &Output| -> Vec<String> {
+        let report = json(out);
+        let checks = report["checks"].as_array().unwrap();
+        let name = |c: &Value| c["name"].as_str().unwrap().to_string();
+        checks.iter().map(name).collect()
+    };
+    let mutant = "wallet.debit_without_looking_at_the_balance";
+    // One that cannot be read does not keep the others from running.
+    let all = run(&[]);
+    assert_eq!(code(&all), 3);
+    assert_eq!(names(&all), ["ledger", "wallet", mutant, "broken"]);
+    assert_eq!(json(&all)["ok"], 3);
+    let good = run(&["--exclude-tag", "broken"]);
+    assert_eq!(code(&good), 0, "{}", stderr(&good));
+    assert_eq!(names(&run(&["--tag", "flows"])), ["wallet", mutant]);
+    assert_eq!(
+        names(&run(&["--dir", "flows", "--name", "wallet*"])).len(),
+        2
+    );
+
+    for (from, to, says) in [
+        (
+            "tags: [flows]",
+            "expect: pass",
+            "`expect` is not for a flow file",
+        ),
+        (
+            "tags: [flows]",
+            "cfg: a.cfg",
+            "`cfg` is not for a flow file",
+        ),
+        ("expect: pass, ", "", "`expect` is missing"),
+    ] {
+        std::fs::write(dir.path().join("checks.yaml"), manifest.replace(from, to)).unwrap();
+        let out = run(&[]);
+        assert_eq!(code(&out), 3);
+        assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    }
+}
