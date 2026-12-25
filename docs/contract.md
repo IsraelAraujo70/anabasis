@@ -1720,7 +1720,9 @@ the command to run instead, with the arguments they were given.
   every item its time per phase (see [6.5](#65-cause-timing-and-environment-reuse)).
   With `lifecycle.reuse_environment` a worker goes on with the specs that need the
   environment it has, and takes one another worker is on only when nothing else is
-  left; the report keeps file order.
+  left. With more than one worker, with or without reuse, the specs that may wait
+  longest (`sleep` seconds and `wait_until` timeouts) start first. The report keeps
+  file order.
 - `replay`: Regenerates `replay.html` and `replay.md` from `replay.json`,
   `steps.jsonl`, and optional `formal.json` in `<EVIDENCE_DIR>` without running
   services (no `anabasis.yaml` required). Rejects path traversal / symlinks
