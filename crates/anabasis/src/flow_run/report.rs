@@ -442,7 +442,24 @@ impl ScenarioRun {
                     _ => "error",
                 };
                 match line["type"].as_str() {
-                    Some("look") => {}
+                    Some("look") => {
+                        for held in line["received"]["still_held"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                        {
+                            let text = |v: &Value| v.as_str().unwrap_or("?").to_string();
+                            self.warnings.push(format!(
+                                "line {}: '{}' still held {} {} when this gave up. An instance that \
+                                 takes one message at a time takes no other until that is answered: \
+                                 for two at once, name two instances in `service(...)`",
+                                of.line,
+                                text(&held["provider"]),
+                                text(&held["call"]["method"]),
+                                text(&held["call"]["path"]),
+                            ));
+                        }
+                    }
                     Some("provider") => {
                         let (sent, received) = (&line["sent"], &line["received"]);
                         of.provider = Some(Asked {

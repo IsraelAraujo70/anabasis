@@ -152,6 +152,7 @@ pub(super) fn load_target_specs(
         let (specs, _skipped) = suite::discover_and_validate_specs(spec_target, &workbench.config)?;
         Ok((specs, true))
     } else if meta.is_file() {
+        crate::flow::not_here(spec_target)?;
         let ext = spec_target.extension().and_then(|e| e.to_str());
         if ext != Some("yaml") {
             bail!(

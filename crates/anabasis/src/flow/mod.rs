@@ -105,6 +105,18 @@ pub fn is_flow(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "ts")
 }
 
+/// Refuses a flow file where only a spec will do.
+pub(crate) fn not_here(path: &Path) -> Result<()> {
+    if is_flow(path) {
+        bail!(
+            "'{}' is a flow file, and only `check` and `run` take one. To see a scenario fail with a \
+             defect in the service, commit the defect and use `run --sha <COMMIT>`",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn changes(tree: &Tree, out: &mut Changes) {
     match tree {
         Tree::Off | Tree::Refused(_) => {}

@@ -1226,6 +1226,7 @@ fn load_validate_target(
             target.display()
         );
     }
+    crate::flow::not_here(target)?;
     if target.extension().and_then(|e| e.to_str()) != Some("yaml") {
         bail!(
             "validate target '{}' must be a .yaml spec file or a directory",
