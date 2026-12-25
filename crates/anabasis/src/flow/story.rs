@@ -74,6 +74,31 @@ impl Story {
     }
 }
 
+/// A field that goes up, or down, again and again.
+#[derive(Debug, Clone, Serialize)]
+pub struct Growth {
+    pub what: String,
+    /// Where it got, and in how many steps.
+    pub to: String,
+    pub steps: usize,
+    /// Every line that changes it.
+    pub lines: Vec<usize>,
+}
+
+impl Growth {
+    pub fn say(&self) -> String {
+        let lines: Vec<_> = self.lines.iter().map(|l| format!("line {l}")).collect();
+        format!(
+            "`{}` grows: it is {} after {} steps ({}). Give the flow a `times`, or change it only \
+             under a condition that ends",
+            self.what,
+            self.to,
+            self.steps,
+            lines.join(", ")
+        )
+    }
+}
+
 /// The values of a variable as the checker prints it: one, or one for each row.
 /// Rows are printed `[t1 |-> 0, t2 |-> 1]`, or `("a b" :> 0 @@ "c d" :> 1)`
 /// when an id is not a name.
@@ -186,6 +211,33 @@ impl FlowFile {
             never: never.label.clone(),
             line: line(never.at),
             steps,
+        })
+    }
+
+    /// The number that passes its limit at the end of `trace`, which violates a
+    /// rule of [`FlowFile::numbers_within`].
+    pub fn growth(&self, trace: &[TraceStep], rule: &str) -> Option<Growth> {
+        let v: usize = rule.strip_prefix("grows_")?.parse().ok()?;
+        let v = self.model.variables.get(v)?;
+        let Is::Field(var) = v.is else {
+            return None;
+        };
+        let entity = &self.program.entities[var.0];
+        let (_, value) = trace.last()?.state.0.iter().find(|(n, _)| *n == v.name)?;
+        let largest = |(_, value): &(Option<String>, String)| {
+            value.parse::<i64>().map_or(0, i64::unsigned_abs)
+        };
+        let (row, to) = cells(value).into_iter().max_by_key(largest)?;
+        let places = self.changes.iter().filter_map(|c| c.get(&var)).flatten();
+        let mut lines: Vec<_> = places.map(|at| self.source.place(*at).line).collect();
+        lines.sort_unstable();
+        lines.dedup();
+        let field = &entity.fields[var.1].name;
+        Some(Growth {
+            what: format!("{}.{field}", row.as_ref().unwrap_or(&entity.name)),
+            to,
+            steps: trace.len() - 1,
+            lines,
         })
     }
 }

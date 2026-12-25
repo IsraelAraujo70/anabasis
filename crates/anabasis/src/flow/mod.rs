@@ -19,6 +19,7 @@ mod tla;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -28,13 +29,14 @@ use anyhow::{Context, Result, bail};
 use self::ast::{At, Read, Refusal};
 use self::program::Program;
 use self::steps::{Tree, Var};
-pub use self::story::{Change, Moment, Story};
+pub use self::story::{Change, Growth, Moment, Story};
 use self::tla::Model;
 
 /// Limits of a check of a flow file when nobody gives another: past them a flow
 /// most likely grows for ever.
 pub const MAX_STATES: u64 = 10_000_000;
 pub const TIMEOUT_S: u64 = 300;
+pub const MAX_MEMORY_MB: u64 = 4096;
 
 /// The text of a file and the name it has in messages.
 #[derive(Debug)]
@@ -116,12 +118,13 @@ type Compiled = (Program, Model, Vec<HashMap<Var, Vec<At>>>);
 
 fn compile(source: &Text, module: String) -> Read<Compiled> {
     let program = resolve::resolve(syntax::read(&source.text)?)?;
+    let terms = RefCell::default();
     let trees = program
         .flows
         .iter()
-        .map(|f| steps::walk(&program, f))
+        .map(|f| steps::walk(&program, f, &terms))
         .collect::<Read<Vec<_>>>()?;
-    let model = tla::write(&program, &trees, source, module);
+    let model = tla::write(&program, &trees, &terms, source, module);
     let changes = trees
         .iter()
         .map(|t| {
@@ -183,6 +186,47 @@ impl FlowFile {
 
     pub fn cfg(&self, check: usize) -> &str {
         &self.model.checks[check].cfg
+    }
+
+    /// The model with other rules: each number of the file stays within `limit`.
+    /// `None` when the file has no numbers.
+    pub fn numbers_within(&self, check: usize, limit: i64) -> Option<(String, String)> {
+        let model = &self.model;
+        let (mut tla, mut cfg) = (model.tla.trim_end().trim_end_matches('=').to_string(), {
+            let cfg = self.cfg(check);
+            cfg[..cfg.find("INVARIANTS")?].to_string()
+        });
+        cfg.push_str("INVARIANTS\n");
+        let mut any = false;
+        for (i, v) in model.variables.iter().enumerate() {
+            let Some((rows, true)) = self.number(v.is) else {
+                continue;
+            };
+            any = true;
+            let within = |x: &str| format!("({x} <= {limit} /\\ {x} >= 0 - {limit})");
+            let rule = match rows {
+                true => format!(
+                    "\\A row \\in DOMAIN {0} : {1}",
+                    v.name,
+                    within(&format!("{}[row]", v.name))
+                ),
+                false => within(&v.name),
+            };
+            let _ = write!(tla, "grows_{i} == {rule}\n");
+            let _ = writeln!(cfg, "  grows_{i}");
+        }
+        tla.push_str("====\n");
+        any.then_some((tla, cfg))
+    }
+
+    /// Whether the variable has rows, and whether it is a number that may grow.
+    fn number(&self, is: tla::Is) -> Option<(bool, bool)> {
+        let tla::Is::Field((e, f)) = is else {
+            return None;
+        };
+        let entity = &self.program.entities[e];
+        let number = entity.fields[f].ty == program::Type::Number;
+        Some((entity.rows.is_some(), number))
     }
 
     pub fn tla_path(&self) -> PathBuf {
@@ -256,7 +300,10 @@ impl FlowFile {
             }
         }
         // A mutant that is gone from the file leaves no configuration behind.
-        for old in std::fs::read_dir(&self.dist).with_context(failed)?.flatten() {
+        for old in std::fs::read_dir(&self.dist)
+            .with_context(failed)?
+            .flatten()
+        {
             let path = old.path();
             let ours = path.extension().is_some_and(|e| e == "cfg" || e == "tla");
             if ours && !files.iter().any(|(p, _)| *p == path) {

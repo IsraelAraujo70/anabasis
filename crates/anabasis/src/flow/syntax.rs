@@ -22,10 +22,7 @@ pub fn read(text: &str) -> Read<Vec<Item>> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, text, SourceType::ts()).parse();
     if let Some(first) = parsed.diagnostics.iter().next() {
-        let place = first
-            .labels
-            .first()
-            .map(|l| At(l.offset() as u32));
+        let place = first.labels.first().map(|l| At(l.offset() as u32));
         return Err(Refusal {
             at: place,
             message: format!("this is not valid TypeScript: {}", first.message),
@@ -55,11 +52,10 @@ fn item(s: &ts::Statement, out: &mut Vec<Item>) -> Read<()> {
         ts::Statement::TSTypeAliasDeclaration(t) => type_alias(t, out),
         ts::Statement::EmptyStatement(_) => Ok(()),
         ts::Statement::ExpressionStatement(e) => {
-            let value = expr(&e.expression)?;
-            if !matches!(value.kind, ExprKind::Call(..)) {
-                return refuse(value.at, TOP);
+            if !matches!(e.expression, ts::Expression::CallExpression(_)) {
+                return refuse(at(e.span), TOP);
             }
-            out.push(Item::Call(value));
+            out.push(Item::Call(expr(&e.expression)?));
             Ok(())
         }
         ts::Statement::TSInterfaceDeclaration(i) => refuse(
@@ -206,7 +202,10 @@ fn params(ps: &ts::FormalParameters) -> Read<Vec<Param>> {
     let mut out = Vec::new();
     for p in &ps.items {
         if p.initializer.is_some() || p.optional {
-            return refuse(at(p.span), "a parameter is always given: no default, no `?`");
+            return refuse(
+                at(p.span),
+                "a parameter is always given: no default, no `?`",
+            );
         }
         out.push(Param {
             at: at(p.span),
@@ -269,9 +268,7 @@ fn statement(s: &ts::Statement, out: &mut Vec<Stmt>) -> Read<()> {
         ts::Statement::VariableDeclaration(v) => return locals(v, out),
         ts::Statement::ExpressionStatement(e) => expression_statement(&e.expression)?,
         ts::Statement::ThrowStatement(_) => {
-            return not(
-                "`throw` is not supported yet. To say no to a request, `return refused()`",
-            );
+            return not("`throw` is not supported yet. To say no to a request, `return refused()`");
         }
         ts::Statement::ForOfStatement(_) => {
             return not("`for...of` is not supported yet. Write one line for each row");
@@ -366,7 +363,10 @@ fn place(t: &ts::SimpleAssignmentTarget) -> Read<Expr> {
             kind: ExprKind::Name(i.name.to_string()),
         }),
         ts::SimpleAssignmentTarget::StaticMemberExpression(m) => member(m),
-        other => refuse(at(other.span()), "only a `let` or a field `row.field` changes"),
+        other => refuse(
+            at(other.span()),
+            "only a `let` or a field `row.field` changes",
+        ),
     }
 }
 
@@ -376,10 +376,7 @@ fn member(m: &ts::StaticMemberExpression) -> Read<Expr> {
     }
     Ok(Expr {
         at: at(m.span),
-        kind: ExprKind::Field(
-            Box::new(expr(&m.object)?),
-            m.property.name.to_string(),
-        ),
+        kind: ExprKind::Field(Box::new(expr(&m.object)?), m.property.name.to_string()),
     })
 }
 
@@ -429,11 +426,9 @@ fn expr(e: &ts::Expression) -> Read<Expr> {
             ts::UnaryOperator::UnaryNegation => ExprKind::Minus(boxed(&u.argument)?),
             _ => return not("use `!` or `-`"),
         },
-        ts::Expression::ConditionalExpression(c) => ExprKind::Choose(
-            boxed(&c.test)?,
-            boxed(&c.consequent)?,
-            boxed(&c.alternate)?,
-        ),
+        ts::Expression::ConditionalExpression(c) => {
+            ExprKind::Choose(boxed(&c.test)?, boxed(&c.consequent)?, boxed(&c.alternate)?)
+        }
         ts::Expression::LogicalExpression(l) => {
             let op = match l.operator {
                 ts::LogicalOperator::And => Op::And,

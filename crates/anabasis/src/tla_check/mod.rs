@@ -14,6 +14,7 @@
 //! result differs from the expectation, `2` a time or state limit stopped a
 //! check (never read as a pass), `3` invalid input (manifest, spec, config).
 
+mod growth;
 mod manifest;
 mod report;
 mod runner;
@@ -23,8 +24,8 @@ mod workers;
 mod tests;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -32,10 +33,10 @@ use anyhow::{Result, bail};
 use crate::flow;
 
 pub use self::manifest::{Check, Defaults, Entry, Expect, Manifest, Selection, Shard, select};
+pub(crate) use self::report::write_atomic;
 pub use self::report::{
     ActualView, CheckItem, CheckOutput, ItemStatus, serialize_redacted_json, write_outputs,
 };
-pub(crate) use self::report::write_atomic;
 pub use self::runner::{Actual, BudgetKind, Limits, RunResult, TraceStep, run_model, run_text};
 
 /// Where the model of a check comes from.
@@ -62,6 +63,9 @@ pub struct CheckOptions {
     pub timeout_s: Option<u64>,
     /// Ceiling of distinct states for every check (an entry may ask for less).
     pub max_states: Option<u64>,
+    /// Ceiling of memory for every check, in MB (default: none for a `.tla`,
+    /// [`flow::MAX_MEMORY_MB`] for a flow file).
+    pub max_memory_mb: Option<u64>,
     /// Report deadlocks for every check.
     pub deadlock: bool,
     /// Minutes in all: no check starts after this deadline, and those left
@@ -93,7 +97,10 @@ pub fn run_manifest(manifest: &Path, options: &CheckOptions) -> Result<CheckOutp
 pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Result<CheckOutput> {
     let is_flow = flow::is_flow(spec);
     if !is_flow && spec.extension().and_then(|e| e.to_str()) != Some("tla") {
-        bail!("'{}' is not a .tla file nor a flow file (.ts)", spec.display());
+        bail!(
+            "'{}' is not a .tla file nor a flow file (.ts)",
+            spec.display()
+        );
     }
     if is_flow && (cfg.is_some() || options.deadlock) {
         bail!("--cfg and --deadlock are for a .tla model, not for a flow file");
@@ -139,6 +146,7 @@ fn execute(
     for (flag, value) in [
         ("--timeout-s", options.timeout_s),
         ("--max-states", options.max_states),
+        ("--max-memory-mb", options.max_memory_mb),
         ("--budget-min", options.budget_min),
     ] {
         if value == Some(0) {
@@ -202,6 +210,7 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         timeout: tighter(check.timeout.map(|t| t.as_secs()), options.timeout_s)
             .map(Duration::from_secs),
         max_states: tighter(check.max_states, options.max_states),
+        max_memory: options.max_memory_mb.map(|mb| mb.saturating_mul(1 << 20)),
         check_deadlock: check.deadlock || options.deadlock,
         workers,
     };
@@ -210,12 +219,24 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         Model::Files => run_model(&check.spec, &check.cfg, limits),
         Model::Unreadable(why) => RunResult::of(Actual::Invalid(why.clone())),
         Model::Flow(file, c) => {
-            limits.timeout = limits.timeout.or(Some(Duration::from_secs(flow::TIMEOUT_S)));
+            limits.timeout = limits
+                .timeout
+                .or(Some(Duration::from_secs(flow::TIMEOUT_S)));
             limits.max_states = limits.max_states.or(Some(flow::MAX_STATES));
+            limits.max_memory = limits.max_memory.or(Some(flow::MAX_MEMORY_MB << 20));
             // A flow that ends is not a deadlock.
             limits.check_deadlock = false;
-            run_text((&check.spec, file.tla()), (&check.cfg, file.cfg(*c)), limits)
+            run_text(
+                (&check.spec, file.tla()),
+                (&check.cfg, file.cfg(*c)),
+                limits,
+            )
         }
     };
-    report::item_of(check, result, workers, started.elapsed(), full_trace)
+    let elapsed = started.elapsed();
+    let growth = match (&check.model, &result.actual) {
+        (Model::Flow(file, c), Actual::Budget(_)) => growth::find(file, *c, workers),
+        _ => None,
+    };
+    report::item_of(check, result, growth, workers, elapsed, full_trace)
 }

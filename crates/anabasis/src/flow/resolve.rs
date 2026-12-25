@@ -42,32 +42,19 @@ pub const WORDS: &[&str] = &[
 
 /// Words of the design that this version does not read yet.
 const LATER: &[&str] = &[
-    "provider",
-    "oneOf",
-    "maybe",
-    "commit",
-    "until",
-    "webhook",
-    "clock",
-    "someone",
-    "crashes",
-    "running",
-    "quiet",
-    "topic",
-    "consumer",
-    "defer",
-    "lastTry",
-    "finding",
-    "combined",
-    "setup",
-    "answers",
-    "fake",
+    "provider", "oneOf", "maybe", "commit", "until", "webhook", "clock", "someone", "crashes",
+    "running", "quiet", "topic", "consumer", "defer", "lastTry", "finding", "combined", "setup",
+    "answers", "fake",
 ];
 
 const REQUESTS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
 
 /// Ids that `many('Tx', 100, ...)` may make; the search is hopeless long before.
 const MAX_ROWS: i64 = 100;
+
+/// How large a flow or a function may be once what it calls is in its place. A
+/// function that calls another twice, which calls another twice, doubles each time.
+const MAX_SIZE: usize = 50_000;
 
 #[derive(Debug, Clone)]
 enum Named {
@@ -91,6 +78,7 @@ struct Signature {
     params: Vec<Type>,
     gives: Option<Type>,
     is_async: bool,
+    size: usize,
 }
 
 /// What is being read: it decides what may be written there.
@@ -128,6 +116,8 @@ struct Resolver {
     nevers: Vec<Never>,
     scenarios: Vec<String>,
     returns: Vec<(At, Option<Type>)>,
+    /// How large is what is being read, with what it calls.
+    size: usize,
     /// What is read once, before anything happens.
     starts: Vec<(At, Value)>,
 }
@@ -255,7 +245,10 @@ impl Resolver {
 
     fn name(&mut self, at: At, name: &str, is: Named) -> Read<()> {
         if self.names.contains_key(name) {
-            return refuse(at, format!("the name `{name}` is already used in this file"));
+            return refuse(
+                at,
+                format!("the name `{name}` is already used in this file"),
+            );
         }
         self.names.insert(name.to_string(), is);
         Ok(())
@@ -266,7 +259,10 @@ impl Resolver {
             return self.name(at, name, Named::Word(word));
         }
         if LATER.contains(&name) {
-            return refuse(at, format!("`{name}` is not supported yet by `anabasis check`"));
+            return refuse(
+                at,
+                format!("`{name}` is not supported yet by `anabasis check`"),
+            );
         }
         refuse(at, format!("anabasis has no word `{name}`"))
     }
@@ -300,7 +296,10 @@ impl Resolver {
             );
         }
         if LATER.contains(&name) {
-            return refuse(at, format!("`{name}` is not supported yet by `anabasis check`"));
+            return refuse(
+                at,
+                format!("`{name}` is not supported yet by `anabasis check`"),
+            );
         }
         refuse(
             at,
@@ -344,7 +343,10 @@ impl Resolver {
         let (value, _) = self.pure(e)?;
         match self.fixed(&value) {
             Some(Lit::Number(n)) if n >= 1 => Ok(n),
-            _ => refuse(e.at, format!("{what} is a number from 1 up, written in this file")),
+            _ => refuse(
+                e.at,
+                format!("{what} is a number from 1 up, written in this file"),
+            ),
         }
     }
 
@@ -439,7 +441,10 @@ impl Resolver {
             ..
         }) = args.get(expected - 1)
         else {
-            return refuse(call.at, "write its fields: `{ status: ['NEW', 'DONE'], count: 0 }`");
+            return refuse(
+                call.at,
+                "write its fields: `{ status: ['NEW', 'DONE'], count: 0 }`",
+            );
         };
         if args.len() > expected {
             return refuse(args[expected].at, "there is an argument too many");
@@ -579,7 +584,10 @@ impl Resolver {
         match named {
             Some(Named::Function(f)) => {
                 let ExprKind::Function(source) = &other.kind else {
-                    return refuse(other.at, "write the function that takes its place: `() => ...`");
+                    return refuse(
+                        other.at,
+                        "write the function that takes its place: `() => ...`",
+                    );
                 };
                 self.function(f)?;
                 let signature = &self.signatures[&f];
@@ -587,6 +595,7 @@ impl Resolver {
                 if source.is_async != signature.is_async {
                     return refuse(other.at, "both are `async`, or none is");
                 }
+                self.size = 0;
                 let (version, _, found) = self.version(source, Some(&params))?;
                 let ok = match (&found, &gives) {
                     (Some(a), Some(b)) => fits(a, b),
@@ -600,7 +609,11 @@ impl Resolver {
                     };
                     return refuse(
                         other.at,
-                        format!("this gives {}, and the real one gives {}", say(&found), say(&gives)),
+                        format!(
+                            "this gives {}, and the real one gives {}",
+                            say(&found),
+                            say(&gives)
+                        ),
                     );
                 }
                 let function = self.functions.get_mut(&f).expect("it was read");
@@ -683,7 +696,12 @@ impl Resolver {
                     }
                 }
                 _ if i == 0 => each = Some(self.many(a)?),
-                _ => return refuse(a.at, "write `flow(name, rows, { times }, async (row) => ...)`"),
+                _ => {
+                    return refuse(
+                        a.at,
+                        "write `flow(name, rows, { times }, async (row) => ...)`",
+                    );
+                }
             }
         }
         self.flows.push(PendingFlow {
@@ -797,6 +815,7 @@ impl Resolver {
             ExprKind::Function(f) => match &f.body {
                 Body::Value(v) if !f.is_async && f.params.is_empty() => {
                     self.scopes.push(HashMap::new());
+                    self.size = 0;
                     let is = self.condition(v)?;
                     self.scopes.pop();
                     is
@@ -805,6 +824,12 @@ impl Resolver {
             },
             _ => return refuse(rule.at, "a `never` is one expression: `() => ...`"),
         };
+        if !self.reads_state(&is) {
+            return refuse(
+                rule.at,
+                "this rule reads nothing that changes, so it would say the same always",
+            );
+        }
         self.nevers.push(Never {
             label,
             is,
@@ -867,7 +892,10 @@ impl Resolver {
             _ => None,
         });
         let Some((flow, args)) = flow else {
-            return refuse(step.at, "a step calls a flow of this file: `const pay = flow(...)`");
+            return refuse(
+                step.at,
+                "a step calls a flow of this file: `const pay = flow(...)`",
+            );
         };
         match (flow.each, args) {
             (None, []) => Ok(()),
@@ -878,7 +906,10 @@ impl Resolver {
                 if rows.contains(&text) {
                     return Ok(());
                 }
-                refuse(id.at, format!("there is no '{text}'. The ids are {}", quoted(rows)))
+                refuse(
+                    id.at,
+                    format!("there is no '{text}'. The ids are {}", quoted(rows)),
+                )
             }
             (Some(_), _) => refuse(step.at, "say which row: `await open('t1')`"),
         }
@@ -915,7 +946,12 @@ impl Resolver {
                 self.text(Some(name), source, "the table")?;
                 self.text(Some(condition), source, "the condition")?;
             }
-            _ => return refuse(source.at, "write `GET('/path')` or `table('name', 'condition')`"),
+            _ => {
+                return refuse(
+                    source.at,
+                    "write `GET('/path')` or `table('name', 'condition')`",
+                );
+            }
         }
         match how {
             Some(Expr {
@@ -950,7 +986,9 @@ impl Resolver {
             return refuse(source.at, "a function that calls itself is not supported");
         }
         self.reading.push(id);
+        let outside = std::mem::take(&mut self.size);
         let (version, params, gives) = self.version(&source, None)?;
+        let size = std::mem::replace(&mut self.size, outside);
         self.reading.pop();
         self.signatures.insert(
             id,
@@ -959,6 +997,7 @@ impl Resolver {
                 source,
                 params,
                 gives,
+                size,
             },
         );
         self.functions.insert(
@@ -1131,7 +1170,10 @@ impl Resolver {
                     self.names.insert(name.clone(), this);
                     found
                 }
-                _ => refuse(t.at, format!("this file does not declare the type `{name}`")),
+                _ => refuse(
+                    t.at,
+                    format!("this file does not declare the type `{name}`"),
+                ),
             },
             TypeKind::Nothing | TypeKind::Promise(_) => {
                 refuse(t.at, "this is not the type of a value")
@@ -1142,6 +1184,7 @@ impl Resolver {
     fn flow_body(&mut self, f: PendingFlow) -> Read<Flow> {
         self.scopes = vec![HashMap::new()];
         self.returns.clear();
+        self.size = 0;
         let row = match (f.source.params.as_slice(), f.each) {
             ([], _) => None,
             ([p], Some(e)) => {
@@ -1161,7 +1204,10 @@ impl Resolver {
             ([_, p, ..], _) => return refuse(p.at, "a flow has one parameter, its row"),
         };
         let Body::Block(list) = &f.source.body else {
-            return refuse(f.source.at, "write the flow in a block: `async () => { ... }`");
+            return refuse(
+                f.source.at,
+                "write the flow in a block: `async () => { ... }`",
+            );
         };
         let begins = "a flow begins with the request that starts it: `await POST('/path')`";
         let Some((first, rest)) = list.split_first() else {
@@ -1171,9 +1217,16 @@ impl Resolver {
             StmtKind::Expr(Expr {
                 kind: ExprKind::Await(call),
                 ..
-            }) if self.word_called(call).is_some_and(|w| REQUESTS.contains(&w)) => call,
+            }) if self
+                .word_called(call)
+                .is_some_and(|w| REQUESTS.contains(&w)) =>
+            {
+                call
+            }
             StmtKind::Expr(call)
-                if self.word_called(call).is_some_and(|w| REQUESTS.contains(&w)) =>
+                if self
+                    .word_called(call)
+                    .is_some_and(|w| REQUESTS.contains(&w)) =>
             {
                 return refuse(call.at, "wait for the request: `await POST(...)`");
             }
@@ -1293,7 +1346,10 @@ impl Resolver {
                     return refuse(a.at, "`refused()` takes nothing");
                 }
                 if place != Place::Flow {
-                    return refuse(e.at, "`refused()` answers a request, so it goes in the flow");
+                    return refuse(
+                        e.at,
+                        "`refused()` answers a request, so it goes in the flow",
+                    );
                 }
                 out.push(Step::Refused(e.at));
             }
@@ -1335,7 +1391,10 @@ impl Resolver {
             }
             StmtKind::Expr(e) => {
                 if self.word_called(e) == Some("refused") {
-                    return refuse(e.at, "write `return refused()`, so that nothing else happens");
+                    return refuse(
+                        e.at,
+                        "write `return refused()`, so that nothing else happens",
+                    );
                 }
                 match self.changing_call(e)? {
                     Some((f, args, _)) => out.push(Step::Do(f, args)),
@@ -1451,7 +1510,10 @@ impl Resolver {
             );
         }
         if waits && !is_async {
-            return refuse(e.at, format!("`{name}` does not wait: leave the `await` out"));
+            return refuse(
+                e.at,
+                format!("`{name}` does not wait: leave the `await` out"),
+            );
         }
         if !is_async && self.functions[&f].is_value() {
             return Ok(None);
@@ -1461,6 +1523,14 @@ impl Resolver {
     }
 
     fn arguments(&mut self, f: FunctionId, call: &Expr, args: &[Expr]) -> Read<Vec<Value>> {
+        self.size += self.signatures[&f].size;
+        if self.size > MAX_SIZE {
+            return refuse(
+                call.at,
+                "this is too large with everything that the functions call. A function that calls \
+                 another twice doubles it: keep the value in a `const`",
+            );
+        }
         let (count, names) = {
             let s = &self.signatures[&f];
             let names: Vec<_> = s.source.params.iter().map(|p| p.name.clone()).collect();
@@ -1487,6 +1557,7 @@ impl Resolver {
     }
 
     fn value(&mut self, e: &Expr, position: Position) -> Read<(Value, Type)> {
+        self.size += 1;
         if matches!(e.kind, ExprKind::Call(..) | ExprKind::Await(_))
             && let Some((f, args, gives)) = self.changing_call(e)?
         {
@@ -1591,9 +1662,14 @@ impl Resolver {
             Some(Named::Entity(id)) => match self.entities[id].rows {
                 Some(_) => refuse(
                     at,
-                    format!("`{name}` is many rows: use `some`, `every`, `filter(...).length` or `length`"),
+                    format!(
+                        "`{name}` is many rows: use `some`, `every`, `filter(...).length` or `length`"
+                    ),
                 ),
-                None => refuse(at, format!("`{name}` is the whole thing: name one of its fields")),
+                None => refuse(
+                    at,
+                    format!("`{name}` is the whole thing: name one of its fields"),
+                ),
             },
             Some(Named::Function(_)) => {
                 refuse(at, format!("`{name}` is a function: call it, `{name}()`"))
@@ -1658,7 +1734,11 @@ impl Resolver {
         let all: Vec<_> = e.fields.iter().map(|f| f.name.as_str()).collect();
         refuse(
             at,
-            format!("`{}` has no field `{name}`. It has {}", e.name, all.join(", ")),
+            format!(
+                "`{}` has no field `{name}`. It has {}",
+                e.name,
+                all.join(", ")
+            ),
         )
     }
 
@@ -1714,7 +1794,10 @@ impl Resolver {
                     )
                 }
             },
-            _ => refuse(e.at, "this expression is not supported: call a function by its name"),
+            _ => refuse(
+                e.at,
+                "this expression is not supported: call a function by its name",
+            ),
         }
     }
 

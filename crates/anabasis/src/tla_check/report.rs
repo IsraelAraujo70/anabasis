@@ -10,11 +10,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::{CheckOptions, Model};
 use super::manifest::{Check, Expect, Shard};
 use super::runner::{Actual, RunResult, TraceStep};
+use super::{CheckOptions, Model};
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_OK};
-use crate::flow::Story;
+use crate::flow::{Growth, Story};
 use crate::redact;
 
 /// Hard character ceiling for `check.md` (below GitHub's 65,536-char comment limit).
@@ -91,6 +91,9 @@ pub struct FlowView {
     /// How a `never` happens, for an unexpected result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub story: Option<Story>,
+    /// The field that grows, when the search did not end and one was found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub growth: Option<Growth>,
     /// The `never` that no mutant breaks: nothing shows that they can catch something.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub untested: Vec<Sentence>,
@@ -204,7 +207,12 @@ pub fn judge(expect: &Expect, actual: &Actual, states: u64) -> (ItemStatus, Stri
 }
 
 /// The result of a check of a flow file, in the words of the file.
-fn flow_view(check: &Check, result: &RunResult, status: ItemStatus) -> Option<(FlowView, String)> {
+fn flow_view(
+    check: &Check,
+    result: &RunResult,
+    growth: Option<Growth>,
+    status: ItemStatus,
+) -> Option<(FlowView, String)> {
     let Model::Flow(file, c) = &check.model else {
         return None;
     };
@@ -230,10 +238,15 @@ fn flow_view(check: &Check, result: &RunResult, status: ItemStatus) -> Option<(F
             None => format!("violates {name}"),
         },
         (Actual::Budget(kind), _) => format!(
-            "the search did not end (stopped by the {} limit at {} states). Something may grow \
-             for ever: give the flow a `times`, or a condition that stops it",
+            "the search did not end (stopped by the {} limit at {} states). {}",
             kind.label(),
-            result.distinct
+            result.distinct,
+            match &growth {
+                Some(g) => g.say(),
+                None => "No field was seen growing, so there may be too many cases: use fewer \
+                         rows, or `times` in a flow"
+                    .into(),
+            }
         ),
         (Actual::Error(e) | Actual::Invalid(e), _) => format!("the checker failed: {e}"),
     };
@@ -246,6 +259,7 @@ fn flow_view(check: &Check, result: &RunResult, status: ItemStatus) -> Option<(F
         mutant: about.mutant.map(sentence),
         breaks: about.breaks,
         story,
+        growth,
     };
     Some((view, message))
 }
@@ -253,13 +267,14 @@ fn flow_view(check: &Check, result: &RunResult, status: ItemStatus) -> Option<(F
 pub fn item_of(
     check: &Check,
     result: RunResult,
+    growth: Option<Growth>,
     workers: usize,
     elapsed: Duration,
     full_trace: bool,
 ) -> CheckItem {
     let (status, mut message) = judge(&check.expect, &result.actual, result.distinct);
     let mut flow = None;
-    if let Some((view, said)) = flow_view(check, &result, status) {
+    if let Some((view, said)) = flow_view(check, &result, growth, status) {
         (flow, message) = (Some(view), said);
     }
     let keep_trace = !result.trace.is_empty() && (full_trace || status == ItemStatus::Unexpected);
@@ -383,11 +398,7 @@ fn expected(item: &CheckItem) -> String {
             mutant: Some(m),
             breaks: Some(b),
             ..
-        }) => format!(
-            "the mutant '{}' breaks '{}'",
-            md_cell(&m.text),
-            md_cell(b)
-        ),
+        }) => format!("the mutant '{}' breaks '{}'", md_cell(&m.text), md_cell(b)),
         Some(_) => "no `never` happens".into(),
     }
 }
@@ -472,12 +483,12 @@ impl CheckOutput {
                 }
                 let _ = writeln!(md, "- Expected: {}", expected(item));
                 let _ = writeln!(md, "- Result: {}", md_cell(&item.message));
-                let _ = writeln!(
-                    md,
-                    "- Spec: `{}`, config: `{}`\n",
-                    md_cell(&item.spec),
-                    md_cell(&item.cfg)
-                );
+                let (spec, cfg) = (md_cell(&item.spec), md_cell(&item.cfg));
+                let _ = match &item.flow {
+                    // Nothing above needs it: it is there for who wants to see it.
+                    Some(_) => writeln!(md, "- File: `{spec}` (generated model: `{cfg}`)\n"),
+                    None => writeln!(md, "- Spec: `{spec}`, config: `{cfg}`\n"),
+                };
                 if let Some(flow) = &item.flow {
                     if let Some(story) = &flow.story {
                         push_text(&mut md, &story.render());

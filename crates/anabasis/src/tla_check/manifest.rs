@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::flow;
 use super::Model;
+use crate::flow;
 
 /// What a check must find for the manifest entry to count as met.
 /// Written `expect: pass` or `expect: { violates: <Invariant> }`.

@@ -586,6 +586,8 @@ struct CheckArgs {
     #[serde(default)]
     max_states: Option<u64>,
     #[serde(default)]
+    max_memory_mb: Option<u64>,
+    #[serde(default)]
     budget_min: Option<u64>,
     #[serde(default)]
     deadlock: bool,
@@ -764,6 +766,7 @@ fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
         workers: args.workers,
         timeout_s: args.timeout_s,
         max_states: args.max_states,
+        max_memory_mb: args.max_memory_mb,
         deadlock: args.deadlock,
         budget_min: args.budget_min,
         progress: false,
@@ -819,7 +822,7 @@ pub fn list_tools() -> Vec<Value> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "spec": { "type": "string", "description": "A .tla model that must hold (omit when using manifest)." },
+                    "spec": { "type": "string", "description": "A .tla model that must hold, or a flow file in TypeScript (.ts, experimental). Omit when using manifest." },
                     "cfg": { "type": "string", "description": "Configuration for spec (default: spec with .cfg)." },
                     "manifest": { "type": "string", "description": "Path to checks.yaml." },
                     "names": { "type": "array", "items": { "type": "string" }, "description": "Check names or patterns with `*`." },
@@ -831,6 +834,7 @@ pub fn list_tools() -> Vec<Value> {
                     "workers": { "type": "integer", "minimum": 1, "description": "Workers in all, shared by the running checks (default: the machine's cores). They change the duration, not the result." },
                     "timeout_s": { "type": "integer", "minimum": 1 },
                     "max_states": { "type": "integer", "minimum": 1 },
+                    "max_memory_mb": { "type": "integer", "minimum": 1 },
                     "budget_min": { "type": "integer", "minimum": 1 },
                     "deadlock": { "type": "boolean" },
                     "out": { "type": "string", "description": "Directory for check.json and check.md." }

@@ -314,9 +314,11 @@ pub enum Command {
         out: Option<PathBuf>,
     },
 
-    /// Check a TLA+ model, or a manifest of models with what each must find. Needs no service.
+    /// Check a TLA+ model, a flow file (.ts, experimental), or a manifest with what each must find.
+    /// Needs no service.
     Check {
-        /// A `.tla` model that must hold (omit with `--manifest`).
+        /// A `.tla` model that must hold, or a flow file in TypeScript (`.ts`, experimental) with
+        /// its rules and mutants (omit with `--manifest`).
         spec: Option<PathBuf>,
         /// Configuration for SPEC (default: SPEC.cfg next to it).
         #[arg(long)]
@@ -352,6 +354,9 @@ pub enum Command {
         /// Distinct states one check may reach (a manifest entry may ask for less).
         #[arg(long)]
         max_states: Option<u64>,
+        /// Memory one check may take, in MB (default: no limit for a .tla, 4096 for a flow file).
+        #[arg(long)]
+        max_memory_mb: Option<u64>,
         /// Time budget in minutes in all; no new check starts after this deadline.
         #[arg(long)]
         budget_min: Option<u64>,
@@ -875,6 +880,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             workers,
             timeout_s,
             max_states,
+            max_memory_mb,
             budget_min,
             deadlock,
             out,
@@ -894,6 +900,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 workers,
                 timeout_s,
                 max_states,
+                max_memory_mb,
                 deadlock,
                 budget_min,
                 progress: true,
@@ -917,7 +924,9 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     }
                     crate::tla_check::run_manifest(manifest, &options)?
                 }
-                _ => bail!("give either a .tla SPEC or --manifest <checks.yaml>"),
+                _ => bail!(
+                    "give either a SPEC (.tla, or a .ts flow file) or --manifest <checks.yaml>"
+                ),
             };
             if let Some(dir) = &out {
                 output.out_dir = Some(dir.clone());

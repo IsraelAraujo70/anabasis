@@ -24,6 +24,7 @@ const STACK_HEADROOM_BYTES: usize = 16 * 1024 * 1024;
 pub enum BudgetKind {
     Timeout,
     MaxStates,
+    MaxMemory,
 }
 
 impl BudgetKind {
@@ -31,6 +32,7 @@ impl BudgetKind {
         match self {
             BudgetKind::Timeout => "timeout",
             BudgetKind::MaxStates => "max_states",
+            BudgetKind::MaxMemory => "max_memory",
         }
     }
 }
@@ -114,6 +116,8 @@ pub struct Limits {
     pub timeout: Option<Duration>,
     /// The search may reach this many distinct states and no more.
     pub max_states: Option<u64>,
+    /// The memory of the process may grow by this many bytes while it runs.
+    pub max_memory: Option<u64>,
     pub check_deadlock: bool,
     /// Threads the search may use (`0` counts as 1). They change how long a
     /// check takes, never what it finds: the checker expands states in the same
@@ -133,7 +137,37 @@ struct CheckHost {
     out: Rc<RefCell<String>>,
     deadline: Option<Instant>,
     max_states: Option<u64>,
+    memory: Option<MemoryLimit>,
     tripped: Rc<Cell<Option<BudgetKind>>>,
+}
+
+/// A limit on what the process holds. Asking the system costs more than the
+/// other limits, so it is asked now and then.
+struct MemoryLimit {
+    bytes: u64,
+    next: Cell<Instant>,
+}
+
+const MEMORY_EVERY: Duration = Duration::from_millis(20);
+
+impl MemoryLimit {
+    /// Memory that an earlier check gave back may still be held by the process,
+    /// so only what is taken from now on counts.
+    fn new(more: u64) -> Option<MemoryLimit> {
+        Some(MemoryLimit {
+            bytes: everystate::memlimit::used()?.saturating_add(more),
+            next: Cell::new(Instant::now()),
+        })
+    }
+
+    fn passed(&self) -> bool {
+        let now = Instant::now();
+        if now < self.next.get() {
+            return false;
+        }
+        self.next.set(now + MEMORY_EVERY);
+        everystate::memlimit::used().is_some_and(|used| used > self.bytes)
+    }
 }
 
 impl Host for CheckHost {
@@ -179,6 +213,10 @@ impl Host for CheckHost {
             self.tripped.set(Some(BudgetKind::Timeout));
             return true;
         }
+        if self.memory.as_ref().is_some_and(MemoryLimit::passed) {
+            self.tripped.set(Some(BudgetKind::MaxMemory));
+            return true;
+        }
         if let Some(max) = self.max_states {
             let distinct = everystate::eval::ev().stats.distinct.get();
             if u64::try_from(distinct).is_ok_and(|d| d > max) {
@@ -192,7 +230,7 @@ impl Host for CheckHost {
         self.max_states
     }
     fn has_cancel(&self) -> bool {
-        self.deadline.is_some() || self.max_states.is_some()
+        self.deadline.is_some() || self.max_states.is_some() || self.memory.is_some()
     }
 }
 
@@ -255,6 +293,7 @@ fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResul
         out: out.clone(),
         deadline: limits.timeout.and_then(|t| Instant::now().checked_add(t)),
         max_states: limits.max_states,
+        memory: limits.max_memory.and_then(MemoryLimit::new),
         tripped: tripped.clone(),
     });
     let mut argv = vec!["-json".to_string(), "-config".to_string(), cfg.to_string()];

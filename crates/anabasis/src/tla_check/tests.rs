@@ -153,6 +153,7 @@ fn check(name: &str, dir: &str, expect: Expect, tags: &[&str]) -> Check {
         max_states: None,
         deadlock: false,
         workers: None,
+        model: Model::Files,
     }
 }
 

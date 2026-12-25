@@ -1,6 +1,7 @@
 //! Walks a flow and gives what it does as one step of the model: a tree of
 //! conditions whose leaves say what each field becomes.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -12,6 +13,39 @@ use super::program::{
 /// A field of an entity, which is a variable of the model.
 pub type Var = (EntityId, usize);
 
+/// Paths that one flow may have. Each `if` that is not only a change of values
+/// doubles them, so a file could ask for more than any machine holds.
+const MAX_PATHS: usize = 20_000;
+
+/// A term in [`Terms`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Id(pub usize);
+
+/// Every term once. A value that was changed many times is built from its last
+/// value more than once at each change, so as text it would double each time.
+#[derive(Debug, Default)]
+pub struct Terms {
+    /// What a term is made of comes before it.
+    all: Vec<Term>,
+    ids: HashMap<Term, Id>,
+}
+
+impl Terms {
+    pub fn get(&self, id: Id) -> &Term {
+        &self.all[id.0]
+    }
+
+    fn add(&mut self, term: Term) -> Id {
+        if let Some(id) = self.ids.get(&term) {
+            return *id;
+        }
+        let id = Id(self.all.len());
+        self.all.push(term.clone());
+        self.ids.insert(term, id);
+        id
+    }
+}
+
 /// A value of the model, in terms of the state before the step.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Term {
@@ -22,19 +56,19 @@ pub enum Term {
     Each(usize),
     On(MutantId),
     /// A field after these writes, at a row when the entity has them.
-    Read(Var, Vec<Write>, Option<Rc<Term>>),
-    Not(Rc<Term>),
-    Minus(Rc<Term>),
-    If(Rc<Term>, Rc<Term>, Rc<Term>),
-    Binary(Op, Rc<Term>, Rc<Term>),
-    Among(Rc<Term>, Vec<Rc<Term>>),
-    Rows(Over, EntityId, usize, Rc<Term>),
+    Read(Var, Vec<(Option<Id>, Id)>, Option<Id>),
+    Not(Id),
+    Minus(Id),
+    If(Id, Id, Id),
+    Binary(Op, Id, Id),
+    Among(Id, Vec<Id>),
+    Rows(Over, EntityId, usize, Id),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct Write {
-    pub row: Option<Rc<Term>>,
-    pub value: Rc<Term>,
+    pub row: Option<Id>,
+    pub value: Id,
     /// Where the file says it.
     pub at: Vec<At>,
 }
@@ -46,45 +80,25 @@ pub enum Tree {
     /// This path is not a step: nothing changes.
     Off,
     Leaf(Writes),
-    If(Rc<Term>, Box<Tree>, Box<Tree>),
+    If(Id, Box<Tree>, Box<Tree>),
 }
 
 #[derive(Clone, Default)]
 struct Env {
     writes: Writes,
-    locals: HashMap<LocalId, Rc<Term>>,
+    locals: HashMap<LocalId, Id>,
     /// Conditions already decided in this path.
-    facts: HashMap<Rc<Term>, bool>,
+    facts: HashMap<Id, bool>,
 }
 
 type Next<'a> = Rc<dyn Fn(Env) -> Read<Tree> + 'a>;
-type Give<'a> = Rc<dyn Fn(Env, Option<Rc<Term>>) -> Read<Tree> + 'a>;
+type Give<'a> = Rc<dyn Fn(Env, Option<Id>) -> Read<Tree> + 'a>;
 
 #[derive(Clone, Copy)]
-pub struct Walker<'a> {
+struct Walker<'a> {
     program: &'a Program,
-}
-
-fn bool_of(t: &Term) -> Option<bool> {
-    match t {
-        Term::Lit(Lit::Bool(b)) => Some(*b),
-        _ => None,
-    }
-}
-
-fn lit(l: Lit) -> Rc<Term> {
-    Rc::new(Term::Lit(l))
-}
-
-fn read(env: &Env, var: Var, row: Option<Rc<Term>>) -> Rc<Term> {
-    let writes = env.writes.iter().find(|(v, _)| *v == var);
-    let writes = writes.map(|(_, w)| w.as_slice()).unwrap_or_default();
-    if let [only] = writes
-        && only.row == row
-    {
-        return only.value.clone();
-    }
-    Rc::new(Term::Read(var, writes.to_vec(), row))
+    terms: &'a RefCell<Terms>,
+    paths: &'a Cell<usize>,
 }
 
 fn write(mut env: Env, var: Var, write: Write) -> Env {
@@ -98,27 +112,87 @@ fn write(mut env: Env, var: Var, write: Write) -> Env {
     env
 }
 
-pub fn walk(program: &Program, flow: &Flow) -> Read<Tree> {
+pub fn walk(program: &Program, flow: &Flow, terms: &RefCell<Terms>) -> Read<Tree> {
+    let paths = Cell::new(0);
+    let walker = Walker {
+        program,
+        terms,
+        paths: &paths,
+    };
     let mut env = Env::default();
     if let Some(row) = flow.row {
-        env.locals.insert(row, Rc::new(Term::Key));
+        env.locals.insert(row, walker.new(Term::Key));
     }
-    let end = |env: Env| {
+    let end = move |env: Env| {
+        walker.path_ends(flow.at)?;
         Ok(if env.writes.is_empty() {
             Tree::Off
         } else {
             Tree::Leaf(env.writes)
         })
     };
-    Walker { program }.steps(&flow.steps, env, Rc::new(end), Rc::new(move |e, _| end(e)))
+    walker.steps(&flow.steps, env, Rc::new(end), Rc::new(move |e, _| end(e)))
 }
 
 /// A value outside a flow: a rule, or how a field starts.
-pub fn value(program: &Program, value: &Value) -> Rc<Term> {
-    Walker { program }.eval(value, &Env::default(), 0)
+pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
+    let walker = Walker {
+        program,
+        terms,
+        paths: &Cell::new(0),
+    };
+    walker.eval(value, &Env::default(), 0)
 }
 
 impl<'a> Walker<'a> {
+    fn path_ends(self, at: At) -> Read<()> {
+        self.paths.set(self.paths.get() + 1);
+        if self.paths.get() <= MAX_PATHS {
+            return Ok(());
+        }
+        refuse(
+            at,
+            format!(
+                "this flow has more than {MAX_PATHS} paths. Each `if` with a `return` or a call \
+                 inside doubles them: split the flow, or return earlier"
+            ),
+        )
+    }
+
+    fn new(self, term: Term) -> Id {
+        self.terms.borrow_mut().add(term)
+    }
+
+    fn bool(self, b: bool) -> Id {
+        self.new(Term::Lit(Lit::Bool(b)))
+    }
+
+    fn lit_of(self, id: Id) -> Option<Lit> {
+        match self.terms.borrow().get(id) {
+            Term::Lit(l) => Some(l.clone()),
+            _ => None,
+        }
+    }
+
+    fn bool_of(self, id: Id) -> Option<bool> {
+        match self.lit_of(id) {
+            Some(Lit::Bool(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn read(self, env: &Env, var: Var, row: Option<Id>) -> Id {
+        let writes = env.writes.iter().find(|(v, _)| *v == var);
+        let writes = writes.map(|(_, w)| w.as_slice()).unwrap_or_default();
+        if let [only] = writes
+            && only.row == row
+        {
+            return only.value;
+        }
+        let writes = writes.iter().map(|w| (w.row, w.value)).collect();
+        self.new(Term::Read(var, writes, row))
+    }
+
     fn steps(self, list: &'a [Step], env: Env, next: Next<'a>, ret: Give<'a>) -> Read<Tree> {
         let Some((step, rest)) = list.split_first() else {
             return next(env);
@@ -133,7 +207,7 @@ impl<'a> Walker<'a> {
                     return after(both);
                 }
                 let cond = self.eval(cond, &env, 0);
-                branch(
+                self.branch(
                     cond,
                     env,
                     |e| self.steps(yes, e, after.clone(), ret.clone()),
@@ -160,6 +234,7 @@ impl<'a> Walker<'a> {
             Step::Return(Some(value)) => self.give(value, env, ret),
             Step::Refused(at) => {
                 if env.writes.is_empty() {
+                    self.path_ends(*at)?;
                     return Ok(Tree::Off);
                 }
                 refuse(
@@ -197,7 +272,7 @@ impl<'a> Walker<'a> {
         self,
         function: &'a Swappable<Version>,
         swaps: &'a [(MutantId, Version)],
-        args: &[Rc<Term>],
+        args: &[Id],
         env: Env,
         then: Give<'a>,
     ) -> Read<Tree> {
@@ -218,8 +293,8 @@ impl<'a> Walker<'a> {
         };
         match swaps.split_first() {
             None => run(&function.real, env),
-            Some(((mutant, other), more)) => branch(
-                Rc::new(Term::On(*mutant)),
+            Some(((mutant, other), more)) => self.branch(
+                self.new(Term::On(*mutant)),
                 env,
                 |e| run(other, e),
                 |e| self.versions(function, more, args, e, then.clone()),
@@ -227,11 +302,11 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn change(self, step: &Step, mut env: Env, value: Rc<Term>) -> Env {
-        let with = |now: Rc<Term>, op: SetOp| match op {
+    fn change(self, step: &Step, mut env: Env, value: Id) -> Env {
+        let with = |now: Id, op: SetOp| match op {
             SetOp::To => value.clone(),
-            SetOp::Add => Rc::new(Term::Binary(Op::Plus, now, value.clone())),
-            SetOp::Take => Rc::new(Term::Binary(Op::Minus, now, value.clone())),
+            SetOp::Add => self.new(Term::Binary(Op::Plus, now, value.clone())),
+            SetOp::Take => self.new(Term::Binary(Op::Minus, now, value.clone())),
         };
         match step {
             Step::Local(id, op, _) => {
@@ -252,7 +327,7 @@ impl<'a> Walker<'a> {
             } => {
                 let var = (*entity, *field);
                 let row = row.as_ref().map(|r| self.eval(r, &env, 0));
-                let value = with(read(&env, var, row.clone()), *op);
+                let value = with(self.read(&env, var, row.clone()), *op);
                 let at = vec![*at];
                 write(env, var, Write { row, value, at })
             }
@@ -267,16 +342,16 @@ impl<'a> Walker<'a> {
             return None;
         }
         let cond = self.eval(cond, env, 0);
-        if let Some(known) = bool_of(&cond).or_else(|| env.facts.get(&cond).copied()) {
+        if let Some(known) = self.bool_of(cond).or_else(|| env.facts.get(&cond).copied()) {
             return self.run(if known { yes } else { no }, env.clone());
         }
         let a = self.run(yes, env.clone())?;
         let b = self.run(no, env.clone())?;
-        let pick = |x: Rc<Term>, y: Rc<Term>| {
+        let pick = |x: Id, y: Id| {
             if x == y {
                 x
             } else {
-                Rc::new(Term::If(cond.clone(), x, y))
+                self.new(Term::If(cond.clone(), x, y))
             }
         };
         let mut out = env.clone();
@@ -287,7 +362,7 @@ impl<'a> Walker<'a> {
             }
         }
         for var in vars {
-            let mut rows: Vec<Option<Rc<Term>>> = Vec::new();
+            let mut rows: Vec<Option<Id>> = Vec::new();
             let mut at: Vec<At> = Vec::new();
             for (_, writes) in a.writes.iter().chain(&b.writes).filter(|(v, _)| *v == var) {
                 for w in writes {
@@ -300,12 +375,15 @@ impl<'a> Walker<'a> {
             at.sort();
             at.dedup();
             // Two rows that may be the same one: the order of the writes matters.
-            let named = |r: &Option<Rc<Term>>| matches!(r.as_deref(), Some(Term::Lit(_)));
+            let named = |r: &Option<Id>| r.is_some_and(|r| self.lit_of(r).is_some());
             if rows.len() > 1 && !rows.iter().all(named) {
                 return None;
             }
             for row in rows {
-                let value = pick(read(&a, var, row.clone()), read(&b, var, row.clone()));
+                let value = pick(
+                    self.read(&a, var, row.clone()),
+                    self.read(&b, var, row.clone()),
+                );
                 let at = at.clone();
                 out = write(out, var, Write { row, value, at });
             }
@@ -342,74 +420,66 @@ impl<'a> Walker<'a> {
         Some(env)
     }
 
-    fn eval(self, value: &Value, env: &Env, depth: usize) -> Rc<Term> {
+    fn eval(self, value: &Value, env: &Env, depth: usize) -> Id {
         let go = |v: &Value| self.eval(v, env, depth);
         match value {
-            Value::Lit(l) => lit(l.clone()),
-            Value::Defect(m) => Rc::new(Term::On(*m)),
+            Value::Lit(l) => self.new(Term::Lit(l.clone())),
+            Value::Defect(m) => self.new(Term::On(*m)),
             Value::Const(c) => {
                 let constant = &self.program.constants[*c];
-                swapped(&constant.swaps, go(&constant.real), go)
+                self.swapped(&constant.swaps, go(&constant.real), go)
             }
             Value::Local(id) => env.locals[id].clone(),
             Value::Field(entity, field, row) => {
-                read(env, (*entity, *field), row.as_ref().map(|r| go(r)))
+                self.read(env, (*entity, *field), row.as_ref().map(|r| go(r)))
             }
             Value::Not(a) => {
                 let a = go(a);
-                match bool_of(&a) {
-                    Some(b) => lit(Lit::Bool(!b)),
-                    None => Rc::new(Term::Not(a)),
+                match self.bool_of(a) {
+                    Some(b) => self.bool(!b),
+                    None => self.new(Term::Not(a)),
                 }
             }
-            Value::Minus(a) => match &*go(a) {
-                Term::Lit(Lit::Number(n)) => lit(Lit::Number(-n)),
-                other => Rc::new(Term::Minus(Rc::new(other.clone()))),
-            },
+            Value::Minus(a) => {
+                let a = go(a);
+                match self.lit_of(a) {
+                    Some(Lit::Number(n)) => self.new(Term::Lit(Lit::Number(-n))),
+                    _ => self.new(Term::Minus(a)),
+                }
+            }
             Value::Choose(c, a, b) => {
                 let c = go(c);
-                match bool_of(&c) {
+                match self.bool_of(c) {
                     Some(true) => go(a),
                     Some(false) => go(b),
-                    None => Rc::new(Term::If(c, go(a), go(b))),
+                    None => self.new(Term::If(c, go(a), go(b))),
                 }
             }
-            Value::Binary(op, a, b) => binary(*op, go(a), go(b)),
-            Value::Among(a, items) => {
-                Rc::new(Term::Among(go(a), items.iter().map(go).collect()))
-            }
+            Value::Binary(op, a, b) => self.binary(*op, go(a), go(b)),
+            Value::Among(a, items) => self.new(Term::Among(go(a), items.iter().map(go).collect())),
             Value::Rows(over, entity, row, body) => {
                 let mut inner = env.clone();
-                inner.locals.insert(*row, Rc::new(Term::Each(depth)));
+                inner.locals.insert(*row, self.new(Term::Each(depth)));
                 let body = self.eval(body, &inner, depth + 1);
-                Rc::new(Term::Rows(*over, *entity, depth, body))
+                self.new(Term::Rows(*over, *entity, depth, body))
             }
             Value::Call(f, args) => {
                 let args: Vec<_> = args.iter().map(go).collect();
                 let version = |v: &Version| {
                     let mut inner = env.clone();
-                    inner.locals.extend(v.params.iter().copied().zip(args.clone()));
+                    inner
+                        .locals
+                        .extend(v.params.iter().copied().zip(args.clone()));
                     match &v.code {
                         Code::Value(v) => self.eval(v, &inner, depth),
                         Code::Steps(_) => unreachable!("the reader gives it a line of its own"),
                     }
                 };
                 let function = &self.program.functions[*f];
-                swapped(&function.swaps, version(&function.real), version)
+                self.swapped(&function.swaps, version(&function.real), version)
             }
         }
     }
-}
-
-/// The real value, or what the mutant that is on puts in its place.
-fn swapped<T>(
-    swaps: &[(MutantId, T)],
-    real: Rc<Term>,
-    eval: impl Fn(&T) -> Rc<Term>,
-) -> Rc<Term> {
-    swaps.iter().rev().fold(real, |real, (mutant, other)| {
-        Rc::new(Term::If(Rc::new(Term::On(*mutant)), eval(other), real))
-    })
 }
 
 fn changed_to(step: &Step) -> Option<&Value> {
@@ -419,53 +489,63 @@ fn changed_to(step: &Step) -> Option<&Value> {
     }
 }
 
-fn branch(
-    cond: Rc<Term>,
-    env: Env,
-    yes: impl FnOnce(Env) -> Read<Tree>,
-    no: impl FnOnce(Env) -> Read<Tree>,
-) -> Read<Tree> {
-    if let Some(known) = bool_of(&cond).or_else(|| env.facts.get(&cond).copied()) {
-        return if known { yes(env) } else { no(env) };
+impl Walker<'_> {
+    /// The real value, or what the mutant that is on puts in its place.
+    fn swapped<T>(self, swaps: &[(MutantId, T)], real: Id, eval: impl Fn(&T) -> Id) -> Id {
+        swaps.iter().rev().fold(real, |real, (mutant, other)| {
+            self.new(Term::If(self.new(Term::On(*mutant)), eval(other), real))
+        })
     }
-    let (mut y, mut n) = (env.clone(), env);
-    y.facts.insert(cond.clone(), true);
-    n.facts.insert(cond.clone(), false);
-    let (yes, no) = (yes(y)?, no(n)?);
-    if matches!((&yes, &no), (Tree::Off, Tree::Off)) {
-        return Ok(Tree::Off);
-    }
-    Ok(Tree::If(cond, Box::new(yes), Box::new(no)))
-}
 
-fn binary(op: Op, a: Rc<Term>, b: Rc<Term>) -> Rc<Term> {
-    let (la, lb) = (bool_of(&a), bool_of(&b));
-    match op {
-        Op::And | Op::Or => {
-            // The value that leaves the other side as it is.
-            let neutral = op == Op::And;
-            if la == Some(neutral) {
-                return b;
-            }
-            if lb == Some(neutral) || la.is_some() {
-                return a;
-            }
-            if lb.is_some() {
-                return b;
-            }
+    fn branch(
+        self,
+        cond: Id,
+        env: Env,
+        yes: impl FnOnce(Env) -> Read<Tree>,
+        no: impl FnOnce(Env) -> Read<Tree>,
+    ) -> Read<Tree> {
+        if let Some(known) = self.bool_of(cond).or_else(|| env.facts.get(&cond).copied()) {
+            return if known { yes(env) } else { no(env) };
         }
-        Op::Equal | Op::Different => {
-            if let (Term::Lit(x), Term::Lit(y)) = (&*a, &*b) {
-                return lit(Lit::Bool((x == y) == (op == Op::Equal)));
-            }
-            if op == Op::Equal && la == Some(true) {
-                return b;
-            }
-            if op == Op::Equal && lb == Some(true) {
-                return a;
-            }
+        let (mut y, mut n) = (env.clone(), env);
+        y.facts.insert(cond.clone(), true);
+        n.facts.insert(cond.clone(), false);
+        let (yes, no) = (yes(y)?, no(n)?);
+        if matches!((&yes, &no), (Tree::Off, Tree::Off)) {
+            return Ok(Tree::Off);
         }
-        _ => {}
+        Ok(Tree::If(cond, Box::new(yes), Box::new(no)))
     }
-    Rc::new(Term::Binary(op, a, b))
+
+    fn binary(self, op: Op, a: Id, b: Id) -> Id {
+        let (la, lb) = (self.bool_of(a), self.bool_of(b));
+        match op {
+            Op::And | Op::Or => {
+                // The value that leaves the other side as it is.
+                let neutral = op == Op::And;
+                if la == Some(neutral) {
+                    return b;
+                }
+                if lb == Some(neutral) || la.is_some() {
+                    return a;
+                }
+                if lb.is_some() {
+                    return b;
+                }
+            }
+            Op::Equal | Op::Different => {
+                if let (Some(x), Some(y)) = (self.lit_of(a), self.lit_of(b)) {
+                    return self.bool((x == y) == (op == Op::Equal));
+                }
+                if op == Op::Equal && la == Some(true) {
+                    return b;
+                }
+                if op == Op::Equal && lb == Some(true) {
+                    return a;
+                }
+            }
+            _ => {}
+        }
+        self.new(Term::Binary(op, a, b))
+    }
 }

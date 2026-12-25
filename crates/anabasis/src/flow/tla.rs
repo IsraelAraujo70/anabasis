@@ -1,13 +1,14 @@
 //! Writes the model as TLA+, with one configuration for each check. Nobody has
 //! to read it: what a check says comes from the flow file.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::Text;
 use super::ast::Op;
 use super::names::{Names, capital, slug};
 use super::program::{Lit, MutantId, Over, Program};
-use super::steps::{Term, Tree, Var, Write, value};
+use super::steps::{Id, Term, Terms, Tree, Var, value};
 
 /// A variable of the model and what it is in the file.
 #[derive(Debug)]
@@ -44,13 +45,44 @@ pub struct Model {
     pub checks: Vec<ModelCheck>,
 }
 
-struct Writer {
+/// What has a name in this part of the model.
+#[derive(Clone, Default)]
+struct Named {
+    terms: HashMap<Id, String>,
+    /// The variable of the `some`, `every` or `filter` around, by depth.
+    rows: HashMap<usize, String>,
+}
+
+/// A term used twice gets a name (`LET`) from this size up. Under it, the text
+/// is easier to read as it is.
+const WORTH_A_NAME: u64 = 8;
+
+struct Writer<'t> {
+    terms: &'t Terms,
+    sizes: RefCell<HashMap<Id, Size>>,
     fields: Vec<Vec<String>>,
     rows: Vec<String>,
     mutants: Vec<String>,
 }
 
-pub fn write(program: &Program, trees: &[Tree], source: &Text, module: String) -> Model {
+pub fn write(
+    program: &Program,
+    trees: &[Tree],
+    terms: &RefCell<Terms>,
+    source: &Text,
+    module: String,
+) -> Model {
+    let starts: Vec<Vec<Id>> = (program.entities.iter())
+        .map(|e| {
+            (e.fields.iter())
+                .map(|f| value(program, &f.start, terms))
+                .collect()
+        })
+        .collect();
+    let never: Vec<Id> = (program.nevers.iter())
+        .map(|n| value(program, &n.is, terms))
+        .collect();
+    let terms = &*terms.borrow();
     let mut names = Names::default();
     names.take(module.clone());
     let entity_names: Vec<_> = program.entities.iter().map(|e| slug(&e.name)).collect();
@@ -89,6 +121,8 @@ pub fn write(program: &Program, trees: &[Tree], source: &Text, module: String) -
         .map(|n| names.take(format!("Never_{}", slug(&n.label))))
         .collect();
     let w = Writer {
+        terms,
+        sizes: RefCell::default(),
         fields,
         rows,
         mutants,
@@ -97,9 +131,9 @@ pub fn write(program: &Program, trees: &[Tree], source: &Text, module: String) -
     let mut variables = Vec::new();
     let mut init = Vec::new();
     for (e, entity) in program.entities.iter().enumerate() {
-        for (f, field) in entity.fields.iter().enumerate() {
+        for f in 0..entity.fields.len() {
             let name = w.fields[e][f].clone();
-            let start = w.term(&value(program, &field.start));
+            let start = w.term(starts[e][f], &Named::default());
             init.push(match entity.rows {
                 Some(_) => format!("{name} = [row \\in {} |-> {start}]", w.rows[e]),
                 None => format!("{name} = {start}"),
@@ -136,7 +170,9 @@ pub fn write(program: &Program, trees: &[Tree], source: &Text, module: String) -
             out.push_str(&format!("{} == {{{}}}\n", w.rows[e], ids.join(", ")));
         }
     }
-    out.push_str(&format!("\nVARIABLES {all}\nvars == <<{all}>>\n\nInit ==\n"));
+    out.push_str(&format!(
+        "\nVARIABLES {all}\nvars == <<{all}>>\n\nInit ==\n"
+    ));
     for line in &init {
         out.push_str(&format!("    /\\ {line}\n"));
     }
@@ -161,7 +197,7 @@ pub fn write(program: &Program, trees: &[Tree], source: &Text, module: String) -
         if let Some(left) = &left[f] {
             out.push_str(&format!("    /\\ {left} > 0\n"));
         }
-        for line in w.tree(&trees[f], &variables, f) {
+        for line in w.step(&trees[f], &variables, f) {
             out.push_str(&format!("    {line}\n"));
         }
     }
@@ -170,15 +206,15 @@ pub fn write(program: &Program, trees: &[Tree], source: &Text, module: String) -
         out.push_str(&format!("    \\/ {line}\n"));
     }
     out.push_str("\nSpec == Init /\\ [][Next]_vars\n");
-    for (n, never) in program.nevers.iter().enumerate() {
-        let place = source.place(never.at);
+    for (n, rule) in program.nevers.iter().enumerate() {
+        let place = source.place(rule.at);
         out.push_str(&format!(
             "\n\\* {}:{}  {}\n{} == ~{}\n",
             source.label,
             place.line,
             place.text,
             rules[n],
-            w.term(&value(program, &never.is))
+            w.scope(None, never[n], &Named::default())
         ));
     }
     out.push_str("====\n");
@@ -196,7 +232,11 @@ pub fn write(program: &Program, trees: &[Tree], source: &Text, module: String) -
             checks.push(ModelCheck {
                 mutant: Some((m, *rule)),
                 // `-` is in no name, so this never meets another mutant.
-                name: if i == 0 { name } else { format!("{name}-{}", i + 1) },
+                name: if i == 0 {
+                    name
+                } else {
+                    format!("{name}-{}", i + 1)
+                },
                 cfg: w.cfg(Some(m), std::slice::from_ref(&rules[*rule])),
             });
         }
@@ -225,7 +265,7 @@ fn hang(prefix: &str, lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-impl Writer {
+impl Writer<'_> {
     fn cfg(&self, on: Option<MutantId>, rules: &[String]) -> String {
         let mut out = String::from("SPECIFICATION Spec\n");
         if !self.mutants.is_empty() {
@@ -242,7 +282,7 @@ impl Writer {
         out
     }
 
-    fn tree(&self, t: &Tree, variables: &[Variable], flow: usize) -> Vec<String> {
+    fn tree(&self, t: &Tree, variables: &[Variable], flow: usize, named: &Named) -> Vec<String> {
         match t {
             Tree::Off => vec!["/\\ FALSE".into()],
             Tree::Leaf(writes) => {
@@ -250,10 +290,10 @@ impl Writer {
                 let mut same = Vec::new();
                 for v in variables {
                     let new = match v.is {
-                        Is::Field(var) => writes
-                            .iter()
-                            .find(|(w, _)| *w == var)
-                            .map(|(_, w)| self.written(&v.name, w)),
+                        Is::Field(var) => writes.iter().find(|(w, _)| *w == var).map(|(_, w)| {
+                            let w: Vec<_> = w.iter().map(|w| (w.row, w.value)).collect();
+                            self.written(&v.name, &w, named)
+                        }),
                         Is::Left(f) => (f == flow).then(|| format!("{} - 1", v.name)),
                     };
                     match new {
@@ -267,8 +307,8 @@ impl Writer {
                 out
             }
             Tree::If(cond, yes, no) => {
-                let c = self.term(cond);
-                let rest = |t: &Tree| self.tree(t, variables, flow);
+                let c = self.term(*cond, named);
+                let rest = |t: &Tree| self.tree(t, variables, flow, named);
                 let guard = |g: String, t: &Tree| {
                     let mut out = vec![format!("/\\ {g}")];
                     out.extend(rest(t));
@@ -288,40 +328,123 @@ impl Writer {
         }
     }
 
-    fn written(&self, var: &str, writes: &[Write]) -> String {
-        writes.iter().fold(var.to_string(), |now, w| {
-            let value = self.term(&w.value);
-            match &w.row {
-                Some(row) => format!("[{now} EXCEPT ![{}] = {value}]", self.term(row)),
+    fn written(&self, var: &str, writes: &[(Option<Id>, Id)], named: &Named) -> String {
+        writes.iter().fold(var.to_string(), |now, (row, value)| {
+            let value = self.term(*value, named);
+            match row {
+                Some(row) => format!("[{now} EXCEPT ![{}] = {value}]", self.term(*row, named)),
                 None => value,
             }
         })
     }
 
-    fn term(&self, t: &Rc<Term>) -> String {
-        match &**t {
+    /// What a flow does, with a name for each value that it uses more than once.
+    fn step(&self, t: &Tree, variables: &[Variable], flow: usize) -> Vec<String> {
+        let mut roots = Vec::new();
+        roots_of(t, &mut roots);
+        let (named, lets) = self.names(None, &roots, &Named::default());
+        let lines = self.tree(t, variables, flow, &named);
+        if lets.is_empty() {
+            return lines;
+        }
+        let mut out = hang("LET ", lets);
+        out.push("IN".into());
+        out.extend(hang("  ", lines));
+        hang("/\\ ", out)
+    }
+
+    /// A term where the variable of `depth` begins to exist, or none does.
+    fn scope(&self, depth: Option<usize>, id: Id, outer: &Named) -> String {
+        let (named, lets) = self.names(depth, &[id], outer);
+        let body = self.term(id, &named);
+        match lets.is_empty() {
+            true => body,
+            false => format!("(LET {} IN {body})", lets.join(" ")),
+        }
+    }
+
+    /// Names the terms used more than once that can be written in this scope and
+    /// not in one around it, and gives their definitions.
+    fn names(&self, depth: Option<usize>, roots: &[Id], outer: &Named) -> (Named, Vec<String>) {
+        let mut uses: BTreeMap<Id, usize> = BTreeMap::new();
+        let mut seen = HashSet::new();
+        let mut todo = roots.to_vec();
+        while let Some(id) = todo.pop() {
+            if outer.terms.contains_key(&id) {
+                continue;
+            }
+            *uses.entry(id).or_default() += 1;
+            let term = self.terms.get(id);
+            // Inside another one of the same depth, that depth is another variable.
+            let hidden = matches!(term, Term::Rows(_, _, d, _) if Some(*d) == depth);
+            if seen.insert(id) && !hidden {
+                parts(term, &mut todo);
+            }
+        }
+        let mut named = outer.clone();
+        let mut lets = Vec::new();
+        // What a term is made of has a smaller id, so its name is ready.
+        for (id, uses) in uses {
+            let size = self.size(id);
+            if uses > 1 && size.nodes >= WORTH_A_NAME && size.free.last().copied() == depth {
+                let name = format!("v{}", id.0);
+                lets.push(format!("{name} == {}", self.term(id, &named)));
+                named.terms.insert(id, name);
+            }
+        }
+        (named, lets)
+    }
+
+    fn size(&self, id: Id) -> Size {
+        if let Some(known) = self.sizes.borrow().get(&id) {
+            return known.clone();
+        }
+        let term = self.terms.get(id);
+        let mut inside = Vec::new();
+        parts(term, &mut inside);
+        let mut size = Size {
+            nodes: 1,
+            free: Vec::new(),
+        };
+        for p in inside {
+            let p = self.size(p);
+            size.nodes = size.nodes.saturating_add(p.nodes);
+            size.free.extend(p.free);
+        }
+        match term {
+            Term::Each(depth) => size.free.push(*depth),
+            Term::Rows(_, _, depth, _) => size.free.retain(|d| d != depth),
+            _ => {}
+        }
+        size.free.sort_unstable();
+        size.free.dedup();
+        self.sizes.borrow_mut().insert(id, size.clone());
+        size
+    }
+
+    fn term(&self, id: Id, named: &Named) -> String {
+        if let Some(name) = named.terms.get(&id) {
+            return name.clone();
+        }
+        let of = |id: &Id| self.term(*id, named);
+        match self.terms.get(id) {
             Term::Lit(Lit::Number(n)) if *n < 0 => format!("(0 - {})", -n),
             Term::Lit(Lit::Number(n)) => n.to_string(),
             Term::Lit(Lit::Bool(b)) => if *b { "TRUE" } else { "FALSE" }.into(),
             Term::Lit(Lit::Text(s)) => text(s),
             Term::Key => "key".into(),
-            Term::Each(depth) => format!("x{depth}"),
+            Term::Each(depth) => named.rows[depth].clone(),
             Term::On(m) => self.mutants[*m].clone(),
             Term::Read((e, f), writes, row) => {
-                let now = self.written(&self.fields[*e][*f], writes);
+                let now = self.written(&self.fields[*e][*f], writes, named);
                 match row {
-                    Some(row) => format!("{now}[{}]", self.term(row)),
+                    Some(row) => format!("{now}[{}]", of(row)),
                     None => now,
                 }
             }
-            Term::Not(a) => format!("(~{})", self.term(a)),
-            Term::Minus(a) => format!("(0 - {})", self.term(a)),
-            Term::If(c, a, b) => format!(
-                "(IF {} THEN {} ELSE {})",
-                self.term(c),
-                self.term(a),
-                self.term(b)
-            ),
+            Term::Not(a) => format!("(~{})", of(a)),
+            Term::Minus(a) => format!("(0 - {})", of(a)),
+            Term::If(c, a, b) => format!("(IF {} THEN {} ELSE {})", of(c), of(a), of(b)),
             Term::Binary(op, a, b) => {
                 let op = match op {
                     Op::And => "/\\",
@@ -336,20 +459,72 @@ impl Writer {
                     Op::Minus => "-",
                     Op::Times => "*",
                 };
-                format!("({} {op} {})", self.term(a), self.term(b))
+                format!("({} {op} {})", of(a), of(b))
             }
             Term::Among(a, items) => {
-                let items: Vec<_> = items.iter().map(|i| self.term(i)).collect();
-                format!("({} \\in {{{}}})", self.term(a), items.join(", "))
+                let items: Vec<_> = items.iter().map(of).collect();
+                format!("({} \\in {{{}}})", of(a), items.join(", "))
             }
             Term::Rows(over, entity, depth, body) => {
-                let (rows, body) = (&self.rows[*entity], self.term(body));
+                let rows = &self.rows[*entity];
+                // A value read here may have a `some` of its own, at the same depth.
+                let row = format!("x{}", id.0);
+                let mut inside = named.clone();
+                (inside.terms).retain(|t, _| !self.size(*t).free.contains(depth));
+                inside.rows.insert(*depth, row.clone());
+                let body = self.scope(Some(*depth), *body, &inside);
                 match over {
-                    Over::Some => format!("(\\E x{depth} \\in {rows} : {body})"),
-                    Over::Every => format!("(\\A x{depth} \\in {rows} : {body})"),
-                    Over::Count => format!("Cardinality({{x{depth} \\in {rows} : {body}}})"),
+                    Over::Some => format!("(\\E {row} \\in {rows} : {body})"),
+                    Over::Every => format!("(\\A {row} \\in {rows} : {body})"),
+                    Over::Count => format!("Cardinality({{{row} \\in {rows} : {body}}})"),
                 }
             }
+        }
+    }
+}
+
+/// How long a term is as text, and the variables of `some`, `every` and
+/// `filter` that it needs from outside.
+#[derive(Clone)]
+struct Size {
+    nodes: u64,
+    free: Vec<usize>,
+}
+
+/// The terms that a term is made of.
+fn parts(term: &Term, out: &mut Vec<Id>) {
+    match term {
+        Term::Lit(_) | Term::Key | Term::Each(_) | Term::On(_) => {}
+        Term::Read(_, writes, row) => {
+            out.extend(row);
+            for (row, value) in writes {
+                out.extend(row);
+                out.push(*value);
+            }
+        }
+        Term::Not(a) | Term::Minus(a) | Term::Rows(_, _, _, a) => out.push(*a),
+        Term::If(a, b, c) => out.extend([a, b, c]),
+        Term::Binary(_, a, b) => out.extend([a, b]),
+        Term::Among(a, items) => {
+            out.push(*a);
+            out.extend(items);
+        }
+    }
+}
+
+fn roots_of(t: &Tree, out: &mut Vec<Id>) {
+    match t {
+        Tree::Off => {}
+        Tree::Leaf(writes) => {
+            for w in writes.iter().flat_map(|(_, w)| w) {
+                out.extend(w.row);
+                out.push(w.value);
+            }
+        }
+        Tree::If(cond, yes, no) => {
+            out.push(*cond);
+            roots_of(yes, out);
+            roots_of(no, out);
         }
     }
 }
