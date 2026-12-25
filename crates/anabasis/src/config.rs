@@ -62,6 +62,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub http_delay_ms: u64,
     #[serde(default)]
+    pub http_rate_limit: Option<HttpRateLimit>,
+    #[serde(default)]
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub chaos_providers: Vec<ChaosProviderConfig>,
@@ -89,6 +91,15 @@ fn default_version() -> u32 {
 
 fn default_workdir() -> String {
     ".anabasis".to_string()
+}
+
+/// The rate limit of the services, which anabasis keeps to instead of being refused with a 429: at
+/// most `max` requests to one route in any `per_ms`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpRateLimit {
+    pub max: u32,
+    pub per_ms: u64,
 }
 
 /// Configuration for one backend service target.
@@ -813,6 +824,12 @@ impl ProjectConfig {
             && reset.trim().is_empty()
         {
             bail!("reset command cannot be empty");
+        }
+
+        if let Some(limit) = &self.http_rate_limit
+            && (limit.max == 0 || !(1..=60_000).contains(&limit.per_ms))
+        {
+            bail!("http_rate_limit: 'max' must be at least 1 and 'per_ms' in 1..=60000");
         }
 
         self.validate_env_guard()?;

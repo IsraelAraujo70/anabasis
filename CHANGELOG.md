@@ -6,6 +6,12 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Added**
+
+- **`http_rate_limit: { max, per_ms }`** keeps the requests of a run under the rate limit of the services, per route, and waits only when a route is full. It replaces an `http_delay_ms` that was there for that reason and paid for every request. Off by default. Library: `ProjectConfig.http_rate_limit`.
+
 ## 3.1.0 - 2026-12-24
 
 Nothing in the command line, the spec format or the reports changes for what you already run: every

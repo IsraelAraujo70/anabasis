@@ -14,6 +14,7 @@ mod formal_capture;
 mod http;
 mod level1;
 mod liveness;
+mod pace;
 mod template;
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anabasis::redis::{Resp, read_resp};
 use serde_json::{Value, json};
@@ -631,6 +631,73 @@ steps:
             .unwrap()
             .contains("attempt 3")
     );
+}
+
+#[test]
+fn e2e_http_rate_limit_keeps_each_route_under_the_limit_of_the_service() {
+    // Three requests to one route in any 400 ms, as the server sees them arrive.
+    let served: Arc<Mutex<BTreeMap<String, Vec<Instant>>>> = Arc::default();
+    let served_c = served.clone();
+    let srv = HttpTestServer::start(move |_method, path, _headers, _body| {
+        let route = path.split('/').nth(1).unwrap_or_default().to_string();
+        let now = Instant::now();
+        let mut served = served_c.lock().unwrap();
+        let times = served.entry(route).or_default();
+        times.push(now);
+        let recent = times
+            .iter()
+            .filter(|t| now - **t < Duration::from_millis(400));
+        let status = if recent.count() > 3 { 429 } else { 200 };
+        (status, vec![], "{}".to_string())
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let get = |path: &str| {
+        format!(
+            "  - {{ type: http, name: get {path}, service: api, method: GET, path: {path}, expect: {{ status: 200 }} }}\n"
+        )
+    };
+    let mut steps: String = (1..=5)
+        .map(|n| {
+            get(&format!(
+                "/orders/{}",
+                ["1", "none", "not-an-id", "4", "x"][n - 1]
+            ))
+        })
+        .collect();
+    steps.push_str(
+        "  - type: http_concurrent\n    name: a pair at once\n    requests:\n      - { service: api, method: GET, path: /orders/6 }\n      - { service: api, method: GET, path: /orders/7 }\n    expect: { status: 200, counts: { 200: 2 } }\n",
+    );
+    steps.push_str(&get("/wallets"));
+    let spec_path = dir.path().join("limit.yaml");
+    std::fs::write(
+        &spec_path,
+        format!("id: limited\ntitle: Many requests\nsource: e2e-test\nsteps:\n{steps}"),
+    )
+    .unwrap();
+
+    let run = |limit: &str| {
+        served.lock().unwrap().clear();
+        let cfg_path = dir.path().join("anabasis.yaml");
+        let url = format!("http://127.0.0.1:{}", srv.port);
+        std::fs::write(
+            &cfg_path,
+            format!("version: 2\n{limit}services:\n  api: {{ url: \"{url}\" }}\n"),
+        )
+        .unwrap();
+        run_cli(&cfg_path, &spec_path, &[])
+    };
+
+    let (code, _, _) = run("");
+    assert_eq!(code, 1, "the fourth request is refused without the limit");
+
+    std::thread::sleep(Duration::from_millis(400));
+    let (code, out, stderr) = run("http_rate_limit: { max: 3, per_ms: 400 }\n");
+    assert_eq!(code, 0, "stderr: {stderr}, out: {out}");
+    let served = served.lock().unwrap();
+    assert_eq!(served["orders"].len(), 7);
+    // The other route had room: it did not wait for the window of the first.
+    assert!(served["wallets"][0] - served["orders"][6] < Duration::from_millis(300));
 }
 
 // -----------------------------------------------------------------------------
