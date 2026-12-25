@@ -2142,6 +2142,10 @@ them becomes the value itself, so a number stays one. The calls are in
   half a second. After those, wait with `until` and not with `expect`.
 - What the service answers to a call once the provider had answered is in the report, and the design
   does not say what it has to be. A 5xx there is a warning, and a call that is lost is exit `2`.
+- While a call is held, whoever asked waits. An instance that takes one message at a time takes no
+  other until the answer, so what the design allows at the same time needs two instances, as in
+  production: two entries of `services`, both named in `service(...)`. An `until` that gives up with
+  a call still held says which one, in `warnings`.
 - With two calls in a `together`, the requests go by chance: one that is held cannot be ordered in
   the database.
 - With modes (`answers(charge, 'bank', { paid: 'default' })`) the program is yours, and goes in
@@ -2161,7 +2165,7 @@ trigger(release, command('node', 'scripts/release.mjs', '{id}'))                
   when it is committed.
 - `command` is a program and its arguments, each one apart and without a shell, in the folder of the
   service, with the isolation of the `exec` step ([4.6](#46-step-types-type)) and its templates
-  (`{{services.api.url}}`), which are not looked for in an id. The step ends when it exits, and it has
+  (`{{services.api.url}}`, `{{database.port}}`), which are not looked for in an id. The step ends when it exits, and it has
   `--until-s` seconds, as a statement has. What it causes later is waited for with `until`.
 - `clock('10 minutes')` (seconds, minutes, hours or days) needs no trigger when `anabasis.yaml` has a
   `clock`: that clock goes on by this much. It cannot be in a `together`.
@@ -2173,6 +2177,10 @@ A scenario with a flow that nothing makes begin is `not_run` (exit `2`), with th
 **Exit codes:** `3` when some scenario is `invalid`, then `1` when one failed, then `2` when one
 is `inconclusive` or `not_run`, and `0` when all passed. Other errors of the file or of the
 options are `3`. `--name` chooses scenarios by the names of `check`.
+
+**Does a scenario catch the bug?** `mutant`, `pair` and `validate` do not take a flow file. Commit
+the defect on a branch of your own and use `run --sha <COMMIT>`: the service is built from that
+commit, and the flow file is the one of the folder you are in.
 
 **`flow-run.json`**, in `--out` (default: a new folder in the evidence of the project) and on
 standard output, is for other programs, such as one that reviews a pull request. Fields may be

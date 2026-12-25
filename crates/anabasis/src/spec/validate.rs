@@ -43,6 +43,7 @@ impl ReproductionSpec {
 
     /// Reads a reproduction YAML file from disk, whatever it says.
     pub(crate) fn read(path: &Path) -> Result<Self> {
+        crate::flow::not_here(path)?;
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read reproduction {}", path.display()))?;
         serde_yaml::from_str(&text)

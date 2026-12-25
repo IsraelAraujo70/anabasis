@@ -382,6 +382,22 @@ fn what_cannot_run_is_refused_or_not_run() {
     run(dir.path(), &["shop.ts", "--parallel", "2"]).says(3, &["need a folder"]);
     std::fs::write(dir.path().join("a.yaml"), "").unwrap();
     run(dir.path(), &["a.yaml", "--tries", "2"]).says(3, &["need a flow file"]);
+    std::fs::write(dir.path().join("a.patch"), "").unwrap();
+    for args in [
+        &["mutant", "shop.ts", "--mutant", "a.patch"][..],
+        &["validate", "shop.ts"],
+        &["pair", "shop.ts", "--before", "a", "--after", "b"],
+    ] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_anabasis"));
+        let out = command
+            .current_dir(dir.path())
+            .args(["--repo", "."])
+            .args(args);
+        let out = out.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{said}");
+        assert!(said.contains("only `check` and `run` take one"), "{said}");
+    }
 }
 
 /// An order that a bank charges.
@@ -694,6 +710,66 @@ readFrom(s, GET('/s'))
     std::fs::write(dir.path().join("till.ts"), flow).unwrap();
     let ran = run(dir.path(), &["till.ts", "--until-s", "4"]);
     ran.says(0, &[]);
+}
+
+/// One worker takes the messages, and the first one waits for the bank.
+#[test]
+fn an_until_that_gives_up_tells_of_the_call_that_is_still_held() {
+    let dir = till("");
+    let one_worker = "import http.server, json, os, queue, threading, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+state = {'a': 'NEW', 'b': 'NEW'}
+todo = queue.Queue()
+def work():
+    while True:
+        name = todo.get()
+        if name == 'a':
+            request = urllib.request.Request(os.environ['BANK_URL'] + '/charges/a', b'{}', method='POST')
+            opener.open(request, timeout=20).read()
+        state[name] = 'DONE'
+class S(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, body):
+        text = json.dumps(body).encode()
+        self.send_response(code); self.send_header('content-length', str(len(text))); self.end_headers()
+        self.wfile.write(text)
+    def do_GET(self): self.reply(200, state)
+    def do_POST(self):
+        todo.put(self.path[-1])
+        self.reply(202, {})
+threading.Thread(target=work, daemon=True).start()
+http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), S).serve_forever()
+";
+    let flow = "import { answers, consumer, flow, GET, never, one, oneOf, POST, provider, readFrom, scenario, service, topic, until } from 'anabasis'
+const s = one('S', { a: ['NEW', 'DONE'], b: ['NEW', 'DONE'] })
+const bank = provider('bank', () => oneOf('paid'))
+const as = topic('a')
+const bs = topic('b')
+const first = flow('first', { times: 1 }, async () => { await POST('/a'); as.send() })
+const second = flow('second', { times: 1 }, async () => { await POST('/b'); bs.send() })
+consumer(as, { retries: 0 }, async () => { await bank(); s.a = 'DONE' })
+consumer(bs, { retries: 0 }, async () => { s.b = 'DONE' })
+never('both undone', () => s.a !== 'NEW' && s.a !== 'DONE')
+scenario('the second does not wait', async () => {
+  await first()
+  await bank.called()
+  await second()
+  await until(() => s.b === 'DONE')
+})
+service('till')
+answers(bank, 'bank')
+readFrom(s, GET('/s'))
+";
+    std::fs::write(dir.path().join("till.py"), one_worker).unwrap();
+    std::fs::write(dir.path().join("till.ts"), flow).unwrap();
+    let ran = run(dir.path(), &["till.ts", "--until-s", "1"]);
+    ran.says(
+        1,
+        &[
+            "it did not come true",
+            "'bank' still held POST /charges/a when this gave up",
+        ],
+    );
 }
 
 /// Bookings that a webhook, a script and the time change.

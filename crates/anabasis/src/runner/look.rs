@@ -27,6 +27,7 @@ pub(super) fn step_look(
     let asks = look.asks();
     let started = Instant::now();
     let mut looks = 0u32;
+    let mut still_held = Vec::new();
     let (outcome, seen) = loop {
         looks += 1;
         let found = see(ctx, look, &asks);
@@ -51,6 +52,7 @@ pub(super) fn step_look(
                 );
             }
             Ok(seen) if here == Some(Verdict::Broken) && over => {
+                still_held = held_calls(ctx);
                 let detail = format!(
                     "it did not come true in {} s: {}",
                     within.as_secs(),
@@ -75,7 +77,17 @@ pub(super) fn step_look(
     if let Asks::Answers { design, .. } = &look.asks {
         received["answers"] = json!({ "design": design, "service": ctx.calls });
     }
+    if !still_held.is_empty() {
+        received["still_held"] = json!(still_held);
+    }
     (outcome, sent, received, Value::Null)
+}
+
+/// The oldest call that each stand-in still holds.
+fn held_calls(ctx: &ExecCtx<'_>) -> Vec<Value> {
+    (ctx.target.stand_ins.iter())
+        .filter_map(|(name, s)| Some(json!({ "provider": name, "call": s.waiting()? })))
+        .collect()
 }
 
 pub(super) fn shown_ask(ask: &Ask) -> String {
