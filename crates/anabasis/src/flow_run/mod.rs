@@ -134,6 +134,7 @@ pub fn run_flow(
     drop(session);
     let done = FlowRun::new(&file, label, sha, &out, scenarios);
     done.write(&out)?;
+    eprint!("{}", done.render_rules());
     Ok(done)
 }
 

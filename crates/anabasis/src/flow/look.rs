@@ -130,6 +130,10 @@ pub struct Said {
     pub found: Option<String>,
     /// The fields that it looked at.
     pub looked_at: Vec<String>,
+    /// For a `never`, each way in which it could be broken, and whether the service came close to
+    /// it: only one side kept it from happening, and something of it had moved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried: Vec<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -583,8 +587,18 @@ impl Look {
 
     pub fn see(&self, picture: &Picture) -> Seen {
         let program = self.program();
+        let start = self.at_start();
+        let trial = Trial {
+            program,
+            start: &start,
+            now: picture,
+        };
         let nevers = program.nevers.iter();
-        let rules = nevers.map(|n| self.said(&n.is, picture, true)).collect();
+        let rules = nevers.map(|n| Said {
+            tried: trial.of(&n.is, false, &HashMap::new()).tried,
+            ..self.said(&n.is, picture, true)
+        });
+        let rules = rules.collect();
         let step = |step: usize| &program.scenarios[self.scenario].steps[step].kind;
         let claim = match &self.asks {
             Asks::Start => self.starts(picture),
@@ -669,6 +683,7 @@ impl Look {
                         show(&start)
                     )),
                     looked_at: vec![what],
+                    tried: Vec::new(),
                 });
             }
         }
@@ -701,7 +716,27 @@ impl Look {
             expected: None,
             found: None,
             looked_at,
+            tried: Vec::new(),
             why,
+        }
+    }
+
+    /// The fields as the file starts them, which is how the first look found them.
+    fn at_start(&self) -> Picture {
+        let mut values = BTreeMap::new();
+        for (e, entity) in self.program().entities.iter().enumerate() {
+            for (row, _) in self.rows(e) {
+                for (f, field) in entity.fields.iter().enumerate() {
+                    let start =
+                        Eval::new(self.program(), None).value(&field.start, &HashMap::new());
+                    let start = start.expect("a start reads nothing");
+                    values.insert((e, row, f), (start, Json::Null, String::new(), false));
+                }
+            }
+        }
+        Picture {
+            values,
+            not_read: BTreeMap::new(),
         }
     }
 }
@@ -1004,6 +1039,156 @@ impl<'a> Eval<'a> {
             Op::Times => Val::Number(numbers.and_then(|(a, b)| a.checked_mul(b))?),
             Op::And | Op::Or => unreachable!("they are above"),
         })
+    }
+}
+
+/// Whether the service was put in the situation that a `never` is about.
+///
+/// A `never` is split into its sides, at each `&&`, `||`, `!`, `some` and `every`. It was tried when
+/// one side alone kept it from happening and something had moved since the start: another side
+/// became true, or the numbers of that one side changed. `refunded && !debited` is not tried by a
+/// service that refunded nothing.
+struct Trial<'a> {
+    program: &'a Program,
+    start: &'a Picture,
+    now: &'a Picture,
+}
+
+struct Side {
+    was: Option<bool>,
+    is: Option<bool>,
+    /// Each way to make it true, and whether only one thing that moved is missing.
+    tried: Vec<bool>,
+    /// It is a comparison of words, which moves from one to another without getting any closer:
+    /// that counts only when there is no other side.
+    words: bool,
+}
+
+impl Trial<'_> {
+    /// What `v` says, or its opposite.
+    fn of(&self, v: &Value, not: bool, locals: &Locals) -> Side {
+        match v {
+            Value::Not(a) => self.of(a, !not, locals),
+            Value::Call(f, args) => {
+                let real = &self.program.functions[*f].real;
+                let now = Eval::new(self.program, Some(self.now));
+                let given: Vec<_> = args.iter().map(|a| now.value(a, locals)).collect();
+                // A row is the same at the start. Another value may not be, so it is not opened.
+                let rows = given.iter().all(|g| matches!(g, Some(Val::Row(_))));
+                match &real.code {
+                    Code::Value(body) if rows => {
+                        let locals = real.params.iter().copied().zip(given).collect();
+                        self.of(body, not, &locals)
+                    }
+                    _ => self.leaf(v, not, locals),
+                }
+            }
+            Value::Binary(op @ (Op::And | Op::Or), a, b) => {
+                let sides = [self.of(a, not, locals), self.of(b, not, locals)];
+                match (*op == Op::And) != not {
+                    true => Side::all(sides.into()),
+                    false => Side::any(sides.into(), false),
+                }
+            }
+            Value::Rows(over @ (Over::Some | Over::Every), e, local, is) => {
+                let rows = self.program.entities[*e].rows.as_ref();
+                let of = |row: usize| {
+                    let mut locals = locals.clone();
+                    locals.insert(*local, Some(Val::Row(row)));
+                    self.of(is, not, &locals)
+                };
+                let sides = (0..rows.map_or(0, Vec::len)).map(of).collect();
+                match (*over == Over::Every) != not {
+                    true => Side::all(sides),
+                    false => Side::any(sides, true),
+                }
+            }
+            _ => self.leaf(v, not, locals),
+        }
+    }
+
+    fn leaf(&self, v: &Value, not: bool, locals: &Locals) -> Side {
+        let start = Eval::new(self.program, Some(self.start));
+        let now = Eval::new(self.program, Some(self.now));
+        let both = |v: &Value| (start.value(v, locals), now.value(v, locals));
+        let truth = |v: Option<Val>| match v {
+            Some(Val::Bool(b)) => Some(b != not),
+            _ => None,
+        };
+        let (was, is) = both(v);
+        let compared: Vec<_> = match v {
+            Value::Binary(_, a, b) => vec![both(a), both(b)],
+            Value::Among(a, _) => vec![both(a)],
+            _ => vec![(was.clone(), is.clone())],
+        };
+        let moved = |(was, is): &(Option<Val>, Option<Val>)| is.is_some() && was != is;
+        let number = |(_, is): &(Option<Val>, Option<Val>)| matches!(is, Some(Val::Number(_)));
+        let (was, is) = (truth(was), truth(is));
+        // A sum that has to stay the same does not move, and what is in it does.
+        let inside = now.reads.borrow().iter().any(|cell| {
+            let of = |p: &Picture| p.values.get(cell).map(|(value, ..)| value.clone());
+            let cell = (of(self.start), of(self.now));
+            number(&cell) && moved(&cell)
+        });
+        Side {
+            was,
+            is,
+            tried: vec![is == Some(false) && (inside || compared.iter().any(moved))],
+            words: !compared.iter().any(number),
+        }
+    }
+}
+
+impl Side {
+    /// `&&`: there is one way to it, and all of them are needed.
+    fn all(sides: Vec<Side>) -> Side {
+        let every = |of: fn(&Side) -> Option<bool>| {
+            let all: Vec<_> = sides.iter().map(of).collect();
+            match all.contains(&Some(false)) {
+                true => Some(false),
+                false => (!all.contains(&None)).then_some(true),
+            }
+        };
+        let missing: Vec<&Side> = sides.iter().filter(|s| s.is != Some(true)).collect();
+        let tried = match missing.as_slice() {
+            [one] if one.is == Some(false) => {
+                let became = |s: &Side| s.is == Some(true) && s.was == Some(false);
+                let alone = sides.len() == 1;
+                sides.iter().any(became)
+                    || ((alone || !one.words) && one.tried.iter().all(|tried| *tried))
+            }
+            _ => false,
+        };
+        Side {
+            was: every(|s| s.was),
+            is: every(|s| s.is),
+            tried: vec![tried],
+            words: sides.len() == 1 && sides[0].words,
+        }
+    }
+
+    /// `||`: each side is a way of its own, except when they are the same thing about each row.
+    fn any(sides: Vec<Side>, same: bool) -> Side {
+        let some = |of: fn(&Side) -> Option<bool>| {
+            let all: Vec<_> = sides.iter().map(of).collect();
+            match all.contains(&Some(true)) {
+                true => Some(true),
+                false => (!all.contains(&None)).then_some(false),
+            }
+        };
+        let mut tried: Vec<bool> = Vec::new();
+        for side in &sides {
+            match same && !tried.is_empty() {
+                true => (tried.iter_mut().zip(&side.tried)).for_each(|(all, one)| *all |= one),
+                false => tried.extend(&side.tried),
+            }
+        }
+        Side {
+            was: some(|s| s.was),
+            is: some(|s| s.is),
+            tried,
+            words: sides.iter().any(|s| s.words),
+        }
     }
 }
 

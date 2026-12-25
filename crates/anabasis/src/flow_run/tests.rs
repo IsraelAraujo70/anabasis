@@ -207,3 +207,98 @@ readFrom(x, GET('/x'), { code: 'data.token' })";
     let why = start(data, &[("/x", body(1234.into(), "tk-55".into()))]).unwrap_err();
     assert!(why.contains("`x.code`") && !why.contains("tk-55"), "{why}");
 }
+
+/// Whether each way of breaking `rule` was tried, in a service with these data.
+fn tried(rule: &str, body: serde_json::Value) -> Vec<bool> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.ts");
+    let text = format!(
+        "import {{ flow, GET, many, never, one, POST, readFrom, service }} from 'anabasis'
+const x = one('X', {{ kept: 10, held: 0, on: true, unread: 0 }})
+const txs = many('Tx', ['a', 'b'], {{ status: ['NONE', 'PAID', 'REFUNDED'], debited: false, debits: 0 }})
+flow('go', txs, async (tx) => {{ await POST('/go')
+  x.held += 1
+  tx.debits += 1 }})
+const over = () => x.held > 1
+never('rule', () => {rule})
+service('api')
+readFrom(x, GET('/x'))
+readFrom(txs, GET('/tx/{{id}}'))
+"
+    );
+    std::fs::write(&path, text).unwrap();
+    let look = Look {
+        file: Arc::new(FlowFile::load(&path, "x.ts").unwrap()),
+        scenario: 0,
+        asks: Asks::Rules,
+    };
+    let came = look.asks().into_iter().map(|ask| {
+        let Ask::Route { path, .. } = &ask else {
+            panic!("only routes")
+        };
+        let body = match &body[path.rsplit('/').next().unwrap()] {
+            serde_json::Value::Null => Came::NoRow,
+            body => Came::Body(body.clone()),
+        };
+        (ask, body)
+    });
+    let picture = look.picture(&came.collect()).map_err(|why| why.0).unwrap();
+    look.see(&picture).rules.remove(0).tried
+}
+
+#[test]
+fn a_rule_is_tried_when_one_side_alone_keeps_it_from_happening() {
+    let x = |kept: i64, held: i64| serde_json::json!({ "kept": kept, "held": held, "on": true });
+    let tx = |status: &str, debited: bool, debits: i64| serde_json::json!({ "status": status, "debited": debited, "debits": debits });
+    let new = serde_json::json!({ "x": x(10, 0) });
+    let paid = serde_json::json!({ "x": x(6, 4), "a": tx("PAID", true, 1) });
+    let asked = serde_json::json!({ "x": x(10, 0), "a": tx("PAID", false, 0) });
+    let refunded = serde_json::json!({ "x": x(10, 0), "a": tx("REFUNDED", true, 1) });
+    // Each in its own row, so no row was close to it.
+    let apart =
+        serde_json::json!({ "x": x(10, 0), "a": tx("PAID", true, 1), "b": tx("PAID", false, 0) });
+
+    let refund = "txs.some((t) => t.status === 'REFUNDED' && !t.debited)";
+    for (body, close) in [
+        (&new, false),
+        (&paid, false),
+        (&asked, false),
+        (&apart, false),
+        (&refunded, true),
+    ] {
+        assert_eq!(tried(refund, body.clone()), [close], "{body}");
+    }
+    // The order of the sides, and a side that is true from the start, change nothing.
+    let long = "txs.some((t) => x.on && !t.debited && t.status === 'REFUNDED')";
+    assert_eq!(tried(long, asked.clone()), [false]);
+    assert_eq!(tried(long, refunded.clone()), [true]);
+    let every = "!txs.every((t) => t.status !== 'REFUNDED' || t.debited)";
+    assert_eq!(tried(every, paid.clone()), [false]);
+    assert_eq!(tried(every, refunded.clone()), [true]);
+
+    // A number that moved, alone or in a sum that has to stay the same.
+    for rule in [
+        "over()",
+        "x.on && over()",
+        "x.kept + x.held !== 10",
+        "txs.some((t) => t.debits > 1)",
+    ] {
+        let body = match rule {
+            "over()" | "x.on && over()" => serde_json::json!({ "x": x(9, 1) }),
+            _ => paid.clone(),
+        };
+        assert_eq!(tried(rule, new.clone()), [false], "{rule}");
+        assert_eq!(tried(rule, body), [true], "{rule}");
+    }
+
+    // Each side of `||` is a way of its own.
+    let two =
+        "txs.some((t) => t.debits > 1) || txs.some((t) => t.status === 'REFUNDED' && !t.debited)";
+    assert_eq!(tried(two, paid.clone()), [true, false]);
+    assert_eq!(tried(two, refunded.clone()), [true, true]);
+
+    // What nobody reads is not close to anything.
+    let unread = "txs.some((t) => t.status === 'REFUNDED' && x.unread > 0)";
+    assert_eq!(tried(unread, paid), [false]);
+    assert_eq!(tried(unread, refunded), [false]);
+}

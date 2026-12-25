@@ -2194,11 +2194,27 @@ added; `version` changes when one is renamed or goes away.
 | `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`by`: `http`, `sql`, `command` or `clock`; `method`, `path`, `persona`, `body`; `sql`, `with`; `command`; `seconds`; `status`, `response`), or `provider` (`name`, `call`, `answer`, `reply`) |
 | `scenarios[].claims[]` | Each `expect` and `until`: `kind`, `text`, `file`, `line`, `status`, `seen`, `expected`, `found`, `read`, `why`, `evidence` |
 | `scenarios[].rules[]` | Each `never` in that scenario: `text`, `file`, `line`, `status`, `seen`, `looks` and `checked` (how many times the service was read, and in how many it could tell), `read`, `why`, `evidence` |
-| `rules[]` | Each `never` over all the scenarios: `text`, `file`, `line`, `status`, `seen`, `read`, `why`, `evidence[]` |
+| `rules[]` | Each `never` over all the scenarios: `text`, `file`, `line`, `status`, `scenarios` (how many say each `status`), `seen`, `read`, `why`, `evidence[]` |
 
-`status` of a claim or of a rule is `held`, `broken`, `not_checked` (`why` says what is missing) or
-`not_reached`. In a scenario a rule is `held` only when every look could tell. Over all of them it is
-`broken` if it was in one, and `held` if it was in one. `seen` is true when the service was read
+`status` of a claim is `held`, `broken`, `not_checked` (`why` says what is missing) or `not_reached`.
+A rule has one more:
+
+| `status` of a rule | Meaning |
+|---|---|
+| `broken` | It happened |
+| `not_checked` | At least once nobody could tell. It wins over `held`, in a scenario and over all of them: what was held elsewhere says nothing of the place where it could not be read |
+| `held` | Every look could tell, and the service came close to breaking it |
+| `not_tried` | Every look could tell, and it was held because nothing came close: a rule about refunds, where nobody refunded |
+| `not_reached` | No look got there |
+
+**Came close** is measured. A `never` is split into its sides, at each `&&`, `||`, `!`, `some` and
+`every`. It was tried when one side alone kept it from happening, in one row, and something had moved
+since the start: another side became true, or the numbers that this one reads changed. So
+`refunded && !debited` needs a refund, and `debits > 1` needs a debit. Each side of a `||` has to be
+tried, in any of the scenarios. It does not show that the test would catch the bug: for that, see
+"Does a scenario catch the bug?". `not_tried` and `not_checked` change no exit code.
+
+`seen` is true when the service was read
 and could tell at least once. `read[]` has `what` (`txs[t1].debits`), `value`, `from` (`GET /state →
 debits.t1`) and `no_row`. `evidence` is the line of `steps.jsonl` that shows it: `scenario`, `file`
 (from the folder of the report) and `step`. All of it went through the redaction of
