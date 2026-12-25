@@ -1949,19 +1949,35 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 |---|---|
 | `one(name, fields)` | One thing. A field starts with a whole number, `true`/`false`, a text, or a list of words: a status, which starts as the first |
 | `many(name, n or ids, fields)` | Several of the same thing. Read with `some`, `every`, `filter(...).length` and `length` |
-| `flow(name, [rows], [{ times }], async (row) => ...)` | What one request does, from `await POST/PUT/PATCH/DELETE(...)` in its first line to its end, with nothing in between. `times`: how often it may happen in all (default: any number) |
+| `flow(name, [rows], [{ times, atOnce }], async (row) => ...)` | What the system does from what starts it, in its first line, to its end. It starts with `await POST/PUT/PATCH/DELETE(...)`, `webhook(name)`, `clock(what)` or `someone(what)`. `times`: how often it may happen in all (default: any number). `atOnce`: how many runs may be in the middle at once (default 2, the double click), only for a flow that waits |
+| `await commit()` | The write is saved, and others may get in before the next line. `await clock(...)`, `webhook(...)` and `someone(...)` in the middle do the same |
+| `await until(() => ...)` | Waits until it is true |
+| `await provider('paid', 'refused')` | Asks a provider, who gives any of these answers |
+| `const bank = provider(name, () => ...)`, `await bank()` | A provider that also does something on its side, such as moving money. What it does and what it answers are one step |
+| `oneOf('a', 'b')` | Any of these words |
+| `maybe(what)` | It may happen or not. Alone, or with `&&`, `\|\|` and `!`, in an `if` or as a whole value |
+| `crashes(times, { duringProvider })` | The process may die while a flow waits, this many times in all. What was written stays, and the run is gone. While a provider is asked only with `duringProvider: true`, before or after it did its part |
+| `quiet()`, `running(f)` | No run is in the middle; some run waits inside `f` |
 | `return refused()` | The API says no and nothing changes. Refused itself when something already changed in that path |
 | `never(sentence, () => ...)` | What must not be true in any order of events |
 | `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
 | `const bug = mutant(what, ...sentences)` | The same as a value: `false` in the design, `true` in the check of the defect |
 | `scenario`, `regression`, `together`, `service`, `livesIn`, `GET`, `table` | For the service. `check` verifies the names, rows and fields they use, and nothing else |
 
+**Steps.** What is between two waits is one step: nothing else gets in. At each
+`await` any other flow, or another run of the same one, may. Every other run is
+the same as this one, so two double clicks in the other order are one case. After a
+wait a flow reads the fields again, and its locals are what they were. `refused()`
+goes before the first wait. `w.n += await f()` is refused, because it would write over
+a change made meanwhile. A function that calls another which waits is `async`.
+
 A flow uses `if`, `const`, `let`, `=`, `+=`, `-=`, `++`, `--`, `return`, functions of
 the file, `=== !== < <= > >= + - * && || !`, `? :` and `['A', 'B'].includes(x)`.
 Anything else is an error with its line and what to write instead (exit `3`), and
 so are a name, field or word that does not exist, a value of another type, a
 missing `await`, code that never runs, and a flow with more than 20,000 paths. The
-whole file is checked, also functions that nothing calls. `as` and `!` that quiet
+whole file is checked, also functions that nothing calls. A story tells which run took
+each step, what the provider answered and where the process died. `as` and `!` that quiet
 the editor are accepted and change nothing: types are checked without them.
 
 **Checks.** The design must hold (named after the file, or after the entry of the
@@ -1991,7 +2007,7 @@ more to get where it is.
 
 **Report.** An item of `check.json` has `flow`: `file`, `mutant` (`text`, `line`),
 `breaks`, `story` for an unexpected violation (`never`, `line` and `steps`, each
-with `flow`, `row`, `line`, `text` and `changes`: `what`, `from`, `to`, `lines`),
+with `flow`, `row`, `run`, `line`, `text`, `answer`, `died` and `changes`: `what`, `from`, `to`, `lines`),
 `growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
 sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.

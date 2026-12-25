@@ -26,8 +26,17 @@ pub struct Moment {
     /// The row it was about, when the step changed one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row: Option<String>,
+    /// Which of the runs in the middle, for a flow that waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
     pub line: usize,
     pub text: String,
+    /// What the provider answered in this step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The process died here, while it waited.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub died: bool,
     pub changes: Vec<Change>,
 }
 
@@ -50,9 +59,20 @@ impl Story {
         };
         for (i, m) in self.steps.iter().enumerate() {
             let row = m.row.as_ref().map(|r| format!(" {r}")).unwrap_or_default();
+            let run = m
+                .run
+                .as_ref()
+                .map(|r| format!(" (run {r})"))
+                .unwrap_or_default();
+            let answer = m
+                .answer
+                .as_ref()
+                .map(|a| format!(" -> '{a}'"))
+                .unwrap_or_default();
+            let died = if m.died { "the process dies at " } else { "" };
             let _ = writeln!(
                 out,
-                "  {}. {file}:{}  '{}'{row}  {}",
+                "  {}. {file}:{}  '{}'{row}{run}  {died}{}{answer}",
                 i + 1,
                 m.line,
                 m.flow,
@@ -99,43 +119,62 @@ impl Growth {
     }
 }
 
-/// The values of a variable as the checker prints it: one, or one for each row.
-/// Rows are printed `[t1 |-> 0, t2 |-> 1]`, or `("a b" :> 0 @@ "c d" :> 1)`
-/// when an id is not a name.
-pub(super) fn cells(text: &str) -> Vec<(Option<String>, String)> {
+/// The values of a variable as the checker prints it, each with its row and run
+/// when there are several. A function is `[t1 |-> 0, t2 |-> 1]`, `<<0, 1>>` when
+/// it counts from 1, or `("a b" :> 0 @@ "c d" :> 1)` when an id is not a name.
+pub(super) fn cells(text: &str) -> Vec<(Vec<String>, String)> {
+    let mut out = Vec::new();
+    cells_in(text, &mut Vec::new(), &mut out);
+    out
+}
+
+fn cells_in(text: &str, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>) {
     let text = text.trim();
     let inside = |open, close| {
         text.strip_prefix(open)
             .and_then(|t: &str| t.strip_suffix(close))
     };
-    let (body, between, arrow) = match (inside('[', ']'), inside('(', ')')) {
-        (Some(b), _) => (b, ",", "|->"),
-        (_, Some(b)) => (b, "@@", ":>"),
-        _ => return vec![(None, unquoted(text))],
+    let (body, between, arrow) = match (inside("[", "]"), inside("(", ")"), inside("<<", ">>")) {
+        (Some(b), _, _) => (b, ",", "|->"),
+        (_, Some(b), _) => (b, "@@", ":>"),
+        (_, _, Some(b)) => (b, ",", ""),
+        _ => return out.push((path.clone(), unquoted(text))),
     };
-    split(body, between)
-        .into_iter()
-        .map(|cell| match split(cell, arrow).as_slice() {
-            [row, value] => (Some(unquoted(row)), unquoted(value)),
-            _ => (None, unquoted(cell)),
-        })
-        .collect()
+    for (i, cell) in split(body, between).into_iter().enumerate() {
+        let (key, value) = match arrow.is_empty() {
+            true => ((i + 1).to_string(), cell),
+            false => match split(cell, arrow).as_slice() {
+                [key, value] => (unquoted(key), *value),
+                _ => return out.push((path.clone(), unquoted(text))),
+            },
+        };
+        path.push(key);
+        cells_in(value, path, out);
+        path.pop();
+    }
 }
 
-/// Splits outside the texts.
+/// Splits outside the texts and the values inside others.
 fn split<'a>(text: &'a str, by: &str) -> Vec<&'a str> {
     let (mut out, mut start, mut quoted, mut i) = (Vec::new(), 0, false, 0);
+    let mut depth = 0usize;
     let bytes = text.as_bytes();
     while i < bytes.len() {
+        let here = &bytes[i..];
         match bytes[i] {
             b'\\' if quoted => i += 1,
             b'"' => quoted = !quoted,
-            _ if !quoted && bytes[i..].starts_with(by.as_bytes()) => {
+            _ if quoted => {}
+            _ if depth == 0 && here.starts_with(by.as_bytes()) => {
                 out.push(&text[start..i]);
                 i += by.len();
                 start = i;
                 continue;
             }
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b'<' if here.starts_with(b"<<") => (depth, i) = (depth + 1, i + 1),
+            b'>' if here.starts_with(b">>") => (depth, i) = (depth.saturating_sub(1), i + 1),
             _ => {}
         }
         i += 1;
@@ -163,24 +202,38 @@ impl FlowFile {
         for pair in trace.windows(2) {
             let [before, after] = pair else { continue };
             let action = after.action.as_deref()?;
-            let f = self.model.actions.iter().position(|a| a == action)?;
-            let flow = &self.program.flows[f];
-            let mut row = None;
+            let f = self.model.actions.iter().position(|a| a.name == action)?;
+            let action = &self.model.actions[f];
+            let flow = &self.program.flows[action.flow];
+            let (mut row, mut run) = (None, None);
             let mut changes = Vec::new();
             for v in &self.model.variables {
-                let Is::Field((e, field)) = v.is else {
-                    continue;
-                };
-                let entity = &self.program.entities[e];
-                let field_name = &entity.fields[field].name;
                 let of = |s: &TraceStep| {
                     let found = s.state.0.iter().find(|(name, _)| *name == v.name);
                     found.map(|(_, value)| cells(value)).unwrap_or_default()
                 };
-                for ((id, from), (_, to)) in of(before).into_iter().zip(of(after)) {
-                    if from == to {
+                let changed = || {
+                    of(before)
+                        .into_iter()
+                        .zip(of(after))
+                        .filter(|(a, b)| a != b)
+                };
+                let (e, field) = match v.is {
+                    Is::Field(var) => var,
+                    // Which run moved, and of which row.
+                    Is::At(of) if of == action.flow => {
+                        if let Some(((mut path, _), _)) = changed().next() {
+                            run = path.pop();
+                            row = path.pop().or(row);
+                        }
                         continue;
                     }
+                    _ => continue,
+                };
+                let entity = &self.program.entities[e];
+                let field_name = &entity.fields[field].name;
+                for ((path, from), (_, to)) in changed() {
+                    let id = path.first().cloned();
                     if flow.each == Some(e) && row.is_none() {
                         row = id.clone();
                     }
@@ -197,8 +250,13 @@ impl FlowFile {
                     });
                 }
             }
-            let place = self.source.place(flow.at);
+            let place = self.source.place(action.at);
+            // With one run at a time, its number says nothing.
+            let run = run.filter(|_| flow.at_once.is_none_or(|(n, _)| n > 1));
             steps.push(Moment {
+                run,
+                answer: action.answer.clone(),
+                died: action.crash,
                 flow: flow.label.clone(),
                 row,
                 line: place.line,
@@ -224,9 +282,8 @@ impl FlowFile {
         };
         let entity = &self.program.entities[var.0];
         let (_, value) = trace.last()?.state.0.iter().find(|(n, _)| *n == v.name)?;
-        let largest = |(_, value): &(Option<String>, String)| {
-            value.parse::<i64>().map_or(0, i64::unsigned_abs)
-        };
+        let largest =
+            |(_, value): &(Vec<String>, String)| value.parse::<i64>().map_or(0, i64::unsigned_abs);
         let (row, to) = cells(value).into_iter().max_by_key(largest)?;
         let places = self.changes.iter().filter_map(|c| c.get(&var)).flatten();
         let mut lines: Vec<_> = places.map(|at| self.source.place(*at).line).collect();
@@ -234,7 +291,7 @@ impl FlowFile {
         lines.dedup();
         let field = &entity.fields[var.1].name;
         Some(Growth {
-            what: format!("{}.{field}", row.as_ref().unwrap_or(&entity.name)),
+            what: format!("{}.{field}", row.first().unwrap_or(&entity.name)),
             to,
             steps: trace.len() - 1,
             lines,

@@ -11,8 +11,9 @@ use super::ast::{
     TypeExpr, TypeKind, refuse,
 };
 use super::program::{
-    Code, ConstId, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId, Mutant,
-    MutantId, Never, Over, Program, Step, Swappable, Type, Uses, Value, Version, Words,
+    Code, ConstId, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId,
+    Mutant, MutantId, Never, Over, Program, Step, Swappable, Type, Uses, Value, Version, Wait,
+    WaitKind, Words,
 };
 
 /// The word that says where something is in the service.
@@ -27,7 +28,18 @@ pub const WORDS: &[&str] = &[
     "PUT",
     "PATCH",
     "DELETE",
+    "webhook",
+    "clock",
+    "someone",
     "refused",
+    "commit",
+    "until",
+    "provider",
+    "oneOf",
+    "maybe",
+    "crashes",
+    "running",
+    "quiet",
     "never",
     "mutant",
     "swap",
@@ -43,12 +55,13 @@ pub const WORDS: &[&str] = &[
 
 /// Words of the design that this version does not read yet.
 const LATER: &[&str] = &[
-    "provider", "oneOf", "maybe", "commit", "until", "webhook", "clock", "someone", "crashes",
-    "running", "quiet", "topic", "consumer", "defer", "lastTry", "finding", "combined", "setup",
-    "answers", "fake",
+    "topic", "consumer", "defer", "lastTry", "finding", "combined", "setup", "answers", "fake",
 ];
 
 const REQUESTS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
+
+/// What starts a flow that is not a request, and may also be waited for in the middle.
+const EVENTS: &[&str] = &["webhook", "clock", "someone"];
 
 /// Ids that `many('Tx', 100, ...)` may make; the search is hopeless long before.
 const MAX_ROWS: i64 = 100;
@@ -66,6 +79,8 @@ enum Named {
     Entity(EntityId),
     Const(ConstId),
     Function(FunctionId),
+    /// A provider, and the function with what it does on its side.
+    Provider(FunctionId, String),
     Flow(usize),
     Defect(MutantId),
     Type(TypeExpr),
@@ -73,8 +88,10 @@ enum Named {
 }
 
 struct Local {
+    name: String,
     ty: Type,
     changes: bool,
+    is_param: bool,
 }
 
 struct Signature {
@@ -87,6 +104,8 @@ struct Signature {
 /// What is being read: it decides what may be written there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
+    /// A flow that a request starts: it may be refused.
+    Request,
     Flow,
     Function,
 }
@@ -96,6 +115,8 @@ enum Place {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Position {
     Whole,
+    /// A condition, which may have a `maybe` with `&&`, `||` and `!`.
+    Condition,
     Part,
 }
 
@@ -121,6 +142,10 @@ struct Resolver {
     breaks: Vec<Vec<(At, String)>>,
     flows: Vec<PendingFlow>,
     nevers: Vec<Never>,
+    crashes: Option<Crashes>,
+    running: Vec<(FunctionId, At)>,
+    /// Providers, whose functions have to answer without waiting.
+    providers: Vec<FunctionId>,
     scenarios: Vec<String>,
     returns: Vec<(At, Option<Type>)>,
     aliases: Vec<TypeExpr>,
@@ -153,6 +178,7 @@ struct PendingFlow {
     label: String,
     each: Option<EntityId>,
     times: Option<i64>,
+    at_once: Option<(i64, At)>,
     source: Source,
 }
 
@@ -345,7 +371,12 @@ impl Resolver {
 
     fn local(&mut self, at: At, name: &str, ty: Type, changes: bool) -> Read<LocalId> {
         let id = self.locals.len();
-        self.locals.push(Local { ty, changes });
+        self.locals.push(Local {
+            name: name.to_string(),
+            ty,
+            changes,
+            is_param: false,
+        });
         let scope = self.scopes.last_mut().expect("a scope is open");
         if scope.insert(name.to_string(), id).is_some() {
             return refuse(at, format!("the name `{name}` is already used here"));
@@ -485,11 +516,12 @@ impl Resolver {
         flows.iter().for_each(|f| uses.steps(&f.steps));
         self.nevers.iter().for_each(|n| uses.value(&n.is));
         self.field_starts.iter().for_each(|v| uses.value(v));
+        (self.crashes.iter()).for_each(|c| uses.value(&c.during_provider));
         uses.constants.extend(self.fixed_uses.borrow().iter());
         let used = self.reach(uses);
         for (at, name, swapped) in &self.swapped {
             let found = match swapped {
-                Named::Function(f) => used.functions.contains(f),
+                Named::Function(f) | Named::Provider(f, _) => used.functions.contains(f),
                 Named::Const(c) => used.constants.contains(c),
                 _ => true,
             };
@@ -561,6 +593,7 @@ impl Resolver {
             Some("many") => Named::Entity(self.entity(&name, &value, true)?),
             Some("mutant") => Named::Defect(self.mutant(&value, true)?),
             Some("flow") => Named::Flow(self.flow(&value)?),
+            Some("provider") => self.provider(&value)?,
             Some(word) => return refuse(value.at, format!("`{word}` gives no value to keep")),
             None => {
                 let (v, ty) = self.start(&value)?;
@@ -745,7 +778,7 @@ impl Resolver {
         };
         let twice = "this mutant already swaps it";
         match named {
-            Some(Named::Function(f)) => {
+            Some(Named::Function(f) | Named::Provider(f, _)) => {
                 let ExprKind::Function(source) = &other.kind else {
                     return refuse(
                         other.at,
@@ -873,7 +906,7 @@ impl Resolver {
         if !source.is_async {
             return refuse(source.at, "a flow is an `async` function");
         }
-        let (mut each, mut times) = (None, None);
+        let (mut each, mut times, mut at_once) = (None, None, None);
         for (i, a) in middle.iter().enumerate() {
             match &a.kind {
                 ExprKind::Object(props) if i + 1 == middle.len() => {
@@ -881,11 +914,11 @@ impl Resolver {
                         match p.name.as_str() {
                             "times" => times = Some(self.number(&p.value, "`times`")?),
                             "atOnce" => {
-                                return refuse(
-                                    p.at,
-                                    "`atOnce` is not supported yet: this flow never waits, so \
-                                     each run ends before another begins",
-                                );
+                                let n = self.number(&p.value, "`atOnce`")?;
+                                if n > MAX_ROWS {
+                                    return refuse(p.at, format!("at most {MAX_ROWS}"));
+                                }
+                                at_once = Some((n, p.at));
                             }
                             other => {
                                 return refuse(p.at, format!("a flow has no option `{other}`"));
@@ -906,9 +939,79 @@ impl Resolver {
             label,
             each,
             times,
+            at_once,
             source: (**source).clone(),
         });
         Ok(self.flows.len() - 1)
+    }
+
+    /// `provider('bank', () => { ... })`: what it does, and what it answers.
+    fn provider(&mut self, call: &Expr) -> Read<Named> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the name")?;
+        let [
+            _,
+            Expr {
+                kind: ExprKind::Function(source),
+                ..
+            },
+        ] = args
+        else {
+            return refuse(
+                call.at,
+                "write `provider('bank', () => { ... })` here, or `await provider('paid', \
+                 'refused')` in the flow",
+            );
+        };
+        if source.is_async || !source.params.is_empty() {
+            return refuse(
+                source.at,
+                "a provider is a function that takes and waits for nothing",
+            );
+        }
+        let id = self.add_function((**source).clone());
+        self.providers.push(id);
+        Ok(Named::Provider(id, label))
+    }
+
+    fn crashes(&mut self, call: &Expr) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        if self.crashes.is_some() {
+            return refuse(call.at, "`crashes` is here twice");
+        }
+        let Some(times) = args.first() else {
+            return refuse(call.at, "say how many times: `crashes(1)`");
+        };
+        let times = self.number(times, "how many times")?;
+        let mut during_provider = Value::Lit(Lit::Bool(false));
+        match args.get(1) {
+            Some(Expr {
+                kind: ExprKind::Object(props),
+                ..
+            }) => {
+                for p in props {
+                    if p.name != "duringProvider" {
+                        return refuse(p.at, format!("`crashes` has no option `{}`", p.name));
+                    }
+                    let (value, ty) = self.start(&p.value)?;
+                    if ty != Type::Bool {
+                        return refuse(p.value.at, "this is `true` or `false`");
+                    }
+                    during_provider = value;
+                }
+            }
+            Some(e) => return refuse(e.at, "write `{ duringProvider: true }`"),
+            None => {}
+        }
+        if let Some(extra) = args.get(2) {
+            return refuse(extra.at, "there is an argument too many");
+        }
+        self.crashes = Some(Crashes {
+            at: call.at,
+            times,
+            during_provider,
+        });
+        Ok(())
     }
 
     fn many(&mut self, e: &Expr) -> Read<EntityId> {
@@ -929,6 +1032,14 @@ impl Resolver {
         for (at, value) in &self.starts {
             self.must_be_fixed(*at, value)?;
         }
+        for f in &self.providers {
+            if self.signatures[f].gives.is_none() {
+                return refuse(
+                    self.sources[*f].at,
+                    "a provider answers something: `return oneOf('paid', 'refused')`",
+                );
+            }
+        }
         let mut flows = Vec::new();
         for f in std::mem::take(&mut self.flows) {
             flows.push(self.flow_body(f)?);
@@ -939,6 +1050,7 @@ impl Resolver {
         for call in &later {
             match self.word_called(call) {
                 Some("never") => self.never(call)?,
+                Some("crashes") => self.crashes(call)?,
                 Some("scenario" | "regression") => self.scenario(call, &flows)?,
                 Some("service") => {
                     let (_, args) = called(call).expect("a call");
@@ -1009,6 +1121,10 @@ impl Resolver {
             mutants: self.mutants,
             flows,
             nevers: self.nevers,
+            crashes: self.crashes,
+            is_param: self.locals.iter().map(|l| l.is_param).collect(),
+            locals: self.locals.into_iter().map(|l| l.name).collect(),
+            running: self.running,
             warnings,
         })
     }
@@ -1258,7 +1374,9 @@ impl Resolver {
                     );
                 }
             };
-            params.push(self.local(p.at, &p.name, ty.clone(), true)?);
+            let id = self.local(p.at, &p.name, ty.clone(), true)?;
+            self.locals[id].is_param = true;
+            params.push(id);
             types.push(ty);
         }
         let (code, gives) = match &source.body {
@@ -1280,14 +1398,17 @@ impl Resolver {
 
     /// `() => expression`. A call to a function that changes something is a step.
     fn short_body(&mut self, e: &Expr) -> Read<(Code, Option<Type>)> {
-        if let Some((f, args, gives)) = self.changing_call(e)? {
+        if let Some((value, gives)) = self.effect(e)? {
             let step = match gives {
-                Some(_) => Step::Return(Some(Value::Call(f, args))),
-                None => Step::Do(f, args),
+                Some(_) => Step::Return(Some(value)),
+                None => Step::Do(value),
             };
             return Ok((Code::Steps(vec![step]), gives));
         }
-        let (value, ty) = self.pure(e)?;
+        let (value, ty) = self.value(e, Position::Whole)?;
+        if value.is_choice() {
+            return Ok((Code::Steps(vec![Step::Return(Some(value))]), Some(ty)));
+        }
         Ok((Code::Value(value), Some(ty)))
     }
 
@@ -1429,7 +1550,9 @@ impl Resolver {
                 {
                     return refuse(t.at, "this flow is about a row of its `many`");
                 }
-                Some(self.local(p.at, &p.name, Type::Row(e), false)?)
+                let id = self.local(p.at, &p.name, Type::Row(e), false)?;
+                self.locals[id].is_param = true;
+                Some(id)
             }
             ([p], None) => {
                 return refuse(
@@ -1445,31 +1568,36 @@ impl Resolver {
                 "write the flow in a block: `async () => { ... }`",
             );
         };
-        let begins = "a flow begins with the request that starts it: `await POST('/path')`";
+        let begins = "a flow begins with what starts it: `await POST('/path')`, `webhook(...)`, \
+                      `clock(...)` or `someone(...)`";
         let Some((first, rest)) = list.split_first() else {
             return refuse(f.source.at, begins);
         };
-        let request = match &first.kind {
+        let starts = |r: &Self, call: &Expr| {
+            r.word_called(call)
+                .filter(|w| REQUESTS.contains(w) || EVENTS.contains(w))
+        };
+        let (start, word) = match &first.kind {
             StmtKind::Expr(Expr {
                 kind: ExprKind::Await(call),
                 ..
-            }) if self
-                .word_called(call)
-                .is_some_and(|w| REQUESTS.contains(&w)) =>
-            {
-                call
-            }
-            StmtKind::Expr(call)
-                if self
-                    .word_called(call)
-                    .is_some_and(|w| REQUESTS.contains(&w)) =>
-            {
-                return refuse(call.at, "wait for the request: `await POST(...)`");
+            }) => match starts(self, call) {
+                Some(word) => (call, word),
+                None => return refuse(first.at, begins),
+            },
+            StmtKind::Expr(call) if starts(self, call).is_some() => {
+                return refuse(call.at, "wait for it: `await POST(...)`");
             }
             _ => return refuse(first.at, begins),
         };
-        self.request(request)?;
-        let steps = self.steps(rest, Place::Flow)?;
+        let place = if REQUESTS.contains(&word) {
+            self.request(start)?;
+            Place::Request
+        } else {
+            self.event(start)?;
+            Place::Flow
+        };
+        let steps = self.steps(rest, place)?;
         if let Some((at, _)) = self.returns.iter().find(|(_, t)| t.is_some()) {
             return refuse(*at, "nobody gets what a flow returns: use `return` alone");
         }
@@ -1479,9 +1607,20 @@ impl Resolver {
             each: f.each,
             times: f.times,
             row,
+            at_once: f.at_once,
             steps,
-            at: request.at,
+            at: start.at,
         })
+    }
+
+    /// `clock('10 minutes')`, `webhook('paid')` or `someone('an operator')`.
+    fn event(&mut self, call: &Expr) -> Read<String> {
+        let (_, args) = called(call).expect("a call");
+        let what = self.text(args.first(), call, "what happens")?;
+        match args.get(1) {
+            Some(extra) => refuse(extra.at, "there is an argument too many"),
+            None => Ok(what),
+        }
     }
 
     /// `POST(path, body, options)`. The model does not use what it sends, so it
@@ -1571,7 +1710,7 @@ impl Resolver {
                 out.extend(self.block(list, place)?);
             }
             StmtKind::If(cond, yes, no) => {
-                let cond = self.condition(cond)?;
+                let cond = self.true_or_false(cond, Position::Condition)?;
                 let yes = self.block(yes, place)?;
                 let no = self.block(no, place)?;
                 out.push(Step::If(cond, yes, no));
@@ -1585,10 +1724,10 @@ impl Resolver {
                 if let Some(a) = args.first() {
                     return refuse(a.at, "`refused()` takes nothing");
                 }
-                if place != Place::Flow {
+                if place != Place::Request {
                     return refuse(
                         e.at,
-                        "`refused()` answers a request, so it goes in the flow",
+                        "`refused()` answers a request, so it goes in a flow that one starts",
                     );
                 }
                 out.push(Step::Refused(e.at));
@@ -1635,6 +1774,13 @@ impl Resolver {
                     return refuse(s.at, "only a number goes up or down");
                 }
                 self.must_fit(e.at, &found, &ty)?;
+                if *op != SetOp::To && matches!(e.kind, ExprKind::Await(_)) {
+                    return refuse(
+                        s.at,
+                        "this reads the value before it waits, and writes it after: a change made \
+                         meanwhile would be lost. Wait first: `const n = await ...`",
+                    );
+                }
                 out.push(step);
             }
             StmtKind::Expr(e) => {
@@ -1644,8 +1790,15 @@ impl Resolver {
                         "write `return refused()`, so that nothing else happens",
                     );
                 }
-                match self.changing_call(e)? {
-                    Some((f, args, _)) => out.push(Step::Do(f, args)),
+                match self.effect(e)? {
+                    Some((value, _)) if value.only_answers() => {
+                        return refuse(
+                            e.at,
+                            "nobody uses the answer, and nothing else happens here: \
+                             `const answer = ...`",
+                        );
+                    }
+                    Some((value, _)) => out.push(Step::Do(value)),
                     None => {
                         self.pure(e)?;
                         return refuse(
@@ -1706,7 +1859,11 @@ impl Resolver {
     // ---- values ----
 
     fn condition(&mut self, e: &Expr) -> Read<Value> {
-        let (value, ty) = self.pure(e)?;
+        self.true_or_false(e, Position::Part)
+    }
+
+    fn true_or_false(&mut self, e: &Expr, position: Position) -> Read<Value> {
+        let (value, ty) = self.value(e, position)?;
         if ty != Type::Bool {
             return refuse(
                 e.at,
@@ -1716,39 +1873,58 @@ impl Resolver {
         Ok(value)
     }
 
-    /// A call to a function that does more than give a value, with or without `await`.
-    #[allow(clippy::type_complexity)]
-    fn changing_call(&mut self, e: &Expr) -> Read<Option<(FunctionId, Vec<Value>, Option<Type>)>> {
+    /// A call that does more than give a value: to a function with steps, to
+    /// something that waits, or to `oneOf`. With what it gives.
+    fn effect(&mut self, e: &Expr) -> Read<Option<(Value, Option<Type>)>> {
         let (call, waits) = match &e.kind {
             ExprKind::Await(inner) => (&**inner, true),
             _ => (e, false),
         };
-        let function = called(call).and_then(|(callee, args)| match &callee.kind {
-            ExprKind::Name(n) => match self.lookup(n) {
-                Some(Named::Function(f)) => Some((f, n.clone(), args)),
-                _ => None,
-            },
+        let named = called(call).and_then(|(callee, args)| match &callee.kind {
+            ExprKind::Name(n) => self.lookup(n).map(|named| (named, n.clone(), args)),
             _ => None,
         });
-        let Some((f, name, args)) = function else {
-            if !waits {
-                return Ok(None);
+        match named {
+            Some((Named::Function(f), name, args)) => self.call(f, &name, e, call, args, waits),
+            Some((Named::Provider(f, label), name, args)) => {
+                if !waits {
+                    return refuse(call.at, format!("wait for the answer: `await {name}()`"));
+                }
+                if let Some(a) = args.first() {
+                    return refuse(a.at, "a provider takes nothing");
+                }
+                self.function(f)?;
+                let gives = self.signatures[&f].gives.clone();
+                Ok(Some((wait(WaitKind::Provider(f), label, call.at), gives)))
             }
-            return match self.word_called(call) {
-                Some(w) if REQUESTS.contains(&w) => {
-                    refuse(call.at, "a request only starts a flow, in its first line")
+            Some((Named::Word("oneOf"), _, args)) if !waits => {
+                let words = self.choices(call, args)?;
+                let ty = Type::Text(Words::These(words.clone()));
+                Ok(Some((Value::OneOf(words), Some(ty))))
+            }
+            Some((Named::Word(w), _, args)) if waits => self.wait_for(w, e, call, args).map(Some),
+            None if waits => {
+                if let Some((callee, _)) = called(call)
+                    && let ExprKind::Name(n) = &callee.kind
+                {
+                    return self.unknown(callee.at, n);
                 }
-                _ => {
-                    if let Some((callee, _)) = called(call)
-                        && let ExprKind::Name(n) = &callee.kind
-                        && self.lookup(n).is_none()
-                    {
-                        return self.unknown(callee.at, n);
-                    }
-                    refuse(e.at, "a flow does not know how to wait for this")
-                }
-            };
-        };
+                refuse(e.at, "a flow does not know how to wait for this")
+            }
+            Some(_) if waits => refuse(e.at, "a flow does not know how to wait for this"),
+            _ => Ok(None),
+        }
+    }
+
+    fn call(
+        &mut self,
+        f: FunctionId,
+        name: &str,
+        e: &Expr,
+        call: &Expr,
+        args: &[Expr],
+        waits: bool,
+    ) -> Read<Option<(Value, Option<Type>)>> {
         self.function(f)?;
         let is_async = self.signatures[&f].is_async;
         if is_async && !waits {
@@ -1767,7 +1943,80 @@ impl Resolver {
             return Ok(None);
         }
         let args = self.arguments(f, call, args)?;
-        Ok(Some((f, args, self.signatures[&f].gives.clone())))
+        Ok(Some((
+            Value::Call(f, args),
+            self.signatures[&f].gives.clone(),
+        )))
+    }
+
+    fn choices(&mut self, call: &Expr, args: &[Expr]) -> Read<Vec<String>> {
+        let mut words = Vec::new();
+        for a in args {
+            let word = self.text(Some(a), call, "a choice")?;
+            if words.contains(&word) {
+                return refuse(a.at, format!("'{word}' is here twice"));
+            }
+            words.push(word);
+        }
+        if words.is_empty() {
+            return refuse(call.at, "say what it may be: `'paid', 'refused'`");
+        }
+        Ok(words)
+    }
+
+    /// `await commit()` and the other words that wait.
+    fn wait_for(
+        &mut self,
+        word: &str,
+        e: &Expr,
+        call: &Expr,
+        args: &[Expr],
+    ) -> Read<(Value, Option<Type>)> {
+        match word {
+            "commit" => match args.first() {
+                Some(a) => refuse(a.at, "`commit()` takes nothing"),
+                None => Ok((wait(WaitKind::Turn, "commit".into(), call.at), None)),
+            },
+            "until" => {
+                let [
+                    Expr {
+                        kind: ExprKind::Function(f),
+                        ..
+                    },
+                ] = args
+                else {
+                    return refuse(call.at, "write `await until(() => ...)`");
+                };
+                let (Body::Value(is), true, false) = (&f.body, f.params.is_empty(), f.is_async)
+                else {
+                    return refuse(f.at, "write one expression: `await until(() => ...)`");
+                };
+                Self::no_return_type(f)?;
+                let is = self.condition(is)?;
+                Ok((wait(WaitKind::Until(is), "until".into(), call.at), None))
+            }
+            "provider" => {
+                if matches!(args.last().map(|a| &a.kind), Some(ExprKind::Function(_))) {
+                    return refuse(
+                        call.at,
+                        "a provider that does something goes at the top of the file: `const bank = \
+                         provider('bank', () => { ... })`",
+                    );
+                }
+                let answers = self.choices(call, args)?;
+                let ty = Type::Text(Words::These(answers.clone()));
+                let kind = WaitKind::Answers(answers);
+                Ok((wait(kind, "provider".into(), call.at), Some(ty)))
+            }
+            w if EVENTS.contains(&w) => {
+                let what = self.event(call)?;
+                Ok((wait(WaitKind::Turn, what, call.at), None))
+            }
+            w if REQUESTS.contains(&w) => {
+                refuse(call.at, "a request only starts a flow, in its first line")
+            }
+            w => refuse(e.at, format!("`{w}` does not wait: leave the `await` out")),
+        }
     }
 
     fn arguments(&mut self, f: FunctionId, call: &Expr, args: &[Expr]) -> Read<Vec<Value>> {
@@ -1798,9 +2047,9 @@ impl Resolver {
 
     fn value(&mut self, e: &Expr, position: Position) -> Read<(Value, Type)> {
         if matches!(e.kind, ExprKind::Call(..) | ExprKind::Await(_))
-            && let Some((f, args, gives)) = self.changing_call(e)?
+            && let Some((value, gives)) = self.effect(e)?
         {
-            if position == Position::Part {
+            if position != Position::Whole {
                 return refuse(
                     e.at,
                     "this call does more than give a value: give it a line of its own, \
@@ -1808,9 +2057,28 @@ impl Resolver {
                 );
             }
             return match gives {
-                Some(ty) => Ok((Value::Call(f, args), ty)),
+                Some(ty) => Ok((value, ty)),
                 None => refuse(e.at, "this gives no value"),
             };
+        }
+        // `maybe` is asked only when it is reached, so it goes where that is clear.
+        let inside = match position {
+            Position::Part => Position::Part,
+            _ => Position::Condition,
+        };
+        if self.word_called(e) == Some("maybe") {
+            let (_, args) = called(e).expect("a call");
+            self.text(args.first(), e, "what may happen")?;
+            if let Some(extra) = args.get(1) {
+                return refuse(extra.at, "there is an argument too many");
+            }
+            if position == Position::Part {
+                return refuse(
+                    e.at,
+                    "`maybe` goes alone, or with `&&`, `||` and `!`: `const fails = maybe('...')`",
+                );
+            }
+            return Ok((Value::Maybe, Type::Bool));
         }
         let boxed = Box::new;
         match &e.kind {
@@ -1832,7 +2100,10 @@ impl Resolver {
             }
             ExprKind::Name(n) => self.named_value(e.at, n),
             ExprKind::Field(on, name) => self.field_value(e.at, on, name),
-            ExprKind::Not(a) => Ok((Value::Not(boxed(self.condition(a)?)), Type::Bool)),
+            ExprKind::Not(a) => Ok((
+                Value::Not(boxed(self.true_or_false(a, inside)?)),
+                Type::Bool,
+            )),
             ExprKind::Minus(a) => Ok((Value::Minus(boxed(self.whole(a)?)), Type::Number)),
             ExprKind::Choose(c, a, b) => {
                 let c = self.condition(c)?;
@@ -1850,7 +2121,10 @@ impl Resolver {
                     _ => Type::Bool,
                 };
                 let (a, b) = match op {
-                    Op::And | Op::Or => (self.condition(a)?, self.condition(b)?),
+                    Op::And | Op::Or => (
+                        self.true_or_false(a, inside)?,
+                        self.true_or_false(b, inside)?,
+                    ),
                     Op::Equal | Op::Different => {
                         let (va, ta) = self.pure(a)?;
                         let (vb, tb) = self.pure(b)?;
@@ -1997,6 +2271,33 @@ impl Resolver {
                 Some(Named::Word(w)) if REQUESTS.contains(&w) => {
                     refuse(e.at, "a request only starts a flow, in its first line")
                 }
+                Some(Named::Word("quiet")) => match args.first() {
+                    Some(a) => refuse(a.at, "`quiet()` takes nothing"),
+                    None => Ok((Value::Quiet, Type::Bool)),
+                },
+                Some(Named::Word("running")) => {
+                    let f = match args {
+                        [
+                            Expr {
+                                kind: ExprKind::Name(n),
+                                ..
+                            },
+                        ] => match self.lookup(n) {
+                            Some(Named::Function(f)) => f,
+                            None => return self.unknown(args[0].at, n),
+                            _ => return refuse(args[0].at, "`running` takes a function"),
+                        },
+                        _ => return refuse(e.at, "write `running(charge)`, with a function"),
+                    };
+                    self.running.push((f, e.at));
+                    Ok((Value::Running(f), Type::Bool))
+                }
+                Some(Named::Word(w @ ("commit" | "until" | "provider"))) => {
+                    refuse(e.at, format!("wait for it: `await {w}(...)`"))
+                }
+                Some(Named::Word(w)) if EVENTS.contains(&w) => {
+                    refuse(e.at, format!("wait for it: `await {w}(...)`"))
+                }
                 Some(Named::Word(w)) => refuse(e.at, format!("`{w}` does not belong here")),
                 Some(_) => refuse(e.at, format!("`{n}` is not a function")),
                 None => self.unknown(callee.at, n),
@@ -2074,4 +2375,8 @@ fn written(text: String) -> (Value, Type) {
         Value::Lit(Lit::Text(text.clone())),
         Type::Text(Words::These(vec![text])),
     )
+}
+
+fn wait(kind: WaitKind, what: String, at: At) -> Value {
+    Value::Wait(Box::new(Wait { kind, what, at }))
 }
