@@ -100,7 +100,7 @@ pub(super) fn diagnose_transport_error(
             (names, format!("{} concurrent requests", c.requests.len()))
         }
         Step::Send(s) => {
-            let names = s.requests.first().and_then(|r| r.service.clone());
+            let names = s.requests().next().and_then(|r| r.service.clone());
             (names.into_iter().collect(), "its requests".to_string())
         }
         Step::Provider(p) => (

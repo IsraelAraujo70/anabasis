@@ -1977,7 +1977,7 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
 | `const bug = mutant(what, ...sentences)` | The same as a value: `false` in the design, `true` in the check of the defect |
 | `scenario(name, async () => { ... })`, `regression` | A path that the design has to be able to follow to its end (below) |
-| `service`, `setup`, `answers`, `readFrom`, `GET`, `table`, `fake` | For the service ([6.4.2](#642-run-of-a-flow-file-experimental)). `check` verifies the names, rows, fields and files they use, and nothing else |
+| `service`, `setup`, `answers`, `readFrom`, `GET`, `table`, `fake`, `trigger`, `sql`, `command` | For the service ([6.4.2](#642-run-of-a-flow-file-experimental)). `check` verifies the names, rows, fields and files they use, and nothing else |
 
 **Steps.** What is between two waits is one step: nothing else gets in. At each
 `await` any other flow, or another run of the same one, may. Every other run is
@@ -2147,8 +2147,27 @@ them becomes the value itself, so a number stays one. The calls are in
 - With modes (`answers(charge, 'bank', { paid: 'default' })`) the program is yours, and goes in
   the `providers` of the setup. A scenario cannot answer for it (`not_run`).
 
-**Not yet:** a flow that begins with `webhook`, `clock` or `someone`. A scenario with one of them is
-`not_run` (exit `2`).
+**Triggers.** A flow that begins with `webhook`, `someone` or `clock` says beside `readFrom` how a test
+makes it begin. `{id}` is the row:
+
+```ts
+trigger(paid, POST('/webhooks/bank', { charge: '{id}' }))                        // a request
+trigger(dispute, sql('INSERT INTO disputes (sale_id) VALUES ({id})'))            // an operation in the database
+trigger(release, command('node', 'scripts/release.mjs', '{id}'))                 // a job, or a message sent to a queue
+```
+
+- A request is held to the design as any other: it has to be answered 2xx or 3xx.
+- `sql` is one statement in the `database`, where `{id}` is a parameter, without quotes. The step ends
+  when it is committed.
+- `command` is a program and its arguments, each one apart and without a shell, in the folder of the
+  service, with the isolation of the `exec` step ([4.6](#46-step-types-type)) and its templates
+  (`{{services.api.url}}`). The step ends when it exits. What it causes later is waited for with `until`.
+- `clock('10 minutes')` (seconds, minutes, hours or days) needs no trigger when `anabasis.yaml` has a
+  `clock`: that clock goes on by this much. It cannot be in a `together`.
+- A statement or a command that fails is exit `2`: it says nothing of the service.
+- In a `together` with a `sql` or a `command`, everything goes by chance, and the result says so.
+
+A scenario with a flow that nothing makes begin is `not_run` (exit `2`), with the line to write.
 
 **Exit codes:** `3` when some scenario is `invalid`, then `1` when one failed, then `2` when one
 is `inconclusive` or `not_run`, and `0` when all passed. Other errors of the file or of the
@@ -2163,7 +2182,7 @@ added; `version` changes when one is renamed or goes away.
 | `version`, `experimental`, `file`, `sha`, `status`, `exit_code`, `out` | `status` as of a scenario |
 | `scenarios[]` | `name`, `text`, `file`, `line`, `kind` (`scenario` or `regression`), `status` (`passed`, `failed`, `inconclusive`, `not_run`, `invalid`), `cause` ([6.5](#65-cause-timing-and-environment-reuse)), `message`, `order`, `steps`, `claims`, `rules`, `not_read` (`what`, `why`), `warnings`, `evidence`, `replay`, `duration_ms` |
 | `scenarios[].order` | `{ by: "postgres", times, every_switch, orders }` or `{ by: "chance", times, why }`. Absent without `together` |
-| `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`method`, `path`, `persona`, `body`, `status`, `response`), or `provider` (`name`, `call`, `answer`, `reply`) |
+| `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`by`: `http`, `sql`, `command` or `clock`; `method`, `path`, `persona`, `body`; `sql`, `with`; `command`; `seconds`; `status`, `response`), or `provider` (`name`, `call`, `answer`, `reply`) |
 | `scenarios[].claims[]` | Each `expect` and `until`: `kind`, `text`, `file`, `line`, `status`, `seen`, `expected`, `found`, `read`, `why`, `evidence` |
 | `scenarios[].rules[]` | Each `never` in that scenario: `text`, `file`, `line`, `status`, `seen`, `looks` and `checked` (how many times the service was read, and in how many it could tell), `read`, `why`, `evidence` |
 | `rules[]` | Each `never` over all the scenarios: `text`, `file`, `line`, `status`, `seen`, `read`, `why`, `evidence[]` |

@@ -11,12 +11,12 @@ use serde::Deserialize;
 use crate::cause::Cause;
 use crate::env_guard::{self, EnvOrigin};
 use crate::flow::look::{Ask, Asks, Look};
-use crate::flow::{FlowFile, Scenic};
+use crate::flow::{Begins, FlowFile, Scenic};
 use crate::lifecycle::Workbench;
 use crate::spec::{
-    HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
-    LookStep, ProviderStep, ReproductionSpec, Requires, Role, SendStep, StatusExpect, StatusOneOf,
-    Step,
+    Act, ClockAction, ClockStep, HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod,
+    HttpRequest, HttpStep, LookStep, ProviderStep, ReproductionSpec, Requires, Role, SendStep,
+    StatusExpect, StatusOneOf, Step,
 };
 
 use super::report::{ScenarioRun, Status};
@@ -32,6 +32,7 @@ pub(super) struct Plan {
     pub file: Arc<FlowFile>,
     stem: String,
     requires: Requires,
+    has_clock: bool,
 }
 
 impl Plan {
@@ -88,6 +89,7 @@ impl Plan {
             file,
             stem: stem.to_string(),
             requires,
+            has_clock: workbench.config.clock.is_some(),
         })
     }
 
@@ -95,30 +97,36 @@ impl Plan {
         ScenarioRun::new(&self.file, &self.stem, i)
     }
 
-    /// Why nothing makes this scenario happen in the service yet.
+    /// Why nothing makes this scenario happen in the service.
     pub fn cannot_run(&self, i: usize) -> Option<(Status, Option<Cause>, String)> {
-        let why = self
-            .file
-            .scenes(i)
-            .into_iter()
-            .find_map(|(line, _, scene)| {
-                let what = match scene {
-                    Scenic::Calls(calls) => {
-                        let (flow, _) = calls.iter().find(|(_, request)| request.is_none())?;
-                        format!(
-                            "'{flow}' does not begin with a request, and nothing else begins a flow"
-                        )
-                    }
-                    Scenic::Provider(None, _) => {
-                        return Some(format!(
-                            "line {line}: only a file of `providers/` can wait for the scenario to \
-                             answer: `answers(bank, 'bank')`, without modes"
-                        ));
-                    }
-                    Scenic::Provider(Some(_), _) | Scenic::Until | Scenic::Expect => return None,
-                };
-                Some(format!("line {line}: {what} in `run` yet"))
-            })?;
+        let has_clock = self.has_clock;
+        let find = |(line, _, scene): (usize, String, Scenic)| {
+            let why = match scene {
+                Scenic::Calls(calls) => {
+                    let several = calls.len() > 1;
+                    calls.into_iter().find_map(|c| match c {
+                        Begins::Nothing(why) => Some(why),
+                        Begins::Passes(_) if !has_clock => Some(
+                            "time starts this flow, and there is no `clock` in anabasis.yaml to \
+                             move: add it, or write a `trigger`"
+                                .into(),
+                        ),
+                        Begins::Passes(_) if several => {
+                            Some("time does not pass at the same moment as something else".into())
+                        }
+                        _ => None,
+                    })
+                }
+                Scenic::Provider(None, _) => Some(
+                    "only a file of `providers/` can wait for the scenario to answer: \
+                     `answers(bank, 'bank')`, without modes"
+                        .into(),
+                ),
+                Scenic::Provider(Some(_), _) | Scenic::Until | Scenic::Expect => None,
+            }?;
+            Some(format!("line {line}: {why}"))
+        };
+        let why = self.file.scenes(i).into_iter().find_map(find)?;
         Some((Status::NotRun, None, why))
     }
 
@@ -175,6 +183,58 @@ impl Plan {
         }
     }
 
+    /// The step that makes these flows begin.
+    fn begin(&self, name: String, calls: Vec<Begins>, holds: bool, within: Duration) -> Step {
+        let mut acts = Vec::new();
+        for call in calls {
+            acts.push(match call {
+                Begins::Request(sent) => Act::Request(Box::new(HttpRequest {
+                    persona: sent.persona,
+                    headers: sent.headers.into_iter().collect(),
+                    body: sent.body,
+                    ..self.request(sent.method, sent.path)
+                })),
+                Begins::Sql { query, ids } => Act::Sql { query, given: ids },
+                Begins::Command(all) => Act::Command(all),
+                Begins::Passes(seconds) => {
+                    return Step::Clock(ClockStep {
+                        name,
+                        role: Role::Setup,
+                        action: ClockAction::Advance { seconds },
+                        observe: None,
+                    });
+                }
+                Begins::Nothing(_) => continue,
+            });
+        }
+        let only_requests = acts.iter().all(|a| matches!(a, Act::Request(_)));
+        // A call may stay in the middle.
+        if holds || !only_requests {
+            return Step::Send(SendStep { name, acts, within });
+        }
+        let requests = acts.into_iter().filter_map(|a| match a {
+            Act::Request(r) => Some(*r),
+            _ => None,
+        });
+        let mut requests: Vec<HttpRequest> = requests.collect();
+        if requests.len() == 1 {
+            return http(name, requests.remove(0));
+        }
+        Step::HttpConcurrent(HttpConcurrentStep {
+            name,
+            role: Role::Proof,
+            requests,
+            expect: HttpConcurrentExpect {
+                status: any_status(),
+                counts: BTreeMap::new(),
+                body: Vec::new(),
+                responses: Vec::new(),
+            },
+            interleave: None,
+            observe: None,
+        })
+    }
+
     /// The steps of scenario `i`, and the step of the scenario that each one is of.
     pub fn spec(
         &self,
@@ -202,36 +262,7 @@ impl Plan {
             let name = format!("line {line}: {text}");
             match scene {
                 Scenic::Calls(calls) => {
-                    let requests: Vec<_> = (calls.into_iter().filter_map(|(_, r)| r))
-                        .map(|sent| HttpRequest {
-                            persona: sent.persona,
-                            headers: sent.headers.into_iter().collect(),
-                            body: sent.body,
-                            ..self.request(sent.method, sent.path)
-                        })
-                        .collect();
-                    steps.push(match requests.len() {
-                        // A call may stay in the middle.
-                        _ if holds => Step::Send(SendStep {
-                            name: name.clone(),
-                            requests,
-                            within,
-                        }),
-                        1 => http(name.clone(), requests.into_iter().next().expect("one")),
-                        _ => Step::HttpConcurrent(HttpConcurrentStep {
-                            name: name.clone(),
-                            role: Role::Proof,
-                            requests,
-                            expect: HttpConcurrentExpect {
-                                status: any_status(),
-                                counts: BTreeMap::new(),
-                                body: Vec::new(),
-                                responses: Vec::new(),
-                            },
-                            interleave: None,
-                            observe: None,
-                        }),
-                    });
+                    steps.push(self.begin(name.clone(), calls, holds, within));
                     of_step.push(Some(step));
                     let design = design.map(|d| d.get(&step).cloned().unwrap_or_default());
                     steps.push(look(

@@ -1385,3 +1385,45 @@ fn a_seed_that_fails_is_not_a_matter_of_order() {
     assert_eq!(scenario["cause"], "spec", "{}", out.log);
     assert_ne!(scenario["order"]["by"], "chance", "{}", out.log);
 }
+
+/// An operation that writes in the database, with an id that would end a text of SQL.
+#[test]
+fn a_flow_begins_with_a_statement() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    let flow = "import { expect, flow, many, never, readFrom, scenario, service, setup, someone, sql, table, trigger } from 'anabasis'
+const notes = many('Note', [\"it's; --\", 'b'], { done: false })
+const close = flow('close', notes, async (note) => {
+  await someone('an operator')
+  note.done = true
+})
+never('both', () => notes.every((n) => n.done))
+scenario('one is closed', async () => {
+  await close(\"it's; --\")
+  expect(notes.filter((n) => n.done).length).toBe(1)
+})
+scenario('a wrong statement', async () => {
+  await close('b')
+})
+service('api')
+setup('seed.yaml')
+readFrom(notes, table('orders', \"status = 'closed ' || {id}\"), { done: 'id > 0' })
+trigger(close, sql(\"INSERT INTO orders SELECT 7, 'closed ' || {id} WHERE 1 / (length({id}) - 1) >= 0\"))
+";
+    project.write("notes.ts", flow);
+    let seed = "requires: { fixtures: [{ name: seed, sql: 'DELETE FROM orders' }] }";
+    project.write("seed.yaml", seed);
+    let out = project.anabasis(&["run", "notes.ts"]);
+    out.expect(2, "one is right and one fails");
+    let all = &out.json["scenarios"];
+    assert_eq!(all[0]["status"], "passed", "{}", out.log);
+    let call = &all[0]["steps"][0]["calls"][0];
+    assert_eq!(call["by"], "sql");
+    assert_eq!(call["with"][0], "it's; --");
+    assert_eq!(all[1]["status"], "inconclusive", "{}", out.log);
+    let why = all[1]["message"].as_str().unwrap();
+    assert!(
+        why.contains("the SQL failed") && why.contains("division by zero"),
+        "{why}"
+    );
+}

@@ -63,12 +63,34 @@ pub enum Step {
     Provider(ProviderStep),
 }
 
-/// Requests that go at the same moment, and may be held by a stand-in.
+/// What a test does at the same moment. A request may be held by a stand-in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SendStep {
     pub name: String,
-    pub requests: Vec<HttpRequest>,
+    pub acts: Vec<Act>,
     pub within: std::time::Duration,
+}
+
+/// What a test does to make a flow begin.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Act {
+    Request(Box<HttpRequest>),
+    /// One statement, with the texts of `$1`, `$2`...
+    Sql {
+        query: String,
+        given: Vec<String>,
+    },
+    /// A program and its arguments, without a shell.
+    Command(Vec<String>),
+}
+
+impl SendStep {
+    pub fn requests(&self) -> impl Iterator<Item = &HttpRequest> {
+        self.acts.iter().filter_map(|a| match a {
+            Act::Request(r) => Some(&**r),
+            _ => None,
+        })
+    }
 }
 
 /// The service calls a provider, which answers this when there is an answer.

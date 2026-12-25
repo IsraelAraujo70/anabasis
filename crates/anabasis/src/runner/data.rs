@@ -70,6 +70,19 @@ impl postgres::types::ToSql for AnyText<'_> {
     postgres::types::to_sql_checked!();
 }
 
+/// One statement that changes something, and how many rows it did.
+pub(super) fn write_sql(dsn: Option<&str>, query: &str, given: &[String]) -> Result<u64> {
+    let mut client = connect_postgres(dsn)?;
+    let mut tx = client.transaction()?;
+    let given: Vec<_> = given.iter().map(|t| AnyText(t)).collect();
+    let given: Vec<_> = (given.iter())
+        .map(|t| t as &(dyn postgres::types::ToSql + Sync))
+        .collect();
+    let rows = tx.execute(query, &given)?;
+    tx.commit()?;
+    Ok(rows)
+}
+
 pub(super) fn query_sql_json(dsn: Option<&str>, query: &str) -> Result<Value> {
     query_sql_json_with(dsn, query, &[])
 }

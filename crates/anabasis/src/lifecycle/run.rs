@@ -1124,7 +1124,7 @@ impl Workbench {
             || !parts.containers.is_empty()
             // A call that nobody answered goes on in the service, and one that waited for another
             // may too.
-            || (spec.steps.iter()).any(|s| matches!(s, Step::Send(s) if s.requests.len() > 1))
+            || (spec.steps.iter()).any(|s| matches!(s, Step::Send(s) if s.acts.len() > 1))
             || running_stand_ins.handles().values().any(|s| s.waiting().is_some());
         drop(running_providers);
         drop(running_stand_ins);

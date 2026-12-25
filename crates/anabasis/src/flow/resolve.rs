@@ -13,8 +13,8 @@ use super::ast::{
 use super::program::{
     Code, ConstId, Consumer, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit,
     LocalId, Mutant, MutantId, Never, Origin, Over, Places, Program, Reading, Request, Scenario,
-    Scene, SceneKind, Sent, StandIn, Start, Step, Swappable, Topic, TopicId, Type, Uses, Value,
-    Version, Wait, WaitKind, Who, Words,
+    Scene, SceneKind, Sent, StandIn, Start, Step, Swappable, Topic, TopicId, Trigger, Type, Uses,
+    Value, Version, Wait, WaitKind, Who, Words,
 };
 
 /// The word that says where something is in the service.
@@ -61,6 +61,9 @@ pub const WORDS: &[&str] = &[
     "GET",
     "table",
     READ_FROM,
+    "trigger",
+    "sql",
+    "command",
     "Each",
 ];
 
@@ -204,6 +207,7 @@ struct Sizes {
 
 struct PendingFlow {
     label: String,
+    name: Option<String>,
     each: Option<EntityId>,
     times: Option<i64>,
     at_once: Option<(i64, At)>,
@@ -259,6 +263,16 @@ fn called(call: &Expr) -> Option<(&Expr, &[Expr])> {
         ExprKind::Call(callee, args) => Some((callee, args)),
         _ => None,
     }
+}
+
+const OUT_OF_QUOTES: &str = "take `{id}` out of the quotes: it is a parameter, `id = {id}` or `id = \
+                             'ord-' || {id}`";
+
+/// Whether `{id}` is inside a text of SQL, where it cannot be a parameter. A `''` inside a text
+/// ends it and begins it again, which is the same here.
+fn id_in_quotes(sql: &str) -> bool {
+    let mut texts = sql.split('\'').skip(1).step_by(2);
+    texts.any(|text| text.contains("{id}"))
 }
 
 fn quoted(words: &[String]) -> String {
@@ -643,7 +657,11 @@ impl Resolver {
             Some("one") => Named::Entity(self.entity(&name, &value, false)?),
             Some("many") => Named::Entity(self.entity(&name, &value, true)?),
             Some("mutant") => Named::Defect(self.mutant(&value, true)?),
-            Some("flow") => Named::Flow(self.flow(&value)?),
+            Some("flow") => {
+                let f = self.flow(&value)?;
+                self.flows[f].name = Some(name.clone());
+                Named::Flow(f)
+            }
             Some("provider") => self.provider(&value)?,
             Some("topic") => Named::Topic(self.topic(&name, &value)?),
             Some("finding") => Named::Defect(self.mutant(&value, true)?),
@@ -951,6 +969,7 @@ impl Resolver {
         self.topics[topic].1.retries = retries;
         self.flows.push(PendingFlow {
             label,
+            name: None,
             each: None,
             times: None,
             at_once,
@@ -1143,6 +1162,7 @@ impl Resolver {
         }
         self.flows.push(PendingFlow {
             label,
+            name: None,
             each,
             times,
             at_once,
@@ -1248,7 +1268,7 @@ impl Resolver {
                 );
             }
         }
-        let mut flows = Vec::new();
+        let mut flows: Vec<Flow> = Vec::new();
         for f in std::mem::take(&mut self.flows) {
             flows.push(self.flow_body(f)?);
         }
@@ -1296,6 +1316,7 @@ impl Resolver {
                     }
                 }
                 Some(READ_FROM) => self.read_from(call)?,
+                Some("trigger") => self.trigger(call, &mut flows)?,
                 Some(word) => {
                     return refuse(
                         call.at,
@@ -1825,19 +1846,11 @@ impl Resolver {
                 },
             );
         }
-        // A `''` inside a text ends it and begins it again, which is the same here.
-        let quoted = |sql: &str| {
-            let mut texts = sql.split('\'').skip(1).step_by(2);
-            texts.any(|text| text.contains("{id}"))
-        };
         if let Origin::Table { condition, .. } = from
-            && (quoted(condition)
-                || matches!(fields, Places::Named(all) if all.iter().any(|(_, p)| quoted(p))))
+            && (id_in_quotes(condition)
+                || matches!(fields, Places::Named(all) if all.iter().any(|(_, p)| id_in_quotes(p))))
         {
-            return refuse(
-                at,
-                "take `{id}` out of the quotes: it is a parameter, `id = {id}` or `id = 'ord-' || {id}`",
-            );
+            return refuse(at, OUT_OF_QUOTES);
         }
         if let Origin::Fake(_) = from
             && self.entities[e].rows.is_some()
@@ -2178,11 +2191,14 @@ impl Resolver {
             w if REQUESTS.contains(&w) => Start::Request,
             _ => Start::Event,
         };
-        let (place, request) = if REQUESTS.contains(&word) {
-            (Place::Request, Some(self.request(word, start)?))
+        let (mut trigger, mut passes) = (None, None);
+        let place = if REQUESTS.contains(&word) {
+            trigger = Some(Trigger::Request(self.request(word, start)?));
+            Place::Request
         } else {
-            self.event(start)?;
-            (Place::Flow, None)
+            let what = self.event(start)?;
+            passes = (begins == Start::Clock).then_some(what);
+            Place::Flow
         };
         let steps = self.steps(rest, place)?;
         if let Some((at, _)) = self.returns.iter().find(|(_, t)| t.is_some()) {
@@ -2198,7 +2214,9 @@ impl Resolver {
             consumer: None,
             steps,
             start: begins,
-            request,
+            name: f.name,
+            trigger,
+            passes,
             at: start.at,
         })
     }
@@ -2270,7 +2288,9 @@ impl Resolver {
                 dead_letter,
             }),
             start: Start::Message,
-            request: None,
+            name: None,
+            trigger: None,
+            passes: None,
             at: f.at,
         })
     }
@@ -2314,6 +2334,66 @@ impl Resolver {
                 who,
             }),
         }
+    }
+
+    /// `trigger(dispute, sql("INSERT ..."))`: how a test makes a flow begin that no request of
+    /// its own does. `{id}` is the row.
+    fn trigger(&mut self, call: &Expr, flows: &mut [Flow]) -> Read<()> {
+        let how = "write `trigger(paid, POST('/webhooks/bank', { charge: '{id}' }))`, `trigger(paid, \
+                   sql('UPDATE ...'))` or `trigger(paid, command('node', 'job.mjs', '{id}'))`";
+        let (_, args) = called(call).expect("a call");
+        let [on, what] = args else {
+            return refuse(call.at, how);
+        };
+        let f = match &on.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Flow(f)) => f,
+                None => return self.unknown(on.at, n),
+                _ => return refuse(on.at, format!("`{n}` is not a flow kept in a `const`")),
+            },
+            _ => return refuse(on.at, how),
+        };
+        match flows[f].trigger {
+            Some(_) if flows[f].start == Start::Request => {
+                return refuse(call.at, "this flow begins with its own request");
+            }
+            Some(_) => return refuse(call.at, "this flow already has a trigger"),
+            None => {}
+        }
+        let has_rows = flows[f].each.is_some();
+        let (word, given) = (self.word_called(what), called(what).map(|c| c.1));
+        let trigger = match (word, given) {
+            (Some(method), Some(_)) if REQUESTS.contains(&method) => {
+                Trigger::Request(self.request(method, what)?.with_row())
+            }
+            (Some("sql"), Some([text])) => {
+                let sql = self.text(Some(text), what, "the statement")?;
+                if id_in_quotes(&sql) {
+                    return refuse(text.at, OUT_OF_QUOTES);
+                }
+                Trigger::Sql(sql)
+            }
+            (Some("command"), Some(all)) if !all.is_empty() => {
+                let texts = all.iter().map(|a| self.text(Some(a), what, "an argument"));
+                let texts: Vec<String> = texts.collect::<Read<_>>()?;
+                if texts[0].contains(char::is_whitespace) || texts[0].contains("{id}") {
+                    return refuse(
+                        all[0].at,
+                        "write each argument apart, there is no shell: `command('node', 'job.mjs')`",
+                    );
+                }
+                Trigger::Command(texts)
+            }
+            _ => return refuse(what.at, how),
+        };
+        if !has_rows && trigger.says_id() {
+            return refuse(
+                what.at,
+                "this flow is not about a row, so there is no `{id}`",
+            );
+        }
+        flows[f].trigger = Some(trigger);
+        Ok(())
     }
 
     /// `{ as: 'admin', headers: { ... } }`

@@ -377,17 +377,6 @@ fn what_cannot_run_is_refused_or_not_run() {
         3,
         &["INVALID", "the design itself does not follow this path"],
     );
-    // Nothing makes the clock of a flow go.
-    let clock = |f: String| {
-        f.replace("flow('worker'", "const worker = flow('worker'")
-            .replace(
-                "  await pay('a')\n  await pay('a')",
-                "  await worker('a')\n  await pay('a')",
-            )
-    };
-    let dir = shop("", clock);
-    let ran = run(dir.path(), &["shop.ts", "--name", "*refused"]);
-    ran.says(2, &["NOT RUN", "'worker' does not begin with a request"]);
     let dir = shop("", |f| f);
     run(dir.path(), &["shop.ts", "--name", "nobody"]).says(3, &["matches no scenario"]);
     run(dir.path(), &["shop.ts", "--parallel", "2"]).says(3, &["need a folder"]);
@@ -705,4 +694,153 @@ readFrom(s, GET('/s'))
     std::fs::write(dir.path().join("till.ts"), flow).unwrap();
     let ran = run(dir.path(), &["till.ts", "--until-s", "4"]);
     ran.says(0, &[]);
+}
+
+/// Bookings that a webhook, a script and the time change.
+const DESK: &str = r#"
+import json, os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+bookings = {"b1": "HELD", "b2": "HELD"}
+
+class Desk(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def answer(self, status, body):
+        text = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text)
+    def do_GET(self):
+        self.answer(200, bookings)
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+        if self.path == "/dev/clock":
+            if body.get("seconds", 0) >= 600:
+                for b in bookings:
+                    bookings[b] = "EXPIRED" if bookings[b] == "HELD" else bookings[b]
+            return self.answer(200, {})
+        booking = body.get("booking", "").replace("ref-", "")
+        if bookings.get(booking) != "HELD":
+            return self.answer(200, {})
+        bookings[booking] = "PAID" if self.path == "/webhooks/bank" else "RELEASED"
+        self.answer(200, {})
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Desk).serve_forever()
+"#;
+
+const JOB: &str = r#"
+import json, sys, urllib.request
+if sys.argv[1] == "b2":
+    sys.exit("no such booking")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+body = json.dumps({"booking": sys.argv[1]}).encode()
+opener.open(urllib.request.Request(sys.argv[2] + "/jobs/release", body), timeout=10).read()
+"#;
+
+const DESK_FLOW: &str = "import { clock, command, expect, flow, GET, many, never, POST, readFrom, scenario, service, someone, together, trigger, webhook } from 'anabasis'
+
+const bookings = many('Booking', ['b1', 'b2'], { status: ['HELD', 'PAID', 'RELEASED', 'EXPIRED'] })
+
+const paid = flow('paid', bookings, async (b) => {
+  await webhook('the bank says it is paid')
+  if (b.status === 'HELD') b.status = 'PAID'
+})
+const release = flow('release', bookings, async (b) => {
+  await clock('every night')
+  if (b.status === 'HELD') b.status = 'RELEASED'
+})
+const expire = flow('expire', bookings, async (b) => {
+  await clock('10 minutes')
+  if (b.status === 'HELD') b.status = 'EXPIRED'
+})
+const cancel = flow('cancel', bookings, async (b) => {
+  await someone('an operator')
+  if (b.status === 'HELD') b.status = 'RELEASED'
+})
+
+never('all expired and paid', () => bookings.every((b) => b.status === 'PAID'))
+
+scenario('a webhook', async () => {
+  await paid('b1')
+  expect(bookings.some((b) => b.status === 'PAID')).toBe(true)
+})
+scenario('a job', async () => {
+  await release('b1')
+  expect(bookings.some((b) => b.status === 'RELEASED')).toBe(true)
+})
+scenario('time', async () => {
+  await paid('b1')
+  await expire('b2')
+  expect(bookings.some((b) => b.status === 'EXPIRED')).toBe(true)
+})
+scenario('both', async () => {
+  await together(paid('b1'), release('b1'))
+  expect(bookings.some((b) => b.status !== 'HELD')).toBe(true)
+})
+scenario('a job that fails', async () => {
+  await release('b2')
+})
+scenario('an operator', async () => {
+  await cancel('b1')
+})
+
+service('desk')
+readFrom(bookings, GET('/bookings'), { status: '{id}' })
+trigger(paid, POST('/webhooks/bank', { booking: 'ref-{id}' }))
+trigger(release, command('python3', 'job.py', '{id}', '{{services.desk.url}}'))
+";
+
+#[test]
+fn a_flow_that_no_request_starts_has_a_trigger() {
+    let desk = |clock: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let config = format!(
+            "version: 2
+services:
+  desk:
+    start: python3 desk.py
+    port: {port}
+    healthcheck: {{ path: /health, interval_ms: 50 }}
+    env: {{ PORT: \"{port}\" }}
+{clock}"
+        );
+        for (name, text) in [
+            ("anabasis.yaml", config.as_str()),
+            ("desk.py", DESK),
+            ("job.py", JOB),
+            ("desk.ts", DESK_FLOW),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        dir
+    };
+    let dir = desk("clock: { kind: http, service: desk }\n");
+    let ran = run(dir.path(), &["desk.ts"]);
+    ran.says(
+        2,
+        &[
+            "✓ a webhook",
+            "✓ a job —",
+            "✓ time",
+            "✓ both",
+            "only requests can be ordered in the database",
+            "the command ended with exit status: 1: no such booking",
+            "nothing tells how a test makes 'cancel' begin: write `trigger(cancel, POST(...))`",
+        ],
+    );
+    let call = |name: &str, step: usize| ran.scenario(name)["steps"][step]["calls"][0].clone();
+    assert_eq!(call("desk.a_webhook", 0)["body"]["booking"], "ref-b1");
+    assert_eq!(call("desk.a_job", 0)["by"], "command");
+    assert_eq!(call("desk.time", 1)["by"], "clock");
+    assert_eq!(call("desk.time", 1)["seconds"], 600);
+    let status = |name: &str| ran.scenario(name)["status"].clone();
+    assert_eq!(status("desk.a_job_that_fails"), "inconclusive");
+    assert_eq!(status("desk.an_operator"), "not_run");
+
+    let dir = desk("");
+    let ran = run(dir.path(), &["desk.ts", "--name", "*time"]);
+    ran.says(2, &["NOT RUN", "there is no `clock` in anabasis.yaml"]);
 }

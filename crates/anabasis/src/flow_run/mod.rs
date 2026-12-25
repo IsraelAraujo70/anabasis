@@ -238,7 +238,8 @@ impl Runner<'_> {
         let (spec, of_step) = self.plan.spec(i, known.as_ref(), within);
         let name = run.name.clone();
         let orders = (spec.steps.iter()).any(|s| matches!(s, Step::HttpConcurrent(_)));
-        let holds = (spec.steps.iter()).any(|s| matches!(s, Step::Send(s) if s.requests.len() > 1));
+        let holds = (spec.steps.iter()).any(|s| matches!(s, Step::Send(s) if s.acts.len() > 1));
+        let speaks = spec.requires.stand_ins.iter().any(|s| s.holds);
         if !orders && !holds {
             let result = self.once(&spec, &name)?;
             run.fill(self.plan, i, &of_step, &result, self.out)?;
@@ -247,8 +248,15 @@ impl Runner<'_> {
         let mut why = "there is no `database` in anabasis.yaml, so nothing orders the requests";
         let not_controlled;
         if holds {
-            why = "the scenario answers for a provider, and requests that it holds cannot be \
-                   ordered in the database";
+            why = match speaks {
+                true => {
+                    "the scenario answers for a provider, and requests that it holds cannot be \
+                     ordered in the database"
+                }
+                false => {
+                    "only requests can be ordered in the database, and not a `sql` or a `command`"
+                }
+            };
         } else if self.workbench.config.database.is_some() {
             let mut ordered = spec.clone();
             let orders = self.options.tries.unwrap_or(ORDERS);

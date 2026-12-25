@@ -31,7 +31,7 @@ use anyhow::{Context, Result, bail};
 
 use self::ast::{At, Read, Refusal};
 use self::program::Program;
-pub(crate) use self::scenes::Scenic;
+pub(crate) use self::scenes::{Begins, Scenic};
 use self::steps::{Tree, Var};
 pub use self::story::{Change, Expected, Growth, Moment, Story};
 use self::tla::Model;

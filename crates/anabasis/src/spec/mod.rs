@@ -53,7 +53,7 @@ pub(crate) use formal::{
 pub use sql::count_sql_statements;
 pub(crate) use steps::status_list;
 pub use steps::{
-    BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
+    Act, BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
     DynamodbAction, DynamodbStep, ExecExpect, ExecJsonSource, ExecStep, HmacAlgorithm, HmacSpec,
     HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
     LogStep, LookStep, MultipartPart, ProviderStep, RawExpect, RedisHset, RedisSet, RedisStep,

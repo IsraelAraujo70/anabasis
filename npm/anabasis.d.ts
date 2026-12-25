@@ -153,6 +153,17 @@ export function fake(name: string): Source
  */
 export function readFrom(thing: unknown, source: Source, fields?: string | Record<string, string>): void
 
+type Trigger = { readonly trigger: unique symbol }
+/** One statement in the Postgres of the service, where `{id}` is a parameter: `sql('UPDATE sales SET lost = true WHERE id = {id}')`. */
+export function sql(statement: string): Trigger
+/** A program and its arguments, without a shell: `command('node', 'scripts/release.mjs', '{id}')`. */
+export function command(program: string, ...args: string[]): Trigger
+/**
+ * How `run` makes a flow begin that starts with `webhook`, `someone` or `clock`: a request, a statement or a command, with
+ * `{id}` for the row. `clock('10 minutes')` needs none when `anabasis.yaml` has a `clock`.
+ */
+export function trigger(flow: (...args: never[]) => Promise<void>, how: Promise<void> | Trigger): void
+
 // What goes in `providers/<name>.ts`: only data, which nothing runs. `{id}` comes from the path, `{body.x}` from the request.
 type Reply = { readonly reply: unique symbol }
 export function reply(status: number, body?: unknown): Reply

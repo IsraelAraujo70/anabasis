@@ -10,11 +10,18 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::flow::look::Told;
-use crate::spec::{ProviderStep, SendStep};
+use crate::lifecycle::run_command_with_timeout;
+use crate::redact::{MAX_SHOWN, marked};
+use crate::spec::{Act, DEFAULT_EXEC_TIMEOUT_S, ProviderStep, SendStep, default_exec_inherit_env};
 
-use super::http::{HttpResponse, prepare_failure_outcome, prepare_http_request, send_http};
+use super::data::write_sql;
+use super::exec::build_isolated_exec_command;
+use super::http::{
+    HttpResponse, PreparedRequest, prepare_failure_outcome, prepare_http_request, send_http,
+};
 use super::look::{fetch_all, shown_ask};
 use super::pace::paced;
+use super::template::interpolate_runtime;
 use super::{ExecCtx, StepOutcome};
 
 const POLL: Duration = Duration::from_millis(10);
@@ -26,7 +33,54 @@ const ON_ITS_WAY: Duration = Duration::from_secs(1);
 /// Without a call to tell the end of a run, the service has to look the same for this long.
 const QUIET: Duration = Duration::from_millis(500);
 
-type Answer = std::result::Result<HttpResponse, String>;
+/// What an act ended with.
+enum End {
+    Answered(HttpResponse),
+    /// Something that is not a request, and what it says of itself.
+    Done(Value),
+    /// It could not be done, which says nothing of the service.
+    Failed(String),
+}
+
+type Answer = std::result::Result<End, String>;
+
+/// An act that is ready to be done.
+enum Ready {
+    Request(PreparedRequest),
+    Sql {
+        url: Option<String>,
+        query: String,
+        given: Vec<String>,
+    },
+    Command(std::process::Command),
+}
+
+impl Ready {
+    fn act(self, agent: &ureq::Agent) -> Answer {
+        Ok(match self {
+            Ready::Request(p) => End::Answered(send_http(agent, &p)?),
+            Ready::Sql { url, query, given } => match write_sql(url.as_deref(), &query, &given) {
+                Ok(rows) => End::Done(json!({ "rows": rows })),
+                Err(e) => End::Failed(format!("the SQL failed: {e:#}")),
+            },
+            Ready::Command(command) => {
+                let limit = Some(Duration::from_secs(DEFAULT_EXEC_TIMEOUT_S));
+                match run_command_with_timeout(command, limit) {
+                    Ok(out) if out.status.success() => {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        End::Done(json!({ "stdout": marked(text.trim(), MAX_SHOWN) }))
+                    }
+                    Ok(out) => {
+                        let text = String::from_utf8_lossy(&out.stderr);
+                        let text = marked(text.trim(), MAX_SHOWN);
+                        End::Failed(format!("the command ended with {}: {text}", out.status))
+                    }
+                    Err(e) => End::Failed(format!("the command failed: {e:#}")),
+                }
+            }
+        })
+    }
+}
 
 /// A call that has no response yet.
 pub(crate) struct Pending {
@@ -52,30 +106,74 @@ fn held_ever(ctx: &ExecCtx<'_>) -> usize {
 
 fn response_of(answer: &Answer) -> Value {
     match answer {
-        Ok(r) => json!({ "status": r.status, "body": r.body_for_evidence() }),
+        Ok(End::Answered(r)) => json!({ "status": r.status, "body": r.body_for_evidence() }),
+        Ok(End::Done(what)) => json!({ "done": what }),
+        Ok(End::Failed(why)) => json!({ "error": why }),
         Err(e) => json!({ "error": e }),
     }
 }
 
-/// Sends the requests at the same moment. Each call ends with its response, or once a stand-in
+/// Does all of it at the same moment. Each call ends with its response, or once a stand-in
 /// holds what it asked.
 pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Value, Value, Value) {
     let none = Value::Null;
     ctx.target.request_sent();
     let mut prepared = Vec::new();
-    for request in &s.requests {
+    let mut shown: Vec<Value> = Vec::new();
+    for act in &s.acts {
+        let request = match act {
+            Act::Request(request) => request,
+            Act::Sql { query, given } => {
+                shown.push(json!({ "sql": query, "with": given }));
+                prepared.push(Ready::Sql {
+                    url: ctx.target.database_url.clone(),
+                    query: query.clone(),
+                    given: given.clone(),
+                });
+                continue;
+            }
+            Act::Command(all) => {
+                let templates = &ctx.target.runtime_templates;
+                let all = all
+                    .iter()
+                    .map(|a| interpolate_runtime(a, &ctx.vars, templates));
+                let all: Vec<String> = match all.collect::<anyhow::Result<_>>() {
+                    Ok(all) => all,
+                    Err(e) => {
+                        let why = StepOutcome::SpecError(format!("command: {e:#}"));
+                        return (why, none.clone(), none.clone(), none);
+                    }
+                };
+                shown.push(json!({ "command": all }));
+                prepared.push(Ready::Command(build_isolated_exec_command(
+                    &all[0],
+                    &all[1..],
+                    &ctx.target.root_dir,
+                    &default_exec_inherit_env(),
+                    &BTreeMap::new(),
+                    &ctx.config.env_guard,
+                )));
+                continue;
+            }
+        };
         match prepare_http_request(ctx, request) {
-            Ok(p) => prepared.push(p),
+            Ok(p) => {
+                shown.push(p.sent_evidence.clone());
+                prepared.push(Ready::Request(p));
+            }
             Err((why, sent)) => {
                 return (prepare_failure_outcome(ctx, why), sent, none.clone(), none);
             }
         }
     }
-    let sent: Value = prepared.iter().map(|p| p.sent_evidence.clone()).collect();
+    let sent = Value::Array(shown);
     let before = held_ever(ctx);
     let mut waiting = Vec::new();
     let targets: Vec<(String, String)> = (prepared.iter())
-        .map(|p| (p.target().0.to_string(), p.target().1.to_string()))
+        .filter_map(|p| match p {
+            Ready::Request(p) => Some((p.target().0.to_string(), p.target().1.to_string())),
+            _ => None,
+        })
         .collect();
     let targets: Vec<(&str, &str)> = (targets.iter())
         .map(|(m, url)| (m.as_str(), url.as_str()))
@@ -87,7 +185,7 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
             let (tell, response) = channel();
             std::thread::spawn(move || {
                 barrier.wait();
-                let _ = tell.send(send_http(&agent, &p));
+                let _ = tell.send(p.act(&agent));
             });
             waiting.push(Pending {
                 step: ctx.step,
@@ -102,7 +200,11 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
     let mut last_news = started;
     let mut held = 0;
     let accepted = |came: &BTreeMap<usize, Answer>| {
-        let ok = |a: &&Answer| matches!(a, Ok(r) if r.status < 400);
+        let ok = |a: &&Answer| match a {
+            Ok(End::Answered(r)) => r.status < 400,
+            Ok(End::Done(_)) => true,
+            _ => false,
+        };
         came.values().filter(ok).count()
     };
     let blocked = loop {
@@ -136,7 +238,7 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         }
         if started.elapsed() >= s.within {
             let lost = came.values().find_map(|a| a.as_ref().err());
-            let received = (0..s.requests.len())
+            let received = (0..s.acts.len())
                 .map(|k| came.get(&k).map_or(json!({ "waits": true }), response_of))
                 .collect();
             if let Some(why) = lost {
@@ -158,19 +260,25 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
     };
     ctx.runs_on |= took > 0;
     let of = |k: usize| came.get(&k);
-    ctx.calls = (0..s.requests.len())
+    ctx.calls = (0..s.acts.len())
         .map(|k| match of(k) {
-            Some(Ok(r)) => Told::Status(r.status),
+            Some(Ok(End::Answered(r))) => Told::Status(r.status),
+            Some(Ok(_)) => Told::Done,
             _ if blocked == 0 => Told::Held,
             _ => Told::Nothing,
         })
         .collect();
-    let received = (0..s.requests.len())
+    let received = (0..s.acts.len())
         .map(|k| of(k).map_or(json!({ "waits": true }), response_of))
         .collect();
     ctx.pending.append(&mut waiting);
-    if let Some(Err(why)) = came.values().find(|a| a.is_err()) {
-        return (StepOutcome::Error(why.clone()), sent, received, none);
+    for answer in came.values() {
+        let outcome = match answer {
+            Err(why) => StepOutcome::Error(why.clone()),
+            Ok(End::Failed(why)) => StepOutcome::SpecError(why.clone()),
+            Ok(_) => continue,
+        };
+        return (outcome, sent, received, none);
     }
     let detail = match (came.len(), held, blocked) {
         (n, 0, _) => format!("{n} answered"),

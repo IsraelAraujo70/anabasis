@@ -1,6 +1,6 @@
 use super::*;
 
-const HEAD: &str = "import { combined, consumer, defer, finding, lastTry, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, readFrom, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const HEAD: &str = "import { command, sql, trigger, combined, consumer, defer, finding, lastTry, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, readFrom, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
 const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
 const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
 const more = (by: number) => w.n + by
@@ -322,6 +322,10 @@ fn the_top_of_the_file_is_checked() {
         ("readFrom(more, GET('/s'))", "is read somewhere"),
         ("readFrom(rows, GET('/s'))", "say where each row is"),
         ("readFrom(rows, table('r', 'true'))", "say which row it is"),
+        (
+            "trigger(up, sql('SELECT 1'))",
+            "not a flow kept in a `const`",
+        ),
         (
             "readFrom(rows, table('r', \"id = '{id}'\"))",
             "take `{id}` out of the quotes",
@@ -1277,4 +1281,38 @@ fn a_loop_that_waits_waits_once_for_each_row() {
     let (actions, _) = names_of(&model);
     assert_eq!(actions, ["F", "F_commit_10", "F_commit_10_2"]);
     assert!(model.tla.contains("![\"row1\"] = 1") && model.tla.contains("![\"row2\"] = 1"));
+}
+
+#[test]
+fn a_trigger_is_for_a_flow_that_nothing_starts() {
+    let flows = "const asks = flow('asks', async () => { await POST('/a'); w.n += 1 })
+const night = flow('night', async () => { await clock('night'); w.n += 1 })
+const each = flow('each', rows, async (row) => { await someone('x'); row.k = 1 })
+";
+    for good in [
+        "trigger(night, POST('/night', { all: true }, { as: 'cron' }))",
+        "trigger(night, command('node', 'night.mjs'))",
+        "trigger(each, sql(\"UPDATE r SET k = 1 WHERE id = {id}\"))",
+        "trigger(each, POST('/r/{id}'))",
+    ] {
+        assert!(top(&format!("{flows}{good}")).is_ok(), "{good}");
+    }
+    for (bad, says) in [
+        ("trigger(asks, sql('x'))", "begins with its own request"),
+        (
+            "trigger(night, sql('x')); trigger(night, sql('y'))",
+            "already has a trigger",
+        ),
+        ("trigger(night, sql('x {id}'))", "is not about a row"),
+        ("trigger(each, sql(\"x '{id}'\"))", "out of the quotes"),
+        (
+            "trigger(night, command('node night.mjs'))",
+            "write each argument apart",
+        ),
+        ("trigger(night, 'node')", "write `trigger("),
+        ("trigger(night)", "write `trigger("),
+    ] {
+        let why = top(&format!("{flows}{bad}")).unwrap_err();
+        assert!(why.contains(says), "{bad}: {why}");
+    }
 }
