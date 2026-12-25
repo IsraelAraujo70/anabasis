@@ -69,6 +69,18 @@ pub struct CoverageGap {
     pub reason: String,
 }
 
+/// Times that `explore` passed over a call the model does not allow, and could not tell whether the
+/// service might rightly accept it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedForbidden {
+    pub action: String,
+    pub times: usize,
+    pub reason: String,
+    /// No walk asked for this action where the model forbids it, so nothing says that the service
+    /// refuses it.
+    pub never_asked: bool,
+}
+
 /// Totals of `anabasis explore --interleave`, over the iterations with a concurrent burst.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InterleaveTotals {
@@ -179,6 +191,9 @@ pub struct ExploreReport {
     /// Requests for an action the model forbids in the state they were sent in.
     #[serde(default)]
     pub forbidden_calls: usize,
+    /// Those not made, for each action and reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_skipped: Vec<SkippedForbidden>,
     pub duration_ms: u64,
     pub shrunk_repros: Vec<ShrunkRepro>,
     /// What `--interleave` did.
@@ -212,13 +227,29 @@ impl ExploreReport {
     pub(super) fn verdict(&self) -> ExploreStatus {
         if self.bugs_found > 0 {
             ExploreStatus::Fail
-        } else if self.passed_runs == 0 || self.never_controlled() || !self.answered_enough() {
+        } else if self.passed_runs == 0
+            || self.never_controlled()
+            || !self.answered_enough()
+            || !self.never_asked().is_empty()
+        {
             ExploreStatus::Inconclusive
         } else if !self.missing_required.is_empty() {
             ExploreStatus::NotObserved
         } else {
             ExploreStatus::Pass
         }
+    }
+
+    /// The actions whose refusal was only ever passed over.
+    fn never_asked(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .forbidden_skipped
+            .iter()
+            .filter(|s| s.never_asked)
+            .map(|s| s.action.as_str())
+            .collect();
+        names.dedup();
+        names
     }
 
     /// The walks without an answer are as few as the caller accepts, and none of them is one that
@@ -315,6 +346,14 @@ impl ExploreReport {
             repeated_walks: self.repeated_walks.as_ref().map(RepeatedWalks::redacted),
             empty_walks: self.empty_walks,
             forbidden_calls: self.forbidden_calls,
+            forbidden_skipped: self
+                .forbidden_skipped
+                .iter()
+                .map(|s| SkippedForbidden {
+                    action: redact::text(&s.action, &[]),
+                    ..s.clone()
+                })
+                .collect(),
             duration_ms: self.duration_ms,
             shrunk_repros: self
                 .shrunk_repros
@@ -344,6 +383,11 @@ impl ExploreReport {
             format!(
                 "INCONCLUSIVE (no bug, but {} of {} walks gave no answer)",
                 clean.inconclusive_runs, clean.iterations
+            )
+        } else if clean.passed_runs > 0 && !clean.never_asked().is_empty() {
+            format!(
+                "INCONCLUSIVE (no bug, but never asked for where the model forbids it: {})",
+                clean.never_asked().join(", ")
             )
         } else if clean.passed_runs > 0 && !clean.missing_required.is_empty() {
             let names: Vec<&str> = clean
@@ -458,6 +502,20 @@ impl ExploreReport {
                 ));
             }
             md.push_str("\nThey say nothing about the service. To accept a few, give `--allow-unanswered` a number (`2`) or a share (`5%`).\n\n");
+        }
+
+        if !clean.forbidden_skipped.is_empty() {
+            md.push_str("## Forbidden Calls Not Made\n\n| Action | Times | Asked in another walk | Why |\n| --- | --- | --- | --- |\n");
+            for s in &clean.forbidden_skipped {
+                md.push_str(&format!(
+                    "| `{}` | {} | {} | {} |\n",
+                    md_cell(&s.action),
+                    s.times,
+                    if s.never_asked { "**no**" } else { "yes" },
+                    md_cell(&s.reason)
+                ));
+            }
+            md.push_str("\nAn action that no walk asked for is not green: raise `--iterations`, give an internal action a wait, or say `try_forbidden: false` on the call.\n\n");
         }
 
         md.push_str("## TLA+ Action Coverage\n\n");
@@ -645,6 +703,7 @@ pub(super) fn build_explore_report(
         repeated_walks: None,
         empty_walks: 0,
         forbidden_calls,
+        forbidden_skipped: Vec::new(),
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         shrunk_repros,
         interleave: None,

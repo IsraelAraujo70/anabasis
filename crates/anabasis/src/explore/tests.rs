@@ -1141,7 +1141,86 @@ fn walks_without_an_answer_are_not_green_unless_the_caller_accepts_them() {
     assert_eq!(json["status"], "pass");
     assert_eq!(json["allow_unanswered"], "5%");
 
+    // A refusal that was passed over is said, and one that no walk asked for is not green.
+    let mut passed_over = build(60, limit(0), "0");
+    passed_over.forbidden_skipped = vec![SkippedForbidden {
+        action: "Refund".to_string(),
+        times: 4,
+        reason: "why".to_string(),
+        never_asked: false,
+    }];
+    assert_eq!(passed_over.exit_code(), EXIT_OK);
+    let md = passed_over.render_markdown();
+    assert!(md.contains("| `Refund` | 4 | yes | why |"), "{md}");
+    passed_over.forbidden_skipped[0].never_asked = true;
+    assert_eq!(passed_over.exit_code(), EXIT_INCONCLUSIVE);
+    let md = passed_over.render_markdown();
+    assert!(
+        md.contains("never asked for where the model forbids it: Refund"),
+        "{md}"
+    );
+
     for bad in ["", "-1", "1.5", "101%", "-1%", "-0%", "NaN%", "%", "few"] {
         assert!(bad.parse::<AllowUnanswered>().is_err(), "{bad}");
+    }
+}
+
+/// A service that ticks by itself, and a call that is right only after `{from}` ticks.
+const TICKING_TLA: &str = r#"---- MODULE Ticking ----
+EXTENDS Integers
+VARIABLES c, done
+Init == c = 0 /\ done = FALSE
+Tick == c < 270 /\ c' = c + 1 /\ UNCHANGED done
+Finish == c >= {from} /\ ~done /\ done' = TRUE /\ UNCHANGED c
+Again == done /\ done' = FALSE /\ UNCHANGED c
+Spec == Init /\ [][Tick \/ Finish \/ Again]_<<c, done>>
+====
+"#;
+
+#[test]
+fn a_call_that_could_not_be_judged_is_looked_at_again_before_it_is_a_bug() {
+    let map = r#"
+requires: { services: [svc] }
+formal:
+  probes: { state: { type: http, service: svc, method: GET, path: /state } }
+  observe_defaults: { probes: [state], state: { done: { from: probe.state.done } } }
+  initial: {}
+calls:
+  Finish: { POST: svc/finish, expect: 200 }
+  Again: { POST: svc/again, expect: 200 }
+internal: [Tick]
+"#;
+    let map = ActionMap::parse_str(map).unwrap();
+    // It is right after 260 ticks, more than are looked at while walking; or never.
+    for (from, forbidden) in [("260", false), ("999", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let tla = dir.path().join("Ticking.tla");
+        std::fs::write(&tla, TICKING_TLA.replace("{from}", from)).unwrap();
+        std::fs::write(tla.with_extension("cfg"), "SPECIFICATION Spec\n").unwrap();
+        let roots = vec![dir.path().to_path_buf()];
+        let formal = build_probe_formal_spec(&tla, None, &map).unwrap();
+        let driver =
+            ModelDriver::spawn(formal, FormalDefaults::default(), roots.clone(), &map, 3).unwrap();
+        let mut walks = (0..40).map(|_| driver.generate_trace(3, 0.0, &BTreeSet::new()).unwrap());
+        let is_finish = |t: &CandidateTrace| {
+            let last = t.events.last();
+            t.ends_unproven()
+                && matches!(last, Some(CandidateEvent::Forbidden { transition, .. }) if transition.action == "Finish")
+        };
+        let trace = walks
+            .find(is_finish)
+            .expect("the call is made all the same");
+        let again = driver.reground_thoroughly(trace.init_index, trace.event_plans());
+        let proven = again.unwrap().is_some_and(|t| !t.ends_unproven());
+        assert_eq!(proven, forbidden, "from {from}");
+
+        // The checker sees the call, and the service may be right with a 200.
+        let compiled = compile_candidate_trace(&trace, &map, "x", "t", None, &roots).unwrap();
+        let Some(Step::Http(http)) = compiled.spec.steps.last() else {
+            panic!("not a request");
+        };
+        assert!(http.expect.status.accepts(200) && http.expect.status.accepts(409));
+        assert_eq!(http.observe.as_ref().unwrap().burst.len(), 1);
+        assert_eq!(compiled.spec.formal.unwrap().hidden, Some(64));
     }
 }

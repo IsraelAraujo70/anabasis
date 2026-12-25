@@ -670,6 +670,105 @@ pub fn state_reads(ev: &Evaluator, p: &Pred, nvars: usize) -> Option<Vec<usize>>
     Some((0..nvars).filter(|&i| r.out[0][i] || r.out[1][i]).collect())
 }
 
+/// anabasis: what a step of an action depends on and what it may change, as `Model::vars` indexes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Footprint {
+    /// The variables that decide whether the action is enabled and what it does. One that it only
+    /// leaves unchanged is not here.
+    pub reads: Vec<bool>,
+    /// The variables it may change: all but the ones its text says are unchanged.
+    pub writes: Vec<bool>,
+}
+
+/// anabasis: the footprint of `a`, told from its text. Never too small. None when it cannot be told.
+pub fn footprint(ev: &Evaluator, a: &crate::model::Action, nvars: usize) -> Option<Footprint> {
+    let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
+    let mut still = vec![false; nvars];
+    if !r.step(a.e, &a.ctx, &mut still, 0) {
+        return None;
+    }
+    let [mut reads, next] = r.out;
+    for i in 0..nvars {
+        // (its value in the second state is the one in the first)
+        reads[i] |= next[i] && still[i];
+    }
+    Some(Footprint { reads, writes: still.iter().map(|s| !s).collect() })
+}
+
+impl Reads<'_> {
+    /// (`variables`) where a tuple begins and ends
+    const TUPLE: [usize; 2] = [usize::MAX - 1, usize::MAX];
+    /// `expr` for an action: what its conjuncts leave unchanged goes to `still` and is not read.
+    fn step(&mut self, n: N, ctx: &C, still: &mut [bool], depth: u32) -> bool {
+        let mut same = vec![];
+        match &n.e {
+            E::Op(K::And, parts) => parts.iter().all(|p| self.step(p, ctx, still, depth)),
+            E::Quant { forall: false, bounds, body } => {
+                let len = self.bound.len();
+                let ok = bounds.iter().all(|b| b.set.as_ref().map_or(true, |s| self.expr(s, false, ctx)));
+                for b in bounds {
+                    self.bound.extend(b.names.iter().flatten().chain(b.tuple.iter().flatten()));
+                }
+                let ok = ok && self.step(body, ctx, still, depth);
+                self.bound.truncate(len);
+                ok
+            }
+            E::Op(K::Unchanged, a) if self.variables(&a[0], ctx, &mut same, 0) => {
+                same.into_iter().filter(|i| !Self::TUPLE.contains(i)).for_each(|i| still[i] = true);
+                true
+            }
+            E::Op(K::Eq, a) => {
+                let mut left = vec![];
+                if let E::Op(K::Prime, v) = &a[0].e {
+                    // (tuple for tuple: `x' = <<x>>` changes `x`)
+                    if self.variables(&v[0], ctx, &mut left, 0) && self.variables(&a[1], ctx, &mut same, 0) && left == same {
+                        same.into_iter().filter(|i| !Self::TUPLE.contains(i)).for_each(|i| still[i] = true);
+                        return true;
+                    }
+                }
+                self.expr(n, false, ctx)
+            }
+            // (the arguments of a definition may be names bound here, which its context does not have)
+            E::App { r, .. } if self.bound.is_empty() && depth < 16 && matches!(r.get(), Res::Def(_)) => match self.ev.expand_app(n, ctx) {
+                Ok(Some((body, inner))) => {
+                    self.keep.push(inner.clone());
+                    self.step(body, &inner, still, depth + 1)
+                }
+                _ => self.expr(n, false, ctx),
+            },
+            _ => self.expr(n, false, ctx),
+        }
+    }
+    /// The variables `n` is made of, when it is one, or a tuple of them, also behind a name. A tuple
+    /// is between two marks (`TUPLE`).
+    fn variables(&self, n: N, ctx: &C, out: &mut Vec<usize>, depth: u32) -> bool {
+        match &n.e {
+            E::Op(K::Tuple, parts) => {
+                out.push(Self::TUPLE[0]);
+                let ok = parts.iter().all(|p| self.variables(p, ctx, out, depth));
+                out.push(Self::TUPLE[1]);
+                ok
+            }
+            E::App { name, args, r, .. } if args.is_empty() && depth < 16 => match r.get() {
+                // (inside an instance a name may stand for something else)
+                Res::Decl(d) if d.is_var && self.ev.env_lookup(&base_of(ctx), *name).is_none() => match usize::try_from(d.idx.get()) {
+                    Ok(i) if i < self.out[0].len() => {
+                        out.push(i);
+                        true
+                    }
+                    _ => false,
+                },
+                Res::Def(_) => match self.ev.expand_app(n, ctx) {
+                    Ok(Some((body, inner))) => self.variables(body, &inner, out, depth + 1),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,8 @@
 //! Forbidden calls: requests for an action that the model does not allow in the current state.
 //! The API has to refuse them and change nothing.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -10,12 +11,15 @@ use everystate::checker::Checker;
 use everystate::eval::StateRef;
 use everystate::intern::{Fail, Loc};
 use everystate::model::{Action, Model, expr_level};
+use everystate::value::Hasher;
 use serde_json::{Value, json};
+use serde_yaml::Value as Yaml;
 
+use crate::formal::{Relevance, Relevant};
 use crate::json_match;
 use crate::spec::{HttpRequest, Step};
 use crate::synthesize::{
-    ActionMap, How, TraceTransition, expand_transition_steps, hash_state, saved_vars,
+    ActionMap, How, MappedAction, TraceTransition, expand_transition_steps, hash_state, saved_vars,
     state_to_json_map, transition_from_action,
 };
 
@@ -32,6 +36,17 @@ const MAX_GUARD_CHARS: usize = 120;
 
 /// Most states looked at to know where the service may be after its internal actions.
 const MAX_INTERNAL_STATES: usize = 256;
+
+/// The same, before a service is accused of accepting a call that could not be judged so
+/// ([`ForbiddenCalls::thoroughly`]).
+const MAX_THOROUGH_STATES: usize = 20_000;
+
+/// An action whose request may be the one of a call.
+struct Other {
+    act_idx: usize,
+    /// The variables its request takes values from, if it does.
+    state_vars: Option<Vec<bool>>,
+}
 
 /// How many times each call was tried, so that the walks spread over states and actions.
 #[derive(Default)]
@@ -61,11 +76,39 @@ struct Allowed {
     requests: Vec<HttpRequest>,
 }
 
+/// Whether the service may be, after some internal actions, where a call is right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MayAllow {
+    Yes,
+    No,
+    /// Too many states to look at.
+    Unknown,
+}
+
+/// A forbidden call that was not made, though nothing says that the model allows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkippedCall {
+    pub(crate) action: String,
+    pub(crate) reason: &'static str,
+}
+
+/// The call may be the request of an action the model allows: no answer to it would tell.
+const SAME_REQUEST: &str = "after its internal actions the service may be in too many states to look at, and in one of them the same request may be that of another action, which the model allows";
+
+/// The call can only be judged by the checker, and nothing sensible could follow it.
+const NOT_LAST: &str = "after its internal actions the service may be in too many states to look at, so the call is only made as the last one of a walk, and this walk went on";
+
 pub(super) struct ForbiddenCalls<'a> {
     model: &'a Model,
     ck: &'a Checker<'a>,
     spec_path: PathBuf,
     map: ActionMap,
+    /// The actions of `map` that ask the service, with only what makes their requests.
+    requests: BTreeMap<String, MappedAction>,
+    relevance: OnceCell<Relevance>,
+    thorough: Cell<bool>,
+    /// What `may_allow` said, by state, call and request.
+    judged: RefCell<HashMap<(u64, String, String), MayAllow>>,
 }
 
 impl<'a> ForbiddenCalls<'a> {
@@ -79,29 +122,47 @@ impl<'a> ForbiddenCalls<'a> {
             model,
             ck,
             spec_path: spec_path.to_path_buf(),
+            requests: requests_of(&map),
             map,
+            relevance: OnceCell::new(),
+            thorough: Cell::new(false),
+            judged: RefCell::default(),
         }
     }
 
-    /// Sometimes picks a call to try at `at`, the least tried ones first.
+    /// Does `work` looking at many more states before it gives up on a call.
+    pub(super) fn thoroughly<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.thorough.set(true);
+        let done = work();
+        self.thorough.set(false);
+        done
+    }
+
+    /// Sometimes picks a call to try at `at`, the least tried ones first. The ones it had to pass
+    /// over go to `skipped`. A walk ends in about one of `walk_len` places with a call that only the
+    /// checker can judge, and in the first place where one was never made.
     pub(super) fn pick(
         &self,
         at: &Position<'_>,
         state_hash: u64,
         rng: &mut SplitMix64,
         hits: &mut ForbiddenHits,
+        walk_len: usize,
+        skipped: &mut Vec<SkippedCall>,
     ) -> Result<Option<CandidateEvent>> {
         if rng.next_f64() >= FORBIDDEN_RATE {
             return Ok(None);
         }
-        let Some(allowed) = self.allowed(at)? else {
-            return Ok(None);
-        };
+        let allowed = self.allowed(at)?;
+        let may_end = allowed.is_none() && rng.next_f64() * (walk_len as f64) < 1.0;
         let mut seen = HashSet::new();
         let mut calls: Vec<(usize, String)> = Vec::new();
         for (act_idx, action) in self.model.actions.iter().enumerate() {
             let label = call_label(action);
-            if self.may_try(action) && !allowed.calls.contains(&label) && seen.insert(label.clone())
+            let allows = |allowed: &Allowed| allowed.calls.contains(&label);
+            if self.may_try(action)
+                && !allowed.as_ref().is_some_and(allows)
+                && seen.insert(label.clone())
             {
                 calls.push((act_idx, label));
             }
@@ -118,7 +179,25 @@ impl<'a> ForbiddenCalls<'a> {
             let i = rng.pick_weighted(&weights);
             let (act_idx, label) = calls.swap_remove(i);
             weights.swap_remove(i);
-            if let Some(event) = self.event(at, act_idx, &allowed)? {
+            let event = match &allowed {
+                Some(allowed) => self.event(at, act_idx, allowed)?,
+                None => match self.judge(at, state_hash, act_idx)? {
+                    Judged::Forbidden(event) => Some(event),
+                    Judged::Unproven(event) if may_end || !hits.by_call.contains_key(&label) => {
+                        Some(event)
+                    }
+                    Judged::Unproven(_) => {
+                        skipped.push(self.skipped(act_idx, NOT_LAST));
+                        None
+                    }
+                    Judged::SameRequest => {
+                        skipped.push(self.skipped(act_idx, SAME_REQUEST));
+                        None
+                    }
+                    Judged::NotSent => None,
+                },
+            };
+            if let Some(event) = event {
                 *hits.by_call.entry(label.clone()).or_insert(0) += 1;
                 hits.by_state.insert((state_hash, label));
                 return Ok(Some(event));
@@ -127,14 +206,222 @@ impl<'a> ForbiddenCalls<'a> {
         Ok(None)
     }
 
+    fn skipped(&self, act_idx: usize, reason: &'static str) -> SkippedCall {
+        SkippedCall {
+            action: self.model.actions[act_idx].part_name().to_string(),
+            reason,
+        }
+    }
+
+    /// The call for `act_idx` at `at`, when there are too many states for [`Self::allowed`].
+    fn judge(&self, at: &Position<'_>, state_hash: u64, act_idx: usize) -> Result<Judged> {
+        let Some(request) = self.sendable(at, act_idx)? else {
+            return Ok(Judged::NotSent);
+        };
+        let label = call_label(&self.model.actions[act_idx]);
+        let others = self.others_with(at, &label, &request)?;
+        Ok(
+            match self.may_allow(at.state, state_hash, &label, &request, &others)? {
+                MayAllow::Yes => Judged::NotSent,
+                MayAllow::No => Judged::Forbidden(self.forbidden(at, act_idx, true)),
+                MayAllow::Unknown if others.is_empty() => {
+                    Judged::Unproven(self.forbidden(at, act_idx, false))
+                }
+                MayAllow::Unknown => Judged::SameRequest,
+            },
+        )
+    }
+
+    /// The other actions that ask the service, and whose request may be `request` in some state.
+    fn others_with(
+        &self,
+        at: &Position<'_>,
+        label: &str,
+        request: &HttpRequest,
+    ) -> Result<Vec<Other>> {
+        let request = serde_json::to_value(request)?;
+        let mut others = Vec::new();
+        for (act_idx, action) in self.model.actions.iter().enumerate() {
+            if self.is_internal(action) || call_label(action) == label {
+                continue;
+            }
+            let Some(tpl) = self.requests.get(action.part_name()) else {
+                continue;
+            };
+            let may_be = |step: &&Yaml| {
+                ["method", "service", "provider", "path"].iter().all(|key| {
+                    let text = step.get(*key).and_then(Yaml::as_str);
+                    text.is_none_or(|t| t.contains("{{") || Some(t) == request[*key].as_str())
+                })
+            };
+            let steps: Vec<&Yaml> = tpl.steps.iter().filter(may_be).collect();
+            if steps.is_empty() {
+                continue;
+            }
+            let state_vars = self.state_vars(&serde_json::to_string(&steps)?);
+            if state_vars.is_none() && !self.asks(action, at.json, at.json, &request) {
+                continue;
+            }
+            others.push(Other {
+                act_idx,
+                state_vars,
+            });
+        }
+        Ok(others)
+    }
+
+    /// The variables that `{{state.x}}` and `{{prev_state.x}}` name in `text`: all of them when a
+    /// name is not one of the model. `None` when the text has no such placeholder.
+    fn state_vars(&self, text: &str) -> Option<Vec<bool>> {
+        let mut vars = vec![false; self.model.vars.len()];
+        let mut any = false;
+        for (at, _) in text.match_indices("state.") {
+            let before = text[..at].trim_end_matches("prev_").trim_end();
+            if !before.ends_with("{{") {
+                continue;
+            }
+            any = true;
+            let rest = &text[at + "state.".len()..];
+            let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
+            let name = &rest[..end.unwrap_or(rest.len())];
+            let mut known = self.model.vars.iter();
+            match known.position(|v| v.name.to_string() == name) {
+                Some(var) => vars[var] = true,
+                None => vars.fill(true),
+            }
+        }
+        any.then_some(vars)
+    }
+
+    /// Whether a request of `action`, from the state `from` to `next`, is `request`. Also when it
+    /// cannot be told.
+    fn asks(
+        &self,
+        action: &Action,
+        from: &BTreeMap<String, Value>,
+        next: &BTreeMap<String, Value>,
+        request: &Value,
+    ) -> bool {
+        let Some(tpl) = self.requests.get(action.part_name()) else {
+            return false;
+        };
+        let transition = transition_from_action(action, from.clone(), next.clone());
+        let Ok(steps) = expand_transition_steps(0, &transition, tpl) else {
+            return true;
+        };
+        let mut requests = steps.iter().filter_map(http_request);
+        requests.any(|r| serde_json::to_value(r).is_ok_and(|r| r == *request))
+    }
+
+    /// Whether the call `label`, or `request` as one of `others`, may be enabled at `state` or after
+    /// internal actions. Looks only at what decides that, so the other internal actions, whose
+    /// orders are most often what makes the states too many, do not count.
+    fn may_allow(
+        &self,
+        state: &StateRef,
+        state_hash: u64,
+        label: &str,
+        request: &HttpRequest,
+        others: &[Other],
+    ) -> Result<MayAllow> {
+        let key = (
+            state_hash,
+            label.to_string(),
+            serde_json::to_string(request)?,
+        );
+        match self.judged.borrow().get(&key) {
+            Some(MayAllow::Unknown) if self.thorough.get() => {}
+            Some(known) => return Ok(*known),
+            None => {}
+        }
+        let request = serde_json::to_value(request)?;
+        let mut vars = vec![false; self.model.vars.len()];
+        for named in others.iter().filter_map(|o| o.state_vars.as_ref()) {
+            vars.iter_mut().zip(named).for_each(|(v, n)| *v |= n);
+        }
+        let by_state = vars.contains(&true);
+        let asked = self
+            .with_label(label)
+            .chain(others.iter().map(|o| o.act_idx))
+            .collect::<Vec<_>>();
+        let allows = |reached: &Reached| {
+            let json = by_state.then(|| state_to_json_map(self.model, &reached.state));
+            reached.successors.iter().any(|(succ, i)| {
+                let action = &self.model.actions[*i];
+                if call_label(action) == label {
+                    return true;
+                }
+                let Some(other) = others.iter().find(|o| o.act_idx == *i) else {
+                    return false;
+                };
+                let (Some(_), Some(json)) = (&other.state_vars, &json) else {
+                    return true;
+                };
+                let after = state_to_json_map(self.model, succ);
+                [&after, json]
+                    .into_iter()
+                    .any(|next| self.asks(action, json, next, &request))
+            })
+        };
+        let found = self.search(state, &asked, vars, allows)?;
+        self.judged.borrow_mut().insert(key, found);
+        Ok(found)
+    }
+
+    fn with_label(&self, label: &str) -> impl Iterator<Item = usize> {
+        let actions = self.model.actions.iter().enumerate();
+        actions.filter_map(move |(i, a)| (call_label(a) == label).then_some(i))
+    }
+
+    /// Whether `found` holds at `state` or where internal actions lead from it. Two states that only
+    /// differ in what does not matter to the actions `asked` or `vars`
+    /// are one.
+    fn search(
+        &self,
+        state: &StateRef,
+        asked: &[usize],
+        vars: Vec<bool>,
+        found: impl Fn(&Reached) -> bool,
+    ) -> Result<MayAllow> {
+        let internal: Vec<bool> = self
+            .model
+            .actions
+            .iter()
+            .map(|a| self.is_internal(a))
+            .collect();
+        let relevance = self.relevance.get_or_init(|| Relevance::of(self.model));
+        let relevant = relevance.to(asked.iter().copied(), vars, &internal);
+        let mut found_at = false;
+        let most = if self.thorough.get() {
+            MAX_THOROUGH_STATES
+        } else {
+            MAX_INTERNAL_STATES
+        };
+        let complete = self.reach(state, &relevant, most, |reached| {
+            found_at = found(reached);
+            found_at
+        })?;
+        Ok(match (found_at, complete) {
+            (true, _) => MayAllow::Yes,
+            (false, true) => MayAllow::No,
+            (false, false) => MayAllow::Unknown,
+        })
+    }
+
     /// The call for `act_idx` at `at`, when the model still forbids it there.
     pub(super) fn reground(
         &self,
         at: &Position<'_>,
         act_idx: usize,
+        last: bool,
     ) -> Result<Option<CandidateEvent>> {
         let Some(allowed) = self.allowed(at)? else {
-            return Ok(None);
+            let hash = hash_state(at.state, self.model.vars.len()).map_err(|e| self.fail(e))?;
+            return Ok(match self.judge(at, hash, act_idx)? {
+                Judged::Forbidden(event) => Some(event),
+                Judged::Unproven(event) if last => Some(event),
+                _ => None,
+            });
         };
         if allowed
             .calls
@@ -199,7 +486,7 @@ impl<'a> ForbiddenCalls<'a> {
         if !self.map.actions.values().any(|a| a.how == How::Internal) {
             return Ok(HashSet::new());
         }
-        let (reached, _) = self.after_internal_actions(state)?;
+        let (reached, complete) = self.after_internal_actions(state)?;
         let enabled = |r: &Reached| -> HashSet<String> {
             let labels = r.successors.iter();
             labels
@@ -211,6 +498,26 @@ impl<'a> ForbiddenCalls<'a> {
         for later in &reached[1..] {
             let there = enabled(later);
             always.retain(|label| there.contains(label));
+        }
+        if !complete {
+            // Not all states were looked at. One call at a time, there may be fewer that matter.
+            for label in &here {
+                let asked: Vec<usize> = self.with_label(label).collect();
+                if asked
+                    .iter()
+                    .any(|i| self.is_internal(&self.model.actions[*i]))
+                {
+                    continue;
+                }
+                let none = vec![false; self.model.vars.len()];
+                let without = |r: &Reached| {
+                    let mut calls = r.successors.iter();
+                    !calls.any(|(_, i)| call_label(&self.model.actions[*i]) == *label)
+                };
+                if self.search(state, &asked, none, without)? == MayAllow::Yes {
+                    always.remove(label);
+                }
+            }
         }
         Ok(here.difference(&always).cloned().collect())
     }
@@ -246,15 +553,51 @@ impl<'a> ForbiddenCalls<'a> {
 
     /// `state` first, and the ones internal actions lead to from it, with whether these are all.
     fn after_internal_actions(&self, state: &StateRef) -> Result<(Vec<Reached>, bool)> {
-        let fail = |e: Box<Fail>| anyhow!("{}", self.ck.describe_err(&e, true));
-        let nvars = self.model.vars.len();
-        let mut seen = HashSet::from([hash_state(state, nvars).map_err(fail)?]);
-        let mut queue = VecDeque::from([state.clone()]);
+        let actions = self.model.actions.iter();
+        let all = Relevant {
+            vars: vec![true; self.model.vars.len()],
+            actions: actions.map(|a| self.is_internal(a)).collect(),
+        };
         let mut reached = Vec::new();
-        while let Some(state) = queue.pop_front() {
-            if reached.len() == MAX_INTERNAL_STATES {
-                return Ok((reached, false));
+        let complete = self.reach(state, &all, MAX_INTERNAL_STATES, |one| {
+            reached.push(Reached {
+                state: one.state.clone(),
+                successors: one.successors.clone(),
+            });
+            false
+        })?;
+        Ok((reached, complete))
+    }
+
+    fn fail(&self, e: Box<Fail>) -> anyhow::Error {
+        anyhow!("{}", self.ck.describe_err(&e, true))
+    }
+
+    /// Hands `stop` each state from `state` on through the actions of `relevant`, one for each value
+    /// of its variables, until it says so. False when there were more than `most`.
+    fn reach(
+        &self,
+        state: &StateRef,
+        relevant: &Relevant,
+        most: usize,
+        mut stop: impl FnMut(&Reached) -> bool,
+    ) -> Result<bool> {
+        let fail = |e: Box<Fail>| self.fail(e);
+        let hash = |state: &StateRef| {
+            let mut hasher = Hasher::new();
+            for (i, _) in relevant.vars.iter().enumerate().filter(|(_, r)| **r) {
+                hasher.value(&state.get(i)).map_err(fail)?;
             }
+            anyhow::Ok(hasher.finish())
+        };
+        let mut seen = HashSet::from([hash(state)?]);
+        let mut queue = VecDeque::from([state.clone()]);
+        let mut looked_at = 0;
+        while let Some(state) = queue.pop_front() {
+            if looked_at == most {
+                return Ok(false);
+            }
+            looked_at += 1;
             let (mut succs, mut acts) = (Vec::new(), Vec::new());
             self.ck
                 .successors(&state, &mut succs, &mut acts)
@@ -264,15 +607,15 @@ impl<'a> ForbiddenCalls<'a> {
                 .zip(acts.iter().map(|a| *a as usize))
                 .collect();
             for (succ, act_idx) in &successors {
-                if self.is_internal(&self.model.actions[*act_idx])
-                    && seen.insert(hash_state(succ, nvars).map_err(fail)?)
-                {
+                if relevant.actions[*act_idx] && seen.insert(hash(succ)?) {
                     queue.push_back(succ.clone());
                 }
             }
-            reached.push(Reached { state, successors });
+            if stop(&Reached { state, successors }) {
+                return Ok(true);
+            }
         }
-        Ok((reached, true))
+        Ok(true)
     }
 
     /// The steps of `action`, taken from the state `from` to the state `next`.
@@ -295,6 +638,14 @@ impl<'a> ForbiddenCalls<'a> {
         act_idx: usize,
         allowed: &Allowed,
     ) -> Result<Option<CandidateEvent>> {
+        let request = self.sendable(at, act_idx)?;
+        Ok(request
+            .filter(|request| !allowed.requests.contains(request))
+            .map(|_| self.forbidden(at, act_idx, true)))
+    }
+
+    /// The request of the call, when the model and the earlier steps give all it needs.
+    fn sendable(&self, at: &Position<'_>, act_idx: usize) -> Result<Option<HttpRequest>> {
         let action = &self.model.actions[act_idx];
         let steps = self.render(at.json, action, at.json);
         let Some(request) = steps
@@ -305,14 +656,17 @@ impl<'a> ForbiddenCalls<'a> {
             return Ok(None);
         };
         let needs = json_match::placeholders(&serde_json::to_string(&request)?);
-        if !needs.is_subset(at.saved) || allowed.requests.contains(&request) {
-            return Ok(None);
-        }
-        Ok(Some(CandidateEvent::Forbidden {
+        Ok(needs.is_subset(at.saved).then_some(request))
+    }
+
+    fn forbidden(&self, at: &Position<'_>, act_idx: usize, proven: bool) -> CandidateEvent {
+        let action = &self.model.actions[act_idx];
+        CandidateEvent::Forbidden {
             act_idx,
             transition: transition_from_action(action, at.json.clone(), at.json.clone()),
             reason: self.reason(at, action),
-        }))
+            proven,
+        }
     }
 
     /// The state the call is made in and why the model forbids it there, in one clause.
@@ -404,6 +758,41 @@ impl<'a> ForbiddenCalls<'a> {
         }
         (!out.is_empty() && out.chars().count() <= MAX_GUARD_CHARS).then_some(out)
     }
+}
+
+fn requests_of(map: &ActionMap) -> BTreeMap<String, MappedAction> {
+    let is_answer = |key: &Yaml| {
+        let key = key.as_str().unwrap_or_default();
+        ["expect", "observe", "save", "name", "role"].contains(&key)
+    };
+    let mut requests = map.actions.clone();
+    for step in requests.values_mut().flat_map(|a| &mut a.steps) {
+        if let Yaml::Mapping(step) = step {
+            step.retain(|key, _| !is_answer(key));
+            if step.get("type").and_then(Yaml::as_str) == Some("http") {
+                let any = Yaml::Mapping([("status".into(), 200.into())].into_iter().collect());
+                step.insert("expect".into(), any);
+                step.insert("name".into(), "request".into());
+            }
+        }
+    }
+    for action in requests.values_mut() {
+        let http = |s: &Yaml| s.get("type").and_then(Yaml::as_str) == Some("http");
+        action.steps.retain(http);
+        action.observed = 0;
+    }
+    requests
+}
+
+enum Judged {
+    /// The model allows it in no state the service may be in.
+    Forbidden(CandidateEvent),
+    /// Not allowed in any state that was looked at, and there are others: the checker has to judge
+    /// the answer, and nothing may come after it.
+    Unproven(CandidateEvent),
+    SameRequest,
+    /// It may be allowed, or it lacks a value.
+    NotSent,
 }
 
 pub(super) fn call_label(action: &Action) -> String {

@@ -112,6 +112,7 @@ pub(super) fn generate_guided_trace(
     let mut walk_actions: BTreeSet<String> = BTreeSet::new();
     let mut events: Vec<CandidateEvent> = Vec::new();
     let mut edges: Vec<(u64, String, u64)> = Vec::new();
+    let mut skipped = Vec::new();
 
     let mut saved: BTreeSet<String> = BTreeSet::new();
 
@@ -129,12 +130,19 @@ pub(super) fn generate_guided_trace(
                 json: &cur_json,
                 saved: &saved,
             };
-            events.extend(forbidden.pick(
+            let call = forbidden.pick(
                 &at,
                 cur_hash,
                 &mut st.forbidden_rng,
                 &mut st.forbidden_hits,
-            )?);
+                max_depth,
+                &mut skipped,
+            )?;
+            let ends = matches!(call, Some(CandidateEvent::Forbidden { proven: false, .. }));
+            events.extend(call);
+            if ends {
+                break;
+            }
         }
         if depth == max_depth {
             break;
@@ -348,6 +356,7 @@ pub(super) fn generate_guided_trace(
         events,
         visited_state_hashes,
         edges,
+        skipped,
     })
 }
 

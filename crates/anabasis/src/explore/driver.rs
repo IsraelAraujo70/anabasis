@@ -20,7 +20,7 @@ use crate::synthesize::{
     state_to_json_map, transition_from_action,
 };
 
-use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position};
+use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position, SkippedCall};
 use super::strategy::{
     WorkerExplorerState, execute_commuting_sequence, find_action_successor, generate_guided_trace,
 };
@@ -131,6 +131,9 @@ pub(crate) enum CandidateEvent {
         act_idx: usize,
         transition: TraceTransition,
         reason: String,
+        /// The model allows it in no state the service may be in. If that could not be told, the
+        /// checker has to judge the answer, and this is the last event.
+        proven: bool,
     },
 }
 
@@ -193,11 +196,19 @@ pub(crate) struct CandidateTrace {
     /// Each step the walk took alone: the state it left, the call, the state it reached. A burst
     /// is not in it.
     pub(crate) edges: Vec<(u64, String, u64)>,
+    /// Forbidden calls that the walk passed over.
+    pub(crate) skipped: Vec<SkippedCall>,
 }
 
 impl CandidateTrace {
     pub(super) fn event_plans(&self) -> Vec<EventPlan> {
         self.events.iter().map(CandidateEvent::plan).collect()
+    }
+
+    /// The last event is a call that the model may allow, as far as could be told.
+    pub(super) fn ends_unproven(&self) -> bool {
+        let last = self.events.last();
+        matches!(last, Some(CandidateEvent::Forbidden { proven: false, .. }))
     }
 
     pub(super) fn forbidden_calls(&self) -> usize {
@@ -228,6 +239,7 @@ enum ModelCmd {
     RegroundTrace {
         init_index: usize,
         plan: Vec<EventPlan>,
+        thorough: bool,
         reply: mpsc::Sender<Result<Option<CandidateTrace>>>,
     },
 }
@@ -336,6 +348,24 @@ impl ModelDriver {
         init_index: usize,
         plan: Vec<EventPlan>,
     ) -> Result<Option<CandidateTrace>> {
+        self.reground(init_index, plan, false)
+    }
+
+    /// The same, looking at many more states to tell whether the model forbids the last call.
+    pub(super) fn reground_thoroughly(
+        &self,
+        init_index: usize,
+        plan: Vec<EventPlan>,
+    ) -> Result<Option<CandidateTrace>> {
+        self.reground(init_index, plan, true)
+    }
+
+    fn reground(
+        &self,
+        init_index: usize,
+        plan: Vec<EventPlan>,
+        thorough: bool,
+    ) -> Result<Option<CandidateTrace>> {
         let tx = self
             .cmd_tx
             .as_ref()
@@ -344,6 +374,7 @@ impl ModelDriver {
         tx.send(ModelCmd::RegroundTrace {
             init_index,
             plan,
+            thorough,
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("everystate model worker channel closed"))?;
@@ -502,20 +533,28 @@ fn run_model_worker(
             ModelCmd::RegroundTrace {
                 init_index,
                 plan,
+                thorough,
                 reply,
             } => {
-                let res = reground_plan(
-                    model,
-                    &ck,
-                    &loaded.spec_path,
-                    loaded.cfg_path.as_deref(),
-                    &init_states,
-                    respect_constraints,
-                    &action_map,
-                    &forbidden,
-                    init_index,
-                    &plan,
-                );
+                let work = || {
+                    reground_plan(
+                        model,
+                        &ck,
+                        &loaded.spec_path,
+                        loaded.cfg_path.as_deref(),
+                        &init_states,
+                        respect_constraints,
+                        &action_map,
+                        &forbidden,
+                        init_index,
+                        &plan,
+                    )
+                };
+                let res = if thorough {
+                    forbidden.thoroughly(work)
+                } else {
+                    work()
+                };
                 let _ = reply.send(res);
             }
         }
@@ -595,7 +634,7 @@ fn reground_plan(
                     json: &cur_json,
                     saved: &saved,
                 };
-                let Some(event) = forbidden.reground(&at, *act_idx)? else {
+                let Some(event) = forbidden.reground(&at, *act_idx, pos + 1 == plan.len())? else {
                     return Ok(None);
                 };
                 events.push(event);
@@ -690,6 +729,7 @@ fn reground_plan(
         events,
         visited_state_hashes,
         edges: Vec::new(),
+        skipped: Vec::new(),
     }))
 }
 

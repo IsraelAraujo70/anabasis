@@ -10,8 +10,8 @@ use crate::formal::FormalStatus;
 use crate::runner::{Outcome, RunResult};
 use crate::spec::{
     BurstAction, FormalMode, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpExpect,
-    HttpStep, ObserveSpec, ReproductionSpec, Role, StatusExpect, StatusOneOf, Step,
-    refusal_statuses,
+    HttpStep, MAX_FORMAL_HIDDEN, ObserveSpec, ReproductionSpec, Role, StatusExpect, StatusOneOf,
+    Step, refusal_statuses,
 };
 use crate::synthesize::{
     ActionMap, MappedAction, Observer, TraceTransition, expand_transition_steps,
@@ -106,7 +106,14 @@ pub(crate) fn compile_candidate_trace(
     let mut contested_calls = Vec::new();
     for (position, event) in trace.events.iter().enumerate() {
         match event {
-            CandidateEvent::Forbidden { transition, .. } => {
+            CandidateEvent::Forbidden {
+                transition, proven, ..
+            } => {
+                if !proven {
+                    // The service may have done any number of internal steps by now, and then be
+                    // right to accept the call.
+                    longest_silent_run = MAX_FORMAL_HIDDEN as usize;
+                }
                 step_counter += 1;
                 let action = action_of(transition)?;
                 let expanded = expand_transition_steps(step_counter, transition, action)?;
@@ -118,7 +125,7 @@ pub(crate) fn compile_candidate_trace(
                 };
                 let observe = observer.after_refusal(&http, &transition.state)?;
                 steps.push(Step::Http(forbidden_step(
-                    http, transition, action, observe,
+                    http, transition, action, observe, *proven,
                 )));
             }
             CandidateEvent::Sequential {
@@ -245,18 +252,25 @@ pub(crate) fn compile_candidate_trace(
 }
 
 /// The step that asks for `transition`, which the model forbids. It is a proof: a 5xx fails it, and
-/// so does a 2xx that the checker cannot tie to an allowed effect.
+/// so does a 2xx that the checker cannot tie to an allowed effect. When it is not `proven` that the
+/// model forbids it, the answer it gives where it is allowed is accepted too, for the checker to tie.
 fn forbidden_step(
     http: HttpStep,
     transition: &TraceTransition,
     tpl: &MappedAction,
     observe: Option<ObserveSpec>,
+    proven: bool,
 ) -> HttpStep {
     let burst = transition.burst_action(tpl, &http.expect.status);
     let mut one_of = refusal_statuses(tpl.refused.as_deref());
     // With an observation, the checker judges a 2xx together with the state after it.
     if observe.is_some() || tpl.effect_optional {
         one_of.splice(0..0, 200..300);
+    }
+    if !proven {
+        // The model may allow it by now, and then its own answer is right.
+        let own = (100..600).filter(|s| http.expect.status.accepts(*s));
+        one_of.extend(own.filter(|s| !one_of.contains(s)).collect::<Vec<_>>());
     }
     HttpStep {
         name: format!("{FORBIDDEN_STEP_PREFIX}{}", http.name),
@@ -268,10 +282,13 @@ fn forbidden_step(
             body: Vec::new(),
         },
         save: BTreeMap::new(),
-        observe: observe.map(|obs| ObserveSpec {
-            burst: vec![Some(burst)],
-            ..obs
-        }),
+        // The checker has to see a call that only it can judge, also when no value can be read.
+        observe: observe
+            .or_else(|| (!proven).then(ObserveSpec::default))
+            .map(|obs| ObserveSpec {
+                burst: vec![Some(burst)],
+                ..obs
+            }),
         ..http
     }
 }
