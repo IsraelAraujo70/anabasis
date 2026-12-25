@@ -166,6 +166,7 @@ pub(super) fn shrink_failing_trace(
             sha_ref,
             &run_dir,
             out_dir,
+            false,
         ) {
             Ok(r) => r,
             Err(_) => return Ok(None),

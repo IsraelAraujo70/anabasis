@@ -989,6 +989,37 @@ fn verdict_matrix_covers_inconclusive_explore_findings_reported_and_open_bugs() 
     );
     assert_eq!(exp_missing_bundle.exit_code(), EXIT_INCONCLUSIVE);
 
+    // 3c. No bug, and some walks without an answer -> not a pass, unless `explore` said it is one
+    for (name, status, overall) in [
+        ("old", None, PrProofStatus::Inconclusive),
+        ("new", Some("inconclusive"), PrProofStatus::Inconclusive),
+        ("accepted", Some("pass"), PrProofStatus::Verified),
+    ] {
+        let path = tmp
+            .path()
+            .join(format!("exp-unanswered-{name}/explore.json"));
+        let mut report = json!({
+            "spec": "Wallet.tla",
+            "iterations": 25,
+            "unique_states": 30,
+            "bugs_found": 0,
+            "inconclusive_runs": 13,
+            "shrunk_repros": []
+        });
+        if let Some(status) = status {
+            report["status"] = json!(status);
+        }
+        write_json(&path, &report);
+        let bundle = build_pr_proof(&PrProofOptions {
+            explore: Some(path),
+            sha: Some("1234abcd".to_string()),
+            out_dir: tmp.path().join(format!("out-exp-unanswered-{name}")),
+            ..PrProofOptions::default()
+        })
+        .unwrap();
+        assert_eq!(bundle.overall_status, overall, "{name}");
+    }
+
     // 4. MutantSurvives / PairInconclusive priority check: Fail beats Inconclusive
     let pair_inc = tmp.path().join("pair-inc/pair.json");
     write_json(

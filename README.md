@@ -89,7 +89,8 @@ Also useful:
 - `explore --interleave <N>` controls the order of concurrent requests in
   Postgres instead of leaving it to chance. See [`examples/pg-race`](examples/pg-race).
 - `explore --swarm` makes each walk turn on a random half of the actions, `explore --budget-min <M>`
-  starts no walk after a deadline, and `explore --dry-run` prints what the walks reach without a service.
+  starts no walk after a deadline, `explore --allow-unanswered <N|P%>` accepts a few walks without
+  an answer (by default one is enough for exit `2`), and `explore --dry-run` prints what the walks reach without a service.
 - `anabasis check --manifest checks.yaml` runs many models with what each must
   find, so that a model that stopped catching its bug fails.
 
@@ -116,7 +117,7 @@ worktree and one database per run.
 
 The Action writes the report to the job summary and uploads the replays. Exit
 codes are the same everywhere: `0` as expected, `1` the service or the model is
-wrong, `2` no answer (environment or limit), `3` invalid input, and `4` (only
+wrong, `2` no answer (environment or limit), also for a part of an `explore`, `3` invalid input, and `4` (only
 `explore --require`) no bug but a required action was never seen done. `2` and `4` are never a
 pass, and every `run` that did not pass says whose fault it is (`cause`).
 

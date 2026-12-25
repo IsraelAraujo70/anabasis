@@ -213,6 +213,8 @@ simulated:               # the test does it, in place of a provider, a person or
 
 - Exit codes: `0` as expected, `1` the service or the model is wrong (also a flaky run or a surviving
   mutant), `2` inconclusive, `3` invalid input, `4` (only `explore --require`) no bug but a required action was never seen done. `2` and `4` are not a pass.
+- `explore` is `2` also when only some walks had no answer. `unanswered` in `explore.json` says why and
+  what to do. `--allow-unanswered 5%` accepts a few: fix the cause before raising it.
 - A `run` that did not pass has a `cause`: `product`, `environment`, `spec` or `limit`. Only `product`
   is a bug in the service. `Flaky` is a failure.
 - A green run covers the actions listed as covered, with the values and orders it tried.

@@ -19,6 +19,7 @@ mod shrink;
 mod strategy;
 #[cfg(test)]
 mod tests;
+mod unanswered;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
+use crate::cause::Cause;
 use crate::containers::{self, RunningContainers};
 use crate::formal::FormalStatus;
 use crate::interleave;
@@ -41,7 +43,10 @@ use crate::synthesize::{
 };
 
 pub use self::driver::SplitMix64;
-pub use self::report::{ExploreReport, InterleaveTotals, ShrunkRepro, serialize_redacted_json};
+pub use self::report::{
+    ExploreReport, ExploreStatus, InterleaveTotals, ShrunkRepro, serialize_redacted_json,
+};
+pub use self::unanswered::{AllowUnanswered, RepeatedWalks, UnansweredWalks};
 
 #[allow(unused_imports)]
 pub(crate) use self::compile::CompiledCandidate;
@@ -57,6 +62,7 @@ use self::report::{
     utc_timestamp, write_atomic, write_explore_outputs,
 };
 use self::shrink::{BugFingerprint, FailureKind, shrink_failing_trace};
+use self::unanswered::no_answer;
 
 /// Default number of exploration iterations (`--iterations`).
 pub const DEFAULT_EXPLORE_ITERATIONS: usize = 20;
@@ -97,6 +103,8 @@ pub struct ExploreOptions<'a> {
     pub require: &'a [String],
     /// Minutes after which no walk starts; `None` leaves it to `iterations`.
     pub budget_min: Option<u64>,
+    /// Walks that may go without an answer before the result stops being green.
+    pub allow_unanswered: AllowUnanswered,
     pub out_dir: Option<&'a Path>,
 }
 
@@ -219,6 +227,7 @@ pub(super) fn execute_candidate(
     sha_ref: Option<&str>,
     evidence_dir: &Path,
     spec_dir: &Path,
+    fresh_environment: bool,
 ) -> Result<RunResult> {
     let searching = session.interleave.as_ref().map(|search| {
         let mut spec = spec.clone();
@@ -237,6 +246,7 @@ pub(super) fn execute_candidate(
             generate_replay: false,
             warm: session.warm.as_ref(),
             confirm_reused: true,
+            fresh_environment,
             ..RunOnceOptions::default()
         },
     )
@@ -351,10 +361,15 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         Instant::now().checked_add(std::time::Duration::from_secs(minutes.saturating_mul(60)))
     });
     let mut stopped_by_budget = false;
-    let finish = |report: ExploreReport, stopped_by_budget: bool| ExploreReport {
-        swarm: opts.swarm,
-        stopped_by_budget,
-        ..report.require(&required)
+    let finish = |report: ExploreReport, stopped_by_budget: bool| {
+        let mut report = ExploreReport {
+            swarm: opts.swarm,
+            stopped_by_budget,
+            allow_unanswered: opts.allow_unanswered,
+            ..report.require(&required)
+        };
+        report.status = report.verdict();
+        report.redacted()
     };
 
     let resolved_sha: Option<String> = match opts.sha {
@@ -395,7 +410,9 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let total_actions = declared_actions.len();
     let spec_display = display_path(&driver.info.spec_path);
 
-    if session.startup_err.is_some() {
+    let mut unanswered: Vec<UnansweredWalks> = Vec::new();
+    if let Some(err) = session.startup_err.take() {
+        unanswered::count(&mut unanswered, Cause::Environment, err, None);
         let report = build_explore_report(
             spec_display,
             opts.seed,
@@ -405,7 +422,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             &action_map,
             &SeenActions::default(),
             0,
-            1,
+            unanswered,
             0,
             started.elapsed(),
             Vec::new(),
@@ -422,7 +439,11 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let mut shrunk_repros: Vec<ShrunkRepro> = Vec::new();
     let mut executed_iterations = 0usize;
     let mut passed_runs = 0usize;
-    let mut inconclusive_runs = 0usize;
+    let mut empty_walks = 0usize;
+    let mut repeated = RepeatedWalks::default();
+    // Off after a repeat that did not help, until a walk is answered: with the service down for
+    // good, every walk would wait for it twice.
+    let mut repeat_helps = true;
     let mut forbidden_calls = 0usize;
 
     'walks: for iter_idx in 1..=opts.iterations {
@@ -443,7 +464,8 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             &pending,
         )?;
         if trace.events.is_empty() {
-            inconclusive_runs += 1;
+            // The model has nothing to ask from there: no question, and so no missing answer.
+            empty_walks += 1;
             executed_iterations += 1;
             continue;
         }
@@ -467,30 +489,63 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             )?;
             compiled.spec.validate_against_config(&workbench.config)?;
 
-            let run_dir = create_unique_dir(
-                &workbench.evidence_root(),
-                &format!("explore-iter-{}-{iter_idx}", utc_timestamp()),
-            )?;
-            let run = execute_candidate(
-                workbench,
-                &session,
-                &compiled.spec,
-                sha_ref,
-                &run_dir,
-                &out_dir,
-            );
+            let attempt = |fresh_environment| -> Result<(PathBuf, Result<RunResult>)> {
+                let run_dir = create_unique_dir(
+                    &workbench.evidence_root(),
+                    &format!("explore-iter-{}-{iter_idx}", utc_timestamp()),
+                )?;
+                let run = execute_candidate(
+                    workbench,
+                    &session,
+                    &compiled.spec,
+                    sha_ref,
+                    &run_dir,
+                    &out_dir,
+                    fresh_environment,
+                );
+                Ok((run_dir, run))
+            };
+            let (mut run_dir, mut run) = attempt(false)?;
+            // A run on kept services that did not pass was already repeated on new ones.
+            let mut again = session.warm.as_ref().and_then(WarmEnvironment::take_repeat);
+            if again.is_none()
+                && repeat_helps
+                && let Some((Cause::Environment, why)) = no_answer(&run)
+            {
+                (run_dir, run) = attempt(true)?;
+                again = Some(why);
+            }
+            if let Some(why) = again {
+                if repeated.walks == 0 {
+                    repeated.reason = why;
+                }
+                repeated.walks += 1;
+                repeated.answered += usize::from(no_answer(&run).is_none());
+            }
+            let missing = no_answer(&run);
+            repeat_helps = match &missing {
+                None => true,
+                Some((cause, _)) => repeat_helps && *cause != Cause::Environment,
+            };
+            // What the service answered up to a refusal may still be judged, below.
             let Ok(result) = run else {
-                inconclusive_runs += 1;
+                if let Some((cause, why)) = missing {
+                    unanswered::count(&mut unanswered, cause, why, Some(&run_dir));
+                }
                 continue 'walks;
             };
             // The service refused a call it had every right to refuse, and the rest of the walk
             // made no sense: judge the walk up to there.
             let Some(refused) = compiled.refused_before_failure(&result) else {
+                if let Some((cause, why)) = missing {
+                    unanswered::count(&mut unanswered, cause, why, Some(&run_dir));
+                }
                 break (compiled, result);
             };
             let plan = trace.event_plans()[..=refused].to_vec();
             let Some(shorter) = driver.reground_trace(trace.init_index, plan)? else {
-                inconclusive_runs += 1;
+                let why = "the walk could not be cut at the call the service refused".to_string();
+                unanswered::count(&mut unanswered, Cause::Spec, why, Some(&run_dir));
                 continue 'walks;
             };
             trace = shorter;
@@ -511,9 +566,8 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                 confirmed_unique_states.extend(&trace.visited_state_hashes);
                 seen.record(&result);
             }
-            Outcome::Inconclusive => {
-                inconclusive_runs += 1;
-            }
+            // Counted where its cause is known.
+            Outcome::Inconclusive => {}
             Outcome::Fail => {
                 confirmed_unique_states.extend(&trace.visited_state_hashes);
                 seen.record(&result);
@@ -615,13 +669,15 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         &action_map,
         &seen,
         passed_runs,
-        inconclusive_runs,
+        unanswered,
         forbidden_calls,
         started.elapsed(),
         shrunk_repros,
         out_dir.clone(),
     );
     report.interleave = interleaved;
+    report.empty_walks = empty_walks;
+    report.repeated_walks = (repeated.walks > 0).then_some(repeated);
     let report = finish(report, stopped_by_budget);
 
     debug_assert_eq!(report.total_actions, total_actions);

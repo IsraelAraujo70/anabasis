@@ -21,8 +21,9 @@ use crate::cli::{
     spec_parent_dir,
 };
 use crate::explore::{
-    DEFAULT_EXPLORE_CONCURRENCY, DEFAULT_EXPLORE_ITERATIONS, DEFAULT_EXPLORE_MAX_BUGS,
-    DEFAULT_EXPLORE_MAX_DEPTH, DEFAULT_EXPLORE_SEED, DEFAULT_EXPLORE_SHRINK_BUDGET, ExploreOptions,
+    AllowUnanswered, DEFAULT_EXPLORE_CONCURRENCY, DEFAULT_EXPLORE_ITERATIONS,
+    DEFAULT_EXPLORE_MAX_BUGS, DEFAULT_EXPLORE_MAX_DEPTH, DEFAULT_EXPLORE_SEED,
+    DEFAULT_EXPLORE_SHRINK_BUDGET, ExploreOptions,
 };
 use crate::redact;
 use crate::removed;
@@ -536,6 +537,8 @@ struct ExploreArgs {
     #[serde(default)]
     budget_min: Option<u64>,
     #[serde(default)]
+    allow_unanswered: AllowUnanswered,
+    #[serde(default)]
     out: Option<PathBuf>,
 }
 
@@ -736,6 +739,7 @@ fn exec_explore(args: ExploreArgs) -> Result<(u8, Value)> {
             swarm: args.swarm,
             require: &args.require,
             budget_min: args.budget_min,
+            allow_unanswered: args.allow_unanswered,
             out_dir: args.out.as_deref(),
         },
     )?;
@@ -863,6 +867,7 @@ pub fn list_tools() -> Vec<Value> {
                     "swarm": { "type": "boolean", "description": "Each walk turns on only a random half of the actions." },
                     "require": { "type": "array", "items": { "type": "string" }, "description": "Actions the service has to be seen doing; if one is not, the exit code is 4." },
                     "budget_min": { "type": "integer", "minimum": 1, "description": "Minutes after which no walk starts." },
+                    "allow_unanswered": { "type": "string", "description": "Walks that may go without an answer and the result still be green: a number (\"2\") or a share (\"5%\"). Default \"0\": any of them, with no bug, is exit code 2." },
                     "out": { "type": "string" },
                     "config": { "type": "string" },
                     "workdir": { "type": "string" },

@@ -154,6 +154,18 @@ pub struct SynthesizeReport {
     pub skipped: Vec<SkippedSynthesis>,
 }
 
+impl SynthesizeReport {
+    /// `2` when a search stopped at `--max-states` or `--max-depth` before it could tell, also if
+    /// other specs were written: "not found" is only an answer when everything was searched.
+    pub fn exit_code(&self) -> u8 {
+        if self.budget_exceeded {
+            crate::cli::EXIT_INCONCLUSIVE
+        } else {
+            crate::cli::EXIT_OK
+        }
+    }
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }

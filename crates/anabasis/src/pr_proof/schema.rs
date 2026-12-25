@@ -521,4 +521,7 @@ pub(super) struct ExploreEvidenceInput {
     /// An action that had to be seen done and was not: no bug, and still not a pass.
     #[serde(default)]
     pub(super) missing_required: Vec<serde::de::IgnoredAny>,
+    /// Walks without an answer. A report without `status` was written before they counted.
+    #[serde(default)]
+    pub(super) inconclusive_runs: usize,
 }

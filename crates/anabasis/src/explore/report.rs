@@ -20,6 +20,8 @@ use super::SeenActions;
 use super::compile::FORBIDDEN_STEP_PREFIX;
 use super::driver::{CandidateEvent, CandidateTrace};
 use super::shrink::FailureKind;
+use super::unanswered::{AllowUnanswered, RepeatedWalks, UnansweredWalks};
+use crate::cause::Cause;
 
 /// Maximum file size copied for `replay.html` or `replay.md` (64 MiB).
 const MAX_COPIED_REPLAY_BYTES: u64 = 64 * 1024 * 1024;
@@ -116,9 +118,22 @@ impl InterleaveTotals {
     }
 }
 
+/// What the exit code says, for a reader that only has `explore.json`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExploreStatus {
+    Pass,
+    Fail,
+    #[default]
+    Inconclusive,
+    NotObserved,
+}
+
 /// Complete redacted report emitted to `explore.json` and stdout by `anabasis explore`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExploreReport {
+    #[serde(default)]
+    pub status: ExploreStatus,
     pub spec: String,
     pub seed: u64,
     pub iterations: usize,
@@ -147,7 +162,20 @@ pub struct ExploreReport {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped_by_budget: bool,
     pub bugs_found: usize,
+    /// Walks that gave no answer: the sum of `unanswered`.
     pub inconclusive_runs: usize,
+    /// Why they gave none, one entry for each cause.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanswered: Vec<UnansweredWalks>,
+    /// How many of them the caller accepts (`--allow-unanswered`).
+    #[serde(default, skip_serializing_if = "AllowUnanswered::is_none")]
+    pub allow_unanswered: AllowUnanswered,
+    /// Walks made twice because the environment failed under the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_walks: Option<RepeatedWalks>,
+    /// Walks from a state in which the model has nothing to ask of the service.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub empty_walks: usize,
     /// Requests for an action the model forbids in the state they were sent in.
     #[serde(default)]
     pub forbidden_calls: usize,
@@ -167,22 +195,40 @@ pub struct ExploreReport {
 impl ExploreReport {
     /// Exit code per the contract:
     /// - `1` if one or more real bugs were discovered (`bugs_found > 0`).
-    /// - `0` if no bugs were found and at least one iteration passed (`passed_runs > 0`).
-    /// - `2` if no iteration passed (all runs were `Inconclusive` / environment errors).
+    /// - `2` if no iteration passed, or if more of them than `--allow-unanswered` accepts (none,
+    ///   by default) gave no answer.
     /// - `4` if nothing went wrong, but an action given in `--require` was never seen done by
     ///   the service.
+    /// - `0` otherwise.
     pub fn exit_code(&self) -> u8 {
-        if self.bugs_found > 0 {
-            crate::cli::EXIT_FAIL
-        } else if self.passed_runs > 0 && !self.never_controlled() {
-            if self.missing_required.is_empty() {
-                crate::cli::EXIT_OK
-            } else {
-                crate::cli::EXIT_NOT_OBSERVED
-            }
-        } else {
-            crate::cli::EXIT_INCONCLUSIVE
+        match self.verdict() {
+            ExploreStatus::Pass => crate::cli::EXIT_OK,
+            ExploreStatus::Fail => crate::cli::EXIT_FAIL,
+            ExploreStatus::Inconclusive => crate::cli::EXIT_INCONCLUSIVE,
+            ExploreStatus::NotObserved => crate::cli::EXIT_NOT_OBSERVED,
         }
+    }
+
+    pub(super) fn verdict(&self) -> ExploreStatus {
+        if self.bugs_found > 0 {
+            ExploreStatus::Fail
+        } else if self.passed_runs == 0 || self.never_controlled() || !self.answered_enough() {
+            ExploreStatus::Inconclusive
+        } else if !self.missing_required.is_empty() {
+            ExploreStatus::NotObserved
+        } else {
+            ExploreStatus::Pass
+        }
+    }
+
+    /// The walks without an answer are as few as the caller accepts, and none of them is one that
+    /// the service itself broke.
+    fn answered_enough(&self) -> bool {
+        let broken = self.unanswered.iter().any(|u| u.cause == Cause::Product);
+        !broken
+            && self
+                .allow_unanswered
+                .accepts(self.inconclusive_runs, self.iterations)
     }
 
     /// Says which of `required` no run saw the service do, with the reason of its gap.
@@ -213,6 +259,7 @@ impl ExploreReport {
     /// Returns a copy with all dynamic strings scrubbed through [`crate::redact`].
     pub fn redacted(&self) -> Self {
         Self {
+            status: self.verdict(),
             spec: redact::text(&self.spec, &[]),
             seed: self.seed,
             iterations: self.iterations,
@@ -259,6 +306,14 @@ impl ExploreReport {
             stopped_by_budget: self.stopped_by_budget,
             bugs_found: self.bugs_found,
             inconclusive_runs: self.inconclusive_runs,
+            unanswered: self
+                .unanswered
+                .iter()
+                .map(UnansweredWalks::redacted)
+                .collect(),
+            allow_unanswered: self.allow_unanswered,
+            repeated_walks: self.repeated_walks.as_ref().map(RepeatedWalks::redacted),
+            empty_walks: self.empty_walks,
             forbidden_calls: self.forbidden_calls,
             duration_ms: self.duration_ms,
             shrunk_repros: self
@@ -285,6 +340,11 @@ impl ExploreReport {
             format!("FAIL ({} bug(s) discovered)", clean.bugs_found)
         } else if clean.passed_runs > 0 && clean.never_controlled() {
             "INCONCLUSIVE (no concurrent burst had its order controlled)".to_string()
+        } else if clean.passed_runs > 0 && !clean.answered_enough() {
+            format!(
+                "INCONCLUSIVE (no bug, but {} of {} walks gave no answer)",
+                clean.inconclusive_runs, clean.iterations
+            )
         } else if clean.passed_runs > 0 && !clean.missing_required.is_empty() {
             let names: Vec<&str> = clean
                 .missing_required
@@ -294,6 +354,11 @@ impl ExploreReport {
             format!(
                 "NOT GREEN (no bug, but required action not seen done by the service: {})",
                 names.join(", ")
+            )
+        } else if clean.passed_runs > 0 && clean.inconclusive_runs > 0 {
+            format!(
+                "PASS (no bugs discovered; {} of {} walks gave no answer, accepted by --allow-unanswered {})",
+                clean.inconclusive_runs, clean.iterations, clean.allow_unanswered
             )
         } else if clean.passed_runs > 0 {
             "PASS (no bugs discovered)".to_string()
@@ -332,6 +397,20 @@ impl ExploreReport {
             "| Inconclusive Runs | {} |\n",
             clean.inconclusive_runs
         ));
+        if let Some(again) = &clean.repeated_walks {
+            md.push_str(&format!(
+                "| Repeated Walks | {} made again because the environment failed, {} answered then ({}) |\n",
+                again.walks,
+                again.answered,
+                md_cell(&again.reason)
+            ));
+        }
+        if clean.empty_walks > 0 {
+            md.push_str(&format!(
+                "| Empty Walks | {} began where the model has nothing to ask |\n",
+                clean.empty_walks
+            ));
+        }
         md.push_str(&format!(
             "| Forbidden Calls Tried | {} |\n",
             clean.forbidden_calls
@@ -360,6 +439,26 @@ impl ExploreReport {
             "| Duration | {} |\n\n",
             format_duration_ms(clean.duration_ms)
         ));
+
+        if !clean.unanswered.is_empty() {
+            md.push_str("## Walks Without an Answer\n\n");
+            md.push_str(
+                "| Walks | Cause | Why (the first) | What to do | Evidence (the first) |\n",
+            );
+            md.push_str("| --- | --- | --- | --- | --- |\n");
+            for u in &clean.unanswered {
+                let evidence = u.evidence.as_deref().map(|e| format!("`{}`", md_cell(e)));
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    u.walks,
+                    u.cause.as_str(),
+                    md_cell(&u.reason),
+                    md_cell(&u.next),
+                    evidence.as_deref().unwrap_or("—")
+                ));
+            }
+            md.push_str("\nThey say nothing about the service. To accept a few, give `--allow-unanswered` a number (`2`) or a share (`5%`).\n\n");
+        }
 
         md.push_str("## TLA+ Action Coverage\n\n");
         if clean.covered_actions.is_empty() {
@@ -447,6 +546,10 @@ pub fn serialize_redacted_json(report: &ExploreReport) -> Result<String> {
     serde_json::to_string_pretty(&clean).context("failed to format explore.json")
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 fn times(n: usize) -> String {
     match n {
         1 => "once".to_string(),
@@ -464,7 +567,7 @@ pub(super) fn build_explore_report(
     action_map: &ActionMap,
     seen: &SeenActions,
     passed_runs: usize,
-    inconclusive_runs: usize,
+    unanswered: Vec<UnansweredWalks>,
     forbidden_calls: usize,
     duration: Duration,
     shrunk_repros: Vec<ShrunkRepro>,
@@ -520,6 +623,7 @@ pub(super) fn build_explore_report(
     };
 
     ExploreReport {
+        status: ExploreStatus::default(),
         spec,
         seed,
         iterations,
@@ -535,7 +639,11 @@ pub(super) fn build_explore_report(
         swarm: false,
         stopped_by_budget: false,
         bugs_found: shrunk_repros.len(),
-        inconclusive_runs,
+        inconclusive_runs: unanswered.iter().map(|u| u.walks).sum(),
+        unanswered,
+        allow_unanswered: AllowUnanswered::default(),
+        repeated_walks: None,
+        empty_walks: 0,
         forbidden_calls,
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         shrunk_repros,
