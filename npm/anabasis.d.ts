@@ -141,7 +141,10 @@ type Source = { readonly source: unique symbol }
 export function GET(path: string, options?: RequestOptions): Source
 /** A table, and the condition of its row, where `{id}` is a parameter: `table('orders', 'id = {id}')`. */
 export function table(name: string, where: string): Source
-/** What only the stand-in of a provider knows, such as how many times it was called. */
+/**
+ * What a file of `providers/` counted: `calls`, an answer, a route, or a sum of them.
+ * `readFrom(money, fake('bank'), { charged: 'paid', asked: 'POST /charges' })`
+ */
 export function fake(name: string): Source
 /**
  * Where `run` reads it. `fields` says where a field is when it does not have the same name there: a pattern for all,

@@ -195,6 +195,17 @@ pub(crate) fn run_level1_full(
         }
     };
 
+    let first_port = config.providers.port_base + spec.requires.providers.len() as u16;
+    let stand_ins = &spec.requires.stand_ins;
+    let running_stand_ins =
+        match crate::stand_in::Running::start(stand_ins, first_port, &evidence_dir) {
+            Ok(running) => running,
+            Err(e) => {
+                let reason = format!("stand-ins: {e:#}");
+                return Ok(early_inconclusive(spec, &evidence_dir, reason));
+            }
+        };
+
     let merged_chaos =
         chaos::merge_chaos_configs(&config.chaos_providers, &spec.requires.chaos_providers);
     let running_chaos: Option<RunningChaosProviders> = if merged_chaos.is_empty() {
@@ -224,6 +235,7 @@ pub(crate) fn run_level1_full(
     if let Some(chaos) = &running_chaos {
         provider_env.extend(chaos.env_vars());
     }
+    provider_env.extend(running_stand_ins.env_vars());
     let provider_records = running_providers
         .as_ref()
         .map(|p| p.records.clone())
@@ -406,6 +418,7 @@ pub(crate) fn run_level1_full(
         slot: 0,
         require_git_tracked_files: config_dir.join(".git").exists(),
         skip_formal,
+        stand_ins: running_stand_ins.handles(),
         pg_proxy,
     };
 
@@ -415,6 +428,7 @@ pub(crate) fn run_level1_full(
     drop(managed);
     drop(running_containers);
     drop(running_providers);
+    drop(running_stand_ins);
     drop(running_chaos);
     if let Ok(r) = &mut result {
         r.phases.startup_ms = startup_ms;

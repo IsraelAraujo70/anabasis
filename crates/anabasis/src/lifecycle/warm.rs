@@ -144,6 +144,9 @@ pub(super) fn environment_key_for(
         "env": spec.requires.env,
         "providers": spec.requires.providers,
         "chaos_providers": spec.requires.chaos_providers,
+        "stand_ins": (spec.requires.stand_ins.iter())
+            .map(|s| (&s.name, &s.env_var))
+            .collect::<Vec<_>>(),
         // Keeps a spec whose services talk to the proxy apart from the ones that can share.
         "interleave": interleave::is_used(spec),
     })

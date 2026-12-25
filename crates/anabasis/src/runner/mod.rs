@@ -16,6 +16,7 @@ mod level1;
 mod liveness;
 mod look;
 mod pace;
+mod send;
 mod template;
 
 #[cfg(test)]
@@ -35,6 +36,7 @@ use crate::cause::{Cause, PhaseTimings, millis};
 use crate::chaos::ChaosProviderHandle;
 use crate::config::ProjectConfig;
 use crate::env_guard;
+use crate::flow::look::Told;
 use crate::formal::{self, FormalReport, FormalStatus, VerdictEffect};
 use crate::interleave::{BurstReport, InterleaveSummary, PgProxy, StepBurst};
 use crate::json_match::{describe_with, interpolate};
@@ -65,6 +67,7 @@ use exec::step_exec;
 use formal_capture::{capture_observation, evaluate_formal_observations, formal_status_label};
 use http::{step_http, step_http_concurrent};
 use look::step_look;
+use send::{step_provider, step_send};
 
 /// Maximum HTTP response payload accepted (20 MiB).
 pub const MAX_RESPONSE_BYTES: u64 = 20 << 20;
@@ -248,6 +251,8 @@ pub struct RunTarget {
     pub require_git_tracked_files: bool,
     /// When `true`, skip formal probe execution (`--no-formal`).
     pub skip_formal: bool,
+    /// What stands for the providers of a flow file, by name.
+    pub stand_ins: BTreeMap<String, crate::stand_in::Handle>,
     /// The proxy between the services and Postgres, when a step has `interleave`.
     pub pg_proxy: Option<Arc<PgProxy>>,
 }
@@ -307,8 +312,12 @@ pub(super) struct ExecCtx<'a> {
     /// Set by `prepare_http_request` when a persona login reached the service and failed.
     pub(super) persona_failure: Option<template::LoginKind>,
     pub(super) bursts: Vec<StepBurst>,
-    /// The status of each response of the last step that sent requests.
-    pub(super) statuses: Vec<u16>,
+    /// What each call of the last step that sent some was told.
+    pub(super) calls: Vec<Told>,
+    /// Calls that a stand-in keeps in the middle.
+    pub(super) pending: Vec<send::Pending>,
+    /// The number of the step that runs.
+    pub(super) step: usize,
 }
 
 impl<'a> ExecCtx<'a> {
@@ -324,7 +333,9 @@ impl<'a> ExecCtx<'a> {
             clock_offset_s: 0,
             persona_failure: None,
             bursts: Vec::new(),
-            statuses: Vec::new(),
+            calls: Vec::new(),
+            pending: Vec::new(),
+            step: 0,
         }
     }
 
@@ -475,6 +486,8 @@ pub fn execute(
             .as_ref()
             .filter(|_| outcome == Outcome::Pass)
             .and_then(|i| i.unfollowed(spec));
+        let complaints = target.stand_ins.values().flat_map(|s| s.complaints());
+        let warning = (warning.into_iter().chain(complaints)).reduce(|a, b| format!("{a}; {b}"));
 
         Ok(RunResult {
             spec_id: spec.id.clone(),
@@ -922,10 +935,11 @@ fn run_step(
 ) -> Result<(StepOutcome, Value, Vec<u16>)> {
     let t = Instant::now();
     let bursts_before = ctx.bursts.len();
+    ctx.step = step_num;
     let (outcome, sent, received, raw_output) = execute_step_inner(ctx, step);
     let statuses = http_statuses(step, &received);
     if matches!(step, Step::Http(_) | Step::HttpConcurrent(_)) {
-        ctx.statuses.clone_from(&statuses);
+        ctx.calls = statuses.iter().copied().map(Told::Status).collect();
     }
     let (verdict, detail) = match &outcome {
         StepOutcome::Match(d) => ("match", d.as_str()),
@@ -986,6 +1000,8 @@ pub(super) fn execute_step_inner(
         Step::Chaos(c) => step_chaos(ctx, c),
         Step::Clock(c) => step_clock(ctx, c),
         Step::Look(l) => step_look(ctx, l),
+        Step::Send(s) => step_send(ctx, s),
+        Step::Provider(p) => step_provider(ctx, p),
     }
 }
 
@@ -1007,6 +1023,8 @@ pub(super) fn step_kind(step: &Step) -> &'static str {
         Step::Chaos(_) => "chaos",
         Step::Clock(_) => "clock",
         Step::Look(_) => "look",
+        Step::Send(_) => "send",
+        Step::Provider(_) => "provider",
     }
 }
 

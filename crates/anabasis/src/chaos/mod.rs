@@ -39,6 +39,7 @@ pub(super) const MAX_CALLBACK_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 pub use controller::{
     ChaosProviderHandle, RunningChaosProviders, merge_chaos_configs, start_chaos_providers,
 };
+pub(crate) use proxy::{read_http_request, write_http_response};
 pub use rules::{
     CallbackDeliveryRecord, ChaosCallRecord, ChaosCallback, ChaosFault, ChaosProviderConfig,
     ChaosRecord, ChaosRoute, DeliverySummary, is_valid_chaos_name, validate_chaos_callback,

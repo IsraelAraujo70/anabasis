@@ -8,13 +8,15 @@ use super::FlowFile;
 use super::look::{json_of, text_of};
 use super::program::SceneKind;
 use crate::spec::HttpMethod;
+use crate::stand_in::StandIn;
 
 /// A step of a scenario.
 pub(crate) enum Scenic {
     /// The name of each flow that begins, and its request when one starts it.
     Calls(Vec<(String, Option<Sends>)>),
-    /// Something of a provider.
-    Provider,
+    /// `called()`, or `answers(...)`, of what stands for a provider. `None` when nothing that
+    /// `run` serves does.
+    Provider(Option<String>, Option<String>),
     Until,
     Expect,
 }
@@ -83,13 +85,45 @@ impl FlowFile {
                             .map(|(f, id)| self.sends(*f, id.as_deref()))
                             .collect(),
                     ),
-                    SceneKind::Called(_) | SceneKind::Answers(..) => Scenic::Provider,
+                    SceneKind::Called(p) => Scenic::Provider(self.stands_for(*p), None),
+                    SceneKind::Answers(p, word) => {
+                        Scenic::Provider(self.stands_for(*p), Some(word.clone()))
+                    }
                     SceneKind::Until(_) => Scenic::Until,
                     SceneKind::Expect { .. } => Scenic::Expect,
                 };
                 (place.line, place.text.to_string(), scene)
             })
             .collect()
+    }
+
+    /// The file of `providers/` that stands for a provider.
+    fn stands_for(&self, provider: usize) -> Option<String> {
+        let mut all = self.program.stand_ins.iter();
+        let found = all.find(|s| s.provider == provider && !s.has_modes)?;
+        Some(found.name.clone())
+    }
+
+    /// What `run` serves while it makes a scenario: each file, holding its calls when the
+    /// scenario says what it answers.
+    pub(crate) fn stand_ins(&self, i: usize) -> Vec<StandIn> {
+        let steps = &self.program.scenarios[i].steps;
+        let speaks = |provider: usize| {
+            steps.iter().any(|s| match &s.kind {
+                SceneKind::Called(p) | SceneKind::Answers(p, _) => *p == provider,
+                _ => false,
+            })
+        };
+        let of = |s: &super::program::StandIn| {
+            let file = self.providers.get(&s.name)?;
+            Some(StandIn {
+                name: s.name.clone(),
+                env_var: file.env_var.clone(),
+                routes: file.routes.clone(),
+                holds: speaks(s.provider),
+            })
+        };
+        self.program.stand_ins.iter().filter_map(of).collect()
     }
 
     fn sends(&self, flow: usize, id: Option<&str>) -> (String, Option<Sends>) {

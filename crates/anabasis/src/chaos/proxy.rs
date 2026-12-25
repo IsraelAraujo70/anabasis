@@ -49,11 +49,11 @@ pub(super) fn accept_loop(listener: TcpListener, inner: Arc<ChaosServerInner>) {
     }
 }
 
-pub(super) struct ParsedHttpRequest {
-    pub(super) method: String,
-    pub(super) path: String,
-    pub(super) headers: BTreeMap<String, String>,
-    pub(super) body: Value,
+pub(crate) struct ParsedHttpRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: Value,
 }
 
 fn handle_connection(stream: TcpStream, inner: Arc<ChaosServerInner>) {
@@ -467,7 +467,7 @@ fn build_body_and_headers(
     (headers, bytes)
 }
 
-pub(super) fn write_http_response(
+pub(crate) fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
     headers: &[(String, String)],
@@ -515,7 +515,7 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
-pub(super) fn read_http_request<R: BufRead>(reader: &mut R) -> Option<ParsedHttpRequest> {
+pub(crate) fn read_http_request<R: BufRead>(reader: &mut R) -> Option<ParsedHttpRequest> {
     let mut total_header_bytes = 0usize;
     let req_line = read_bounded_line(reader, MAX_REQUEST_HEADER_BYTES)?;
     total_header_bytes += req_line.len();

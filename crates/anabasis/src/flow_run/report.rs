@@ -136,6 +136,21 @@ pub struct StepRun {
     pub result: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Call>,
+    /// What the service asked a provider, and what it was told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Asked>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Asked {
+    pub name: String,
+    /// `method`, `path` and `body`.
+    pub call: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// `status` and `body`.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub reply: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +318,7 @@ impl ScenarioRun {
                     text,
                     result: "not_reached",
                     calls: Vec::new(),
+                    provider: None,
                 })
                 .collect(),
             rules: (file.nevers().into_iter())
@@ -369,8 +385,20 @@ impl ScenarioRun {
                     Some("mismatch") => "wrong",
                     _ => "error",
                 };
-                if line["type"] != "look" {
-                    of.calls = calls_of(&line);
+                match line["type"].as_str() {
+                    Some("look") => {}
+                    Some("provider") => {
+                        let (sent, received) = (&line["sent"], &line["received"]);
+                        of.provider = Some(Asked {
+                            name: sent["provider"].as_str().unwrap_or_default().into(),
+                            call: received["call"].clone(),
+                            answer: sent["answer"].as_str().map(String::from),
+                            reply: received["reply"].clone(),
+                        })
+                        .filter(|asked| !asked.call.is_null());
+                        self.late(&received["responses"], of_step);
+                    }
+                    _ => of.calls = calls_of(&line),
                 }
             }
             if let Some(seen) = seen_in(&line) {
@@ -384,6 +412,32 @@ impl ScenarioRun {
         }
         self.hold_to_proof();
         Ok(())
+    }
+
+    /// Responses to calls of steps before, which a stand-in held.
+    fn late(&mut self, responses: &Value, of_step: &[Option<usize>]) {
+        for r in responses.as_array().into_iter().flatten() {
+            let number = |name: &str| r[name].as_u64().map(|n| n as usize);
+            let step = number("step").and_then(|s| *of_step.get(s.checked_sub(1)?)?);
+            let (Some(step), Some(request)) = (step, number("request")) else {
+                continue;
+            };
+            let line = self.steps[step].line;
+            let Some(call) = self.steps[step].calls.get_mut(request) else {
+                continue;
+            };
+            call.status = r["status"].as_u64().map(|s| s as u16);
+            call.response = match &r["body"] {
+                Value::Null => r["error"].clone(),
+                body => body.clone(),
+            };
+            if call.status.is_none_or(|s| s >= 500) {
+                let status = call.status.map_or("nothing".into(), |s| s.to_string());
+                self.warnings.push(format!(
+                    "line {line}: the service answered {status} once the provider had answered"
+                ));
+            }
+        }
     }
 
     fn take(&mut self, at: Option<usize>, seen: Seen, evidence: &Evidence) {
@@ -505,26 +559,47 @@ impl ScenarioRun {
             if let Some(message) = self.message.as_ref().filter(|_| !told) {
                 let _ = writeln!(out, "    {message}");
             }
-            let calls: Vec<_> = (self.steps.iter())
-                .flat_map(|s| s.calls.iter().map(move |c| (s.line, c)))
-                .collect();
-            if !calls.is_empty() {
+            if self.steps.iter().any(|s| !s.calls.is_empty()) {
                 out.push_str("    calls\n");
             }
-            for (line, c) in calls {
-                let body = match &c.body {
-                    Value::Null => String::new(),
-                    body => format!(" {}", short(body)),
-                };
-                let who = (c.persona.as_ref()).map_or(String::new(), |p| format!(" as {p}"));
-                let status = c.status.map_or("no answer".into(), |s| s.to_string());
-                let _ = writeln!(
-                    out,
-                    "      line {line}  {} {}{who}{body} → {status} {}",
-                    c.method,
-                    c.path,
-                    short(&c.response)
-                );
+            for step in &self.steps {
+                let line = step.line;
+                if let Some(asked) = &step.provider {
+                    let text = |name: &str| asked.call[name].as_str().unwrap_or("?");
+                    let answer = match &asked.answer {
+                        Some(word) => {
+                            format!(
+                                "'{word}' ({} {})",
+                                asked.reply["status"],
+                                short(&asked.reply["body"])
+                            )
+                        }
+                        None => "held".into(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "      line {line}  {} ← {} {} {} → {answer}",
+                        asked.name,
+                        text("method"),
+                        text("path"),
+                        short(&asked.call["body"])
+                    );
+                }
+                for c in &step.calls {
+                    let body = match &c.body {
+                        Value::Null => String::new(),
+                        body => format!(" {}", short(body)),
+                    };
+                    let who = (c.persona.as_ref()).map_or(String::new(), |p| format!(" as {p}"));
+                    let status = c.status.map_or("no answer".into(), |s| s.to_string());
+                    let _ = writeln!(
+                        out,
+                        "      line {line}  {} {}{who}{body} → {status} {}",
+                        c.method,
+                        c.path,
+                        short(&c.response)
+                    );
+                }
             }
         } else {
             let mut read = BTreeSet::new();

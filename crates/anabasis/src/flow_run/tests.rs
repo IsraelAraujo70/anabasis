@@ -64,7 +64,7 @@ fn look(body: serde_json::Value, rows: serde_json::Value) -> Result<Vec<Verdict>
     let came = look.asks().into_iter().map(|ask| {
         let body = match &ask {
             Ask::Route { .. } => &body,
-            Ask::Tables { .. } => &rows,
+            _ => &rows,
         };
         (ask, Came::Body(body.clone()))
     });
@@ -113,7 +113,7 @@ fn the_tables_are_read_in_one_statement() {
                 assert_eq!(ids, &["a", "b"]);
                 Some(query.as_str())
             }
-            Ask::Route { .. } => None,
+            _ => None,
         })
         .collect();
     assert_eq!(

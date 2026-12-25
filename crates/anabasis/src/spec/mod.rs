@@ -56,9 +56,9 @@ pub use steps::{
     BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
     DynamodbAction, DynamodbStep, ExecExpect, ExecJsonSource, ExecStep, HmacAlgorithm, HmacSpec,
     HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
-    LogStep, LookStep, MultipartPart, RawExpect, RedisHset, RedisSet, RedisStep, RedisWriteStep,
-    ResponseGroup, Role, SleepStep, SqlStep, SqlWriteStep, SqsAction, SqsStep, StatusExpect,
-    StatusOneOf, Step, TotpSpec, WaitUntilStep, default_exec_inherit_env,
+    LogStep, LookStep, MultipartPart, ProviderStep, RawExpect, RedisHset, RedisSet, RedisStep,
+    RedisWriteStep, ResponseGroup, Role, SendStep, SleepStep, SqlStep, SqlWriteStep, SqsAction,
+    SqsStep, StatusExpect, StatusOneOf, Step, TotpSpec, WaitUntilStep, default_exec_inherit_env,
 };
 pub(crate) use validate::{nothing_read, reads_something, step_forges_origin_ip, takes_a_value};
 
@@ -118,6 +118,9 @@ pub struct Requires {
     /// the spec never runs on a reused one and nothing reuses its environment afterwards.
     #[serde(default)]
     pub fresh_environment: bool,
+    /// What stands for the providers of a flow file. No YAML has it.
+    #[serde(skip)]
+    pub stand_ins: Vec<crate::stand_in::StandIn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -237,15 +237,19 @@ impl Runner<'_> {
         let within = Duration::from_secs(self.options.until_s);
         let (spec, of_step) = self.plan.spec(i, known.as_ref(), within);
         let name = run.name.clone();
-        let races = (spec.steps.iter()).any(|s| matches!(s, Step::HttpConcurrent(_)));
-        if !races {
+        let orders = (spec.steps.iter()).any(|s| matches!(s, Step::HttpConcurrent(_)));
+        let holds = (spec.steps.iter()).any(|s| matches!(s, Step::Send(s) if s.requests.len() > 1));
+        if !orders && !holds {
             let result = self.once(&spec, &name)?;
             run.fill(self.plan, i, &of_step, &result, self.out)?;
             return Ok(());
         }
         let mut why = "there is no `database` in anabasis.yaml, so nothing orders the requests";
         let not_controlled;
-        if self.workbench.config.database.is_some() {
+        if holds {
+            why = "the scenario answers for a provider, and requests that it holds cannot be \
+                   ordered in the database";
+        } else if self.workbench.config.database.is_some() {
             let mut ordered = spec.clone();
             let orders = self.options.tries.unwrap_or(ORDERS);
             crate::interleave::request_search(&mut ordered, orders, 0);
@@ -271,7 +275,8 @@ impl Runner<'_> {
         }
         let tries = self.options.tries.unwrap_or(1);
         for k in 1..=tries {
-            let dir = match (tries, self.workbench.config.database.is_some()) {
+            let first = holds || self.workbench.config.database.is_none();
+            let dir = match (tries, !first) {
                 (1, false) => name.clone(),
                 _ => format!("{name}/by-chance-{k}"),
             };
