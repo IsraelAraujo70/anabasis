@@ -22,7 +22,7 @@ pub fn at(span: Span) -> At {
 pub fn parse<'a>(allocator: &'a Allocator, text: &'a str) -> Read<ts::Program<'a>> {
     let parsed = Parser::new(allocator, text, SourceType::ts()).parse();
     if let Some(first) = parsed.diagnostics.iter().next() {
-        let place = first.labels.first().map(|l| At(l.offset() as u32));
+        let place = first.labels.first().map(|l| At(l.offset()));
         return Err(Refusal {
             at: place,
             message: format!("this is not valid TypeScript: {}", first.message),
