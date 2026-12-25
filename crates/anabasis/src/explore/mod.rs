@@ -558,6 +558,27 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             };
             trace = shorter;
         };
+        // The checker only counts so many unobserved steps, and the service may have taken
+        // more: it is a bug only if the model forbids the call however many there were.
+        if trace.ends_unproven()
+            && FailureKind::classify(&result).is_some_and(|k| k != FailureKind::ConcreteProof)
+            && let Some((call, _)) = describe_forbidden_call(&trace, &result)
+        {
+            let plan = trace.event_plans();
+            match driver.reground_thoroughly(trace.init_index, plan)? {
+                Some(proven) if !proven.ends_unproven() => trace = proven,
+                _ => {
+                    let why = format!(
+                        "{call} was accepted where no {MAX_FORMAL_HIDDEN} unobserved steps \
+                         allow it, and with more of them the model may: this could not be \
+                         told"
+                    );
+                    let run_dir = Some(result.evidence_dir.as_path());
+                    unanswered::count(&mut unanswered, Cause::Limit, why, run_dir);
+                    continue;
+                }
+            }
+        }
         seen.count_answers(&compiled.spec, &result);
 
         if let (Some(totals), Some(summary)) = (&mut interleaved, &result.interleave) {
@@ -587,27 +608,6 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                 let Some(initial_kind) = FailureKind::classify(&result) else {
                     continue;
                 };
-                // The checker only counts so many unobserved steps, and the service may have taken
-                // more: it is a bug only if the model forbids the call however many there were.
-                if trace.ends_unproven()
-                    && initial_kind != FailureKind::ConcreteProof
-                    && let Some((call, _)) = describe_forbidden_call(&trace, &result)
-                {
-                    let plan = trace.event_plans();
-                    match driver.reground_thoroughly(trace.init_index, plan)? {
-                        Some(proven) if !proven.ends_unproven() => trace = proven,
-                        _ => {
-                            let why = format!(
-                                "{call} was accepted where no {MAX_FORMAL_HIDDEN} unobserved steps \
-                                 allow it, and with more of them the model may: this could not be \
-                                 told"
-                            );
-                            let run_dir = Some(result.evidence_dir.as_path());
-                            unanswered::count(&mut unanswered, Cause::Limit, why, run_dir);
-                            continue;
-                        }
-                    }
-                }
                 let original_steps = compiled.spec.steps.len();
                 let next_bug_idx = shrunk_repros.len() + 1;
 

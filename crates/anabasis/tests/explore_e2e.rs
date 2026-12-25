@@ -1346,6 +1346,9 @@ internal: [Tick]
     assert_eq!(code, 2, "{json}\n{stderr}");
     assert_eq!(json["bugs_found"], 0);
     assert_eq!(json["unanswered"][0]["cause"], "limit", "{json}");
+    // Nor does a walk without an answer count as one that asked.
+    assert_eq!(json["forbidden_calls"], 0, "{json}");
+    assert_eq!(json["unique_states"], 0, "{json}");
 }
 
 /// Here a refund does depend on the deliveries, which the service may have made by the time it
