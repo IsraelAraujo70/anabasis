@@ -74,8 +74,12 @@ fn readme_quickstart_runs_with_the_exit_codes_it_shows() {
     copy_dir(&repo_file("examples/python-wallet"), &dir);
 
     let readme = read("README.md");
+    let flow = read("examples/python-wallet/anabasis/flows/double-click.ts");
+    assert_eq!(block_after(&readme, "tests/docs.rs checks. -->"), flow);
+    let blocks = readme.split("<!-- quickstart -->").skip(1);
+    let blocks = blocks.map(|rest| block_after(rest, ""));
     let mut ran = 0;
-    for line in block_after(&readme, "<!-- quickstart -->").lines() {
+    for line in blocks.flat_map(str::lines) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -91,7 +95,7 @@ fn readme_quickstart_runs_with_the_exit_codes_it_shows() {
         );
         ran += 1;
     }
-    assert!(ran >= 7, "only {ran} commands");
+    assert!(ran >= 10, "only {ran} commands");
     assert!(dir.join("found/repro-1-replay.html").is_file());
     assert!(dir.join("report/suite.json").is_file());
 }

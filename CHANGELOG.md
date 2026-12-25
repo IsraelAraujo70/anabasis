@@ -6,9 +6,26 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
-## Unreleased
+## 4.0.0 - 2026-12-25
 
-An `explore` in which part of the walks had no answer is not green any more.
+Two things. A flow can now be written in **TypeScript** instead of TLA+: one file says what the
+backend does and what must never happen, `check` tries every order of events, and `run` makes its
+scenarios against the service. It is **experimental**, and nobody has to use it. And a command that
+**did not find an answer** is not green any more, which is why this is a major version.
+
+**What may turn red when you update.** Specs, action maps, `anabasis.yaml` and commands work as they are.
+Three commands that ended with `0` may now end with `2`, which means "nobody knows":
+
+| Command | When | What to do |
+|---|---|---|
+| `explore` | A walk gave no answer: a limit, the environment | See `unanswered` in `explore.md`, which says why and what helps. To accept a few, `--allow-unanswered 5%` |
+| `explore` | It could not ask for something that the model forbids | See `forbidden_skipped` in `explore.md`. If that call need not be asked, write `try_forbidden: false` on it in the action map |
+| `synthesize` | It stopped at `--max-states` or `--max-depth` before the end | Raise them. `--mode counterexample` did not respect them and now does |
+| `pr-proof --explore` | Its `explore.json` has walks without an answer | The same as for `explore`, and make the report again |
+
+A formal check that ended in `limit` may now have an answer, and that answer may be a `mismatch`: a bug that was there and was not seen.
+
+`clock`, `sqs`, `dynamodb` and the `aws` configuration did not change.
 
 **Changed (breaking)**
 
@@ -27,7 +44,10 @@ An `explore` in which part of the walks had no answer is not green any more.
 - The startup error of an `explore` whose environment never came up is in the reports.
 - **`synthesize --mode counterexample` respects `--max-states` and `--max-depth`.** It looked at the whole model whatever they said (8.5 million states with `--max-states 1000`). The defaults, 50,000 states and depth 20, now hold too: a large model whose counterexample is further away needs higher ones, and gets exit `2` until then.
 
-### Flow files
+### Flow files (experimental)
+
+What they do not do yet: `explore`, `pair`, `mutant` and `validate` do not take them, `init` does not write
+one, and `setup` takes rows and variables but makes no request. The configuration of the project is still `anabasis.yaml`.
 
 **Added**
 
