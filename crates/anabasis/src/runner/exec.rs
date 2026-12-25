@@ -28,13 +28,36 @@ pub(super) fn build_isolated_exec_command(
     extra_env: &BTreeMap<String, String>,
     env_guard_cfg: &crate::config::EnvGuardConfig,
 ) -> Command {
-    let mut cmd = if args.is_empty() {
-        build_shell_command(command, false)
-    } else {
-        let mut c = Command::new(command);
-        c.args(args);
-        c
-    };
+    if !args.is_empty() {
+        return build_isolated_program(command, args, cwd, inherit_env, extra_env, env_guard_cfg);
+    }
+    let cmd = build_shell_command(command, false);
+    isolate(cmd, true, cwd, inherit_env, extra_env, env_guard_cfg)
+}
+
+/// The same for a program and its arguments, which no shell reads, also when there are none.
+pub(super) fn build_isolated_program(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    inherit_env: &[String],
+    extra_env: &BTreeMap<String, String>,
+    env_guard_cfg: &crate::config::EnvGuardConfig,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    isolate(cmd, false, cwd, inherit_env, extra_env, env_guard_cfg)
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn isolate(
+    mut cmd: Command,
+    is_shell: bool,
+    cwd: &Path,
+    inherit_env: &[String],
+    extra_env: &BTreeMap<String, String>,
+    env_guard_cfg: &crate::config::EnvGuardConfig,
+) -> Command {
     cmd.current_dir(cwd).env_clear();
 
     for key in inherit_env {
@@ -48,7 +71,7 @@ pub(super) fn build_isolated_exec_command(
     }
 
     #[cfg(windows)]
-    if args.is_empty() {
+    if is_shell {
         for win_key in ["SystemRoot", "COMSPEC"] {
             if let Ok(val) = std::env::var(win_key) {
                 cmd.env(win_key, val);

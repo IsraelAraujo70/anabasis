@@ -298,6 +298,8 @@ fn calls_of(line: &Value) -> Vec<Call> {
         return vec![Call {
             by: "clock".into(),
             seconds: line["sent"]["action"]["advance"]["seconds"].as_i64(),
+            status: line["received"]["status"].as_u64().map(|s| s as u16),
+            response: line["received"]["body"].clone(),
             ..Call::default()
         }];
     }
@@ -482,10 +484,11 @@ impl ScenarioRun {
             };
             call.status = r["status"].as_u64().map(|s| s as u16);
             call.response = match &r["body"] {
+                Value::Null if !r["done"].is_null() => r["done"].clone(),
                 Value::Null => r["error"].clone(),
                 body => body.clone(),
             };
-            if call.status.is_none_or(|s| s >= 500) {
+            if r["done"].is_null() && call.status.is_none_or(|s| s >= 500) {
                 let status = call.status.map_or("nothing".into(), |s| s.to_string());
                 self.warnings.push(format!(
                     "line {line}: the service answered {status} once the provider had answered"

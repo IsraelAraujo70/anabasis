@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value as Json;
 
 use super::FlowFile;
-use super::look::{bound, id_in, json_of, text_of};
+use super::look::{bound, json_of, text_of};
 use super::program::{SceneKind, Trigger};
 use crate::spec::HttpMethod;
 use crate::stand_in::StandIn;
@@ -28,7 +28,10 @@ pub(crate) enum Begins {
         query: String,
         ids: Vec<String>,
     },
-    Command(Vec<String>),
+    Command {
+        all: Vec<String>,
+        id: Option<String>,
+    },
     /// Time, in seconds.
     Passes(i64),
     /// Nothing that is known, and what to write.
@@ -163,7 +166,10 @@ impl FlowFile {
                 return Begins::Sql { query, ids };
             }
             Some(Trigger::Command(all)) => {
-                return Begins::Command(all.iter().map(|a| id_in(a, id)).collect());
+                return Begins::Command {
+                    all: all.clone(),
+                    id: id.map(String::from),
+                };
             }
             None => {
                 let passes = flow.passes.as_deref();

@@ -731,9 +731,11 @@ ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Desk).serve_forever(
 "#;
 
 const JOB: &str = r#"
-import json, sys, urllib.request
+import json, sys, time, urllib.request
 if sys.argv[1] == "b2":
     sys.exit("no such booking")
+if sys.argv[1] == "{{run_id}}":
+    time.sleep(20)
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 body = json.dumps({"booking": sys.argv[1]}).encode()
 opener.open(urllib.request.Request(sys.argv[2] + "/jobs/release", body), timeout=10).read()
@@ -839,6 +841,26 @@ services:
     let status = |name: &str| ran.scenario(name)["status"].clone();
     assert_eq!(status("desk.a_job_that_fails"), "inconclusive");
     assert_eq!(status("desk.an_operator"), "not_run");
+
+    // An id is never a template, and what does not end is not a failure of the service.
+    let slow = DESK_FLOW.replace("['b1', 'b2'], {", "['b1', 'b2', '{{run_id}}'], {");
+    let slow = slow.replace("await release('b2')", "await release('{{run_id}}')");
+    std::fs::write(dir.path().join("desk.ts"), slow).unwrap();
+    let ran = run(
+        dir.path(),
+        &["desk.ts", "--name", "*fails", "--until-s", "1"],
+    );
+    ran.says(
+        2,
+        &["$ python3 job.py {{run_id}} http://", "the command failed"],
+    );
+    // One word is a program too, and no shell reads it.
+    let alone = "command('echo$IFS$(touch${IFS}made);true')";
+    let i = DESK_FLOW.find("command('python3'").unwrap();
+    let alone = format!("{}{alone})\n", &DESK_FLOW[..i]);
+    std::fs::write(dir.path().join("desk.ts"), alone).unwrap();
+    run(dir.path(), &["desk.ts", "--name", "*fails"]).says(2, &["the command failed"]);
+    assert!(!dir.path().join("made").exists());
 
     let dir = desk("");
     let ran = run(dir.path(), &["desk.ts", "--name", "*time"]);

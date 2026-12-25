@@ -195,7 +195,7 @@ impl Plan {
                     ..self.request(sent.method, sent.path)
                 })),
                 Begins::Sql { query, ids } => Act::Sql { query, given: ids },
-                Begins::Command(all) => Act::Command(all),
+                Begins::Command { all, id } => Act::Command { all, id },
                 Begins::Passes(seconds) => {
                     return Step::Clock(ClockStep {
                         name,

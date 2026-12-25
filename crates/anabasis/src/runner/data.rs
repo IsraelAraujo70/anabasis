@@ -71,9 +71,16 @@ impl postgres::types::ToSql for AnyText<'_> {
 }
 
 /// One statement that changes something, and how many rows it did.
-pub(super) fn write_sql(dsn: Option<&str>, query: &str, given: &[String]) -> Result<u64> {
+pub(super) fn write_sql(
+    dsn: Option<&str>,
+    query: &str,
+    given: &[String],
+    within: Duration,
+) -> Result<u64> {
     let mut client = connect_postgres(dsn)?;
     let mut tx = client.transaction()?;
+    let limit = format!("SET LOCAL statement_timeout = {}", within.as_millis());
+    tx.batch_execute(&limit)?;
     let given: Vec<_> = given.iter().map(|t| AnyText(t)).collect();
     let given: Vec<_> = (given.iter())
         .map(|t| t as &(dyn postgres::types::ToSql + Sync))

@@ -948,9 +948,11 @@ fn run_step(
     let statuses = http_statuses(step, &received);
     if matches!(step, Step::Http(_) | Step::HttpConcurrent(_)) {
         ctx.calls = statuses.iter().copied().map(Told::Status).collect();
+        ctx.asked = 0;
     }
     if matches!(step, Step::Clock(_)) {
         ctx.calls = vec![Told::Done];
+        ctx.asked = 0;
     }
     let (verdict, detail) = match &outcome {
         StepOutcome::Match(d) => ("match", d.as_str()),

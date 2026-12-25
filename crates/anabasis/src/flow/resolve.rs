@@ -2371,6 +2371,9 @@ impl Resolver {
                 if id_in_quotes(&sql) {
                     return refuse(text.at, OUT_OF_QUOTES);
                 }
+                if crate::spec::count_sql_statements(&sql) != 1 {
+                    return refuse(text.at, "write one statement");
+                }
                 Trigger::Sql(sql)
             }
             (Some("command"), Some(all)) if !all.is_empty() => {

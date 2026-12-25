@@ -1310,6 +1310,11 @@ const each = flow('each', rows, async (row) => { await someone('x'); row.k = 1 }
             "write each argument apart",
         ),
         ("trigger(night, 'node')", "write `trigger("),
+        ("trigger(night, sql('-- nothing'))", "write one statement"),
+        (
+            "trigger(night, sql('SELECT 1; SELECT 2'))",
+            "write one statement",
+        ),
         ("trigger(night)", "write `trigger("),
     ] {
         let why = top(&format!("{flows}{bad}")).unwrap_err();

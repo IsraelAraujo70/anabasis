@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::cause::Cause;
 use crate::flow::look::Told;
 use crate::lifecycle::run_command_with_timeout;
 use crate::redact::{MAX_SHOWN, marked};
-use crate::spec::{Act, DEFAULT_EXEC_TIMEOUT_S, ProviderStep, SendStep, default_exec_inherit_env};
+use crate::spec::{Act, ProviderStep, SendStep, default_exec_inherit_env};
 
 use super::data::write_sql;
-use super::exec::build_isolated_exec_command;
+use super::exec::build_isolated_program;
 use super::http::{
     HttpResponse, PreparedRequest, prepare_failure_outcome, prepare_http_request, send_http,
 };
@@ -55,29 +56,34 @@ enum Ready {
     Command(std::process::Command),
 }
 
+/// More than what it does may take, so that its own limit is what ends it.
+const GRACE: Duration = Duration::from_secs(3);
+
 impl Ready {
-    fn act(self, agent: &ureq::Agent) -> Answer {
+    fn act(self, agent: &ureq::Agent, within: Duration) -> Answer {
         Ok(match self {
             Ready::Request(p) => End::Answered(send_http(agent, &p)?),
-            Ready::Sql { url, query, given } => match write_sql(url.as_deref(), &query, &given) {
-                Ok(rows) => End::Done(json!({ "rows": rows })),
-                Err(e) => End::Failed(format!("the SQL failed: {e:#}")),
-            },
-            Ready::Command(command) => {
-                let limit = Some(Duration::from_secs(DEFAULT_EXEC_TIMEOUT_S));
-                match run_command_with_timeout(command, limit) {
-                    Ok(out) if out.status.success() => {
-                        let text = String::from_utf8_lossy(&out.stdout);
-                        End::Done(json!({ "stdout": marked(text.trim(), MAX_SHOWN) }))
+            Ready::Sql { url, query, given } => {
+                match write_sql(url.as_deref(), &query, &given, within) {
+                    Ok(rows) => End::Done(json!({ "rows": rows })),
+                    Err(e) if Cause::of_error(&e) == Cause::Spec => {
+                        End::Failed(format!("the SQL failed: {e:#}"))
                     }
-                    Ok(out) => {
-                        let text = String::from_utf8_lossy(&out.stderr);
-                        let text = marked(text.trim(), MAX_SHOWN);
-                        End::Failed(format!("the command ended with {}: {text}", out.status))
-                    }
-                    Err(e) => End::Failed(format!("the command failed: {e:#}")),
+                    Err(e) => return Err(format!("the SQL failed: {e:#}")),
                 }
             }
+            Ready::Command(command) => match run_command_with_timeout(command, Some(within)) {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    End::Done(json!({ "stdout": marked(text.trim(), MAX_SHOWN) }))
+                }
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stderr);
+                    let text = marked(text.trim(), MAX_SHOWN);
+                    End::Failed(format!("the command ended with {}: {text}", out.status))
+                }
+                Err(e) => End::Failed(format!("the command failed: {e:#}")),
+            },
         })
     }
 }
@@ -132,11 +138,15 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
                 });
                 continue;
             }
-            Act::Command(all) => {
+            Act::Command { all, id } => {
                 let templates = &ctx.target.runtime_templates;
-                let all = all
-                    .iter()
-                    .map(|a| interpolate_runtime(a, &ctx.vars, templates));
+                let all = all.iter().map(|a| {
+                    // What is in an id is not a template.
+                    let parts = a.split("{id}");
+                    let parts = parts.map(|p| interpolate_runtime(p, &ctx.vars, templates));
+                    let parts = parts.collect::<anyhow::Result<Vec<_>>>()?;
+                    Ok(parts.join(id.as_deref().unwrap_or("{id}")))
+                });
                 let all: Vec<String> = match all.collect::<anyhow::Result<_>>() {
                     Ok(all) => all,
                     Err(e) => {
@@ -145,7 +155,7 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
                     }
                 };
                 shown.push(json!({ "command": all }));
-                prepared.push(Ready::Command(build_isolated_exec_command(
+                prepared.push(Ready::Command(build_isolated_program(
                     &all[0],
                     &all[1..],
                     &ctx.target.root_dir,
@@ -183,9 +193,10 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         for (request, p) in prepared.into_iter().enumerate() {
             let (agent, barrier) = (ctx.agent.clone(), barrier.clone());
             let (tell, response) = channel();
+            let within = s.within;
             std::thread::spawn(move || {
                 barrier.wait();
-                let _ = tell.send(p.act(&agent));
+                let _ = tell.send(p.act(&agent, within));
             });
             waiting.push(Pending {
                 step: ctx.step,
@@ -236,13 +247,27 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         } else if held > 0 && last_news.elapsed() >= BLOCKED {
             break waiting.len();
         }
-        if started.elapsed() >= s.within {
-            let lost = came.values().find_map(|a| a.as_ref().err());
+        let only_requests = s.requests().count() == s.acts.len();
+        let limit = match only_requests {
+            true => s.within,
+            false => s.within + GRACE,
+        };
+        if started.elapsed() >= limit {
+            let lost = came.values().find_map(|a| match a {
+                Err(why) | Ok(End::Failed(why)) => Some(why.clone()),
+                Ok(_) => None,
+            });
+            // What did not end is not the service, or not only.
+            let of_ours = (waiting.iter()).any(|p| !matches!(s.acts[p.request], Act::Request(_)));
+            let lost = lost.or(of_ours.then(|| {
+                let s = s.within.as_secs();
+                format!("a `sql` or a `command` did not end in {s} s")
+            }));
             let received = (0..s.acts.len())
                 .map(|k| came.get(&k).map_or(json!({ "waits": true }), response_of))
                 .collect();
             if let Some(why) = lost {
-                return (StepOutcome::Error(why.clone()), sent, received, none);
+                return (StepOutcome::Error(why), sent, received, none);
             }
             let why = format!(
                 "in {} s the service neither answered nor asked a provider that stands in the test",

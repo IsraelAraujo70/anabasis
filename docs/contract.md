@@ -2161,7 +2161,8 @@ trigger(release, command('node', 'scripts/release.mjs', '{id}'))                
   when it is committed.
 - `command` is a program and its arguments, each one apart and without a shell, in the folder of the
   service, with the isolation of the `exec` step ([4.6](#46-step-types-type)) and its templates
-  (`{{services.api.url}}`). The step ends when it exits. What it causes later is waited for with `until`.
+  (`{{services.api.url}}`), which are not looked for in an id. The step ends when it exits, and it has
+  `--until-s` seconds, as a statement has. What it causes later is waited for with `until`.
 - `clock('10 minutes')` (seconds, minutes, hours or days) needs no trigger when `anabasis.yaml` has a
   `clock`: that clock goes on by this much. It cannot be in a `together`.
 - A statement or a command that fails is exit `2`: it says nothing of the service.

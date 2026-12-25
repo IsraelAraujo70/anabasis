@@ -188,7 +188,7 @@ pub enum Told {
 #[derive(Debug)]
 pub struct Unreadable(pub String);
 
-pub(super) fn id_in(text: &str, id: Option<&str>) -> String {
+fn id_in(text: &str, id: Option<&str>) -> String {
     id.map_or_else(|| text.to_string(), |id| text.replace("{id}", id))
 }
 

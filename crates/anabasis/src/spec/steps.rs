@@ -80,8 +80,11 @@ pub enum Act {
         query: String,
         given: Vec<String>,
     },
-    /// A program and its arguments, without a shell.
-    Command(Vec<String>),
+    /// A program and its arguments, without a shell, where `{id}` is the row.
+    Command {
+        all: Vec<String>,
+        id: Option<String>,
+    },
 }
 
 impl SendStep {
