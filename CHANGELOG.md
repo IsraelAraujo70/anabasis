@@ -6,7 +6,17 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
-## Unreleased
+## 3.1.0 - 2026-12-24
+
+Nothing in the command line, the spec format or the reports changes for what you already run: every
+addition below is off until you ask for it. Three things are new. `explore` can fail a night run
+that never saw the actions you require, and spend a time budget. A suite can keep its services
+between specs and empty the message broker in its own hook, and `explore` and `interleave` use
+that too. And `suite.json` lists the actions no spec covers, the ones whose errors cost more first.
+
+If you use anabasis as a Rust library (the crate), two things break: `group_by_environment` is gone and
+`execute_queue_ordered` takes the environment of each spec instead of an order (details under
+*Reusing the environment*). The command line does not change.
 
 **Added**
 
