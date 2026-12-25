@@ -16,6 +16,10 @@ clap = { version = "4.6", features = ["derive", "env"] }
 # checks it).
 everystate = { package = "anabasis-everystate", path = "crates/everystate", version = "=3.2.0" }
 hmac = "0.12"
+oxc_allocator = "0.161"
+oxc_ast = "0.161"
+oxc_parser = "0.161"
+oxc_span = "0.161"
 postgres = "0.19"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }

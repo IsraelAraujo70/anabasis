@@ -98,7 +98,7 @@ pub struct RunResult {
 }
 
 impl RunResult {
-    fn of(actual: Actual) -> RunResult {
+    pub(super) fn of(actual: Actual) -> RunResult {
         RunResult {
             actual,
             distinct: 0,
@@ -121,11 +121,15 @@ pub struct Limits {
     pub workers: usize,
 }
 
+type Files = Vec<(String, String)>;
+
 /// The checker's host: the real file system, output kept in memory, and the
 /// limits asked for through `cancelled` (the checker polls it while it runs, and
 /// passes the answer on to its workers).
 struct CheckHost {
     inner: NativeHost,
+    /// Files that are not read from the disk, by path.
+    files: Files,
     out: Rc<RefCell<String>>,
     deadline: Option<Instant>,
     max_states: Option<u64>,
@@ -134,7 +138,10 @@ struct CheckHost {
 
 impl Host for CheckHost {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.inner.read_file(path)
+        match self.files.iter().find(|(p, _)| p == path) {
+            Some((_, text)) => Ok(text.clone().into_bytes()),
+            None => self.inner.read_file(path),
+        }
     }
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
         self.inner.write_file(path, data)
@@ -143,7 +150,7 @@ impl Host for CheckHost {
         self.inner.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
-        self.inner.exists(path)
+        self.files.iter().any(|(p, _)| p == path) || self.inner.exists(path)
     }
     fn env(&self) -> Vec<(String, String)> {
         self.inner.env()
@@ -200,12 +207,22 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
             )));
         }
     }
+    run(spec, cfg, Vec::new(), limits)
+}
+
+/// Checks a model given as text. The paths are only its names.
+pub fn run_text(spec: (&Path, &str), cfg: (&Path, &str), limits: Limits) -> RunResult {
+    let file = |(path, text): (&Path, &str)| (path.to_string_lossy().into_owned(), text.into());
+    run(spec.0, cfg.0, vec![file(spec), file(cfg)], limits)
+}
+
+fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
     let spec = spec.to_string_lossy().into_owned();
     let cfg = cfg.to_string_lossy().into_owned();
     let handle = std::thread::Builder::new()
         .name("anabasis-check".into())
         .stack_size(CHECK_THREAD_STACK_BYTES)
-        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, limits)));
+        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, files, limits)));
     let handle = match handle {
         Ok(h) => h,
         Err(e) => {
@@ -227,13 +244,14 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
     }
 }
 
-fn run_in_arena(spec: &str, cfg: &str, limits: Limits) -> RunResult {
+fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResult {
     // Without a limit, runaway recursion in a spec overflows the thread and aborts the whole process.
     everystate::eval::set_stack_limit(CHECK_THREAD_STACK_BYTES - STACK_HEADROOM_BYTES);
     let out = Rc::new(RefCell::new(String::new()));
     let tripped = Rc::new(Cell::new(None));
     let host: HostRef = Rc::new(CheckHost {
         inner: NativeHost,
+        files,
         out: out.clone(),
         deadline: limits.timeout.and_then(|t| Instant::now().checked_add(t)),
         max_states: limits.max_states,

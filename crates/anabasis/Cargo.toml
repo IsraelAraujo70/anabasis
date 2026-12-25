@@ -18,6 +18,11 @@ anyhow.workspace = true
 clap.workspace = true
 everystate.workspace = true
 hmac.workspace = true
+# Reads the flow files (`flow/syntax.rs`): only the syntax, nothing is run.
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
 postgres.workspace = true
 regex.workspace = true
 serde.workspace = true

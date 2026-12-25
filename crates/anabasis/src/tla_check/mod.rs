@@ -7,6 +7,9 @@
 //! violated that passes, or is violated by something else, has lost the
 //! ability to catch its bug, and fails like any other mismatch.
 //!
+//! A flow file (`anabasis check flows/pay.ts`, experimental, see `crate::flow`)
+//! is a design that must hold, and one check for each rule that a mutant breaks.
+//!
 //! Exit codes follow the other commands: `0` everything as expected, `1` a
 //! result differs from the expectation, `2` a time or state limit stopped a
 //! check (never read as a pass), `3` invalid input (manifest, spec, config).
@@ -20,17 +23,31 @@ mod workers;
 mod tests;
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
+use crate::flow;
+
 pub use self::manifest::{Check, Defaults, Entry, Expect, Manifest, Selection, Shard, select};
 pub use self::report::{
     ActualView, CheckItem, CheckOutput, ItemStatus, serialize_redacted_json, write_outputs,
 };
-pub use self::runner::{Actual, BudgetKind, Limits, RunResult, TraceStep, run_model};
+pub(crate) use self::report::write_atomic;
+pub use self::runner::{Actual, BudgetKind, Limits, RunResult, TraceStep, run_model, run_text};
+
+/// Where the model of a check comes from.
+#[derive(Debug, Clone)]
+pub enum Model {
+    /// The files of the check.
+    Files,
+    /// This check of a flow file.
+    Flow(Arc<flow::FlowFile>, usize),
+    /// A flow file that cannot be read, and why.
+    Unreadable(String),
+}
 
 /// Options of one `anabasis check` run.
 #[derive(Debug, Clone, Default)]
@@ -71,10 +88,15 @@ pub fn run_manifest(manifest: &Path, options: &CheckOptions) -> Result<CheckOutp
     execute(selected, "manifest", Some(label), options)
 }
 
-/// Checks one model, which must hold. `cfg` defaults to `<spec>.cfg`.
+/// Checks one model, which must hold, or every check of a flow file. `cfg`
+/// defaults to `<spec>.cfg`.
 pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Result<CheckOutput> {
-    if spec.extension().and_then(|e| e.to_str()) != Some("tla") {
-        bail!("'{}' is not a .tla file", spec.display());
+    let is_flow = flow::is_flow(spec);
+    if !is_flow && spec.extension().and_then(|e| e.to_str()) != Some("tla") {
+        bail!("'{}' is not a .tla file nor a flow file (.ts)", spec.display());
+    }
+    if is_flow && (cfg.is_some() || options.deadlock) {
+        bail!("--cfg and --deadlock are for a .tla model, not for a flow file");
     }
     let name = spec
         .file_stem()
@@ -96,8 +118,13 @@ pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Re
         max_states: None,
         deadlock: false,
         workers: None,
+        model: Model::Files,
     };
-    execute(vec![check], "single", None, options)
+    let checks = match is_flow {
+        true => check.of_flow(),
+        false => vec![check],
+    };
+    execute(checks, "single", None, options)
 }
 
 fn execute(
@@ -128,7 +155,7 @@ fn execute(
             .budget_min
             .map(|m| Duration::from_secs(m.saturating_mul(60))))
         .and_then(|d| started.checked_add(d));
-    let full_trace = mode == "single";
+    let full_trace = mode == "single" && checks.iter().all(|c| matches!(c.model, Model::Files));
     let slots: Vec<Mutex<Option<CheckItem>>> = checks.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let jobs = options.jobs.min(checks.len()).max(1);
@@ -171,7 +198,7 @@ fn execute(
 }
 
 fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: bool) -> CheckItem {
-    let limits = Limits {
+    let mut limits = Limits {
         timeout: tighter(check.timeout.map(|t| t.as_secs()), options.timeout_s)
             .map(Duration::from_secs),
         max_states: tighter(check.max_states, options.max_states),
@@ -179,6 +206,16 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         workers,
     };
     let started = Instant::now();
-    let result = run_model(&check.spec, &check.cfg, limits);
+    let result = match &check.model {
+        Model::Files => run_model(&check.spec, &check.cfg, limits),
+        Model::Unreadable(why) => RunResult::of(Actual::Invalid(why.clone())),
+        Model::Flow(file, c) => {
+            limits.timeout = limits.timeout.or(Some(Duration::from_secs(flow::TIMEOUT_S)));
+            limits.max_states = limits.max_states.or(Some(flow::MAX_STATES));
+            // A flow that ends is not a deadlock.
+            limits.check_deadlock = false;
+            run_text((&check.spec, file.tla()), (&check.cfg, file.cfg(*c)), limits)
+        }
+    };
     report::item_of(check, result, workers, started.elapsed(), full_trace)
 }
