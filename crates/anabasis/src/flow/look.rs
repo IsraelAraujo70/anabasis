@@ -346,7 +346,7 @@ impl Look {
             for (row, id) in self.rows(e) {
                 let mut missing: Vec<(Cell, String)> = Vec::new();
                 let mut found = BTreeSet::new();
-                for f in 0..entity.fields.len() {
+                for (f, field) in entity.fields.iter().enumerate() {
                     let cell = (e, row, f);
                     let Some((i, reading, place)) = self.place(e, f) else {
                         let why = "the file does not say where it is: `readFrom`".to_string();
@@ -400,7 +400,7 @@ impl Look {
                     };
                     match value.filter(|v| !v.is_null()) {
                         Some(raw) => {
-                            let value = read(raw, &entity.fields[f].ty).map_err(|why| {
+                            let value = read(raw, &field.ty).map_err(|why| {
                                 let why = match self.is_secret(cell) {
                                     true => "is not what the file has there".to_string(),
                                     false => why,
