@@ -522,34 +522,32 @@ const pay = flow('pay', async () => {
 never('charged twice', () => money.charges > 1)
 ";
 
-/// A scenario passes only when the design can get to the end that it declares.
+/// The report of a shop with this scenario, which begins in line 19.
+fn scenario(shop: &str, body: &str) -> (i32, Value) {
+    let text = format!("{shop}scenario('s', async () => {{\n{body}\n}})\n");
+    let dir = project(&[("shop.ts", &text)]);
+    let out = check(dir.path(), &["shop.ts"]);
+    (code(&out), json(&out))
+}
+
 #[test]
 fn a_scenario_has_to_get_to_its_end() {
-    let run = |body: &str| {
-        let text = format!("{SHOP}scenario('s', async () => {{\n{body}\n}})\n");
-        let dir = project(&[("shop.ts", &text)]);
-        let out = check(dir.path(), &["shop.ts"]);
-        let report = json(&out);
-        (code(&out), report)
-    };
     for body in [
         "await pay(); await charge.answers('paid'); await until(() => order.status === 'PAID')",
         "await pay(); await charge.called(); expect(order.status).toBe('PAYING')",
         // The second is refused, and that is a step too.
         "await together(pay(), pay()); await charge.answers('paid'); expect(money.charges).toBe(1)",
         "await pay(); await pay(); await charge.answers('unknown'); expect(money.charges).toBe(0)",
+        // A call ends with its run.
+        "await pay(); expect(order.status).toBeOneOf(['PAID', 'REVIEW'])",
     ] {
-        let (code, report) = run(body);
+        let (code, report) = scenario(SHOP, body);
         assert_eq!(code, 0, "{body}\n{report}");
         assert_eq!(report["checks"][1]["flow"]["scenario"]["text"], "s");
         assert!(report["checks"][0]["flow"]["warnings"].is_null(), "{body}");
     }
     // The line is that of the step it never gets past.
     for (line, body) in [
-        (
-            22,
-            "await pay()\nawait charge.answers('unknown')\nexpect(money.charges).toBe(1)",
-        ),
         (
             21,
             "await pay()\nawait until(() => money.charges > 1)\nexpect(order.status).toBe('PAID')",
@@ -566,17 +564,17 @@ fn a_scenario_has_to_get_to_its_end() {
         // The provider only says what the scenario makes it say.
         (
             21,
-            "await pay()\nexpect(order.status).toBe('PAID')\nawait charge.answers('paid')",
+            "await pay()\nawait until(() => order.status === 'PAID')\nawait charge.answers('paid')",
         ),
     ] {
-        let (code, report) = run(body);
+        let (code, report) = scenario(SHOP, body);
         assert_eq!(code, 1, "{body}\n{report}");
         assert_eq!(
             report["checks"][1]["flow"]["stops_at"]["line"], line,
             "{body}"
         );
     }
-    let (code, report) = run("await pay(); await charge.answers('paid')");
+    let (code, report) = scenario(SHOP, "await pay(); await charge.answers('paid')");
     assert_eq!(code, 0);
     let warning = &report["checks"][0]["flow"]["warnings"][0];
     assert_eq!(warning["line"], 19);
@@ -586,6 +584,82 @@ fn a_scenario_has_to_get_to_its_end() {
             .unwrap()
             .contains("does not say how it ends")
     );
+}
+
+/// `expect` is about every order that gets to its line, and one that finds
+/// something else is told, with what it finds.
+#[test]
+fn an_expect_holds_in_every_order_that_gets_there() {
+    // It looks before it saves, so two clicks may both pay.
+    let race = SHOP.replace(
+        "  if (order.status !== 'NEW') return refused()\n",
+        "  const status = order.status; await commit(); if (status !== 'NEW') return\n",
+    );
+    assert_ne!(race, SHOP);
+    let twice = "await together(pay(), pay())\nawait until(() => order.status !== 'NEW')\nexpect(money.charges)";
+    let (code, report) = scenario(&race, &format!("{twice}.toBe(1)"));
+    assert_eq!(code, 1);
+    let item = &report["checks"][1];
+    let story = &item["flow"]["story"];
+    assert_eq!(story["expect"]["text"], "expect(money.charges).toBe(1)");
+    assert_ne!(story["expect"]["found"], "1");
+    assert_eq!(story["line"], 22);
+    assert!(story["steps"].as_array().unwrap().len() >= 2, "{story}");
+    assert!(item["flow"]["stops_at"].is_null());
+    // Some order gets there with 1, and that is not enough. Every result is.
+    let (_, report) = scenario(&race, &format!("{twice}.toBeOneOf([0, 1, 2])"));
+    assert_eq!(report["checks"][1]["status"], "ok", "{report}");
+
+    for (found, line, body) in [
+        (
+            "0",
+            22,
+            "await pay()\nawait charge.answers('unknown')\nexpect(money.charges).toBe(1)",
+        ),
+        // The bank may answer anything when the scenario does not say.
+        (
+            "'REVIEW'",
+            21,
+            "await pay()\nexpect(order.status).toBe('PAID')",
+        ),
+        // What comes after an `until` sees only the orders that it let through.
+        (
+            "1",
+            22,
+            "await pay()\nawait until(() => order.status === 'PAID')\nexpect(money.charges).toBe(0)",
+        ),
+        (
+            "'NEW'",
+            20,
+            "expect(order.status).toBe('PAID')\nawait pay()",
+        ),
+    ] {
+        let (code, report) = scenario(SHOP, body);
+        assert_eq!(code, 1, "{body}");
+        let story = &report["checks"][1]["flow"]["story"];
+        assert_eq!(story["expect"]["found"], found, "{body}\n{report}");
+        assert_eq!(story["line"], line, "{body}");
+    }
+}
+
+/// Time passes only while the scenario waits, and what may go wrong does not.
+#[test]
+fn a_scenario_does_not_meet_what_its_test_cannot_cause() {
+    let late = SHOP
+        .replace("import { ", "import { clock, crashes, maybe, ")
+        .replace("'REVIEW'] })", "'REVIEW'], late: false })")
+        .replace(
+            "  order.status = 'PAYING'\n",
+            "  if (maybe('the database fails')) return\n  order.status = 'PAYING'\n",
+        )
+        + "flow('late', async () => { await clock('1 day'); order.late = true })\ncrashes(1)\n";
+    let run = |body: &str| scenario(&late, body);
+    let paid = "await pay(); await charge.answers('paid'); expect(order.status).toBe('PAID')";
+    assert_eq!(run(&format!("{paid}; expect(order.late).toBe(false)")).0, 0);
+    assert_eq!(run(&format!("{paid}; await until(() => order.late)")).0, 0);
+    // The design has them: its own rules see the day pass and the database fail.
+    let (_, report) = run(paid);
+    assert!(report["checks"][0]["distinct_states"].as_u64().unwrap() > 10);
 }
 
 /// `providers/bank.ts` is data. `check` serves nothing, and says whether it fits.

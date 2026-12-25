@@ -41,6 +41,10 @@ jobs:
         run: |
           ./target/debug/anabasis check examples/python-wallet/anabasis/flows/wallet.ts > /dev/null
           scripts/tlc-diff.sh --manifest examples/python-wallet/anabasis/.dist/wallet/checks.yaml
+          # One that waits, with scenarios with and without an `expect`.
+          cp crates/anabasis/tests/fixtures/flow/scenarios/shop.ts "$RUNNER_TEMP/"
+          ./target/debug/anabasis check "$RUNNER_TEMP/shop.ts" > /dev/null
+          scripts/tlc-diff.sh --manifest "$RUNNER_TEMP/.dist/shop/checks.yaml"
       - name: anabasis and TLC give the same answers, and the comparison sees a difference
         run: |
           corpus=crates/anabasis/tests/fixtures/tlc/checks.yaml

@@ -63,7 +63,7 @@ export function provider<const A extends string>(...answers: [A, ...A[]]): Promi
 export function provider<A>(name: string, does: () => A): Provider<A>
 /** One of these, any of them. */
 export function oneOf<const A extends string>(...values: [A, ...A[]]): A
-/** It may happen or not. */
+/** Something that may go wrong: it happens or not. In a `scenario` it does not. */
 export function maybe(what: string): boolean
 /** The process dies while a flow waits, at most this many times in all. */
 export function crashes(times: number, options?: { duringProvider?: boolean }): void
@@ -93,8 +93,11 @@ export function scenario(name: string, body: () => Promise<void>): void
 export function regression(name: string, body: () => Promise<void>): void
 /** Flows that begin at the same time, in any order. */
 export function together(...calls: Promise<void>[]): Promise<void>
-/** In a `scenario`: `expect(order.status).toBe('PAID')`. To wait for it, `await until(() => ...)`. */
-export function expect<const T>(value: T): { toBe(other: NoInfer<T>): void }
+/**
+ * In a `scenario`: at this line the value is this, in every order of events that gets here.
+ * To wait for it, `await until(() => ...)`.
+ */
+export function expect<const T>(value: T): { toBe(other: NoInfer<T>): void; toBeOneOf(others: readonly NoInfer<T>[]): void }
 
 // Where it is in the service. `check` only looks at the names.
 /** The service that answers, and the others that have to be up. */

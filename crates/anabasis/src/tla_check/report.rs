@@ -119,6 +119,8 @@ pub struct Extra {
     pub idle_guards: Vec<usize>,
     /// The step, from 0, that a scenario never gets past.
     pub stuck: Option<usize>,
+    /// The `expect`s of a scenario, in every order.
+    pub expects: Option<RunResult>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -242,7 +244,13 @@ fn flow_view(
     let sentence = |(text, line)| Sentence { text, line };
     let growth = extra.growth;
     // A mutant proves something only if its data alone break nothing.
-    let alone = extra.control.as_ref().filter(|_| *status == ItemStatus::Ok);
+    let expects = extra.expects.as_ref();
+    let found = expects.and_then(|e| match &e.actual {
+        Actual::Violates { name, .. } => Some((e, name)),
+        _ => None,
+    });
+    let alone = extra.control.as_ref().or(expects);
+    let alone = alone.filter(|_| *status == ItemStatus::Ok);
     let alone = alone.filter(|control| control.actual != Actual::Pass);
     if let Some(control) = alone {
         *status = match &control.actual {
@@ -252,19 +260,38 @@ fn flow_view(
         };
     }
     let told = alone.unwrap_or(result);
+    if found.is_some() {
+        *status = ItemStatus::Unexpected;
+    }
     let story = match &told.actual {
+        _ if about.scenario.is_some() => {
+            found.and_then(|(e, name)| file.expected_story(*c, &e.trace, name))
+        }
         Actual::Violates { name, .. } if *status != ItemStatus::Ok => file.story(&told.trace, name),
         _ => None,
     };
     let stops_at = extra.stuck.and_then(|step| file.scene(*c, step));
     let message = match (&result.actual, &about.breaks) {
+        _ if found.is_some() => match story.as_ref().and_then(|s| s.expect.as_ref()) {
+            Some(e) => format!("{} finds {} in some order of events", e.text, e.found),
+            None => "an `expect` finds something else in some order of events".into(),
+        },
         (Actual::Violates { .. }, _) if about.scenario.is_some() => {
-            "the design follows it to its end".into()
+            match alone.map(|e| &e.actual) {
+                None if expects.is_some() => {
+                    "the design gets to its end, and every `expect` holds in every order".into()
+                }
+                None => "the design gets to its end".into(),
+                Some(Actual::Error(e) | Actual::Invalid(e)) => {
+                    format!("the checker failed on its `expect`s: {e}")
+                }
+                Some(_) => "it can end, but the search of its `expect`s did not".into(),
+            }
         }
         (Actual::Pass, _) if about.scenario.is_some() => match &stops_at {
             Some((text, line)) => format!(
                 "the design never gets past line {line} of this scenario: `{text}`. A flow that it \
-                 does not call does not begin, except those of `clock`"
+                 does not call does not begin, except those of `clock` during an `until`"
             ),
             None => "the design never gets to the end of this scenario".into(),
         },
@@ -291,7 +318,10 @@ fn flow_view(
             format!("breaks '{b}', as it must")
         }
         (Actual::Violates { name, .. }, _) => match &story {
-            Some(s) => format!("never('{}') happens", s.never),
+            Some(s) => format!(
+                "never('{}') happens",
+                s.never.as_deref().unwrap_or_default()
+            ),
             None => format!("violates {name}"),
         },
         (Actual::Budget(kind), _) => format!(
@@ -341,7 +371,7 @@ pub fn item_of(
 ) -> CheckItem {
     let (mut status, mut message) = judge(&check.expect, &result.actual, result.distinct);
     let mut flow = None;
-    let shown = extra.control.clone();
+    let shown = extra.control.clone().or(extra.expects.clone());
     if let Some((view, said)) = flow_view(check, &result, extra, &mut status) {
         (flow, message) = (Some(view), said);
     }
@@ -474,7 +504,7 @@ fn expected(item: &CheckItem) -> String {
         }) => format!("the mutant '{}' breaks '{}'", md_cell(&m.text), md_cell(b)),
         Some(FlowView {
             scenario: Some(s), ..
-        }) => format!("the scenario '{}' can happen", md_cell(&s.text)),
+        }) => format!("the scenario '{}' goes as it says", md_cell(&s.text)),
         Some(_) => "no `never` happens".into(),
     }
 }

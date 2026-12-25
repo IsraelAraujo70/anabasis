@@ -76,6 +76,8 @@ pub enum Term {
     Kept(LocalId),
     Quiet,
     Running(FunctionId),
+    /// Whether what may go wrong does. In a scenario nothing does.
+    Faults,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +104,9 @@ pub enum Tree<P = Stop> {
     If(Id, Box<Tree<P>>, Box<Tree<P>>),
     /// Any of them. The words are what each one stands for in the file.
     Or(Vec<(Option<String>, Tree<P>)>),
+    /// A `maybe`: the first when it does not happen, and either when things may
+    /// go wrong, which the term says.
+    May(Id, Box<Tree<P>>, Box<Tree<P>>),
     /// What follows this answer of a provider.
     Answered(String, Box<Tree<P>>),
 }
@@ -170,6 +175,7 @@ impl Tree {
             Tree::Leaf(..) => false,
             Tree::If(_, yes, no) => yes.is_off() && no.is_off(),
             Tree::Or(all) => all.iter().all(|(_, t)| t.is_off()),
+            Tree::May(_, no, yes) => no.is_off() && yes.is_off(),
             Tree::Answered(_, t) => t.is_off(),
         }
     }
@@ -189,7 +195,7 @@ impl Tree {
     pub fn answers(&self, out: &mut BTreeSet<String>) {
         match self {
             Tree::Off | Tree::Refused(_) | Tree::Leaf(..) => {}
-            Tree::If(_, yes, no) => {
+            Tree::If(_, yes, no) | Tree::May(_, no, yes) => {
                 yes.answers(out);
                 no.answers(out);
             }
@@ -209,6 +215,12 @@ impl Tree {
             Tree::Refused(at) => out.push((Some(*at), path.clone())),
             Tree::Or(all) => all.iter().for_each(|(_, t)| t.no_steps(path, out)),
             Tree::Answered(_, t) => t.no_steps(path, out),
+            Tree::May(faults, no, yes) => {
+                no.no_steps(path, out);
+                path.push((*faults, true));
+                yes.no_steps(path, out);
+                path.pop();
+            }
             Tree::If(cond, yes, no) => {
                 for (tree, holds) in [(yes, true), (no, false)] {
                     path.push((*cond, holds));
@@ -378,6 +390,11 @@ impl<'a> Walker<'a> {
                 let no = self.arrive(*no, drafts);
                 Tree::If(cond, Box::new(yes), Box::new(no))
             }
+            Tree::May(faults, no, yes) => {
+                let no = self.arrive(*no, drafts);
+                let yes = self.arrive(*yes, drafts);
+                Tree::May(faults, Box::new(no), Box::new(yes))
+            }
             Tree::Answered(answer, t) => Tree::Answered(answer, Box::new(self.arrive(*t, drafts))),
             Tree::Or(all) => Tree::Or(
                 all.into_iter()
@@ -536,6 +553,10 @@ impl<'a> Walker<'a> {
             Tree::Or(all) => all
                 .iter()
                 .for_each(|(_, t)| self.reads(t, pauses, kept, out)),
+            Tree::May(_, no, yes) => {
+                self.reads(no, pauses, kept, out);
+                self.reads(yes, pauses, kept, out);
+            }
             Tree::Answered(_, t) => self.reads(t, pauses, kept, out),
         }
     }
@@ -740,7 +761,8 @@ impl<'a> Walker<'a> {
         match cond {
             Value::Maybe => {
                 let (no, yes) = (then(env.clone(), false)?, then(env, true)?);
-                Ok(Tree::Or(vec![(None, no), (None, yes)]))
+                let faults = self.term(Term::Faults);
+                Ok(Tree::May(faults, Box::new(no), Box::new(yes)))
             }
             Value::Not(a) => self.decide(a, env, Rc::new(move |e, is| then(e, !is))),
             Value::Binary(op, a, b) => {
@@ -1033,6 +1055,7 @@ impl Term {
             | Term::Data(_)
             | Term::Kept(_)
             | Term::Quiet
+            | Term::Faults
             | Term::Running(_) => {}
             Term::Read(_, writes, row) => {
                 out.extend(row);

@@ -1972,18 +1972,30 @@ wait a flow reads the fields again, and its locals are what they were. `refused(
 goes before the first wait. `w.n += await f()` is refused, because it would write over
 a change made meanwhile. A function that calls another which waits is `async`.
 
-**Scenarios.** The steps are `await pay('t1')`, which begins a flow of the file;
-`await together(pay('t1'), pay('t1'))`, which begins several in any order; `await
-bank.called()` and `await bank.answers('paid')`, for a named provider; `await until(()
-=> ...)`; and `expect(order.status).toBe('PAID')`. Each scenario is a check of its own:
-the design has to be able to get past every step, in order. If it cannot, the check
-fails (exit `1`) and names the first step that it never gets past. Only the flows that
-it calls begin, and those of `clock`, because time passes by itself; a provider that it
-speaks for answers only what it says; a `maybe` may go either way; nobody dies. A call
-that is refused is a step too. An `expect` is true when some order of events makes it
-true: what must hold in every order is a `never`. A `scenario` that does not end with
-`until` or `expect` passes whatever happens, and gets a warning. A `regression` may end
-anywhere, since the rules are what it is for.
+**Scenarios.** A scenario is one path, step by step, and a check of its own.
+
+| Step | Meaning |
+|---|---|
+| `await pay('t1')` | Begins a flow of the file. It ends when the run does, or when the run waits for a provider that this scenario speaks for. A call that is refused ends at once |
+| `await together(pay('t1'), pay('t1'))` | Begins several, in any order, and ends when all have |
+| `await bank.called()`, `await bank.answers('paid')` | A named provider was asked; it answers this. A provider with one of these in the scenario says nothing else |
+| `await until(() => ...)` | Waits for it to happen. It passes when some order of events gets there, and what comes after sees only the orders that did |
+| `expect(x).toBe(y)`, `expect(x).toBeOneOf([y, z])` | At this line it is so, in **every** order of events that gets here. Two results that are both right are written with `toBeOneOf` |
+
+It fails (exit `1`) when an `expect` finds something else in some order, told step by
+step with the value that it found, or when no order gets past a step, with the line of
+the first one.
+
+Only the flows that it calls begin. Time passes only during an `until`: that is when
+the flows of `clock` may begin. What only a fault causes does not happen: a `maybe` is
+false and nobody dies, since a test cannot make them happen. The rules of the design see
+all of that. A `scenario` that does not end with `until` or `expect` says little, and
+gets a warning. A `regression` may end anywhere, since the rules are what it is for.
+
+Against the service these words will mean the same: `until` asks again until a deadline,
+and `expect` looks once, at that moment. A call ends with its response, or once the
+stand-in of a provider holds it, and `answers` ends when the run that asked has got to
+its next wait or to its end.
 
 **Providers.** `answers(charge, 'bank')` names what stands for the provider in a test:
 `providers/bank.ts`, beside `flows`, or a program of your own with a mode for each
@@ -2027,8 +2039,9 @@ and its lines, when a second small search finds a number that takes 20 steps or
 more to get where it is.
 
 **Report.** An item of `check.json` has `flow`: `file`, `mutant` (`text`, `line`),
-`breaks`, `scenario` (`text`, `line`), `stops_at` for one that does not end, `story` for an unexpected violation (`never`, `line` and `steps`, each
-with `flow`, `row`, `run`, `line`, `text`, `answer`, `died` and `changes`: `what`, `from`, `to`, `lines`),
+`breaks`, `scenario` (`text`, `line`), `stops_at` for one that does not end, `story` for an unexpected violation (`never`, or `expect` with its `text` and what it
+`found`; `line`; and `steps`, each with `flow`, `row`, `run`, `line`, `text`, `answer`, `died`,
+`nothing` and `changes`: `what`, `from`, `to`, `lines`),
 `growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
 sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.

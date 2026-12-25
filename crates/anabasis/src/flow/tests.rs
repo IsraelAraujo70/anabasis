@@ -988,6 +988,7 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
         "await bank.called()",
         "expect(w.n).toBe(1)",
         "expect(rows.some((r) => r.k > 0)).toBe(true)",
+        "expect(w.s).toBeOneOf(['A', 'B'])",
         "await until(() => w.s === 'B')",
     ] {
         scene(body).unwrap_or_else(|e| panic!("{body}\n{e}"));
@@ -1007,6 +1008,9 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
         ("expect(w.n).toEqual(1)", "write `expect("),
         ("expect(w.n).toBe('1')", "never equal"),
         ("expect(w.s).toBe('Z')", "never equal"),
+        ("expect(w.s).toBeOneOf(['A', 'Z'])", "never equal"),
+        ("expect(w.s).toBeOneOf([])", "write `expect("),
+        ("expect(w.s).toBeOneOf('A')", "write `expect("),
         ("expect(1).toBe(1)", "reads nothing that changes"),
         ("await until(() => true)", "reads nothing that changes"),
         ("until(() => w.on)", "a step is"),

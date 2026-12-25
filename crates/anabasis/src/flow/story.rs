@@ -5,18 +5,29 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use super::FlowFile;
-use super::tla::Is;
+use super::tla::{FOUND, Is, Told};
 use crate::redact;
 use crate::tla_check::TraceStep;
 
-/// How a `never` happens.
+/// How a `never` happens, or how an `expect` finds something else.
 #[derive(Debug, Clone, Serialize)]
 pub struct Story {
     pub file: String,
-    /// The sentence of the `never`, and its line.
-    pub never: String,
+    /// The sentence of the `never`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub never: Option<String>,
+    /// The `expect` of a scenario, and what it finds at the end of these steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Expected>,
+    /// The line of the `never` or of the `expect`.
     pub line: usize,
     pub steps: Vec<Moment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Expected {
+    pub text: String,
+    pub found: String,
 }
 
 /// One step: a flow that ran.
@@ -37,6 +48,9 @@ pub struct Moment {
     /// The process died here, while it waited.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub died: bool,
+    /// The call was refused, or changed nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nothing: bool,
     pub changes: Vec<Change>,
 }
 
@@ -51,11 +65,25 @@ pub struct Change {
 
 impl Story {
     pub fn render(&self) -> String {
-        let (file, line, never) = (&self.file, self.line, &self.never);
-        let mut out = match self.steps.len() {
-            0 => format!("{file}:{line}  never('{never}') is true before anything happens\n"),
-            1 => format!("{file}:{line}  never('{never}') happens in 1 step:\n"),
-            n => format!("{file}:{line}  never('{never}') happens in {n} steps:\n"),
+        let (file, line) = (&self.file, self.line);
+        let steps = match self.steps.len() {
+            1 => "1 step".to_string(),
+            n => format!("{n} steps"),
+        };
+        let mut out = match (&self.expect, self.never.as_deref().unwrap_or_default()) {
+            (Some(e), _) if self.steps.is_empty() => {
+                format!("{file}:{line}  {} finds {} at once\n", e.text, e.found)
+            }
+            (Some(e), _) => {
+                format!(
+                    "{file}:{line}  {} finds {} after {steps}:\n",
+                    e.text, e.found
+                )
+            }
+            (None, never) if self.steps.is_empty() => {
+                format!("{file}:{line}  never('{never}') is true before anything happens\n")
+            }
+            (None, never) => format!("{file}:{line}  never('{never}') happens in {steps}:\n"),
         };
         for (i, m) in self.steps.iter().enumerate() {
             let row = m.row.as_ref().map(|r| format!(" {r}")).unwrap_or_default();
@@ -70,6 +98,11 @@ impl Story {
                 .map(|a| format!(" -> '{a}'"))
                 .unwrap_or_default();
             let died = if m.died { "the process dies at " } else { "" };
+            let answer = if m.nothing {
+                "  (nothing changes)".into()
+            } else {
+                answer
+            };
             let _ = writeln!(
                 out,
                 "  {}. {file}:{}  '{}'{row}{run}  {died}{}{answer}",
@@ -197,13 +230,65 @@ impl FlowFile {
     pub fn story(&self, trace: &[TraceStep], invariant: &str) -> Option<Story> {
         let rule = self.model.rules.iter().position(|r| r == invariant)?;
         let never = &self.program.nevers[rule];
+        Some(Story {
+            file: self.source.label.clone(),
+            never: Some(never.label.clone()),
+            expect: None,
+            line: self.source.place(never.at).line,
+            steps: self.moments(trace)?,
+        })
+    }
+
+    /// The counterexample of an `expect` of the scenario of a check.
+    pub fn expected_story(
+        &self,
+        check: usize,
+        trace: &[TraceStep],
+        invariant: &str,
+    ) -> Option<Story> {
+        let i = self.model.checks[check].scenario?;
+        let expects = &self.model.scenarios.as_ref()?.expects[i];
+        let (_, step) = expects.iter().find(|(rule, _)| rule == invariant)?;
+        let (text, line) = self.scene(check, *step)?;
+        let mut vars = trace.last()?.state.0.iter();
+        let (_, found) = vars.find(|(name, _)| name == FOUND)?;
+        let secret = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(redact::is_secret_field);
+        Some(Story {
+            file: self.source.label.clone(),
+            never: None,
+            expect: Some(Expected {
+                found: match secret {
+                    true => redact::REDACTED.to_string(),
+                    false => found.trim().replace('"', "'"),
+                },
+                text,
+            }),
+            line,
+            steps: self.moments(trace)?,
+        })
+    }
+
+    /// What each step of a trace is. `None` when one is not of the file.
+    fn moments(&self, trace: &[TraceStep]) -> Option<Vec<Moment>> {
         let line = |at| self.source.place(at).line;
         let mut steps = Vec::new();
         for pair in trace.windows(2) {
             let [before, after] = pair else { continue };
-            let action = after.action.as_deref()?;
-            let f = self.model.actions.iter().position(|a| a.name == action)?;
-            let action = &self.model.actions[f];
+            let name = after.action.as_deref()?;
+            let model = &self.model;
+            let told = (model.scenarios.as_ref()).and_then(|s| s.told.get(name).copied());
+            let f = match told {
+                Some(Told::Silent) => continue,
+                Some(Told::Action(f)) => f,
+                Some(Told::Nothing(flow)) => {
+                    let of = |a: &super::tla::Action| a.flow == flow;
+                    model.actions.iter().position(of)?
+                }
+                None => model.actions.iter().position(|a| a.name == name)?,
+            };
+            let action = &model.actions[f];
             let flow = &self.program.flows[action.flow];
             let (mut row, mut run) = (None, None);
             let mut changes = Vec::new();
@@ -257,6 +342,7 @@ impl FlowFile {
                 run,
                 answer: action.answer.clone(),
                 died: action.crash,
+                nothing: matches!(told, Some(Told::Nothing(_))),
                 flow: flow.label.clone(),
                 row,
                 line: place.line,
@@ -264,12 +350,7 @@ impl FlowFile {
                 changes,
             });
         }
-        Some(Story {
-            file: self.source.label.clone(),
-            never: never.label.clone(),
-            line: line(never.at),
-            steps,
-        })
+        Some(steps)
     }
 
     /// The number that passes its limit at the end of `trace`, which violates a

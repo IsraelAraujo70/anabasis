@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail};
 use self::ast::{At, Read, Refusal};
 use self::program::Program;
 use self::steps::{Tree, Var};
-pub use self::story::{Change, Growth, Moment, Story};
+pub use self::story::{Change, Expected, Growth, Moment, Story};
 use self::tla::Model;
 
 /// Limits of a check of a flow file when nobody gives another: past them a flow
@@ -113,6 +113,10 @@ fn changes(tree: &Tree, out: &mut Changes) {
             changes(no, out);
         }
         Tree::Or(all) => all.iter().for_each(|(_, t)| changes(t, out)),
+        Tree::May(_, no, yes) => {
+            changes(no, out);
+            changes(yes, out);
+        }
         Tree::Answered(_, t) => changes(t, out),
     }
 }
@@ -297,6 +301,11 @@ impl FlowFile {
         }
     }
 
+    /// The check of the `expect`s of a scenario, when it has some.
+    pub fn expects(&self, check: usize) -> Option<&str> {
+        self.model.checks[check].expects.as_deref()
+    }
+
     /// The step of a scenario by its number, from 0, as the file has it.
     pub fn scene(&self, check: usize, step: usize) -> Option<(String, usize)> {
         let scenario = &self.program.scenarios[self.model.checks[check].scenario?];
@@ -453,6 +462,15 @@ impl FlowFile {
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
             files.push((path, self.cfg(c).to_string()));
+            if let Some(expects) = self.expects(c) {
+                let file = format!("{}-{name}-expects.cfg", self.model.module);
+                let _ = writeln!(
+                    manifest,
+                    "  - {{ name: \"{name}-expects\", spec: {}, cfg: {file}, expect: pass }}",
+                    self.modules(c)[0].0
+                );
+                files.push((self.dist.join(file), expects.to_string()));
+            }
             if let Some(control) = self.control(c) {
                 let file = format!("{}-{name}-data.cfg", self.model.module);
                 let _ = writeln!(

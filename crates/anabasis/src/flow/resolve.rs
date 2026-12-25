@@ -80,8 +80,8 @@ const MAX_SIZE: usize = 50_000;
 const SCENE: &str = "a step is `await pay('t1')`, with a flow of this file, `await together(...)`, \
                      `await charge.answers('paid')`, `await charge.called()`, `await until(() => \
                      ...)` or `expect(...).toBe(...)`";
-const EXPECT: &str = "write `expect(order.status).toBe('PAID')`, without `await`. To wait for it, \
-                      `await until(() => order.status === 'PAID')`";
+const EXPECT: &str = "write `expect(order.status).toBe('PAID')`, or `.toBeOneOf(['PAID', 'REVIEW'])`, \
+                      without `await`. To wait for it, `await until(() => order.status === 'PAID')`";
 
 const CIRCLE: &str = "this uses what it takes the place of, so it would never end. Write the \
                       whole of what it does";
@@ -541,7 +541,7 @@ impl Resolver {
         flows.iter().for_each(|f| uses.steps(&f.steps));
         self.nevers.iter().for_each(|n| uses.value(&n.is));
         for scene in self.scenarios.iter().flat_map(|s| &s.steps) {
-            if let SceneKind::Holds(is) = &scene.kind {
+            if let SceneKind::Until(is) | SceneKind::Expect { is, .. } = &scene.kind {
                 uses.value(is);
             }
         }
@@ -571,7 +571,9 @@ impl Resolver {
         let mut all: Vec<_> = places.into_iter().map(say).collect();
         for s in &self.scenarios {
             let last = s.steps.last().map(|s| &s.kind);
-            if !self.regressions.contains(&s.at) && !matches!(last, Some(SceneKind::Holds(_))) {
+            if !self.regressions.contains(&s.at)
+                && !matches!(last, Some(SceneKind::Until(_) | SceneKind::Expect { .. }))
+            {
                 all.push((
                     s.at,
                     "this scenario does not say how it ends, so it passes whatever happens: end \
@@ -1280,13 +1282,29 @@ impl Resolver {
             && let ExprKind::Field(on, method) = &callee.kind
             && self.word_called(on) == Some("expect")
         {
-            let (Some((_, [value])), "toBe", false) = (called(on), method.as_str(), waits) else {
+            let (Some((_, [value])), false) = (called(on), waits) else {
                 return refuse(e.at, EXPECT);
             };
-            let ((a, ta), (b, tb)) = (self.pure(value)?, self.pure(other)?);
-            self.may_be_equal(e.at, &ta, &tb)?;
-            let is = Value::Binary(Op::Equal, Box::new(a), Box::new(b));
-            return self.changes_sometime(value.at, is);
+            let (found, ty) = self.pure(value)?;
+            let is = match (method.as_str(), &other.kind) {
+                ("toBe", _) => {
+                    let (wanted, to) = self.pure(other)?;
+                    self.may_be_equal(e.at, &ty, &to)?;
+                    Value::Binary(Op::Equal, Box::new(found.clone()), Box::new(wanted))
+                }
+                ("toBeOneOf", ExprKind::List(items)) if !items.is_empty() => {
+                    let mut among = Vec::new();
+                    for i in items {
+                        let (wanted, to) = self.pure(i)?;
+                        self.may_be_equal(i.at, &ty, &to)?;
+                        among.push(wanted);
+                    }
+                    Value::Among(Box::new(found.clone()), among)
+                }
+                _ => return refuse(e.at, EXPECT),
+            };
+            self.changes_sometime(value.at, &is)?;
+            return Ok(SceneKind::Expect { value: found, is });
         }
         if self.word_called(step) == Some("expect") {
             return refuse(e.at, EXPECT);
@@ -1321,7 +1339,10 @@ impl Resolver {
                 let (_, args) = called(step).expect("a call");
                 match self.wait_for("until", step, step, args)? {
                     (Value::Wait(w), _) => match w.kind {
-                        WaitKind::Until(is) => self.changes_sometime(step.at, is),
+                        WaitKind::Until(is) => {
+                            self.changes_sometime(step.at, &is)?;
+                            Ok(SceneKind::Until(is))
+                        }
                         _ => unreachable!("it is an `until`"),
                     },
                     _ => unreachable!("it is a wait"),
@@ -1341,9 +1362,9 @@ impl Resolver {
         }
     }
 
-    fn changes_sometime(&self, at: At, is: Value) -> Read<SceneKind> {
-        if self.reads_state(&is) {
-            return Ok(SceneKind::Holds(is));
+    fn changes_sometime(&self, at: At, is: &Value) -> Read<()> {
+        if self.reads_state(is) {
+            return Ok(());
         }
         refuse(at, "this reads nothing that changes, so it says nothing")
     }

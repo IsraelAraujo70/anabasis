@@ -242,8 +242,10 @@ pub enum SceneKind {
     Called(FunctionId),
     /// The provider answers this.
     Answers(FunctionId, String),
-    /// This is true, now or in a while.
-    Holds(Value),
+    /// The path goes on when this is true, and time may pass until then.
+    Until(Value),
+    /// Whatever the order of events that got here, this value is as expected.
+    Expect { value: Value, is: Value },
 }
 
 /// What stands for a provider in a test: a file of `providers/`, or a program
