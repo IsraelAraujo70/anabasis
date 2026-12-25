@@ -469,3 +469,31 @@ never('charged twice', () => money.charges > 1)
         true
     );
 }
+
+/// With one run at a time nobody finds the lock taken, so its guard does nothing.
+#[test]
+fn a_guard_that_waits_for_a_free_place_is_idle() {
+    let lock = |runs: &str| {
+        let text = format!(
+            "import {{ commit, flow, never, one, POST, refused }} from 'anabasis'
+const lock = one('Lock', {{ busy: false, inside: 0 }})
+flow('work', {{ atOnce: {runs} }}, async () => {{
+  await POST('/work')
+  if (lock.busy) return refused()
+  lock.busy = true
+  lock.inside += 1
+  await commit()
+  lock.busy = false
+  lock.inside -= 1
+}})
+never('two inside', () => lock.inside > 1)
+"
+        );
+        let dir = project(&[("lock.ts", &text)]);
+        let out = check(dir.path(), &["lock.ts"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        json(&out)["checks"][0]["flow"]["warnings"].clone()
+    };
+    assert!(lock("2").is_null());
+    assert_eq!(lock("1")[0]["line"], 5);
+}

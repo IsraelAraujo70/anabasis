@@ -402,17 +402,24 @@ pub fn write(
         ));
         for (i, p) in pauses.iter().enumerate() {
             let name = format!("{}_{}", waiting.name, waiting.labels[i]);
-            match &p.tree {
-                Tree::Or(all) if p.asks_provider && all.iter().all(|(w, _)| w.is_some()) => {
+            let answer = |tree: &Tree| {
+                let mut all = BTreeSet::new();
+                tree.answers(&mut all);
+                all.pop_first().filter(|_| all.is_empty())
+            };
+            // The same answer again is the one above the choice.
+            let whole = answer(&p.tree);
+            match p.tree.words().filter(|_| p.asks_provider) {
+                Some(all) => {
                     for (word, tree) in all {
-                        let word = word.clone().expect("each has one");
-                        let name = names.take(format!("{name}_{}", slug(&word)));
-                        steps.push((action(name, p.at, Some(word), false), Some(i), tree));
+                        let name = names.take(format!("{name}_{}", slug(word)));
+                        let answer = whole.clone().or_else(|| answer(tree));
+                        steps.push((action(name, p.at, answer, false), Some(i), tree));
                     }
                 }
-                tree => {
+                None => {
                     let name = names.take(name);
-                    steps.push((action(name, p.at, None, false), Some(i), tree));
+                    steps.push((action(name, p.at, whole, false), Some(i), &p.tree));
                 }
             }
             if let Some(tree) = &p.crash {
@@ -496,7 +503,7 @@ pub fn write(
             w.scope(None, never[n], &Named::default())
         ));
     }
-    let guards = w.guards(program, walked, &left, &mut names, &mut out);
+    let guards = w.guards(program, walked, &flows, &left, &mut names, &mut out);
     out.push_str("====\n");
 
     let mut checks = vec![ModelCheck {
@@ -626,6 +633,7 @@ impl Writer<'_> {
                 }
                 out
             }
+            Tree::Answered(_, t) => self.tree(t, variables, now, named),
             Tree::Or(all) => {
                 let rest = |t: &Tree| self.tree(t, variables, now, named);
                 let all = all.iter().flat_map(|(_, t)| hang("\\/ ", rest(t)));
@@ -667,6 +675,7 @@ impl Writer<'_> {
         &self,
         program: &Program,
         walked: &[Walked],
+        flows: &[Waiting],
         left: &[Option<String>],
         names: &mut Names,
         out: &mut String,
@@ -681,6 +690,11 @@ impl Writer<'_> {
                 let ways = paths.iter().filter(|(a, _)| *a == at).map(|(_, conds)| {
                     let mut all: Vec<String> = Vec::new();
                     all.extend(left[f].iter().map(|l| format!("{l} > 0")));
+                    // Without a free place the request does not come in now.
+                    all.extend(flows[f].waits().then(|| {
+                        let (at, slot, runs) = (&flows[f].at, flows[f].slot(), flows[f].runs);
+                        format!("(\\E self \\in 1..{runs} : {at}{slot} = {IDLE})")
+                    }));
                     all.extend(conds.iter().map(|(cond, holds)| {
                         let cond = self.scope(None, *cond, &Named::default());
                         if *holds { cond } else { format!("~{cond}") }
@@ -925,5 +939,6 @@ fn roots_of(t: &Tree, pauses: &[Pause], out: &mut Vec<Id>) {
             roots_of(no, pauses, out);
         }
         Tree::Or(all) => all.iter().for_each(|(_, t)| roots_of(t, pauses, out)),
+        Tree::Answered(_, t) => roots_of(t, pauses, out),
     }
 }

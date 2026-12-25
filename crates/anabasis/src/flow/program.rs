@@ -143,6 +143,15 @@ pub struct Swappable<T> {
 pub type Function = Swappable<Version>;
 
 impl Value {
+    /// Whether it gives a word and changes nothing.
+    pub fn only_answers(&self) -> bool {
+        match self {
+            Value::OneOf(_) => true,
+            Value::Wait(w) => matches!(w.kind, WaitKind::Answers(_)),
+            _ => false,
+        }
+    }
+
     /// Whether a `maybe` inside makes it two paths.
     pub fn is_choice(&self) -> bool {
         match self {
@@ -203,6 +212,7 @@ pub struct Flow {
 /// The process may die while a flow waits.
 #[derive(Debug)]
 pub struct Crashes {
+    pub at: At,
     pub times: i64,
     /// Whether it also dies while a provider is asked.
     pub during_provider: Value,

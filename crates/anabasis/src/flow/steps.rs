@@ -99,6 +99,8 @@ pub enum Tree<P = Stop> {
     If(Id, Box<Tree<P>>, Box<Tree<P>>),
     /// Any of them. The words are what each one stands for in the file.
     Or(Vec<(Option<String>, Tree<P>)>),
+    /// What follows this answer of a provider.
+    Answered(String, Box<Tree<P>>),
 }
 
 /// Where a path stops: a wait of the flow, and the locals by then.
@@ -163,6 +165,33 @@ impl Tree {
             Tree::Leaf(..) => false,
             Tree::If(_, yes, no) => yes.is_off() && no.is_off(),
             Tree::Or(all) => all.iter().all(|(_, t)| t.is_off()),
+            Tree::Answered(_, t) => t.is_off(),
+        }
+    }
+
+    /// The branches of a choice between words, when it begins with one.
+    pub fn words(&self) -> Option<Vec<(&str, &Tree)>> {
+        match self {
+            Tree::Or(all) => (all.iter())
+                .map(|(word, t)| word.as_deref().map(|w| (w, t)))
+                .collect(),
+            Tree::Answered(_, t) => t.words(),
+            _ => None,
+        }
+    }
+
+    /// The answers of a provider that lead somewhere in it.
+    pub fn answers(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Tree::Off | Tree::Refused(_) | Tree::Leaf(..) => {}
+            Tree::If(_, yes, no) => {
+                yes.answers(out);
+                no.answers(out);
+            }
+            Tree::Or(all) => all.iter().for_each(|(_, t)| t.answers(out)),
+            Tree::Answered(answer, _) => {
+                out.insert(answer.clone());
+            }
         }
     }
 
@@ -172,6 +201,7 @@ impl Tree {
             Tree::Off | Tree::Leaf(..) => {}
             Tree::Refused(at) => out.push((*at, path.clone())),
             Tree::Or(all) => all.iter().for_each(|(_, t)| t.refusals(path, out)),
+            Tree::Answered(_, t) => t.refusals(path, out),
             Tree::If(cond, yes, no) => {
                 for (tree, holds) in [(yes, true), (no, false)] {
                     path.push((*cond, holds));
@@ -337,6 +367,7 @@ impl<'a> Walker<'a> {
                 let no = self.arrive(*no, drafts);
                 Tree::If(cond, Box::new(yes), Box::new(no))
             }
+            Tree::Answered(answer, t) => Tree::Answered(answer, Box::new(self.arrive(*t, drafts))),
             Tree::Or(all) => Tree::Or(
                 all.into_iter()
                     .map(|(word, t)| (word, self.arrive(t, drafts)))
@@ -381,9 +412,20 @@ impl<'a> Walker<'a> {
                 let is = self.eval(is, &env, 0);
                 self.branch(is, env, |e| then(e, None), |_| Ok(Tree::Off))
             }
-            WaitKind::Answers(words) => self.one_of(words, env, then),
-            WaitKind::Provider(f) => self.provider(wait, *f, env, then),
+            WaitKind::Answers(words) => self.one_of(words, env, self.answered(then)),
+            WaitKind::Provider(f) => self.provider(wait, *f, env, self.answered(then)),
         }
+    }
+
+    /// Remembers what the provider answered, when it is one known word.
+    fn answered(self, then: Give<'a>) -> Give<'a> {
+        Rc::new(move |env, answer| {
+            let after = then(env, answer)?;
+            Ok(match answer.and_then(|a| self.lit_of(a)) {
+                Some(Lit::Text(word)) => Tree::Answered(word, Box::new(after)),
+                _ => after,
+            })
+        })
     }
 
     fn provider(self, wait: &'a Wait, f: FunctionId, env: Env, then: Give<'a>) -> Read<Raw<'a>> {
@@ -483,6 +525,7 @@ impl<'a> Walker<'a> {
             Tree::Or(all) => all
                 .iter()
                 .for_each(|(_, t)| self.reads(t, pauses, kept, out)),
+            Tree::Answered(_, t) => self.reads(t, pauses, kept, out),
         }
     }
 

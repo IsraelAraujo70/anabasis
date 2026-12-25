@@ -816,6 +816,8 @@ fn waiting_in_the_wrong_way_is_refused() {
         ("w.on = running('up')", "with a function"),
         ("crashes(1)", "`crashes` does not belong here"),
         ("const n = await commit()", "this gives no value"),
+        ("oneOf('a', 'b')", "nobody uses the answer"),
+        ("await provider('a', 'b')", "nobody uses the answer"),
     ] {
         refused(in_flow(body), 10, says);
     }
@@ -871,6 +873,18 @@ fn providers_and_crashes_are_checked() {
         9,
         "here twice",
     );
+    let still = "\nflow('f', async () => { await POST('/a'); w.n = 1 })";
+    refused(top(&format!("crashes(1){still}")), 8, "no flow waits");
+    let asks = "\nflow('f', async () => { await POST('/a'); w.s = await provider('A', 'B') })";
+    refused(
+        top(&format!("crashes(1){asks}")),
+        8,
+        "`crashes(1, { duringProvider: true })`",
+    );
+    top(&format!("crashes(1, {{ duringProvider: true }}){asks}")).unwrap();
+    let swapped =
+        "const p = provider('p', () => 'a')\nmutant('m', 'below zero', swap(p, () => 'a'))";
+    refused(top(&format!("{swapped}{flow}")), 9, "nothing uses `p`");
     let call = "const p = provider('p', () => oneOf('a', 'b'))\nflow('f', async () => {\n  await POST('/a')\n  ";
     refused(top(&format!("{call}const a = p() }})")), 11, "`await p()`");
     refused(
@@ -926,4 +940,35 @@ fn a_function_called_twice_waits_in_two_places() {
     let two_paths = "let k = 1\n  if (w.on) { down(); k = 2 }\n  await add(k)";
     let model = file(two_paths);
     assert!(names_of(&model).1.contains(&"F_k"), "{}", model.tla);
+}
+
+/// A choice that is not the answer is not told as one.
+#[test]
+fn the_answer_of_a_provider_is_what_it_returns() {
+    let answers = |provider: &str, after: &str| {
+        let model = top(&format!(
+            "const bank = provider('bank', () => {{ {provider} }})\nflow('f', async () => {{\n  await POST('/a')\n  const answer = await bank()\n  {after}\n}})"
+        ))
+        .unwrap();
+        let all: Vec<_> = model.actions[1..]
+            .iter()
+            .map(|a| a.answer.clone())
+            .collect();
+        all
+    };
+    let some = |w: &str| Some(w.to_string());
+    let same = "const how = oneOf('fast', 'slow'); if (how === 'fast') w.n = 1; return 'paid'";
+    assert_eq!(answers(same, "w.n = 1"), [some("paid"), some("paid")]);
+    let caller = "const s = oneOf('A', 'B'); w.s = s";
+    assert_eq!(
+        answers("return 'paid'", caller),
+        [some("paid"), some("paid")]
+    );
+    let two = "const a = oneOf('paid', 'lost'); return a";
+    assert_eq!(
+        answers(two, "if (answer === 'paid') w.n = 1"),
+        [some("paid"), some("lost")]
+    );
+    let either = "if (w.on) return 'paid'; return 'lost'";
+    assert_eq!(answers(either, "if (answer === 'paid') w.n = 1"), [None]);
 }

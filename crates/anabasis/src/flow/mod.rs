@@ -112,6 +112,7 @@ fn changes(tree: &Tree, out: &mut Changes) {
             changes(no, out);
         }
         Tree::Or(all) => all.iter().for_each(|(_, t)| changes(t, out)),
+        Tree::Answered(_, t) => changes(t, out),
     }
 }
 
@@ -143,6 +144,22 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
             return ast::refuse(
                 at,
                 "this flow never waits, so each run ends before another begins: leave `atOnce` out",
+            );
+        }
+    }
+    if let Some(crashes) = &program.crashes {
+        let mut pauses = walked.iter().flat_map(|w| &w.pauses).peekable();
+        let waits = pauses.peek().is_some();
+        if pauses.all(|p| p.crash.is_none()) {
+            return ast::refuse(
+                crashes.at,
+                match waits {
+                    true => {
+                        "every wait asks a provider, and there the process only dies with \
+                         `crashes(1, { duringProvider: true })`"
+                    }
+                    false => "no flow waits, so there is no middle where the process may die",
+                },
             );
         }
     }

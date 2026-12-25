@@ -521,7 +521,7 @@ impl Resolver {
         let used = self.reach(uses);
         for (at, name, swapped) in &self.swapped {
             let found = match swapped {
-                Named::Function(f) => used.functions.contains(f),
+                Named::Function(f) | Named::Provider(f, _) => used.functions.contains(f),
                 Named::Const(c) => used.constants.contains(c),
                 _ => true,
             };
@@ -1007,6 +1007,7 @@ impl Resolver {
             return refuse(extra.at, "there is an argument too many");
         }
         self.crashes = Some(Crashes {
+            at: call.at,
             times,
             during_provider,
         });
@@ -1790,6 +1791,13 @@ impl Resolver {
                     );
                 }
                 match self.effect(e)? {
+                    Some((value, _)) if value.only_answers() => {
+                        return refuse(
+                            e.at,
+                            "nobody uses the answer, and nothing else happens here: \
+                             `const answer = ...`",
+                        );
+                    }
                     Some((value, _)) => out.push(Step::Do(value)),
                     None => {
                         self.pure(e)?;
