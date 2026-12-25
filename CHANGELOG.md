@@ -6,7 +6,11 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
-## Unreleased
+## 3.2.0 - 2026-12-25
+
+Suites finish sooner. A run can stay under the rate limit of its services without paying a fixed
+delay on every request, and with several workers the specs that wait longest start first. The spec
+format and the reports do not change.
 
 **Added**
 
