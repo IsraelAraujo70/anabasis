@@ -1,6 +1,6 @@
 // The requests of `server.py`: what each request does, and what must never happen.
 // `anabasis check anabasis/flows/wallet.ts` tries every order of the requests.
-import { expect, flow, GET, livesIn, many, mutant, never, one, POST, refused, scenario, service, swap } from 'anabasis'
+import { expect, flow, GET, readFrom, many, mutant, never, one, POST, refused, scenario, service, swap } from 'anabasis'
 
 // Less than two debits, so that the second one has to be refused.
 const opening = 7
@@ -76,5 +76,5 @@ scenario('a refund keeps the fee', async () => {
 })
 
 service('wallet')
-livesIn(wallet, GET('/state'))
-livesIn(txs, GET('/state'), '{field}.{id}')
+readFrom(wallet, GET('/state'))
+readFrom(txs, GET('/state'), '{field}.{id}')

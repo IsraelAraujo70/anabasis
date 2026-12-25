@@ -1970,7 +1970,7 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
 | `const bug = mutant(what, ...sentences)` | The same as a value: `false` in the design, `true` in the check of the defect |
 | `scenario(name, async () => { ... })`, `regression` | A path that the design has to be able to follow to its end (below) |
-| `service`, `setup`, `answers`, `livesIn`, `GET`, `table`, `fake` | For the service. `check` verifies the names, rows, fields and files they use, and nothing else |
+| `service`, `setup`, `answers`, `readFrom`, `GET`, `table`, `fake` | For the service. `check` verifies the names, rows, fields and files they use, and nothing else |
 
 **Steps.** What is between two waits is one step: nothing else gets in. At each
 `await` any other flow, or another run of the same one, may. Every other run is

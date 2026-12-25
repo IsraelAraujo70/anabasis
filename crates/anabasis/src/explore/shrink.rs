@@ -102,6 +102,36 @@ pub(super) struct ShrinkOutcome {
     pub(super) failure_kind: FailureKind,
 }
 
+/// What happened with a prefix of a failing trace.
+pub(super) enum Tried {
+    /// It still fails. What ran, which may be shorter than what was asked: a trace that is made
+    /// again may lose its silent tail.
+    Failed(Vec<EventPlan>),
+    Passed,
+    OutOfBudget,
+}
+
+/// Binary search for a short prefix that still fails.
+pub(super) fn shorten_tail(
+    mut best: Vec<EventPlan>,
+    mut attempt: impl FnMut(Vec<EventPlan>) -> Result<Tried>,
+) -> Result<()> {
+    let mut lo = 1usize;
+    let mut hi = best.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match attempt(best[..mid].to_vec())? {
+            Tried::Failed(ran) => {
+                best = ran;
+                hi = mid.min(best.len());
+            }
+            Tried::Passed => lo = mid + 1,
+            Tried::OutOfBudget => break,
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn shrink_failing_trace(
     workbench: &Workbench,
@@ -181,23 +211,18 @@ pub(super) fn shrink_failing_trace(
     };
 
     // Phase 1: Prefix binary search (tail shortening) — finds short failing prefixes in O(log n).
-    if best_trace.events.len() > 1 && remaining > 0 {
-        let mut lo = 1usize;
-        let mut hi = best_trace.events.len();
-        while lo < hi && remaining > 0 {
-            let mid = lo + (hi - lo) / 2;
-            let prefix_plan = best_trace.event_plans()[..mid].to_vec();
-            if let Some((t, r, k)) = try_plan(best_trace.init_index, prefix_plan, &mut remaining)? {
-                best_trace = t;
-                best_result = r;
-                best_kind = k;
-                // (what was regrounded may have lost its silent tail)
-                hi = mid.min(best_trace.events.len());
-            } else {
-                lo = mid + 1;
-            }
+    shorten_tail(best_trace.event_plans(), |prefix| {
+        if remaining == 0 {
+            return Ok(Tried::OutOfBudget);
         }
-    }
+        let Some((t, r, k)) = try_plan(best_trace.init_index, prefix, &mut remaining)? else {
+            return Ok(Tried::Passed);
+        };
+        best_trace = t;
+        best_result = r;
+        best_kind = k;
+        Ok(Tried::Failed(best_trace.event_plans()))
+    })?;
 
     // The forbidden calls before the failing event change nothing, so most often none is needed.
     let plans = best_trace.event_plans();

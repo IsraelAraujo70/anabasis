@@ -142,7 +142,7 @@ export function table(name: string, where: string): Source
 /** What only the stand-in of a provider knows, such as how many times it was called. */
 export function fake(name: string): Source
 /** `fields` says where a field is when it does not have the same name there. */
-export function livesIn(thing: unknown, source: Source, fields?: string | Record<string, string>): void
+export function readFrom(thing: unknown, source: Source, fields?: string | Record<string, string>): void
 
 // What goes in `providers/<name>.ts`: only data, which nothing runs. `{id}` comes from the path, `{body.x}` from the request.
 type Reply = { readonly reply: unique symbol }

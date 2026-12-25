@@ -10,8 +10,9 @@ use crate::lifecycle::Workbench;
 use crate::spec::{FormalMode, Step};
 use crate::synthesize::{ActionMap, build_probe_formal_spec};
 
+use super::driver::EventPlan;
 use super::report::build_explore_report;
-use super::shrink::FailureKind;
+use super::shrink::{FailureKind, Tried, shorten_tail};
 use super::*;
 
 fn repo_root() -> PathBuf {
@@ -1223,4 +1224,27 @@ internal: [Tick]
         assert_eq!(http.observe.as_ref().unwrap().burst.len(), 1);
         assert_eq!(compiled.spec.formal.unwrap().hidden, Some(64));
     }
+}
+
+/// A failing prefix that is made again may lose its silent tail, and the next prefix is cut from
+/// what ran, not from what was asked.
+#[test]
+fn a_prefix_that_ran_shorter_than_asked_does_not_break_the_search() {
+    let plan = |n: usize| -> Vec<EventPlan> {
+        (0..n)
+            .map(|act_idx| EventPlan::Sequential { act_idx })
+            .collect()
+    };
+    let mut asked = Vec::new();
+    shorten_tail(plan(20), |prefix| {
+        asked.push(prefix.len());
+        Ok(match prefix.len() {
+            // Of ten or more, only the first four did something.
+            10.. => Tried::Failed(plan(4)),
+            n if n >= 4 => Tried::Failed(prefix),
+            _ => Tried::Passed,
+        })
+    })
+    .unwrap();
+    assert_eq!(asked, [10, 2, 3]);
 }

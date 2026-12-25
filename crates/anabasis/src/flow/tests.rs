@@ -1,6 +1,6 @@
 use super::*;
 
-const HEAD: &str = "import { combined, consumer, defer, finding, lastTry, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, livesIn, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const HEAD: &str = "import { combined, consumer, defer, finding, lastTry, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, readFrom, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
 const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
 const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
 const more = (by: number) => w.n + by
@@ -317,9 +317,9 @@ fn the_top_of_the_file_is_checked() {
             "const m = mutant('m', 'below zero', swap(more, () => 1))",
             "without `const`",
         ),
-        ("livesIn(w, GET('/s'), { x: 'y' })", "no field `x`"),
-        ("livesIn(w, POST('/s'))", "write `GET('/path')`"),
-        ("livesIn(more, GET('/s'))", "lives somewhere"),
+        ("readFrom(w, GET('/s'), { x: 'y' })", "no field `x`"),
+        ("readFrom(w, POST('/s'))", "write `GET('/path')`"),
+        ("readFrom(more, GET('/s'))", "is read somewhere"),
         ("service()", "name the service"),
         (
             "scenario('s', async () => { await more(1) })",
@@ -1037,7 +1037,7 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
         ("answers(count, 'count')", "it has to answer words"),
         ("answers(bank, '../bank')", "write only the name"),
         (
-            "livesIn(w, fake('bank'))",
+            "readFrom(w, fake('bank'))",
             "say which provider it stands for",
         ),
         ("setup()", "the file is missing"),

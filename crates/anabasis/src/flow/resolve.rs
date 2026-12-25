@@ -17,7 +17,7 @@ use super::program::{
 };
 
 /// The word that says where something is in the service.
-const LIVES_IN: &str = "livesIn";
+const READ_FROM: &str = "readFrom";
 
 /// What a flow file may import.
 pub const WORDS: &[&str] = &[
@@ -59,7 +59,7 @@ pub const WORDS: &[&str] = &[
     "service",
     "GET",
     "table",
-    LIVES_IN,
+    READ_FROM,
     "Each",
 ];
 
@@ -169,7 +169,7 @@ struct Resolver {
     files: Vec<(At, String)>,
     /// The `regression`s, by place. They only have to stay possible.
     regressions: HashSet<At>,
-    /// Where `livesIn` says `fake(name)`.
+    /// Where `readFrom` says `fake(name)`.
     fakes: Vec<(At, String)>,
     returns: Vec<(At, Option<Type>)>,
     aliases: Vec<TypeExpr>,
@@ -1290,7 +1290,7 @@ impl Resolver {
                         self.text(Some(a), call, "a service")?;
                     }
                 }
-                Some(LIVES_IN) => self.lives_in(call)?,
+                Some(READ_FROM) => self.read_from(call)?,
                 Some(word) => {
                     return refuse(
                         call.at,
@@ -1700,7 +1700,7 @@ impl Resolver {
 
     /// Where something is in the service. `check` does not read it, so it only
     /// has to name what exists.
-    fn lives_in(&mut self, call: &Expr) -> Read<()> {
+    fn read_from(&mut self, call: &Expr) -> Read<()> {
         let (_, args) = called(call).expect("a call");
         let (thing, source, how) = match args {
             [t, s] => (t, s, None),
@@ -1708,7 +1708,7 @@ impl Resolver {
             _ => {
                 return refuse(
                     call.at,
-                    format!("write `{LIVES_IN}(wallet, GET('/state'))`"),
+                    format!("write `{READ_FROM}(wallet, GET('/state'))`"),
                 );
             }
         };
@@ -1720,14 +1720,14 @@ impl Resolver {
                 _ => {
                     return refuse(
                         thing.at,
-                        "only a `one`, a `many` or a topic lives somewhere",
+                        "only a `one`, a `many` or a topic is read somewhere",
                     );
                 }
             },
             _ => {
                 return refuse(
                     thing.at,
-                    "only a `one`, a `many` or a topic lives somewhere",
+                    "only a `one`, a `many` or a topic is read somewhere",
                 );
             }
         };
