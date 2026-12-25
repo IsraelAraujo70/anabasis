@@ -25,6 +25,7 @@ An `explore` in which part of the walks had no answer is not green any more.
 - **Internal actions that cannot make a difference do not count toward `formal.limit`.** When the search passes the limit, the ones that change nothing observed, checked or read by another action are left out. The answer is the same as with them, so a bug behind such a limit is now found (`mismatch`), in every command.
 - **`explore` makes a walk again, once, when the environment cut it short**, and says so in `repeated_walks`.
 - The startup error of an `explore` whose environment never came up is in the reports.
+- **`synthesize --mode counterexample` respects `--max-states` and `--max-depth`.** It looked at the whole model whatever they said (8.5 million states with `--max-states 1000`). The defaults, 50,000 states and depth 20, now hold too: a large model whose counterexample is further away needs higher ones, and gets exit `2` until then.
 
 ### Flow files
 
