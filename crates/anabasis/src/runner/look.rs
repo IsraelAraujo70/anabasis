@@ -117,12 +117,15 @@ fn see(ctx: &mut ExecCtx<'_>, look: &Look, asks: &[Ask]) -> std::result::Result<
         let came = fetch_all(ctx, look, asks)?;
         let picture = look.picture(&came);
         let picture = picture.map_err(|why| StepOutcome::SpecError(why.0))?;
-        Ok(look.see(&picture))
+        Ok((look.see(&picture, &ctx.pictures), picture))
     };
-    let seen = once()?;
+    let (mut seen, mut picture) = once()?;
     if look.is_torn(&seen) {
         sleep(AGAIN_AFTER);
-        return once();
+        (seen, picture) = once()?;
+    }
+    if ctx.pictures.last() != Some(&picture) {
+        ctx.pictures.push(picture);
     }
     Ok(seen)
 }

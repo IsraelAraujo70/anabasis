@@ -2207,12 +2207,13 @@ A rule has one more:
 | `not_tried` | Every look could tell, and it was held because nothing came close: a rule about refunds, where nobody refunded |
 | `not_reached` | No look got there |
 
-**Came close** is measured. A `never` is split into its sides, at each `&&`, `||`, `!`, `some` and
-`every`. It was tried when one side alone kept it from happening, in one row, and something had moved
-since the start: another side became true, or the numbers that this one reads changed. So
-`refunded && !debited` needs a refund, and `debits > 1` needs a debit. Each side of a `||` has to be
-tried, in any of the scenarios. It does not show that the test would catch the bug: for that, see
-"Does a scenario catch the bug?". `not_tried` and `not_checked` change no exit code.
+**Came close** is measured. A `never` is read as the ways in which it could be broken: each side of a
+`||` is one, and the sides of a `&&` go together. A way was tried when, in one row, one side alone kept it from
+happening, and that side had moved in the run. It has to be a number, or have been true before, or
+another side has to have become true. So `refunded && !debited` needs a refund, and `debits > 1`
+needs a debit. Each way has to be tried, in any of the scenarios. It does not show that the test
+would catch the bug: for that, see "Does a scenario catch the bug?". `not_tried` and `not_checked`
+change no exit code.
 
 `seen` is true when the service was read
 and could tell at least once. `read[]` has `what` (`txs[t1].debits`), `value`, `from` (`GET /state →

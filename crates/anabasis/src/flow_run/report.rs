@@ -565,6 +565,7 @@ impl ScenarioRun {
                 rule.checked += 1;
                 rule.seen = true;
             }
+            let came_close = rule.tried.contains(&true);
             add_tried(&mut rule.tried, &said.tried);
             let status = match said.verdict {
                 Verdict::Held => held(&rule.tried),
@@ -574,8 +575,9 @@ impl ScenarioRun {
             if rule.status == "broken" || rank(status) < rank(rule.status) {
                 continue;
             }
-            // The look that came close shows more than the ones after it.
-            if rule.status == "held" && status == "held" && !said.tried.contains(&true) {
+            // A look that came close shows more than the ones after it.
+            let close = came_close && !said.tried.contains(&true);
+            if close && rule.status == status && said.verdict == Verdict::Held {
                 continue;
             }
             rule.status = status;
@@ -816,7 +818,7 @@ impl FlowRun {
                 };
                 let same: Vec<_> = match (all.iter()).any(|r| r.status == status) {
                     true => all.iter().filter(|r| r.status == status).collect(),
-                    false => all.iter().filter(|r| r.status == "not_tried").collect(),
+                    false => all.iter().filter(|r| r.tried.contains(&true)).collect(),
                 };
                 let of = same.first();
                 RuleRun {
