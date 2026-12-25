@@ -317,6 +317,8 @@ pub(super) struct ExecCtx<'a> {
     pub(super) calls: Vec<Told>,
     /// Of those that were told nothing, how many went on to ask a provider, at least.
     pub(super) asked: usize,
+    /// What each look of a flow file saw, when it was not the same as the one before.
+    pub(super) pictures: Vec<crate::flow::look::Picture>,
     /// Some call was accepted while its run went on, and may still ask a provider.
     pub(super) runs_on: bool,
     /// Calls that a stand-in keeps in the middle.
@@ -340,6 +342,7 @@ impl<'a> ExecCtx<'a> {
             bursts: Vec::new(),
             calls: Vec::new(),
             asked: 0,
+            pictures: Vec::new(),
             runs_on: false,
             pending: Vec::new(),
             step: 0,

@@ -942,3 +942,48 @@ services:
     let ran = run(dir.path(), &["desk.ts", "--name", "*time"]);
     ran.says(2, &["NOT RUN", "there is no `clock` in anabasis.yaml"]);
 }
+
+/// Green in the scenario that never gets there, and unknown in the one that does.
+#[test]
+fn a_rule_is_held_only_where_something_tried_it() {
+    let rule =
+        "never('paid without a note', () => orders.some((o) => o.status === 'PAID' && o.note < 1))
+never('charged twice'";
+    let dir = shop("", |f| f.replacen("never('charged twice'", rule, 1));
+    let ran = run(dir.path(), &["shop.ts"]);
+    ran.says(
+        0,
+        &[
+            "? never 'paid without a note' — NOT CHECKED  (scenarios: not_checked 1, not_tried 1)",
+            "`orders[a].note`: it is not in GET /orders/a",
+            "✓ never 'charged twice' — held  (scenarios: held 1, not_tried 1)",
+        ],
+    );
+    let status = |s: &Value| s["rules"][0]["status"].clone();
+    assert_eq!(
+        status(ran.scenario("shop.a_payment_gets_there")),
+        "not_checked"
+    );
+    assert_eq!(
+        status(ran.scenario("shop.the_second_one_is_refused")),
+        "not_tried"
+    );
+    let all = &ran.json["rules"][0];
+    assert_eq!(all["status"], "not_checked");
+    assert_eq!(
+        all["scenarios"],
+        serde_json::json!({ "not_checked": 1, "not_tried": 1 })
+    );
+    let evidence = all["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0]["scenario"], "shop.a_payment_gets_there");
+
+    // Alone, the other scenario shows nothing about it, and says so.
+    let ran = run(dir.path(), &["shop.ts", "--name", "*refused"]);
+    ran.says(
+        0,
+        &["· never 'paid without a note' — not put to the test: nothing came close to breaking it"],
+    );
+    assert_eq!(ran.json["rules"][0]["status"], "not_tried");
+    assert_eq!(ran.json["rules"][0]["seen"], true);
+}

@@ -4,7 +4,7 @@
 //! Everything about the service comes from the evidence of the run (`steps.jsonl`), which was
 //! redacted on its way to the disk.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -208,13 +208,16 @@ pub struct ClaimRun {
 pub struct ScenarioRule {
     #[serde(flatten)]
     pub place: Place,
-    /// `held`, `broken`, `not_checked` or `not_reached`.
+    /// `held`, `not_tried`, `broken`, `not_checked` or `not_reached`.
     pub status: &'static str,
     pub seen: bool,
+    /// Each way in which it could be broken, and whether the service came close to it.
+    #[serde(skip)]
+    tried: Vec<bool>,
     /// How many times the service was looked at, and how many of them could tell.
     pub looks: usize,
     pub checked: usize,
-    /// What it read when it was broken, or the last time.
+    /// What it read in the last look that says its `status`.
     pub read: Vec<Read>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -228,6 +231,8 @@ pub struct RuleRun {
     #[serde(flatten)]
     pub place: Place,
     pub status: &'static str,
+    /// How many scenarios say each `status`.
+    pub scenarios: BTreeMap<&'static str, usize>,
     pub seen: bool,
     pub read: Vec<Read>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,6 +245,27 @@ fn word(verdict: Verdict) -> &'static str {
         Verdict::Held => "held",
         Verdict::Broken => "broken",
         Verdict::NotChecked => "not_checked",
+    }
+}
+
+/// What a rule may be, from what says the least. One thing that is not good is enough.
+const RULE: [&str; 5] = ["not_reached", "not_tried", "held", "not_checked", "broken"];
+
+fn rank(status: &str) -> usize {
+    (RULE.iter().position(|s| *s == status)).expect("it is one of them")
+}
+
+/// Adds what another look, or another scenario, came close to.
+fn add_tried(all: &mut Vec<bool>, more: &[bool]) {
+    all.resize(all.len().max(more.len()), false);
+    all.iter_mut().zip(more).for_each(|(all, one)| *all |= one);
+}
+
+/// `held` only when the service came close to each way of breaking the rule.
+fn held(tried: &[bool]) -> &'static str {
+    match !tried.is_empty() && tried.iter().all(|t| *t) {
+        true => "held",
+        false => "not_tried",
     }
 }
 
@@ -382,6 +408,7 @@ impl ScenarioRun {
                     place: place(never),
                     status: "not_reached",
                     seen: false,
+                    tried: Vec::new(),
                     looks: 0,
                     checked: 0,
                     read: Vec::new(),
@@ -538,14 +565,22 @@ impl ScenarioRun {
                 rule.checked += 1;
                 rule.seen = true;
             }
-            if rule.status == "broken" {
-                continue;
-            }
+            let came_close = rule.tried.contains(&true);
+            add_tried(&mut rule.tried, &said.tried);
+            let status = match said.verdict {
+                Verdict::Held => held(&rule.tried),
+                other => word(other),
+            };
             // Once that nobody can tell is enough for it not to be held.
-            if rule.status == "not_checked" && said.verdict == Verdict::Held {
+            if rule.status == "broken" || rank(status) < rank(rule.status) {
                 continue;
             }
-            rule.status = word(said.verdict);
+            // A look that came close shows more than the ones after it.
+            let close = came_close && !said.tried.contains(&true);
+            if close && rule.status == status && said.verdict == Verdict::Held {
+                continue;
+            }
+            rule.status = status;
             rule.read = read_by(&seen, said);
             rule.why.clone_from(&said.why);
             rule.evidence = Some(evidence.clone());
@@ -677,11 +712,13 @@ impl ScenarioRun {
                 let read: Vec<_> = read.into_iter().collect();
                 let _ = writeln!(out, "    read {}", read.join(", "));
             }
-            let held = self.rules.iter().filter(|r| r.status == "held").count();
+            let of = |status: &str| self.rules.iter().filter(|r| r.status == status).count();
             let _ = writeln!(
                 out,
-                "    {held} of {} `never` held at each step",
-                self.rules.len()
+                "    {} of {} `never` held, {} not put to the test",
+                of("held"),
+                self.rules.len(),
+                of("not_tried")
             );
         }
         match &self.order {
@@ -768,12 +805,22 @@ impl FlowRun {
         let rules = (file.nevers().into_iter().enumerate())
             .map(|(n, (text, line))| {
                 let all: Vec<&ScenarioRule> = scenarios.iter().map(|s| &s.rules[n]).collect();
-                let with = |status: &str| all.iter().find(|r| r.status == status).copied();
-                let of = ["broken", "held", "not_checked"]
-                    .iter()
-                    .find_map(|s| with(s));
-                let status = of.map_or("not_reached", |r| r.status);
-                let same = all.iter().filter(|r| r.status == status);
+                let mut tried = Vec::new();
+                all.iter().for_each(|r| add_tried(&mut tried, &r.tried));
+                let mut counts = BTreeMap::new();
+                all.iter()
+                    .for_each(|r| *counts.entry(r.status).or_insert(0) += 1);
+                let worst = all.iter().map(|r| r.status).max_by_key(|s| rank(s));
+                // One scenario may come close to one way of breaking it, and another to the other.
+                let status = match worst.unwrap_or("not_reached") {
+                    "held" | "not_tried" => held(&tried),
+                    other => other,
+                };
+                let same: Vec<_> = match (all.iter()).any(|r| r.status == status) {
+                    true => all.iter().filter(|r| r.status == status).collect(),
+                    false => all.iter().filter(|r| r.tried.contains(&true)).collect(),
+                };
+                let of = same.first();
                 RuleRun {
                     place: Place {
                         text,
@@ -781,10 +828,11 @@ impl FlowRun {
                         line,
                     },
                     status,
+                    scenarios: counts,
                     seen: all.iter().any(|r| r.seen),
                     read: of.map(|r| r.read.clone()).unwrap_or_default(),
                     why: of.and_then(|r| r.why.clone()),
-                    evidence: same.filter_map(|r| r.evidence.clone()).collect(),
+                    evidence: same.iter().filter_map(|r| r.evidence.clone()).collect(),
                 }
             })
             .collect();
@@ -809,6 +857,41 @@ impl FlowRun {
             scenarios,
             rules,
         }
+    }
+
+    /// Each `never` over all the scenarios, for the terminal.
+    pub fn render_rules(&self) -> String {
+        let mut out = String::new();
+        if self.rules.is_empty() {
+            return out;
+        }
+        out.push_str("rules, over all the scenarios\n");
+        for r in &self.rules {
+            let (mark, word) = match r.status {
+                "held" => ("✓", "held"),
+                "not_tried" => (
+                    "·",
+                    "not put to the test: nothing came close to breaking it",
+                ),
+                "broken" => ("✗", "BROKEN"),
+                "not_checked" => ("?", "NOT CHECKED"),
+                _ => ("-", "not reached"),
+            };
+            let counts = r
+                .scenarios
+                .iter()
+                .map(|(status, n)| format!("{status} {n}"));
+            let counts = counts.collect::<Vec<_>>().join(", ");
+            let _ = writeln!(
+                out,
+                "{mark} never '{}' — {word}  (scenarios: {counts})",
+                r.place.text
+            );
+            if let Some(why) = r.why.as_ref().filter(|_| r.status == "not_checked") {
+                let _ = writeln!(out, "    {why}");
+            }
+        }
+        out
     }
 
     /// Writes `flow-run.json` in the folder of the evidence.

@@ -130,6 +130,10 @@ pub struct Said {
     pub found: Option<String>,
     /// The fields that it looked at.
     pub looked_at: Vec<String>,
+    /// For a `never`, each way in which it could be broken, and whether the service came close to
+    /// it: only one side kept it from happening, and something of it had moved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried: Vec<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -166,6 +170,7 @@ impl Val {
 type Cell = (EntityId, usize, usize);
 
 /// The fields of the service at one moment.
+#[derive(Clone, PartialEq)]
 pub struct Picture {
     values: BTreeMap<Cell, (Val, Json, String, bool)>,
     not_read: BTreeMap<Cell, String>,
@@ -581,10 +586,19 @@ impl Look {
         (seen.rules.iter().chain(claim)).any(|s| s.verdict == Verdict::Broken && several(s))
     }
 
-    pub fn see(&self, picture: &Picture) -> Seen {
+    /// What `picture` says. `earlier` has the ones before it in the same run.
+    pub fn see(&self, picture: &Picture, earlier: &[Picture]) -> Seen {
         let program = self.program();
+        let trial = Trial {
+            program,
+            pictures: earlier.iter().chain([picture]).collect(),
+        };
         let nevers = program.nevers.iter();
-        let rules = nevers.map(|n| self.said(&n.is, picture, true)).collect();
+        let rules = nevers.map(|n| Said {
+            tried: trial.of(&n.is),
+            ..self.said(&n.is, picture, true)
+        });
+        let rules = rules.collect();
         let step = |step: usize| &program.scenarios[self.scenario].steps[step].kind;
         let claim = match &self.asks {
             Asks::Start => self.starts(picture),
@@ -669,6 +683,7 @@ impl Look {
                         show(&start)
                     )),
                     looked_at: vec![what],
+                    tried: Vec::new(),
                 });
             }
         }
@@ -701,6 +716,7 @@ impl Look {
             expected: None,
             found: None,
             looked_at,
+            tried: Vec::new(),
             why,
         }
     }
@@ -1005,6 +1021,204 @@ impl<'a> Eval<'a> {
             Op::And | Op::Or => unreachable!("they are above"),
         })
     }
+}
+
+/// Whether the service was put in the situation that a `never` is about.
+///
+/// A `never` is written as the ways in which it could be broken: at each `||` another one, and at
+/// each `&&` one more side of the same. See [`tried`] for when a way was tried.
+struct Trial<'a> {
+    program: &'a Program,
+    /// All of them in this run, up to now.
+    pictures: Vec<&'a Picture>,
+}
+
+/// One comparison, over the pictures.
+#[derive(Clone, Copy)]
+struct Side {
+    is: Option<bool>,
+    was_true: bool,
+    was_false: bool,
+    /// What it compares was something else before.
+    moved: bool,
+    /// Words move from one to another without getting any closer, and numbers do not.
+    number: bool,
+}
+
+/// What has to be true at once.
+type Sides = Vec<Side>;
+/// The same way of breaking a rule, in each row.
+type Way = Vec<Sides>;
+
+/// More than this is not opened, and is one side.
+const MOST_SIDES: usize = 4_096;
+
+/// The locals in each picture.
+type Every = Vec<Locals>;
+
+impl Trial<'_> {
+    /// Whether each way of making `v` true was tried.
+    fn of(&self, v: &Value) -> Vec<bool> {
+        let ways = self.ways(v, false, &self.no_locals());
+        ways.iter().map(|way| way.iter().any(tried)).collect()
+    }
+
+    fn no_locals(&self) -> Every {
+        vec![Locals::new(); self.pictures.len()]
+    }
+
+    /// The ways in which `v` is true, or false with `not`.
+    fn ways(&self, v: &Value, not: bool, locals: &Every) -> Vec<Way> {
+        let all = |sides: Vec<Vec<Way>>| {
+            let all = sides.into_iter().try_fold(vec![vec![Vec::new()]], both);
+            all.unwrap_or_else(|| vec![vec![vec![self.side(v, not, locals)]]])
+        };
+        match v {
+            Value::Lit(Lit::Bool(b)) if *b != not => vec![vec![Vec::new()]],
+            Value::Lit(Lit::Bool(_)) => Vec::new(),
+            // The service has the design, and no mutant.
+            Value::Defect(_) => self.ways(&Value::Lit(Lit::Bool(false)), not, locals),
+            Value::Const(c) => self.ways(&self.program.constants[*c].real, not, &self.no_locals()),
+            Value::Not(a) => self.ways(a, !not, locals),
+            Value::Call(f, args) => match self.open(*f, args, locals) {
+                Some((body, locals)) => self.ways(body, not, &locals),
+                None => vec![vec![vec![self.side(v, not, locals)]]],
+            },
+            Value::Binary(op @ (Op::And | Op::Or), a, b) => {
+                let sides = [a, b].map(|side| self.ways(side, not, locals));
+                match (*op == Op::And) != not {
+                    true => all(sides.into()),
+                    false => sides.concat(),
+                }
+            }
+            Value::Choose(cond, a, b) => {
+                let yes = [self.ways(cond, false, locals), self.ways(a, not, locals)];
+                let no = [self.ways(cond, true, locals), self.ways(b, not, locals)];
+                [all(yes.into()), all(no.into())].concat()
+            }
+            Value::Rows(over @ (Over::Some | Over::Every), e, local, is) => {
+                let rows = self.program.entities[*e].rows.as_ref().map_or(0, Vec::len);
+                let of = |row: usize| {
+                    let mut locals = locals.clone();
+                    for at in &mut locals {
+                        at.insert(*local, Some(Val::Row(row)));
+                    }
+                    self.ways(is, not, &locals)
+                };
+                let sides = (0..rows).map(of);
+                match (*over == Over::Every) != not {
+                    true => all(sides.collect()),
+                    false => (sides.reduce(|mut ways, more| {
+                        (ways.iter_mut().zip(more)).for_each(|(way, more)| way.extend(more));
+                        ways
+                    }))
+                    .unwrap_or_default(),
+                }
+            }
+            _ => vec![vec![vec![self.side(v, not, locals)]]],
+        }
+    }
+
+    /// What a function gives, and its locals.
+    fn open(&self, f: usize, args: &[Value], locals: &Every) -> Option<(&Value, Every)> {
+        let real = &self.program.functions[f].real;
+        let Code::Value(body) = &real.code else {
+            return None;
+        };
+        let given = self.pictures.iter().zip(locals).map(|(at, locals)| {
+            let eval = Eval::new(self.program, Some(at));
+            let given = args.iter().map(|a| eval.value(a, locals));
+            real.params.iter().copied().zip(given).collect()
+        });
+        Some((body, given.collect()))
+    }
+
+    /// What `v` was in each picture, and is in the last one.
+    fn values(&self, v: &Value, locals: &Every) -> Vec<Option<Val>> {
+        (self.pictures.iter().zip(locals))
+            .map(|(at, locals)| Eval::new(self.program, Some(at)).value(v, locals))
+            .collect()
+    }
+
+    fn side(&self, v: &Value, not: bool, locals: &Every) -> Side {
+        let mut compared = Vec::new();
+        match v {
+            Value::Binary(_, a, b) => {
+                self.terms(a, locals, &mut compared);
+                self.terms(b, locals, &mut compared);
+            }
+            Value::Among(a, _) => self.terms(a, locals, &mut compared),
+            _ => compared.push(self.values(v, locals)),
+        }
+        let truth = self.values(v, locals).into_iter().map(|v| match v {
+            Some(Val::Bool(b)) => Some(b != not),
+            _ => None,
+        });
+        let truth: Vec<_> = truth.collect();
+        let known = |term: &Vec<Option<Val>>| term.iter().flatten().cloned().collect::<Vec<_>>();
+        let compared: Vec<_> = compared.iter().map(known).collect();
+        Side {
+            is: truth.last().copied().flatten(),
+            was_true: truth.contains(&Some(true)),
+            was_false: truth.contains(&Some(false)),
+            moved: compared
+                .iter()
+                .any(|term| term.iter().any(|v| *v != term[0])),
+            number: (compared.iter().flatten()).any(|v| matches!(v, Val::Number(_))),
+        }
+    }
+
+    /// The terms of a sum: one that has to stay the same does not move, and its terms do.
+    fn terms(&self, v: &Value, locals: &Every, out: &mut Vec<Vec<Option<Val>>>) {
+        match v {
+            Value::Binary(Op::Plus | Op::Minus | Op::Times, a, b) => {
+                self.terms(a, locals, out);
+                self.terms(b, locals, out);
+            }
+            Value::Minus(a) => self.terms(a, locals, out),
+            Value::Call(f, args) => match self.open(*f, args, locals) {
+                Some((body, locals)) => self.terms(body, &locals, out),
+                None => out.push(self.values(v, locals)),
+            },
+            _ => out.push(self.values(v, locals)),
+        }
+    }
+}
+
+/// `&&`: each way of one with each way of the other. `None` when they are too many.
+fn both(a: Vec<Way>, b: Vec<Way>) -> Option<Vec<Way>> {
+    let size = |ways: &[Way]| {
+        ways.iter()
+            .flatten()
+            .map(|sides| sides.len() + 1)
+            .sum::<usize>()
+    };
+    if size(&a).saturating_mul(size(&b)) > MOST_SIDES {
+        return None;
+    }
+    let join = |a: &Way, b: &Way| -> Way {
+        let with = |a: &Sides| {
+            b.iter()
+                .map(|b| [a.as_slice(), b].concat())
+                .collect::<Way>()
+        };
+        a.iter().flat_map(with).collect()
+    };
+    let with = |a: &Way| b.iter().map(|b| join(a, b)).collect::<Vec<_>>();
+    Some(a.iter().flat_map(with).collect())
+}
+
+/// Whether one side alone keeps it from happening, and the run got there: that side moved, and it
+/// is a number, or it was true before, or another side became true. A service that refunded nothing
+/// does not try `refunded && !debited`, whatever else the status was.
+fn tried(sides: &Sides) -> bool {
+    let mut missing = sides.iter().filter(|s| s.is != Some(true));
+    let (Some(one), None) = (missing.next(), missing.next()) else {
+        return false;
+    };
+    let became = |s: &Side| s.is == Some(true) && s.was_false;
+    let close = sides.len() == 1 || one.number || one.was_true || sides.iter().any(became);
+    one.is == Some(false) && one.moved && close
 }
 
 fn fixed(l: &Lit) -> Json {
