@@ -659,6 +659,17 @@ impl Reads<'_> {
     }
 }
 
+/// anabasis: the variables (indexes in `Model::vars`) a predicate on one state may read, told from
+/// its text as the memos above do. None when that cannot be told.
+pub fn state_reads(ev: &Evaluator, p: &Pred, nvars: usize) -> Option<Vec<usize>> {
+    let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
+    if !r.expr(p.e, false, &p.ctx) {
+        return None;
+    }
+    // (a prime in a predicate on one state reads the same variable)
+    Some((0..nvars).filter(|&i| r.out[0][i] || r.out[1][i]).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

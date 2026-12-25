@@ -41,6 +41,7 @@ fn make_model_coverage(
     };
     FormalModelCoverage {
         spec: spec.to_string(),
+        risk: None,
         report: ModelCoverageReport {
             spec_path: format!("models/{spec}"),
             cfg_path: None,
@@ -130,6 +131,7 @@ fn make_suite_output(
         forged_ip_specs: vec![],
         items,
         formal_coverage,
+        uncovered_by_risk: vec![],
         formal_coverage_warnings: vec![],
     }
 }
@@ -684,6 +686,7 @@ fn markdown_sanitizes_hostile_payloads_and_enforces_60k_ceiling() {
         let uncovered_action = format!("Gap_{i}_{}", "Y".repeat(300));
         cov_models.push(FormalModelCoverage {
             spec: model_name.clone(),
+            risk: None,
             report: ModelCoverageReport {
                 spec_path: format!("tla/{model_name}"),
                 cfg_path: None,

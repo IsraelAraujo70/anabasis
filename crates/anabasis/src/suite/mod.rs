@@ -30,7 +30,7 @@ pub use self::discovery::{
     LoadedSpec, SuiteListEntry, SuiteListOutput, discover_and_validate_specs, filter_specs_by_tags,
     list_suite_specs, validate_suite_params,
 };
-pub use self::formal_coverage::FormalModelCoverage;
+pub use self::formal_coverage::{FormalModelCoverage, RankedGap};
 pub use self::replays::{FailedStep, collect_failed_replays, extract_failed_step};
 pub use self::report::{
     MAX_SUITE_MARKDOWN_CHARS, SuiteItem, SuiteOutput, build_suite_output, serialize_redacted_json,

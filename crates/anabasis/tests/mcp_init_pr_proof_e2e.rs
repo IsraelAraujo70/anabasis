@@ -76,6 +76,7 @@ fn write_suite_json(path: &Path, status: SuiteStatus, replay_rel: Option<&str>) 
         forged_ip_specs: vec![],
         items: vec![item],
         formal_coverage: vec![],
+        uncovered_by_risk: vec![],
         formal_coverage_warnings: vec![],
     };
 

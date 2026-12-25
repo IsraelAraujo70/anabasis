@@ -10,6 +10,8 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 **Added**
 
+- **`suite.json` and `suite.md` order the uncovered actions by risk** (`uncovered_by_risk`, `risk` of each model). The risk of an action is the sum of the weights of the invariants that read a variable it changes, told from the model itself; an invariant weighs the share of the model's actions that do not change anything it reads, so a type check that every action touches weighs nothing. Nothing is declared by hand, and `basis` lists the invariants, the variables each reads and its weight. Each action says why it is where it is and what to do next (write a spec, observe a value, make the service do it, raise the witness budget, or review the model). An action the model cannot fire never ranks above one that can be covered. `suite.md` lists the first 15 that can be covered now. It only orders: coverage, verdicts and gates do not change. Library: `compute_model_coverage_and_risk`, `risk_of_report`, `FormalModelCoverage.risk`, `SuiteOutput.uncovered_by_risk`.
+
 - `scripts/tlc-diff.sh` compares `anabasis check` with TLC 1.7.4 on every check of a manifest: the verdict, the property violated and the number of distinct states. CI runs it on a small corpus (`crates/anabasis/tests/fixtures/tlc`).
 
 ### Reusing the environment

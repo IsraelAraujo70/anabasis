@@ -61,6 +61,14 @@ Upstream checks one model per process and says so (`src/lib.rs`).
   Dropping the workers waits for their threads to end, so that the next check
   starts without them.
 
+### To tell what a predicate reads
+
+- `src/stepmemo.rs`: `state_reads` is public. It gives the variables a predicate on
+  one state may read, told from its text by `Reads`, which the step memos already
+  use. anabasis ranks uncovered actions of a model by the invariants that read what
+  they change (`crates/anabasis/src/formal/risk.rs`). Upstream has nothing
+  equivalent.
+
 ### To stop a run at a limit
 
 Killing the process is not an option here, so `Host::cancelled` (`src/host.rs`)

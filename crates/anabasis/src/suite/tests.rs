@@ -1042,3 +1042,135 @@ steps:
     assert_eq!(reused_runs.load(Ordering::SeqCst), 2);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
+
+fn risked(
+    action: &str,
+    kind: formal::GapKind,
+    score: usize,
+    steps: Option<usize>,
+) -> formal::ActionRisk {
+    formal::ActionRisk {
+        action: action.to_string(),
+        kind,
+        score: score as f64,
+        guarded_by: (0..score).map(|i| format!("Inv{i}")).collect(),
+        changes: vec!["balance".to_string()],
+        watched_changes: usize::from(score > 0),
+        witness_steps: steps,
+        reason: format!("{action} reason"),
+        next_step: format!("{action} next"),
+    }
+}
+
+fn model_with_risk(spec: &str, actions: Vec<formal::ActionRisk>) -> FormalModelCoverage {
+    FormalModelCoverage {
+        spec: spec.to_string(),
+        report: formal::ModelCoverageReport {
+            spec_path: format!("{spec}.tla"),
+            cfg_path: None,
+            total_actions: actions.len(),
+            covered_actions: Vec::new(),
+            inferred_actions: Vec::new(),
+            simulated_actions: Vec::new(),
+            uncovered_actions: Vec::new(),
+            coverage_pct: 0.0,
+            budget: formal::WitnessBudget::default(),
+            states_explored: 0,
+        },
+        risk: Some(formal::ModelRisk {
+            basis: formal::RiskBasis::default(),
+            actions,
+        }),
+    }
+}
+
+fn output_with(coverage: Vec<FormalModelCoverage>) -> SuiteOutput {
+    build_suite_output(
+        None,
+        PathBuf::from("specs"),
+        PathBuf::from("out"),
+        1,
+        None,
+        Duration::from_millis(1),
+        Vec::new(),
+        Vec::new(),
+        coverage,
+        Vec::new(),
+    )
+}
+
+#[test]
+fn uncovered_actions_of_all_models_are_listed_by_tier_then_risk() {
+    use formal::GapKind::{RaiseBudget, ReviewModel, WriteSpec};
+    let out = output_with(vec![
+        model_with_risk(
+            "B",
+            vec![
+                risked("Stuck", ReviewModel, 0, None),
+                risked("Big", WriteSpec, 3, Some(4)),
+            ],
+        ),
+        model_with_risk(
+            "A",
+            vec![
+                risked("Slow", RaiseBudget, 0, None),
+                risked("Quick", WriteSpec, 3, Some(2)),
+                risked("Small", WriteSpec, 1, Some(1)),
+                risked("Tie", WriteSpec, 3, Some(4)),
+            ],
+        ),
+    ]);
+    let order: Vec<(&str, &str)> = out
+        .uncovered_by_risk
+        .iter()
+        .map(|g| (g.spec.as_str(), g.risk.action.as_str()))
+        .collect();
+    // What can be covered first (more invariants, then the shorter path, then the name of the action and of the model),
+    // then what needs a bigger search, then what the model cannot fire.
+    assert_eq!(
+        order,
+        [
+            ("A", "Quick"),
+            ("B", "Big"),
+            ("A", "Tie"),
+            ("A", "Small"),
+            ("A", "Slow"),
+            ("B", "Stuck")
+        ]
+    );
+    assert_eq!(
+        out.uncovered_by_risk
+            .iter()
+            .map(|g| g.rank)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6]
+    );
+
+    let md = out.render_markdown();
+    let table = md
+        .split("### Uncovered actions by risk")
+        .nth(1)
+        .expect("section");
+    let quick = table.find("`Quick`").expect("Quick listed");
+    assert!(quick < table.find("`Small`").expect("Small listed"));
+    assert!(!table.split("\n### ").next().unwrap().contains("`Stuck`"));
+    assert!(md.contains("4 can be covered now (4 listed above), 1 need a bigger witness search first, 1 cannot be fired"));
+
+    let json = serialize_redacted_json(&out).unwrap();
+    let back: SuiteOutput = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.uncovered_by_risk, out.uncovered_by_risk);
+}
+
+#[test]
+fn a_report_without_risk_is_the_report_it_was() {
+    let mut cov = model_with_risk("A", Vec::new());
+    cov.risk = None;
+    let out = output_with(vec![cov]);
+    assert!(out.uncovered_by_risk.is_empty());
+    assert!(!out.render_markdown().contains("by risk"));
+    let json = serialize_redacted_json(&out).unwrap();
+    assert!(!json.contains("uncovered_by_risk"));
+    // A `suite.json` from before the ranking still reads.
+    let back: SuiteOutput = serde_json::from_str(&json).unwrap();
+    assert!(back.uncovered_by_risk.is_empty());
+}

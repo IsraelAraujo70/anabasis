@@ -19,6 +19,7 @@ use super::conformance::{
     state_to_json_map,
 };
 use super::model::{FormalLoadError, FormalLoadErrorKind, LoadedModel, display_path, load_model};
+use super::risk::{ModelRisk, build_model_risk};
 use super::{DEFAULT_WITNESS_MAX_DEPTH, DEFAULT_WITNESS_MAX_STATES, run_in_everystate_thread};
 
 // -----------------------------------------------------------------------------
@@ -179,6 +180,16 @@ pub fn compute_model_coverage_on_model(
     runs: &[SuiteFormalRun],
     budget: WitnessBudget,
 ) -> Result<ModelCoverageReport> {
+    compute_model_coverage_and_risk_on_model(loaded, runs, budget).map(|(report, _)| report)
+}
+
+/// [`compute_model_coverage_on_model`], and the risk of each uncovered action told from the model
+/// (see [`ModelRisk`]). The coverage is the same.
+pub fn compute_model_coverage_and_risk_on_model(
+    loaded: &LoadedModel,
+    runs: &[SuiteFormalRun],
+    budget: WitnessBudget,
+) -> Result<(ModelCoverageReport, ModelRisk)> {
     let model = &loaded.model;
     let declared_actions = collect_declared_actions(model);
     let declared_set: BTreeSet<&str> = declared_actions.iter().map(String::as_str).collect();
@@ -270,7 +281,7 @@ pub fn compute_model_coverage_on_model(
         (covered_actions.len() as f64 / total_actions as f64) * 100.0
     };
 
-    Ok(ModelCoverageReport {
+    let report = ModelCoverageReport {
         spec_path: display_path(&loaded.spec_path),
         cfg_path: loaded.cfg_path.as_deref().map(display_path),
         total_actions,
@@ -281,7 +292,17 @@ pub fn compute_model_coverage_on_model(
         coverage_pct,
         budget,
         states_explored: search.states_explored,
-    })
+    };
+    let touched = all_changes(model, budget)?;
+    let risk = build_model_risk(model, &report, &touched);
+    Ok((report, risk))
+}
+
+/// The risk of the uncovered actions of an existing `report` of the model `loaded` (see
+/// [`ModelRisk`]): the same search as for the witnesses, run again for those actions.
+pub fn risk_of_report(loaded: &LoadedModel, report: &ModelCoverageReport) -> Result<ModelRisk> {
+    let touched = all_changes(&loaded.model, report.budget)?;
+    Ok(build_model_risk(&loaded.model, report, &touched))
 }
 
 /// Loads the TLA+ model in an isolated `everystate::arena::run` thread,
@@ -294,6 +315,18 @@ pub fn compute_model_coverage(
     runs: &[SuiteFormalRun],
     budget: WitnessBudget,
 ) -> std::result::Result<ModelCoverageReport, FormalLoadError> {
+    compute_model_coverage_and_risk(formal, defaults, search_roots, runs, budget)
+        .map(|(report, _)| report)
+}
+
+/// [`compute_model_coverage`], and the risk of each uncovered action (see [`ModelRisk`]).
+pub fn compute_model_coverage_and_risk(
+    formal: &FormalSpec,
+    defaults: &FormalDefaults,
+    search_roots: &[PathBuf],
+    runs: &[SuiteFormalRun],
+    budget: WitnessBudget,
+) -> std::result::Result<(ModelCoverageReport, ModelRisk), FormalLoadError> {
     let formal = formal.clone();
     let defaults = defaults.clone();
     let search_roots = search_roots.to_vec();
@@ -301,7 +334,7 @@ pub fn compute_model_coverage(
 
     run_in_everystate_thread(move || {
         let loaded = load_model(&formal, &defaults, &search_roots)?;
-        compute_model_coverage_on_model(&loaded, &runs, budget).map_err(|e| {
+        compute_model_coverage_and_risk_on_model(&loaded, &runs, budget).map_err(|e| {
             FormalLoadError::new(
                 FormalLoadErrorKind::InternalError,
                 format!("witness search failed: {e:#}"),
@@ -319,6 +352,8 @@ struct FoundWitness {
 #[derive(Default)]
 struct WitnessSearchResult {
     witnesses: BTreeMap<String, FoundWitness>,
+    /// For each action found, the variables (indexes in `model.vars`) it changes where it first fires.
+    touched: BTreeMap<String, BTreeSet<usize>>,
     states_explored: usize,
     hit_budget: bool,
 }
@@ -361,6 +396,7 @@ fn search_minimal_witnesses(
     let mut visited: HashSet<u64> = HashSet::new();
     let mut remaining = targets.clone();
     let mut found: BTreeMap<String, FoundWitness> = BTreeMap::new();
+    let mut found_from: BTreeMap<String, usize> = BTreeMap::new();
     let mut hit_budget = false;
 
     let init_states = ck
@@ -426,6 +462,7 @@ fn search_minimal_witnesses(
             // already-visited states (e.g. idempotent/self-loop actions) still
             // produce a witness.
             if remaining.remove(act_name) {
+                found_from.insert(act_name.to_string(), cur_idx);
                 let steps = reconstruct_witness(model, &nodes, cur_idx, act_idx, succ_state);
                 found.insert(
                     act_name.to_string(),
@@ -458,11 +495,138 @@ fn search_minimal_witnesses(
         }
     }
 
+    let touched = changed_variables(&ck, model, &nodes, &found_from, budget)?;
     Ok(WitnessSearchResult {
         witnesses: found,
+        touched,
         states_explored: nodes.len(),
         hit_budget,
     })
+}
+
+/// States the search for what actions change expands, whatever is covered.
+const RISK_STATES: usize = 5_000;
+
+/// For every action of the model, covered or not, the variables it changes: where the witness search
+/// first finds it, and in the steps of a breadth-first walk of the first `RISK_STATES` states. The
+/// walk is for an action with branches that change nothing where it first fires. Neither depends on
+/// what is covered, so the same model always gives the same changes.
+fn all_changes(model: &Model, budget: WitnessBudget) -> Result<BTreeMap<String, BTreeSet<usize>>> {
+    let all: BTreeSet<String> = collect_declared_actions(model).into_iter().collect();
+    let mut touched = search_minimal_witnesses(model, &all, budget)?.touched;
+    for (action, vars) in walked_changes(model, budget)? {
+        touched.entry(action).or_default().extend(vars);
+    }
+    Ok(touched)
+}
+
+fn walked_changes(
+    model: &Model,
+    budget: WitnessBudget,
+) -> Result<BTreeMap<String, BTreeSet<usize>>> {
+    let ck = Checker::new(
+        model,
+        CheckOptions {
+            check_deadlock: false,
+            record_graph: false,
+            lncheck: LnCheck::Final,
+            par: None,
+            store: None,
+            continuation: false,
+            coverage: false,
+        },
+    );
+    let fail = |e: Box<everystate::intern::Fail>| anyhow!("{}", ck.describe_err(&e, true));
+    let nvars = model.vars.len();
+    let mut states: Vec<(StateRef, usize)> = Vec::new();
+    let mut visited: HashSet<u64> = HashSet::new();
+    for state in ck.enumerate_init().map_err(fail)? {
+        if budget.respect_constraints
+            && !state_passes_constraints(&ck, model, None, &state).map_err(fail)?
+        {
+            continue;
+        }
+        if visited.insert(hash_state(&state, nvars).map_err(fail)?) {
+            states.push((state, 0));
+        }
+    }
+    let mut touched: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let (mut succs, mut acts) = (Vec::new(), Vec::new());
+    let mut next = 0;
+    while next < states.len() && next < RISK_STATES.min(budget.max_states) {
+        let (cur, depth) = states[next].clone();
+        next += 1;
+        succs.clear();
+        acts.clear();
+        ck.successors(&cur, &mut succs, &mut acts).map_err(fail)?;
+        for (succ, &act) in succs.iter().zip(acts.iter()) {
+            if budget.respect_constraints
+                && !state_passes_constraints(&ck, model, Some(&cur), succ).map_err(fail)?
+            {
+                continue;
+            }
+            let seen = touched
+                .entry(model.actions[act as usize].part_name().to_string())
+                .or_default();
+            for i in (0..nvars).filter(|i| !seen.contains(i)).collect::<Vec<_>>() {
+                if var_hash(&cur, i).map_err(fail)? != var_hash(succ, i).map_err(fail)? {
+                    seen.insert(i);
+                }
+            }
+            if depth < budget.max_depth
+                && states.len() < budget.max_states
+                && visited.insert(hash_state(succ, nvars).map_err(fail)?)
+            {
+                states.push((succ.clone(), depth + 1));
+            }
+        }
+    }
+    Ok(touched)
+}
+
+/// For each action in `found_from` (the node of the search it first fired from), the variables it
+/// changes in the steps it takes from that node. Looked at there, not over the whole search, which
+/// stops when every action is found, so what an action changes does not depend on what else is
+/// uncovered.
+fn changed_variables(
+    ck: &Checker<'_>,
+    model: &Model,
+    nodes: &[BfsNode],
+    found_from: &BTreeMap<String, usize>,
+    budget: WitnessBudget,
+) -> Result<BTreeMap<String, BTreeSet<usize>>> {
+    let nvars = model.vars.len();
+    let by_node: BTreeSet<usize> = found_from.values().copied().collect();
+    let mut touched: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let (mut succs, mut acts) = (Vec::new(), Vec::new());
+    for idx in by_node {
+        let cur = &nodes[idx].state;
+        succs.clear();
+        acts.clear();
+        ck.successors(cur, &mut succs, &mut acts)
+            .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
+        for (next, &act) in succs.iter().zip(acts.iter()) {
+            let name = model.actions[act as usize].part_name();
+            if found_from.get(name) != Some(&idx) {
+                continue;
+            }
+            if budget.respect_constraints
+                && !state_passes_constraints(ck, model, Some(cur), next)
+                    .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
+            {
+                continue;
+            }
+            let seen = touched.entry(name.to_string()).or_default();
+            for i in 0..nvars {
+                if var_hash(cur, i).map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
+                    != var_hash(next, i).map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
+                {
+                    seen.insert(i);
+                }
+            }
+        }
+    }
+    Ok(touched)
 }
 
 fn state_passes_constraints(
@@ -484,6 +648,12 @@ fn state_passes_constraints(
         }
     }
     Ok(true)
+}
+
+fn var_hash(state: &StateRef, i: usize) -> R<u64> {
+    let mut h = Hasher::new();
+    h.value(&state.get(i))?;
+    Ok(h.finish())
 }
 
 fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
