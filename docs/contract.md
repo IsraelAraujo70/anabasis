@@ -2174,6 +2174,13 @@ trigger(release, command('node', 'scripts/release.mjs', '{id}'))                
 
 A scenario with a flow that nothing makes begin is `not_run` (exit `2`), with the line to write.
 
+**Logs.** A scenario that did not pass has in its evidence what its services wrote, `service-<name>.log`,
+also when one of them never answered. It is the last 1 MiB of the `log_file` of the service, or what a service
+with `start` wrote in its output. For one that `lifecycle.up` starts, say its `log_file` in
+`anabasis.yaml`. It goes through the redaction of [section 7](#7-evidence-redaction--replay-guarantees), and
+the credentials of its environment and the passwords of URLs are taken out too. A secret that the service made up
+itself and writes in plain text is not known to anybody: see it before you publish the folder.
+
 **Exit codes:** `3` when some scenario is `invalid`, then `1` when one failed, then `2` when one
 is `inconclusive` or `not_run`, and `0` when all passed. Other errors of the file or of the
 options are `3`. `--name` chooses scenarios by the names of `check`.
@@ -2189,7 +2196,7 @@ added; `version` changes when one is renamed or goes away.
 | Field | Meaning |
 |---|---|
 | `version`, `experimental`, `file`, `sha`, `status`, `exit_code`, `out` | `status` as of a scenario |
-| `scenarios[]` | `name`, `text`, `file`, `line`, `kind` (`scenario` or `regression`), `status` (`passed`, `failed`, `inconclusive`, `not_run`, `invalid`), `cause` ([6.5](#65-cause-timing-and-environment-reuse)), `message`, `order`, `steps`, `claims`, `rules`, `not_read` (`what`, `why`), `warnings`, `evidence`, `replay`, `duration_ms` |
+| `scenarios[]` | `name`, `text`, `file`, `line`, `kind` (`scenario` or `regression`), `status` (`passed`, `failed`, `inconclusive`, `not_run`, `invalid`), `cause` ([6.5](#65-cause-timing-and-environment-reuse)), `message`, `order`, `steps`, `claims`, `rules`, `not_read` (`what`, `why`), `warnings`, `evidence`, `replay`, `logs`, `duration_ms` |
 | `scenarios[].order` | `{ by: "postgres", times, every_switch, orders }` or `{ by: "chance", times, why }`. Absent without `together` |
 | `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`by`: `http`, `sql`, `command` or `clock`; `method`, `path`, `persona`, `body`; `sql`, `with`; `command`; `seconds`; `status`, `response`), or `provider` (`name`, `call`, `answer`, `reply`) |
 | `scenarios[].claims[]` | Each `expect` and `until`: `kind`, `text`, `file`, `line`, `status`, `seen`, `expected`, `found`, `read`, `why`, `evidence` |

@@ -495,6 +495,10 @@ impl Workbench {
                 opts.skip_formal,
                 opts.reused_containers,
             )?;
+            if opts.service_logs {
+                let place = |log: &str| Ok(self.config_dir.join(log));
+                self.keep_service_logs(spec, &result, place)?;
+            }
             if opts.generate_replay {
                 attach_run_replay(spec, &mut result, None);
             }
@@ -525,11 +529,46 @@ impl Workbench {
         };
 
         let mut result = self.run_once_in_context(spec, &ctx, &opts)?;
+        if opts.service_logs {
+            self.keep_service_logs(spec, &result, |log| ctx.resolve_worktree_path(log))?;
+        }
         if opts.generate_replay {
             let sha_opt = (!ctx.sha.is_empty()).then_some(ctx.sha.as_str());
             attach_run_replay(spec, &mut result, sha_opt);
         }
         Ok(result)
+    }
+
+    /// What the services wrote, as `service-<name>.log` in the evidence of a run that did not pass.
+    /// One without `log_file` that anabasis starts writes there already, and is redacted always.
+    fn keep_service_logs(
+        &self,
+        spec: &ReproductionSpec,
+        result: &RunResult,
+        place: impl Fn(&str) -> Result<PathBuf>,
+    ) -> Result<()> {
+        let mut secrets = result.secrets.clone();
+        let slots = self.config.slots.iter().flat_map(|s| &s.env);
+        let services = self.config.services.values().flat_map(|s| &s.env);
+        let env = slots.chain(services).chain(&spec.requires.env);
+        let hidden = env.filter(|(name, _)| env_guard::is_credential_env(name));
+        secrets.extend(hidden.map(|(_, value)| value.clone()));
+        let role = self.config.database.as_ref().and_then(|d| d.role.as_ref());
+        secrets.extend(role.map(|r| r.password.clone()));
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+
+        for (name, service) in &self.config.services {
+            let own = result.evidence_dir.join(format!("service-{name}.log"));
+            let from = match &service.log_file {
+                Some(_) if result.outcome == Outcome::Pass => continue,
+                Some(log) => place(log)?,
+                None => own.clone(),
+            };
+            if from.is_file() {
+                crate::redact::log(&from, &own, &secrets)?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs one spec in `ctx`. With a [`WarmEnvironment`] in `opts` the run takes the environment

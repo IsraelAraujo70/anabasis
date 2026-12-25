@@ -16,7 +16,7 @@
 //! outside this module.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -97,6 +97,39 @@ pub fn is_secret_field(key: &str) -> bool {
         "qr_code",
     ];
     SUBSTRINGS.iter().any(|s| k.contains(s)) || EXACT.contains(&k.as_str())
+}
+
+/// The password of a URL, as in `postgres://user:password@host`.
+static URL_PASSWORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(://[^\s:/@]*:)[^\s/@]+@").unwrap());
+/// The most of a log that goes to the evidence, from its end.
+const LOG_BYTES: u64 = 1 << 20;
+
+/// Writes the end of the log of a service in the evidence, line by line through [`value`] or
+/// [`text`]. A service may write its own configuration there, so the passwords of URLs go too.
+pub fn log(from: &Path, to: &Path, secrets: &[String]) -> Result<()> {
+    let mut file = File::open(from)?;
+    let skipped = file.metadata()?.len().saturating_sub(LOG_BYTES);
+    file.seek(SeekFrom::Start(skipped))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let all = String::from_utf8_lossy(&bytes);
+    let mut lines = all.lines();
+    let mut out = String::new();
+    if skipped > 0 {
+        // The first line is not whole, and half of a secret would not be known.
+        lines.next();
+        out.push_str(&format!("(the {skipped} bytes before this are not here)\n"));
+    }
+    for line in lines {
+        let line = match serde_json::from_str::<Value>(line) {
+            Ok(json @ (Value::Object(_) | Value::Array(_))) => value(&json, secrets).to_string(),
+            _ => text(line, secrets),
+        };
+        out.push_str(&URL_PASSWORD.replace_all(&line, format!("${{1}}{REDACTED}@")));
+        out.push('\n');
+    }
+    std::fs::write(to, out).with_context(|| format!("failed to write '{}'", to.display()))
 }
 
 /// Marks `input` to be truncated to at most `max` characters (with `…`) at the
@@ -626,5 +659,19 @@ mod tests {
         let long = one_line(&"a".repeat(300));
         assert_eq!(long.chars().count(), MAX_ONE_LINE + 1);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn the_end_of_a_long_log_begins_at_a_whole_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+        let secret = "s3cr3t-value".to_string();
+        let line = format!("{secret} {}\n", "x".repeat(1000));
+        std::fs::write(&from, line.repeat(1500)).unwrap();
+        log(&from, &to, &[secret]).unwrap();
+        let out = std::fs::read_to_string(to).unwrap();
+        assert!(out.starts_with("(the "), "{}", out.lines().next().unwrap());
+        assert!(out.lines().skip(1).all(|l| l.starts_with("<redacted> x")));
+        assert!(!out.contains("value"));
     }
 }

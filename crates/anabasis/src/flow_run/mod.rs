@@ -311,6 +311,7 @@ impl Runner<'_> {
                 sha: self.options.sha.and(self.sha),
                 out_dir: Some(&dir),
                 skip_formal: true,
+                service_logs: true,
                 ..self.session.run_options()
             },
         )
