@@ -17,7 +17,8 @@ pub(crate) enum Scenic {
     /// `called()`, or `answers(...)`, of what stands for a provider. `None` when nothing that
     /// `run` serves does.
     Provider(Option<String>, Option<String>),
-    Until,
+    /// With how many seconds it waits, when the file says it.
+    Until(Option<u64>),
     Expect,
 }
 
@@ -119,7 +120,7 @@ impl FlowFile {
                     SceneKind::Answers(p, word) => {
                         Scenic::Provider(self.stands_for(*p), Some(word.clone()))
                     }
-                    SceneKind::Until(_) => Scenic::Until,
+                    SceneKind::Until(_, within) => Scenic::Until(*within),
                     SceneKind::Expect { .. } => Scenic::Expect,
                 };
                 (place.line, place.text.to_string(), scene)

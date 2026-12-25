@@ -315,6 +315,17 @@ fn an_until_waits_and_gives_up_at_its_deadline() {
     );
     ran.says(1, &["did not come true", "orders[a].status = \"ASKED\""]);
 
+    // The file knows which step is slow, and the others do not pay for it.
+    let own = |f: String| f.replace("=== 'PAID'))\n", "=== 'PAID'), { within: '2s' })\n");
+    let dir = shop("stuck", own);
+    let ran = run(dir.path(), &["shop.ts", "--name", "*there"]);
+    ran.says(1, &["did not come true"]);
+    let message = &ran.json["scenarios"][0]["message"];
+    assert!(
+        message.to_string().contains("did not come true in 2 s"),
+        "{message}"
+    );
+
     let dir = shop("twice", |f| f);
     let ran = run(dir.path(), &["shop.ts", "--name", "*there"]);
     ran.says(1, &["never 'charged twice'", "orders[a].charges = 2"]);

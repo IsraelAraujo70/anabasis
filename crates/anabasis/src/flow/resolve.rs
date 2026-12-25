@@ -556,7 +556,7 @@ impl Resolver {
         flows.iter().for_each(|f| uses.flow(f));
         self.nevers.iter().for_each(|n| uses.value(&n.is));
         for scene in self.scenarios.iter().flat_map(|s| &s.steps) {
-            if let SceneKind::Until(is) | SceneKind::Expect { is, .. } = &scene.kind {
+            if let SceneKind::Until(is, _) | SceneKind::Expect { is, .. } = &scene.kind {
                 uses.value(is);
             }
         }
@@ -593,7 +593,7 @@ impl Resolver {
         for s in &self.scenarios {
             let last = s.steps.last().map(|s| &s.kind);
             if !s.regression
-                && !matches!(last, Some(SceneKind::Until(_) | SceneKind::Expect { .. }))
+                && !matches!(last, Some(SceneKind::Until(..) | SceneKind::Expect { .. }))
             {
                 all.push((
                     s.at,
@@ -1202,6 +1202,33 @@ impl Resolver {
         Ok(Named::Provider(id, label))
     }
 
+    /// `{ within: '90s' }`, in seconds.
+    fn within(&mut self, options: &Expr) -> Read<u64> {
+        const WRITE: &str = "write how long to wait: `{ within: '90s' }`, or `'5m'`";
+        let ExprKind::Object(props) = &options.kind else {
+            return refuse(options.at, WRITE);
+        };
+        let [only] = props.as_slice() else {
+            return refuse(options.at, WRITE);
+        };
+        if only.name != "within" {
+            return refuse(only.at, format!("`until` has no option `{}`", only.name));
+        }
+        let text = self.text(Some(&only.value), options, "how long to wait")?;
+        let unit = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        let one = match unit {
+            "s" => Some(1),
+            "m" => Some(60),
+            _ => None,
+        };
+        let number = text[..text.len() - unit.len()].parse::<u64>().ok();
+        match number.zip(one).and_then(|(n, one)| n.checked_mul(one)) {
+            // What a clock can add to now.
+            Some(seconds @ 1..=86_400) => Ok(seconds),
+            _ => refuse(only.value.at, WRITE),
+        }
+    }
+
     fn crashes(&mut self, call: &Expr) -> Read<()> {
         let (_, args) = called(call).expect("a call");
         if self.crashes.is_some() {
@@ -1415,7 +1442,7 @@ impl Resolver {
         let mut outside: Vec<(At, &Value)> = self.nevers.iter().map(|n| (n.at, &n.is)).collect();
         outside.extend(self.starts.iter().map(|(at, v)| (*at, v)));
         for scene in self.scenarios.iter().flat_map(|s| &s.steps) {
-            if let SceneKind::Until(is) | SceneKind::Expect { is, .. } = &scene.kind {
+            if let SceneKind::Until(is, _) | SceneKind::Expect { is, .. } = &scene.kind {
                 outside.push((scene.at, is));
             }
         }
@@ -1595,11 +1622,15 @@ impl Resolver {
         match self.word_called(step) {
             Some("until") => {
                 let (_, args) = called(step).expect("a call");
+                let (args, within) = match args {
+                    [is, options] => (std::slice::from_ref(is), Some(self.within(options)?)),
+                    _ => (args, None),
+                };
                 match self.wait_for("until", step, step, args)? {
                     (Value::Wait(w), _) => match w.kind {
                         WaitKind::Until(is) => {
                             self.changes_sometime(step.at, &is)?;
-                            Ok(SceneKind::Until(is))
+                            Ok(SceneKind::Until(is, within))
                         }
                         _ => unreachable!("it is an `until`"),
                     },
@@ -2844,6 +2875,13 @@ impl Resolver {
                 None => Ok((wait(WaitKind::Turn, "commit".into(), call.at), None)),
             },
             "until" => {
+                if let [_, options] = args {
+                    return refuse(
+                        options.at,
+                        "`within` is how long a test waits, so it is only for an `until` of a \
+                         `scenario`: the design has no seconds",
+                    );
+                }
                 let [
                     Expr {
                         kind: ExprKind::Function(f),

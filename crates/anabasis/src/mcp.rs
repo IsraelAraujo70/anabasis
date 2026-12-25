@@ -927,7 +927,7 @@ pub fn list_tools() -> Vec<Value> {
                     "list": { "type": "boolean", "description": "Folder only: list the specs without running them." },
                     "names": { "type": "array", "items": { "type": "string" }, "description": "Flow file only: run the scenarios with these names, as `check` has them; `*` matches any text." },
                     "tries": { "type": "integer", "minimum": 1, "description": "Flow file only: clean runs of a scenario with a `together`, each in another order when Postgres can be ordered." },
-                    "until_s": { "type": "integer", "minimum": 1, "description": "Flow file only: seconds that each `until` waits (default: 30)." }
+                    "until_s": { "type": "integer", "minimum": 1, "description": "Flow file only: seconds that an `until` waits when it does not say `within` (default: 30)." }
                 }
             }
         }),

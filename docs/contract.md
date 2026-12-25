@@ -1993,7 +1993,7 @@ a change made meanwhile. A function that calls another which waits is `async`.
 | `await pay('t1')` | Begins a flow of the file. It ends when the run does, or when the run waits for a provider that this scenario speaks for. A call that is refused ends at once |
 | `await together(pay('t1'), pay('t1'))` | Begins several, in any order, and ends when all have |
 | `await bank.called()`, `await bank.answers('paid')` | A named provider was asked; it answers this. A provider with one of these in the scenario says nothing else |
-| `await until(() => ...)` | Waits for it to happen. It passes when some order of events gets there, and what comes after sees only the orders that did |
+| `await until(() => ...)`, `await until(() => ..., { within: '90s' })` | Waits for it to happen. `within` is how long a test waits, and changes nothing in the design. It passes when some order of events gets there, and what comes after sees only the orders that did |
 | `expect(x).toBe(y)`, `expect(x).toBeOneOf([y, z])` | At this line it is so, in **every** order of events that gets here. Two results that are both right are written with `toBeOneOf` |
 
 It fails (exit `1`) when an `expect` finds something else in some order, told step by
@@ -2001,7 +2001,10 @@ step with the value that it found, or when no order gets past a step, with the l
 the first one.
 
 Only the flows that it calls begin, and the consumers. Time passes only during an `until`: that is when
-the flows of `clock` may begin. What only a fault causes does not happen: a `maybe` is
+the flows of `clock` may begin. **Any of them, during any `until`**, also one that waits for something else. So an
+`expect` that looks obvious may fail: after `await until(() => order.status === 'PAID')`, a job that
+releases the money after some days may have run already, and `expect(wallet.held).toBe(4)` is not so in every order. Write
+`toBeOneOf`, or put the `expect` before the `until`. What only a fault causes does not happen: a `maybe` is
 false and nobody dies, since a test cannot make them happen. The rules of the design see
 all of that. A `scenario` that does not end with `until` or `expect` says little, and
 gets a warning. A `regression` may end anywhere, since the rules are what it is for.
@@ -2107,7 +2110,8 @@ rule over it would say nothing.
    or 3xx when it is accepted, 4xx for `refused()`. A 5xx always fails.
 4. After each step the service is read, and every `never` is held to it. When something seems
    wrong and it reads more than one place, which are not of the same moment, it is read once more.
-5. `until` reads again until it is true, for `--until-s` seconds (default 30), and stops at once when
+5. `until` reads again until it is true, for the time that it says (`await until(() => ..., { within: '90s' })`,
+   or `'5m'`), or else for `--until-s` seconds (default 30), and stops at once when
    a look finds a broken `never`. `expect` reads once.
 
 **Green needs proof.** `never`, `expect` and `until` are three-valued: what needs a field that

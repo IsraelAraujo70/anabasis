@@ -122,7 +122,7 @@ impl Plan {
                      `answers(bank, 'bank')`, without modes"
                         .into(),
                 ),
-                Scenic::Provider(Some(_), _) | Scenic::Until | Scenic::Expect => None,
+                Scenic::Provider(Some(_), _) | Scenic::Until(_) | Scenic::Expect => None,
             }?;
             Some(format!("line {line}: {why}"))
         };
@@ -270,7 +270,10 @@ impl Plan {
                         Asks::Answers { step, design },
                     ));
                 }
-                Scenic::Until => steps.push(look(name, Asks::Until { step, within })),
+                Scenic::Until(own) => {
+                    let within = own.map_or(within, Duration::from_secs);
+                    steps.push(look(name, Asks::Until { step, within }));
+                }
                 Scenic::Expect => steps.push(look(name, Asks::Expect { step })),
                 Scenic::Provider(provider, answer) => {
                     steps.push(Step::Provider(ProviderStep {

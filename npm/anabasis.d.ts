@@ -72,8 +72,11 @@ export function clock(what: string): Promise<void>
 export function someone(what: string): Promise<void>
 /** The write is saved. Others may get in before the next line. */
 export function commit(): Promise<void>
-/** Waits until it is true. */
-export function until(is: () => boolean): Promise<void>
+/**
+ * Waits until it is true. In a `scenario`, `within` (`'90s'`, `'5m'`) is how long a test waits, and time may
+ * pass meanwhile: a flow of `clock` may begin during any `until`, and what comes after has to be right with it.
+ */
+export function until(is: () => boolean, options?: { within: `${number}s` | `${number}m` }): Promise<void>
 
 type Provider<A> = {
   (): Promise<A>

@@ -361,8 +361,9 @@ pub enum SceneKind {
     Called(FunctionId),
     /// The provider answers this.
     Answers(FunctionId, String),
-    /// The path goes on when this is true, and time may pass until then.
-    Until(Value),
+    /// The path goes on when this is true, and time may pass until then. A test waits this many
+    /// seconds, when the file says it.
+    Until(Value, Option<u64>),
     /// Whatever the order of events that got here, this value is as expected.
     Expect { value: Value, is: Value },
 }

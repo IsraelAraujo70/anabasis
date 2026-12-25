@@ -377,7 +377,7 @@ impl ScenarioRun {
             claims: (steps.iter())
                 .filter_map(|(line, text, scene)| {
                     let kind = match scene {
-                        crate::flow::Scenic::Until => Kind::Until,
+                        crate::flow::Scenic::Until(_) => Kind::Until,
                         crate::flow::Scenic::Expect => Kind::Expect,
                         _ => return None,
                     };
