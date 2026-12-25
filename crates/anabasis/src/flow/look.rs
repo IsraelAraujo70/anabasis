@@ -232,9 +232,8 @@ impl Look {
     /// Whether the value of a field is not to be shown.
     fn is_secret(&self, (e, _, f): Cell) -> bool {
         let place = self.place(e, f);
-        let place = place.as_ref().and_then(|(_, _, p)| p.rsplit('.').next());
         is_secret_field(&self.program().entities[e].fields[f].name)
-            || place.is_some_and(is_secret_field)
+            || place.is_some_and(|(_, _, p)| p.split('.').any(is_secret_field))
     }
 
     /// Where a field is read: the place that names it, or else the one for all the fields. A

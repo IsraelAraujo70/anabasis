@@ -196,6 +196,14 @@ readFrom(x, GET('/x'), { code: 'data.token' })";
     let text = serde_json::to_string(&seen).unwrap();
     assert!(text.contains("before the first step `x.pin` is"), "{text}");
     assert!(!text.contains("9876") && !text.contains("1234"), "{text}");
+    let inside = data.replace("data.token", "token.value");
+    let x = serde_json::json!({ "n": 0, "pin": 1234, "token": { "value": 9876 } });
+    let seen = start(&inside, &[("/x", x)]).unwrap();
+    let text = serde_json::to_string(&seen).unwrap();
+    assert!(
+        text.contains("`x.code` is") && !text.contains("9876"),
+        "{text}"
+    );
     let why = start(data, &[("/x", body(1234.into(), "tk-55".into()))]).unwrap_err();
     assert!(why.contains("`x.code`") && !why.contains("tk-55"), "{why}");
 }

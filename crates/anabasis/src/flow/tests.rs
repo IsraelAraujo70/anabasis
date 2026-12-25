@@ -324,7 +324,11 @@ fn the_top_of_the_file_is_checked() {
         ("readFrom(rows, table('r', 'true'))", "say which row it is"),
         (
             "readFrom(rows, table('r', \"id = '{id}'\"))",
-            "leave the quotes out",
+            "take `{id}` out of the quotes",
+        ),
+        (
+            "readFrom(rows, table('r', \"a = 'it''s' AND id = 'r-{id}'\"))",
+            "take `{id}` out of the quotes",
         ),
         ("readFrom(w, GET('/s'), 'data')", "say where the field goes"),
         (

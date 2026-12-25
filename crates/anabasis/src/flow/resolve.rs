@@ -1819,14 +1819,18 @@ impl Resolver {
                 },
             );
         }
-        let quoted = |sql: &str| sql.contains("'{id}'");
+        // A `''` inside a text ends it and begins it again, which is the same here.
+        let quoted = |sql: &str| {
+            let mut texts = sql.split('\'').skip(1).step_by(2);
+            texts.any(|text| text.contains("{id}"))
+        };
         if let Origin::Table { condition, .. } = from
             && (quoted(condition)
                 || matches!(fields, Places::Named(all) if all.iter().any(|(_, p)| quoted(p))))
         {
             return refuse(
                 at,
-                "leave the quotes out: `{id}` is a parameter, `id = {id}`",
+                "take `{id}` out of the quotes: it is a parameter, `id = {id}` or `id = 'ord-' || {id}`",
             );
         }
         if let Places::Pattern(p) = fields
