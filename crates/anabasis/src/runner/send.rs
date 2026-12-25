@@ -257,7 +257,10 @@ fn go_on(
     let started = Instant::now();
     let asked_again = || Ok("the service asked again".to_string());
     let had = responses.len();
-    while !ctx.pending.is_empty() && responses.len() == had {
+    let held =
+        |ctx: &ExecCtx<'_>| -> usize { ctx.target.stand_ins.values().map(|s| s.held_now()).sum() };
+    // A call that is still held waits for an answer that comes later, and not for this one.
+    while held(ctx) < ctx.pending.len() && responses.len() == had {
         responses.extend(take_responses(ctx));
         if held_ever(ctx) > before {
             return asked_again();
@@ -272,7 +275,7 @@ fn go_on(
         }
         sleep(POLL);
     }
-    if alone {
+    if alone && ctx.pending.is_empty() {
         return Ok("the call of the test ended".into());
     }
     let asks = s.look.asks();
@@ -294,8 +297,7 @@ fn go_on(
         match &last {
             Some((before, since)) if *before == now && !news => {
                 // Another call that is still open most likely ends now, unless it is held.
-                let held = ctx.target.stand_ins.values().any(|s| s.waiting().is_some());
-                let enough = match ctx.pending.is_empty() || held {
+                let enough = match held(ctx) >= ctx.pending.len() {
                     true => QUIET,
                     false => BLOCKED,
                 };

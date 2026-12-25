@@ -655,3 +655,54 @@ fn a_scenario_that_answers_is_held_to_the_same_rules() {
         &["stands for 'BANK_URL', which something else already sets"],
     );
 }
+
+/// The worker of the first call asks the bank, and the second call asks and waits for its turn.
+#[test]
+fn an_answer_does_not_wait_for_a_call_that_is_still_held() {
+    let dir = till("");
+    let both = "import http.server, json, os, threading, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+state = {'a': 'NEW', 'b': 'NEW'}
+def ask(name):
+    request = urllib.request.Request(os.environ['BANK_URL'] + '/charges/' + name, b'{}', method='POST')
+    opener.open(request, timeout=20).read()
+    state[name] = 'PAID'
+class S(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, body):
+        text = json.dumps(body).encode()
+        self.send_response(code); self.send_header('content-length', str(len(text))); self.end_headers()
+        self.wfile.write(text)
+    def do_GET(self): self.reply(200, state)
+    def do_POST(self):
+        name = self.path[-1]
+        if name == 'a':
+            threading.Thread(target=ask, args=(name,)).start()
+            return self.reply(202, {})
+        ask(name)
+        self.reply(200, {})
+http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), S).serve_forever()
+";
+    let flow = "import { answers, expect, flow, GET, never, one, oneOf, POST, provider, readFrom, scenario, service } from 'anabasis'
+const s = one('S', { a: ['NEW', 'PAID'], b: ['NEW', 'PAID'] })
+const bank = provider('bank', () => oneOf('paid'))
+const first = flow('first', async () => { await POST('/a'); await bank(); s.a = 'PAID' })
+const second = flow('second', async () => { await POST('/b'); await bank(); s.b = 'PAID' })
+never('second alone', () => s.b === 'PAID' && s.a === 'NEW')
+scenario('one by one', async () => {
+  await first()
+  await bank.called()
+  await second()
+  await bank.answers('paid')
+  await bank.answers('paid')
+  expect(s.b).toBe('PAID')
+})
+service('till')
+answers(bank, 'bank')
+readFrom(s, GET('/s'))
+";
+    std::fs::write(dir.path().join("till.py"), both).unwrap();
+    std::fs::write(dir.path().join("till.ts"), flow).unwrap();
+    let ran = run(dir.path(), &["till.ts", "--until-s", "4"]);
+    ran.says(0, &[]);
+}

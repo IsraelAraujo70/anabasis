@@ -76,6 +76,8 @@ struct State {
     /// Calls whose answer nobody was there to hear.
     unheard: Vec<String>,
     stopped: bool,
+    /// What the run found to be secret.
+    secrets: Vec<String>,
 }
 
 struct Inner {
@@ -181,8 +183,8 @@ impl Inner {
     }
 
     fn write_log(&self, line: &Value) {
-        let line = redact::value(line, &[]).to_string();
-        let _state = self.lock();
+        let state = self.lock();
+        let line = redact::value(line, &state.secrets).to_string();
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&self.log) {
             let _ = writeln!(file, "{line}");
         }
@@ -202,6 +204,11 @@ impl Handle {
     /// The call that is answered next, when one waits.
     pub fn waiting(&self) -> Option<Value> {
         self.0.lock().held.front().map(|h| h.shown.clone())
+    }
+
+    /// How many calls wait for an answer.
+    pub fn held_now(&self) -> usize {
+        self.0.lock().held.len()
     }
 
     /// Gives this answer to the call that has waited for longest. `None` when none waits, and an
@@ -252,11 +259,16 @@ impl Handle {
         Value::Object(all)
     }
 
-    /// Hides in the log what the run found to be secret.
+    /// Hides in the log what the run found to be secret, also in what is still to come.
     pub fn mask_log(&self, secrets: &[String]) {
-        let _state = self.0.lock();
+        let mut state = self.0.lock();
+        state.secrets = secrets.to_vec();
         if let Ok(text) = std::fs::read_to_string(&self.0.log) {
-            let _ = std::fs::write(&self.0.log, redact::mask_text(&text, secrets));
+            let lines = text.lines().map(|line| match serde_json::from_str(line) {
+                Ok(line) => format!("{}\n", redact::value(&line, secrets)),
+                Err(_) => format!("{}\n", redact::text(line, secrets)),
+            });
+            let _ = std::fs::write(&self.0.log, lines.collect::<String>());
         }
     }
 

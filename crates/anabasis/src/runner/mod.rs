@@ -521,8 +521,8 @@ pub fn execute(
 
     // Always rewrite steps.jsonl atomically with every secret gathered during the run
     // (including error paths), preserving the original error if one occurred.
-    let result = writer.finish_with(run_res, &secrets)?;
     target.stand_ins.values().for_each(|s| s.mask_log(&secrets));
+    let result = writer.finish_with(run_res, &secrets)?;
     Ok(result.finalize_redacted(&secrets))
 }
 
