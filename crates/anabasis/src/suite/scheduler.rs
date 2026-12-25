@@ -10,6 +10,7 @@ use crate::cause::{Cause, PhaseTimings};
 use crate::formal::FormalReport;
 use crate::redact;
 use crate::runner::{FormalSummary, Outcome, RunResult};
+use crate::spec::{ReproductionSpec, Step};
 
 use super::discovery::LoadedSpec;
 use super::report::SuiteItem;
@@ -251,18 +252,42 @@ where
     )
 }
 
+/// A guess of how long a spec takes, in seconds: what it says it sleeps and may wait, over a base for
+/// everything else. It only has to tell the few specs that wait for minutes from the others.
+fn expected_s(spec: &ReproductionSpec) -> u64 {
+    let waits = spec.steps.iter().map(|step| match step {
+        Step::Sleep(s) => s.seconds,
+        Step::WaitUntil(w) => w.timeout_s,
+        _ => 0,
+    });
+    waits.fold(5, u64::saturating_add)
+}
+
+/// The place in `waiting` of the spec that may take longest, the first of them in file order.
+fn longest(waiting: &[usize], expected: &[u64]) -> Option<usize> {
+    let places = waiting.iter().enumerate();
+    places
+        .max_by_key(|(at, idx)| (expected[**idx], std::cmp::Reverse(*at)))
+        .map(|(at, _)| at)
+}
+
 /// Which of the specs in `waiting` a worker starts next, when `environments[i]` is the environment of
-/// spec `i` and `held[w]` the one worker `w` has. It goes on with its own. Then it takes the largest
-/// group no other worker is on, and only when there is none it starts a second copy of one, for the
-/// group with the most specs left. File order decides the rest.
+/// spec `i`, `expected[i]` how long it may take and `held[w]` the environment worker `w` has. It goes
+/// on with its own. Then it takes the longest group no other worker is on, and only when there is none
+/// it starts a second copy of one, for the group with the most left. In a group the longest spec goes
+/// first, so that none starts when the other workers are about to finish. File order decides the rest.
 fn next_spec(
     waiting: &[usize],
     environments: &[String],
+    expected: &[u64],
     held: &[Option<&str>],
     worker: usize,
 ) -> Option<usize> {
     let of = |idx: usize| environments[idx].as_str();
-    let left = |env: &str| waiting.iter().filter(|i| of(**i) == env).count();
+    let left = |env: &str| {
+        let group = waiting.iter().filter(|i| of(**i) == env);
+        group.fold(0, |sum: u64, i| sum.saturating_add(expected[*i]))
+    };
     waiting
         .iter()
         .enumerate()
@@ -270,7 +295,13 @@ fn next_spec(
             let env = of(**idx);
             let own = held[worker] == Some(env);
             let free = !held.contains(&Some(env));
-            (own, free, left(env), std::cmp::Reverse(*at))
+            (
+                own,
+                free,
+                left(env),
+                expected[**idx],
+                std::cmp::Reverse(*at),
+            )
         })
         .map(|(at, _)| at)
 }
@@ -297,10 +328,21 @@ where
     let waiting: Vec<usize> = (0..specs.len()).collect();
     let held: Vec<Option<&str>> = vec![None; workers];
     let queue = Mutex::new((waiting, held));
+    // One worker takes as long in any order: it keeps the one of the files.
+    let expected: Vec<u64> = specs
+        .iter()
+        .map(|loaded| {
+            if workers > 1 {
+                expected_s(&loaded.spec)
+            } else {
+                1
+            }
+        })
+        .collect();
 
     std::thread::scope(|scope| {
         for worker in 0..workers {
-            let (queue, results) = (&queue, &results);
+            let (queue, results, expected) = (&queue, &results, &expected);
             let (init_worker, run_attempt) = (&init_worker, &run_attempt);
             scope.spawn(move || {
                 let mut worker_state = init_worker();
@@ -309,8 +351,10 @@ where
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         let (waiting, held) = &mut *q;
                         let at = match environments {
-                            Some(environments) => next_spec(waiting, environments, held, worker),
-                            None => (!waiting.is_empty()).then_some(0),
+                            Some(environments) => {
+                                next_spec(waiting, environments, expected, held, worker)
+                            }
+                            None => longest(waiting, expected),
                         };
                         let idx = at.map(|at| waiting.remove(at));
                         held[worker] = idx.zip(environments).map(|(i, e)| e[i].as_str());
@@ -407,13 +451,14 @@ where
 mod tests {
     use super::*;
 
-    /// The specs `worker` takes one after the other, by name.
-    fn taken(environments: &str, held: &[Option<&str>], worker: usize) -> String {
+    /// The specs `worker` takes one after the other, by the name of their environment, when each one
+    /// may take `expected` seconds.
+    fn taken(environments: &str, expected: &[u64], held: &[Option<&str>], worker: usize) -> String {
         let environments: Vec<String> = environments.chars().map(String::from).collect();
         let mut held = held.to_vec();
         let mut waiting: Vec<usize> = (0..environments.len()).collect();
         let mut taken = String::new();
-        while let Some(at) = next_spec(&waiting, &environments, &held, worker) {
+        while let Some(at) = next_spec(&waiting, &environments, expected, &held, worker) {
             let env = environments[waiting.remove(at)].as_str();
             held[worker] = Some(env);
             taken.push_str(env);
@@ -423,9 +468,21 @@ mod tests {
 
     #[test]
     fn a_worker_goes_on_with_its_environment_and_leaves_the_others_theirs() {
-        assert_eq!(taken("abab", &[None], 0), "aabb");
-        assert_eq!(taken("abbcb", &[None], 0), "bbbac");
+        assert_eq!(taken("abab", &[1; 4], &[None], 0), "aabb");
+        assert_eq!(taken("abbcb", &[1; 5], &[None], 0), "bbbac");
         // Worker 1 is on `b`, the largest: worker 0 joins it only when nothing else is left.
-        assert_eq!(taken("abbcbb", &[Some("a"), Some("b")], 0), "acbbbb");
+        let held = [Some("a"), Some("b")];
+        assert_eq!(taken("abbcbb", &[1; 6], &held, 0), "acbbbb");
+    }
+
+    #[test]
+    fn a_spec_that_waits_for_minutes_does_not_start_last() {
+        assert_eq!(taken("aabc", &[5, 5, 5, 600], &[None], 0), "caab");
+        let environments = ["a", "a", "a"].map(String::from);
+        let next = |expected: &[u64]| next_spec(&[0, 1, 2], &environments, expected, &[None], 0);
+        assert_eq!(next(&[5, 5, 185]), Some(2));
+        assert_eq!(next(&[5, 5, 5]), Some(0), "file order decides a tie");
+        assert_eq!(longest(&[0, 1, 2], &[5, 185, 185]), Some(1));
+        assert_eq!(longest(&[], &[]), None);
     }
 }

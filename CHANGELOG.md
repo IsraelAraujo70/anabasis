@@ -6,6 +6,12 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Changed**
+
+- With `--parallel` above 1, a suite starts first the specs that may wait longest (`sleep` seconds and `wait_until` timeouts), so that a spec that waits for minutes does not start when the others are about to finish. With `lifecycle.reuse_environment` the environments with most left to wait start first. With one worker the order is the same as before.
+
 ## 3.1.0 - 2026-12-24
 
 Nothing in the command line, the spec format or the reports changes for what you already run: every
