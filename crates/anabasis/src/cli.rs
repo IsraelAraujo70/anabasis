@@ -110,7 +110,7 @@ pub enum Command {
         /// go as they arrive (N times, 1 by default).
         #[arg(long, value_name = "N")]
         tries: Option<usize>,
-        /// Flow file only: seconds that each `until` waits [default: 30].
+        /// Flow file only: seconds that an `until` waits when it does not say `within` [default: 30].
         #[arg(long, value_name = "S")]
         until_s: Option<u64>,
         /// Output directory: evidence and replay of a file, suite.json and suite.md of a folder.

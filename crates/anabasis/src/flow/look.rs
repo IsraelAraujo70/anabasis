@@ -604,7 +604,7 @@ impl Look {
             Asks::Start => self.starts(picture),
             Asks::Answers { .. } | Asks::Rules => None,
             Asks::Until { step: s, .. } => match step(*s) {
-                SceneKind::Until(is) => Some(self.said(is, picture, false)),
+                SceneKind::Until(is, _) => Some(self.said(is, picture, false)),
                 _ => None,
             },
             Asks::Expect { step: s } => match step(*s) {

@@ -820,6 +820,10 @@ fn waiting_in_the_wrong_way_is_refused() {
         ("await commit(1)", "takes nothing"),
         ("await clock()", "what happens is missing"),
         ("await until(w.on)", "write `await until(() => ...)`"),
+        (
+            "await until(() => w.on, { within: '9s' })",
+            "only for an `until` of a `scenario`",
+        ),
         ("await until(() => w.n)", "a condition is true or false"),
         ("await until(() => maybe('x'))", "`maybe` goes alone"),
         ("await provider()", "say what it may be"),
@@ -1027,6 +1031,7 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
         "expect(rows.some((r) => r.k > 0)).toBe(true)",
         "expect(w.s).toBeOneOf(['A', 'B'])",
         "await until(() => w.s === 'B')",
+        "await until(() => w.s === 'B', { within: '90s' })",
     ] {
         scene(body).unwrap_or_else(|e| panic!("{body}\n{e}"));
     }
@@ -1050,6 +1055,23 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
         ("expect(w.s).toBeOneOf('A')", "write `expect("),
         ("expect(1).toBe(1)", "reads nothing that changes"),
         ("await until(() => true)", "reads nothing that changes"),
+        ("await until(() => w.on, '90s')", "write how long to wait"),
+        (
+            "await until(() => w.on, { within: 90 })",
+            "how long to wait",
+        ),
+        (
+            "await until(() => w.on, { within: '0s' })",
+            "write how long to wait",
+        ),
+        (
+            "await until(() => w.on, { within: '2 days' })",
+            "write how long to wait",
+        ),
+        (
+            "await until(() => w.on, { every: '1s' })",
+            "`until` has no option `every`",
+        ),
         ("until(() => w.on)", "a step is"),
         ("w.n = 1", "a step is"),
         ("await commit()", "a step is"),

@@ -321,7 +321,7 @@ pub fn write(
     let scenes: Vec<Vec<Asked>> = (program.scenarios.iter())
         .map(|s| {
             let asked = |kind: &SceneKind| match kind {
-                SceneKind::Until(is) => Asked {
+                SceneKind::Until(is, _) => Asked {
                     is: Some(real_value(program, is, terms)),
                     found: None,
                 },
@@ -1012,7 +1012,7 @@ impl Writer<'_> {
 
         // What the system does by itself, and time while the scenario waits.
         let waits: Vec<_> = numbered()
-            .filter(|(_, kind)| matches!(kind, SceneKind::Until(_)))
+            .filter(|(_, kind)| matches!(kind, SceneKind::Until(..)))
             .map(|(n, _)| n.to_string())
             .collect();
         for (a, action) in actions.iter().enumerate() {
@@ -1156,7 +1156,7 @@ impl Writer<'_> {
                         );
                     }
                 }
-                SceneKind::Until(_) | SceneKind::Expect { .. } => {
+                SceneKind::Until(..) | SceneKind::Expect { .. } => {
                     let is = plain(asked[n - 1].is.expect("it was read"));
                     let body = format!("now = {n} /\\ {is} /\\ {} /\\ UNCHANGED vars", on(n));
                     step(format!("past_{n}"), &[], body, Told::Silent);
