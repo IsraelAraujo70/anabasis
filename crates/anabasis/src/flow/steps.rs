@@ -1,13 +1,15 @@
-//! Walks a flow and gives what it does as one step of the model: a tree of
-//! conditions whose leaves say what each field becomes.
+//! Walks a flow from one wait to the next. What is between two of them is one
+//! step of the model: a tree of conditions and choices whose leaves say what
+//! each field becomes and where the flow waits next.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use super::ast::{At, Op, Read, SetOp, refuse};
 use super::program::{
-    Code, EntityId, Flow, Lit, LocalId, MutantId, Over, Program, Step, Swappable, Value, Version,
+    Code, EntityId, Flow, FunctionId, Lit, LocalId, MutantId, Over, Program, Step, Swappable,
+    Value, Version, Wait, WaitKind,
 };
 
 /// A field of an entity, which is a variable of the model.
@@ -33,6 +35,10 @@ pub struct Terms {
 impl Terms {
     pub fn get(&self, id: Id) -> &Term {
         &self.all[id.0]
+    }
+
+    pub fn has(&self, term: &Term) -> bool {
+        self.ids.contains_key(term)
     }
 
     fn add(&mut self, term: Term) -> Id {
@@ -63,6 +69,10 @@ pub enum Term {
     Binary(Op, Id, Id),
     Among(Id, Vec<Id>),
     Rows(Over, EntityId, usize, Id),
+    /// A local, with the value it had when the flow began to wait.
+    Kept(LocalId),
+    Quiet,
+    Running(FunctionId),
 }
 
 #[derive(Debug, Clone)]
@@ -75,12 +85,69 @@ pub struct Write {
 
 pub type Writes = Vec<(Var, Vec<Write>)>;
 
+/// `P` is what is known about the place where a path waits.
 #[derive(Debug)]
-pub enum Tree {
-    /// This path is not a step: nothing changes.
+pub enum Tree<P = Stop> {
+    /// This path is not a step: nothing changes, or it has to wait more.
     Off,
-    Leaf(Writes),
-    If(Id, Box<Tree>, Box<Tree>),
+    Leaf(Writes, Option<P>),
+    If(Id, Box<Tree<P>>, Box<Tree<P>>),
+    /// Any of them. The words are what each one stands for in the file.
+    Or(Vec<(Option<String>, Tree<P>)>),
+}
+
+/// Where a path stops: a wait of the flow, and the locals by then.
+#[derive(Debug)]
+pub struct Stop {
+    pub pause: usize,
+    pub locals: HashMap<LocalId, Id>,
+}
+
+/// What a flow does.
+#[derive(Debug)]
+pub struct Walked {
+    pub start: Tree,
+    pub pauses: Vec<Pause>,
+}
+
+/// A place where the flow waits, and what it does from there.
+#[derive(Debug)]
+pub struct Pause {
+    pub what: String,
+    pub at: At,
+    pub asks_provider: bool,
+    /// The functions it waits in.
+    pub inside: Vec<FunctionId>,
+    pub tree: Tree,
+    /// What is left when the process dies here.
+    pub crash: Option<Tree>,
+    /// The locals that something reads later.
+    pub keeps: BTreeSet<LocalId>,
+}
+
+/// A path that waits, before its place has a number.
+struct Arrival<'a> {
+    key: PauseKey,
+    wait: &'a Wait,
+    inside: Vec<FunctionId>,
+    calls: Calls,
+    locals: HashMap<LocalId, Id>,
+    then: Give<'a>,
+}
+
+/// The wait, and the calls that lead to it: a function called in two places
+/// waits in two.
+type PauseKey = (Vec<usize>, usize);
+
+/// The calls that are open, from the flow in.
+#[derive(Clone, Default)]
+struct Calls(Vec<(usize, FunctionId)>);
+
+struct Draft<'a> {
+    from: Arrival<'a>,
+    /// Locals that have one same known value whenever the flow gets here.
+    known: HashMap<LocalId, Id>,
+    tree: Option<Tree>,
 }
 
 #[derive(Clone, Default)]
@@ -89,10 +156,16 @@ struct Env {
     locals: HashMap<LocalId, Id>,
     /// Conditions already decided in this path.
     facts: HashMap<Id, bool>,
+    calls: Calls,
+    /// Whether the flow has waited already.
+    waited: bool,
 }
 
-type Next<'a> = Rc<dyn Fn(Env) -> Read<Tree> + 'a>;
-type Give<'a> = Rc<dyn Fn(Env, Option<Id>) -> Read<Tree> + 'a>;
+type Raw<'a> = Tree<Arrival<'a>>;
+type Next<'a> = Rc<dyn Fn(Env) -> Read<Raw<'a>> + 'a>;
+type Give<'a> = Rc<dyn Fn(Env, Option<Id>) -> Read<Raw<'a>> + 'a>;
+/// What follows a condition that holds, or does not.
+type Decide<'a> = Rc<dyn Fn(Env, bool) -> Read<Raw<'a>> + 'a>;
 
 #[derive(Clone, Copy)]
 struct Walker<'a> {
@@ -113,13 +186,13 @@ fn write(mut env: Env, var: Var, write: Write) -> Env {
     env
 }
 
-pub fn walk(program: &Program, flow: &Flow, terms: &RefCell<Terms>) -> Read<Tree> {
+pub fn walk(program: &Program, flow: &Flow, terms: &RefCell<Terms>) -> Read<Walked> {
     // A joined `if` writes in both its paths, so a `refused()` after it may seem
     // to come after a change. Only without joins is that certain.
     walk_with(program, flow, terms, true).or_else(|_| walk_with(program, flow, terms, false))
 }
 
-fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool) -> Read<Tree> {
+fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool) -> Read<Walked> {
     let paths = Cell::new(0);
     let walker = Walker {
         program,
@@ -133,13 +206,43 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
     }
     let end = move |env: Env| {
         walker.path_ends(flow.at)?;
-        Ok(if env.writes.is_empty() {
+        // In its first step a flow that changes nothing did not happen.
+        Ok(if env.writes.is_empty() && !env.waited {
             Tree::Off
         } else {
-            Tree::Leaf(env.writes)
+            Tree::Leaf(env.writes, None)
         })
     };
-    walker.steps(&flow.steps, env, Rc::new(end), Rc::new(move |e, _| end(e)))
+    let first = walker.steps(&flow.steps, env, Rc::new(end), Rc::new(move |e, _| end(e)))?;
+    let mut drafts: Vec<Draft> = Vec::new();
+    let start = walker.arrive(first, &mut drafts);
+    while let Some(i) = drafts.iter().rposition(|d| d.tree.is_none()) {
+        let env = walker.back(&drafts[i]);
+        let (wait, then) = (drafts[i].from.wait, drafts[i].from.then.clone());
+        let raw = walker.resume(wait, env, then)?;
+        let tree = walker.arrive(raw, &mut drafts);
+        drafts[i].tree = Some(tree);
+    }
+    let mut pauses = Vec::new();
+    for d in &drafts {
+        let crash = walker.crash(d)?.map(|raw| walker.arrive(raw, &mut Vec::new()));
+        pauses.push(crash);
+    }
+    let mut pauses: Vec<Pause> = drafts
+        .into_iter()
+        .zip(pauses)
+        .map(|(d, crash)| Pause {
+            what: d.from.wait.what.clone(),
+            at: d.from.wait.at,
+            asks_provider: d.from.wait.kind.asks_provider(),
+            inside: d.from.inside,
+            tree: d.tree.expect("every place was walked"),
+            crash,
+            keeps: BTreeSet::new(),
+        })
+        .collect();
+    walker.keep_what_is_read(&mut pauses);
+    Ok(Walked { start, pauses })
 }
 
 /// A value outside a flow: a rule, or how a field starts.
@@ -154,6 +257,223 @@ pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
 }
 
 impl<'a> Walker<'a> {
+    /// Gives a number to each place where a path waits.
+    fn arrive(self, raw: Raw<'a>, drafts: &mut Vec<Draft<'a>>) -> Tree {
+        match raw {
+            Tree::Off => Tree::Off,
+            Tree::Leaf(writes, None) => Tree::Leaf(writes, None),
+            Tree::Leaf(writes, Some(from)) => {
+                let locals = from.locals.clone();
+                let known = |id: &Id| {
+                    matches!(self.terms.borrow().get(*id), Term::Lit(_) | Term::Key)
+                };
+                let pause = match drafts.iter().position(|d| d.from.key == from.key) {
+                    Some(i) => {
+                        let draft = &mut drafts[i];
+                        let before = draft.known.len();
+                        draft.known.retain(|l, v| from.locals.get(l) == Some(v));
+                        if draft.known.len() != before {
+                            // It was walked with a value that is not always that one.
+                            draft.tree = None;
+                        }
+                        i
+                    }
+                    None => {
+                        drafts.push(Draft {
+                            known: (from.locals.iter())
+                                .filter(|(l, v)| self.program.is_param[**l] && known(v))
+                                .map(|(l, v)| (*l, *v))
+                                .collect(),
+                            from,
+                            tree: None,
+                        });
+                        drafts.len() - 1
+                    }
+                };
+                Tree::Leaf(writes, Some(Stop { pause, locals }))
+            }
+            Tree::If(cond, yes, no) => {
+                let yes = self.arrive(*yes, drafts);
+                let no = self.arrive(*no, drafts);
+                Tree::If(cond, Box::new(yes), Box::new(no))
+            }
+            Tree::Or(all) => Tree::Or(
+                all.into_iter()
+                    .map(|(word, t)| (word, self.arrive(t, drafts)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// How things are when the wait ends: others may have changed every field.
+    fn back(self, d: &Draft<'a>) -> Env {
+        let kept = |l: &LocalId| match d.known.get(l) {
+            Some(value) => *value,
+            None => self.term(Term::Kept(*l)),
+        };
+        Env {
+            locals: d.from.locals.keys().map(|l| (*l, kept(l))).collect(),
+            calls: d.from.calls.clone(),
+            waited: true,
+            ..Env::default()
+        }
+    }
+
+    fn wait(self, wait: &'a Wait, env: Env, then: Give<'a>) -> Read<Raw<'a>> {
+        self.path_ends(wait.at)?;
+        let calls: Vec<usize> = env.calls.0.iter().map(|(call, _)| *call).collect();
+        let arrival = Arrival {
+            key: (calls, std::ptr::from_ref(wait) as usize),
+            wait,
+            inside: env.calls.0.iter().map(|(_, f)| *f).collect(),
+            calls: env.calls,
+            locals: env.locals,
+            then,
+        };
+        Ok(Tree::Leaf(env.writes, Some(arrival)))
+    }
+
+    /// What the flow does when what it waits for comes.
+    fn resume(self, wait: &'a Wait, env: Env, then: Give<'a>) -> Read<Raw<'a>> {
+        match &wait.kind {
+            WaitKind::Turn => then(env, None),
+            WaitKind::Until(is) => {
+                let is = self.eval(is, &env, 0);
+                self.branch(is, env, |e| then(e, None), |_| Ok(Tree::Off))
+            }
+            WaitKind::Answers(words) => self.one_of(words, env, then),
+            WaitKind::Provider(f) => self.provider(wait, *f, env, then),
+        }
+    }
+
+    fn provider(
+        self,
+        wait: &'a Wait,
+        f: FunctionId,
+        env: Env,
+        then: Give<'a>,
+    ) -> Read<Raw<'a>> {
+        self.inline(std::ptr::from_ref(wait) as usize, f, &[], env, then)
+    }
+
+    fn one_of(self, words: &[String], env: Env, then: Give<'a>) -> Read<Raw<'a>> {
+        let mut all = Vec::new();
+        for w in words {
+            let word = self.term(Term::Lit(Lit::Text(w.clone())));
+            all.push((Some(w.clone()), then(env.clone(), Some(word))?));
+        }
+        Ok(Tree::Or(all))
+    }
+
+    /// The process dies while it waits: what was written stays, and the run is gone.
+    fn crash(self, d: &Draft<'a>) -> Read<Option<Raw<'a>>> {
+        let Some(crashes) = &self.program.crashes else {
+            return Ok(None);
+        };
+        let end = |env: Env| Ok(Tree::Leaf(env.writes, None));
+        let (env, wait) = (self.back(d), d.from.wait);
+        if !wait.kind.asks_provider() {
+            return end(env).map(Some);
+        }
+        let during = self.eval(&crashes.during_provider, &env, 0);
+        if self.bool_of(during) == Some(false) {
+            return Ok(None);
+        }
+        // The provider had not begun, or had done its part and nobody got the answer.
+        let both = |env: Env| {
+            let after = match &wait.kind {
+                WaitKind::Provider(f) => {
+                    self.provider(wait, *f, env.clone(), Rc::new(move |e, _| end(e)))?
+                }
+                _ => end(env.clone())?,
+            };
+            Ok(Tree::Or(vec![(None, end(env)?), (None, after)]))
+        };
+        self.branch(during, env, both, |_| Ok(Tree::Off)).map(Some)
+    }
+
+    /// A local is kept at a wait only when some path from there reads it, so
+    /// that two states which can do the same are one.
+    fn keep_what_is_read(self, pauses: &mut [Pause]) {
+        let mut kept = HashMap::new();
+        loop {
+            let mut changed = false;
+            for i in 0..pauses.len() {
+                let mut reads = BTreeSet::new();
+                let trees = [Some(&pauses[i].tree), pauses[i].crash.as_ref()];
+                for t in trees.into_iter().flatten() {
+                    self.reads(t, pauses, &mut kept, &mut reads);
+                }
+                if reads != pauses[i].keeps {
+                    pauses[i].keeps = reads;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+        }
+    }
+
+    fn reads(
+        self,
+        t: &Tree,
+        pauses: &[Pause],
+        kept: &mut HashMap<Id, Rc<BTreeSet<LocalId>>>,
+        out: &mut BTreeSet<LocalId>,
+    ) {
+        match t {
+            Tree::Off => {}
+            Tree::Leaf(writes, stop) => {
+                for w in writes.iter().flat_map(|(_, w)| w) {
+                    out.extend(self.kept_in(w.value, kept).iter());
+                    out.extend(w.row.iter().flat_map(|r| {
+                        self.kept_in(*r, kept).iter().copied().collect::<Vec<_>>()
+                    }));
+                }
+                for stop in stop {
+                    for local in &pauses[stop.pause].keeps {
+                        if let Some(value) = stop.locals.get(local) {
+                            out.extend(self.kept_in(*value, kept).iter());
+                        }
+                    }
+                }
+            }
+            Tree::If(cond, yes, no) => {
+                out.extend(self.kept_in(*cond, kept).iter());
+                self.reads(yes, pauses, kept, out);
+                self.reads(no, pauses, kept, out);
+            }
+            Tree::Or(all) => all.iter().for_each(|(_, t)| self.reads(t, pauses, kept, out)),
+        }
+    }
+
+    fn kept_in(
+        self,
+        id: Id,
+        known: &mut HashMap<Id, Rc<BTreeSet<LocalId>>>,
+    ) -> Rc<BTreeSet<LocalId>> {
+        if let Some(found) = known.get(&id) {
+            return found.clone();
+        }
+        let mut inside = Vec::new();
+        let mut all = BTreeSet::new();
+        {
+            let terms = self.terms.borrow();
+            let term = terms.get(id);
+            if let Term::Kept(local) = term {
+                all.insert(*local);
+            }
+            term.parts(&mut inside);
+        }
+        for p in inside {
+            all.extend(self.kept_in(p, known).iter());
+        }
+        let all = Rc::new(all);
+        known.insert(id, all.clone());
+        all
+    }
+
     fn path_ends(self, at: At) -> Read<()> {
         self.paths.set(self.paths.get() + 1);
         if self.paths.get() <= MAX_PATHS {
@@ -230,7 +550,7 @@ impl<'a> Walker<'a> {
         self.term(Term::Read(var, writes, row))
     }
 
-    fn steps(self, list: &'a [Step], env: Env, next: Next<'a>, ret: Give<'a>) -> Read<Tree> {
+    fn steps(self, list: &'a [Step], env: Env, next: Next<'a>, ret: Give<'a>) -> Read<Raw<'a>> {
         let Some((step, rest)) = list.split_first() else {
             return next(env);
         };
@@ -243,13 +563,11 @@ impl<'a> Walker<'a> {
                 if let Some(both) = self.join(cond, yes, no, &env) {
                     return after(both);
                 }
-                let cond = self.eval(cond, &env, 0);
-                self.branch(
-                    cond,
-                    env,
-                    |e| self.steps(yes, e, after.clone(), ret.clone()),
-                    |e| self.steps(no, e, after.clone(), ret.clone()),
-                )
+                let arm = move |e: Env, holds: bool| {
+                    let steps = if holds { yes } else { no };
+                    self.steps(steps, e, after.clone(), ret.clone())
+                };
+                self.decide(cond, env, Rc::new(arm))
             }
             Step::Local(..) | Step::Field { .. } => {
                 let value = changed_to(step).expect("it changes something");
@@ -260,19 +578,26 @@ impl<'a> Walker<'a> {
                     env,
                     Rc::new(move |e, v| {
                         let v = v.expect("the reader checked it");
+                        // What was read before a wait is gone; `=` reads nothing.
+                        let target = match step.sets() {
+                            true => self.target(step, &e),
+                            false => target,
+                        };
                         after(self.change(step, target, e, v))
                     }),
                 )
             }
-            Step::Do(f, args) => self.inline(
-                &self.program.functions[*f],
-                args,
-                env,
-                Rc::new(move |e, _| after(e)),
-            ),
+            Step::Do(value) => self.give(value, env, Rc::new(move |e, _| after(e))),
             Step::Return(None) => ret(env, None),
             Step::Return(Some(value)) => self.give(value, env, ret),
             Step::Refused(at) => {
+                if env.waited {
+                    return refuse(
+                        *at,
+                        "`refused()` says that nothing changed, and after a wait nobody knows: \
+                         refuse before the first `await`",
+                    );
+                }
                 if env.writes.is_empty() {
                     self.path_ends(*at)?;
                     return Ok(Tree::Off);
@@ -286,26 +611,66 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// A value that may be a call to a function with steps.
-    fn give(self, value: &'a Value, env: Env, then: Give<'a>) -> Read<Tree> {
-        if let Value::Call(f, args) = value
-            && !self.program.functions[*f].is_value()
-        {
-            return self.inline(&self.program.functions[*f], args, env, then);
+    /// A value that may wait, choose, or call a function with steps.
+    fn give(self, value: &'a Value, env: Env, then: Give<'a>) -> Read<Raw<'a>> {
+        match value {
+            Value::Call(f, args) if !self.program.functions[*f].is_value() => {
+                self.inline(std::ptr::from_ref(value) as usize, *f, args, env, then)
+            }
+            Value::Wait(wait) => self.wait(wait, env, then),
+            Value::OneOf(words) => self.one_of(words, env, then),
+            v if v.is_choice() => {
+                self.decide(v, env, Rc::new(move |e, is| then(e, Some(self.bool(is)))))
+            }
+            _ => {
+                let v = self.eval(value, &env, 0);
+                then(env, Some(v))
+            }
         }
-        let v = self.eval(value, &env, 0);
-        then(env, Some(v))
+    }
+
+    /// Follows a condition. A `maybe` in it is asked only when it is reached.
+    fn decide(self, cond: &'a Value, env: Env, then: Decide<'a>) -> Read<Raw<'a>> {
+        if !cond.is_choice() {
+            let cond = self.eval(cond, &env, 0);
+            return self.branch(cond, env, |e| then(e, true), |e| then(e, false));
+        }
+        match cond {
+            Value::Maybe => {
+                let (no, yes) = (then(env.clone(), false)?, then(env, true)?);
+                Ok(Tree::Or(vec![(None, no), (None, yes)]))
+            }
+            Value::Not(a) => self.decide(a, env, Rc::new(move |e, is| then(e, !is))),
+            Value::Binary(op, a, b) => {
+                // The side that decides without the other one.
+                let enough = *op == Op::Or;
+                let rest = move |e: Env, is: bool| match is == enough {
+                    true => then(e, enough),
+                    false => self.decide(b, e, then.clone()),
+                };
+                self.decide(a, env, Rc::new(rest))
+            }
+            _ => unreachable!("only these have a `maybe` inside"),
+        }
     }
 
     fn inline(
         self,
-        function: &'a Swappable<Version>,
+        call: usize,
+        f: FunctionId,
         args: &'a [Value],
-        env: Env,
+        mut env: Env,
         then: Give<'a>,
-    ) -> Read<Tree> {
+    ) -> Read<Raw<'a>> {
+        let function = &self.program.functions[f];
         let args: Vec<_> = args.iter().map(|a| self.eval(a, &env, 0)).collect();
-        self.versions(function, &function.swaps, &args, env, then)
+        let outside = env.calls.clone();
+        env.calls.0.push((call, f));
+        let back = move |mut e: Env, v| {
+            e.calls = outside.clone();
+            then(e, v)
+        };
+        self.versions(function, &function.swaps, &args, env, Rc::new(back))
     }
 
     fn versions(
@@ -315,7 +680,7 @@ impl<'a> Walker<'a> {
         args: &[Id],
         env: Env,
         then: Give<'a>,
-    ) -> Read<Tree> {
+    ) -> Read<Raw<'a>> {
         let run = |version: &'a Version, mut env: Env| {
             for (p, a) in version.params.iter().zip(args) {
                 env.locals.insert(*p, *a);
@@ -389,7 +754,11 @@ impl<'a> Walker<'a> {
     /// An `if` that only changes values is one value for each place, not two
     /// paths, so that the step stays small.
     fn join(self, cond: &Value, yes: &[Step], no: &[Step], env: &Env) -> Option<Env> {
-        if !self.joins || !self.only_changes(yes) || !self.only_changes(no) {
+        if !self.joins
+            || cond.is_choice()
+            || !self.only_changes(yes)
+            || !self.only_changes(no)
+        {
             return None;
         }
         let cond = self.eval(cond, env, 0);
@@ -446,10 +815,14 @@ impl<'a> Walker<'a> {
     /// Whether the steps have one path: no return, and no call that has steps.
     fn only_changes(self, steps: &[Step]) -> bool {
         steps.iter().all(|s| match s {
-            Step::If(_, yes, no) => self.only_changes(yes) && self.only_changes(no),
+            Step::If(cond, yes, no) => {
+                !cond.is_choice() && self.only_changes(yes) && self.only_changes(no)
+            }
             Step::Local(..) | Step::Field { .. } => match changed_to(s) {
                 Some(Value::Call(f, _)) => self.program.functions[*f].is_value(),
-                _ => true,
+                Some(Value::Wait(_) | Value::OneOf(_)) => false,
+                Some(v) => !v.is_choice(),
+                None => true,
             },
             _ => false,
         })
@@ -511,6 +884,11 @@ impl<'a> Walker<'a> {
                 let body = self.eval(body, &inner, depth + 1);
                 self.term(Term::Rows(*over, *entity, depth, body))
             }
+            Value::Quiet => self.term(Term::Quiet),
+            Value::Running(f) => self.term(Term::Running(*f)),
+            Value::OneOf(_) | Value::Maybe | Value::Wait(_) => {
+                unreachable!("the reader gives them a line of their own")
+            }
             Value::Call(f, args) => {
                 let args: Vec<_> = args.iter().map(go).collect();
                 let version = |v: &Version| {
@@ -530,6 +908,51 @@ impl<'a> Walker<'a> {
     }
 }
 
+impl WaitKind {
+    fn asks_provider(&self) -> bool {
+        matches!(self, WaitKind::Answers(_) | WaitKind::Provider(_))
+    }
+}
+
+impl Step {
+    /// Whether it gives a new value without reading the one before.
+    fn sets(&self) -> bool {
+        matches!(
+            self,
+            Step::Local(_, SetOp::To, _) | Step::Field { op: SetOp::To, .. }
+        )
+    }
+}
+
+impl Term {
+    /// The terms that a term is made of.
+    pub fn parts(&self, out: &mut Vec<Id>) {
+        match self {
+            Term::Lit(_)
+            | Term::Key
+            | Term::Each(_)
+            | Term::On(_)
+            | Term::Kept(_)
+            | Term::Quiet
+            | Term::Running(_) => {}
+            Term::Read(_, writes, row) => {
+                out.extend(row);
+                for (row, value) in writes {
+                    out.extend(row);
+                    out.push(*value);
+                }
+            }
+            Term::Not(a) | Term::Minus(a) | Term::Rows(_, _, _, a) => out.push(*a),
+            Term::If(a, b, c) => out.extend([a, b, c]),
+            Term::Binary(_, a, b) => out.extend([a, b]),
+            Term::Among(a, items) => {
+                out.push(*a);
+                out.extend(items);
+            }
+        }
+    }
+}
+
 fn changed_to(step: &Step) -> Option<&Value> {
     match step {
         Step::Local(_, _, value) | Step::Field { value, .. } => Some(value),
@@ -537,7 +960,7 @@ fn changed_to(step: &Step) -> Option<&Value> {
     }
 }
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
     /// The real value, or what the mutant that is on puts in its place.
     fn swapped<T>(self, swaps: &[(MutantId, T)], real: Id, eval: impl Fn(&T) -> Id) -> Id {
         swaps.iter().rev().fold(real, |real, (mutant, other)| {
@@ -549,9 +972,9 @@ impl Walker<'_> {
         self,
         cond: Id,
         env: Env,
-        yes: impl FnOnce(Env) -> Read<Tree>,
-        no: impl FnOnce(Env) -> Read<Tree>,
-    ) -> Read<Tree> {
+        yes: impl FnOnce(Env) -> Read<Raw<'a>>,
+        no: impl FnOnce(Env) -> Read<Raw<'a>>,
+    ) -> Read<Raw<'a>> {
         if let Some(known) = self.known(cond, &env) {
             return if known { yes(env) } else { no(env) };
         }

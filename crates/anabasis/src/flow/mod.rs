@@ -85,8 +85,8 @@ pub struct FlowFile {
     source: Text,
     program: Program,
     model: Model,
-    /// For each flow, the places that change each field.
-    changes: Vec<HashMap<Var, Vec<At>>>,
+    /// For each action, the places that change each field.
+    changes: Vec<Changes>,
     /// Where the generated model is, for who wants to see it.
     dist: PathBuf,
 }
@@ -96,10 +96,10 @@ pub fn is_flow(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "ts")
 }
 
-fn changes(tree: &Tree, out: &mut HashMap<Var, Vec<At>>) {
+fn changes(tree: &Tree, out: &mut Changes) {
     match tree {
         Tree::Off => {}
-        Tree::Leaf(writes) => {
+        Tree::Leaf(writes, _) => {
             for (var, all) in writes {
                 let places = out.entry(*var).or_default();
                 places.extend(all.iter().flat_map(|w| &w.at));
@@ -111,28 +111,41 @@ fn changes(tree: &Tree, out: &mut HashMap<Var, Vec<At>>) {
             changes(yes, out);
             changes(no, out);
         }
+        Tree::Or(all) => all.iter().for_each(|(_, t)| changes(t, out)),
     }
 }
 
-type Compiled = (Program, Model, Vec<HashMap<Var, Vec<At>>>);
+/// The places of the file that change each field.
+type Changes = HashMap<Var, Vec<At>>;
+
+type Compiled = (Program, Model, Vec<Changes>);
 
 fn compile(source: &Text, module: String) -> Read<Compiled> {
     let program = resolve::resolve(syntax::read(&source.text)?)?;
     let terms = RefCell::default();
-    let trees = program
+    let walked = program
         .flows
         .iter()
         .map(|f| steps::walk(&program, f, &terms))
         .collect::<Read<Vec<_>>>()?;
-    let model = tla::write(&program, &trees, &terms, source, module);
-    let changes = trees
-        .iter()
-        .map(|t| {
-            let mut out = HashMap::new();
-            changes(t, &mut out);
-            out
-        })
-        .collect();
+    for (flow, walked) in program.flows.iter().zip(&walked) {
+        if let (Some((_, at)), true) = (flow.at_once, walked.pauses.is_empty()) {
+            return ast::refuse(
+                at,
+                "this flow never waits, so each run ends before another begins: leave `atOnce` out",
+            );
+        }
+    }
+    for (f, at) in &program.running {
+        let mut pauses = walked.iter().flat_map(|w| &w.pauses);
+        if !pauses.any(|p| p.inside.contains(f)) {
+            return ast::refuse(
+                *at,
+                "no flow waits inside this function, so nobody ever sees it running",
+            );
+        }
+    }
+    let (model, changes) = tla::write(&program, &walked, &terms, source, module);
     Ok((program, model, changes))
 }
 

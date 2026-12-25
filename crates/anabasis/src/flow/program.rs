@@ -63,6 +63,35 @@ pub enum Value {
     Among(Box<Value>, Vec<Value>),
     Rows(Over, EntityId, LocalId, Box<Value>),
     Call(FunctionId, Vec<Value>),
+    /// One of these words, any of them.
+    OneOf(Vec<String>),
+    /// True or false, either of them.
+    Maybe,
+    /// What a wait gives. Others may get in while it lasts.
+    Wait(Box<Wait>),
+    /// Nothing is in the middle.
+    Quiet,
+    /// Some run is waiting inside this function.
+    Running(FunctionId),
+}
+
+#[derive(Debug, Clone)]
+pub struct Wait {
+    pub kind: WaitKind,
+    /// What it waits for, in the words of the file.
+    pub what: String,
+    pub at: At,
+}
+
+#[derive(Debug, Clone)]
+pub enum WaitKind {
+    /// The write is saved, or time passes, or someone does something.
+    Turn,
+    Until(Value),
+    /// A provider that only answers, with one of these.
+    Answers(Vec<String>),
+    /// A provider that does something on its side.
+    Provider(FunctionId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,8 +114,8 @@ pub enum Step {
         value: Value,
         at: At,
     },
-    /// Calls a function for what it changes.
-    Do(FunctionId, Vec<Value>),
+    /// Calls a function, or waits, for what happens there.
+    Do(Value),
     Return(Option<Value>),
     Refused(At),
 }
@@ -113,6 +142,18 @@ pub struct Swappable<T> {
 
 pub type Function = Swappable<Version>;
 
+impl Value {
+    /// Whether a `maybe` inside makes it two paths.
+    pub fn is_choice(&self) -> bool {
+        match self {
+            Value::Maybe => true,
+            Value::Not(a) => a.is_choice(),
+            Value::Binary(Op::And | Op::Or, a, b) => a.is_choice() || b.is_choice(),
+            _ => false,
+        }
+    }
+}
+
 impl Function {
     /// Whether it only gives a value. No mutant puts steps in the place of one.
     pub fn is_value(&self) -> bool {
@@ -136,9 +177,19 @@ pub struct Flow {
     pub times: Option<i64>,
     /// The local with the row it is about.
     pub row: Option<LocalId>,
+    /// How many runs may be in the middle at once, when the file says it.
+    pub at_once: Option<(i64, At)>,
     pub steps: Vec<Step>,
-    /// The request that starts it.
+    /// What starts it.
     pub at: At,
+}
+
+/// The process may die while a flow waits.
+#[derive(Debug)]
+pub struct Crashes {
+    pub times: i64,
+    /// Whether it also dies while a provider is asked.
+    pub during_provider: Value,
 }
 
 #[derive(Debug)]
@@ -156,6 +207,13 @@ pub struct Program {
     pub mutants: Vec<Mutant>,
     pub flows: Vec<Flow>,
     pub nevers: Vec<Never>,
+    pub crashes: Option<Crashes>,
+    /// The names of the locals, by id.
+    pub locals: Vec<String>,
+    /// Whether each local is a parameter.
+    pub is_param: Vec<bool>,
+    /// Each `running(f)`, which needs a wait inside `f`.
+    pub running: Vec<(FunctionId, At)>,
 }
 
 /// What a piece of the program is made of, before what it calls is in its place.
@@ -173,7 +231,17 @@ impl Uses {
     pub fn value(&mut self, v: &Value) {
         self.parts += 1;
         match v {
-            Value::Lit(_) | Value::Defect(_) | Value::Local(_) => {}
+            Value::Lit(_)
+            | Value::Defect(_)
+            | Value::Local(_)
+            | Value::OneOf(_)
+            | Value::Maybe => {}
+            Value::Quiet | Value::Running(_) => self.state = true,
+            Value::Wait(w) => match &w.kind {
+                WaitKind::Until(v) => self.value(v),
+                WaitKind::Provider(f) => self.functions.push(*f),
+                WaitKind::Turn | WaitKind::Answers(_) => {}
+            },
             Value::Const(c) => self.constants.push(*c),
             Value::Field(_, _, row) => {
                 self.state = true;
@@ -208,10 +276,7 @@ impl Uses {
                     row.iter().for_each(|r| self.value(r));
                     self.value(value);
                 }
-                Step::Do(f, args) => {
-                    self.functions.push(*f);
-                    args.iter().for_each(|a| self.value(a));
-                }
+                Step::Do(value) => self.value(value),
                 Step::Return(value) => value.iter().for_each(|v| self.value(v)),
                 Step::Refused(_) => {}
             }
