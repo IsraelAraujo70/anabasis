@@ -289,11 +289,28 @@ fn statement(s: &ts::Statement, out: &mut Vec<Stmt>) -> Read<()> {
         }
         ts::Statement::VariableDeclaration(v) => return locals(v, out),
         ts::Statement::ExpressionStatement(e) => expression_statement(&e.expression)?,
-        ts::Statement::ThrowStatement(_) => {
-            return not("`throw` is not supported yet. To say no to a request, `return refused()`");
+        ts::Statement::ThrowStatement(t) => throw(place, &t.argument)?,
+        ts::Statement::ForOfStatement(f) => {
+            let how = "a loop goes over the rows of a `many`: `for (const row of rows) { ... }`";
+            let ts::ForStatementLeft::VariableDeclaration(v) = &f.left else {
+                return refuse(place, how);
+            };
+            let ([d], false, ts::VariableDeclarationKind::Const) =
+                (v.declarations.as_slice(), f.r#await, v.kind)
+            else {
+                return refuse(place, how);
+            };
+            if let Some(t) = &d.type_annotation {
+                return refuse(at(t.span), "leave the type out: it is a row of the `many`");
+            }
+            StmtKind::Each {
+                name: binding(&d.id)?,
+                rows: expr(&f.right)?,
+                body: branch(&f.body)?,
+            }
         }
-        ts::Statement::ForOfStatement(_) => {
-            return not("`for...of` is not supported yet. Write one line for each row");
+        ts::Statement::BreakStatement(_) | ts::Statement::ContinueStatement(_) => {
+            return not("a loop goes over every row: put the rest of it in an `if`");
         }
         ts::Statement::WhileStatement(_)
         | ts::Statement::DoWhileStatement(_)
@@ -308,10 +325,38 @@ fn statement(s: &ts::Statement, out: &mut Vec<Stmt>) -> Read<()> {
         ts::Statement::FunctionDeclaration(_) => {
             return not("write the function at the top of the file");
         }
-        _ => return not("use `if`, `const`, `let`, assignments, `await` and `return`"),
+        _ => {
+            return not(
+                "use `if`, `for...of`, `const`, `let`, assignments, `await`, `throw` and `return`",
+            );
+        }
     };
     out.push(Stmt { at: place, kind });
     Ok(())
+}
+
+fn throw(place: At, e: &ts::Expression) -> Read<StmtKind> {
+    let how = "write `throw new Error('why')`, or `throw defer('why')` in a consumer";
+    match e {
+        ts::Expression::ParenthesizedExpression(p) => throw(place, &p.expression),
+        ts::Expression::NewExpression(n) => {
+            let error = matches!(&n.callee, ts::Expression::Identifier(i) if i.name == "Error");
+            if !error || n.arguments.len() > 1 {
+                return refuse(place, how);
+            }
+            let why = match n.arguments.first().map(|a| a.as_expression()) {
+                Some(Some(why)) => Some(expr(why)?),
+                Some(None) => return refuse(place, how),
+                None => None,
+            };
+            Ok(StmtKind::Throw { defer: None, why })
+        }
+        ts::Expression::CallExpression(_) => Ok(StmtKind::Throw {
+            defer: Some(expr(e)?),
+            why: None,
+        }),
+        _ => refuse(place, how),
+    }
 }
 
 fn locals(v: &ts::VariableDeclaration, out: &mut Vec<Stmt>) -> Read<()> {

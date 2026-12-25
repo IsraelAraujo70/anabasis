@@ -11,9 +11,9 @@ use super::ast::{
     TypeExpr, TypeKind, refuse,
 };
 use super::program::{
-    Code, ConstId, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit, LocalId,
-    Mutant, MutantId, Never, Over, Program, Scenario, Scene, SceneKind, StandIn, Start, Step,
-    Swappable, Type, Uses, Value, Version, Wait, WaitKind, Words,
+    Code, ConstId, Consumer, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit,
+    LocalId, Mutant, MutantId, Never, Over, Program, Scenario, Scene, SceneKind, StandIn, Start,
+    Step, Swappable, Topic, TopicId, Type, Uses, Value, Version, Wait, WaitKind, Words,
 };
 
 /// The word that says where something is in the service.
@@ -40,8 +40,14 @@ pub const WORDS: &[&str] = &[
     "crashes",
     "running",
     "quiet",
+    "topic",
+    "consumer",
+    "defer",
+    "lastTry",
     "never",
     "mutant",
+    "combined",
+    "finding",
     "swap",
     "scenario",
     "regression",
@@ -60,11 +66,6 @@ pub const WORDS: &[&str] = &[
 /// Words of a file of `providers/`, which is not a flow file.
 pub const OF_PROVIDERS: &[&str] = &["standsFor", "on", "reply"];
 
-/// Words of the design that this version does not read yet.
-const LATER: &[&str] = &[
-    "topic", "consumer", "defer", "lastTry", "finding", "combined",
-];
-
 const REQUESTS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
 
 /// What starts a flow that is not a request, and may also be waited for in the middle.
@@ -75,7 +76,7 @@ const MAX_ROWS: i64 = 100;
 
 /// How large a flow or a function may be once what it calls is in its place. A
 /// function that calls another twice, which calls another twice, doubles each time.
-const MAX_SIZE: usize = 50_000;
+const MAX_SIZE: usize = 5_000;
 
 const NO_WORDS: &str = "it has to answer words that are known here: `return oneOf('paid', 'refused')`. A \
                         `let` with a text may be any text: say `let answer: 'paid' | 'refused'`";
@@ -96,6 +97,7 @@ enum Named {
     Function(FunctionId),
     /// A provider, and the function with what it does on its side.
     Provider(FunctionId, String),
+    Topic(TopicId),
     Flow(usize),
     Defect(MutantId),
     Type(TypeExpr),
@@ -156,6 +158,7 @@ struct Resolver {
     /// The sentences each mutant breaks, until the rules are known.
     breaks: Vec<Vec<(At, String)>>,
     flows: Vec<PendingFlow>,
+    topics: Vec<(At, Topic)>,
     nevers: Vec<Never>,
     crashes: Option<Crashes>,
     running: Vec<(FunctionId, At)>,
@@ -186,7 +189,10 @@ struct Resolver {
 struct Reach {
     functions: HashSet<FunctionId>,
     constants: HashSet<ConstId>,
+    sends: HashSet<TopicId>,
     state: bool,
+    throws: bool,
+    of_consumer: bool,
 }
 
 #[derive(Default)]
@@ -201,6 +207,9 @@ struct PendingFlow {
     times: Option<i64>,
     at_once: Option<(i64, At)>,
     source: Source,
+    /// For a consumer: its topic, its retries, and what goes before the DLQ.
+    consumer: Option<(TopicId, i64, Option<Source>)>,
+    at: At,
 }
 
 pub fn resolve(items: Vec<Item>) -> Read<Program> {
@@ -226,6 +235,7 @@ pub fn resolve(items: Vec<Item>) -> Read<Program> {
                 Some("flow") => {
                     r.flow(&call)?;
                 }
+                Some("consumer") => r.consumer(&call)?,
                 _ => later.push(call),
             },
         }
@@ -314,7 +324,7 @@ fn is_text_written(e: &Expr) -> bool {
 
 fn always_ends(steps: &[Step]) -> bool {
     match steps.last() {
-        Some(Step::Return(_) | Step::Refused(_)) => true,
+        Some(Step::Return(_) | Step::Refused(_) | Step::Throw { .. }) => true,
         Some(Step::If(_, yes, no)) => always_ends(yes) && always_ends(no),
         _ => false,
     }
@@ -337,12 +347,6 @@ impl Resolver {
     fn import(&mut self, at: At, name: &str) -> Read<()> {
         if let Some(word) = WORDS.iter().find(|w| **w == name) {
             return self.name(at, name, Named::Word(word));
-        }
-        if LATER.contains(&name) {
-            return refuse(
-                at,
-                format!("`{name}` is not supported yet by `anabasis check`"),
-            );
         }
         if OF_PROVIDERS.contains(&name) {
             return refuse(
@@ -379,12 +383,6 @@ impl Resolver {
             return refuse(
                 at,
                 format!("import `{name}`: `import {{ {name} }} from 'anabasis'`"),
-            );
-        }
-        if LATER.contains(&name) {
-            return refuse(
-                at,
-                format!("`{name}` is not supported yet by `anabasis check`"),
             );
         }
         refuse(
@@ -477,19 +475,19 @@ impl Resolver {
 
     /// Everything that these uses lead to, with any mutant.
     fn reach(&self, from: Uses) -> Reach {
-        let mut all = Reach {
-            state: from.state,
-            ..Reach::default()
-        };
+        let mut all = Reach::default();
         let mut todo = vec![from];
         while let Some(uses) = todo.pop() {
             all.state |= uses.state;
-            for f in uses.functions {
+            all.throws |= uses.throws;
+            all.of_consumer |= uses.of_consumer;
+            all.sends.extend(uses.sends);
+            for (f, _) in uses.functions {
                 if all.functions.insert(f) {
                     todo.push(self.uses_of_function(f));
                 }
             }
-            for c in uses.constants {
+            for (c, _) in uses.constants {
                 if all.constants.insert(c) {
                     todo.push(self.uses_of_constant(c));
                 }
@@ -525,7 +523,7 @@ impl Resolver {
         }
         for f in flows {
             let mut uses = Uses::default();
-            uses.steps(&f.steps);
+            uses.flow(f);
             check(f.at, uses)?;
         }
         for n in &self.nevers {
@@ -540,7 +538,7 @@ impl Resolver {
     /// them would seem to be there and change nothing.
     fn unused(&self, flows: &[Flow]) -> Read<Vec<(At, String)>> {
         let mut uses = Uses::default();
-        flows.iter().for_each(|f| uses.steps(&f.steps));
+        flows.iter().for_each(|f| uses.flow(f));
         self.nevers.iter().for_each(|n| uses.value(&n.is));
         for scene in self.scenarios.iter().flat_map(|s| &s.steps) {
             if let SceneKind::Until(is) | SceneKind::Expect { is, .. } = &scene.kind {
@@ -549,7 +547,8 @@ impl Resolver {
         }
         self.field_starts.iter().for_each(|v| uses.value(v));
         (self.crashes.iter()).for_each(|c| uses.value(&c.during_provider));
-        uses.constants.extend(self.fixed_uses.borrow().iter());
+        uses.constants
+            .extend(self.fixed_uses.borrow().iter().map(|c| (*c, 1)));
         let used = self.reach(uses);
         for (at, name, swapped) in &self.swapped {
             let found = match swapped {
@@ -571,6 +570,11 @@ impl Resolver {
         places.sort();
         let say = |at| (at, "nothing uses this".to_string());
         let mut all: Vec<_> = places.into_iter().map(say).collect();
+        for (t, (at, _)) in self.topics.iter().enumerate() {
+            if !used.sends.contains(&t) {
+                all.push((*at, "nobody sends a message to this topic".into()));
+            }
+        }
         for s in &self.scenarios {
             let last = s.steps.last().map(|s| &s.kind);
             if !self.regressions.contains(&s.at)
@@ -589,21 +593,21 @@ impl Resolver {
 
     fn size(&self, uses: Uses, known: &mut Sizes) -> usize {
         let mut size = uses.parts;
-        for f in uses.functions {
+        for (f, turns) in uses.functions {
             let of = match known.functions.get(&f) {
                 Some(of) => *of,
                 None => self.size(self.uses_of_function(f), known),
             };
             known.functions.insert(f, of);
-            size = size.saturating_add(of);
+            size = size.saturating_add(of.saturating_mul(turns));
         }
-        for c in uses.constants {
+        for (c, turns) in uses.constants {
             let of = match known.constants.get(&c) {
                 Some(of) => *of,
                 None => self.size(self.uses_of_constant(c), known),
             };
             known.constants.insert(c, of);
-            size = size.saturating_add(of);
+            size = size.saturating_add(of.saturating_mul(turns));
         }
         size
     }
@@ -640,6 +644,8 @@ impl Resolver {
             Some("mutant") => Named::Defect(self.mutant(&value, true)?),
             Some("flow") => Named::Flow(self.flow(&value)?),
             Some("provider") => self.provider(&value)?,
+            Some("topic") => Named::Topic(self.topic(&name, &value)?),
+            Some("finding") => Named::Defect(self.mutant(&value, true)?),
             Some(word) => return refuse(value.at, format!("`{word}` gives no value to keep")),
             None => {
                 let (v, ty) = self.start(&value)?;
@@ -704,6 +710,9 @@ impl Resolver {
             if ids.is_empty() {
                 return refuse(count.at, "the list has no ids");
             }
+            if ids.len() as i64 > MAX_ROWS {
+                return refuse(count.at, format!("at most {MAX_ROWS} ids"));
+            }
             return Ok(ids);
         }
         let n = self.number(count, "how many")?;
@@ -760,6 +769,8 @@ impl Resolver {
         let id = self.mutants.len();
         self.mutants.push(Mutant {
             label,
+            finding: self.word_called(call) == Some("finding"),
+            of: Vec::new(),
             breaks: Vec::new(),
             swaps_steps: false,
             at: call.at,
@@ -804,6 +815,157 @@ impl Resolver {
             );
         }
         Ok(id)
+    }
+
+    /// `combined('what', [one, other], ...sentences)`: mutants that are on together.
+    fn combined(&mut self, call: &Expr) -> Read<()> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the defect")?;
+        if self.mutants.iter().any(|m| m.label == label) {
+            return refuse(call.at, format!("there is already a mutant '{label}'"));
+        }
+        let Some(ExprKind::List(items)) = args.get(1).map(|a| &a.kind) else {
+            return refuse(
+                call.at,
+                "write `combined('what', [one, other], 'what it breaks')`",
+            );
+        };
+        let mut of = Vec::new();
+        for i in items {
+            let ExprKind::Name(n) = &i.kind else {
+                return refuse(i.at, "write the names of mutants of this file");
+            };
+            match self.lookup(n) {
+                Some(Named::Defect(m)) if !of.contains(&m) => of.push(m),
+                Some(Named::Defect(_)) => return refuse(i.at, "this mutant is here twice"),
+                None => return self.unknown(i.at, n),
+                _ => return refuse(i.at, format!("`{n}` is not a mutant kept in a `const`")),
+            }
+        }
+        if of.len() < 2 {
+            return refuse(call.at, "combine two mutants or more");
+        }
+        let mut breaks = Vec::new();
+        for a in &args[2..] {
+            breaks.push((a.at, self.text(Some(a), call, "what it breaks")?));
+        }
+        if breaks.is_empty() {
+            return refuse(call.at, "say which `never` they break together");
+        }
+        self.breaks.push(breaks);
+        self.mutants.push(Mutant {
+            label,
+            finding: false,
+            of,
+            breaks: Vec::new(),
+            swaps_steps: false,
+            at: call.at,
+        });
+        Ok(())
+    }
+
+    /// `topic('payment.asked')`, or `topic('alert.decided', alerts)`.
+    fn topic(&mut self, name: &str, call: &Expr) -> Read<TopicId> {
+        let (_, args) = called(call).expect("a call");
+        let label = self.text(args.first(), call, "the name")?;
+        if self.topics.iter().any(|(_, t)| t.label == label) {
+            return refuse(call.at, format!("there is already a topic '{label}'"));
+        }
+        let each = args.get(1).map(|a| self.many(a)).transpose()?;
+        if let Some(extra) = args.get(2) {
+            return refuse(extra.at, "there is an argument too many");
+        }
+        self.topics.push((
+            call.at,
+            Topic {
+                name: name.to_string(),
+                label,
+                each,
+                retries: 0,
+            },
+        ));
+        Ok(self.topics.len() - 1)
+    }
+
+    /// `consumer(topic, { retries, atOnce, onDeadLetter }, async (row) => { ... })`.
+    fn consumer(&mut self, call: &Expr) -> Read<()> {
+        let how = "write `consumer(topic, { retries: 2 }, async () => { ... })`";
+        let (_, args) = called(call).expect("a call");
+        let [
+            on,
+            Expr {
+                kind: ExprKind::Object(props),
+                ..
+            },
+            Expr {
+                kind: ExprKind::Function(source),
+                ..
+            },
+        ] = args
+        else {
+            return refuse(call.at, how);
+        };
+        let topic = match &on.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Topic(t)) => t,
+                None => return self.unknown(on.at, n),
+                _ => return refuse(on.at, format!("`{n}` is not a topic")),
+            },
+            _ => return refuse(on.at, how),
+        };
+        let label = self.topics[topic].1.label.clone();
+        if (self.flows.iter()).any(|f| f.consumer.as_ref().is_some_and(|c| c.0 == topic)) {
+            return refuse(call.at, format!("'{label}' already has a consumer"));
+        }
+        if !source.is_async {
+            return refuse(source.at, "a consumer is an `async` function");
+        }
+        let (mut retries, mut at_once, mut dead) = (None, None, None);
+        for p in props {
+            match (p.name.as_str(), &p.value.kind) {
+                ("retries", _) => {
+                    let (value, _) = self.pure(&p.value)?;
+                    match self.fixed(&value) {
+                        Some(Lit::Number(n)) if (0..=MAX_ROWS).contains(&n) => retries = Some(n),
+                        _ => {
+                            let says = format!("`retries` is a number from 0 to {MAX_ROWS}");
+                            return refuse(p.at, says);
+                        }
+                    }
+                }
+                ("atOnce", _) => at_once = Some((self.at_once(p)?, p.at)),
+                ("onDeadLetter", ExprKind::Function(f)) => dead = Some((**f).clone()),
+                ("onDeadLetter", _) => return refuse(p.at, "write the function here: `() => ...`"),
+                (other, _) => {
+                    return refuse(p.at, format!("a consumer has no option `{other}`"));
+                }
+            }
+        }
+        let Some(retries) = retries else {
+            return refuse(
+                call.at,
+                "say how many `retries` a message has before the DLQ",
+            );
+        };
+        self.topics[topic].1.retries = retries;
+        self.flows.push(PendingFlow {
+            label,
+            each: None,
+            times: None,
+            at_once,
+            source: (**source).clone(),
+            consumer: Some((topic, retries, dead)),
+            at: call.at,
+        });
+        Ok(())
+    }
+
+    fn at_once(&mut self, p: &Prop) -> Read<i64> {
+        let n = self.number(&p.value, "`atOnce`")?;
+        match n > MAX_ROWS {
+            true => refuse(p.at, format!("at most {MAX_ROWS}")),
+            false => Ok(n),
+        }
     }
 
     /// `swap(name, other)`: with this mutant, `name` is `other`.
@@ -906,7 +1068,7 @@ impl Resolver {
                             uses.value(start);
                             uses
                         }))
-                        .any(|uses| uses.constants.contains(&c));
+                        .any(|uses| uses.constants.iter().any(|(used, _)| *used == c));
                     if used {
                         return refuse(
                             what.at,
@@ -960,10 +1122,7 @@ impl Resolver {
                         match p.name.as_str() {
                             "times" => times = Some(self.number(&p.value, "`times`")?),
                             "atOnce" => {
-                                let n = self.number(&p.value, "`atOnce`")?;
-                                if n > MAX_ROWS {
-                                    return refuse(p.at, format!("at most {MAX_ROWS}"));
-                                }
+                                let n = self.at_once(p)?;
                                 at_once = Some((n, p.at));
                             }
                             other => {
@@ -987,6 +1146,8 @@ impl Resolver {
             times,
             at_once,
             source: (**source).clone(),
+            consumer: None,
+            at: call.at,
         });
         Ok(self.flows.len() - 1)
     }
@@ -1090,6 +1251,18 @@ impl Resolver {
         for f in std::mem::take(&mut self.flows) {
             flows.push(self.flow_body(f)?);
         }
+        for (t, (at, topic)) in self.topics.iter().enumerate() {
+            let of = |f: &Flow| f.consumer.as_ref().is_some_and(|c| c.topic == t);
+            if !flows.iter().any(of) {
+                return refuse(
+                    *at,
+                    format!(
+                        "nobody reads the topic '{}': write a `consumer`",
+                        topic.label
+                    ),
+                );
+            }
+        }
         for ty in std::mem::take(&mut self.aliases) {
             self.type_of(&ty)?;
         }
@@ -1097,6 +1270,7 @@ impl Resolver {
             match self.word_called(call) {
                 Some("never") => self.never(call)?,
                 Some("crashes") => self.crashes(call)?,
+                Some("combined") => self.combined(call)?,
                 Some("answers") => self.stand_in(call)?,
                 Some("setup") => {
                     let (_, args) = called(call).expect("a call");
@@ -1165,9 +1339,10 @@ impl Resolver {
                 );
             }
         }
+        self.check_throws(&flows)?;
         self.check_sizes(&flows)?;
         let mut steps = Uses::default();
-        flows.iter().for_each(|f| steps.steps(&f.steps));
+        flows.iter().for_each(|f| steps.flow(f));
         for f in self.reach(steps).functions {
             for (mutant, _) in &self.functions[&f].swaps {
                 self.mutants[*mutant].swaps_steps = true;
@@ -1183,6 +1358,7 @@ impl Resolver {
             functions,
             mutants: self.mutants,
             flows,
+            topics: self.topics.into_iter().map(|(_, t)| t).collect(),
             nevers: self.nevers,
             crashes: self.crashes,
             scenarios: self.scenarios,
@@ -1193,6 +1369,57 @@ impl Resolver {
             running: self.running,
             warnings,
         })
+    }
+
+    /// What only a consumer may do, and who may not throw.
+    fn check_throws(&self, flows: &[Flow]) -> Read<()> {
+        for f in flows.iter().filter(|f| f.consumer.is_none()) {
+            let mut uses = Uses::default();
+            uses.flow(f);
+            if self.reach(uses).of_consumer {
+                return refuse(
+                    f.at,
+                    "this flow gets to a `defer` or a `lastTry()`, and only a `consumer` has a \
+                     message to put off or to try again",
+                );
+            }
+        }
+        let mut outside: Vec<(At, &Value)> = self.nevers.iter().map(|n| (n.at, &n.is)).collect();
+        outside.extend(self.starts.iter().map(|(at, v)| (*at, v)));
+        for scene in self.scenarios.iter().flat_map(|s| &s.steps) {
+            if let SceneKind::Until(is) | SceneKind::Expect { is, .. } = &scene.kind {
+                outside.push((scene.at, is));
+            }
+        }
+        for (at, value) in outside {
+            let mut uses = Uses::default();
+            uses.value(value);
+            if self.reach(uses).of_consumer {
+                return refuse(at, "only a `consumer` has a last try");
+            }
+        }
+        for f in &self.providers {
+            let all = self.reach(self.uses_of_function(*f));
+            if all.throws || all.of_consumer {
+                return refuse(self.sources[*f].at, "a provider answers: it does not throw");
+            }
+        }
+        for dead in flows.iter().filter_map(|f| f.consumer.as_ref()) {
+            let Some(version) = &dead.dead_letter else {
+                continue;
+            };
+            let mut uses = Uses::default();
+            uses.code(&version.code);
+            let all = self.reach(uses);
+            if all.throws || all.of_consumer {
+                let at = self.topics[dead.topic].0;
+                return refuse(
+                    at,
+                    "`onDeadLetter` of this topic does not throw nor try again",
+                );
+            }
+        }
+        Ok(())
     }
 
     fn never(&mut self, call: &Expr) -> Read<()> {
@@ -1487,11 +1714,22 @@ impl Resolver {
         };
         let entity = match &thing.kind {
             ExprKind::Name(n) => match self.lookup(n) {
-                Some(Named::Entity(e)) => e,
+                Some(Named::Entity(e)) => Some(e),
+                Some(Named::Topic(_)) => None,
                 None => return self.unknown(thing.at, n),
-                _ => return refuse(thing.at, "only a `one` or a `many` lives somewhere"),
+                _ => {
+                    return refuse(
+                        thing.at,
+                        "only a `one`, a `many` or a topic lives somewhere",
+                    );
+                }
             },
-            _ => return refuse(thing.at, "only a `one` or a `many` lives somewhere"),
+            _ => {
+                return refuse(
+                    thing.at,
+                    "only a `one`, a `many` or a topic lives somewhere",
+                );
+            }
         };
         let (word, parts) = (self.word_called(source), called(source).map(|c| c.1));
         match (word, parts) {
@@ -1519,9 +1757,14 @@ impl Resolver {
                 ..
             }) => {
                 for p in props {
-                    let fields = &self.entities[entity].fields;
-                    if !fields.iter().any(|f| f.name == p.name) {
-                        return self.no_field(p.at, entity, &p.name);
+                    match entity {
+                        Some(e) if !self.entities[e].fields.iter().any(|f| f.name == p.name) => {
+                            return self.no_field(p.at, e, &p.name);
+                        }
+                        None if p.name != "level" => {
+                            return refuse(p.at, "of a message only its `level` is read: its try");
+                        }
+                        _ => {}
                     }
                     self.text(Some(&p.value), call, "where the field is")?;
                 }
@@ -1772,17 +2015,33 @@ impl Resolver {
         Self::no_return_type(&f.source)?;
         self.scopes = vec![HashMap::new()];
         self.returns.clear();
-        let row = match (f.source.params.as_slice(), f.each) {
+        let about = match &f.consumer {
+            Some((topic, ..)) => self.topics[*topic].1.each,
+            None => f.each,
+        };
+        let row = match (f.source.params.as_slice(), about) {
+            ([], Some(_)) if f.consumer.is_some() => {
+                return refuse(
+                    f.source.at,
+                    "the messages of this topic are about a row: take it, `async (row) => ...`",
+                );
+            }
             ([], _) => None,
             ([p], Some(e)) => {
                 if let Some(t) = &p.ty
                     && self.type_of(t)? != Type::Row(e)
                 {
-                    return refuse(t.at, "this flow is about a row of its `many`");
+                    return refuse(t.at, "it is about a row of its `many`");
                 }
                 let id = self.local(p.at, &p.name, Type::Row(e), false)?;
                 self.locals[id].is_param = true;
                 Some(id)
+            }
+            ([p], None) if f.consumer.is_some() => {
+                return refuse(
+                    p.at,
+                    "the messages of this topic are about nothing: say of what, `topic('name', rows)`",
+                );
             }
             ([p], None) => {
                 return refuse(
@@ -1798,6 +2057,9 @@ impl Resolver {
                 "write the flow in a block: `async () => { ... }`",
             );
         };
+        if f.consumer.is_some() {
+            return self.consumer_body(&f, row, list);
+        }
         let begins = "a flow begins with what starts it: `await POST('/path')`, `webhook(...)`, \
                       `clock(...)` or `someone(...)`";
         let Some((first, rest)) = list.split_first() else {
@@ -1843,9 +2105,81 @@ impl Resolver {
             times: f.times,
             row,
             at_once: f.at_once,
+            consumer: None,
             steps,
             start: begins,
             at: start.at,
+        })
+    }
+
+    fn consumer_body(
+        &mut self,
+        f: &PendingFlow,
+        row: Option<LocalId>,
+        list: &[Stmt],
+    ) -> Read<Flow> {
+        let (topic, retries, dead) = f.consumer.as_ref().expect("a consumer");
+        let each = self.topics[*topic].1.each;
+        // Not reading the message yet is the same as waiting with it in hand.
+        let first = list.first().and_then(|s| match &s.kind {
+            StmtKind::Expr(e) => Some(e),
+            _ => None,
+        });
+        let until = first.filter(|e| match &e.kind {
+            ExprKind::Await(call) => self.word_called(call) == Some("until"),
+            _ => false,
+        });
+        let (when, rest) = match until {
+            Some(e) => match self.effect(e)? {
+                Some((Value::Wait(w), _)) => match w.kind {
+                    WaitKind::Until(is) => (Some(is), &list[1..]),
+                    _ => unreachable!("it is an `until`"),
+                },
+                _ => unreachable!("it is a wait"),
+            },
+            None => (None, list),
+        };
+        let steps = self.steps(rest, Place::Flow)?;
+        if let Some((at, _)) = self.returns.iter().find(|(_, t)| t.is_some()) {
+            return refuse(
+                *at,
+                "nobody gets what a consumer returns: use `return` alone",
+            );
+        }
+        self.scopes.clear();
+        let dead_letter = match dead {
+            Some(source) if source.is_async => {
+                return refuse(source.at, "`onDeadLetter` does not wait: leave `async` out");
+            }
+            Some(source) => {
+                Self::no_return_type(source)?;
+                let given: Vec<_> = each.map(Type::Row).into_iter().collect();
+                let (version, _, gives) = self.version(source, Some(&given))?;
+                if gives.is_some() {
+                    return refuse(
+                        source.at,
+                        "nobody gets what `onDeadLetter` gives: it only changes things",
+                    );
+                }
+                Some(version)
+            }
+            None => None,
+        };
+        Ok(Flow {
+            label: f.label.clone(),
+            each: None,
+            times: None,
+            row,
+            at_once: f.at_once,
+            steps,
+            consumer: Some(Consumer {
+                topic: *topic,
+                retries: *retries,
+                when,
+                dead_letter,
+            }),
+            start: Start::Message,
+            at: f.at,
         })
     }
 
@@ -1941,6 +2275,45 @@ impl Resolver {
 
     fn step(&mut self, s: &Stmt, place: Place, out: &mut Vec<Step>) -> Read<()> {
         match &s.kind {
+            StmtKind::Throw { defer: None, why } => {
+                if let Some(why) = why {
+                    let (ExprKind::Text(_) | ExprKind::Template(..)) = &why.kind else {
+                        return refuse(why.at, "say why with a text written here");
+                    };
+                    self.pure(why)?;
+                }
+                out.push(Step::Throw {
+                    defer: false,
+                    at: s.at,
+                });
+            }
+            StmtKind::Throw { defer: Some(e), .. } => {
+                if self.word_called(e) != Some("defer") {
+                    return refuse(
+                        e.at,
+                        "write `throw new Error('why')` or `throw defer('why')`",
+                    );
+                }
+                let (_, args) = called(e).expect("a call");
+                self.text(args.first(), e, "why")?;
+                if let Some(extra) = args.get(1) {
+                    return refuse(extra.at, "there is an argument too many");
+                }
+                out.push(Step::Throw {
+                    defer: true,
+                    at: s.at,
+                });
+            }
+            StmtKind::Each { name, rows, body } => {
+                let entity = self.many(rows)?;
+                self.scopes.push(HashMap::new());
+                let row = self.local(s.at, name, Type::Row(entity), false)?;
+                self.locals[row].is_param = true;
+                let body = self.block(body, place);
+                self.scopes.pop();
+                let turns = self.entities[entity].rows.as_ref().map_or(0, Vec::len);
+                out.push(Step::Each(row, entity, turns, body?));
+            }
             StmtKind::Block(list) => {
                 // Names were resolved, so the steps need no block of their own.
                 out.extend(self.block(list, place)?);
@@ -2026,6 +2399,10 @@ impl Resolver {
                         "write `return refused()`, so that nothing else happens",
                     );
                 }
+                if let Some(step) = self.send(e)? {
+                    out.push(step);
+                    return Ok(());
+                }
                 match self.effect(e)? {
                     Some((value, _)) if value.only_answers() => {
                         return refuse(
@@ -2046,6 +2423,53 @@ impl Resolver {
             }
         }
         Ok(())
+    }
+
+    /// `topic.send()` or `topic.send(row)`.
+    fn send(&mut self, e: &Expr) -> Read<Option<Step>> {
+        let (call, waits) = match &e.kind {
+            ExprKind::Await(call) => (&**call, true),
+            _ => (e, false),
+        };
+        let Some((callee, args)) = called(call) else {
+            return Ok(None);
+        };
+        let ExprKind::Field(on, method) = &callee.kind else {
+            return Ok(None);
+        };
+        let ExprKind::Name(n) = &on.kind else {
+            return Ok(None);
+        };
+        let Some(Named::Topic(topic)) = self.lookup(n) else {
+            return Ok(None);
+        };
+        if method != "send" {
+            return refuse(e.at, format!("a topic only has `send`: `{n}.send()`"));
+        }
+        if waits {
+            return refuse(
+                e.at,
+                "`send` does not wait: leave the `await` out. The message goes with what is \
+                 written beside it",
+            );
+        }
+        let row = match (self.topics[topic].1.each, args) {
+            (None, []) => None,
+            (None, [a, ..]) => {
+                return refuse(a.at, "the messages of this topic are about nothing");
+            }
+            (Some(each), [a]) => {
+                let (value, ty) = self.pure(a)?;
+                self.must_fit(a.at, &ty, &Type::Row(each))?;
+                Some(value)
+            }
+            (Some(_), _) => return refuse(e.at, format!("say of which row: `{n}.send(row)`")),
+        };
+        Ok(Some(Step::Send {
+            topic,
+            row,
+            at: e.at,
+        }))
     }
 
     fn change(&mut self, target: &Expr, op: SetOp, value: Value) -> Read<(Step, Type)> {
@@ -2514,6 +2938,11 @@ impl Resolver {
                     Some(a) => refuse(a.at, "`quiet()` takes nothing"),
                     None => Ok((Value::Quiet, Type::Bool)),
                 },
+                Some(Named::Word("lastTry")) => match args.first() {
+                    Some(a) => refuse(a.at, "`lastTry()` takes nothing"),
+                    None => Ok((Value::LastTry, Type::Bool)),
+                },
+                Some(Named::Word("defer")) => refuse(e.at, "write `throw defer('why')`"),
                 Some(Named::Word("running")) => {
                     let f = match args {
                         [

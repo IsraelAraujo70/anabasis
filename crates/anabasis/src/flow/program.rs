@@ -9,6 +9,7 @@ pub type LocalId = usize;
 pub type FunctionId = usize;
 pub type ConstId = usize;
 pub type MutantId = usize;
+pub type TopicId = usize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Lit {
@@ -73,6 +74,8 @@ pub enum Value {
     Quiet,
     /// Some run is waiting inside this function.
     Running(FunctionId),
+    /// A `throw` now sends the message to the DLQ.
+    LastTry,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +121,19 @@ pub enum Step {
     Do(Value),
     Return(Option<Value>),
     Refused(At),
+    /// A message to a topic, about a row when its messages are.
+    Send {
+        topic: TopicId,
+        row: Option<Value>,
+        at: At,
+    },
+    /// The same steps for each row, in order. With how many rows there are.
+    Each(LocalId, EntityId, usize, Vec<Step>),
+    /// The flow ends with an error, or puts its message off.
+    Throw {
+        defer: bool,
+        at: At,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +188,7 @@ pub fn refusals(steps: &[Step], out: &mut Vec<At>) {
                 refusals(yes, out);
                 refusals(no, out);
             }
+            Step::Each(_, _, _, body) => refusals(body, out),
             _ => {}
         }
     }
@@ -187,6 +204,10 @@ impl Function {
 #[derive(Debug)]
 pub struct Mutant {
     pub label: String,
+    /// A bug that is known and still open, and not a defect put on purpose.
+    pub finding: bool,
+    /// The mutants that are on together, for one that is several.
+    pub of: Vec<MutantId>,
     /// The rules it breaks, each in a check of its own.
     pub breaks: Vec<usize>,
     /// Whether it swaps a function that some flow uses.
@@ -205,6 +226,7 @@ pub struct Flow {
     /// How many runs may be in the middle at once, when the file says it.
     pub at_once: Option<(i64, At)>,
     pub steps: Vec<Step>,
+    pub consumer: Option<Consumer>,
     pub start: Start,
     /// Where the file says what starts it.
     pub at: At,
@@ -218,6 +240,29 @@ pub enum Start {
     Clock,
     /// A provider that calls, or a person.
     Event,
+    /// A message of a topic.
+    Message,
+}
+
+/// What a consumer does beside its steps.
+#[derive(Debug)]
+pub struct Consumer {
+    pub topic: TopicId,
+    /// A message is tried once, and this many times more.
+    pub retries: i64,
+    /// The message is taken only when this is true.
+    pub when: Option<Value>,
+    /// What happens before a message goes to the DLQ.
+    pub dead_letter: Option<Version>,
+}
+
+#[derive(Debug)]
+pub struct Topic {
+    pub name: String,
+    pub label: String,
+    /// The `many` that its messages are about.
+    pub each: Option<EntityId>,
+    pub retries: i64,
 }
 
 /// A path that has to be possible, from its first step to its last.
@@ -281,6 +326,7 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub mutants: Vec<Mutant>,
     pub flows: Vec<Flow>,
+    pub topics: Vec<Topic>,
     pub nevers: Vec<Never>,
     pub crashes: Option<Crashes>,
     pub scenarios: Vec<Scenario>,
@@ -298,29 +344,53 @@ pub struct Program {
 }
 
 /// What a piece of the program is made of, before what it calls is in its place.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Uses {
-    /// Each call and each constant, as many times as it is written.
-    pub functions: Vec<FunctionId>,
-    pub constants: Vec<ConstId>,
+    /// Each call and each constant that is written, and in how many turns of a loop.
+    pub functions: Vec<(FunctionId, usize)>,
+    pub constants: Vec<(ConstId, usize)>,
+    /// The turns of the loops around what is being read.
+    turns: usize,
     /// Whether it reads or changes a field.
     pub state: bool,
+    /// Whether it asks for the last try, or puts a message off.
+    pub of_consumer: bool,
+    /// Whether it throws.
+    pub throws: bool,
+    /// The topics that it sends to.
+    pub sends: Vec<TopicId>,
     pub parts: usize,
+}
+
+impl Default for Uses {
+    fn default() -> Self {
+        Uses {
+            functions: Vec::new(),
+            constants: Vec::new(),
+            turns: 1,
+            state: false,
+            of_consumer: false,
+            throws: false,
+            sends: Vec::new(),
+            parts: 0,
+        }
+    }
 }
 
 impl Uses {
     pub fn value(&mut self, v: &Value) {
-        self.parts += 1;
+        self.parts = self.parts.saturating_add(self.turns);
         match v {
             Value::Lit(_) | Value::Defect(_) | Value::Local(_) | Value::OneOf(_) | Value::Maybe => {
             }
+            Value::LastTry => self.of_consumer = true,
             Value::Quiet | Value::Running(_) => self.state = true,
             Value::Wait(w) => match &w.kind {
                 WaitKind::Until(v) => self.value(v),
-                WaitKind::Provider(f) => self.functions.push(*f),
+                WaitKind::Provider(f) => self.functions.push((*f, self.turns)),
                 WaitKind::Turn | WaitKind::Answers(_) => {}
             },
-            Value::Const(c) => self.constants.push(*c),
+            Value::Const(c) => self.constants.push((*c, self.turns)),
             Value::Field(_, _, row) => {
                 self.state = true;
                 row.iter().for_each(|r| self.value(r));
@@ -333,7 +403,7 @@ impl Uses {
                 items.iter().for_each(|i| self.value(i));
             }
             Value::Call(f, args) => {
-                self.functions.push(*f);
+                self.functions.push((*f, self.turns));
                 args.iter().for_each(|a| self.value(a));
             }
         }
@@ -341,7 +411,7 @@ impl Uses {
 
     pub fn steps(&mut self, steps: &[Step]) {
         for s in steps {
-            self.parts += 1;
+            self.parts = self.parts.saturating_add(self.turns);
             match s {
                 Step::If(cond, yes, no) => {
                     self.value(cond);
@@ -357,7 +427,31 @@ impl Uses {
                 Step::Do(value) => self.value(value),
                 Step::Return(value) => value.iter().for_each(|v| self.value(v)),
                 Step::Refused(_) => {}
+                Step::Send { topic, row, .. } => {
+                    self.state = true;
+                    self.sends.push(*topic);
+                    row.iter().for_each(|r| self.value(r));
+                }
+                Step::Each(_, _, turns, body) => {
+                    let once = self.turns;
+                    self.turns = once.saturating_mul(*turns);
+                    self.steps(body);
+                    self.turns = once;
+                }
+                Step::Throw { defer, .. } => {
+                    self.throws = true;
+                    self.of_consumer |= *defer;
+                }
             }
+        }
+    }
+
+    /// Everything that a flow does.
+    pub fn flow(&mut self, f: &Flow) {
+        self.steps(&f.steps);
+        if let Some(c) = &f.consumer {
+            c.when.iter().for_each(|w| self.value(w));
+            c.dead_letter.iter().for_each(|d| self.code(&d.code));
         }
     }
 

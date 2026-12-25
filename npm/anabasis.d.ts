@@ -9,6 +9,7 @@ type Many<R> = {
   every(is: (row: R) => boolean): boolean
   filter(is: (row: R) => boolean): { readonly length: number }
   readonly length: number
+  [Symbol.iterator](): Iterator<R>
 }
 /** One row of a `many`: `(tx: Each<typeof txs>) => ...` */
 export type Each<M> = M extends Many<infer R> ? R : never
@@ -29,6 +30,30 @@ export function flow(name: string, body: () => Promise<unknown>): () => Promise<
 export function flow(name: string, options: FlowOptions, body: () => Promise<unknown>): () => Promise<void>
 export function flow<R>(name: string, each: Many<R>, body: (row: R) => Promise<unknown>): (id: string) => Promise<void>
 export function flow<R>(name: string, each: Many<R>, options: FlowOptions, body: (row: R) => Promise<unknown>): (id: string) => Promise<void>
+
+type Topic = { send(): void }
+type TopicOf<R> = { send(row: R): void; readonly about?: R }
+type ConsumerOptions<R> = {
+  /** How many times more a message is tried, before the DLQ. */
+  retries: number
+  /** How many messages may be in the middle at once (default 2). */
+  atOnce?: number
+  /** Runs when the last try throws, before the message goes to the DLQ. */
+  onDeadLetter?: [R] extends [never] ? () => void : (row: R) => void
+}
+/** A topic of a queue. With `each`, every message is about one row. */
+export function topic(name: string): Topic
+export function topic<R>(name: string, each: Many<R>): TopicOf<R>
+/**
+ * Reads a topic. A `throw` sends the message to its next try, and after the last one to the DLQ.
+ * Messages of one try go one at a time, except while a provider is asked.
+ */
+export function consumer(topic: Topic, options: ConsumerOptions<never>, body: () => Promise<unknown>): void
+export function consumer<R>(topic: TopicOf<R>, options: ConsumerOptions<R>, body: (row: R) => Promise<unknown>): void
+/** `throw defer('...')`: the message comes back later, from the start, and no try is spent. */
+export function defer(why: string): Error
+/** Whether this is the last try: a `throw` now goes to the DLQ. */
+export function lastTry(): boolean
 
 type RequestOptions = { as?: string; headers?: Record<string, unknown> }
 /** The request that starts a flow, in its first line. */
@@ -70,7 +95,7 @@ export function crashes(times: number, options?: { duringProvider?: boolean }): 
 
 /** Some run waits inside this function now. */
 export function running(fn: (...args: never[]) => unknown): boolean
-/** No run is in the middle. */
+/** No run is in the middle, and no message waits. */
 export function quiet(): boolean
 
 /** What must never be true, in any order of events. */
@@ -86,6 +111,11 @@ export function swap<T>(real: T, other: NoInfer<T>): Swap
 export function mutant(what: string, ...change: [breaks: string, ...more: string[], swap: Swap] | [breaks: string, swap: Swap, ...swaps: Swap[]]): void
 /** The same as a value to use inside a flow: false in the design, true in the check of this defect. */
 export function mutant(what: string, ...breaks: [string, ...string[]]): boolean
+
+/** Mutants that break something only together. */
+export function combined(what: string, mutants: readonly [boolean, boolean, ...boolean[]], ...breaks: [string, ...string[]]): void
+/** A bug that is known and still open: false in the design, true in its own check, which has to break `breaks`. */
+export function finding(what: string, ...breaks: [string, ...string[]]): boolean
 
 /** One fixed path, which the design has to be able to follow. End it with what has to be true: `expect` or `until`. */
 export function scenario(name: string, body: () => Promise<void>): void

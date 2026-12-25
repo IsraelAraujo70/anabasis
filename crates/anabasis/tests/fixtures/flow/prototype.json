@@ -1,7 +1,28 @@
 {
-  "wallet.ts": [
-    {"mutant":null,"verdict":"pass","breaks":null,"states":25},
-    {"mutant":"debit without looking at the balance","verdict":"violates","breaks":"negative balance","states":4}
+  "below-zero.ts": [
+    {"mutant":null,"verdict":"violates","breaks":"below zero","states":3}
+  ],
+  "booking.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":42},
+    {"mutant":"asks the bank without holding the room","verdict":"violates","breaks":"sold twice","states":70},
+    {"mutant":"an unknown answer is not reviewed","verdict":"violates","breaks":"charged and nobody knows","states":31},
+    {"mutant":"the process dies while the bank is asked","verdict":"violates","breaks":"charged and nobody knows","states":32}
+  ],
+  "one-step.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":2}
+  ],
+  "orders.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":45},
+    {"mutant":"pays without reserving","verdict":"violates","breaks":"charged twice","states":70},
+    {"mutant":"an unknown answer is not reviewed","verdict":"violates","breaks":"charged and nobody knows","states":14}
+  ],
+  "shipping.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":639},
+    {"mutant":"asks the carrier again when a try fails","verdict":"violates","breaks":"two labels","states":135},
+    {"mutant":"the DLQ says nothing","verdict":"violates","breaks":"a parcel that nobody looks at","states":70},
+    {"mutant":"leaves without looking","verdict":"violates","breaks":"left with a parcel behind","states":63},
+    {"mutant":"the truck is told twice","verdict":"violates","breaks":"told twice","states":626},
+    {"mutant":"forgets, and the DLQ says nothing","verdict":"violates","breaks":"two labels","states":135}
   ],
   "stock.ts": [
     {"mutant":null,"verdict":"pass","breaks":null,"states":60},
@@ -9,16 +30,8 @@
     {"mutant":"a cancelled order keeps its units","verdict":"violates","breaks":"units lost","states":7},
     {"mutant":"a cancelled order keeps its units","verdict":"violates","breaks":"closed with units out","states":17}
   ],
-  "below-zero.ts": [
-    {"mutant":null,"verdict":"violates","breaks":"below zero","states":3}
-  ],
-  "one-step.ts": [
-    {"mutant":null,"verdict":"pass","breaks":null,"states":2}
-  ],
-  "booking.ts": [
-    {"mutant":null,"verdict":"pass","breaks":null,"states":42},
-    {"mutant":"asks the bank without holding the room","verdict":"violates","breaks":"sold twice","states":70},
-    {"mutant":"an unknown answer is not reviewed","verdict":"violates","breaks":"charged and nobody knows","states":31},
-    {"mutant":"the process dies while the bank is asked","verdict":"violates","breaks":"charged and nobody knows","states":32}
+  "wallet.ts": [
+    {"mutant":null,"verdict":"pass","breaks":null,"states":25},
+    {"mutant":"debit without looking at the balance","verdict":"violates","breaks":"negative balance","states":4}
   ]
 }
