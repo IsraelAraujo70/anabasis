@@ -90,6 +90,9 @@ const TAKEN: &[&str] = &[
     "CHECK_DEADLOCK",
     "ALIAS",
     "POSTCONDITION",
+    "POSTCONDITIONS",
+    "TYPE",
+    "TYPE_CONSTRAINT",
     // The name of the first check.
     "design",
 ];

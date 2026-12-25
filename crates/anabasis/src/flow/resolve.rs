@@ -124,6 +124,8 @@ struct Resolver {
     scenarios: Vec<String>,
     returns: Vec<(At, Option<Type>)>,
     aliases: Vec<TypeExpr>,
+    /// Each alias is read once: one made of two others doubles them.
+    alias_types: HashMap<String, Type>,
     /// Swaps of functions, read once every constant has its values.
     function_swaps: Vec<(MutantId, Expr)>,
     /// What is read once, before anything happens.
@@ -780,12 +782,17 @@ impl Resolver {
                     let used = (0..self.constants.len())
                         .map(|other| self.uses_of_constant(other))
                         .chain(self.functions.keys().map(|f| self.uses_of_function(*f)))
+                        .chain(self.starts.iter().map(|(_, start)| {
+                            let mut uses = Uses::default();
+                            uses.value(start);
+                            uses
+                        }))
                         .any(|uses| uses.constants.contains(&c));
                     if used {
                         return refuse(
                             what.at,
-                            "another constant or function was read with the words of this one: \
-                             swap that one",
+                            "what uses this constant was read with the words it has: swap that, \
+                             or give it one of the same words",
                         );
                     }
                 }
@@ -1337,13 +1344,18 @@ impl Resolver {
                 };
                 Ok(Type::Row(self.many(&e)?))
             }
+            TypeKind::Alias(name) if self.alias_types.contains_key(name) => {
+                Ok(self.alias_types[name].clone())
+            }
             TypeKind::Alias(name) => match self.names.get(name).cloned() {
                 Some(Named::Type(ty)) => {
                     // An alias of itself would never end.
                     let this = self.names.remove(name).expect("it is there");
                     let found = self.type_of(&ty);
                     self.names.insert(name.clone(), this);
-                    found
+                    let found = found?;
+                    self.alias_types.insert(name.clone(), found.clone());
+                    Ok(found)
                 }
                 _ => refuse(
                     t.at,

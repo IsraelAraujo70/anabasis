@@ -549,6 +549,7 @@ fn a_value_that_goes_up_is_read_before_what_it_goes_up_by() {
 #[test]
 fn refused_after_an_if_that_did_not_happen_is_accepted() {
     in_flow("if (w.on) { w.n = 1 }\n  if (!w.on) return refused()").unwrap();
+    in_flow("if (w.on === true) w.n = 1\n  if (w.on !== true) return refused()").unwrap();
     in_flow("if (w.s !== 'A') w.n = 1\n  if (w.s === 'A') return refused()").unwrap();
     refused(
         in_flow("if (w.on) { w.n = 1 }\n  if (w.on) return refused()"),
@@ -575,7 +576,7 @@ const LIMIT = 1";
         ("swap(g, () => f())", "it would never end"),
         ("swap(STEP, STEP + 1)", "it would never end"),
         ("swap(LIMIT, 3)", "the same with any mutant"),
-        ("swap(FIRST, 'B')", "swap that one"),
+        ("swap(FIRST, 'B')", "was read with the words it has"),
     ] {
         refused(file(swap), 14, says);
     }
@@ -609,6 +610,25 @@ fn constants_and_swaps_count_for_the_size_too() {
         ["w.n"; 40].join(" + "),
     );
     refused(top(&file), 10, "too large");
+}
+
+#[test]
+fn types_made_of_types_are_read_once() {
+    let types = (0..60).fold("type T0 = 'A'\n".to_string(), |all, i| {
+        all + &format!("type T{} = T{i} | T{i}\n", i + 1)
+    });
+    top(&format!(
+        "{types}flow('f', async () => {{ await POST('/a') }})"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_swap_does_not_get_a_word_past_the_type_of_a_start() {
+    let file =
+        "const a = 'A'\nconst only = (s: 'A') => s === 'A'\nconst v = one('V', { ok: only(a) })
+mutant('m', 'below zero', swap(a, 'B'))\nflow('f', async () => { await POST('/a') })";
+    refused(top(file), 11, "was read with the words it has");
 }
 
 #[test]
@@ -676,4 +696,12 @@ fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
         model.checks[1].cfg
     );
     assert_ne!(model.checks[2].name, "design");
+    let model =
+        top("const a = mutant('TYPE', 'below zero')\nflow('f', async () => { await POST('/a') })")
+            .unwrap();
+    assert!(
+        model.checks[1].cfg.contains("TYPE_2 = TRUE"),
+        "{}",
+        model.checks[1].cfg
+    );
 }

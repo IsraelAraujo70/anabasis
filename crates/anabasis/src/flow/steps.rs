@@ -188,7 +188,10 @@ impl<'a> Walker<'a> {
                 let (fact, holds) = self.fact(a);
                 (fact, !holds)
             }
-            Term::Binary(Op::Different, a, b) => (self.term(Term::Binary(Op::Equal, a, b)), false),
+            Term::Binary(Op::Different, a, b) => {
+                let (fact, holds) = self.fact(self.binary(Op::Equal, a, b));
+                (fact, !holds)
+            }
             _ => (cond, true),
         }
     }
