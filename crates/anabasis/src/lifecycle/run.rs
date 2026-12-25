@@ -843,10 +843,10 @@ impl Workbench {
         };
 
         // On the ports after those, always the same ones, so that a kept service finds them.
-        let first_port = ctx.provider_port_base + spec.requires.providers.len() as u16;
         let stand_ins = &spec.requires.stand_ins;
+        let ports = (ctx.provider_port_base, spec.requires.providers.len());
         let running_stand_ins =
-            match crate::stand_in::Running::start(stand_ins, first_port, &evidence_dir) {
+            match crate::stand_in::Running::start(stand_ins, ports, &evidence_dir) {
                 Ok(running) => running,
                 Err(e) => {
                     clock.lap(Phase::Startup);
@@ -1122,7 +1122,9 @@ impl Workbench {
         let leaves_unresettable_state = spec.steps.iter().any(|st| matches!(st, Step::Clock(_)))
             || running_chaos.is_some()
             || !parts.containers.is_empty()
-            // A call that nobody answered goes on in the service.
+            // A call that nobody answered goes on in the service, and one that waited for another
+            // may too.
+            || (spec.steps.iter()).any(|s| matches!(s, Step::Send(s) if s.requests.len() > 1))
             || running_stand_ins.handles().values().any(|s| s.waiting().is_some());
         drop(running_providers);
         drop(running_stand_ins);

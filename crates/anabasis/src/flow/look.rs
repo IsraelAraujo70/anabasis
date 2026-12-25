@@ -529,7 +529,7 @@ impl Look {
     }
 
     /// What is as it should be, or what is not. A broken `never` says the most.
-    pub fn wrong(&self, seen: &Seen, calls: &[Told]) -> Result<String, String> {
+    pub fn wrong(&self, seen: &Seen, calls: &[Told], asked: usize) -> Result<String, String> {
         if let Asks::Start = self.asks {
             return match &seen.claim {
                 Some(said) => Err(said.why.clone().unwrap_or_default()),
@@ -541,7 +541,7 @@ impl Look {
         }
         let mut wrong: Vec<String> = self.broken(seen).into_iter().collect();
         if let Asks::Answers { design, .. } = &self.asks {
-            wrong.extend(answered(design.as_ref(), calls).err());
+            wrong.extend(answered(design.as_ref(), calls, asked).err());
         }
         if let Some(said) = seen.claim.as_ref().filter(|s| s.verdict == Verdict::Broken) {
             wrong.push(match (&said.expected, &said.found) {
@@ -705,7 +705,12 @@ impl Look {
 }
 
 /// Whether the service answered the calls as the design may.
-fn answered(design: Option<&BTreeSet<Vec<bool>>>, calls: &[Told]) -> Result<(), String> {
+/// Of the calls that were told nothing, at least `asked` went on to ask the provider.
+fn answered(
+    design: Option<&BTreeSet<Vec<bool>>>,
+    calls: &[Told],
+    asked: usize,
+) -> Result<(), String> {
     let statuses = calls.iter().filter_map(|c| match c {
         Told::Status(s) => Some(*s),
         _ => None,
@@ -717,13 +722,17 @@ fn answered(design: Option<&BTreeSet<Vec<bool>>>, calls: &[Told]) -> Result<(), 
     let Some(design) = design else { return Ok(()) };
     let accepted: Vec<bool> = statuses.iter().map(|s| *s < 400).collect();
     let is_as = |way: &&Vec<bool>| {
+        let went_on = (way.iter().zip(calls))
+            .filter(|(accepts, told)| **accepts && **told == Told::Nothing)
+            .count();
         let mut calls = way.iter().zip(calls);
-        calls.all(|(accepts, told)| match told {
-            Told::Status(s) => *accepts == (*s < 400),
-            // It went on to ask the provider, so it was not refused.
-            Told::Held => *accepts,
-            Told::Nothing => true,
-        })
+        went_on >= asked
+            && calls.all(|(accepts, told)| match told {
+                Told::Status(s) => *accepts == (*s < 400),
+                // It went on to ask the provider, so it was not refused.
+                Told::Held => *accepts,
+                Told::Nothing => true,
+            })
     };
     if design.iter().any(|way| is_as(&way)) {
         return Ok(());
@@ -734,7 +743,7 @@ fn answered(design: Option<&BTreeSet<Vec<bool>>>, calls: &[Told]) -> Result<(), 
             statuses.as_slice(),
             design.iter().collect::<Vec<_>>().as_slice(),
         ) {
-            ([status], [only]) => {
+            ([status], [only]) if calls.len() == 1 => {
                 let hint = match status {
                     401 | 403 => ": check who asks, `{ as: '...' }`",
                     404 | 405 => ": check the path, or whether what it is about exists",
@@ -751,7 +760,7 @@ fn answered(design: Option<&BTreeSet<Vec<bool>>>, calls: &[Told]) -> Result<(), 
                 let counts: Vec<_> = counts.iter().map(usize::to_string).collect();
                 let got: Vec<_> = statuses.iter().map(u16::to_string).collect();
                 let took = accepted.iter().filter(|a| **a).count();
-                let held = calls.iter().filter(|c| **c == Told::Held).count();
+                let held = calls.iter().filter(|c| **c == Told::Held).count() + asked;
                 if held > 0 {
                     let got = match got.is_empty() {
                         true => String::new(),

@@ -195,16 +195,15 @@ pub(crate) fn run_level1_full(
         }
     };
 
-    let first_port = config.providers.port_base + spec.requires.providers.len() as u16;
     let stand_ins = &spec.requires.stand_ins;
-    let running_stand_ins =
-        match crate::stand_in::Running::start(stand_ins, first_port, &evidence_dir) {
-            Ok(running) => running,
-            Err(e) => {
-                let reason = format!("stand-ins: {e:#}");
-                return Ok(early_inconclusive(spec, &evidence_dir, reason));
-            }
-        };
+    let ports = (config.providers.port_base, spec.requires.providers.len());
+    let running_stand_ins = match crate::stand_in::Running::start(stand_ins, ports, &evidence_dir) {
+        Ok(running) => running,
+        Err(e) => {
+            let reason = format!("stand-ins: {e:#}");
+            return Ok(early_inconclusive(spec, &evidence_dir, reason));
+        }
+    };
 
     let merged_chaos =
         chaos::merge_chaos_configs(&config.chaos_providers, &spec.requires.chaos_providers);
@@ -530,6 +529,9 @@ pub(crate) fn infer_required_services(
                         collect_persona(p, config, set);
                     }
                 }
+            }
+            Step::Send(s) => {
+                set.extend(s.requests.iter().filter_map(|r| r.service.clone()));
             }
             Step::Log(l) => {
                 set.insert(l.service.clone());

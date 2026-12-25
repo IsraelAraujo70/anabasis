@@ -101,6 +101,10 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
     let started = Instant::now();
     let mut last_news = started;
     let mut held = 0;
+    let accepted = |came: &BTreeMap<usize, Answer>| {
+        let ok = |a: &&Answer| matches!(a, Ok(r) if r.status < 400);
+        came.values().filter(ok).count()
+    };
     let blocked = loop {
         let known = came.len() + held;
         waiting.retain(|p| match p.poll() {
@@ -117,31 +121,42 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         if waiting.is_empty() {
             break 0;
         }
-        if held >= waiting.len() {
-            // What a worker of the service asked is held too, and then a response may be on its
-            // way.
-            let enough = if came.is_empty() {
-                POLL * 5
-            } else {
-                ON_ITS_WAY
+        // The run of a call that was accepted may be the one that asked.
+        if held >= accepted(&came) + waiting.len() {
+            let enough = match came.is_empty() && !ctx.runs_on {
+                true => POLL * 5,
+                // A response may be on its way.
+                false => ON_ITS_WAY,
             };
             if last_news.elapsed() >= enough {
                 break 0;
             }
-        }
-        if held > 0 && held < waiting.len() && last_news.elapsed() >= BLOCKED {
-            break waiting.len() - held;
+        } else if held > 0 && last_news.elapsed() >= BLOCKED {
+            break waiting.len();
         }
         if started.elapsed() >= s.within {
+            let lost = came.values().find_map(|a| a.as_ref().err());
+            let received = (0..s.requests.len())
+                .map(|k| came.get(&k).map_or(json!({ "waits": true }), response_of))
+                .collect();
+            if let Some(why) = lost {
+                return (StepOutcome::Error(why.clone()), sent, received, none);
+            }
             let why = format!(
                 "in {} s the service neither answered nor asked a provider that stands in the test",
                 s.within.as_secs()
             );
-            return (StepOutcome::Mismatch(why), sent, none.clone(), none);
+            return (StepOutcome::Mismatch(why), sent, received, none);
         }
         sleep(POLL);
     };
 
+    let took = accepted(&came);
+    ctx.asked = match blocked {
+        0 => 0,
+        waiting => held.saturating_sub(took).min(waiting),
+    };
+    ctx.runs_on |= took > 0;
     let of = |k: usize| came.get(&k);
     ctx.calls = (0..s.requests.len())
         .map(|k| match of(k) {
@@ -160,9 +175,9 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
     let detail = match (came.len(), held, blocked) {
         (n, 0, _) => format!("{n} answered"),
         (n, held, 0) => format!("{n} answered, {held} held at a provider"),
-        (n, held, blocked) => format!(
-            "{n} answered, {held} held at a provider, and {blocked} most likely waiting for that"
-        ),
+        (n, held, blocked) => {
+            format!("{n} answered, {blocked} did not, and a provider was asked {held} time(s)")
+        }
     };
     (StepOutcome::Match(detail), sent, received, none)
 }
@@ -199,6 +214,10 @@ pub(super) fn step_provider(
         return (StepOutcome::Match(detail), sent, received, none);
     };
 
+    // What ended before this answer does not tell the end of the run that gets it.
+    let mut early = take_responses(ctx);
+    let open = ctx.pending.len();
+    let alone = open == 1 && early.is_empty() && !ctx.runs_on;
     let before = held_ever(ctx);
     let mut received = match stand_in.answer(word) {
         Some(Ok(given)) => given,
@@ -208,45 +227,64 @@ pub(super) fn step_provider(
             return (StepOutcome::Error(why), sent, none.clone(), none);
         }
     };
-    let (responses, end) = go_on(ctx, s, before);
-    let lost = (responses.as_array().into_iter().flatten())
+    let end = go_on(ctx, s, before, alone, &mut early);
+    let lost = (early.iter())
         .find_map(|r| r["error"].as_str())
         .map(|why| format!("a call was lost once '{}' had answered: {why}", s.provider));
-    received["responses"] = responses;
+    received["responses"] = early.into();
     if let Some(why) = lost {
         return (StepOutcome::Error(why), sent, received, none);
     }
+    let end = match end {
+        Ok(end) => end,
+        Err(why) => return (StepOutcome::Mismatch(why), sent, received, none),
+    };
     let detail = format!("'{}' answered '{word}'; {end}", s.provider);
     (StepOutcome::Match(detail), sent, received, none)
 }
 
 /// Waits until the run that got its answer is at its next wait or at its end: its call is
-/// answered, or a stand-in holds another one. When no call of the test is open, nobody outside
-/// sees that end, and what tells it is a service that stopped changing.
-fn go_on(ctx: &mut ExecCtx<'_>, s: &ProviderStep, before: usize) -> (Value, String) {
+/// answered, or a stand-in holds another one. `alone` says that the only open call is of that run.
+/// When it is not, nobody outside sees that end for sure, and the service also has to stop
+/// changing.
+fn go_on(
+    ctx: &mut ExecCtx<'_>,
+    s: &ProviderStep,
+    before: usize,
+    alone: bool,
+    responses: &mut Vec<Value>,
+) -> std::result::Result<String, String> {
     let started = Instant::now();
-    let mut responses = Vec::new();
-    while !ctx.pending.is_empty() && started.elapsed() < s.within {
+    let asked_again = || Ok("the service asked again".to_string());
+    let had = responses.len();
+    while !ctx.pending.is_empty() && responses.len() == had {
         responses.extend(take_responses(ctx));
-        if !responses.is_empty() {
-            // One that waited for this one may end right after it.
-            sleep(POLL * 5);
-            responses.extend(take_responses(ctx));
-            let end = format!("{} call(s) of the test ended", responses.len());
-            return (Value::Array(responses), end);
-        }
         if held_ever(ctx) > before {
-            return (Value::Array(responses), "the service asked again".into());
+            return asked_again();
+        }
+        if started.elapsed() >= s.within {
+            return Err(format!(
+                "in {} s after the answer of '{}' the service neither answered the call nor asked \
+                 again",
+                s.within.as_secs(),
+                s.provider
+            ));
         }
         sleep(POLL);
+    }
+    if alone {
+        return Ok("the call of the test ended".into());
     }
     let asks = s.look.asks();
     let mut last: Option<(Vec<Value>, Instant)> = None;
     let started = Instant::now();
     loop {
         if held_ever(ctx) > before {
-            return (Value::Array(responses), "the service asked again".into());
+            return asked_again();
         }
+        let came = take_responses(ctx);
+        let news = !came.is_empty();
+        responses.extend(came);
         let now: Vec<Value> = match fetch_all(ctx, &s.look, &asks) {
             Ok(came) => (came.iter())
                 .map(|(ask, came)| json!([shown_ask(ask), format!("{came:?}")]))
@@ -254,20 +292,21 @@ fn go_on(ctx: &mut ExecCtx<'_>, s: &ProviderStep, before: usize) -> (Value, Stri
             Err(_) => Vec::new(),
         };
         match &last {
-            Some((before, since)) if *before == now => {
-                if since.elapsed() >= QUIET {
-                    let end = "no call of the test was open to tell its end, so it is taken from a \
-                               service that stopped changing";
-                    return (Value::Array(responses), end.into());
+            Some((before, since)) if *before == now && !news => {
+                // Another call that is still open most likely ends now, unless it is held.
+                let held = ctx.target.stand_ins.values().any(|s| s.waiting().is_some());
+                let enough = match ctx.pending.is_empty() || held {
+                    true => QUIET,
+                    false => BLOCKED,
+                };
+                if since.elapsed() >= enough {
+                    return Ok("the service stopped changing".into());
                 }
             }
             _ => last = Some((now, Instant::now())),
         }
         if started.elapsed() >= s.within {
-            return (
-                Value::Array(responses),
-                "the service goes on changing".into(),
-            );
+            return Ok("the service goes on changing".into());
         }
         sleep(POLL * 5);
     }

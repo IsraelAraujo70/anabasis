@@ -188,6 +188,7 @@ pub struct RunResult {
 impl RunResult {
     fn finalize_redacted(mut self, secrets: &[String]) -> Self {
         self.summary = redact::text(&self.summary, secrets);
+        self.warning = self.warning.map(|w| redact::text(&w, secrets));
         for detail in self.proofs.values_mut() {
             *detail = redact::text(detail, secrets);
         }
@@ -314,6 +315,10 @@ pub(super) struct ExecCtx<'a> {
     pub(super) bursts: Vec<StepBurst>,
     /// What each call of the last step that sent some was told.
     pub(super) calls: Vec<Told>,
+    /// Of those that were told nothing, how many went on to ask a provider, at least.
+    pub(super) asked: usize,
+    /// Some call was accepted while its run went on, and may still ask a provider.
+    pub(super) runs_on: bool,
     /// Calls that a stand-in keeps in the middle.
     pub(super) pending: Vec<send::Pending>,
     /// The number of the step that runs.
@@ -334,6 +339,8 @@ impl<'a> ExecCtx<'a> {
             persona_failure: None,
             bursts: Vec::new(),
             calls: Vec::new(),
+            asked: 0,
+            runs_on: false,
             pending: Vec::new(),
             step: 0,
         }
@@ -515,6 +522,7 @@ pub fn execute(
     // Always rewrite steps.jsonl atomically with every secret gathered during the run
     // (including error paths), preserving the original error if one occurred.
     let result = writer.finish_with(run_res, &secrets)?;
+    target.stand_ins.values().for_each(|s| s.mask_log(&secrets));
     Ok(result.finalize_redacted(&secrets))
 }
 

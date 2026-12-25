@@ -103,16 +103,20 @@ pub struct Running {
 }
 
 impl Running {
-    /// Serves each stand-in on `ports`, one for each, and writes its calls to
-    /// `provider-<name>.log.jsonl`.
-    pub fn start(plans: &[StandIn], first_port: u16, evidence_dir: &Path) -> Result<Running> {
+    /// Serves each stand-in on a port from the base on, after those that are taken, and writes its
+    /// calls to `provider-<name>.log.jsonl`.
+    pub fn start(
+        plans: &[StandIn],
+        (base, taken): (u16, usize),
+        evidence_dir: &Path,
+    ) -> Result<Running> {
         let mut running = Running {
             handles: Vec::new(),
             threads: Vec::new(),
         };
         for (i, plan) in plans.iter().enumerate() {
-            let port = (u16::try_from(i).ok())
-                .and_then(|i| first_port.checked_add(i))
+            let port = (u16::try_from(taken + i).ok())
+                .and_then(|i| base.checked_add(i))
                 .context("there is no port left for the stand-ins")?;
             let failed = || format!("the stand-in '{}' cannot use the port {port}", plan.name);
             let listener = bind(port).with_context(failed)?;
@@ -178,6 +182,7 @@ impl Inner {
 
     fn write_log(&self, line: &Value) {
         let line = redact::value(line, &[]).to_string();
+        let _state = self.lock();
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&self.log) {
             let _ = writeln!(file, "{line}");
         }
@@ -245,6 +250,14 @@ impl Handle {
             }
         }
         Value::Object(all)
+    }
+
+    /// Hides in the log what the run found to be secret.
+    pub fn mask_log(&self, secrets: &[String]) {
+        let _state = self.0.lock();
+        if let Ok(text) = std::fs::read_to_string(&self.0.log) {
+            let _ = std::fs::write(&self.0.log, redact::mask_text(&text, secrets));
+        }
     }
 
     /// What a person has to know about the calls.

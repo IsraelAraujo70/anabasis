@@ -91,7 +91,7 @@ pub(super) fn shown_ask(ask: &Ask) -> String {
 }
 
 fn judge(ctx: &ExecCtx<'_>, look: &Look, seen: &Seen) -> StepOutcome {
-    match look.wrong(seen, &ctx.calls) {
+    match look.wrong(seen, &ctx.calls, ctx.asked) {
         Err(why) if look.asks == Asks::Start => StepOutcome::SpecError(why),
         Err(why) => StepOutcome::Mismatch(why),
         Ok(what) => StepOutcome::Match(what),

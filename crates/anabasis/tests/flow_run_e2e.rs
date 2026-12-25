@@ -397,7 +397,7 @@ fn what_cannot_run_is_refused_or_not_run() {
 
 /// An order that a bank charges.
 const TILL: &str = r#"
-import json, os, threading, urllib.error, urllib.request
+import json, os, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 order = {"status": "OPEN"}
@@ -417,6 +417,8 @@ def ask(path):
 
 def charge():
     status, body = ask("/charges/o1")
+    if MODE == "hangs":
+        time.sleep(30)
     good = status == 201 and body == {"id": "ch_o1", "amount": 4}
     order["status"] = "PAID" if good else "REFUSED"
     if good and MODE != "quiet":
@@ -425,18 +427,21 @@ def charge():
         ask("/unknown")
 
 def pay():
-    if MODE == "lock":
+    if MODE.startswith("lock"):
         with lock:
-            if order["status"] != "OPEN":
+            if order["status"] != "OPEN" and MODE != "locks but does not look":
                 return 409
             order["status"] = "CHARGING"
             charge()
             return 200
     with lock:
-        if order["status"] not in (["OPEN", "CHARGING"] if MODE == "twice" else ["OPEN"]):
-            return 409
-        order["status"] = "CHARGING"
-    if MODE == "later":
+        no = order["status"] not in (["OPEN", "CHARGING"] if MODE == "twice" else ["OPEN"])
+        if not no:
+            order["status"] = "CHARGING"
+    if no:
+        time.sleep(1.5 if MODE.endswith("slow no") else 0)
+        return 409
+    if MODE.startswith("later"):
         threading.Thread(target=charge).start()
         return 202
     if MODE != "never":
@@ -499,6 +504,13 @@ scenario('refused', async () => {
 regression('a double click asks once', async () => {
   await together(pay(), pay())
   await charge.answers('paid')
+  expect(money.charged).toBe(1)
+})
+scenario('paid is over', async () => {
+  await pay()
+  await charge.answers('paid')
+  await until(() => order.status === 'PAID')
+  await together(pay(), pay())
   expect(money.charged).toBe(1)
 })
 scenario('whatever the bank says', async () => {
@@ -568,7 +580,7 @@ fn a_scenario_answers_for_the_provider() {
 
 #[test]
 fn a_call_that_waits_for_a_lock_or_answers_first_is_right_too() {
-    for mode in ["lock", "later"] {
+    for mode in ["lock", "later", "later, and a slow no"] {
         let dir = till(mode);
         run(dir.path(), &["till.ts"]).says(0, &[]);
     }
@@ -585,6 +597,19 @@ fn a_provider_asked_twice_or_never_is_a_failure() {
             "order: by chance",
         ],
     );
+    // The second one waits for the lock of the first, which should not have asked.
+    let dir = till("locks but does not look");
+    let ran = run(dir.path(), &["till.ts", "--name", "*over"]);
+    ran.says(
+        1,
+        &["the design accepts 0, and 1 went on to ask the provider"],
+    );
+    let dir = till("hangs");
+    let ran = run(
+        dir.path(),
+        &["till.ts", "--name", "*.refused", "--until-s", "1"],
+    );
+    ran.says(1, &["neither answered the call nor asked again"]);
     let dir = till("never");
     let ran = run(
         dir.path(),
@@ -604,4 +629,29 @@ fn a_provider_asked_twice_or_never_is_a_failure() {
     let dir = till("nosy");
     let ran = run(dir.path(), &["till.ts", "--name", "*.paid"]);
     ran.says(0, &["the service called POST /unknown at 'bank'"]);
+}
+
+#[test]
+fn a_scenario_that_answers_is_held_to_the_same_rules() {
+    let change = |from: &str, to: &str| {
+        let dir = till("");
+        let flow = TILL_FLOW.replace(from, to);
+        assert_ne!(flow, TILL_FLOW);
+        std::fs::write(dir.path().join("till.ts"), flow).unwrap();
+        let setup = "requires: { env: { BANK_URL: 'http://127.0.0.1:9' } }";
+        std::fs::write(dir.path().join("till.setup.yaml"), setup).unwrap();
+        run(dir.path(), &["till.ts", "--name", "*.paid"])
+    };
+    let key = "POST('/pay', {}, { headers: { 'x-api-key': 'a real one' } })";
+    change("POST('/pay')", key).says(3, &["x-api-key"]);
+    let nobody = "POST('/pay', {}, { as: 'nobody' })";
+    change("POST('/pay')", nobody).says(3, &["unknown persona 'nobody'"]);
+    let ran = change(
+        "service, together, until } from 'anabasis'",
+        "service, setup, together, until } from 'anabasis'\nsetup('till.setup.yaml')",
+    );
+    ran.says(
+        3,
+        &["stands for 'BANK_URL', which something else already sets"],
+    );
 }
