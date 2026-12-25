@@ -5,9 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::Text;
-use super::ast::Op;
+use super::ast::{At, Op};
 use super::names::{Names, capital, slug};
-use super::program::{Lit, MutantId, Over, Program};
+use super::program::{Lit, MutantId, Over, Program, refusals};
 use super::steps::{Id, Term, Terms, Tree, Var, value};
 
 /// A variable of the model and what it is in the file.
@@ -31,6 +31,17 @@ pub struct ModelCheck {
     /// The name of the mutant in names of checks and files; empty for the design.
     pub name: String,
     pub cfg: String,
+    /// The same data without the defect, where the rule has to hold. Only for a
+    /// mutant that has data of its own.
+    pub control: Option<String>,
+}
+
+/// A `return refused()` of a flow, and the rule that says that it never happens.
+#[derive(Debug)]
+pub struct Guard {
+    pub at: At,
+    /// `None` when no path leads there, whatever the state.
+    pub never: Option<String>,
 }
 
 #[derive(Debug)]
@@ -43,6 +54,7 @@ pub struct Model {
     /// The invariant of each `never`.
     pub rules: Vec<String>,
     pub checks: Vec<ModelCheck>,
+    pub guards: Vec<Guard>,
 }
 
 /// What has a name in this part of the model.
@@ -65,6 +77,17 @@ struct Writer<'t> {
     fields: Vec<Vec<String>>,
     rows: Vec<String>,
     mutants: Vec<String>,
+    /// The data of the mutants that have them.
+    data: BTreeMap<MutantId, String>,
+}
+
+/// Which mutant is on in a configuration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum On {
+    Nothing,
+    Mutant(MutantId),
+    /// Its data, without its defect.
+    DataOf(MutantId),
 }
 
 pub fn write(
@@ -122,7 +145,12 @@ pub fn write(
         .iter()
         .map(|n| names.take(format!("Never_{}", slug(&n.label))))
         .collect();
+    let data: BTreeMap<_, _> = (0..program.mutants.len())
+        .filter(|m| terms.has(&Term::Data(*m)))
+        .map(|m| (m, names.take(format!("{}_data", mutants[m]))))
+        .collect();
     let w = Writer {
+        data,
         terms,
         sizes: RefCell::default(),
         lets: Cell::new(0),
@@ -165,7 +193,8 @@ pub fn write(
         source.label.replace(['\n', '\r'], " ")
     );
     if !w.mutants.is_empty() {
-        out.push_str(&format!("CONSTANTS {}\n\n", w.mutants.join(", ")));
+        let all: Vec<_> = w.mutants.iter().chain(w.data.values()).cloned().collect();
+        out.push_str(&format!("CONSTANTS {}\n\n", all.join(", ")));
     }
     for (e, entity) in program.entities.iter().enumerate() {
         if let Some(ids) = &entity.rows {
@@ -220,12 +249,14 @@ pub fn write(
             w.scope(None, never[n], &Named::default())
         ));
     }
+    let guards = w.guards(program, trees, &left, &mut names, &mut out);
     out.push_str("====\n");
 
     let mut checks = vec![ModelCheck {
         mutant: None,
         name: String::new(),
-        cfg: w.cfg(None, &rules),
+        cfg: w.cfg(On::Nothing, &rules),
+        control: None,
     }];
     let mut check_names = Names::default();
     for (m, mutant) in program.mutants.iter().enumerate() {
@@ -240,7 +271,9 @@ pub fn write(
                 } else {
                     format!("{name}-{}", i + 1)
                 },
-                cfg: w.cfg(Some(m), std::slice::from_ref(&rules[*rule])),
+                cfg: w.cfg(On::Mutant(m), std::slice::from_ref(&rules[*rule])),
+                control: (w.data.contains_key(&m))
+                    .then(|| w.cfg(On::DataOf(m), std::slice::from_ref(&rules[*rule]))),
             });
         }
     }
@@ -251,6 +284,7 @@ pub fn write(
         actions,
         rules,
         checks,
+        guards,
     }
 }
 
@@ -269,14 +303,20 @@ fn hang(prefix: &str, lines: Vec<String>) -> Vec<String> {
 }
 
 impl Writer<'_> {
-    fn cfg(&self, on: Option<MutantId>, rules: &[String]) -> String {
+    fn cfg(&self, on: On, rules: &[String]) -> String {
         let mut out = String::from("SPECIFICATION Spec\n");
         if !self.mutants.is_empty() {
             out.push_str("CONSTANTS\n");
         }
-        for (m, name) in self.mutants.iter().enumerate() {
-            let value = if on == Some(m) { "TRUE" } else { "FALSE" };
+        let mut set = |name: &str, is: bool| {
+            let value = if is { "TRUE" } else { "FALSE" };
             out.push_str(&format!("  {name} = {value}\n"));
+        };
+        for (m, name) in self.mutants.iter().enumerate() {
+            set(name, on == On::Mutant(m));
+        }
+        for (m, name) in &self.data {
+            set(name, on == On::Mutant(*m) || on == On::DataOf(*m));
         }
         out.push_str("INVARIANTS\n");
         for r in rules {
@@ -287,7 +327,8 @@ impl Writer<'_> {
 
     fn tree(&self, t: &Tree, variables: &[Variable], flow: usize, named: &Named) -> Vec<String> {
         match t {
-            Tree::Off => vec!["/\\ FALSE".into()],
+            t if t.is_off() => vec!["/\\ FALSE".into()],
+            Tree::Off | Tree::Refused(_) => unreachable!("they are off"),
             Tree::Leaf(writes) => {
                 let mut out = Vec::new();
                 let mut same = Vec::new();
@@ -318,8 +359,8 @@ impl Writer<'_> {
                     out
                 };
                 match (&**yes, &**no) {
-                    (yes, Tree::Off) => guard(c, yes),
-                    (Tree::Off, no) => guard(format!("~{c}"), no),
+                    (yes, no) if no.is_off() => guard(c, yes),
+                    (yes, no) if yes.is_off() => guard(format!("~{c}"), no),
                     (yes, no) => {
                         let mut lines = vec![format!("IF {c}")];
                         lines.extend(hang("THEN ", rest(yes)));
@@ -329,6 +370,50 @@ impl Writer<'_> {
                 }
             }
         }
+    }
+
+    /// A rule for each `return refused()`: that it never happens.
+    fn guards(
+        &self,
+        program: &Program,
+        trees: &[Tree],
+        left: &[Option<String>],
+        names: &mut Names,
+        out: &mut String,
+    ) -> Vec<Guard> {
+        let mut guards = Vec::new();
+        for (f, flow) in program.flows.iter().enumerate() {
+            let mut paths = Vec::new();
+            trees[f].refusals(&mut Vec::new(), &mut paths);
+            let mut places = Vec::new();
+            refusals(&flow.steps, &mut places);
+            for at in places {
+                let ways = paths.iter().filter(|(a, _)| *a == at).map(|(_, conds)| {
+                    let mut all: Vec<String> = Vec::new();
+                    all.extend(left[f].iter().map(|l| format!("{l} > 0")));
+                    all.extend(conds.iter().map(|(cond, holds)| {
+                        let cond = self.scope(None, *cond, &Named::default());
+                        if *holds { cond } else { format!("~{cond}") }
+                    }));
+                    all.push("TRUE".into());
+                    format!("({})", all.join(" /\\ "))
+                });
+                let ways: Vec<_> = ways.collect();
+                let never = (!ways.is_empty()).then(|| {
+                    let name = names.take(format!("Unrefused_{}", guards.len() + 1));
+                    let ways = ways.join(" \\/ ");
+                    out.push_str(&match flow.each {
+                        Some(e) => {
+                            format!("\n{name} == ~(\\E key \\in {} : {ways})\n", self.rows[e])
+                        }
+                        None => format!("\n{name} == ~({ways})\n"),
+                    });
+                    name
+                });
+                guards.push(Guard { at, never });
+            }
+        }
+        guards
     }
 
     fn written(&self, var: &str, writes: &[(Option<Id>, Id)], named: &Named) -> String {
@@ -439,6 +524,7 @@ impl Writer<'_> {
             Term::Key => "key".into(),
             Term::Each(depth) => named.rows[depth].clone(),
             Term::On(m) => self.mutants[*m].clone(),
+            Term::Data(m) => self.data[m].clone(),
             Term::Read((e, f), writes, row) => {
                 let now = self.written(&self.fields[*e][*f], writes, named);
                 match row {
@@ -498,7 +584,7 @@ struct Size {
 /// The terms that a term is made of.
 fn parts(term: &Term, out: &mut Vec<Id>) {
     match term {
-        Term::Lit(_) | Term::Key | Term::Each(_) | Term::On(_) => {}
+        Term::Lit(_) | Term::Key | Term::Each(_) | Term::On(_) | Term::Data(_) => {}
         Term::Read(_, writes, row) => {
             out.extend(row);
             for (row, value) in writes {
@@ -516,9 +602,26 @@ fn parts(term: &Term, out: &mut Vec<Id>) {
     }
 }
 
+/// The mutants that some step of the model looks at.
+pub fn mutants_in(trees: &[Tree], terms: &Terms) -> HashSet<MutantId> {
+    let mut todo = Vec::new();
+    trees.iter().for_each(|t| roots_of(t, &mut todo));
+    let (mut seen, mut found) = (HashSet::new(), HashSet::new());
+    while let Some(id) = todo.pop() {
+        if seen.insert(id) {
+            let term = terms.get(id);
+            if let Term::On(m) = term {
+                found.insert(*m);
+            }
+            parts(term, &mut todo);
+        }
+    }
+    found
+}
+
 fn roots_of(t: &Tree, out: &mut Vec<Id>) {
     match t {
-        Tree::Off => {}
+        Tree::Off | Tree::Refused(_) => {}
         Tree::Leaf(writes) => {
             for w in writes.iter().flat_map(|(_, w)| w) {
                 out.extend(w.row);

@@ -98,7 +98,7 @@ pub fn is_flow(path: &Path) -> bool {
 
 fn changes(tree: &Tree, out: &mut HashMap<Var, Vec<At>>) {
     match tree {
-        Tree::Off => {}
+        Tree::Off | Tree::Refused(_) => {}
         Tree::Leaf(writes) => {
             for (var, all) in writes {
                 let places = out.entry(*var).or_default();
@@ -124,6 +124,16 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
         .iter()
         .map(|f| steps::walk(&program, f, &terms))
         .collect::<Read<Vec<_>>>()?;
+    let changed = tla::mutants_in(&trees, &terms.borrow());
+    for (m, mutant) in program.mutants.iter().enumerate() {
+        if !changed.contains(&m) {
+            return ast::refuse(
+                mutant.at,
+                "this mutant changes nothing that a flow does, only the data or the rules at \
+                 most, so it shows nothing about them: put the defect in what a flow uses",
+            );
+        }
+    }
     let model = tla::write(&program, &trees, &terms, source, module);
     let changes = trees
         .iter()
@@ -258,6 +268,40 @@ impl FlowFile {
         }
     }
 
+    /// The check of the data of a mutant without its defect, when it has data.
+    pub fn control(&self, check: usize) -> Option<&str> {
+        self.model.checks[check].control.as_deref()
+    }
+
+    /// The `return refused()`s of the flows: the rule that says that each one
+    /// never happens, or `None` when no path leads to it.
+    pub fn guards(&self) -> Vec<Option<&str>> {
+        let guards = self.model.guards.iter();
+        guards.map(|g| g.never.as_deref()).collect()
+    }
+
+    /// The design with these rules instead of its own.
+    pub fn design_with(&self, rules: &[&str]) -> String {
+        let cfg = self.cfg(0);
+        let end = cfg.find("\nINVARIANTS\n").map_or(cfg.len(), |i| i + 1);
+        format!("{}INVARIANTS\n  {}\n", &cfg[..end], rules.join("\n  "))
+    }
+
+    /// What is probably a mistake: what nothing uses, and the guards in `idle`.
+    pub fn warnings(&self, idle: &[usize]) -> Vec<(String, usize)> {
+        let mut all = self.program.warnings.clone();
+        for g in idle {
+            let guard = "this never refuses, in any order of events, so the design would be the \
+                         same without it. Make the data tighter, or take it out";
+            all.push((self.model.guards[*g].at, guard.into()));
+        }
+        all.sort();
+        let place = |at| self.source.place(at);
+        all.into_iter()
+            .map(|(at, says)| (format!("{says}: `{}`", place(at).text), place(at).line))
+            .collect()
+    }
+
     /// The rules that no mutant breaks: nothing shows that they can catch something.
     pub fn untested_rules(&self) -> Vec<(String, usize)> {
         let nevers = self.program.nevers.iter().enumerate();
@@ -289,6 +333,15 @@ impl FlowFile {
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
             files.push((path, self.cfg(c).to_string()));
+            if let Some(control) = self.control(c) {
+                let file = format!("{}-{name}-data.cfg", self.model.module);
+                let _ = writeln!(
+                    manifest,
+                    "  - {{ name: \"{name}-data\", spec: {}.tla, cfg: {file}, expect: pass }}",
+                    self.model.module
+                );
+                files.push((self.dist.join(file), control.to_string()));
+            }
         }
         files.push((self.dist.join("checks.yaml"), manifest));
         let failed = || format!("failed to write the model in '{}'", self.dist.display());

@@ -105,7 +105,10 @@ fn every_file_gives_what_the_prototype_gave() {
 fn the_wallet_has_the_states_of_the_model_written_by_hand() {
     let wallet = root().join("examples/python-wallet");
     let flow = std::fs::read_to_string(wallet.join("anabasis/flows/wallet.ts")).unwrap();
-    let dir = project(&[("wallet.ts", &flow)]);
+    // The example starts with less money, so that its guard has something to refuse.
+    let same_money = flow.replace("opening = 7", "opening = 10");
+    let same_money = same_money.replace("() => true)", "() => true), swap(opening, 5)");
+    let dir = project(&[("wallet.ts", &same_money)]);
     let out = check(dir.path(), &["wallet.ts"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let flow = json(&out);
@@ -279,5 +282,135 @@ checks:
         let out = run(&[]);
         assert_eq!(code(&out), 3);
         assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    }
+}
+
+/// Someone takes a guard out, and everything has to stop being green.
+#[test]
+fn a_guard_that_is_taken_out_is_missed() {
+    let path = root().join("examples/python-wallet/anabasis/flows/wallet.ts");
+    let wallet = std::fs::read_to_string(path).unwrap();
+    let run = |text: &str| {
+        let dir = project(&[("wallet.ts", text)]);
+        check(dir.path(), &["wallet.ts"])
+    };
+    let whole = run(&wallet);
+    assert_eq!(code(&whole), 0);
+    assert!(json(&whole)["checks"][0]["flow"]["warnings"].is_null());
+
+    let guard = "  if (!enoughMoney()) return refused()\n";
+    let without = wallet.replace(guard, "");
+    assert_ne!(without, wallet);
+    let out = run(&without);
+    assert_eq!(code(&out), 3);
+    assert!(stderr(&out).contains("nothing uses `enoughMoney`"));
+    // Without the mutant too, the rule itself is broken.
+    let line = wallet.lines().find(|l| l.starts_with("mutant(")).unwrap();
+    let out = run(&without.replace(line, ""));
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("never('negative balance') happens in 2 steps"));
+
+    // With money for both, the guard has nothing to do, and the mutant needs other data.
+    let loose = wallet.replace("opening = 7", "opening = 10");
+    let loose = loose.replace("() => true)", "() => true), swap(opening, 5)");
+    let out = run(&loose);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report = json(&out);
+    let warnings = &report["checks"][0]["flow"]["warnings"];
+    let text = warnings[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("never refuses") && text.contains("enoughMoney"),
+        "{text}"
+    );
+    assert_eq!(warnings.as_array().unwrap().len(), 1);
+
+    // Those data alone break a design without the guard, so the mutant shows nothing.
+    let useless = loose.replace(
+        guard,
+        "  if (!enoughMoney() && tx.debits > 5) return refused()\n",
+    );
+    let out = run(&useless);
+    assert_eq!(code(&out), 1);
+    let report = json(&out);
+    let mutant = &report["checks"][1];
+    assert_eq!(mutant["status"], "unexpected");
+    assert!(
+        mutant["message"]
+            .as_str()
+            .unwrap()
+            .contains("proves nothing")
+    );
+    assert_eq!(
+        mutant["flow"]["story"]["steps"].as_array().unwrap().len(),
+        2
+    );
+}
+
+/// The rule reads the same data as the start, and a mutant of the rule is not a defect.
+#[test]
+fn what_a_rule_reads_is_data_of_the_mutant() {
+    let head = "import { flow, many, mutant, never, one, POST, refused, swap } from 'anabasis'\n";
+    let pay = "const w = one('W', { left: opening, spent: 0 })
+const txs = many('Tx', 2, { paid: false })
+flow('pay', txs, async (tx) => {
+  await POST('/pay', { tx })
+  if (tx.paid || w.left < LIMIT) return refused()
+  w.left -= 4
+  if (!bug) w.spent += 4
+  tx.paid = true
+})
+";
+    let files = [
+        (
+            0,
+            "ok",
+            format!(
+                "const LIMIT = 4\nconst bug = mutant('m', 'lost')\nconst opening = bug ? 5 : 10\n{pay}\
+                 never('lost', () => w.left + w.spent !== opening)\n"
+            ),
+        ),
+        // The limit of the flow is the defect, and the function only says how things start.
+        (
+            0,
+            "ok",
+            format!(
+                "const bug = false\nconst LIMIT = 4\nconst first = () => 10\nconst opening = first()\n{pay}\
+                 never('below', () => w.left < 0)\n\
+                 mutant('m', 'below', swap(LIMIT, 0), swap(first, () => 5))\n"
+            ),
+        ),
+        // Only the rule is another one.
+        (
+            1,
+            "unexpected",
+            format!(
+                "const bug = false\nconst LIMIT = 4\nconst opening = 7\n{pay}\
+                 never('much', () => w.left < 5 - LIMIT)\nmutant('m', 'much', swap(LIMIT, 1))\n"
+            ),
+        ),
+        // The data alone are too much for the checker, which is not a time limit.
+        (
+            1,
+            "unexpected",
+            "const start = 1
+const cube = (x: number) => x * x * x
+const box = one('Box', { n: start, done: false })
+flow('step', async () => {
+  await POST('/step')
+  if (box.done) return
+  box.n = cube(box.n)
+  box.done = true
+})
+never('neg', () => box.n < 0)
+mutant('m', 'neg', swap(cube, () => -1), swap(start, 2000000000))
+"
+            .to_string(),
+        ),
+    ];
+    for (i, (exit, status, text)) in files.iter().enumerate() {
+        let dir = project(&[("x.ts", &format!("{head}{text}"))]);
+        let out = check(dir.path(), &["x.ts"]);
+        assert_eq!(code(&out), *exit, "file {i}: {}", stderr(&out));
+        assert_eq!(json(&out)["checks"][1]["status"], *status, "file {i}");
     }
 }

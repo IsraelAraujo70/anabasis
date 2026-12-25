@@ -113,6 +113,20 @@ pub struct Swappable<T> {
 
 pub type Function = Swappable<Version>;
 
+/// Every `return refused()` of a list of steps.
+pub fn refusals(steps: &[Step], out: &mut Vec<At>) {
+    for s in steps {
+        match s {
+            Step::Refused(at) => out.push(*at),
+            Step::If(_, yes, no) => {
+                refusals(yes, out);
+                refusals(no, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Function {
     /// Whether it only gives a value. No mutant puts steps in the place of one.
     pub fn is_value(&self) -> bool {
@@ -125,6 +139,8 @@ pub struct Mutant {
     pub label: String,
     /// The rules it breaks, each in a check of its own.
     pub breaks: Vec<usize>,
+    /// Whether it swaps a function that some flow uses.
+    pub swaps_steps: bool,
     pub at: At,
 }
 
@@ -156,6 +172,8 @@ pub struct Program {
     pub mutants: Vec<Mutant>,
     pub flows: Vec<Flow>,
     pub nevers: Vec<Never>,
+    /// What is probably a mistake, though the file has a meaning.
+    pub warnings: Vec<(At, String)>,
 }
 
 /// What a piece of the program is made of, before what it calls is in its place.

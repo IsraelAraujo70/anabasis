@@ -689,7 +689,7 @@ flow('f', rows, async (row) => {
 
 #[test]
 fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
-    let model = top("const a = mutant('INVARIANTS', 'below zero')\nconst b = mutant('design', 'below zero')\nflow('f', async () => { await POST('/a') })").unwrap();
+    let model = top("const a = mutant('INVARIANTS', 'below zero')\nconst b = mutant('design', 'below zero')\nflow('f', async () => { await POST('/a'); w.on = a || b })").unwrap();
     assert!(
         model.checks[1].cfg.contains("INVARIANTS_2 = TRUE"),
         "{}",
@@ -697,11 +697,53 @@ fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
     );
     assert_ne!(model.checks[2].name, "design");
     let model =
-        top("const a = mutant('TYPE', 'below zero')\nflow('f', async () => { await POST('/a') })")
+        top("const a = mutant('TYPE', 'below zero')\nflow('f', async () => { await POST('/a'); w.on = a })")
             .unwrap();
     assert!(
         model.checks[1].cfg.contains("TYPE_2 = TRUE"),
         "{}",
         model.checks[1].cfg
     );
+}
+
+#[test]
+fn what_nothing_uses_is_a_warning_and_a_mutant_of_it_is_refused() {
+    let flow = "\nflow('f', async () => { await POST('/a'); w.n = more(1); down(); await up() })";
+    let source = Text {
+        label: "x.ts".into(),
+        text: format!("{HEAD}const idle = () => w.n\nconst LIMIT = 1{flow}\n"),
+    };
+    let (program, ..) = compile(&source, "X".into()).unwrap();
+    let lines: Vec<_> = (program.warnings.iter())
+        .map(|(at, _)| source.place(*at).line)
+        .collect();
+    assert_eq!(lines, [8, 9]);
+    refused(
+        top(&format!(
+            "const idle = () => 1\nmutant('m', 'below zero', swap(idle, () => 2)){flow}"
+        )),
+        9,
+        "nothing uses `idle`",
+    );
+    // The mutant is only where no path leads.
+    refused(
+        top("const bug = mutant('m', 'below zero')\nflow('f', async () => { await POST('/a'); if (w.on) { w.n = 1 }
+  if (!w.on) {
+    if (w.on) { if (bug) w.n = 2 }
+    return refused()
+  } })"),
+        8,
+        "changes nothing that a flow does",
+    );
+    for mutant in [
+        "const start = 1\nconst v = one('V', { n: start })\nmutant('m', 'below zero', swap(start, 2))",
+        "\nconst bug = mutant('m', 'below zero')\nconst v = one('V', { n: bug ? 1 : 2 })",
+    ] {
+        let line = 8 + mutant.lines().position(|l| l.contains("mutant(")).unwrap();
+        refused(
+            top(&format!("{mutant}{flow}")),
+            line,
+            "changes nothing that a flow does",
+        );
+    }
 }
