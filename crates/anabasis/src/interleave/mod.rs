@@ -45,6 +45,9 @@ pub struct InterleaveSpec {
     /// The schedule [`search`] chose for this run.
     #[serde(skip)]
     pub plan: Option<Plan>,
+    /// The search ends once every single switch was tried, and goes on to no pair of them.
+    #[serde(skip)]
+    pub(crate) only_single: bool,
 }
 
 impl InterleaveSpec {
@@ -356,6 +359,7 @@ pub(crate) fn search(
                 && let Some(interleave) = &mut s.interleave
                 && let Some((schedules, planner)) = searches.get_mut(&s.name)
                 && done < *schedules
+                && !(interleave.only_single && planner.reach().complete())
                 && let (order, answered) = last.get(&s.name).cloned().unwrap_or_default()
                 && let Some(plan) = planner.next(&order, &answered)
             {

@@ -127,7 +127,7 @@ pub struct WalkPlan {
 
 /// The search `--interleave` asks of every burst.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct InterleaveSearch {
+pub(crate) struct InterleaveSearch {
     schedules: usize,
     seed: u64,
 }
@@ -138,16 +138,27 @@ pub(super) struct InterleaveSearch {
 /// Field declaration order guarantees that `warm` drops first (stopping the services), then
 /// `suite_containers` (removing Docker containers), and `reservation` (releasing the slot lock)
 /// last.
-pub(super) struct ExploreSession {
+pub(crate) struct ExploreSession {
     warm: Option<WarmEnvironment>,
     suite_containers: Option<RunningContainers>,
     reservation: Option<Arc<SlotReservation>>,
-    startup_err: Option<String>,
+    pub(crate) startup_err: Option<String>,
     interleave: Option<InterleaveSearch>,
 }
 
 impl ExploreSession {
-    fn start(
+    /// How a run of this session goes: on its slot, and on the environment that it keeps.
+    pub(crate) fn run_options(&self) -> RunOnceOptions<'_> {
+        RunOnceOptions {
+            reservation: self.reservation.as_deref(),
+            reused_containers: self.suite_containers.as_ref(),
+            warm: self.warm.as_ref(),
+            confirm_reused: true,
+            ..RunOnceOptions::default()
+        }
+    }
+
+    pub(crate) fn start(
         workbench: &Workbench,
         sha_ref: Option<&str>,
         interleave: Option<InterleaveSearch>,
@@ -239,16 +250,11 @@ pub(super) fn execute_candidate(
         searching.as_ref().unwrap_or(spec),
         RunOnceOptions {
             sha: sha_ref,
-            reservation: session.reservation.as_deref(),
-            reused_containers: session.suite_containers.as_ref(),
             out_dir: Some(evidence_dir),
             spec_dir: Some(spec_dir),
-            skip_formal: false,
             generate_replay: false,
-            warm: session.warm.as_ref(),
-            confirm_reused: true,
             fresh_environment,
-            ..RunOnceOptions::default()
+            ..session.run_options()
         },
     )
 }

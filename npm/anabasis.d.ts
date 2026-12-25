@@ -1,5 +1,5 @@
 // The words of a flow file (experimental), for the editor. Nothing here runs:
-// `anabasis check flows/pay.ts` reads the file, without Node.
+// `anabasis check flows/pay.ts` and `anabasis run flows/pay.ts` read the file, without Node.
 
 type Start = number | boolean | string | readonly string[]
 type Field<V> = V extends readonly (infer S)[] ? S : V extends number ? number : V extends boolean ? boolean : string
@@ -129,7 +129,7 @@ export function together(...calls: Promise<void>[]): Promise<void>
  */
 export function expect<const T>(value: T): { toBe(other: NoInfer<T>): void; toBeOneOf(others: readonly NoInfer<T>[]): void }
 
-// Where it is in the service. `check` only looks at the names.
+// Where it is in the service, for `anabasis run`. `check` only looks at the names.
 /** The service that answers, and the others that have to be up. */
 export function service(...names: [string, ...string[]]): void
 /** A YAML file with the `requires` of a spec: the rows that exist before the test. */
@@ -137,11 +137,17 @@ export function setup(file: string): void
 /** What stands for a provider in a test: `providers/<name>.ts`, or a program of your own with a mode for each answer. */
 export function answers<A extends string>(provider: Provider<A>, name: string, modes?: Record<A, string>): void
 type Source = { readonly source: unique symbol }
-export function GET(path: string): Source
+/** A route that answers JSON. `{id}` is the id of the row, and a 404 there says that the row does not exist. */
+export function GET(path: string, options?: RequestOptions): Source
+/** A table, and the condition of its row, where `{id}` is a parameter: `table('orders', 'id = {id}')`. */
 export function table(name: string, where: string): Source
 /** What only the stand-in of a provider knows, such as how many times it was called. */
 export function fake(name: string): Source
-/** `fields` says where a field is when it does not have the same name there. */
+/**
+ * Where `run` reads it. `fields` says where a field is when it does not have the same name there: a pattern for all,
+ * `'data.{field}'`, or a place for some. In a table a place may be any SQL, `{ paid: 'paid_at IS NOT NULL' }`, and only
+ * the fields that have one are read.
+ */
 export function readFrom(thing: unknown, source: Source, fields?: string | Record<string, string>): void
 
 // What goes in `providers/<name>.ts`: only data, which nothing runs. `{id}` comes from the path, `{body.x}` from the request.

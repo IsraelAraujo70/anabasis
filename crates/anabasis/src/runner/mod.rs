@@ -14,6 +14,7 @@ mod formal_capture;
 mod http;
 mod level1;
 mod liveness;
+mod look;
 mod pace;
 mod template;
 
@@ -63,6 +64,7 @@ use encoding::step_compute;
 use exec::step_exec;
 use formal_capture::{capture_observation, evaluate_formal_observations, formal_status_label};
 use http::{step_http, step_http_concurrent};
+use look::step_look;
 
 /// Maximum HTTP response payload accepted (20 MiB).
 pub const MAX_RESPONSE_BYTES: u64 = 20 << 20;
@@ -305,6 +307,8 @@ pub(super) struct ExecCtx<'a> {
     /// Set by `prepare_http_request` when a persona login reached the service and failed.
     pub(super) persona_failure: Option<template::LoginKind>,
     pub(super) bursts: Vec<StepBurst>,
+    /// The status of each response of the last step that sent requests.
+    pub(super) statuses: Vec<u16>,
 }
 
 impl<'a> ExecCtx<'a> {
@@ -320,6 +324,7 @@ impl<'a> ExecCtx<'a> {
             clock_offset_s: 0,
             persona_failure: None,
             bursts: Vec::new(),
+            statuses: Vec::new(),
         }
     }
 
@@ -919,6 +924,9 @@ fn run_step(
     let bursts_before = ctx.bursts.len();
     let (outcome, sent, received, raw_output) = execute_step_inner(ctx, step);
     let statuses = http_statuses(step, &received);
+    if matches!(step, Step::Http(_) | Step::HttpConcurrent(_)) {
+        ctx.statuses.clone_from(&statuses);
+    }
     let (verdict, detail) = match &outcome {
         StepOutcome::Match(d) => ("match", d.as_str()),
         StepOutcome::Mismatch(d) => ("mismatch", d.as_str()),
@@ -977,6 +985,7 @@ pub(super) fn execute_step_inner(
         Step::Sqs(s) => step_sqs(ctx, s),
         Step::Chaos(c) => step_chaos(ctx, c),
         Step::Clock(c) => step_clock(ctx, c),
+        Step::Look(l) => step_look(ctx, l),
     }
 }
 
@@ -997,6 +1006,7 @@ pub(super) fn step_kind(step: &Step) -> &'static str {
         Step::Sqs(_) => "sqs",
         Step::Chaos(_) => "chaos",
         Step::Clock(_) => "clock",
+        Step::Look(_) => "look",
     }
 }
 

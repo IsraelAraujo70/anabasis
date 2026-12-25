@@ -12,8 +12,9 @@ use super::ast::{
 };
 use super::program::{
     Code, ConstId, Consumer, Crashes, Entity, EntityId, Field, Flow, Function, FunctionId, Lit,
-    LocalId, Mutant, MutantId, Never, Over, Program, Scenario, Scene, SceneKind, StandIn, Start,
-    Step, Swappable, Topic, TopicId, Type, Uses, Value, Version, Wait, WaitKind, Words,
+    LocalId, Mutant, MutantId, Never, Origin, Over, Places, Program, Reading, Request, Scenario,
+    Scene, SceneKind, Sent, StandIn, Start, Step, Swappable, Topic, TopicId, Type, Uses, Value,
+    Version, Wait, WaitKind, Who, Words,
 };
 
 /// The word that says where something is in the service.
@@ -166,9 +167,9 @@ struct Resolver {
     providers: Vec<FunctionId>,
     scenarios: Vec<Scenario>,
     stand_ins: Vec<StandIn>,
+    services: Vec<String>,
+    readings: Vec<Reading>,
     files: Vec<(At, String)>,
-    /// The `regression`s, by place. They only have to stay possible.
-    regressions: HashSet<At>,
     /// Where `readFrom` says `fake(name)`.
     fakes: Vec<(At, String)>,
     returns: Vec<(At, Option<Type>)>,
@@ -577,7 +578,7 @@ impl Resolver {
         }
         for s in &self.scenarios {
             let last = s.steps.last().map(|s| &s.kind);
-            if !self.regressions.contains(&s.at)
+            if !s.regression
                 && !matches!(last, Some(SceneKind::Until(_) | SceneKind::Expect { .. }))
             {
                 all.push((
@@ -1287,7 +1288,11 @@ impl Resolver {
                         return refuse(call.at, "name the service");
                     }
                     for a in args {
-                        self.text(Some(a), call, "a service")?;
+                        let name = self.text(Some(a), call, "a service")?;
+                        if self.services.contains(&name) {
+                            return refuse(a.at, "this service is here twice");
+                        }
+                        self.services.push(name);
                     }
                 }
                 Some(READ_FROM) => self.read_from(call)?,
@@ -1363,6 +1368,8 @@ impl Resolver {
             crashes: self.crashes,
             scenarios: self.scenarios,
             stand_ins: self.stand_ins,
+            services: self.services,
+            readings: self.readings,
             files: self.files,
             is_param: self.locals.iter().map(|l| l.is_param).collect(),
             locals: self.locals.into_iter().map(|l| l.name).collect(),
@@ -1490,11 +1497,9 @@ impl Resolver {
         if !steps.iter().any(|s| matches!(s.kind, SceneKind::Calls(_))) {
             return refuse(call.at, "no flow begins here: `await pay('t1')`");
         }
-        if self.word_called(call) == Some("regression") {
-            self.regressions.insert(call.at);
-        }
         self.scenarios.push(Scenario {
             label,
+            regression: self.word_called(call) == Some("regression"),
             at: call.at,
             steps,
         });
@@ -1732,17 +1737,19 @@ impl Resolver {
             }
         };
         let (word, parts) = (self.word_called(source), called(source).map(|c| c.1));
-        match (word, parts) {
-            (Some("GET"), Some([path])) => {
-                self.text(Some(path), source, "the path")?;
-            }
-            (Some("table"), Some([name, condition])) => {
-                self.text(Some(name), source, "the table")?;
-                self.text(Some(condition), source, "the condition")?;
-            }
+        let from = match (word, parts) {
+            (Some("GET"), Some([path, rest @ ..])) if rest.len() < 2 => Origin::Route {
+                path: self.text(Some(path), source, "the path")?,
+                who: self.who(source, rest.first())?,
+            },
+            (Some("table"), Some([name, condition])) => Origin::Table {
+                name: self.text(Some(name), source, "the table")?,
+                condition: self.text(Some(condition), source, "the condition")?,
+            },
             (Some("fake"), Some([name])) => {
                 let name = self.text(Some(name), source, "the name")?;
-                self.fakes.push((source.at, name));
+                self.fakes.push((source.at, name.clone()));
+                Origin::Fake(name)
             }
             _ => {
                 return refuse(
@@ -1750,29 +1757,99 @@ impl Resolver {
                     "write `GET('/path')`, `table('name', 'condition')` or `fake('bank')`",
                 );
             }
-        }
-        match how {
+        };
+        let fields = match how {
             Some(Expr {
                 kind: ExprKind::Object(props),
                 ..
             }) => {
+                let mut named = Vec::new();
                 for p in props {
+                    let place = self.text(Some(&p.value), call, "where the field is")?;
                     match entity {
-                        Some(e) if !self.entities[e].fields.iter().any(|f| f.name == p.name) => {
-                            return self.no_field(p.at, e, &p.name);
+                        Some(e) => {
+                            let fields = &self.entities[e].fields;
+                            let Some(f) = fields.iter().position(|f| f.name == p.name) else {
+                                return self.no_field(p.at, e, &p.name);
+                            };
+                            named.push((f, place));
                         }
                         None if p.name != "level" => {
                             return refuse(p.at, "of a message only its `level` is read: its try");
                         }
-                        _ => {}
+                        None => {}
                     }
-                    self.text(Some(&p.value), call, "where the field is")?;
                 }
+                Places::Named(named)
             }
-            Some(e) => {
-                self.text(Some(e), call, "where the fields are")?;
+            Some(e) => Places::Pattern(self.text(Some(e), call, "where the fields are")?),
+            None => Places::Same,
+        };
+        if let Some(e) = entity {
+            self.check_reading(source.at, e, &from, &fields)?;
+        }
+        self.readings.push(Reading {
+            of: entity,
+            from,
+            fields,
+        });
+        Ok(())
+    }
+
+    /// Each row of a `many` has a place of its own, and each field only one.
+    fn check_reading(&self, at: At, e: EntityId, from: &Origin, fields: &Places) -> Read<()> {
+        let has_id = |t: &str| t.contains("{id}");
+        let says_row = match (from, fields) {
+            (Origin::Route { path, .. }, _) if has_id(path) => true,
+            (Origin::Route { .. }, Places::Pattern(p)) => has_id(p),
+            (Origin::Route { .. }, Places::Named(all)) => all.iter().all(|(_, p)| has_id(p)),
+            (Origin::Route { .. }, Places::Same) => false,
+            (Origin::Table { condition, .. }, _) => has_id(condition),
+            (Origin::Fake(_), _) => true,
+        };
+        if self.entities[e].rows.is_some() && !says_row {
+            return refuse(
+                at,
+                match from {
+                    Origin::Table { .. } => "say which row it is: `table('orders', 'id = {id}')`",
+                    _ => {
+                        "say where each row is: `GET('/orders/{id}')`, or \
+                         `readFrom(orders, GET('/state'), '{field}.{id}')`"
+                    }
+                },
+            );
+        }
+        // A `''` inside a text ends it and begins it again, which is the same here.
+        let quoted = |sql: &str| {
+            let mut texts = sql.split('\'').skip(1).step_by(2);
+            texts.any(|text| text.contains("{id}"))
+        };
+        if let Origin::Table { condition, .. } = from
+            && (quoted(condition)
+                || matches!(fields, Places::Named(all) if all.iter().any(|(_, p)| quoted(p))))
+        {
+            return refuse(
+                at,
+                "take `{id}` out of the quotes: it is a parameter, `id = {id}` or `id = 'ord-' || {id}`",
+            );
+        }
+        if let Places::Pattern(p) = fields
+            && !p.contains("{field}")
+        {
+            return refuse(at, "say where the field goes in it: `'data.{field}'`");
+        }
+        for other in self.readings.iter().filter(|r| r.of == Some(e)) {
+            let twice = match (&other.fields, fields) {
+                (Places::Named(a), Places::Named(b)) => (b.iter())
+                    .find(|(f, _)| a.iter().any(|(g, _)| f == g))
+                    .map(|(f, _)| self.entities[e].fields[*f].name.clone()),
+                // What says where some fields are goes before what has the others.
+                (Places::Named(_), _) | (_, Places::Named(_)) => None,
+                _ => Some("every field".into()),
+            };
+            if let Some(what) = twice {
+                return refuse(at, format!("{what} is already read from another place"));
             }
-            None => {}
         }
         Ok(())
     }
@@ -2087,12 +2164,11 @@ impl Resolver {
             w if REQUESTS.contains(&w) => Start::Request,
             _ => Start::Event,
         };
-        let place = if REQUESTS.contains(&word) {
-            self.request(start)?;
-            Place::Request
+        let (place, request) = if REQUESTS.contains(&word) {
+            (Place::Request, Some(self.request(word, start)?))
         } else {
             self.event(start)?;
-            Place::Flow
+            (Place::Flow, None)
         };
         let steps = self.steps(rest, place)?;
         if let Some((at, _)) = self.returns.iter().find(|(_, t)| t.is_some()) {
@@ -2108,6 +2184,7 @@ impl Resolver {
             consumer: None,
             steps,
             start: begins,
+            request,
             at: start.at,
         })
     }
@@ -2179,6 +2256,7 @@ impl Resolver {
                 dead_letter,
             }),
             start: Start::Message,
+            request: None,
             at: f.at,
         })
     }
@@ -2195,7 +2273,7 @@ impl Resolver {
 
     /// `POST(path, body, options)`. The model does not use what it sends, so it
     /// only has to be something a test can send.
-    fn request(&mut self, call: &Expr) -> Read<()> {
+    fn request(&mut self, method: &'static str, call: &Expr) -> Read<Request> {
         let (_, args) = called(call).expect("a call");
         let Some(path) = args.first() else {
             return refuse(call.at, "the path is missing");
@@ -2204,51 +2282,82 @@ impl Resolver {
         if !matches!(path.kind, ExprKind::Template(..)) {
             self.text(Some(path), call, "the path")?;
         }
-        self.sent(path)?;
-        if let Some(body) = args.get(1) {
-            if !matches!(body.kind, ExprKind::Object(_)) {
+        let path = self.sent(path)?;
+        let body = match args.get(1) {
+            Some(body) if !matches!(body.kind, ExprKind::Object(_)) => {
                 return refuse(body.at, "the body is an object: `{ amount: 1 }`");
             }
-            self.sent(body)?;
-        }
-        match args.get(2) {
-            Some(Expr {
-                kind: ExprKind::Object(props),
-                ..
-            }) => {
-                for p in props {
-                    match (p.name.as_str(), &p.value.kind) {
-                        ("as", _) => {
-                            self.text(Some(&p.value), call, "who asks")?;
-                        }
-                        ("headers", ExprKind::Object(_)) => self.sent(&p.value)?,
-                        ("headers", _) => return refuse(p.at, "write the headers as an object"),
-                        (other, _) => {
-                            return refuse(p.at, format!("a request has no option `{other}`"));
-                        }
-                    }
-                }
-            }
-            Some(e) => return refuse(e.at, "the options are an object: `{ as: 'admin' }`"),
-            None => {}
-        }
+            Some(body) => Some(self.sent(body)?),
+            None => None,
+        };
+        let who = self.who(call, args.get(2))?;
         match args.get(3) {
             Some(extra) => refuse(extra.at, "there is an argument too many"),
-            None => Ok(()),
+            None => Ok(Request {
+                method,
+                path,
+                body,
+                who,
+            }),
         }
     }
 
-    fn sent(&mut self, e: &Expr) -> Read<()> {
+    /// `{ as: 'admin', headers: { ... } }`
+    fn who(&mut self, call: &Expr, options: Option<&Expr>) -> Read<Who> {
+        let mut who = Who::default();
+        let props = match options {
+            Some(Expr {
+                kind: ExprKind::Object(props),
+                ..
+            }) => props,
+            Some(e) => return refuse(e.at, "the options are an object: `{ as: 'admin' }`"),
+            None => return Ok(who),
+        };
+        for p in props {
+            match (p.name.as_str(), &p.value.kind) {
+                ("as", _) => who.persona = Some(self.text(Some(&p.value), call, "who asks")?),
+                ("headers", ExprKind::Object(all)) => {
+                    for h in all {
+                        who.headers.push((h.name.clone(), self.sent(&h.value)?));
+                    }
+                }
+                ("headers", _) => return refuse(p.at, "write the headers as an object"),
+                (other, _) => {
+                    return refuse(p.at, format!("a request has no option `{other}`"));
+                }
+            }
+        }
+        Ok(who)
+    }
+
+    fn sent(&mut self, e: &Expr) -> Read<Sent> {
         match &e.kind {
-            ExprKind::Object(props) => props.iter().try_for_each(|p| self.sent(&p.value)),
-            ExprKind::List(items) => items.iter().try_for_each(|i| self.sent(i)),
-            ExprKind::Template(_, values) => values.iter().try_for_each(|v| self.sent(v)),
+            ExprKind::Object(props) => {
+                let all = props
+                    .iter()
+                    .map(|p| Ok((p.name.clone(), self.sent(&p.value)?)));
+                Ok(Sent::Object(all.collect::<Read<_>>()?))
+            }
+            ExprKind::List(items) => {
+                let all = items.iter().map(|i| self.sent(i));
+                Ok(Sent::List(all.collect::<Read<_>>()?))
+            }
+            ExprKind::Template(texts, values) => {
+                let text = |t: &String| Sent::Fixed(Lit::Text(t.clone()));
+                let mut all = vec![text(&texts[0])];
+                for (value, after) in values.iter().zip(&texts[1..]) {
+                    all.push(self.sent(value)?);
+                    all.push(text(after));
+                }
+                Ok(Sent::Text(all))
+            }
             _ => {
                 let (value, ty) = self.pure(e)?;
-                if matches!(ty, Type::Row(_)) || self.fixed(&value).is_some() {
-                    return Ok(());
+                match self.fixed(&value) {
+                    _ if matches!(ty, Type::Row(_)) => Ok(Sent::Row),
+                    Some(fixed) => Ok(Sent::Fixed(fixed)),
+                    None => refuse(e.at, "a request sends fixed values or the row of the flow"),
                 }
-                refuse(e.at, "a request sends fixed values or the row of the flow")
             }
         }
     }

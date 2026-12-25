@@ -81,6 +81,7 @@ impl ReproductionSpec {
         }
 
         let conditions: &[Condition] = match step {
+            Step::Look(_) => &[],
             Step::Http(h) => {
                 self.validate_http_request(&h.as_request())
                     .with_context(ctx)?;

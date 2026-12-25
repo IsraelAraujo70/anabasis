@@ -56,7 +56,7 @@ pub use steps::{
     BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
     DynamodbAction, DynamodbStep, ExecExpect, ExecJsonSource, ExecStep, HmacAlgorithm, HmacSpec,
     HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
-    LogStep, MultipartPart, RawExpect, RedisHset, RedisSet, RedisStep, RedisWriteStep,
+    LogStep, LookStep, MultipartPart, RawExpect, RedisHset, RedisSet, RedisStep, RedisWriteStep,
     ResponseGroup, Role, SleepStep, SqlStep, SqlWriteStep, SqsAction, SqsStep, StatusExpect,
     StatusOneOf, Step, TotpSpec, WaitUntilStep, default_exec_inherit_env,
 };

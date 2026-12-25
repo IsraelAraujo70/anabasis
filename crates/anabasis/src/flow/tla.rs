@@ -104,6 +104,56 @@ pub struct Scenarios {
     pub cfg: Vec<String>,
     /// What each step of the module is in the words of the file.
     pub told: HashMap<String, Told>,
+    /// For each scenario, the question of what the design answers to its calls.
+    pub answers: Vec<Answers>,
+}
+
+/// Asks what the design says to each call of a scenario: accepted or refused.
+/// The rule holds when `known` has every answer, and is broken by one more.
+#[derive(Debug)]
+pub struct Answers {
+    pub module: String,
+    /// The variable with what the design said to each call of the step.
+    said: String,
+    /// The name of the rule.
+    known: String,
+    /// The module up to the rule.
+    tla: String,
+    pub cfg: String,
+    /// The steps with calls, from 0: how many there are, and when they are over.
+    scenes: Vec<(usize, usize, String)>,
+    most: usize,
+}
+
+impl Answers {
+    /// The module, when these are the answers known so far to each step.
+    pub fn with(&self, known: &BTreeMap<usize, BTreeSet<Vec<bool>>>) -> String {
+        let mut rule = String::new();
+        for (step, _, over) in &self.scenes {
+            let said = known.get(step).into_iter().flatten().map(|all| {
+                let words = (0..self.most).map(|c| match all.get(c) {
+                    Some(true) => "\"accepted\"",
+                    Some(false) => "\"refused\"",
+                    None => NOBODY,
+                });
+                format!("<<{}>>", words.collect::<Vec<_>>().join(", "))
+            });
+            let said = said.collect::<Vec<_>>().join(", ");
+            let of = &self.said;
+            rule.push_str(&format!("\n    /\\ ({over}) => {of} \\in {{{said}}}"));
+        }
+        format!("{}\n{} =={rule}\n====\n", self.tla, self.known)
+    }
+
+    /// The answers that broke the rule: the step, and whether each call was accepted.
+    pub fn read(&self, state: &[(String, String)]) -> Option<(usize, Vec<bool>)> {
+        let of = |name: &str| Some(&state.iter().find(|(n, _)| n == name)?.1);
+        let now: usize = of("now")?.trim().parse().ok()?;
+        let (step, calls, _) = self.scenes.iter().find(|(step, ..)| step + 2 == now)?;
+        let words = of(&self.said)?.split('"').skip(1).step_by(2);
+        let said: Vec<bool> = words.take(*calls).map(|w| w == "accepted").collect();
+        (said.len() == *calls).then_some((*step, said))
+    }
 }
 
 /// A step of a scenario.
@@ -856,6 +906,7 @@ impl Writer<'_> {
             expects: Vec::new(),
             cfg: Vec::new(),
             told: HashMap::new(),
+            answers: Vec::new(),
         };
         for (i, scenario) in program.scenarios.iter().enumerate() {
             self.scenario(
@@ -864,13 +915,14 @@ impl Writer<'_> {
                 &nothing,
                 names,
                 &mut out,
+                most,
             );
         }
         out.tla.push_str("====\n");
         out
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn scenario(
         &self,
         (i, steps, asked): (usize, &[Scene], &[Asked]),
@@ -884,6 +936,7 @@ impl Writer<'_> {
         nothing: &[String],
         names: &mut Names,
         out: &mut Scenarios,
+        most: usize,
     ) {
         let name = names.take(format!("Scenario_{}", i + 1));
         let next_name = names.take(format!("{name}_next"));
@@ -1136,6 +1189,84 @@ impl Writer<'_> {
         let design = self.cfg(On::Scenario, &[]);
         let constants = design.replace("SPECIFICATION Spec", &format!("SPECIFICATION {name}"));
         out.cfg.push(constants.replace("INVARIANTS\n", ""));
+
+        // The same path, with what each call is told written down.
+        let module = format!(
+            "{}_answers_{}",
+            out.module.trim_end_matches("_scenarios"),
+            i + 1
+        );
+        let mut mine = |name: &str| names.take(format!("{name}_{}", i + 1));
+        let said = mine("said");
+        let [one, before, no] = ["told_call", "told_before", "told_no"].map(&mut mine);
+        let [spec, known, says] = ["Answers", "Known", "Says"].map(&mut mine);
+        let blank = format!("[call \\in 1..{most} |-> {NOBODY}]");
+        let mut tla = format!(
+            "---- MODULE {module} ----\n\\* Generated. What the design says to each call of {name}.\n\
+             EXTENDS {}\n\nVARIABLE {said}\n",
+            out.module
+        );
+        let (mut scenes, mut cases) = (Vec::new(), Vec::new());
+        for (n, kind) in numbered() {
+            let SceneKind::Calls(all) = kind else {
+                continue;
+            };
+            let mut refused = Vec::new();
+            for (c, (f, id)) in all.iter().enumerate() {
+                let mut paths = Vec::new();
+                walked[*f].start.no_steps(&mut Vec::new(), &mut paths);
+                let ways = paths
+                    .iter()
+                    .filter(|(at, _)| at.is_some())
+                    .map(|(_, conds)| {
+                        let conds = conds.iter().map(|(cond, holds)| {
+                            let cond = self.scope(None, *cond, &Named::default());
+                            if *holds { cond } else { format!("~{cond}") }
+                        });
+                        let all: Vec<_> = conds.chain(["TRUE".to_string()]).collect();
+                        format!("({})", all.join(" /\\ "))
+                    });
+                let ways: Vec<_> = ways.chain(["FALSE".to_string()]).collect();
+                let refuses = mine(&format!("Refuses_{n}_{}", c + 1));
+                let (param, given) = match id {
+                    Some(id) => ("(key)", format!("({})", text(id))),
+                    None => ("", String::new()),
+                };
+                tla.push_str(&format!("\n{refuses}{param} == {}\n", ways.join(" \\/ ")));
+                refused.push(format!("{one} = {} -> {refuses}{given}", c + 1));
+            }
+            let refused = refused.join(" [] ");
+            let step = mine(&format!("Says_{n}"));
+            tla.push_str(&format!(
+                "\n{step} ==\n    LET {one} == CHOOSE c \\in left : c \\notin left'\n        \
+                 {before} == IF left = {} THEN {blank} ELSE {said}\n        \
+                 {no} == CASE {refused}\n    \
+                 IN [{before} EXCEPT ![{one}] = IF {no} /\\ UNCHANGED vars THEN \"refused\" ELSE \"accepted\"]\n",
+                calls(n)
+            ));
+            cases.push(format!(
+                "now = {n} /\\ now' = {n} /\\ left' # left -> {step}"
+            ));
+            let over = format!("now = {} /\\ left = {}", n + 1, calls(n + 1));
+            scenes.push((n - 1, all.len(), over));
+        }
+        tla.push_str(&format!(
+            "\n{says} == CASE {} [] OTHER -> {said}\n\n{spec} ==\n    \
+             /\\ Init /\\ now = 1 /\\ left = {} /\\ who = Nobody /\\ {FOUND} = {finds} /\\ {said} = {blank}\n    \
+             /\\ [][{next_name} /\\ {said}' = {says}]_<<vars, now, left, who, {FOUND}, {said}>>\n",
+            cases.join(" [] "),
+            calls(1)
+        ));
+        let cfg = design.replace("SPECIFICATION Spec", &format!("SPECIFICATION {spec}"));
+        out.answers.push(Answers {
+            module,
+            said,
+            cfg: format!("{}INVARIANTS\n  {known}\n", cfg.replace("INVARIANTS\n", "")),
+            known,
+            tla,
+            scenes,
+            most,
+        });
     }
 
     fn cfg(&self, on: On, rules: &[String]) -> String {

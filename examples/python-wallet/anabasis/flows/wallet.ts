@@ -1,6 +1,7 @@
 // The requests of `server.py`: what each request does, and what must never happen.
-// `anabasis check anabasis/flows/wallet.ts` tries every order of the requests.
-import { expect, flow, GET, readFrom, many, mutant, never, one, POST, refused, scenario, service, swap } from 'anabasis'
+// `anabasis check anabasis/flows/wallet.ts` tries every order of the requests, and
+// `anabasis run anabasis/flows/wallet.ts` makes the scenarios against the service.
+import { expect, flow, GET, many, mutant, never, one, POST, readFrom, refused, regression, scenario, service, setup, swap, together } from 'anabasis'
 
 // Less than two debits, so that the second one has to be refused.
 const opening = 7
@@ -75,6 +76,15 @@ scenario('a refund keeps the fee', async () => {
   expect(wallet.available).toBe(opening - 1)
 })
 
+// With `anabasis-buggy.yaml` both requests see the money before any of them takes it.
+regression('a double click debits once', async () => {
+  await together(open('t1'), open('t1'))
+  expect(wallet.available).toBe(opening - 4)
+})
+
+// ---- Where things are in the service ----
+
 service('wallet')
+setup('wallet.setup.yaml')
 readFrom(wallet, GET('/state'))
 readFrom(txs, GET('/state'), '{field}.{id}')

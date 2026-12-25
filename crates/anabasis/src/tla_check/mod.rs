@@ -24,7 +24,7 @@ mod workers;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use anyhow::{Result, bail};
 
 use crate::flow;
 
+pub(crate) use self::manifest::glob_match;
 pub use self::manifest::{Check, Defaults, Entry, Expect, Manifest, Selection, Shard, select};
 pub(crate) use self::report::write_atomic;
 pub use self::report::{
@@ -106,14 +107,27 @@ pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Re
     if is_flow && (cfg.is_some() || options.deadlock) {
         bail!("--cfg and --deadlock are for a .tla model, not for a flow file");
     }
+    let cfg = cfg
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| spec.with_extension("cfg"));
+    execute(checks_of(spec, cfg, is_flow), "single", None, options)
+}
+
+/// The check of a model, or those of a flow file.
+fn checks_of(spec: &Path, cfg: PathBuf, is_flow: bool) -> Vec<Check> {
     let name = spec
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "model".into());
-    let cfg = cfg
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| spec.with_extension("cfg"));
-    let check = Check {
+    let check = check_of(spec, cfg, name);
+    match is_flow {
+        true => check.of_flow(),
+        false => vec![check],
+    }
+}
+
+fn check_of(spec: &Path, cfg: PathBuf, name: String) -> Check {
+    Check {
         name,
         spec_label: spec.to_string_lossy().into_owned(),
         cfg_label: cfg.to_string_lossy().into_owned(),
@@ -127,12 +141,26 @@ pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Re
         deadlock: false,
         workers: None,
         model: Model::Files,
+    }
+}
+
+/// These checks of a flow file, by name, in this order.
+pub(crate) fn run_flow_checks(
+    file: &Arc<flow::FlowFile>,
+    spec: &Path,
+    stem: &str,
+    names: &[String],
+) -> Result<Vec<CheckItem>> {
+    let options = CheckOptions {
+        jobs: 1,
+        ..CheckOptions::default()
     };
-    let checks = match is_flow {
-        true => check.of_flow(),
-        false => vec![check],
-    };
-    execute(checks, "single", None, options)
+    let whole = check_of(spec, spec.with_extension("cfg"), stem.to_string());
+    let mut checks = whole.of_file(file);
+    checks.retain(|c| names.contains(&c.name));
+    let place = |c: &Check| names.iter().position(|n| *n == c.name);
+    checks.sort_by_key(place);
+    Ok(execute(checks, "single", None, &options)?.checks)
 }
 
 fn execute(

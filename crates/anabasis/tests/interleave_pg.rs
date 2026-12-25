@@ -1286,3 +1286,102 @@ fn validate(dir: &Path, config: &str, spec: &str, message: &str) {
     assert_eq!(out.status.code(), Some(3), "{message}: {log}");
     assert!(log.contains(message), "{message}: {log}");
 }
+
+/// `/charge` as a flow file, read from the tables.
+const CHARGE_TS: &str = "import { flow, many, never, one, POST, readFrom, refused, regression, service, setup, table, together } from 'anabasis'
+const accounts = many('Account', ['1', '2'], { balance: 0 })
+const order = one('Order', { status: ['open', 'paid'], charges: 0 })
+const charge = flow('charge', async () => {
+  await POST('/charge')
+  if (order.status !== 'open') return refused()
+  order.status = 'paid'
+  order.charges += 1
+})
+never('charged twice', () => order.charges > 1)
+never('below zero', () => accounts.some((a) => a.balance < 0))
+regression('a double click charges once', async () => {
+  await together(charge(), charge())
+})
+service('api')
+setup('seed.yaml')
+readFrom(order, table('orders', 'id = 1'))
+readFrom(accounts, table('accounts', 'id = {id}'))
+readFrom(order, table('charges', 'true'), { charges: 'count(*)' })
+";
+
+fn charge_flow(db: &Db, service_env: &str, args: &[&str]) -> Outcome {
+    let project = Project::new(db, service_env);
+    charge_flow_in(project.dir.path(), args)
+}
+
+fn charge_flow_in(dir: &Path, args: &[&str]) -> Outcome {
+    std::fs::write(dir.join("charge.ts"), CHARGE_TS).unwrap();
+    let seed = format!(
+        "requires:\n  fixtures:\n    - name: seed\n      sql: \"{}\"\n",
+        pg_service::SEED
+    );
+    std::fs::write(dir.join("seed.yaml"), seed).unwrap();
+    let mut out = anabasis(dir, &[&["run", "charge.ts"], args].concat());
+    out.json = out.json["scenarios"][0].take();
+    out
+}
+
+#[test]
+fn a_flow_file_runs_on_a_commit_and_keeps_its_services() {
+    for (fixed, exit) in [(0, 1), (1, 0)] {
+        let Some(db) = Db::create() else { return };
+        let project = Level2::new(&db, fixed, REUSE);
+        let out = charge_flow_in(project.dir.path(), &["--sha", "HEAD"]);
+        out.expect(exit, "Level 2");
+        assert_eq!(out.json["order"]["by"], "postgres", "{}", out.log);
+        if fixed == 1 {
+            // One start to build the template, and one for all the orders.
+            assert_eq!(project.starts_with_proxy(), [false, true], "{}", out.log);
+        }
+    }
+}
+
+#[test]
+fn a_flow_file_finds_the_race_by_the_order_and_not_by_luck() {
+    let Some(db) = Db::create() else { return };
+    let out = charge_flow(&db, "FIXED: '0'", &[]);
+    out.expect(1, "the race");
+    assert_eq!(out.json["order"]["by"], "postgres", "{}", out.log);
+    assert!(out.log.contains("never 'charged twice'"), "{}", out.log);
+    let read = "order.charges = 2  ← table charges → count(*)";
+    assert!(out.log.contains(read), "{}", out.log);
+    let calls = "of these 2 calls the design accepts 1, and the service answered 201, 201";
+    let message = out.json["message"].as_str().unwrap();
+    assert!(message.contains(calls), "{message}");
+
+    let out = charge_flow(&db, "FIXED: '1'", &[]);
+    out.expect(0, "the lock");
+    assert_eq!(out.json["order"]["by"], "postgres", "{}", out.log);
+    assert_eq!(out.json["order"]["every_switch"], true, "{}", out.log);
+    assert_eq!(out.json["warnings"], serde_json::json!([]), "{}", out.log);
+}
+
+#[test]
+fn a_flow_file_leaves_to_chance_what_it_cannot_order() {
+    let Some(db) = Db::create() else { return };
+    let out = charge_flow(&db, "FIXED: '1', POOL: '1'", &["--tries", "2"]);
+    out.expect(0, "a pool of 1");
+    assert_eq!(out.json["order"]["by"], "chance", "{}", out.log);
+    assert_eq!(out.json["order"]["times"], 2, "{}", out.log);
+    let why = out.json["order"]["why"].as_str().unwrap();
+    assert!(why.contains("only 1 connection"), "{why}");
+}
+
+#[test]
+fn a_seed_that_fails_is_not_a_matter_of_order() {
+    let Some(db) = Db::create() else { return };
+    let project = Project::new(&db, "FIXED: '1'");
+    project.write("charge.ts", CHARGE_TS);
+    let seed = "requires: { fixtures: [{ name: seed, sql: 'INSERT INTO nowhere VALUES (1)' }] }";
+    project.write("seed.yaml", seed);
+    let out = project.anabasis(&["run", "charge.ts"]);
+    out.expect(2, "a broken seed");
+    let scenario = &out.json["scenarios"][0];
+    assert_eq!(scenario["cause"], "spec", "{}", out.log);
+    assert_ne!(scenario["order"]["by"], "chance", "{}", out.log);
+}

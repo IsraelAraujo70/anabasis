@@ -491,6 +491,12 @@ struct RunArgs {
     tags: Vec<String>,
     #[serde(default)]
     list: bool,
+    #[serde(default)]
+    names: Vec<String>,
+    #[serde(default)]
+    tries: Option<usize>,
+    #[serde(default)]
+    until_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -680,6 +686,9 @@ fn exec_run(args: RunArgs) -> Result<(u8, Value)> {
             budget_min: args.budget_min,
             tags: &args.tags,
             list: args.list,
+            names: &args.names,
+            tries: args.tries,
+            until_s: args.until_s,
         },
     )?;
     match report {
@@ -690,6 +699,10 @@ fn exec_run(args: RunArgs) -> Result<(u8, Value)> {
         RunReport::Folder(output) => {
             let val = serde_json::to_value(&output).context("failed to serialize suite output")?;
             Ok((output.exit_code(), val))
+        }
+        RunReport::Flow(output) => {
+            let val = serde_json::to_value(&output).context("failed to serialize flow run")?;
+            Ok((output.exit_code, val))
         }
         RunReport::List(listed) => {
             let val = serde_json::to_value(&listed).context("failed to serialize spec list")?;
@@ -894,13 +907,13 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "anabasis_run",
-            "description": "Run a reproduction spec, or every *.yaml of a folder, from a clean state, and hold what happened to the TLA+ model the spec names. A file runs once; a folder repeats once what did not pass and reports the action coverage of each model.",
+            "description": "Run a reproduction spec, or every *.yaml of a folder, from a clean state, and hold what happened to the TLA+ model the spec names. A file runs once; a folder repeats once what did not pass and reports the action coverage of each model. A flow file (.ts, experimental) makes each of its scenarios against the service.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["spec"],
                 "properties": {
-                    "spec": { "type": "string", "description": "A reproduction *.yaml, or a folder of them." },
+                    "spec": { "type": "string", "description": "A reproduction *.yaml, a folder of them, or a flow file (*.ts)." },
                     "config": { "type": "string" },
                     "workdir": { "type": "string" },
                     "repo": { "type": "string" },
@@ -911,7 +924,10 @@ pub fn list_tools() -> Vec<Value> {
                     "parallel": { "type": "integer", "minimum": 1, "description": "Folder only: specs to run at the same time (default: 1)." },
                     "budget_min": { "type": "integer", "minimum": 1, "description": "Folder only: time budget in minutes." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Folder only: run the specs with any of these tags." },
-                    "list": { "type": "boolean", "description": "Folder only: list the specs without running them." }
+                    "list": { "type": "boolean", "description": "Folder only: list the specs without running them." },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Flow file only: run the scenarios with these names, as `check` has them; `*` matches any text." },
+                    "tries": { "type": "integer", "minimum": 1, "description": "Flow file only: clean runs of a scenario with a `together`, each in another order when Postgres can be ordered." },
+                    "until_s": { "type": "integer", "minimum": 1, "description": "Flow file only: seconds that each `until` waits (default: 30)." }
                 }
             }
         }),

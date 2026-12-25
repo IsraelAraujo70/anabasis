@@ -44,14 +44,53 @@ pub(super) fn execute_sql_fixture(dsn: Option<&str>, sql: &str) -> Result<()> {
     Ok(())
 }
 
+/// A text for a parameter of any type, which Postgres reads as it reads a literal.
+#[derive(Debug)]
+pub(super) struct AnyText<'a>(pub &'a str);
+
+impl postgres::types::ToSql for AnyText<'_> {
+    fn to_sql(
+        &self,
+        _: &postgres::types::Type,
+        out: &mut postgres::types::private::BytesMut,
+    ) -> std::result::Result<postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
+    {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(postgres::types::IsNull::No)
+    }
+
+    fn accepts(_: &postgres::types::Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &postgres::types::Type) -> postgres::types::Format {
+        postgres::types::Format::Text
+    }
+
+    postgres::types::to_sql_checked!();
+}
+
 pub(super) fn query_sql_json(dsn: Option<&str>, query: &str) -> Result<Value> {
+    query_sql_json_with(dsn, query, &[])
+}
+
+/// The same, with these texts for `$1`, `$2`...
+pub(super) fn query_sql_json_with(
+    dsn: Option<&str>,
+    query: &str,
+    given: &[String],
+) -> Result<Value> {
     let mut client = connect_postgres(dsn)?;
     let mut tx = client.build_transaction().read_only(true).start()?;
     let wrapped = format!(
         "SELECT coalesce(json_agg(t), '[]'::json)::text FROM ({}) t",
         query.trim().trim_end_matches(';').trim()
     );
-    let row = tx.query_one(wrapped.as_str(), &[])?;
+    let given: Vec<_> = given.iter().map(|t| AnyText(t)).collect();
+    let given: Vec<_> = (given.iter())
+        .map(|t| t as &(dyn postgres::types::ToSql + Sync))
+        .collect();
+    let row = tx.query_one(wrapped.as_str(), &given)?;
     let json_text: String = row.get(0);
     tx.rollback()?;
     Ok(serde_json::from_str(&json_text)?)

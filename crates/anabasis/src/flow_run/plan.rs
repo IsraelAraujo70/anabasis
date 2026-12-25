@@ -1,0 +1,271 @@
+//! A flow file as steps of a run: what to send, and when to look.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use crate::cause::Cause;
+use crate::flow::look::{Ask, Asks, Look};
+use crate::flow::{FlowFile, Scenic};
+use crate::lifecycle::Workbench;
+use crate::spec::{
+    HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
+    LookStep, ReproductionSpec, Requires, Role, StatusExpect, StatusOneOf, Step,
+};
+
+use super::report::{ScenarioRun, Status};
+
+/// The file of `setup('...')`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Setup {
+    requires: Requires,
+}
+
+pub(super) struct Plan {
+    pub file: Arc<FlowFile>,
+    stem: String,
+    requires: Requires,
+}
+
+impl Plan {
+    pub fn new(
+        workbench: &Workbench,
+        file: Arc<FlowFile>,
+        path: &Path,
+        stem: &str,
+    ) -> Result<Plan> {
+        let services = file.services();
+        let label = path.display();
+        if services.is_empty() {
+            bail!("'{label}' does not say which service answers: `service('wallet')`");
+        }
+        for name in services {
+            if !workbench.config.services.contains_key(name) {
+                let known: Vec<_> = workbench.config.services.keys().cloned().collect();
+                bail!(
+                    "'{label}' asks for the service '{name}', and anabasis.yaml has: {}",
+                    known.join(", ")
+                );
+            }
+        }
+        if !file.reads_service() {
+            bail!(
+                "'{label}' does not say where its data are in the service, so nothing could be \
+                 checked: `readFrom(wallet, GET('/state'))`"
+            );
+        }
+        let mut requires = Requires::default();
+        for name in file.setups() {
+            let from = path.parent().unwrap_or(Path::new("")).join(name);
+            let text = std::fs::read_to_string(&from)
+                .with_context(|| format!("failed to read '{}'", from.display()))?;
+            let setup: Setup = serde_yaml::from_str(&text)
+                .with_context(|| format!("'{}' is not a setup", from.display()))?;
+            let more = setup.requires;
+            requires.services.extend(more.services);
+            requires.flags.extend(more.flags);
+            requires.env.extend(more.env);
+            requires.providers.extend(more.providers);
+            requires.chaos_providers.extend(more.chaos_providers);
+            requires.redis.extend(more.redis);
+            requires.fixtures.extend(more.fixtures);
+            requires.forge_origin_ip |= more.forge_origin_ip;
+            requires.fresh_environment |= more.fresh_environment;
+        }
+        for name in services {
+            if !requires.services.contains(name) {
+                requires.services.push(name.clone());
+            }
+        }
+        Ok(Plan {
+            file,
+            stem: stem.to_string(),
+            requires,
+        })
+    }
+
+    pub fn blank(&self, i: usize) -> ScenarioRun {
+        ScenarioRun::new(&self.file, &self.stem, i)
+    }
+
+    /// Why nothing makes this scenario happen in the service yet.
+    pub fn cannot_run(&self, i: usize) -> Option<(Status, Option<Cause>, String)> {
+        let why = self
+            .file
+            .scenes(i)
+            .into_iter()
+            .find_map(|(line, _, scene)| {
+                let what = match scene {
+                    Scenic::Calls(calls) => {
+                        let (flow, _) = calls.iter().find(|(_, request)| request.is_none())?;
+                        format!(
+                            "'{flow}' does not begin with a request, and nothing else begins a flow"
+                        )
+                    }
+                    Scenic::Provider => "nothing stands for a provider".into(),
+                    Scenic::Until | Scenic::Expect => return None,
+                };
+                Some(format!("line {line}: {what} in `run` yet"))
+            })?;
+        Some((Status::NotRun, None, why))
+    }
+
+    /// Holds what the file sends and what its setup asks for to the rules of any spec.
+    pub fn validate(&self, workbench: &Workbench, i: usize) -> Result<()> {
+        if self.cannot_run(i).is_some() {
+            return Ok(());
+        }
+        let (mut spec, _) = self.spec(i, None, Duration::from_secs(1));
+        let gets = self.look(i, Asks::Start).asks().into_iter();
+        let gets = gets.filter_map(|ask| match ask {
+            Ask::Route {
+                path,
+                persona,
+                headers,
+            } => Some(HttpRequest {
+                persona,
+                headers: headers.into_iter().collect(),
+                ..self.request(HttpMethod::Get, path)
+            }),
+            Ask::Tables { .. } => None,
+        });
+        let gets = gets.enumerate().map(|(n, r)| http(format!("read {n}"), r));
+        spec.steps.extend(gets);
+        spec.validate()?;
+        spec.validate_against_config(&workbench.config)
+    }
+
+    fn look(&self, scenario: usize, asks: Asks) -> Look {
+        Look {
+            file: self.file.clone(),
+            scenario,
+            asks,
+        }
+    }
+
+    fn request(&self, method: HttpMethod, path: String) -> HttpRequest {
+        HttpRequest {
+            service: self.file.services().first().cloned(),
+            provider: None,
+            method,
+            path,
+            persona: None,
+            headers: BTreeMap::new(),
+            body: None,
+            body_text: None,
+            multipart: None,
+            basic: None,
+        }
+    }
+
+    /// The steps of scenario `i`, and the step of the scenario that each one is of.
+    pub fn spec(
+        &self,
+        i: usize,
+        design: Option<&BTreeMap<usize, BTreeSet<Vec<bool>>>>,
+        within: Duration,
+    ) -> (ReproductionSpec, Vec<Option<usize>>) {
+        let mut steps = Vec::new();
+        let mut of_step = Vec::new();
+        let look = |name: String, asks: Asks| {
+            Step::Look(LookStep {
+                name,
+                look: self.look(i, asks),
+            })
+        };
+        steps.push(look(
+            "the service starts as the file says".into(),
+            Asks::Start,
+        ));
+        of_step.push(None);
+        for (step, (line, text, scene)) in self.file.scenes(i).into_iter().enumerate() {
+            let name = format!("line {line}: {text}");
+            match scene {
+                Scenic::Calls(calls) => {
+                    let requests: Vec<_> = (calls.into_iter().filter_map(|(_, r)| r))
+                        .map(|sent| HttpRequest {
+                            persona: sent.persona,
+                            headers: sent.headers.into_iter().collect(),
+                            body: sent.body,
+                            ..self.request(sent.method, sent.path)
+                        })
+                        .collect();
+                    steps.push(match requests.len() {
+                        1 => http(name.clone(), requests.into_iter().next().expect("one")),
+                        _ => Step::HttpConcurrent(HttpConcurrentStep {
+                            name: name.clone(),
+                            role: Role::Proof,
+                            requests,
+                            expect: HttpConcurrentExpect {
+                                status: any_status(),
+                                counts: BTreeMap::new(),
+                                body: Vec::new(),
+                                responses: Vec::new(),
+                            },
+                            interleave: None,
+                            observe: None,
+                        }),
+                    });
+                    of_step.push(Some(step));
+                    let design = design.map(|d| d.get(&step).cloned().unwrap_or_default());
+                    steps.push(look(
+                        format!("{name} (after it)"),
+                        Asks::Answers { step, design },
+                    ));
+                }
+                Scenic::Until => steps.push(look(name, Asks::Until { step, within })),
+                Scenic::Expect => steps.push(look(name, Asks::Expect { step })),
+                Scenic::Provider => continue,
+            }
+            of_step.push(Some(step));
+        }
+        let name = self.file.scenario_name(i).replace('_', "-");
+        let spec = ReproductionSpec {
+            id: format!("flow-{}", name.trim_matches('-')),
+            title: self.file.scenario_text(i).0,
+            source: self.file.label().to_string(),
+            tags: Vec::new(),
+            requires: self.requires.clone(),
+            formal: None,
+            steps,
+        };
+        (spec, of_step)
+    }
+}
+
+/// The look after a call judges its answer, whatever it is.
+fn any_status() -> StatusExpect {
+    StatusExpect::OneOf(StatusOneOf {
+        one_of: (200..600).collect(),
+    })
+}
+
+fn http(name: String, r: HttpRequest) -> Step {
+    Step::Http(HttpStep {
+        name,
+        role: Role::Proof,
+        service: r.service,
+        provider: None,
+        method: r.method,
+        path: r.path,
+        persona: r.persona,
+        headers: r.headers,
+        body: r.body,
+        body_text: None,
+        multipart: None,
+        basic: None,
+        expect: HttpExpect {
+            status: any_status(),
+            headers: Vec::new(),
+            raw: None,
+            body: Vec::new(),
+        },
+        save: BTreeMap::new(),
+        observe: None,
+    })
+}

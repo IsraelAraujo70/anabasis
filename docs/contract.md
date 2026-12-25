@@ -70,7 +70,8 @@ sequential implementation slices:
 | `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup | Slice 11 / 16A |
 | `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture | Slice 2–16A |
 | `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, Postgres template DB + unprivileged role, hook runner | Slice 3 / 16A |
-| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`) and the counterexample in the lines of the file (`story.rs`) | v3 |
+| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) | v3 |
+| `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) | v3 |
 | `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 / 16A |
 | `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
 | `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` | Slice 5 |
@@ -1677,6 +1678,7 @@ anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
+anabasis run <FLOW.ts> [--sha <REF>] [--out <DIR>] [--name <NAME|PATTERN>]... [--tries <N>] [--until-s <S>]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>] [--out <DIR>]
 anabasis mutant <SPEC|DIR> --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
@@ -1709,6 +1711,9 @@ the command to run instead, with the arguments they were given.
 - `run <SPEC>`: Executes one clean run of a spec file. Prints JSON result (including
   `replay` path and `formal` summary) to stdout. `--parallel`, `--budget-min`,
   `--tag` and `--list` need a folder and are refused (exit `3`).
+- `run <FLOW.ts>` (experimental): makes each scenario of a flow file against the service, and
+  writes `flow-run.json` ([6.4.2](#642-run-of-a-flow-file-experimental)). Prints it to stdout, and
+  what a person needs to stderr.
 - `pair`: Runs `<SPEC>` 2× on `--before` and 2× on `--after` from clean state.
   Verdicts: `Valid` (2× Fail before + 2× Pass after), `DoesNotFailBefore`,
   `DoesNotPassAfter`, `Flaky`, `Inconclusive`. Prints `pair.json` to stdout and
@@ -1917,8 +1922,9 @@ even when the checker had printed one.
 
 #### 6.4.1 Flow Files (`.ts`, experimental)
 
-> Experimental: the format may change in any version until flow files also reach
-> the running service (`explore` and `run` do not read them yet).
+> Experimental: the format may change in any version. `check` tries the design, and
+> `run` makes its scenarios against the service ([6.4.2](#642-run-of-a-flow-file-experimental)).
+> `explore` does not read these files.
 
 One TypeScript file says what the backend does and what must never happen. It is
 read, never run, by the binary itself: there is no Node, and the service may be in
@@ -1970,7 +1976,7 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
 | `const bug = mutant(what, ...sentences)` | The same as a value: `false` in the design, `true` in the check of the defect |
 | `scenario(name, async () => { ... })`, `regression` | A path that the design has to be able to follow to its end (below) |
-| `service`, `setup`, `answers`, `readFrom`, `GET`, `table`, `fake` | For the service. `check` verifies the names, rows, fields and files they use, and nothing else |
+| `service`, `setup`, `answers`, `readFrom`, `GET`, `table`, `fake` | For the service ([6.4.2](#642-run-of-a-flow-file-experimental)). `check` verifies the names, rows, fields and files they use, and nothing else |
 
 **Steps.** What is between two waits is one step: nothing else gets in. At each
 `await` any other flow, or another run of the same one, may. Every other run is
@@ -1999,7 +2005,7 @@ false and nobody dies, since a test cannot make them happen. The rules of the de
 all of that. A `scenario` that does not end with `until` or `expect` says little, and
 gets a warning. A `regression` may end anywhere, since the rules are what it is for.
 
-Against the service these words will mean the same: `until` asks again until a deadline,
+Against the service these words mean the same: `until` asks again until a deadline,
 and `expect` looks once, at that moment. A call ends with its response, or once the
 stand-in of a provider holds it, and `answers` ends when the run that asked has got to
 its next wait or to its end.
@@ -2063,6 +2069,88 @@ file.
 manifest in `anabasis/.dist/pay/` (`.dist/pay/` next to a file that is not in a
 `flows` folder), kept out of git by a `.gitignore` of its own. It is there to be
 read or given to another checker. The check does not read it back.
+
+#### 6.4.2 `run` of a Flow File (experimental)
+
+`anabasis run anabasis/flows/wallet.ts` makes each `scenario` and `regression` of the
+file against the running service, each from a clean state. `anabasis.yaml` says how the
+service starts, as for any spec. The file says the rest:
+
+```ts
+service('wallet')                                // who answers, and others that have to be up
+setup('wallet.setup.yaml')                       // `requires` of a spec: rows, variables
+readFrom(wallet, GET('/state'))                  // each field under its own name
+readFrom(txs, GET('/state'), '{field}.{id}')     // a pattern for all the fields
+readFrom(order, table('orders', 'id = {id}'), { paid: 'paid_at IS NOT NULL', status: 'status' })
+```
+
+| Place | How it is read |
+|---|---|
+| `GET(path, { as, headers })` | JSON of the first service. A place is a dotted path (`data.items.0.status`). A 404 of a path with `{id}` says that the row does not exist |
+| `table(name, condition)` | The Postgres of `database`. `{id}` is a parameter, without quotes. A place is a column or any SQL (`count(*)`, `upper(state)`). With places, only the fields that have one are read there. All the tables are read in one statement, so they are of the same moment. A `NULL` is refused: say what it means |
+| `fake(name)` | What the stand-in of a provider knows. Not read yet |
+
+A `one` or `many` may be in several places. A field with a place of its own goes there, and
+the others go to the `readFrom` without places. A field that is `null` in a JSON is not read. A row that does not exist counts as the file
+starts it, and is shown as such. Numbers are whole, a boolean is true or false, and a status
+has to be one of the words of the file: anything else stops the scenario (exit `2`), because a
+rule over it would say nothing.
+
+**What happens.**
+
+1. `check` runs on the scenario first. One that the design does not follow is `invalid`
+   (exit `3`), and nothing is started.
+2. Before the first step the service is read. A field that does not start as the file says
+   stops the scenario (exit `2`), with both values.
+3. A flow is its request. It has to be answered as the design does in some order of events: 2xx
+   or 3xx when it is accepted, 4xx for `refused()`. A 5xx always fails.
+4. After each step the service is read, and every `never` is held to it. When something seems
+   wrong and it reads more than one place, which are not of the same moment, it is read once more.
+5. `until` reads again until it is true, for `--until-s` seconds (default 30), and stops at once when
+   a look finds a broken `never`. `expect` reads once.
+
+**Green needs proof.** `never`, `expect` and `until` are three-valued: what needs a field that
+nothing reads, or `quiet()` and `running(f)`, which nobody sees from outside, is `not_checked`, and
+the output says why. A scenario passes only when some `expect` or `until` of it was read (some
+`never`, when it has none) in a row that exists. Otherwise it is inconclusive.
+
+**`together`.** With `database` in `anabasis.yaml`, the requests go through the proxy of
+[`interleave`](#47-interleave-the-order-of-concurrent-requests-in-postgres), which
+stops each one before each of its commands and lets another one go first. That takes one
+clean run for each order, at most `--tries` (default 20), and ends when every single switch was
+tried; `lifecycle.reuse_environment` keeps the services between them. Without Postgres, or when
+the order cannot be controlled, the requests are sent at the same moment and go as they arrive,
+`--tries` times (default 1). The result says which of the two it was (`order`), and why. A green by
+chance is weaker, and a red by chance may not come back.
+
+**Not yet:** a flow that begins with `webhook`, `clock` or `someone`, and `called()` and
+`answers()` of a provider. A scenario with one of them is `not_run` (exit `2`).
+
+**Exit codes:** `3` when some scenario is `invalid`, then `1` when one failed, then `2` when one
+is `inconclusive` or `not_run`, and `0` when all passed. Other errors of the file or of the
+options are `3`. `--name` chooses scenarios by the names of `check`.
+
+**`flow-run.json`**, in `--out` (default: a new folder in the evidence of the project) and on
+standard output, is for other programs, such as one that reviews a pull request. Fields may be
+added; `version` changes when one is renamed or goes away.
+
+| Field | Meaning |
+|---|---|
+| `version`, `experimental`, `file`, `sha`, `status`, `exit_code`, `out` | `status` as of a scenario |
+| `scenarios[]` | `name`, `text`, `file`, `line`, `kind` (`scenario` or `regression`), `status` (`passed`, `failed`, `inconclusive`, `not_run`, `invalid`), `cause` ([6.5](#65-cause-timing-and-environment-reuse)), `message`, `order`, `steps`, `claims`, `rules`, `not_read` (`what`, `why`), `warnings`, `evidence`, `replay`, `duration_ms` |
+| `scenarios[].order` | `{ by: "postgres", times, every_switch, orders }` or `{ by: "chance", times, why }`. Absent without `together` |
+| `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`method`, `path`, `persona`, `body`, `status`, `response`) |
+| `scenarios[].claims[]` | Each `expect` and `until`: `kind`, `text`, `file`, `line`, `status`, `seen`, `expected`, `found`, `read`, `why`, `evidence` |
+| `scenarios[].rules[]` | Each `never` in that scenario: `text`, `file`, `line`, `status`, `seen`, `looks` and `checked` (how many times the service was read, and in how many it could tell), `read`, `why`, `evidence` |
+| `rules[]` | Each `never` over all the scenarios: `text`, `file`, `line`, `status`, `seen`, `read`, `why`, `evidence[]` |
+
+`status` of a claim or of a rule is `held`, `broken`, `not_checked` (`why` says what is missing) or
+`not_reached`. In a scenario a rule is `held` only when every look could tell. Over all of them it is
+`broken` if it was in one, and `held` if it was in one. `seen` is true when the service was read
+and could tell at least once. `read[]` has `what` (`txs[t1].debits`), `value`, `from` (`GET /state →
+debits.t1`) and `no_row`. `evidence` is the line of `steps.jsonl` that shows it: `scenario`, `file`
+(from the folder of the report) and `step`. All of it went through the redaction of
+[section 7](#7-evidence-redaction--replay-guarantees).
 
 ---
 
