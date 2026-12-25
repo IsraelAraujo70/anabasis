@@ -481,7 +481,9 @@ thread_local! {
     /// a run (`Host::has_cancel`).
     static CANCEL_LEFT: Cell<u32> = const { Cell::new(0) };
 }
-pub(crate) fn set_cancel_enabled(on: bool) {
+/// It is set from the host a model is loaded with: whoever gives a loaded model another host, one
+/// that may stop the run, has to call this.
+pub fn set_cancel_enabled(on: bool) {
     CANCEL_LEFT.with(|c| c.set(if on { CANCEL_EVERY } else { 0 }));
 }
 #[inline]
