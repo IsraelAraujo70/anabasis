@@ -1974,7 +1974,7 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `combined(what, [one, other], ...sentences)` | Mutants kept in constants that break the sentences only together |
 | `return refused()` | The API says no and nothing changes. Refused itself when something already changed in that path |
 | `never(sentence, () => ...)` | What must not be true in any order of events |
-| `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean |
+| `mutant(what, ...sentences, ...swaps)` | A defect. With it on, each sentence must be broken. `swap(name, other)` puts `other` in the place of a function or constant of the file, so the flow stays clean. A piece of a flow, with its waits, is swapped when it is in a function: `swap(debit, async () => { ... })`. A whole flow, a status or a field is not |
 | `const bug = mutant(what, ...sentences)` | The same as a value: `false` in the design, `true` in the check of the defect |
 | `scenario(name, async () => { ... })`, `regression` | A path that the design has to be able to follow to its end (below) |
 | `service`, `setup`, `answers`, `readFrom`, `GET`, `table`, `fake`, `trigger`, `sql`, `command` | For the service ([6.4.2](#642-run-of-a-flow-file-experimental)). `check` verifies the names, rows, fields and files they use, and nothing else |
