@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use super::FlowFile;
+use super::steps::Var;
 use super::tla::{FOUND, Is, Told};
 use crate::redact;
 use crate::tla_check::TraceStep;
@@ -33,7 +34,10 @@ pub struct Expected {
 /// One step: a flow that ran.
 #[derive(Debug, Clone, Serialize)]
 pub struct Moment {
+    /// The flow, or the topic of a consumer.
     pub flow: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub consumer: bool,
     /// The row it was about, when the step changed one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row: Option<String>,
@@ -52,6 +56,9 @@ pub struct Moment {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nothing: bool,
     pub changes: Vec<Change>,
+    /// What happened to the messages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,12 +112,16 @@ impl Story {
             };
             let _ = writeln!(
                 out,
-                "  {}. {file}:{}  '{}'{row}{run}  {died}{}{answer}",
+                "  {}. {file}:{}  {}'{}'{row}{run}  {died}{}{answer}",
                 i + 1,
                 m.line,
+                if m.consumer { "consumer of " } else { "" },
                 m.flow,
                 m.text
             );
+            for said in &m.messages {
+                let _ = writeln!(out, "       {said}");
+            }
             for c in &m.changes {
                 let lines: Vec<_> = c.lines.iter().map(|l| format!("line {l}")).collect();
                 let _ = writeln!(
@@ -294,7 +305,7 @@ impl FlowFile {
             if let Some(Told::Nothing(_, id)) = told {
                 row = id.clone();
             }
-            let mut changes = Vec::new();
+            let (mut changes, mut messages) = (Vec::new(), Vec::new());
             for v in &self.model.variables {
                 let of = |s: &TraceStep| {
                     let found = s.state.0.iter().find(|(name, _)| *name == v.name);
@@ -307,7 +318,29 @@ impl FlowFile {
                         .filter(|(a, b)| a != b)
                 };
                 let (e, field) = match v.is {
-                    Is::Field(var) => var,
+                    Is::Field(Var::Field(e, f)) => (e, f),
+                    Is::Field(Var::Queue(t)) => {
+                        let own = flow.consumer.as_ref().is_some_and(|c| c.topic == t);
+                        for ((mut path, from), (_, to)) in changed() {
+                            let level = path.pop().unwrap_or_default();
+                            let about = path.pop();
+                            if own && row.is_none() {
+                                row = about.clone();
+                            }
+                            let label = &self.program.topics[t].label;
+                            let of = about.map(|a| format!(" about {a}")).unwrap_or_default();
+                            let more = to.parse::<i64>().ok() > from.parse::<i64>().ok();
+                            messages.push(match (more, level.as_str()) {
+                                (true, "0") => format!("a message{of} waits in '{label}'"),
+                                (true, n) => {
+                                    format!("the message{of} goes to retry {n} of '{label}'")
+                                }
+                                (false, "0") => continue,
+                                (false, n) => format!("this is retry {n} of the message"),
+                            });
+                        }
+                        continue;
+                    }
                     // Which run moved, and of which row.
                     Is::At(of) if of == action.flow => {
                         if let Some(((mut path, _), _)) = changed().next() {
@@ -329,7 +362,7 @@ impl FlowFile {
                         true => redact::REDACTED.to_string(),
                         false => value,
                     };
-                    let places = self.changes[f].get(&(e, field));
+                    let places = self.changes[f].get(&Var::Field(e, field));
                     changes.push(Change {
                         what: format!("{}.{field_name}", id.as_ref().unwrap_or(&entity.name)),
                         from: shown(from),
@@ -342,6 +375,8 @@ impl FlowFile {
             // With one run at a time, its number says nothing.
             let run = run.filter(|_| flow.at_once.is_none_or(|(n, _)| n > 1));
             steps.push(Moment {
+                consumer: flow.consumer.is_some(),
+                messages,
                 run,
                 answer: match told {
                     Some(Told::Action(_, Some(word))) => Some(word.clone()),
@@ -367,7 +402,6 @@ impl FlowFile {
         let Is::Field(var) = v.is else {
             return None;
         };
-        let entity = &self.program.entities[var.0];
         let (_, value) = trace.last()?.state.0.iter().find(|(n, _)| *n == v.name)?;
         let largest =
             |(_, value): &(Vec<String>, String)| value.parse::<i64>().map_or(0, i64::unsigned_abs);
@@ -376,9 +410,15 @@ impl FlowFile {
         let mut lines: Vec<_> = places.map(|at| self.source.place(*at).line).collect();
         lines.sort_unstable();
         lines.dedup();
-        let field = &entity.fields[var.1].name;
         Some(Growth {
-            what: format!("{}.{field}", row.first().unwrap_or(&entity.name)),
+            what: match var {
+                Var::Field(e, f) => {
+                    let entity = &self.program.entities[e];
+                    let field = &entity.fields[f].name;
+                    format!("{}.{field}", row.first().unwrap_or(&entity.name))
+                }
+                Var::Queue(t) => format!("messages in '{}'", self.program.topics[t].label),
+            },
             to,
             steps: trace.len() - 1,
             lines,

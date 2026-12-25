@@ -9,7 +9,7 @@ use super::names::{Names, capital, slug};
 use super::program::{
     FunctionId, Lit, LocalId, MutantId, Over, Program, Scene, SceneKind, Start, refusals,
 };
-use super::steps::{Id, Pause, Term, Terms, Tree, Var, Walked, real_value, value};
+use super::steps::{Id, Path, Pause, Term, Terms, Tree, Var, Walked, real_value, value};
 use super::{Changes, Text};
 
 /// A variable of the model and what it is in the file.
@@ -26,6 +26,8 @@ pub enum Is {
     Left(usize),
     /// Where each run of a flow waits.
     At(usize),
+    /// Which try of its message each run of a consumer is at.
+    Try(usize),
     /// A local that a flow keeps while it waits.
     Kept(usize, LocalId),
     /// How many times the process died.
@@ -43,6 +45,7 @@ pub struct Action {
     pub answer: Option<String>,
     /// The process died while it waited.
     pub crash: bool,
+    params: Vec<(&'static str, String)>,
     /// The place where it waited.
     pause: Option<usize>,
     /// Which branch of the choice there, when each is a step of its own.
@@ -133,6 +136,8 @@ struct Named {
     rows: HashMap<usize, String>,
     /// The variables of the locals that the flow keeps.
     kept: HashMap<LocalId, String>,
+    /// Which try of its message the consumer is at.
+    level: String,
 }
 
 /// No run is there, or the local has no value now.
@@ -154,6 +159,9 @@ struct Waiting {
     kept: HashMap<LocalId, String>,
     runs: i64,
     rows: Option<String>,
+    /// For a consumer, the variable with the try of each run, the tries that
+    /// there are, and the rows that its messages are about.
+    message: Option<(String, String, Option<String>)>,
 }
 
 impl Waiting {
@@ -188,10 +196,16 @@ impl Waiting {
         format!("(\\E {row}self \\in 1..{runs} : {at}{slot} {is})")
     }
 
-    fn params(&self, waits: bool) -> Vec<(&'static str, String)> {
-        let row = self.rows.iter().map(|rows| ("key", rows.clone()));
+    /// What tells one step from another of the same action.
+    fn params(&self, begins: bool) -> Vec<(&'static str, String)> {
+        let waits = self.waits();
+        let mut row: Vec<_> = self.rows.iter().map(|rows| ("key", rows.clone())).collect();
+        if let (Some((_, tries, rows)), true) = (&self.message, begins) {
+            row.extend(rows.iter().map(|rows| ("key", rows.clone())));
+            row.push(("level", tries.clone()));
+        }
         let run = waits.then(|| ("self", format!("1..{}", self.runs)));
-        row.chain(run).collect()
+        row.into_iter().chain(run).collect()
     }
 }
 
@@ -217,8 +231,9 @@ struct Writer<'t> {
     /// Names given so far: a `LET` inside another may name the same term again.
     lets: Cell<usize>,
     fields: Vec<Vec<String>>,
+    queues: Vec<String>,
     rows: Vec<String>,
-    mutants: Vec<String>,
+    mutants: Vec<Option<String>>,
     quiet: String,
     running: HashMap<FunctionId, String>,
     /// The data of the mutants that have them.
@@ -227,11 +242,11 @@ struct Writer<'t> {
 
 /// Which mutant is on in a configuration.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum On {
+enum On<'a> {
     Nothing,
-    Mutant(MutantId),
-    /// Its data, without its defect.
-    DataOf(MutantId),
+    Mutants(&'a [MutantId]),
+    /// Their data, without their defects.
+    DataOf(&'a [MutantId]),
     /// The design, when nothing goes wrong.
     Scenario,
 }
@@ -287,14 +302,22 @@ pub fn write(
             e.fields.iter().map(|f| names.take(name(&f.name))).collect()
         })
         .collect();
+    let queues: Vec<String> = (program.topics.iter())
+        .map(|t| names.take(format!("queue_{}", slug(&t.name))))
+        .collect();
+    // One that is several others has no switch of its own.
     let mutants: Vec<_> = program
         .mutants
         .iter()
-        .map(|m| names.take(capital(&slug(&m.label))))
+        .map(|m| (m.of.is_empty()).then(|| names.take(capital(&slug(&m.label)))))
         .collect();
     let flows: Vec<Waiting> = (program.flows.iter().zip(walked))
         .map(|(f, walked)| {
-            let name = names.take(capital(&slug(&f.label)));
+            let topic = f.consumer.as_ref().map(|c| &program.topics[c.topic]);
+            let name = names.take(match topic {
+                Some(topic) => format!("{}Consumer", capital(&slug(&topic.name))),
+                None => capital(&slug(&f.label)),
+            });
             let mut labels: Vec<String> = Vec::new();
             for p in &walked.pauses {
                 let label = format!("{}_{}", slug(&p.what), source.place(p.at).line);
@@ -325,6 +348,10 @@ pub fn write(
                     .collect(),
                 runs: f.at_once.map_or(AT_ONCE, |(n, _)| n),
                 rows: f.each.map(|e| rows[e].clone()),
+                message: topic.map(|t| {
+                    let tries = format!("0..{}", t.retries);
+                    (names.take(format!("{name}_try")), tries, t.each.map(|e| rows[e].clone()))
+                }),
                 name,
             }
         })
@@ -349,7 +376,7 @@ pub fn write(
         .collect();
     let data: BTreeMap<_, _> = (0..program.mutants.len())
         .filter(|m| terms.has(&Term::Data(*m)))
-        .map(|m| (m, names.take(format!("{}_data", mutants[m]))))
+        .filter_map(|m| Some((m, names.take(format!("{}_data", mutants[m].as_ref()?)))))
         .collect();
     let w = Writer {
         data,
@@ -359,6 +386,7 @@ pub fn write(
         sizes: RefCell::default(),
         lets: Cell::new(0),
         fields,
+        queues,
         rows,
         mutants,
     };
@@ -375,7 +403,7 @@ pub fn write(
             });
             variables.push(Variable {
                 name,
-                is: Is::Field((e, f)),
+                is: Is::Field(Var::Field(e, f)),
             });
         }
     }
@@ -389,6 +417,18 @@ pub fn write(
         }
     }
 
+    for (t, topic) in program.topics.iter().enumerate() {
+        let name = w.queues[t].clone();
+        let tries = format!("[level \\in 0..{} |-> 0]", topic.retries);
+        init.push(match topic.each {
+            Some(e) => format!("{name} = [row \\in {} |-> {tries}]", w.rows[e]),
+            None => format!("{name} = {tries}"),
+        });
+        variables.push(Variable {
+            name,
+            is: Is::Field(Var::Queue(t)),
+        });
+    }
     for (f, waiting) in flows.iter().enumerate().filter(|(_, w)| w.waits()) {
         let mut add = |name: &String, value: &str, is: Is| {
             init.push(format!("{name} = {}", waiting.each_run(value)));
@@ -396,6 +436,9 @@ pub fn write(
             variables.push(Variable { name, is });
         };
         add(&waiting.at, IDLE, Is::At(f));
+        if let Some((name, ..)) = &waiting.message {
+            add(name, "0", Is::Try(f));
+        }
         let kept: BTreeMap<_, _> = waiting.kept.iter().collect();
         for (local, name) in kept {
             add(name, NOBODY, Is::Kept(f, *local));
@@ -416,7 +459,7 @@ pub fn write(
          EXTENDS Integers, FiniteSets\n\n",
         source.label.replace(['\n', '\r'], " ")
     );
-    let mut constants: Vec<_> = w.mutants.iter().chain(w.data.values()).cloned().collect();
+    let mut constants: Vec<_> = w.mutants.iter().flatten().chain(w.data.values()).cloned().collect();
     constants.extend(terms.has(&Term::Faults).then(|| FAULTS.to_string()));
     if !constants.is_empty() {
         out.push_str(&format!("CONSTANTS {}\n\n", constants.join(", ")));
@@ -433,8 +476,19 @@ pub fn write(
     for line in &init {
         out.push_str(&format!("    /\\ {line}\n"));
     }
+    let queued = program.topics.iter().enumerate().map(|(t, topic)| {
+        let (queue, tries) = (&w.queues[t], format!("level \\in 0..{}", topic.retries));
+        match topic.each {
+            Some(e) => format!(
+                "(\\E row \\in {}, {tries} : {queue}[row][level] > 0)",
+                w.rows[e]
+            ),
+            None => format!("(\\E {tries} : {queue}[level] > 0)"),
+        }
+    });
     let busy: Vec<_> = (flows.iter().filter(|w| w.waits()))
         .map(|w| w.someone(&format!("# {IDLE}")))
+        .chain(queued)
         .collect();
     if !busy.is_empty() || w.uses_quiet() {
         let quiet = match busy.is_empty() {
@@ -468,6 +522,7 @@ pub fn write(
             at,
             answer,
             crash,
+            params: Vec::new(),
             pause: None,
             branch: None,
         };
@@ -511,7 +566,8 @@ pub fn write(
         }
         for (mut action, from, tree) in steps {
             action.pause = from;
-            let params = waiting.params(waiting.waits());
+            let params = waiting.params(from.is_none());
+            action.params = params.clone();
             let (mut head, name) = (action.name.clone(), &action.name);
             if !params.is_empty() {
                 let given: Vec<_> = params.iter().map(|(p, _)| *p).collect();
@@ -534,6 +590,10 @@ pub fn write(
             match from {
                 None => {
                     guards.extend(left[f].iter().map(|left| format!("{left} > 0")));
+                    if let Some(c) = &flow.consumer {
+                        let row = program.topics[c.topic].each.map_or("", |_| "[key]");
+                        guards.push(format!("{}{row}[level] > 0", w.queues[c.topic]));
+                    }
                     if waiting.waits() {
                         let other = slot.replace("self", "other");
                         guards.push(format!("{at}{slot} = {IDLE}"));
@@ -541,6 +601,19 @@ pub fn write(
                         guards.push(format!(
                             "\\A other \\in 1..(self - 1) : {at}{other} # {IDLE}"
                         ));
+                        if let Some((tries, ..)) = &waiting.message {
+                            // Messages of one try go one at a time, but for those that
+                            // wait for a provider.
+                            let asked = pauses.iter().zip(&waiting.places);
+                            let asked = asked.filter(|(p, _)| p.asks_provider);
+                            let mut free = vec![IDLE];
+                            free.extend(asked.map(|(_, place)| place.as_str()));
+                            guards.push(format!(
+                                "\\A other \\in 1..{} : {at}{other} \\in {{{}}} \\/ {tries}{other} # level",
+                                waiting.runs,
+                                free.join(", ")
+                            ));
+                        }
                     }
                 }
                 Some(i) => {
@@ -550,6 +623,9 @@ pub fn write(
                         guards.push(format!("{crashes} < {times}"));
                     }
                 }
+            }
+            if let (None, Some(when)) = (from, walked[f].when) {
+                guards.push(w.scope(None, when, &Named::default()));
             }
             for g in guards {
                 out.push_str(&format!("    /\\ {g}\n"));
@@ -605,7 +681,11 @@ pub fn write(
     }];
     let mut check_names = Names::default();
     for (m, mutant) in program.mutants.iter().enumerate() {
-        let name = check_names.take(short(&w.mutants[m]));
+        let name = check_names.take(short(&slug(&mutant.label)));
+        let on = match mutant.of.is_empty() {
+            true => vec![m],
+            false => mutant.of.clone(),
+        };
         for (i, rule) in mutant.breaks.iter().enumerate() {
             let name = name.clone();
             checks.push(ModelCheck {
@@ -616,11 +696,11 @@ pub fn write(
                 } else {
                     format!("{name}-{}", i + 1)
                 },
-                cfg: w.cfg(On::Mutant(m), std::slice::from_ref(&rules[*rule])),
+                cfg: w.cfg(On::Mutants(&on), std::slice::from_ref(&rules[*rule])),
                 scenario: None,
                 expects: None,
-                control: (w.data.contains_key(&m))
-                    .then(|| w.cfg(On::DataOf(m), std::slice::from_ref(&rules[*rule]))),
+                control: (on.iter().any(|m| w.data.contains_key(m)))
+                    .then(|| w.cfg(On::DataOf(&on), std::slice::from_ref(&rules[*rule]))),
             });
         }
     }
@@ -854,7 +934,7 @@ impl Writer<'_> {
             told.insert(step, is);
         };
         let invoked = |a: &Action| {
-            let params = flows[a.flow].params(flows[a.flow].waits());
+            let params = a.params.clone();
             let given: Vec<_> = params.iter().map(|(p, _)| *p).collect();
             let call = match given.is_empty() {
                 true => a.name.clone(),
@@ -870,6 +950,7 @@ impl Writer<'_> {
             .collect();
         for (a, action) in actions.iter().enumerate() {
             let when = match action.pause {
+                None if program.flows[action.flow].start == Start::Message => String::new(),
                 None if program.flows[action.flow].start != Start::Clock || waits.is_empty() => {
                     continue;
                 }
@@ -1054,10 +1135,13 @@ impl Writer<'_> {
             out.push_str(&format!("  {name} = {value}\n"));
         };
         for (m, name) in self.mutants.iter().enumerate() {
-            set(name, on == On::Mutant(m));
+            if let Some(name) = name {
+                set(name, matches!(on, On::Mutants(all) if all.contains(&m)));
+            }
         }
         for (m, name) in &self.data {
-            set(name, on == On::Mutant(*m) || on == On::DataOf(*m));
+            let on = matches!(on, On::Mutants(all) | On::DataOf(all) if all.contains(m));
+            set(name, on);
         }
         if faults {
             set(FAULTS, on != On::Scenario);
@@ -1079,7 +1163,7 @@ impl Writer<'_> {
                 for v in variables {
                     let new = match v.is {
                         Is::Field(var) => writes.iter().find(|(w, _)| *w == var).map(|(_, w)| {
-                            let w: Vec<_> = w.iter().map(|w| (w.row, w.value)).collect();
+                            let w: Vec<_> = w.iter().map(|w| (w.path.clone(), w.value)).collect();
                             self.written(&v.name, &w, named)
                         }),
                         Is::Left(f) => {
@@ -1092,6 +1176,13 @@ impl Writer<'_> {
                                 None => IDLE.into(),
                             })
                             .map(|to| self.own(v, now, &to)),
+                        Is::Try(f) if f != now.flow => None,
+                        // The try of the message, from when it is taken to its end.
+                        Is::Try(_) => match (stop, now.from) {
+                            (Some(_), None) => Some(self.own(v, now, "level")),
+                            (None, Some(_)) => Some(self.own(v, now, "0")),
+                            _ => None,
+                        },
                         Is::Kept(f, local) => (f == now.flow)
                             .then(|| {
                                 let next = stop
@@ -1235,14 +1326,20 @@ impl Writer<'_> {
         guards
     }
 
-    fn written(&self, var: &str, writes: &[(Option<Id>, Id)], named: &Named) -> String {
-        writes.iter().fold(var.to_string(), |now, (row, value)| {
+    fn written(&self, var: &str, writes: &[(Path, Id)], named: &Named) -> String {
+        writes.iter().fold(var.to_string(), |now, (path, value)| {
             let value = self.term(*value, named);
-            match row {
-                Some(row) => format!("[{now} EXCEPT ![{}] = {value}]", self.term(*row, named)),
-                None => value,
+            match path.is_empty() {
+                false => format!("[{now} EXCEPT !{} = {value}]", self.at(path, named)),
+                true => value,
             }
         })
+    }
+
+    fn at(&self, path: &Path, named: &Named) -> String {
+        path.iter()
+            .map(|i| format!("[{}]", self.term(*i, named)))
+            .collect()
     }
 
     /// What a flow does, with a name for each value that it uses more than once.
@@ -1254,6 +1351,10 @@ impl Writer<'_> {
             kept: (now.waiting.kept.iter())
                 .map(|(local, name)| (*local, format!("{name}{slot}")))
                 .collect(),
+            level: match (&now.waiting.message, now.from) {
+                (Some((tries, ..)), Some(_)) => format!("{tries}{slot}"),
+                _ => "level".into(),
+            },
             ..Named::default()
         };
         let (named, lets) = self.names(None, &roots, &outside);
@@ -1353,15 +1454,17 @@ impl Writer<'_> {
             Term::Faults => FAULTS.into(),
             Term::Running(f) => self.running[f].clone(),
             Term::Each(depth) => named.rows[depth].clone(),
-            Term::On(m) => self.mutants[*m].clone(),
+            Term::On(m) => self.mutants[*m].clone().expect("it has a switch"),
             Term::Data(m) => self.data[m].clone(),
-            Term::Read((e, f), writes, row) => {
-                let now = self.written(&self.fields[*e][*f], writes, named);
-                match row {
-                    Some(row) => format!("{now}[{}]", of(row)),
-                    None => now,
-                }
+            Term::Read(var, writes, path) => {
+                let var = match var {
+                    Var::Field(e, f) => &self.fields[*e][*f],
+                    Var::Queue(t) => &self.queues[*t],
+                };
+                let now = self.written(var, writes, named);
+                format!("{now}{}", self.at(path, named))
             }
+            Term::Try => named.level.clone(),
             Term::Not(a) => format!("(~{})", of(a)),
             Term::Minus(a) => format!("(0 - {})", of(a)),
             Term::If(c, a, b) => format!("(IF {} THEN {} ELSE {})", of(c), of(a), of(b)),
@@ -1441,7 +1544,7 @@ fn roots_of(t: &Tree, pauses: &[Pause], out: &mut Vec<Id>) {
         Tree::Off | Tree::Refused(_) => {}
         Tree::Leaf(writes, stop) => {
             for w in writes.iter().flat_map(|(_, w)| w) {
-                out.extend(w.row);
+                out.extend(&w.path);
                 out.push(w.value);
             }
             if let Some(stop) = stop {

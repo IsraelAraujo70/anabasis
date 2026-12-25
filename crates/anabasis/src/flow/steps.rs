@@ -8,12 +8,21 @@ use std::rc::Rc;
 
 use super::ast::{At, Op, Read, SetOp, refuse};
 use super::program::{
-    Code, EntityId, Flow, FunctionId, Lit, LocalId, MutantId, Over, Program, Step, Swappable,
+    Code, Consumer, EntityId, Flow, FunctionId, Lit, LocalId, MutantId, Over, Program, Step, Swappable, TopicId,
     Value, Version, Wait, WaitKind,
 };
 
-/// A field of an entity, which is a variable of the model.
-pub type Var = (EntityId, usize);
+/// A variable of the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Var {
+    /// A field of an entity.
+    Field(EntityId, usize),
+    /// How many messages of a topic wait, for each try.
+    Queue(TopicId),
+}
+
+/// Where in a variable: a row, or a row and a try of a topic.
+pub type Path = Vec<Id>;
 
 /// Paths that one flow may have. Each `if` that is not only a change of values
 /// doubles them, so a file could ask for more than any machine holds.
@@ -65,7 +74,7 @@ pub enum Term {
     /// its defect has this one on and not the other.
     Data(MutantId),
     /// A field after these writes, at a row when the entity has them.
-    Read(Var, Vec<(Option<Id>, Id)>, Option<Id>),
+    Read(Var, Vec<(Path, Id)>, Path),
     Not(Id),
     Minus(Id),
     If(Id, Id, Id),
@@ -76,13 +85,15 @@ pub enum Term {
     Kept(LocalId),
     Quiet,
     Running(FunctionId),
+    /// Which try of its message a consumer is at, from 0.
+    Try,
     /// Whether what may go wrong does. In a scenario nothing does.
     Faults,
 }
 
 #[derive(Debug, Clone)]
 pub struct Write {
-    pub row: Option<Id>,
+    pub path: Path,
     pub value: Id,
     /// Where the file says it.
     pub at: Vec<At>,
@@ -121,6 +132,8 @@ pub struct Stop {
 /// What a flow does.
 #[derive(Debug)]
 pub struct Walked {
+    /// When a consumer takes its message, if it does not take any.
+    pub when: Option<Id>,
     pub start: Tree,
     pub pauses: Vec<Pause>,
 }
@@ -156,9 +169,9 @@ struct Arrival<'a> {
 /// waits in two.
 type PauseKey = (Vec<usize>, usize);
 
-/// The calls that are open, from the flow in.
+/// The calls that are open, from the flow in, and the turn of each open loop.
 #[derive(Clone, Default)]
-struct Calls(Vec<(usize, FunctionId)>);
+struct Calls(Vec<(usize, Option<FunctionId>)>);
 
 struct Draft<'a> {
     from: Arrival<'a>,
@@ -252,6 +265,8 @@ type Decide<'a> = Rc<dyn Fn(Env, bool) -> Read<Raw<'a>> + 'a>;
 #[derive(Clone, Copy)]
 struct Walker<'a> {
     program: &'a Program,
+    /// The flow that is walked; none for a value outside of one.
+    flow: Option<&'a Flow>,
     terms: &'a RefCell<Terms>,
     paths: &'a Cell<usize>,
     joins: bool,
@@ -265,7 +280,7 @@ struct Walker<'a> {
 fn write(mut env: Env, var: Var, write: Write) -> Env {
     match env.writes.iter_mut().find(|(v, _)| *v == var) {
         Some((_, all)) => {
-            all.retain(|w| w.row != write.row);
+            all.retain(|w| w.path != write.path);
             all.push(write);
         }
         None => env.writes.push((var, vec![write])),
@@ -283,6 +298,7 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
     let paths = Cell::new(0);
     let walker = Walker {
         program,
+        flow: Some(flow),
         terms,
         paths: &paths,
         joins,
@@ -293,15 +309,12 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
     if let Some(row) = flow.row {
         env.locals.insert(row, walker.term(Term::Key));
     }
-    let end = move |env: Env| {
-        walker.path_ends(flow.at)?;
-        // In its first step a flow that changes nothing did not happen.
-        Ok(if env.writes.is_empty() && !env.waited {
-            Tree::Off
-        } else {
-            Tree::Leaf(env.writes, None)
-        })
-    };
+    if flow.consumer.is_some() {
+        env = walker.message(env, walker.term(Term::Try), Op::Minus);
+    }
+    let when = flow.consumer.as_ref().and_then(|c| c.when.as_ref());
+    let when = when.map(|w| walker.eval(w, &env, 0));
+    let end = move |env: Env| walker.end(env);
     let first = walker.steps(&flow.steps, env, Rc::new(end), Rc::new(move |e, _| end(e)))?;
     let mut drafts: Vec<Draft> = Vec::new();
     let start = walker.arrive(first, &mut drafts);
@@ -337,7 +350,7 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
         })
         .collect();
     walker.keep_what_is_read(&mut pauses);
-    Ok(Walked { start, pauses })
+    Ok(Walked { when, start, pauses })
 }
 
 /// A value outside a flow: a rule, or how a field starts.
@@ -353,6 +366,7 @@ pub fn real_value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> I
 fn outside(program: &Program, value: &Value, terms: &RefCell<Terms>, real: bool) -> Id {
     let walker = Walker {
         program,
+        flow: None,
         terms,
         paths: &Cell::new(0),
         joins: true,
@@ -363,6 +377,96 @@ fn outside(program: &Program, value: &Value, terms: &RefCell<Terms>, real: bool)
 }
 
 impl<'a> Walker<'a> {
+    fn consumer(self) -> Option<&'a Consumer> {
+        self.flow.and_then(|f| f.consumer.as_ref())
+    }
+
+    /// The flow is over.
+    fn end(self, env: Env) -> Read<Raw<'a>> {
+        self.path_ends(self.flow.map_or(At(0), |f| f.at))?;
+        // In its first step a flow that changes nothing did not happen. A
+        // consumer took its message at least.
+        Ok(if env.writes.is_empty() && !env.waited {
+            Tree::Off
+        } else {
+            Tree::Leaf(env.writes, None)
+        })
+    }
+
+    /// One message more, or less, at a try of the topic of this consumer.
+    fn message(self, env: Env, level: Id, op: Op) -> Env {
+        let consumer = self.consumer().expect("only a consumer has a message");
+        let row = self.flow.and_then(|f| f.row).map(|row| env.locals[&row]);
+        self.count(env, consumer.topic, row, level, op, None)
+    }
+
+    fn count(
+        self,
+        env: Env,
+        topic: TopicId,
+        row: Option<Id>,
+        level: Id,
+        op: Op,
+        at: Option<At>,
+    ) -> Env {
+        let path: Path = row.into_iter().chain([level]).collect();
+        let var = Var::Queue(topic);
+        let now = self.read(&env, var, path.clone());
+        let one = self.number(1);
+        let value = self.term(Term::Binary(op, now, one));
+        let at = at.into_iter().collect();
+        write(env, var, Write { path, value, at })
+    }
+
+    fn number(self, n: i64) -> Id {
+        self.term(Term::Lit(Lit::Number(n)))
+    }
+
+    /// An error. The message goes to its next try, and after the last one to the
+    /// DLQ. What was written stays.
+    fn throw(self, defer: bool, at: At, env: Env) -> Read<Raw<'a>> {
+        let Some(consumer) = self.consumer() else {
+            if env.writes.is_empty() {
+                return self.end(env);
+            }
+            return refuse(
+                at,
+                "in this path something already changed, and whether an error undoes it depends on \
+                 the service. Throw before the change, or `await commit()` after it if it stays",
+            );
+        };
+        let now = self.term(Term::Try);
+        if defer {
+            return self.end(self.message(env, now, Op::Plus));
+        }
+        let last = self.binary(Op::Equal, now, self.number(consumer.retries));
+        self.branch(
+            last,
+            env,
+            |e| self.dead_letter(consumer, e),
+            |e| {
+                let next = self.term(Term::Binary(Op::Plus, now, self.number(1)));
+                self.end(self.message(e, next, Op::Plus))
+            },
+        )
+    }
+
+    fn dead_letter(self, consumer: &'a Consumer, mut env: Env) -> Read<Raw<'a>> {
+        let Some(version) = &consumer.dead_letter else {
+            return self.end(env);
+        };
+        if let (Some(to), Some(row)) = (version.params.first(), self.flow.and_then(|f| f.row)) {
+            env.locals.insert(*to, env.locals[&row]);
+        }
+        match &version.code {
+            Code::Value(_) => self.end(env),
+            Code::Steps(steps) => {
+                let end = move |e: Env| self.end(e);
+                self.steps(steps, env, Rc::new(end), Rc::new(move |e, _| end(e)))
+            }
+        }
+    }
+
     /// Gives a number to each place where a path waits.
     fn arrive(self, raw: Raw<'a>, drafts: &mut Vec<Draft<'a>>) -> Tree {
         match raw {
@@ -372,7 +476,12 @@ impl<'a> Walker<'a> {
             Tree::Leaf(writes, Some(from)) => {
                 let locals = from.locals.clone();
                 let known =
-                    |id: &Id| matches!(self.terms.borrow().get(*id), Term::Lit(_) | Term::Key);
+                    |id: &Id|                    match self.terms.borrow().get(*id) {
+                        Term::Lit(_) => true,
+                        // The row of a message is only known when it is taken.
+                        Term::Key => self.consumer().is_none(),
+                        _ => false,
+                    };
                 let pause = match drafts.iter().position(|d| d.from.key == from.key) {
                     Some(i) => {
                         let draft = &mut drafts[i];
@@ -437,7 +546,7 @@ impl<'a> Walker<'a> {
         let arrival = Arrival {
             key: (calls, std::ptr::from_ref(wait) as usize),
             wait,
-            inside: env.calls.0.iter().map(|(_, f)| *f).collect(),
+            inside: env.calls.0.iter().filter_map(|(_, f)| *f).collect(),
             calls: env.calls,
             locals: env.locals,
             then,
@@ -487,7 +596,14 @@ impl<'a> Walker<'a> {
         let Some(crashes) = &self.program.crashes else {
             return Ok(None);
         };
-        let end = |env: Env| Ok(Tree::Leaf(env.writes, None));
+        // The message of a consumer is delivered again.
+        let end = move |env: Env| {
+            let env = match self.consumer() {
+                Some(_) => self.message(env, self.term(Term::Try), Op::Plus),
+                None => env,
+            };
+            Ok(Tree::Leaf(env.writes, None))
+        };
         let (env, wait) = (self.back(d), d.from.wait);
         if !wait.kind.asks_provider() {
             return end(env).map(Some);
@@ -544,9 +660,8 @@ impl<'a> Walker<'a> {
             Tree::Leaf(writes, stop) => {
                 for w in writes.iter().flat_map(|(_, w)| w) {
                     out.extend(self.kept_in(w.value, kept).iter());
-                    out.extend(
-                        w.row.iter().flat_map(|r| {
-                            self.kept_in(*r, kept).iter().copied().collect::<Vec<_>>()
+                    out.extend(w.path.iter().flat_map(|r| {
+                        self.kept_in(*r, kept).iter().copied().collect::<Vec<_>>()
                         }),
                     );
                 }
@@ -674,16 +789,16 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn read(self, env: &Env, var: Var, row: Option<Id>) -> Id {
+    fn read(self, env: &Env, var: Var, path: Path) -> Id {
         let writes = env.writes.iter().find(|(v, _)| *v == var);
         let writes = writes.map(|(_, w)| w.as_slice()).unwrap_or_default();
         if let [only] = writes
-            && only.row == row
+            && only.path == path
         {
             return only.value;
         }
-        let writes = writes.iter().map(|w| (w.row, w.value)).collect();
-        self.term(Term::Read(var, writes, row))
+        let writes = writes.iter().map(|w| (w.path.clone(), w.value)).collect();
+        self.term(Term::Read(var, writes, path))
     }
 
     fn steps(self, list: &'a [Step], env: Env, next: Next<'a>, ret: Give<'a>) -> Read<Raw<'a>> {
@@ -717,13 +832,21 @@ impl<'a> Walker<'a> {
                         // What was read before a wait is gone; `=` reads nothing.
                         let target = match step.sets() {
                             true => self.target(step, &e),
-                            false => target,
+                            false => target.clone(),
                         };
                         after(self.change(step, target, e, v))
                     }),
                 )
             }
             Step::Do(value) => self.give(value, env, Rc::new(move |e, _| after(e))),
+            Step::Send { topic, row, at } => {
+                after(self.send(*topic, row.as_ref(), *at, env))
+            }
+            Step::Each(row, entity, body) => {
+                let ids = self.program.entities[*entity].rows.as_ref().expect("a many");
+                self.turn(step, (*row, body), ids, env, after, ret)
+            }
+            Step::Throw { defer, at } => self.throw(*defer, *at, env),
             Step::Return(None) => ret(env, None),
             Step::Return(Some(value)) => self.give(value, env, ret),
             Step::Refused(at) => {
@@ -745,6 +868,37 @@ impl<'a> Walker<'a> {
                 )
             }
         }
+    }
+
+    fn send(self, topic: TopicId, row: Option<&Value>, at: At, env: Env) -> Env {
+        let row = row.map(|r| self.eval(r, &env, 0));
+        self.count(env, topic, row, self.number(0), Op::Plus, Some(at))
+    }
+
+    /// The turns of a loop that are left, one for each id.
+    fn turn(
+        self,
+        step: &'a Step,
+        (row, body): (LocalId, &'a [Step]),
+        ids: &'a [String],
+        mut env: Env,
+        after: Next<'a>,
+        ret: Give<'a>,
+    ) -> Read<Raw<'a>> {
+        let Some((id, rest)) = ids.split_first() else {
+            return after(env);
+        };
+        env.locals.insert(row, self.term(Term::Lit(Lit::Text(id.clone()))));
+        // A wait inside is another place in each turn.
+        let outside = env.calls.clone();
+        env.calls.0.push((std::ptr::from_ref(step) as usize, None));
+        env.calls.0.push((ids.len(), None));
+        let returns = ret.clone();
+        let next = move |mut e: Env| {
+            e.calls = outside.clone();
+            self.turn(step, (row, body), rest, e, after.clone(), ret.clone())
+        };
+        self.steps(body, env, Rc::new(next), returns)
     }
 
     /// A value that may wait, choose, or call a function with steps.
@@ -802,7 +956,7 @@ impl<'a> Walker<'a> {
         let function = &self.program.functions[f];
         let args: Vec<_> = args.iter().map(|a| self.eval(a, &env, 0)).collect();
         let outside = env.calls.clone();
-        env.calls.0.push((call, f));
+        env.calls.0.push((call, Some(f)));
         let back = move |mut e: Env, v| {
             e.calls = outside.clone();
             then(e, v)
@@ -845,21 +999,22 @@ impl<'a> Walker<'a> {
     }
 
     /// The row that a step changes, and the value there before it.
-    fn target(self, step: &Step, env: &Env) -> (Option<Id>, Option<Id>) {
+    fn target(self, step: &Step, env: &Env) -> (Path, Option<Id>) {
         match step {
-            Step::Local(id, _, _) => (None, env.locals.get(id).copied()),
+            Step::Local(id, _, _) => (Path::new(), env.locals.get(id).copied()),
             Step::Field {
                 entity, field, row, ..
             } => {
-                let row = row.as_ref().map(|r| self.eval(r, env, 0));
-                (row, Some(self.read(env, (*entity, *field), row)))
+                let path: Path = row.iter().map(|r| self.eval(r, env, 0)).collect();
+                let now = self.read(env, Var::Field(*entity, *field), path.clone());
+                (path, Some(now))
             }
-            _ => (None, None),
+            _ => (Path::new(), None),
         }
     }
 
-    fn change(self, step: &Step, target: (Option<Id>, Option<Id>), mut env: Env, by: Id) -> Env {
-        let (row, before) = target;
+    fn change(self, step: &Step, target: (Path, Option<Id>), mut env: Env, by: Id) -> Env {
+        let (path, before) = target;
         let new = |op: &SetOp| {
             let op = match op {
                 SetOp::To => return by,
@@ -882,7 +1037,7 @@ impl<'a> Walker<'a> {
                 ..
             } => {
                 let (value, at) = (new(op), vec![*at]);
-                write(env, (*entity, *field), Write { row, value, at })
+                write(env, Var::Field(*entity, *field), Write { path, value, at })
             }
             _ => unreachable!("only what changes something"),
         }
@@ -915,12 +1070,12 @@ impl<'a> Walker<'a> {
             }
         }
         for var in vars {
-            let mut rows: Vec<Option<Id>> = Vec::new();
+            let mut paths: Vec<Path> = Vec::new();
             let mut at: Vec<At> = Vec::new();
             for (_, writes) in a.writes.iter().chain(&b.writes).filter(|(v, _)| *v == var) {
                 for w in writes {
-                    if !rows.contains(&w.row) {
-                        rows.push(w.row);
+                    if !paths.contains(&w.path) {
+                        paths.push(w.path.clone());
                     }
                     at.extend(&w.at);
                 }
@@ -928,14 +1083,15 @@ impl<'a> Walker<'a> {
             at.sort();
             at.dedup();
             // Two rows that may be the same one: the order of the writes matters.
-            let named = |r: &Option<Id>| r.is_some_and(|r| self.lit_of(r).is_some());
-            if rows.len() > 1 && !rows.iter().all(named) {
+            let named = |p: &Path| p.iter().all(|i| self.lit_of(*i).is_some());
+            if paths.len() > 1 && !paths.iter().all(named) {
                 return None;
             }
-            for row in rows {
-                let value = pick(self.read(&a, var, row), self.read(&b, var, row));
+            for path in paths {
+                let there = |e: &Env| self.read(e, var, path.clone());
+                let value = pick(there(&a), there(&b));
                 let at = at.clone();
-                out = write(out, var, Write { row, value, at });
+                out = write(out, var, Write { path, value, at });
             }
         }
         for id in env.locals.keys() {
@@ -957,6 +1113,8 @@ impl<'a> Walker<'a> {
                 Some(v) => !v.is_choice(),
                 None => true,
             },
+            Step::Send { .. } => true,
+            Step::Each(_, _, body) => self.only_changes(body),
             _ => false,
         })
     }
@@ -965,6 +1123,15 @@ impl<'a> Walker<'a> {
         for s in steps {
             env = match s {
                 Step::If(cond, yes, no) => self.join(cond, yes, no, &env)?,
+                Step::Send { topic, row, at } => self.send(*topic, row.as_ref(), *at, env),
+                Step::Each(row, entity, body) => {
+                    for id in self.program.entities[*entity].rows.iter().flatten() {
+                        let id = self.term(Term::Lit(Lit::Text(id.clone())));
+                        env.locals.insert(*row, id);
+                        env = self.run(body, env)?;
+                    }
+                    env
+                }
                 _ => {
                     let value = self.eval(changed_to(s)?, &env, 0);
                     self.change(s, self.target(s, &env), env, value)
@@ -986,7 +1153,8 @@ impl<'a> Walker<'a> {
             }
             Value::Local(id) => env.locals[id],
             Value::Field(entity, field, row) => {
-                self.read(env, (*entity, *field), row.as_ref().map(|r| go(r)))
+                let path = row.iter().map(|r| go(r)).collect();
+                self.read(env, Var::Field(*entity, *field), path)
             }
             Value::Not(a) => {
                 let a = go(a);
@@ -1017,6 +1185,10 @@ impl<'a> Walker<'a> {
                 inner.locals.insert(*row, self.term(Term::Each(depth)));
                 let body = self.eval(body, &inner, depth + 1);
                 self.term(Term::Rows(*over, *entity, depth, body))
+            }
+            Value::LastTry => {
+                let retries = self.consumer().map_or(0, |c| c.retries);
+                self.binary(Op::Equal, self.term(Term::Try), self.number(retries))
             }
             Value::Quiet => self.term(Term::Quiet),
             Value::Running(f) => self.term(Term::Running(*f)),
@@ -1070,11 +1242,12 @@ impl Term {
             | Term::Kept(_)
             | Term::Quiet
             | Term::Faults
+            | Term::Try
             | Term::Running(_) => {}
-            Term::Read(_, writes, row) => {
-                out.extend(row);
-                for (row, value) in writes {
-                    out.extend(row);
+            Term::Read(_, writes, path) => {
+                out.extend(path);
+                for (path, value) in writes {
+                    out.extend(path);
                     out.push(*value);
                 }
             }

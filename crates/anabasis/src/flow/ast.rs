@@ -131,6 +131,17 @@ pub enum StmtKind {
         value: Expr,
     },
     Block(Vec<Stmt>),
+    /// `throw new Error('why')`, or `throw defer('why')`.
+    Throw {
+        defer: Option<Expr>,
+        why: Option<Expr>,
+    },
+    /// `for (const row of rows) { ... }`
+    Each {
+        name: String,
+        rows: Expr,
+        body: Vec<Stmt>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

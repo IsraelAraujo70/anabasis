@@ -136,7 +136,7 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
         .collect::<Read<Vec<_>>>()?;
     let changed = tla::mutants_in(&walked, &terms.borrow());
     for (m, mutant) in program.mutants.iter().enumerate() {
-        if !changed.contains(&m) {
+        if mutant.of.is_empty() && !changed.contains(&m) {
             return ast::refuse(
                 mutant.at,
                 "this mutant changes nothing that a flow does, only the data or the rules at \
@@ -331,19 +331,19 @@ impl FlowFile {
         cfg.push_str("INVARIANTS\n");
         let mut any = false;
         for (i, v) in model.variables.iter().enumerate() {
-            let Some((rows, true)) = self.number(v.is) else {
-                continue;
+            let within = |x: &str| format!("({x} <= {limit} /\\ {x} >= 0 - {limit})");
+            let name = &v.name;
+            let row = format!("\\A row \\in DOMAIN {name} : ");
+            let rule = match self.number(v.is) {
+                None => continue,
+                Some(0) => within(name),
+                Some(1) => format!("{row}{}", within(&format!("{name}[row]"))),
+                Some(_) => format!(
+                    "{row}\\A level \\in DOMAIN {name}[row] : {}",
+                    within(&format!("{name}[row][level]"))
+                ),
             };
             any = true;
-            let within = |x: &str| format!("({x} <= {limit} /\\ {x} >= 0 - {limit})");
-            let rule = match rows {
-                true => format!(
-                    "\\A row \\in DOMAIN {0} : {1}",
-                    v.name,
-                    within(&format!("{}[row]", v.name))
-                ),
-                false => within(&v.name),
-            };
             let _ = writeln!(tla, "grows_{i} == {rule}");
             let _ = writeln!(cfg, "  grows_{i}");
         }
@@ -351,14 +351,19 @@ impl FlowFile {
         any.then_some((tla, cfg))
     }
 
-    /// Whether the variable has rows, and whether it is a number that may grow.
-    fn number(&self, is: tla::Is) -> Option<(bool, bool)> {
-        let tla::Is::Field((e, f)) = is else {
-            return None;
-        };
-        let entity = &self.program.entities[e];
-        let number = entity.fields[f].ty == program::Type::Number;
-        Some((entity.rows.is_some(), number))
+    /// For a variable with numbers that may grow, how many keys each has.
+    fn number(&self, is: tla::Is) -> Option<usize> {
+        match is {
+            tla::Is::Field(Var::Field(e, f)) => {
+                let entity = &self.program.entities[e];
+                let number = entity.fields[f].ty == program::Type::Number;
+                number.then_some(usize::from(entity.rows.is_some()))
+            }
+            tla::Is::Field(Var::Queue(t)) => {
+                Some(1 + usize::from(self.program.topics[t].each.is_some()))
+            }
+            _ => None,
+        }
     }
 
     pub fn tla_path(&self, check: usize) -> PathBuf {
