@@ -1971,6 +1971,18 @@ tags, folder and limits to all of them. `cfg`, `expect` and `deadlock` are refus
 for a flow file, and `defaults.deadlock` does not reach it: a flow that ends is not
 a deadlock. A file that cannot be read is one `invalid` check, and the others run.
 
+**A mutant that proves nothing.** How the fields start, and the constants that a
+mutant swaps beside a function, are its data, not its defect. When a mutant has data,
+the design is also checked with them and without the defect: if it breaks the same
+sentence, the check fails and says so, because the mutant catches what is already
+there. A mutant that changes only data or rules, or swaps something that nothing uses,
+is refused (exit `3`).
+
+**Warnings** change no verdict. They name what nothing uses, and each `return
+refused()` that never happens in any order of events: without that guard the design
+would be the same, so the data are too loose to need it. The second takes up to one
+more search of the design, and is left out above 2,000,000 states.
+
 **Limits.** Without others, 10,000,000 states, 300 seconds and 4096 MB for each check.
 A search that did not end is exit `2`, and its message names the field that grows
 and its lines, when a second small search finds a number that takes 20 steps or
@@ -1980,7 +1992,7 @@ more to get where it is.
 `breaks`, `story` for an unexpected violation (`never`, `line` and `steps`, each
 with `flow`, `row`, `line`, `text` and `changes`: `what`, `from`, `to`, `lines`),
 `growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
-sentences that no mutant breaks. The Markdown tells the same with the lines of the
+sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.
 
 **Generated model.** `anabasis/flows/pay.ts` leaves its TLA+, configurations and

@@ -31,6 +31,7 @@ An `explore` in which part of the walks had no answer is not green any more.
 **Added**
 
 - **Flow files (experimental): `anabasis check flows/wallet.ts`.** One TypeScript file says what each request does (`flow`), what must never happen (`never`) and the defects that the rules have to catch (`mutant`), in the place of a `.tla`, its `.cfg` files and the entries of a manifest. The binary reads it, without Node, and a violation is told with the lines of the file. What is outside the subset is an error with its line. `checks.yaml` takes both kinds. The first part has flows of one request; queues, providers and time come next, and `explore` and `run` do not read these files yet. Section 6.4.1 of the contract.
+- **A flow file does not stay green when a guard is taken out.** A mutant that also changes data counts only if the design holds with those data and without the defect. A mutant that changes nothing a flow does is refused. The report warns about a `return refused()` that never happens in any order of events, and about functions and constants that nothing uses.
 - **`check --max-memory-mb <MB>`** stops a check that takes more memory than that, with exit `2`. Off by default for a `.tla`, 4096 for a flow file. MCP `anabasis_check` takes `max_memory_mb`.
 
 Library: `tla_check::Check` has `model`, `Limits` and `CheckOptions` have a memory limit, `BudgetKind` has `MaxMemory`, and `Entry.expect` is an `Option`.

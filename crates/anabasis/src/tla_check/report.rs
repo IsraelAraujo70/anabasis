@@ -98,6 +98,19 @@ pub struct FlowView {
     /// The `never` that no mutant breaks: nothing shows that they can catch something.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub untested: Vec<Sentence>,
+    /// What is probably a mistake. It changes no verdict.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Sentence>,
+}
+
+/// What else was asked about a check of a flow file.
+#[derive(Default)]
+pub struct Extra {
+    pub growth: Option<Growth>,
+    /// The mutant's data without its defect.
+    pub control: Option<RunResult>,
+    /// The guards of the design that never refuse.
+    pub idle_guards: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,27 +224,51 @@ pub fn judge(expect: &Expect, actual: &Actual, states: u64) -> (ItemStatus, Stri
 fn flow_view(
     check: &Check,
     result: &RunResult,
-    growth: Option<Growth>,
-    status: ItemStatus,
+    extra: Extra,
+    status: &mut ItemStatus,
 ) -> Option<(FlowView, String)> {
     let Model::Flow(file, c) = &check.model else {
         return None;
     };
     let about = file.about(*c);
     let sentence = |(text, line)| Sentence { text, line };
-    let story = match &result.actual {
-        Actual::Violates { name, .. } if status != ItemStatus::Ok => {
-            file.story(&result.trace, name)
-        }
+    let growth = extra.growth;
+    // A mutant proves something only if its data alone break nothing.
+    let alone = match &extra.control {
+        Some(control) if *status == ItemStatus::Ok => match &control.actual {
+            Actual::Pass => None,
+            Actual::Violates { .. } => {
+                *status = ItemStatus::Unexpected;
+                extra.control.as_ref()
+            }
+            _ => {
+                *status = ItemStatus::Budget;
+                extra.control.as_ref()
+            }
+        },
+        _ => None,
+    };
+    let told = alone.unwrap_or(result);
+    let story = match &told.actual {
+        Actual::Violates { name, .. } if *status != ItemStatus::Ok => file.story(&told.trace, name),
         _ => None,
     };
     let message = match (&result.actual, &about.breaks) {
+        (Actual::Violates { .. }, Some(b)) if alone.is_some() => match story {
+            Some(_) => format!(
+                "this mutant proves nothing: with its data and without its defect, the design \
+                 breaks '{b}' too"
+            ),
+            None => {
+                format!("breaks '{b}', but the search of its data without its defect did not end")
+            }
+        },
         (Actual::Pass, None) => match about.rules {
             1 => "the `never` does not happen".to_string(),
             n => format!("none of the {n} `never` happens"),
         },
         (Actual::Pass, Some(b)) => format!("this mutant no longer breaks '{b}'"),
-        (Actual::Violates { .. }, Some(b)) if status == ItemStatus::Ok => {
+        (Actual::Violates { .. }, Some(b)) if *status == ItemStatus::Ok => {
             format!("breaks '{b}', as it must")
         }
         (Actual::Violates { name, .. }, _) => match &story {
@@ -251,7 +288,12 @@ fn flow_view(
         ),
         (Actual::Error(e) | Actual::Invalid(e), _) => format!("the checker failed: {e}"),
     };
+    let warnings = match about.mutant {
+        None => file.warnings(&extra.idle_guards),
+        Some(_) => Vec::new(),
+    };
     let view = FlowView {
+        warnings: warnings.into_iter().map(sentence).collect(),
         untested: match about.mutant {
             None => file.untested_rules().into_iter().map(sentence).collect(),
             Some(_) => Vec::new(),
@@ -268,14 +310,14 @@ fn flow_view(
 pub fn item_of(
     check: &Check,
     result: RunResult,
-    growth: Option<Growth>,
+    extra: Extra,
     workers: usize,
     elapsed: Duration,
     full_trace: bool,
 ) -> CheckItem {
-    let (status, mut message) = judge(&check.expect, &result.actual, result.distinct);
+    let (mut status, mut message) = judge(&check.expect, &result.actual, result.distinct);
     let mut flow = None;
-    if let Some((view, said)) = flow_view(check, &result, growth, status) {
+    if let Some((view, said)) = flow_view(check, &result, extra, &mut status) {
         (flow, message) = (Some(view), said);
     }
     let keep_trace = !result.trace.is_empty() && (full_trace || status == ItemStatus::Unexpected);
@@ -518,6 +560,16 @@ impl CheckOutput {
                     format_duration_ms(item.duration_ms)
                 );
             }
+            md.push('\n');
+        }
+        let warnings: Vec<String> = (self.checks.iter())
+            .filter_map(|c| c.flow.as_ref())
+            .flat_map(|f| f.warnings.iter().map(|s| (&f.file, s)))
+            .map(|(file, s)| format!("- {}:{} {}\n", md_cell(file), s.line, md_cell(&s.text)))
+            .collect();
+        if !warnings.is_empty() {
+            md.push_str("## Warnings\n\n");
+            md.push_str(&warnings.concat());
             md.push('\n');
         }
         let untested: Vec<String> = (self.checks.iter())
