@@ -278,12 +278,12 @@ impl FlowFile {
             let [before, after] = pair else { continue };
             let name = after.action.as_deref()?;
             let model = &self.model;
-            let told = (model.scenarios.as_ref()).and_then(|s| s.told.get(name).copied());
+            let told = (model.scenarios.as_ref()).and_then(|s| s.told.get(name));
             let f = match told {
                 Some(Told::Silent) => continue,
-                Some(Told::Action(f)) => f,
-                Some(Told::Nothing(flow)) => {
-                    let of = |a: &super::tla::Action| a.flow == flow;
+                Some(Told::Action(f)) => *f,
+                Some(Told::Nothing(flow, _)) => {
+                    let of = |a: &super::tla::Action| a.flow == *flow;
                     model.actions.iter().position(of)?
                 }
                 None => model.actions.iter().position(|a| a.name == name)?,
@@ -291,6 +291,9 @@ impl FlowFile {
             let action = &model.actions[f];
             let flow = &self.program.flows[action.flow];
             let (mut row, mut run) = (None, None);
+            if let Some(Told::Nothing(_, id)) = told {
+                row = id.clone();
+            }
             let mut changes = Vec::new();
             for v in &self.model.variables {
                 let of = |s: &TraceStep| {
@@ -342,7 +345,7 @@ impl FlowFile {
                 run,
                 answer: action.answer.clone(),
                 died: action.crash,
-                nothing: matches!(told, Some(Told::Nothing(_))),
+                nothing: matches!(told, Some(Told::Nothing(..))),
                 flow: flow.label.clone(),
                 row,
                 line: place.line,

@@ -95,6 +95,12 @@ const TAKEN: &[&str] = &[
     "TYPE_CONSTRAINT",
     // The name of the first check.
     "design",
+    // What the module of the scenarios declares.
+    "Nobody",
+    "now",
+    "left",
+    "who",
+    "got",
 ];
 
 /// The text as part of a name: accents go, and what is not a letter or a digit is `_`.

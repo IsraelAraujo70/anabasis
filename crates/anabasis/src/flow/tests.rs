@@ -1047,3 +1047,15 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
         "goes in `providers/<name>.ts`",
     );
 }
+
+/// A scenario reads the design as it is, so it gives no data to a mutant.
+#[test]
+fn a_scenario_does_not_look_at_the_mutants() {
+    let model = top("mutant('m', 'below zero', swap(more, () => -1))
+const run = flow('f', async () => { await POST('/a'); w.n = more(1) })
+scenario('s', async () => { await run(); expect(more(1)).toBe(2) })")
+    .unwrap();
+    assert!(model.checks[1].control.is_none());
+    assert!(!model.tla.contains("_data"), "{}", model.tla);
+    assert!(!model.scenarios.unwrap().tla.contains("IF M "));
+}

@@ -25,6 +25,18 @@ enum Data {
     Other,
 }
 
+const REPLY_INSIDE: &str = "a `reply(...)` is an answer of a route, and does not go inside another";
+
+impl Data {
+    fn has_reply(&self) -> bool {
+        match self {
+            Data::Reply => true,
+            Data::Object(all) => all.values().any(Data::has_reply),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Reader {
     names: HashMap<String, Data>,
@@ -62,9 +74,16 @@ impl Reader {
         match s {
             ts::Statement::EmptyStatement(_) => Ok(()),
             ts::Statement::ImportDeclaration(i) => {
+                let empty = i.specifiers.as_ref().is_none_or(|s| s.is_empty());
+                if empty || i.import_kind.is_type() {
+                    let says =
+                        "import the words: `import { on, reply, standsFor } from 'anabasis'`";
+                    return refuse(at(i.span), says);
+                }
                 for s in i.specifiers.iter().flatten() {
                     let known = matches!(s, ts::ImportDeclarationSpecifier::ImportSpecifier(s)
                         if ["standsFor", "on", "reply"].contains(&s.local.name.as_str())
+                            && !s.import_kind.is_type()
                             && s.imported.name() == s.local.name.as_str());
                     if !known {
                         let says = "the words of a provider are `standsFor`, `on` and `reply`";
@@ -80,6 +99,9 @@ impl Reader {
                 if v.kind == ts::VariableDeclarationKind::Const =>
             {
                 for d in &v.declarations {
+                    if let Some(t) = &d.type_annotation {
+                        return refuse(at(t.span), "leave the type out: it comes from the value");
+                    }
                     let (ts::BindingPattern::BindingIdentifier(name), Some(value)) =
                         (&d.id, &d.init)
                     else {
@@ -182,7 +204,7 @@ impl Reader {
             ts::Expression::ArrayExpression(a) => {
                 for item in &a.elements {
                     match item.as_expression() {
-                        Some(item) => self.data(item)?,
+                        Some(item) => self.inside(item)?,
                         None => return refuse(at(item.span()), DATA),
                     };
                 }
@@ -199,7 +221,9 @@ impl Reader {
                     if !good {
                         return refuse(at(status.span()), "this is a status, from 200 to 599");
                     }
-                    args.get(1).map(|body| self.data(body)).transpose()?;
+                    if let Some(body) = args.get(1) {
+                        self.inside(body)?;
+                    }
                     Ok(Data::Reply)
                 }
                 _ => refuse(here, DATA),
@@ -207,8 +231,17 @@ impl Reader {
         }
     }
 
+    /// A value inside another, which no `reply(...)` is.
+    fn inside(&self, e: &ts::Expression) -> Read<Data> {
+        let data = self.data(e)?;
+        match data.has_reply() {
+            true => refuse(at(e.span()), REPLY_INSIDE),
+            false => Ok(data),
+        }
+    }
+
     fn object(&self, o: &ts::ObjectExpression) -> Read<Data> {
-        let mut all = HashMap::new();
+        let (mut all, mut own) = (HashMap::new(), BTreeSet::new());
         for p in &o.properties {
             match p {
                 ts::ObjectPropertyKind::ObjectProperty(p) => {
@@ -219,6 +252,9 @@ impl Reader {
                         }
                         other => return refuse(at(other.span()), "write `name: value`"),
                     };
+                    if !own.insert(name.clone()) {
+                        return refuse(at(p.span), format!("'{name}' is here twice"));
+                    }
                     all.insert(name, self.data(&p.value)?);
                 }
                 ts::ObjectPropertyKind::SpreadProperty(s) => match self.data(&s.argument)? {
@@ -241,5 +277,5 @@ fn called<'a, 'b>(e: &'b ts::Expression<'a>) -> Option<(&'b str, Vec<&'b ts::Exp
         return None;
     };
     let args: Option<Vec<_>> = c.arguments.iter().map(|a| a.as_expression()).collect();
-    (!c.optional).then_some((name.name.as_str(), args?))
+    (!c.optional && c.type_arguments.is_none()).then_some((name.name.as_str(), args?))
 }

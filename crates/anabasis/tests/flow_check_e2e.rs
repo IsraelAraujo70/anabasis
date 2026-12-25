@@ -729,9 +729,148 @@ on('GET /health', reply(200, { ok: true }))
             "",
             "a provider has `const`",
         ),
+        (
+            Some(without("import {", "import type {")),
+            "",
+            "import the words",
+        ),
+        (
+            Some(without("const headers", "const headers: Any")),
+            "",
+            "leave the type out",
+        ),
+        (
+            Some(without("standsFor('", "standsFor<string>('")),
+            "",
+            "a provider has `const`",
+        ),
+        (
+            Some(without("unknown:", "paid:")),
+            "",
+            "'paid' is here twice",
+        ),
+        (
+            Some(without("items: [1,", "items: [{ a: reply(200) },")),
+            "",
+            "does not go inside",
+        ),
+        (
+            Some(without("{ ok: true }", "{ ok: reply(200) }")),
+            "",
+            "does not go inside",
+        ),
     ] {
         let (code, told) = run(bank.as_deref(), more);
         assert_eq!(code, 3, "{says}\n{told}");
         assert!(told.contains(says), "wanted: {says}\n{told}");
     }
+}
+
+/// An answer may depend on the state, or on a mutant that swaps the provider. The
+/// scenario gets the one that it asks for, or does not go on.
+#[test]
+fn a_provider_answers_what_the_scenario_says_and_nothing_else() {
+    let shop = |does: &str| {
+        SHOP.replace(
+            "const answer = oneOf('paid', 'unknown')\n  if (answer === 'paid') money.charges += 1\n  return answer",
+            does,
+        )
+    };
+    let ask = |does: &str, word: &str, status: &str| {
+        let body = format!(
+            "await pay()\nawait charge.answers('{word}')\nexpect(order.status).toBe('{status}')"
+        );
+        scenario(&shop(does), &body)
+    };
+    for does in [
+        "if (money.charges === 0) return 'paid'\n  return 'unknown'",
+        "return money.charges === 0 ? 'paid' : 'unknown'",
+    ] {
+        assert_eq!(ask(does, "paid", "PAID").0, 0, "{does}");
+        let (code, report) = ask(does, "unknown", "REVIEW");
+        assert_eq!(code, 1, "{does}");
+        let stops = &report["checks"][1]["flow"]["stops_at"];
+        assert!(
+            stops["text"]
+                .as_str()
+                .unwrap()
+                .contains("charge.answers('unknown')"),
+            "{report}"
+        );
+    }
+    let either = "if (money.charges > 5) return 'unknown'\n  return oneOf('paid', 'unknown')";
+    assert_eq!(ask(either, "paid", "PAID").0, 0);
+    assert_eq!(ask(either, "unknown", "REVIEW").0, 0);
+
+    let swapped = SHOP.replace(", until }", ", until, mutant, swap }")
+        + "mutant('m', 'charged twice', swap(charge, () => { money.charges += 2; return 'unknown' }))\n";
+    let (code, report) = scenario(
+        &swapped,
+        "await pay()\nawait charge.answers('paid')\nexpect(order.status).toBe('PAID')",
+    );
+    assert_eq!(code, 0, "{report}");
+}
+
+/// Without time to look for the line, no line is blamed.
+#[test]
+fn a_search_that_stops_early_blames_no_line() {
+    let text =
+        "import { commit, flow, many, never, one, POST, scenario, together, until } from 'anabasis'
+const rows = many('Row', 9, { n: 0 })
+const flag = one('Flag', { done: false })
+const work = flow('work', rows, { atOnce: 1 }, async (row) => {
+  await POST('/work', { row })
+  if (row.n >= 2) return
+  row.n += 1
+  await commit()
+  row.n += 1
+  await commit()
+})
+never('bad', () => flag.done)
+scenario('s', async () => {
+  await together(work('row1'), work('row2'), work('row3'), work('row4'), work('row5'), work('row6'))
+  await until(() => flag.done)
+})
+";
+    let dir = project(&[("work.ts", text)]);
+    // The whole path fits, and with the ones that look for the line it does not.
+    for limit in ["1", "2", "60"] {
+        let out = check(
+            dir.path(),
+            &["work.ts", "--timeout-s", limit, "--workers", "1"],
+        );
+        let report = json(&out);
+        let stops = &report["checks"][1]["flow"]["stops_at"];
+        assert!(stops.is_null() || stops["line"] == 15, "{limit}: {report}");
+    }
+}
+
+/// A refused call changes no row, and the story still says which it was about.
+#[test]
+fn a_refused_call_is_told_with_its_row() {
+    let text = "import { expect, flow, many, never, POST, refused, scenario } from 'anabasis'
+const txs = many('Tx', ['t1', 't2'], { status: ['NONE', 'PAID'] })
+const pay = flow('pay', txs, async (tx) => {
+  await POST('/pay', { tx })
+  if (tx.status !== 'NONE') return refused()
+  tx.status = 'PAID'
+})
+never('bad', () => txs.length > 2 && txs.some((t) => t.status === 'PAID'))
+scenario('nobody pays twice in a scenario with a name so long that no manifest would take it, however hard its author insists on it', async () => {
+  await pay('t1')
+  await pay('t1')
+  expect(txs.filter((t) => t.status === 'PAID').length).toBe(2)
+})
+const nobody = flow('nobody', async () => { await POST('/x') })
+scenario('nobody', async () => { await nobody(); expect(txs.some((t) => t.status === 'PAID')).toBe(false) })
+";
+    let dir = project(&[("pay.ts", text)]);
+    let out = check(dir.path(), &["pay.ts"]);
+    assert_eq!(code(&out), 1);
+    let told = stderr(&out);
+    let line = "  2. pay.ts:4  'pay' t1  await POST('/pay', { tx })  (nothing changes)";
+    assert!(told.contains(line), "{told}");
+    assert_eq!(json(&out)["checks"][2]["status"], "ok");
+    let again = check(dir.path(), &["--manifest", ".dist/pay/checks.yaml"]);
+    assert_eq!(code(&again), 1, "{}", stderr(&again));
 }

@@ -107,8 +107,8 @@ pub enum Tree<P = Stop> {
     /// A `maybe`: the first when it does not happen, and either when things may
     /// go wrong, which the term says.
     May(Id, Box<Tree<P>>, Box<Tree<P>>),
-    /// What follows this answer of a provider.
-    Answered(String, Box<Tree<P>>),
+    /// What follows this answer of a provider, which may depend on the state.
+    Answered(Id, Box<Tree<P>>),
 }
 
 /// Where a path stops: a wait of the flow, and the locals by then.
@@ -192,7 +192,7 @@ impl Tree {
     }
 
     /// The answers of a provider that lead somewhere in it.
-    pub fn answers(&self, out: &mut BTreeSet<String>) {
+    pub fn answers(&self, out: &mut BTreeSet<Id>) {
         match self {
             Tree::Off | Tree::Refused(_) | Tree::Leaf(..) => {}
             Tree::If(_, yes, no) | Tree::May(_, no, yes) => {
@@ -201,7 +201,7 @@ impl Tree {
             }
             Tree::Or(all) => all.iter().for_each(|(_, t)| t.answers(out)),
             Tree::Answered(answer, _) => {
-                out.insert(answer.clone());
+                out.insert(*answer);
             }
         }
     }
@@ -258,6 +258,8 @@ struct Walker<'a> {
     /// Whether it reads how things start, or a rule: what a mutant changes there
     /// is its data, and never a defect of a flow.
     outside: bool,
+    /// Whether it reads the design as it is, without what the mutants change.
+    real: bool,
 }
 
 fn write(mut env: Env, var: Var, write: Write) -> Env {
@@ -285,6 +287,7 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
         paths: &paths,
         joins,
         outside: false,
+        real: false,
     };
     let mut env = Env::default();
     if let Some(row) = flow.row {
@@ -339,12 +342,22 @@ fn walk_with(program: &Program, flow: &Flow, terms: &RefCell<Terms>, joins: bool
 
 /// A value outside a flow: a rule, or how a field starts.
 pub fn value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
+    outside(program, value, terms, false)
+}
+
+/// A value of a scenario, where no mutant is on.
+pub fn real_value(program: &Program, value: &Value, terms: &RefCell<Terms>) -> Id {
+    outside(program, value, terms, true)
+}
+
+fn outside(program: &Program, value: &Value, terms: &RefCell<Terms>, real: bool) -> Id {
     let walker = Walker {
         program,
         terms,
         paths: &Cell::new(0),
         joins: true,
         outside: true,
+        real,
     };
     walker.eval(value, &Env::default(), 0)
 }
@@ -445,13 +458,13 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Remembers what the provider answered, when it is one known word.
+    /// Remembers what the provider answered.
     fn answered(self, then: Give<'a>) -> Give<'a> {
         Rc::new(move |env, answer| {
             let after = then(env, answer)?;
-            Ok(match answer.and_then(|a| self.lit_of(a)) {
-                Some(Lit::Text(word)) => Tree::Answered(word, Box::new(after)),
-                _ => after,
+            Ok(match answer {
+                Some(answer) => Tree::Answered(answer, Box::new(after)),
+                None => after,
             })
         })
     }
@@ -965,6 +978,7 @@ impl<'a> Walker<'a> {
         let go = |v: &Value| self.eval(v, env, depth);
         match value {
             Value::Lit(l) => self.term(Term::Lit(l.clone())),
+            Value::Defect(_) if self.real => self.bool(false),
             Value::Defect(m) => self.on(*m, false),
             Value::Const(c) => {
                 let constant = &self.program.constants[*c];
@@ -1091,6 +1105,9 @@ impl<'a> Walker<'a> {
         real: Id,
         eval: impl Fn(&T) -> Id,
     ) -> Id {
+        if self.real {
+            return real;
+        }
         swaps.iter().rev().fold(real, |real, (mutant, other)| {
             self.term(Term::If(self.on(*mutant, constant), eval(other), real))
         })

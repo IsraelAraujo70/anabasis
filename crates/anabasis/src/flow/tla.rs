@@ -9,7 +9,7 @@ use super::names::{Names, capital, slug};
 use super::program::{
     FunctionId, Lit, LocalId, MutantId, Over, Program, Scene, SceneKind, Start, refusals,
 };
-use super::steps::{Id, Pause, Term, Terms, Tree, Var, Walked, value};
+use super::steps::{Id, Pause, Term, Terms, Tree, Var, Walked, real_value, value};
 use super::{Changes, Text};
 
 /// A variable of the model and what it is in the file.
@@ -45,6 +45,8 @@ pub struct Action {
     pub crash: bool,
     /// The place where it waited.
     pause: Option<usize>,
+    /// Which branch of the choice there, when each is a step of its own.
+    branch: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -102,12 +104,12 @@ pub struct Scenarios {
 }
 
 /// A step of a scenario.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
     /// This action of the model.
     Action(usize),
     /// A call of this flow that is refused, or changes nothing.
-    Nothing(usize),
+    Nothing(usize, Option<String>),
     /// The scenario goes on, and nothing happens in the system.
     Silent,
 }
@@ -201,6 +203,8 @@ struct Now<'a> {
     /// Where the run was waiting; `None` when it begins.
     from: Option<usize>,
     crash: bool,
+    /// The only answer that the provider may give.
+    only: Option<&'a str>,
 }
 
 /// A term used twice gets a name (`LET`) from this size up. Under it, the text
@@ -253,12 +257,12 @@ pub fn write(
         .map(|s| {
             let asked = |kind: &SceneKind| match kind {
                 SceneKind::Until(is) => Asked {
-                    is: Some(value(program, is, terms)),
+                    is: Some(real_value(program, is, terms)),
                     found: None,
                 },
                 SceneKind::Expect { value: found, is } => Asked {
-                    is: Some(value(program, is, terms)),
-                    found: Some(value(program, found, terms)),
+                    is: Some(real_value(program, is, terms)),
+                    found: Some(real_value(program, found, terms)),
                 },
                 _ => Asked::default(),
             };
@@ -465,6 +469,7 @@ pub fn write(
             answer,
             crash,
             pause: None,
+            branch: None,
         };
         steps.push((
             action(waiting.name.clone(), flow.at, None, false),
@@ -476,16 +481,22 @@ pub fn write(
             let answer = |tree: &Tree| {
                 let mut all = BTreeSet::new();
                 tree.answers(&mut all);
-                all.pop_first().filter(|_| all.is_empty())
+                let one = all.pop_first().filter(|_| all.is_empty())?;
+                match terms.get(one) {
+                    Term::Lit(Lit::Text(word)) => Some(word.clone()),
+                    _ => None,
+                }
             };
             // The same answer again is the one above the choice.
             let whole = answer(&p.tree);
             match p.tree.words().filter(|_| p.asks_provider) {
                 Some(all) => {
-                    for (word, tree) in all {
+                    for (b, (word, tree)) in all.into_iter().enumerate() {
                         let name = names.take(format!("{name}_{}", slug(word)));
                         let answer = whole.clone().or_else(|| answer(tree));
-                        steps.push((action(name, p.at, answer, false), Some(i), tree));
+                        let mut action = action(name, p.at, answer, false);
+                        action.branch = Some(b);
+                        steps.push((action, Some(i), tree));
                     }
                 }
                 None => {
@@ -549,6 +560,7 @@ pub fn write(
                 pauses,
                 from,
                 crash: action.crash,
+                only: None,
             };
             for line in w.step(tree, &variables, &now) {
                 out.push_str(&format!("    {line}\n"));
@@ -561,7 +573,7 @@ pub fn write(
     }
     let scenarios = (!program.scenarios.is_empty()).then(|| {
         w.scenarios(
-            program, walked, &flows, &actions, &scenes, &module, &mut names,
+            program, walked, &flows, &actions, &variables, &scenes, &module, &mut names,
         )
     });
     out.push_str("\nNext ==\n");
@@ -593,7 +605,7 @@ pub fn write(
     }];
     let mut check_names = Names::default();
     for (m, mutant) in program.mutants.iter().enumerate() {
-        let name = check_names.take(w.mutants[m].to_lowercase());
+        let name = check_names.take(short(&w.mutants[m]));
         for (i, rule) in mutant.breaks.iter().enumerate() {
             let name = name.clone();
             checks.push(ModelCheck {
@@ -616,7 +628,7 @@ pub fn write(
         let all = scenarios.as_ref().expect("there are scenarios");
         checks.push(ModelCheck {
             mutant: None,
-            name: check_names.take(slug(&scenario.label).to_lowercase()),
+            name: check_names.take(short(&slug(&scenario.label))),
             cfg: all.stops(i, scenario.steps.len()),
             control: None,
             scenario: Some(i),
@@ -634,6 +646,12 @@ pub fn write(
         guards,
     };
     (model, changes)
+}
+
+/// The name of a check: a manifest takes 128 characters, with what goes around it.
+fn short(name: &str) -> String {
+    let name: String = name.to_lowercase().chars().take(80).collect();
+    name.trim_end_matches('_').to_string()
 }
 
 fn text(t: &str) -> String {
@@ -684,6 +702,7 @@ impl Writer<'_> {
         walked: &[Walked],
         flows: &[Waiting],
         actions: &[Action],
+        variables: &[Variable],
         scenes: &[Vec<Asked>],
         model: &str,
         names: &mut Names,
@@ -733,7 +752,7 @@ impl Writer<'_> {
         for (i, scenario) in program.scenarios.iter().enumerate() {
             self.scenario(
                 (i, &scenario.steps, &scenes[i]),
-                (program, walked, flows, actions),
+                (program, walked, flows, actions, variables),
                 &nothing,
                 names,
                 &mut out,
@@ -747,7 +766,13 @@ impl Writer<'_> {
     fn scenario(
         &self,
         (i, steps, asked): (usize, &[Scene], &[Asked]),
-        (program, walked, flows, actions): (&Program, &[Walked], &[Waiting], &[Action]),
+        (program, walked, flows, actions, variables): (
+            &Program,
+            &[Walked],
+            &[Waiting],
+            &[Action],
+            &[Variable],
+        ),
         nothing: &[String],
         names: &mut Names,
         out: &mut Scenarios,
@@ -887,7 +912,7 @@ impl Writer<'_> {
                                 nothing[*f],
                                 given(None)
                             ),
-                            Told::Nothing(*f),
+                            Told::Nothing(*f, all[c - 1].1.clone()),
                         );
                         if waiting.waits() {
                             let held = walked[*f].pauses.iter().zip(&waiting.places);
@@ -928,13 +953,35 @@ impl Writer<'_> {
                     step(format!("called_{n}"), &[], body, Told::Silent);
                 }
                 SceneKind::Answers(p, word) => {
-                    // An answer that depends on the state has no name of its own.
-                    let answers = actions.iter().enumerate().filter(|(_, a)| {
-                        provider(a) == Some(*p) && a.answer.as_ref().is_none_or(|a| a == word)
-                    });
-                    for (a, action) in answers {
-                        let (params, call) = invoked(action);
-                        let body = format!("now = {n} /\\ {call} /\\ {}", on(n));
+                    // The action of the model may have other answers in it.
+                    let asked = actions.iter().enumerate();
+                    for (a, action) in asked.filter(|(_, a)| provider(a) == Some(*p)) {
+                        if action.answer.as_ref().is_some_and(|a| a != word) {
+                            continue;
+                        }
+                        let (waiting, pauses) = (&flows[action.flow], &walked[action.flow].pauses);
+                        let from = action.pause.expect("it was asked in a pause");
+                        let now = Now {
+                            flow: action.flow,
+                            waiting,
+                            pauses,
+                            from: Some(from),
+                            crash: false,
+                            only: Some(word),
+                        };
+                        let tree = match (pauses[from].tree.words(), action.branch) {
+                            (Some(all), Some(b)) => all[b].1,
+                            _ => &pauses[from].tree,
+                        };
+                        let (params, _) = invoked(action);
+                        let lines = self.step(tree, variables, &now).join("\n        ");
+                        let (at, slot) = (&waiting.at, waiting.slot());
+                        let body = format!(
+                            "\n    /\\ now = {n} /\\ {at}{slot} = {}\n    /\\ {}\n        {lines}\n    /\\ {}\n   ",
+                            waiting.places[from],
+                            "TRUE",
+                            on(n)
+                        );
                         step(format!("answer_{n}"), &params, body, Told::Action(a));
                     }
                 }
@@ -1052,7 +1099,23 @@ impl Writer<'_> {
                 }
                 out
             }
-            Tree::Answered(_, t) => self.tree(t, variables, now, named),
+            Tree::Answered(answer, t) => {
+                let mut out = Vec::new();
+                match (now.only, self.terms.get(*answer)) {
+                    (None, _) => {}
+                    (Some(only), Term::Lit(Lit::Text(word))) if word == only => {}
+                    (Some(_), Term::Lit(_)) => return vec!["/\\ FALSE".into()],
+                    (Some(only), _) => {
+                        out.push(format!(
+                            "/\\ {} = {}",
+                            self.term(*answer, named),
+                            text(only)
+                        ));
+                    }
+                }
+                out.extend(self.tree(t, variables, now, named));
+                out
+            }
             Tree::May(faults, no, yes) => {
                 let mut wrong = vec![format!("/\\ {}", self.term(*faults, named))];
                 wrong.extend(self.tree(yes, variables, now, named));
@@ -1373,6 +1436,9 @@ fn roots_of(t: &Tree, pauses: &[Pause], out: &mut Vec<Id>) {
             roots_of(no, pauses, out);
             roots_of(yes, pauses, out);
         }
-        Tree::Answered(_, t) => roots_of(t, pauses, out),
+        Tree::Answered(answer, t) => {
+            out.push(*answer);
+            roots_of(t, pauses, out);
+        }
     }
 }

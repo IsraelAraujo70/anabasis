@@ -254,10 +254,26 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
             // The scenario does not end: the first step that it never gets past.
             Actual::Pass if check.expect != Expect::Pass => {
                 let stops = file.stops(*c);
-                let last = stops.len();
-                let gets = |cfg: &String| matches!(run(cfg).actual, Actual::Violates { .. });
-                let past = stops.iter().skip(1).position(gets);
-                extra.stuck = Some(past.map_or(0, |i| last - 1 - i));
+                let mut step = stops.len();
+                // The whole path is the first, and this check said no to it.
+                for cfg in stops.iter().skip(1) {
+                    step -= 1;
+                    match run(cfg).actual {
+                        Actual::Pass => {}
+                        Actual::Violates { .. } => {
+                            extra.stuck = Some(step);
+                            break;
+                        }
+                        // Without an answer no line is to blame.
+                        _ => {
+                            step = 0;
+                            break;
+                        }
+                    }
+                }
+                if step == 1 && extra.stuck.is_none() {
+                    extra.stuck = Some(0);
+                }
             }
             Actual::Pass if check.expect == Expect::Pass => {
                 extra.idle_guards = guards::idle(file, result.distinct, run);
