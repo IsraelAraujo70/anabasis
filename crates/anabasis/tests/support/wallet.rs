@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -163,6 +163,16 @@ impl WalletServer {
     /// `window` is how long a racing request waits for its rival. A test that always sends two
     /// can wait long, so that a loaded machine does not hide the race.
     pub fn start_with_window(mode: WalletMode, window: Duration) -> Self {
+        Self::launch(mode, window, 0)
+    }
+
+    /// Closes the connection of the first `drops` calls without an answer, and stays healthy.
+    pub fn start_dropping(mode: WalletMode, drops: usize) -> Self {
+        Self::launch(mode, Duration::from_millis(35), drops)
+    }
+
+    fn launch(mode: WalletMode, window: Duration, drops: usize) -> Self {
+        let drops = Arc::new(AtomicUsize::new(drops));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind wallet test server");
         let port = listener.local_addr().unwrap().port();
         let initial_balance = match mode {
@@ -189,8 +199,9 @@ impl WalletServer {
                 }
                 let state = Arc::clone(&state);
                 let race_window = Arc::clone(&race_window);
+                let drops = Arc::clone(&drops);
                 thread::spawn(move || {
-                    handle_connection(stream, mode, &state, &race_window);
+                    handle_connection(stream, mode, &state, &race_window, &drops);
                 });
             }
         });
@@ -236,6 +247,7 @@ fn handle_connection(
     mode: WalletMode,
     state: &Arc<Mutex<WalletState>>,
     race_window: &RaceWindow,
+    drops: &AtomicUsize,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -277,6 +289,15 @@ fn handle_connection(
 
     let mut body_bytes = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        return;
+    }
+
+    let one_less = |n: usize| n.checked_sub(1);
+    if method == "POST"
+        && drops
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+            .is_ok()
+    {
         return;
     }
 

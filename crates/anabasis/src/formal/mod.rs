@@ -41,12 +41,12 @@ pub const DEFAULT_WITNESS_MAX_STATES: usize = 50_000;
 /// Default depth cap for uncovered-action witness BFS.
 pub const DEFAULT_WITNESS_MAX_DEPTH: usize = 20;
 
-pub(crate) use conformance::collect_declared_actions as declared_actions;
 pub use conformance::{
     FormalBehaviorStep, FormalDiagnostics, FormalDiff, FormalEnabled, FormalNearest, FormalReport,
     FormalStatus, VerdictEffect, check_formal_trace, check_formal_trace_on_model,
     effective_conform_options, verdict_effect_for, write_formal_report,
 };
+pub(crate) use conformance::{LIMIT_ADVICE, collect_declared_actions as declared_actions};
 pub use coverage::{
     CoveredAction, ModelCoverageReport, SuiteFormalRun, UncoveredAction, WitnessBudget,
     WitnessStatus, WitnessStep, compute_model_coverage, compute_model_coverage_and_risk,

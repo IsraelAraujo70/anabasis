@@ -263,6 +263,12 @@ pub enum Command {
         /// Time budget in minutes: no walk starts after it.
         #[arg(long, value_name = "M")]
         budget_min: Option<u64>,
+        /// Walks that may go without an answer (the checker stopped at its limit, the environment
+        /// failed) and the result still be green: a number (2) or a share of the walks (5%). With
+        /// more of them, and no bug, the exit code is 2. A walk that took the service down is
+        /// never accepted.
+        #[arg(long, value_name = "N|P%", default_value = "0")]
+        allow_unanswered: crate::explore::AllowUnanswered,
         /// Make the walks and print what they reach, without calling any service.
         #[arg(long)]
         dry_run: bool,
@@ -755,7 +761,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             let rendered = serde_json::to_string_pretty(&report)
                 .context("failed to serialize synthesize report JSON")?;
             println!("{rendered}");
-            Ok(EXIT_OK)
+            Ok(report.exit_code())
         }
         Command::Explore {
             spec,
@@ -772,6 +778,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             swarm,
             require,
             budget_min,
+            allow_unanswered,
             dry_run,
             out,
         } => {
@@ -791,6 +798,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 swarm,
                 require: &require,
                 budget_min,
+                allow_unanswered,
                 out_dir: out.as_deref(),
             };
             if dry_run {

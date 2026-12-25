@@ -387,12 +387,65 @@ pub fn effective_conform_options(formal: &FormalSpec, defaults: &FormalDefaults)
     }
 }
 
+/// What to do when the checker stops at its limit, in the names of the fields the user writes.
+pub(crate) const LIMIT_ADVICE: &str = "Make fewer orders possible between two observations: observe an internal action that can be seen (in an action map, give it a wait), or take fewer unobserved steps in the model. Or raise formal.limit (up to 1000000). A lower formal.hidden is only right if the service never takes more unobserved steps than that: otherwise a run that is right fails.";
+
 /// Checks `observations` against an already-loaded [`LoadedModel`] on the
 /// current thread.
+///
+/// The orders of the unobserved steps multiply, so a search with `hidden: 16` may pass the limit
+/// where one with 2 ends. A trace that conforms with fewer unobserved steps conforms with more (the
+/// same behavior is there), so that is an answer. One that does not conform with fewer may do so
+/// with more, so that is not, and the limit stands.
 pub fn check_formal_trace_on_model(
     loaded: &LoadedModel,
     formal: &FormalSpec,
     defaults: &FormalDefaults,
+    observations: &[ProjectedObservation],
+) -> Result<FormalReport> {
+    let options = effective_conform_options(formal, defaults);
+    let (hidden, limit) = (options.hidden, options.limit);
+    let mut report = check_with(loaded, formal.mode, options.clone(), observations)?;
+    if report.status != FormalStatus::Limit {
+        return Ok(report);
+    }
+    let mut searched = None;
+    for fewer in 0..hidden {
+        let options = ConformOptions {
+            hidden: fewer,
+            ..options.clone()
+        };
+        let mut again = check_with(loaded, formal.mode, options, observations)?;
+        match again.status {
+            FormalStatus::Conforms => {
+                again.message.push_str(&format!(
+                    " Found with up to {fewer} unobserved step(s) before each observation: with \
+                     hidden: {hidden} the search passed the limit of {limit} states."
+                ));
+                return Ok(again);
+            }
+            FormalStatus::Mismatch | FormalStatus::Invariant => searched = Some(fewer),
+            FormalStatus::TraceError => {}
+            _ => break,
+        }
+    }
+    if let Some(fewer) = searched {
+        report.message.push_str(&format!(
+            " With up to {fewer} unobserved step(s) before each observation the search ends and \
+             nothing explains the trace: either the service took more of them, or it is wrong."
+        ));
+    }
+    if let Some(diagnostics) = &mut report.diagnostics {
+        // Those of the engine name the flags of its own command.
+        diagnostics.hints = vec![LIMIT_ADVICE.to_string()];
+    }
+    Ok(report)
+}
+
+fn check_with(
+    loaded: &LoadedModel,
+    mode: FormalMode,
+    options: ConformOptions,
     observations: &[ProjectedObservation],
 ) -> Result<FormalReport> {
     let trace_lines: Vec<String> = observations
@@ -407,7 +460,7 @@ pub fn check_formal_trace_on_model(
     };
     let opts = ConformOptions {
         reads: observations.iter().enumerate().flat_map(by_reads).collect(),
-        ..effective_conform_options(formal, defaults)
+        ..options
     };
     let mut raw_report = check_trace(&loaded.model, &jsonl, &opts);
     if raw_report.status == "mismatch"
@@ -418,8 +471,7 @@ pub fn check_formal_trace_on_model(
         raw_report.message = message;
         raw_report.hints.extend(hint.map(str::to_string));
     }
-    let mut report =
-        build_formal_report(loaded, formal.mode, observations, trace_lines, &raw_report);
+    let mut report = build_formal_report(loaded, mode, observations, trace_lines, &raw_report);
     if report.status == FormalStatus::Conforms
         && let Some((index, action)) = named_and_not_seen(&loaded.model, observations, &opts)?
     {
