@@ -13,175 +13,21 @@
 //! 4. Time budget (`--budget-min 0`) marking unstarted specs as `NotRun` -> exit `2`,
 //!    plus pre-validation refusal (exit `3`) before making any HTTP call.
 
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/http_server.rs"]
+mod http_server;
 #[path = "support/ports.rs"]
 mod ports;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+use cli::{fixtures_formal_dir, git_commit_all, git_ok, run_cli};
+use http_server::HttpTestServer;
 use serde_json::{Value, json};
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn fixtures_formal_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("formal")
-}
-
-fn run_cli(config: &Path, args: &[&str]) -> (i32, String, Value, String) {
-    let output = Command::new(ANABASIS_BIN)
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .expect("spawn anabasis CLI");
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, parsed, stderr)
-}
-
-fn git_ok(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {} failed in {}: {}",
-        args.join(" "),
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn git_commit_all(repo: &Path, message: &str) -> String {
-    git_ok(repo, &["add", "."]);
-    git_ok(
-        repo,
-        &[
-            "-c",
-            "user.email=ci@example.test",
-            "-c",
-            "user.name=ci",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
-    );
-    git_ok(repo, &["rev-parse", "HEAD"])
-}
-
-// -----------------------------------------------------------------------------
-// Minimal loopback HTTP test server
-// -----------------------------------------------------------------------------
-
-struct HttpTestServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl HttpTestServer {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&str, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = shutdown.clone();
-        let handler = Arc::new(handler);
-
-        let handle = std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let h = handler.clone();
-                        std::thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let mut reader = BufReader::new(stream.try_clone().unwrap());
-                            let mut req_line = String::new();
-                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let mut parts = req_line.split_whitespace();
-                            let method = parts.next().unwrap_or("GET").to_string();
-                            let path = parts.next().unwrap_or("/").to_string();
-
-                            let mut content_len = 0usize;
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                    break;
-                                }
-                                if let Some((k, v)) = line.split_once(':')
-                                    && k.trim().eq_ignore_ascii_case("content-length")
-                                {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                            let mut body = vec![0u8; content_len];
-                            if content_len > 0 {
-                                let _ = reader.read_exact(&mut body);
-                            }
-
-                            let (status, resp_body) = h(&method, &path, &body);
-                            let reason = match status {
-                                200 => "OK",
-                                400 => "Bad Request",
-                                404 => "Not Found",
-                                500 => "Internal Server Error",
-                                _ => "Status",
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = stream.write_all(raw.as_bytes());
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            port,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for HttpTestServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
 
 // -----------------------------------------------------------------------------
 // 1. Level 1 E2E: Pass + persistent Fail + Flaky + forged_ip + replays + failed_step
@@ -192,7 +38,7 @@ fn e2e_suite_level1_pass_fail_flaky_replays_and_failed_step() {
     let flaky_hits = Arc::new(AtomicUsize::new(0));
     let flaky_hits_srv = flaky_hits.clone();
 
-    let server = HttpTestServer::start(move |_method, path, _body| match path {
+    let server = HttpTestServer::start(move |_method, path, _, _body| match path {
         "/pass" => (200, json!({"ok": true}).to_string()),
         "/fail" => (500, json!({"error": "persistent_bug"}).to_string()),
         "/flaky" => {
@@ -393,7 +239,7 @@ fn e2e_suite_formal_coverage_computes_actions_and_minimal_witnesses() {
     }));
     let srv_state = state.clone();
 
-    let server = HttpTestServer::start(move |method, path, _body| {
+    let server = HttpTestServer::start(move |method, path, _, _body| {
         let mut st = srv_state.lock().unwrap();
         match (method, path) {
             ("POST", "/reset") => {
@@ -1018,7 +864,7 @@ steps:
 fn e2e_suite_budget_zero_marks_not_run_and_prevalidation_refuses_exit_3() {
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = hits.clone();
-    let server = HttpTestServer::start(move |_, _, _| {
+    let server = HttpTestServer::start(move |_, _, _, _| {
         hits_srv.fetch_add(1, Ordering::SeqCst);
         (200, json!({"ok": true}).to_string())
     });
@@ -1102,7 +948,7 @@ steps:
 
 #[test]
 fn e2e_suite_formal_violation_sets_failed_step_and_copies_replay() {
-    let server = HttpTestServer::start(move |method, path, _body| match (method, path) {
+    let server = HttpTestServer::start(move |method, path, _, _body| match (method, path) {
         ("GET", "/wallet") => (
             200,
             json!({

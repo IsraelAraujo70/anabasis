@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Slice 5:
+//! End-to-end integration tests for `pair`, `mutant`, and `replay`:
 //! 1. `anabasis pair` against a real 2-commit git repo + loopback HTTP service via `lifecycle.up`:
 //!    `Valid` (exit 0), `DoesNotFailBefore` / `DoesNotPassAfter` (exit 1), `pair.json`, `card.md`,
 //!    and dual-track `replay.html`/`replay.md`.
@@ -13,129 +13,19 @@
 //! 4. `anabasis run` generates `replay.html` (referenced in stdout JSON) and `anabasis replay <dir>`
 //!    regenerates `replay.html`/`replay.md` without requiring `anabasis.yaml` (exit 0 ok / exit 3 error).
 
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "support/wallet_mutant.rs"]
+mod wallet_mutant;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
+use cli::{ANABASIS_BIN, git_commit_all, git_ok, run_cli};
 use serde_json::Value;
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn fixtures_formal_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("formal")
-}
-
-fn git_ok(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {} failed in {}: {}",
-        args.join(" "),
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn git_commit_all(repo: &Path, message: &str) -> String {
-    git_ok(repo, &["add", "."]);
-    git_ok(
-        repo,
-        &[
-            "-c",
-            "user.email=ci@example.test",
-            "-c",
-            "user.name=ci",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
-    );
-    git_ok(repo, &["rev-parse", "HEAD"])
-}
-
-fn run_cli(config: &Path, args: &[&str]) -> (i32, String, Value, String) {
-    let output = Command::new(ANABASIS_BIN)
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .expect("spawn anabasis CLI");
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, parsed, stderr)
-}
-
-/// Writes cross-platform Node lifecycle hooks (`build.mjs`, `up.mjs`, `down.mjs`) that launch
-/// `<ANABASIS_WORKTREE>/<server_rel_path>` and stop it cleanly via PID file.
-fn write_node_hooks(hooks_dir: &Path, server_rel_path: &str) {
-    std::fs::create_dir_all(hooks_dir).unwrap();
-
-    std::fs::write(
-        hooks_dir.join("build.mjs"),
-        r#"
-import fs from 'node:fs';
-import path from 'node:path';
-const logPath = path.join(process.env.ANABASIS_WORKDIR, 'build-invocations.log');
-fs.appendFileSync(logPath, `${process.env.ANABASIS_WORKTREE}\n`);
-"#,
-    )
-    .unwrap();
-
-    std::fs::write(
-        hooks_dir.join("up.mjs"),
-        format!(
-            r#"
-import {{ spawn }} from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-
-const script = path.join(process.env.ANABASIS_WORKTREE, '{server_rel_path}');
-const child = spawn(process.execPath, [script], {{
-  cwd: process.env.ANABASIS_WORKTREE,
-  env: process.env,
-  detached: true,
-  stdio: 'ignore',
-}});
-child.unref();
-const pidFile = process.env.API_PID_FILE;
-fs.mkdirSync(path.dirname(pidFile), {{ recursive: true }});
-fs.writeFileSync(pidFile, String(child.pid));
-"#
-        ),
-    )
-    .unwrap();
-
-    std::fs::write(
-        hooks_dir.join("down.mjs"),
-        r#"
-import fs from 'node:fs';
-
-const pidFile = process.env.API_PID_FILE;
-if (pidFile && fs.existsSync(pidFile)) {
-  const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-  if (Number.isInteger(pid) && pid > 0) {
-    try { process.kill(pid, 'SIGTERM'); } catch (_) {}
-  }
-  try { fs.unlinkSync(pidFile); } catch (_) {}
-}
-"#,
-    )
-    .unwrap();
-}
+use wallet_mutant::{setup_wallet_harness, write_node_hooks};
 
 /// Extracts the embedded JSON payload from `<script id="replay-data" type="application/json">`.
 fn extract_replay_html_data(html: &str) -> Value {
@@ -150,10 +40,6 @@ fn extract_replay_html_data(html: &str) -> Value {
         + start;
     serde_json::from_str(&html[start..end]).expect("valid embedded replay JSON")
 }
-
-// -----------------------------------------------------------------------------
-// 1. `anabasis pair` E2E: buggy commit (`before`) vs fixed commit (`after`)
-// -----------------------------------------------------------------------------
 
 #[test]
 fn e2e_pair_valid_and_invalid_verdicts_write_json_card_and_replay() {
@@ -336,10 +222,6 @@ steps:
     let ev_dir_2 = PathBuf::from(json_bad["evidence_dir"].as_str().unwrap());
     assert_ne!(ev_dir, ev_dir_2);
 }
-
-// -----------------------------------------------------------------------------
-// 2. `anabasis mutant` E2E: Kills, Survives, Refused (exit 3), Unapplicable (exit 2)
-// -----------------------------------------------------------------------------
 
 #[test]
 fn e2e_mutant_kills_survives_refuses_forbidden_and_marks_unapplicable_inconclusive() {
@@ -633,227 +515,20 @@ const srv = http.createServer((req, res) => {\n",
     );
 }
 
-// -----------------------------------------------------------------------------
-// 3. `anabasis mutant` PURELY FORMAL kill (`WalletLedger.tla`)
-// -----------------------------------------------------------------------------
-
 #[test]
 fn e2e_mutant_purely_formal_kill_against_wallet_ledger_tla() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let repo_dir = root.join("wallet-repo");
-    let hooks_dir = root.join("hooks");
-    std::fs::create_dir_all(repo_dir.join("apps/wallet")).unwrap();
-
-    git_ok(&repo_dir, &["init", "-q"]);
-    git_ok(&repo_dir, &["config", "core.autocrlf", "false"]);
-
-    let clean_wallet_server = r#"import http from 'node:http';
-
-const port = Number(process.env.API_PORT);
-let availableCents = 500;
-const status = { t1: 'NONE', t2: 'NONE' };
-const debits = { t1: 0, t2: 0 };
-
-const srv = http.createServer((req, res) => {
-  const send = (code, body) => {
-    res.writeHead(code, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(body));
-  };
-  if (req.url === '/health') {
-    return send(200, { ok: true });
-  }
-  if (req.method === 'GET' && req.url === '/wallet') {
-    return send(200, { availableCents, t1Status: status.t1, t1Debits: debits.t1 });
-  }
-  if (req.method === 'POST' && req.url === '/tx/t1/open') {
-    availableCents -= 200;
-    status.t1 = 'PROCESSING';
-    debits.t1 += 1;
-    return send(200, { ok: true, availableCents, status: status.t1, debits: debits.t1 });
-  }
-  if (req.method === 'POST' && req.url === '/tx/t1/approve') {
-    const debitExtra = 0;
-    availableCents -= debitExtra;
-    status.t1 = 'PAID';
-    return send(200, { ok: true, availableCents, txStatus: status.t1 });
-  }
-  return send(404, { error: 'not found' });
-});
-srv.listen(port, '127.0.0.1');
-"#;
-    std::fs::write(repo_dir.join("apps/wallet/server.mjs"), clean_wallet_server).unwrap();
-    let sha = git_commit_all(&repo_dir, "conforming wallet server");
-
-    write_node_hooks(&hooks_dir, "apps/wallet/server.mjs");
-
-    let (api_port, prov_port) = ports::slot_ports();
-    let hooks_slash = hooks_dir.to_string_lossy().replace('\\', "/");
-    let formal_dir = fixtures_formal_dir();
-    let lib_slash = formal_dir.join("lib").to_string_lossy().replace('\\', "/");
-    let tla_slash = formal_dir
-        .join("WalletLedger.tla")
-        .to_string_lossy()
-        .replace('\\', "/");
-
-    let cfg_path = root.join("anabasis.yaml");
-    std::fs::write(
-        &cfg_path,
-        format!(
-            r#"version: 2
-repo: ./wallet-repo
-workdir: .anabasis
-services:
-  wallet:
-    port: {api_port}
-    pid_file: "{{{{workdir}}}}/slots/slot-{{{{slot}}}}-wallet.pid"
-    healthcheck:
-      path: /health
-      status: 200
-      timeout_s: 15
-      interval_ms: 80
-providers:
-  port_base: {prov_port}
-  max_per_run: 1
-slots:
-  default: 1
-  max: 1
-  port_offset: {{ base: 20, step: 10 }}
-  env:
-    API_PORT: "{{{{services.wallet.port}}}}"
-    API_PID_FILE: "{{{{workdir}}}}/slots/slot-{{{{slot}}}}-wallet.pid"
-lifecycle:
-  up: "node \"{hooks_slash}/up.mjs\""
-  down: "node \"{hooks_slash}/down.mjs\""
-mutant:
-  allow_paths: ["apps/"]
-formal:
-  library_paths: ["{lib_slash}"]
-  default_hidden: 0
-  default_stutter: true
-  default_limit: 50000
-"#
-        ),
-    )
-    .unwrap();
-
-    // Spec only asserts HTTP 200 + `ok: true` concretely; the ledger invariant & transition
-    // are checked strictly by `WalletLedger.tla`!
-    let spec_path = root.join("wallet-formal-mutant.yaml");
-    std::fs::write(
-        &spec_path,
-        format!(
-            r#"id: wallet-formal-mutant
-title: Approving a transaction must never corrupt available balance
-source: WalletLedger.tla
-formal:
-  spec: "{tla_slash}"
-  mode: strict
-  probes:
-    wallet:
-      type: http
-      service: wallet
-      method: GET
-      path: /wallet
-  initial:
-    probes: [wallet]
-    state:
-      available:
-        from: probe.wallet.availableCents
-        as: int
-        divide_by: 100
-      status:
-        t1:
-          from: probe.wallet.t1Status
-          default: "NONE"
-        "...": 0
-      debits:
-        t1:
-          from: probe.wallet.t1Debits
-          as: int
-        "...": 0
-steps:
-  - type: http
-    name: open and debit t1
-    service: wallet
-    method: POST
-    path: /tx/t1/open
-    expect:
-      status: 200
-      body:
-        - {{ path: ok, equals: true }}
-    observe:
-      action: OpenAndDebit
-      params: ["t1"]
-      state:
-        available:
-          from: step.availableCents
-          as: int
-          divide_by: 100
-        status:
-          t1:
-            from: step.status
-          "...": 0
-        debits:
-          t1:
-            from: step.debits
-            as: int
-          "...": 0
-  - type: http
-    name: approve t1
-    service: wallet
-    method: POST
-    path: /tx/t1/approve
-    expect:
-      status: 200
-      body:
-        - {{ path: ok, equals: true }}
-    observe:
-      action: Approve
-      params: ["t1"]
-      state:
-        available:
-          from: step.availableCents
-          as: int
-          divide_by: 100
-        status:
-          t1:
-            from: step.txStatus
-            map:
-              PAID: APPROVED
-          "...": 0
-"#
-        ),
-    )
-    .unwrap();
-
-    // Mutant subtracts an extra 400 cents during `approve` (dropping balance to -100 cents),
-    // while still returning HTTP 200 `{ ok: true }`. Only TLA+ catches this!
-    let formal_mutant_patch = root.join("double-debit-on-approve.diff");
-    std::fs::write(
-        &formal_mutant_patch,
-        "\
-diff --git a/apps/wallet/server.mjs b/apps/wallet/server.mjs
---- a/apps/wallet/server.mjs
-+++ b/apps/wallet/server.mjs
-@@ -26,3 +26,3 @@
-   if (req.method === 'POST' && req.url === '/tx/t1/approve') {
--    const debitExtra = 0;
-+    const debitExtra = 400;
-     availableCents -= debitExtra;
-",
-    )
-    .unwrap();
+    let h = setup_wallet_harness();
+    let formal_mutant_patch = h.mutants_dir.join("02-breaks-tla-only.diff");
 
     let (code, _, json_out, stderr) = run_cli(
-        &cfg_path,
+        &h.cfg_path,
         &[
             "mutant",
-            spec_path.to_str().unwrap(),
+            h.spec_path.to_str().unwrap(),
             "--mutant",
             formal_mutant_patch.to_str().unwrap(),
             "--sha",
-            &sha,
+            &h.sha,
         ],
     );
     assert_eq!(code, 0, "stderr: {stderr}, out: {json_out}");
@@ -918,7 +593,7 @@ diff --git a/apps/wallet/server.mjs b/apps/wallet/server.mjs
     // 2. Formal `trace-error` (projection error on mutant) MUST yield `Inconclusive` (exit 2),
     // never `Kills`! Here the mutant returns a non-integer `availableCents` string so `as: int`
     // fails projection while HTTP 200 `{ ok: true }` still passes concretely.
-    let trace_err_patch = root.join("formal-trace-error.diff");
+    let trace_err_patch = h.root.join("formal-trace-error.diff");
     std::fs::write(
         &trace_err_patch,
         concat!(
@@ -937,14 +612,14 @@ diff --git a/apps/wallet/server.mjs b/apps/wallet/server.mjs
     .unwrap();
 
     let (code, _, json_inc, stderr) = run_cli(
-        &cfg_path,
+        &h.cfg_path,
         &[
             "mutant",
-            spec_path.to_str().unwrap(),
+            h.spec_path.to_str().unwrap(),
             "--mutant",
             trace_err_patch.to_str().unwrap(),
             "--sha",
-            &sha,
+            &h.sha,
         ],
     );
     assert_eq!(
@@ -955,10 +630,6 @@ diff --git a/apps/wallet/server.mjs b/apps/wallet/server.mjs
     assert_eq!(json_inc["runs"][2]["outcome"], "inconclusive");
     assert_eq!(json_inc["runs"][2]["formal"]["status"], "trace-error");
 }
-
-// -----------------------------------------------------------------------------
-// 4. `anabasis run` generates replay + `anabasis replay <dir>` without `anabasis.yaml`
-// -----------------------------------------------------------------------------
 
 #[test]
 fn e2e_run_writes_replay_and_standalone_replay_command_regenerates_without_config() {

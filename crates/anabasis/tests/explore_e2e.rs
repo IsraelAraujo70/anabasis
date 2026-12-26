@@ -1,55 +1,18 @@
-//! End-to-end CLI tests for `anabasis explore` (Slice 12 / v2.2):
-//! 1. Clean `WalletLedger` loopback HTTP API:
-//!    `anabasis explore --iterations 12 --seed 7` -> exit `0`, `bugs_found == 0`,
-//!    `coverage_pct == 100.0` (covers all 4 TLA+ actions automatically with zero
-//!    pre-written test YAMLs), writes `explore.json` and `explore.md`.
-//! 2. Buggy API with concurrent double-refund race (zero pre-written test YAML):
-//!    `anabasis explore --iterations 25 --concurrency 0.5 --seed 7` discovers the
-//!    concurrency bug -> exit `1`, shrinks the trace (`shrunk_steps <= original_steps`),
-//!    writes `repro-1.yaml` + dual-track `repro-1-replay.{html,md}`, and closed-loop
-//!    `anabasis run repro-1.yaml` reproduces exit `1` (`fail`) against the buggy server
-//!    while passing (`exit 0`, `conforms`) against a clean server.
-//! 3. Buggy API with concurrent overdraft leaving `available < 0`:
-//!    `anabasis explore --iterations 25 --concurrency 0.5 --seed 7` discovers the
-//!    race -> exit `1`, shrinks to the minimal 1-step `http_concurrent` race, writes
-//!    `repro-1.yaml` + `repro-1-replay.html`, and `anabasis run repro-1.yaml` exits `1`.
-//! 4. CLI input validation (exit `3`), unreachable environment (exit `2`), and
-//!    seed determinism.
+//! End-to-end CLI tests for `anabasis explore`.
 
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/ports.rs"]
 mod ports;
 
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anabasis::spec::{ReproductionSpec, Step};
+use cli::{WALLET_ACTION_MAP_YAML, repo_root, run_bin};
 use serde_json::{Value, json};
 use support::wallet::{WalletMode, WalletServer};
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
-    let out = Command::new(ANABASIS_BIN)
-        .args(args)
-        .output()
-        .expect("spawn anabasis CLI");
-    let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, parsed, stderr)
-}
 
 fn write_wallet_config(dir: &Path, port: u16) -> PathBuf {
     let cfg_path = dir.join("anabasis.yaml");
@@ -74,117 +37,67 @@ formal:
     cfg_path
 }
 
-fn wallet_action_map_yaml() -> &'static str {
-    r#"id_prefix: wallet-explore
-source: WalletLedger.tla
-requires:
-  services: [wallet]
-formal:
-  probes:
-    wallet_state:
-      type: http
-      service: wallet
-      method: GET
-      path: /state
-  initial:
-    probes: [wallet_state]
-    state:
-      available:
-        from: probe.wallet_state.available
-        as: int
-      status:
-        t1:
-          from: probe.wallet_state.status.t1
-        t2:
-          from: probe.wallet_state.status.t2
-      debits:
-        t1:
-          from: probe.wallet_state.debits.t1
-          as: int
-        t2:
-          from: probe.wallet_state.debits.t2
-          as: int
-      refunds:
-        t1:
-          from: probe.wallet_state.refunds.t1
-          as: int
-        t2:
-          from: probe.wallet_state.refunds.t2
-          as: int
-calls:
-  OpenAndDebit:
-    POST: wallet/tx/open
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-  Approve:
-    POST: wallet/tx/approve
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-  FailAndReverse:
-    POST: wallet/tx/fail
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-  Refund:
-    POST: wallet/tx/refund
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-        - { path: "refunds.{{param.0}}", equals: "{{state.refunds.{{param.0}}}}" }
-"#
-}
+/// Runs `repro` against `buggy_cfg` (must exit 1) and then against a fresh clean wallet server
+/// (must exit 0), returning both JSON responses.
+fn assert_repro_fails_buggy_and_passes_clean(
+    buggy_cfg: &Path,
+    workdir: &Path,
+    repro: &Path,
+) -> (Value, Value) {
+    let yaml = std::fs::read_to_string(repro).unwrap();
+    let (rcode, _, rjson, rerr) = run_bin(&[
+        "--config",
+        buggy_cfg.to_str().unwrap(),
+        "--workdir",
+        workdir.to_str().unwrap(),
+        "run",
+        repro.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        rcode, 1,
+        "repro must fail on buggy server (exit 1):\nstdout:\n{rjson}\nstderr:\n{rerr}\nyaml:\n{yaml}"
+    );
 
-// -----------------------------------------------------------------------------
-// E2E Test 1: Clean API -> exit 0, 0 bugs, 100% TLA+ action coverage!
-// -----------------------------------------------------------------------------
+    let clean = WalletServer::start(WalletMode::Clean);
+    let clean_dir = tempfile::tempdir().unwrap();
+    let clean_cfg = write_wallet_config(clean_dir.path(), clean.port);
+    let (ccode, _, cjson, cerr) = run_bin(&[
+        "--config",
+        clean_cfg.to_str().unwrap(),
+        "--workdir",
+        workdir.to_str().unwrap(),
+        "run",
+        repro.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        ccode, 0,
+        "repro must pass on clean server (exit 0):\nstdout:\n{cjson}\nstderr:\n{cerr}\nyaml:\n{yaml}"
+    );
+    (rjson, cjson)
+}
 
 #[test]
 fn explore_clean_wallet_api_achieves_full_coverage_exit_0() {
     let server = WalletServer::start(WalletMode::Clean);
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = write_wallet_config(tmp.path(), server.port);
-    let map_path = tmp.path().join("action_map.yaml");
-    let workdir = tmp.path().join("workdir");
     let out_dir = tmp.path().join("explore-out");
-    std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
 
-    let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
-
-    let (code, _stdout, json, stderr) = run_bin(&[
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "--workdir",
-        workdir.to_str().unwrap(),
-        "explore",
-        "--spec",
-        wallet_tla.to_str().unwrap(),
-        "--map",
-        map_path.to_str().unwrap(),
-        "--iterations",
-        "12",
-        "--max-depth",
-        "8",
-        "--seed",
-        "7",
-        "--concurrency",
-        "0.35",
-        "--out",
-        out_dir.to_str().unwrap(),
-    ]);
+    let (code, json, stderr) = explore_wallet(
+        &cfg_path,
+        tmp.path(),
+        &out_dir,
+        &[
+            "--iterations",
+            "12",
+            "--max-depth",
+            "8",
+            "--seed",
+            "7",
+            "--concurrency",
+            "0.35",
+        ],
+    );
 
     assert_eq!(
         code, 0,
@@ -225,99 +138,56 @@ fn explore_clean_wallet_api_achieves_full_coverage_exit_0() {
 
     // Determinism check: two sequential runs with the exact same seed yield
     // identical unique_states, covered_actions, and coverage_pct.
-    let out_dir_det_a = tmp.path().join("explore-det-a");
-    let out_dir_det_b = tmp.path().join("explore-det-b");
-    let (code_a, _, json_a, stderr_a) = run_bin(&[
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "--workdir",
-        workdir.to_str().unwrap(),
-        "explore",
-        "--spec",
-        wallet_tla.to_str().unwrap(),
-        "--map",
-        map_path.to_str().unwrap(),
-        "--iterations",
-        "8",
-        "--max-depth",
-        "6",
-        "--seed",
-        "7",
-        "--concurrency",
-        "0.0",
-        "--out",
-        out_dir_det_a.to_str().unwrap(),
-    ]);
-    let (code_b, _, json_b, stderr_b) = run_bin(&[
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "--workdir",
-        workdir.to_str().unwrap(),
-        "explore",
-        "--spec",
-        wallet_tla.to_str().unwrap(),
-        "--map",
-        map_path.to_str().unwrap(),
-        "--iterations",
-        "8",
-        "--max-depth",
-        "6",
-        "--seed",
-        "7",
-        "--concurrency",
-        "0.0",
-        "--out",
-        out_dir_det_b.to_str().unwrap(),
-    ]);
-    assert_eq!(code_a, 0, "det run A failed:\n{stderr_a}");
-    assert_eq!(code_b, 0, "det run B failed:\n{stderr_b}");
+    let run_det = |name: &str| {
+        let (code, json, stderr) = explore_wallet(
+            &cfg_path,
+            tmp.path(),
+            &tmp.path().join(name),
+            &[
+                "--iterations",
+                "8",
+                "--max-depth",
+                "6",
+                "--seed",
+                "7",
+                "--concurrency",
+                "0.0",
+            ],
+        );
+        assert_eq!(code, 0, "det run {name} failed:\n{stderr}");
+        json
+    };
+    let json_a = run_det("explore-det-a");
+    let json_b = run_det("explore-det-b");
     assert_eq!(json_a["unique_states"], json_b["unique_states"]);
     assert_eq!(json_a["covered_actions"], json_b["covered_actions"]);
     assert_eq!(json_a["coverage_pct"], json_b["coverage_pct"]);
 }
-
-// -----------------------------------------------------------------------------
-// E2E Test 2: Buggy API (double-refund concurrency race) — ZERO pre-written YAML!
-// Discovers bug -> shrinks -> writes repro-1.yaml + dual-track replay ->
-// closed-loop `anabasis run repro-1.yaml` reproduces exit 1 (Fail) on buggy server
-// and exit 0 (Pass / conforms) on clean server!
-// -----------------------------------------------------------------------------
 
 #[test]
 fn explore_discovers_and_shrinks_double_refund_race_and_closed_loop_run_reproduces() {
     let buggy_server = WalletServer::start(WalletMode::DoubleRefundRace);
     let tmp = tempfile::tempdir().unwrap();
     let buggy_cfg = write_wallet_config(tmp.path(), buggy_server.port);
-    let map_path = tmp.path().join("action_map.yaml");
-    let workdir = tmp.path().join("workdir");
     let out_dir = tmp.path().join("explore-bug-refund");
-    std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
 
-    let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
-
-    let (code, _stdout, json, stderr) = run_bin(&[
-        "--config",
-        buggy_cfg.to_str().unwrap(),
-        "--workdir",
-        workdir.to_str().unwrap(),
-        "explore",
-        "--spec",
-        wallet_tla.to_str().unwrap(),
-        "--map",
-        map_path.to_str().unwrap(),
-        "--iterations",
-        "25",
-        "--max-depth",
-        "8",
-        "--concurrency",
-        "0.5",
-        "--seed",
-        "7",
-        "--shrink-budget",
-        "20",
-        "--out",
-        out_dir.to_str().unwrap(),
-    ]);
+    let (code, json, stderr) = explore_wallet(
+        &buggy_cfg,
+        tmp.path(),
+        &out_dir,
+        &[
+            "--iterations",
+            "25",
+            "--max-depth",
+            "8",
+            "--concurrency",
+            "0.5",
+            "--seed",
+            "7",
+            "--shrink-budget",
+            "20",
+        ],
+    );
 
     assert_eq!(
         code, 1,
@@ -371,44 +241,10 @@ fn explore_discovers_and_shrinks_double_refund_race_and_closed_loop_run_reproduc
     assert!(explore_md.contains("repro-1.yaml"));
     assert!(explore_md.contains("repro-1-replay.html"));
 
-    // Closed-loop proof 1: `anabasis run <repro-1.yaml>` against the SAME buggy server -> exit 1 (Fail)!
-    let run_buggy_out = tmp.path().join("repro-run-buggy");
-    let (rcode, _rout, rjson, rerr) = run_bin(&[
-        "--config",
-        buggy_cfg.to_str().unwrap(),
-        "--workdir",
-        workdir.to_str().unwrap(),
-        "run",
-        repro_yaml_path.to_str().unwrap(),
-        "--out",
-        run_buggy_out.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        rcode, 1,
-        "closed-loop `anabasis run repro-1.yaml` on buggy server must exit 1 (Fail):\nstdout:\n{rjson}\nstderr:\n{rerr}\nyaml:\n{raw_yaml}"
-    );
+    // Closed-loop proof: fails on buggy server, passes (conforms) on clean server.
+    let (rjson, cjson) =
+        assert_repro_fails_buggy_and_passes_clean(&buggy_cfg, tmp.path(), &repro_yaml_path);
     assert_eq!(rjson["outcome"], "fail");
-
-    // Closed-loop proof 2: the EXACT same `repro-1.yaml` PASSES (exit 0, conforms) on a clean server!
-    let clean_server = WalletServer::start(WalletMode::Clean);
-    let clean_dir = tmp.path().join("clean-cfg-dir");
-    std::fs::create_dir_all(&clean_dir).unwrap();
-    let clean_cfg = write_wallet_config(&clean_dir, clean_server.port);
-    let run_clean_out = tmp.path().join("repro-run-clean");
-    let (ccode, _cout, cjson, cerr) = run_bin(&[
-        "--config",
-        clean_cfg.to_str().unwrap(),
-        "--workdir",
-        workdir.to_str().unwrap(),
-        "run",
-        repro_yaml_path.to_str().unwrap(),
-        "--out",
-        run_clean_out.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        ccode, 0,
-        "shrunk repro-1.yaml must PASS on clean server:\nstdout:\n{cjson}\nstderr:\n{cerr}\nyaml:\n{raw_yaml}"
-    );
     assert_eq!(cjson["outcome"], "pass");
     assert_eq!(cjson["formal"]["status"], "conforms");
 }
@@ -435,30 +271,9 @@ fn explore_asks_for_what_the_model_forbids_and_its_repro_stands_alone() {
         let server = WalletServer::start(mode);
         let tmp = tempfile::tempdir().unwrap();
         let cfg = write_wallet_config(tmp.path(), server.port);
-        let map_path = tmp.path().join("action_map.yaml");
-        std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
-        let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
-        let workdir = tmp.path().join("workdir");
         let out_dir = tmp.path().join("out");
-        let run = |cfg: &Path, args: &[&str]| {
-            let global = ["--config", cfg.to_str().unwrap(), "--workdir"];
-            let workdir = [workdir.to_str().unwrap()];
-            run_bin(&[&global[..], &workdir[..], args].concat())
-        };
-        let (code, _, json, stderr) = run(
-            &cfg,
-            &[
-                "explore",
-                "--spec",
-                wallet_tla.to_str().unwrap(),
-                "--map",
-                map_path.to_str().unwrap(),
-                "--concurrency",
-                "0",
-                "--out",
-                out_dir.to_str().unwrap(),
-            ],
-        );
+        let (code, json, stderr) =
+            explore_wallet(&cfg, tmp.path(), &out_dir, &["--concurrency", "0"]);
         assert_eq!(code, 1, "{mode:?}: {json}\n{stderr}");
         assert!(json["forbidden_calls"].as_u64().unwrap() > 0);
         let bug = &json["shrunk_repros"][0];
@@ -473,21 +288,9 @@ fn explore_asks_for_what_the_model_forbids_and_its_repro_stands_alone() {
         assert_eq!(steps, if crash { 1 } else { 2 }, "{mode:?}: {bug}");
 
         let repro = out_dir.join("repro-1.yaml");
-        let yaml = std::fs::read_to_string(&repro).unwrap();
-        let (code, _, json, stderr) = run(&cfg, &["run", repro.to_str().unwrap()]);
-        assert_eq!(code, 1, "{mode:?}: {json}\n{stderr}\n{yaml}");
-        let clean = WalletServer::start(WalletMode::Clean);
-        let clean_dir = tmp.path().join("clean");
-        std::fs::create_dir_all(&clean_dir).unwrap();
-        let clean_cfg = write_wallet_config(&clean_dir, clean.port);
-        let (code, _, json, stderr) = run(&clean_cfg, &["run", repro.to_str().unwrap()]);
-        assert_eq!(code, 0, "{mode:?}: {json}\n{stderr}\n{yaml}");
+        assert_repro_fails_buggy_and_passes_clean(&cfg, tmp.path(), &repro);
     }
 }
-
-// -----------------------------------------------------------------------------
-// E2E Test 3: Buggy API with concurrent OpenAndDebit overdraft (available < 0)
-// -----------------------------------------------------------------------------
 
 #[test]
 fn explore_discovers_concurrent_overdraft_and_shrinks_to_single_race_step() {
@@ -497,7 +300,7 @@ fn explore_discovers_concurrent_overdraft_and_shrinks_to_single_race_step() {
     let map_path = tmp.path().join("action_map.yaml");
     let workdir = tmp.path().join("workdir");
     let out_dir = tmp.path().join("explore-bug-overdraft");
-    std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
+    std::fs::write(&map_path, WALLET_ACTION_MAP_YAML).unwrap();
 
     let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
     // Override InitialBalance = 5 so only 1 OpenAndDebit (Required=4) is legally allowed.
@@ -581,10 +384,6 @@ INVARIANTS
     assert_eq!(rjson["outcome"], "fail");
 }
 
-// -----------------------------------------------------------------------------
-// E2E Test 4: Invalid inputs (exit 3) & unreachable service (exit 2)
-// -----------------------------------------------------------------------------
-
 #[test]
 fn explore_invalid_inputs_exit_3_and_unreachable_service_exit_2() {
     let tmp = tempfile::tempdir().unwrap();
@@ -592,7 +391,7 @@ fn explore_invalid_inputs_exit_3_and_unreachable_service_exit_2() {
     let cfg_path = write_wallet_config(tmp.path(), dead_port);
     let map_path = tmp.path().join("action_map.yaml");
     let workdir = tmp.path().join("workdir");
-    std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
+    std::fs::write(&map_path, WALLET_ACTION_MAP_YAML).unwrap();
 
     let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
 
@@ -694,11 +493,6 @@ services:
     assert_eq!(json["bugs_found"], 0);
     assert_eq!(json["inconclusive_runs"], 1);
 }
-
-// -----------------------------------------------------------------------------
-// E2E Test 5: Formal invariant violation (`formal_invariant` + `invariant_name`)
-// and strict shrinking (`shrunk_steps < original_steps`)
-// -----------------------------------------------------------------------------
 
 #[test]
 fn explore_reports_formal_invariant_name_and_strictly_shrinks_trace() {
@@ -908,14 +702,10 @@ internal:
     );
 }
 
-// -----------------------------------------------------------------------------
-// `--require`, `--swarm`, `--budget-min` and `--dry-run`
-// -----------------------------------------------------------------------------
-
 /// `anabasis explore` on the wallet model with `extra` flags after the common ones.
 fn explore_wallet(cfg: &Path, tmp: &Path, out: &Path, extra: &[&str]) -> (i32, Value, String) {
     let map_path = tmp.join("action_map.yaml");
-    std::fs::write(&map_path, wallet_action_map_yaml()).unwrap();
+    std::fs::write(&map_path, WALLET_ACTION_MAP_YAML).unwrap();
     let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
     let mut args = vec![
         "--config",
@@ -1096,38 +886,8 @@ fn explore_swarm_finds_the_race_and_its_repro_stands_alone() {
     assert_eq!(json["bugs_found"], 1);
 
     let repro = out.join("repro-1.yaml");
-    let (rcode, _, rjson, rerr) = run_bin(&[
-        "--config",
-        cfg.to_str().unwrap(),
-        "--workdir",
-        tmp.path().to_str().unwrap(),
-        "run",
-        repro.to_str().unwrap(),
-        "--out",
-        tmp.path().join("repro-buggy").to_str().unwrap(),
-    ]);
-    assert_eq!(rcode, 1, "{rjson}\n{rerr}");
-
-    let clean = WalletServer::start(WalletMode::Clean);
-    let clean_dir = tmp.path().join("clean");
-    std::fs::create_dir_all(&clean_dir).unwrap();
-    let clean_cfg = write_wallet_config(&clean_dir, clean.port);
-    let (ccode, _, cjson, cerr) = run_bin(&[
-        "--config",
-        clean_cfg.to_str().unwrap(),
-        "--workdir",
-        tmp.path().to_str().unwrap(),
-        "run",
-        repro.to_str().unwrap(),
-        "--out",
-        tmp.path().join("repro-clean").to_str().unwrap(),
-    ]);
-    assert_eq!(ccode, 0, "{cjson}\n{cerr}");
+    assert_repro_fails_buggy_and_passes_clean(&cfg, tmp.path(), &repro);
 }
-
-// -----------------------------------------------------------------------------
-// Walks without an answer
-// -----------------------------------------------------------------------------
 
 /// A walk that the environment cut short is made again. If that fails too, it has no answer, and
 /// the other walks passing does not make it green.

@@ -10,6 +10,9 @@
 //!    file), the answer of each removed tool, JSON-RPC error codes, and clean EOF shutdown.
 //! 4. Removed commands: exit 3 and the command to run instead.
 
+#[path = "support/cli.rs"]
+mod cli;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -18,21 +21,8 @@ use std::thread;
 
 use anabasis::mcp::{PROTOCOL_VERSION, TOOL_NAMES};
 use anabasis::suite::{SuiteItem, SuiteOutput, SuiteStatus};
+use cli::{ANABASIS_BIN, run_bin};
 use serde_json::{Value, json};
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
-    let out = Command::new(ANABASIS_BIN)
-        .args(args)
-        .output()
-        .expect("spawn anabasis CLI");
-    let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, parsed, stderr)
-}
 
 fn write_suite_json(path: &Path, status: SuiteStatus, replay_rel: Option<&str>) {
     let dir = path.parent().unwrap();

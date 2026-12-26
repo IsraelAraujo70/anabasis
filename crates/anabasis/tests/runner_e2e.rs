@@ -2,12 +2,14 @@
 //! API) against real loopback HTTP servers, real spawned fake providers, and a
 //! real loopback RESP2 Redis server.
 
+#[path = "support/http_server.rs"]
+mod http_server;
 #[path = "support/ports.rs"]
 mod ports;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{BufReader, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,127 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anabasis::redis::{Resp, read_resp};
+use http_server::{HttpTestServer, is_port_open};
 use serde_json::{Value, json};
 
 const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn is_port_open(port: u16) -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
-}
-
-// -----------------------------------------------------------------------------
-// Minimal loopback HTTP test server
-// -----------------------------------------------------------------------------
-
-struct HttpTestServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl HttpTestServer {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&str, &str, &[(String, String)], &[u8]) -> (u16, Vec<(&'static str, String)>, String)
-            + Send
-            + Sync
-            + 'static,
-    {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = shutdown.clone();
-        let handler = Arc::new(handler);
-
-        let handle = std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let h = handler.clone();
-                        std::thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let mut reader = BufReader::new(stream.try_clone().unwrap());
-                            let mut req_line = String::new();
-                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let mut parts = req_line.split_whitespace();
-                            let method = parts.next().unwrap_or("GET").to_string();
-                            let path = parts.next().unwrap_or("/").to_string();
-
-                            let mut headers = Vec::new();
-                            let mut content_len = 0usize;
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                    break;
-                                }
-                                if let Some((k, v)) = line.split_once(':') {
-                                    let kl = k.trim().to_ascii_lowercase();
-                                    let vt = v.trim().to_string();
-                                    if kl == "content-length" {
-                                        content_len = vt.parse().unwrap_or(0);
-                                    }
-                                    headers.push((kl, vt));
-                                }
-                            }
-                            let mut body = vec![0u8; content_len];
-                            if content_len > 0 {
-                                let _ = reader.read_exact(&mut body);
-                            }
-
-                            let (status, extra_headers, resp_body) =
-                                h(&method, &path, &headers, &body);
-                            let reason = match status {
-                                200 => "OK",
-                                201 => "Created",
-                                400 => "Bad Request",
-                                404 => "Not Found",
-                                409 => "Conflict",
-                                500 => "Internal Server Error",
-                                _ => "Status",
-                            };
-                            let mut raw = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                                resp_body.len()
-                            );
-                            for (hk, hv) in extra_headers {
-                                raw.push_str(&format!("{hk}: {hv}\r\n"));
-                            }
-                            raw.push_str("\r\n");
-                            raw.push_str(&resp_body);
-                            let _ = stream.write_all(raw.as_bytes());
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            port,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for HttpTestServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
 
 // -----------------------------------------------------------------------------
 // Stateful in-memory loopback RESP2 Redis server
@@ -324,17 +209,9 @@ fn run_cli(config: &Path, spec: &Path, extra_args: &[&str]) -> (i32, Value, Stri
 #[test]
 fn cli_run_maps_pass_fail_inconclusive_and_sha_exit_codes() {
     let srv = HttpTestServer::start(|_method, path, _headers, _body| match path {
-        "/ok" => (
-            200,
-            vec![],
-            json!({"status": "READY", "id": "item-1"}).to_string(),
-        ),
-        "/bad" => (
-            500,
-            vec![],
-            json!({"message": "unexpected boom"}).to_string(),
-        ),
-        _ => (404, vec![], json!({"error": "not found"}).to_string()),
+        "/ok" => (200, json!({"status": "READY", "id": "item-1"}).to_string()),
+        "/bad" => (500, json!({"message": "unexpected boom"}).to_string()),
+        _ => (404, json!({"error": "not found"}).to_string()),
     });
 
     let dir = tempfile::tempdir().unwrap();
@@ -478,16 +355,15 @@ fn e2e_http_concurrent_barrier_cross_group_save_and_forged_ip() {
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
             if idx == 0 {
-                (201, vec![], json!({"id": "res-777", "ip": xff}).to_string())
+                (201, json!({"id": "res-777", "ip": xff}).to_string())
             } else {
                 (
                     409,
-                    vec![],
                     json!({"existing": {"id": "res-777"}, "ip": xff}).to_string(),
                 )
             }
         } else {
-            (404, vec![], "{}".to_string())
+            (404, "{}".to_string())
         }
     });
 
@@ -566,20 +442,12 @@ fn e2e_wait_until_retries_until_match() {
         if path == "/job" {
             let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
             if n < 3 {
-                (
-                    200,
-                    vec![],
-                    json!({"state": "PENDING", "attempt": n}).to_string(),
-                )
+                (200, json!({"state": "PENDING", "attempt": n}).to_string())
             } else {
-                (
-                    200,
-                    vec![],
-                    json!({"state": "DONE", "attempt": n}).to_string(),
-                )
+                (200, json!({"state": "DONE", "attempt": n}).to_string())
             }
         } else {
-            (404, vec![], "{}".to_string())
+            (404, "{}".to_string())
         }
     });
 
@@ -646,7 +514,7 @@ fn e2e_http_rate_limit_keeps_each_route_under_the_limit_of_the_service() {
             .iter()
             .filter(|t| now - **t < Duration::from_millis(400));
         let status = if recent.count() > 3 { 429 } else { 200 };
-        (status, vec![], "{}".to_string())
+        (status, "{}".to_string())
     });
 
     let dir = tempfile::tempdir().unwrap();
@@ -725,11 +593,10 @@ fn e2e_redis_seed_read_write_and_full_secret_redaction() {
             *seen_c.lock().unwrap() = v["code"].as_str().unwrap_or_default().to_string();
             (
                 200,
-                vec![],
                 json!({"verified": true, "echo": v["code"]}).to_string(),
             )
         } else {
-            (404, vec![], "{}".to_string())
+            (404, "{}".to_string())
         }
     });
 

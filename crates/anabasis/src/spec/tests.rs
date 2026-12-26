@@ -151,13 +151,27 @@ steps:
 
 #[test]
 fn rejects_pt_br_aliases_and_unknown_fields() {
-    let pt_br = r#"
+    let with_unknown_root = r#"
 id: legacy-pt
+title: Valid title
+source: unit-test
 titulo: Em portugues
-fonte: teste
-passos: []
+steps:
+  - type: http
+    name: health
+    service: api
+    method: GET
+    path: /health
+    expect: { status: 200 }
 "#;
-    assert!(ReproductionSpec::parse_str(pt_br).is_err());
+    let err = format!(
+        "{:#}",
+        ReproductionSpec::parse_str(with_unknown_root).unwrap_err()
+    );
+    assert!(
+        err.contains("unknown field `titulo`"),
+        "expected unknown root field error, got: {err}"
+    );
 }
 
 #[test]

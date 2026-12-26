@@ -631,79 +631,26 @@ fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
             lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
         )
         .unwrap();
-        (ev.clone(), steps, ev.join("replay.html"))
+        (ev, steps)
     };
 
-    let (ev_pass, steps_pass, html_pass) = make_ev("ok", true);
-    let (ev_fail, steps_fail, html_fail) = make_ev("fail", true);
-    let (ev_nomd, steps_nomd, html_nomd) = make_ev("no-md", false);
+    let (ev_pass, steps_pass) = make_ev("ok", true);
+    let (ev_fail, steps_fail) = make_ev("fail", true);
+    let (ev_nomd, steps_nomd) = make_ev("no-md", false);
 
     let mut items = vec![
         SuiteItem {
-            id: "ok".into(),
-            title: "ok".into(),
-            tags: Vec::new(),
-            file: PathBuf::from("ok.yaml"),
             status: SuiteStatus::Pass,
-            summary: "ok".into(),
             evidence: Some(steps_pass),
-            replay: None,
-            failed_step: None,
-            forged_ip: false,
-            retried_after_inconclusive: false,
-            warning: None,
-            formal: None,
-            cause: None,
-            phases: Default::default(),
-            attempts: 1,
-            duration_ms: 10,
-            attempt_evidence_dir: Some(ev_pass),
-            attempt_replay_html: Some(html_pass),
-            attempt_formal_report: None,
+            ..failed_item("ok", &ev_pass, "replay.html")
         },
         SuiteItem {
-            id: "fail".into(),
-            title: "fail".into(),
-            tags: Vec::new(),
-            file: PathBuf::from("fail.yaml"),
-            status: SuiteStatus::Fail,
-            summary: "expected 404".into(),
             evidence: Some(steps_fail),
-            replay: None,
-            failed_step: None,
-            forged_ip: false,
-            retried_after_inconclusive: false,
-            warning: None,
-            formal: None,
-            cause: None,
-            phases: Default::default(),
-            attempts: 2,
-            duration_ms: 20,
-            attempt_evidence_dir: Some(ev_fail),
-            attempt_replay_html: Some(html_fail),
-            attempt_formal_report: None,
+            ..failed_item("fail", &ev_fail, "replay.html")
         },
         SuiteItem {
-            id: "no-md".into(),
-            title: "no-md".into(),
-            tags: Vec::new(),
-            file: PathBuf::from("no-md.yaml"),
-            status: SuiteStatus::Fail,
-            summary: "missing md".into(),
             evidence: Some(steps_nomd),
-            replay: None,
-            failed_step: None,
-            forged_ip: false,
-            retried_after_inconclusive: false,
-            warning: None,
-            formal: None,
-            cause: None,
-            phases: Default::default(),
-            attempts: 2,
-            duration_ms: 20,
-            attempt_evidence_dir: Some(ev_nomd),
-            attempt_replay_html: Some(html_nomd),
-            attempt_formal_report: None,
+            ..failed_item("no-md", &ev_nomd, "replay.html")
         },
     ];
 
@@ -749,28 +696,7 @@ fn collect_failed_replays_refuses_symlinks_escaping_evidence() {
     std::fs::write(ev.path().join("replay.md"), "md").unwrap();
 
     let out = tempfile::tempdir().unwrap();
-    let mut items = vec![SuiteItem {
-        id: "sym".into(),
-        title: "sym".into(),
-        tags: Vec::new(),
-        file: PathBuf::from("sym.yaml"),
-        status: SuiteStatus::Fail,
-        summary: "boom".into(),
-        evidence: None,
-        replay: None,
-        failed_step: None,
-        forged_ip: false,
-        retried_after_inconclusive: false,
-        warning: None,
-        formal: None,
-        cause: None,
-        phases: Default::default(),
-        attempts: 2,
-        duration_ms: 10,
-        attempt_evidence_dir: Some(ev.path().to_path_buf()),
-        attempt_replay_html: Some(ev.path().join("replay.html")),
-        attempt_formal_report: None,
-    }];
+    let mut items = vec![failed_item("sym", ev.path(), "replay.html")];
 
     collect_failed_replays(out.path(), &mut items);
     assert_eq!(items[0].replay, None);
@@ -782,28 +708,7 @@ fn collect_failed_replays_refuses_symlinks_escaping_evidence() {
     std::fs::write(ev2.path().join("replay.html"), "<html>ok</html>").unwrap();
     symlink(&secret_file, ev2.path().join("replay.md")).unwrap();
 
-    let mut items2 = vec![SuiteItem {
-        id: "sym2".into(),
-        title: "sym2".into(),
-        tags: Vec::new(),
-        file: PathBuf::from("sym2.yaml"),
-        status: SuiteStatus::Fail,
-        summary: "boom".into(),
-        evidence: None,
-        replay: None,
-        failed_step: None,
-        forged_ip: false,
-        retried_after_inconclusive: false,
-        warning: None,
-        formal: None,
-        cause: None,
-        phases: Default::default(),
-        attempts: 2,
-        duration_ms: 10,
-        attempt_evidence_dir: Some(ev2.path().to_path_buf()),
-        attempt_replay_html: Some(ev2.path().join("replay.html")),
-        attempt_formal_report: None,
-    }];
+    let mut items2 = vec![failed_item("sym2", ev2.path(), "replay.html")];
 
     collect_failed_replays(out.path(), &mut items2);
     assert_eq!(items2[0].replay, None);
@@ -896,28 +801,7 @@ fn collect_failed_replays_refuses_symlink_dirs_in_source_and_destination() {
     symlink(outside.path(), ev.path().join("nested")).unwrap();
 
     let out = tempfile::tempdir().unwrap();
-    let mut items = vec![SuiteItem {
-        id: "dir-escape".into(),
-        title: "dir-escape".into(),
-        tags: Vec::new(),
-        file: PathBuf::from("dir-escape.yaml"),
-        status: SuiteStatus::Fail,
-        summary: "boom".into(),
-        evidence: None,
-        replay: None,
-        failed_step: None,
-        forged_ip: false,
-        retried_after_inconclusive: false,
-        warning: None,
-        formal: None,
-        cause: None,
-        phases: Default::default(),
-        attempts: 2,
-        duration_ms: 10,
-        attempt_evidence_dir: Some(ev.path().to_path_buf()),
-        attempt_replay_html: Some(ev.path().join("nested/replay.html")),
-        attempt_formal_report: None,
-    }];
+    let mut items = vec![failed_item("dir-escape", ev.path(), "nested/replay.html")];
     collect_failed_replays(out.path(), &mut items);
     assert_eq!(items[0].replay, None);
     assert!(!out.path().join("replays/dir-escape.html").exists());
@@ -931,11 +815,18 @@ fn collect_failed_replays_refuses_symlink_dirs_in_source_and_destination() {
     let dest_escape = tempfile::tempdir().unwrap();
     symlink(dest_escape.path(), out2.path().join("replays")).unwrap();
 
-    let mut items2 = vec![SuiteItem {
-        id: "dest-escape".into(),
-        title: "dest-escape".into(),
+    let mut items2 = vec![failed_item("dest-escape", ev_good.path(), "replay.html")];
+    collect_failed_replays(out2.path(), &mut items2);
+    assert_eq!(items2[0].replay, None);
+    assert!(!dest_escape.path().join("dest-escape.html").exists());
+}
+
+fn failed_item(id: &str, evidence_dir: &Path, replay_html: &str) -> SuiteItem {
+    SuiteItem {
+        id: id.into(),
+        title: id.into(),
         tags: Vec::new(),
-        file: PathBuf::from("dest-escape.yaml"),
+        file: PathBuf::from(format!("{id}.yaml")),
         status: SuiteStatus::Fail,
         summary: "boom".into(),
         evidence: None,
@@ -949,13 +840,10 @@ fn collect_failed_replays_refuses_symlink_dirs_in_source_and_destination() {
         phases: Default::default(),
         attempts: 2,
         duration_ms: 10,
-        attempt_evidence_dir: Some(ev_good.path().to_path_buf()),
-        attempt_replay_html: Some(ev_good.path().join("replay.html")),
+        attempt_evidence_dir: Some(evidence_dir.to_path_buf()),
+        attempt_replay_html: Some(evidence_dir.join(replay_html)),
         attempt_formal_report: None,
-    }];
-    collect_failed_replays(out2.path(), &mut items2);
-    assert_eq!(items2[0].replay, None);
-    assert!(!dest_escape.path().join("dest-escape.html").exists());
+    }
 }
 
 #[test]

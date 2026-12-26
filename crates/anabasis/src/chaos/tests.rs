@@ -236,14 +236,29 @@ fn timeout_after_accept_fires_callback_and_closes_without_response() {
     assert_eq!(cbs[0]["headers"]["x-call"], "1");
 }
 
-/// A provider whose fault sends `path` and `body`, made from a request, twice.
-fn gateway_that_calls_back(path: &str, body: Option<Value>) -> RunningChaosProviders {
-    let cfg = ChaosProviderConfig {
-        name: "gw".into(),
+fn bare_provider(name: &str) -> ChaosProviderConfig {
+    ChaosProviderConfig {
+        name: name.into(),
         env_var: None,
         port: None,
         routes: vec![],
-    };
+    }
+}
+
+fn hook_cb(body: serde_json::Value) -> ChaosCallback {
+    ChaosCallback {
+        service: "app".into(),
+        method: HttpMethod::Post,
+        path: "/hook".into(),
+        headers: BTreeMap::new(),
+        body: Some(body),
+        body_text: None,
+    }
+}
+
+/// A provider whose fault sends `path` and `body`, made from a request, twice.
+fn gateway_that_calls_back(path: &str, body: Option<Value>) -> RunningChaosProviders {
+    let cfg = bare_provider("gw");
     let running = start_chaos_providers(&[cfg], &EnvGuardConfig::default(), Ok, None).unwrap();
     let fault = ChaosFault::Duplicate {
         times: 2,
@@ -293,12 +308,7 @@ fn whoever_sees_the_call_sees_that_its_callback_was_not_sent() {
 
 #[test]
 fn drop_closes_immediately_with_accepted_false() {
-    let cfg = ChaosProviderConfig {
-        name: "drop-gw".into(),
-        env_var: None,
-        port: None,
-        routes: vec![],
-    };
+    let cfg = bare_provider("drop-gw");
     let running = start_chaos_providers(&[cfg], &EnvGuardConfig::default(), Ok, None).unwrap();
     let gw = &running.handles()["drop-gw"];
     gw.set_fault(ChaosFault::Drop, None, 0, None).unwrap();
@@ -316,12 +326,7 @@ fn drop_closes_immediately_with_accepted_false() {
 fn duplicate_and_reorder_deliver_expected_sequences() {
     let cb_srv = EchoCallbackServer::start();
 
-    let cfg = ChaosProviderConfig {
-        name: "hook-gw".into(),
-        env_var: None,
-        port: None,
-        routes: vec![],
-    };
+    let cfg = bare_provider("hook-gw");
     let running = start_chaos_providers(&[cfg], &EnvGuardConfig::default(), Ok, None).unwrap();
     running.set_service_urls(&BTreeMap::from([(
         "app".into(),
@@ -330,14 +335,7 @@ fn duplicate_and_reorder_deliver_expected_sequences() {
     let gw = &running.handles()["hook-gw"];
 
     // Duplicate 2x via manual deliver
-    let dup_cb = ChaosCallback {
-        service: "app".into(),
-        method: HttpMethod::Post,
-        path: "/hook".into(),
-        headers: BTreeMap::new(),
-        body: Some(json!({ "kind": "dup", "id": "d1" })),
-        body_text: None,
-    };
+    let dup_cb = hook_cb(json!({ "kind": "dup", "id": "d1" }));
     let sum = gw
         .deliver(&[dup_cb], Some(2), Some(5), false, None)
         .unwrap();
@@ -355,22 +353,8 @@ fn duplicate_and_reorder_deliver_expected_sequences() {
         None,
     )
     .unwrap();
-    let cb1 = ChaosCallback {
-        service: "app".into(),
-        method: HttpMethod::Post,
-        path: "/hook".into(),
-        headers: BTreeMap::new(),
-        body: Some(json!({ "seq": 1 })),
-        body_text: None,
-    };
-    let cb2 = ChaosCallback {
-        service: "app".into(),
-        method: HttpMethod::Post,
-        path: "/hook".into(),
-        headers: BTreeMap::new(),
-        body: Some(json!({ "seq": 2 })),
-        body_text: None,
-    };
+    let cb1 = hook_cb(json!({ "seq": 1 }));
+    let cb2 = hook_cb(json!({ "seq": 2 }));
     let s1 = gw.deliver(&[cb1], None, None, false, None).unwrap();
     assert_eq!(s1.delivered, 0);
     assert_eq!(s1.buffered, 1);
@@ -482,12 +466,7 @@ fn drop_interrupts_long_delay_immediately_without_hanging() {
 #[test]
 fn replacing_reorder_fault_with_normal_clears_reorder_buffering() {
     let cb_srv = EchoCallbackServer::start();
-    let cfg = ChaosProviderConfig {
-        name: "clear-reorder".into(),
-        env_var: None,
-        port: None,
-        routes: vec![],
-    };
+    let cfg = bare_provider("clear-reorder");
     let running = start_chaos_providers(&[cfg], &EnvGuardConfig::default(), Ok, None).unwrap();
     running.set_service_urls(&BTreeMap::from([(
         "app".into(),
@@ -508,14 +487,7 @@ fn replacing_reorder_fault_with_normal_clears_reorder_buffering() {
     .unwrap();
     gw.set_fault(ChaosFault::Normal, None, 0, None).unwrap();
 
-    let cb = ChaosCallback {
-        service: "app".into(),
-        method: HttpMethod::Post,
-        path: "/hook".into(),
-        headers: BTreeMap::new(),
-        body: Some(json!({ "direct": true })),
-        body_text: None,
-    };
+    let cb = hook_cb(json!({ "direct": true }));
     let summary = gw.deliver(&[cb], None, None, false, None).unwrap();
     assert_eq!(summary.delivered, 1);
     assert_eq!(summary.failed, 0);

@@ -6,37 +6,15 @@
 //!    real Python 3 stdlib wallet server verifying `Pass`, `formal_coverage`, uncovered-action
 //!    witnesses, and `replay.html`.
 
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/live_env.rs"]
 mod live_env;
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use anabasis::config::ProjectConfig;
-use serde_json::Value;
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
-    let out = Command::new(ANABASIS_BIN)
-        .args(args)
-        .output()
-        .expect("spawn anabasis CLI");
-    let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, parsed, stderr)
-}
+use cli::{repo_root, run_bin};
 
 #[test]
 fn cli_init_and_validate_level1_and_level2() {
