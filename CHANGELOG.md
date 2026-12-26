@@ -17,6 +17,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`check` runs some of the checks of a flow file.** `anabasis check flows/pay.ts --name '*balance*'` tries only the mutants and scenarios with that name, and `--shard 1/2` half of them. Before, both needed a manifest. The report of a selection says how many checks were left out (`only 1 of 28 checks ran`, and `out_of` in `check.json`), also with a manifest. Section 6.2.
 - Library: `SaveSpec::Whole`, `WholeSave`, `Operator::Same`, `Includes`, `Operator::Undefined`, `Operator::Includes`, `Condition.same`, `Condition.undefined` and `Condition.includes`, which only a file of tests gives. No YAML has them, and what a YAML saves and compares is as before.
 
+**Changed**
+
+- **The generated model of a flow file names a wait by its order in the flow, and not by its line.** `Book_bank_22_paid` is now `Book_bank_3_paid`, in `anabasis/.dist` and in the `trace` of `check.json`. A line that moves is no longer another model. The `story` of a counterexample and the comments of the model still have the lines of the file. No verdict changes.
+
 **Fixed**
 
 - **`{log}` of a provider is a whole path.** With a relative `--out`, a fake provider got a path from the folder of the command, and it runs in the folder of the evidence. One that writes its calls there failed, and the request to it had no answer.
