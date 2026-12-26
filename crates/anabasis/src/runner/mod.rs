@@ -977,14 +977,16 @@ fn environment_of(
     )
 }
 
-/// What was seen, for the evidence, and the variables of the spec that no service was seen to have,
-/// for the `warning` of the result: a pass may be of a service that runs without them.
+/// What was seen, for the evidence, and what was not, for the `warning` of the result: the variables
+/// of the spec that no service was seen to have, as a pass may be of a service that runs without
+/// them, and a provider that may be open to the network.
 fn verify_environment(
     config: &ProjectConfig,
     target: &RunTarget,
 ) -> Result<(String, Value, Option<String>)> {
     let mut notes = Vec::new();
     let mut unseen = Vec::new();
+    let mut warnings = Vec::new();
     let mut observed = Map::new();
 
     let requested_env: Vec<(&String, &String)> = target.requested_env().collect();
@@ -1042,11 +1044,13 @@ fn verify_environment(
     }
 
     if !target.providers.is_empty() {
-        let live = provider::verify_providers_alive(&target.providers)?;
+        let (live, unseen) = provider::look_at_providers(&target.providers)?;
         for (name, addrs) in live {
             observed.insert(format!("provider:{name}"), json!(addrs));
             notes.push(format!("provider:{name} listening"));
         }
+        notes.extend(unseen.iter().cloned());
+        warnings.extend(unseen);
     }
 
     for (name, handle) in &target.chaos_providers {
@@ -1064,23 +1068,23 @@ fn verify_environment(
         unseen.push("there is no service to give them to".into());
     }
     let asked: Vec<&str> = requested_env.iter().map(|(k, _)| k.as_str()).collect();
-    let warning = (!asked.is_empty() && !unseen.is_empty()).then(|| {
-        format!(
+    if !asked.is_empty() && !unseen.is_empty() {
+        let warning = format!(
             "nobody looked at whether the service has {}: {}",
             asked.join(", "),
             unseen.join(", ")
-        )
-    });
-    if target.services.is_empty()
-        && let Some(warning) = &warning
-    {
-        notes.push(warning.clone());
+        );
+        if target.services.is_empty() {
+            notes.push(warning.clone());
+        }
+        warnings.push(warning);
     }
     let summary = if notes.is_empty() {
         "environment ready".to_string()
     } else {
         notes.join("; ")
     };
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     Ok((summary, Value::Object(observed), warning))
 }
 

@@ -8,7 +8,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
-**What may turn red when you update.** Five things that went on without a word now stop a command or a run:
+**What may turn red when you update.** Six things that went on without a word now stop a command or a run:
 
 | When | Before | What to do |
 |---|---|---|
@@ -17,6 +17,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 | The `pid_file` of a service has the number of a process that ended, or of another user | Its environment was not looked at, and the run went on | Fix the `pid_file`, or take it out of `anabasis.yaml`. The run is `Inconclusive`, cause `environment` |
 | The callback of a `chaos` fault takes a field that the request does not have | Nothing was sent, and the run went on as if it had been | Fix the field. If only one of the calls has it, give the fault its `route_path`. The run is `Inconclusive`, cause `spec` |
 | `check` runs with `--jobs` above `1` and the checks together pass `--max-memory-mb` (4096 MB by default for a flow file) | Each check was counted from its own starting memory, so concurrent checks could stack past the ceiling | Raise `--max-memory-mb` (or `memoryMb` in `limits(...)`), or run with fewer `--jobs`. A stopped check ends in `budget` (exit `2`) |
+| A provider listens on every address of the machine, as `listen(port)` does in Node, on a Linux without the program `ss`, such as many containers | It was taken for one on loopback, and it was open to the network during the run. With `ss`, it was already refused | Give the address: `listen(port, '127.0.0.1')`. The run is `Inconclusive`, cause `environment` |
 
 **Added**
 
@@ -35,6 +36,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`down` does not kill a process that only has the number of the service.** With a `pid_file` left behind by a run that was cut short, or from before the machine restarted, the number could be of another process by then. One that started after the file was written is left alone, and the output says so. On Linux, `down` does not wait any more for a service that has already ended.
 - **`doctor` finds the compose file where `run` does:** at the root of `repo` first, and then beside `anabasis.yaml`. It called a project unhealthy when the file was only at the root.
 - **A port whose server hangs is not taken for a free one.** Such a server has the port and takes no connection. Once its queue was full, `doctor` said that the port was free, and `run` started a service or a provider on it, which died with `EADDRINUSE`. On Linux and macOS, only a port that refuses a connection is free now: `run` waits for it where it already waited, and says that it is in use. The run is `Inconclusive`, cause `environment`, as before.
+- **A provider that is open to the network is refused on every Linux.** Where a provider listens was asked to `ss`. Without that program nobody looked, and `providers.json` said `127.0.0.1` all the same. It is read from `/proc` now. On macOS and Windows, which do not say it, the run goes on and its `warning` says that nobody looked. A provider that a shell starts (`npm run`) is found by its port.
 - **`check --max-memory-mb` now applies to the whole process**, as the contract says (#326). Before, each check measured only how much the process grew after it started, so memory left behind by an earlier check or held by concurrent `--jobs` could stack past the ceiling. Freed heap pages are now returned to the OS between checks, and a check stopped by a memory or time limit exits without allocating merge buffers.
 - **Two projects on one MySQL 5.7 do not close the connections of each other.** Before a database is put back, what the services have open in it is closed. 5.7 says that whoever reads the triggers of the server is in each database in turn, and anabasis reads them, so another project could stop with `server disconnected`. Now a connection is closed only when it is surely of that database. When one cannot be closed in 8 s, the database is not put back, and the error says which one it is. Before, the run went on. The same goes for one that 5.7 keeps after it was killed, which is a defect of 5.7: the run is inconclusive, and the error says to restart MySQL. 8.0 was never affected. Section 3.3.1.
 
