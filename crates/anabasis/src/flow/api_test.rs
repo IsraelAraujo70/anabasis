@@ -68,8 +68,9 @@ pub(crate) fn is_api_test(path: &Path) -> bool {
         return false;
     }
     // One that cannot be read is told as an error, and never left out of a folder.
-    let Ok(text) = std::fs::read(path) else {
-        return !path.is_dir();
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound && !path.is_dir(),
     };
     let text = String::from_utf8_lossy(&text);
     let allocator = Allocator::default();

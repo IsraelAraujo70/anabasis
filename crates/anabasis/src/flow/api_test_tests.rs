@@ -331,6 +331,7 @@ fn a_broken_file_of_tests_is_still_one() {
     )
     .unwrap();
     assert!(is_api_test(&dir.path().join("b.ts")));
+    assert!(!is_api_test(&dir.path().join("none.ts")));
     assert!(!is("import { test } from 'other'"));
     assert!(!is("import { flow, scenario } from 'anabasis'"));
     assert!(!is("import { flow } from 'anabasis'\nflow("));
