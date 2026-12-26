@@ -2348,6 +2348,9 @@ impl<'a> Checker<'a> {
         let found = {
             let done = crate::par::init(self, &found, events);
             self.sync_stats();
+            if let Some(r) = self.stopped() {
+                return Some(r);
+            }
             found.into_iter().skip(done)
         };
         for s in found {
@@ -3184,7 +3187,7 @@ impl<'a> Checker<'a> {
         }
         self.ev.trace_at.take();
         #[cfg(not(target_arch = "wasm32"))]
-        crate::par::finish(self);
+        crate::par::finish(self, r.status == "cancelled");
         if self.lean {
             if let Some(Err(e)) = r.trace.as_mut().map(|t| self.rebuild_trace(t)) {
                 r = self.not_rebuilt(&e);

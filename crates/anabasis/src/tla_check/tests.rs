@@ -1182,3 +1182,155 @@ Spec == Init /\ [][Next]_x
         );
     }
 }
+
+#[test]
+fn memory_limit_and_cancellation_never_report_pass() {
+    // A passing model must return Budget(MaxMemory) — never Pass — when the
+    // process memory ceiling is exceeded, with both 1 and multiple workers.
+    let dir = grid("Holds");
+    for workers in [1, 4] {
+        let r = run_grid(
+            &dir,
+            Limits {
+                max_memory: Some(1),
+                workers,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            r.actual,
+            Actual::Budget(BudgetKind::MaxMemory),
+            "workers={workers}"
+        );
+        assert!(r.trace.is_empty());
+    }
+    // Same guarantee for an immediately expired timeout.
+    for workers in [1, 4] {
+        let r = run_grid(
+            &dir,
+            Limits {
+                timeout: Some(Duration::ZERO),
+                workers,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            r.actual,
+            Actual::Budget(BudgetKind::Timeout),
+            "workers={workers}"
+        );
+    }
+    // Cancelling a recorded-graph temporal model (e.g. using TLCGet("level"))
+    // mid-level under multiple workers must return Budget, never panic or Pass.
+    let live = tempfile::tempdir().unwrap();
+    write(
+        live.path(),
+        "LiveCancel.tla",
+        "---- MODULE LiveCancel ----\nEXTENDS Naturals, TLC\nVARIABLES x, y, z\n\
+         vars == <<x, y, z>>\n\
+         Init == x = 0 /\\ y = 0 /\\ z = 0\n\
+         Next == (x < 200 /\\ x' = x + 1 /\\ UNCHANGED <<y, z>>)\n\
+              \\/ (y < 200 /\\ y' = y + 1 /\\ UNCHANGED <<x, z>>)\n\
+              \\/ (z < 200 /\\ z' = z + 1 /\\ UNCHANGED <<x, y>>)\n\
+         Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n\
+         Live == <>(x = 200 /\\ y = 200 /\\ z = 200 /\\ TLCGet(\"level\") > 0)\n====\n",
+    );
+    write(
+        live.path(),
+        "LiveCancel.cfg",
+        "SPECIFICATION Spec\nPROPERTY Live\n",
+    );
+    for timeout_ms in [50_u64, 150, 300] {
+        let r = run_model(
+            &live.path().join("LiveCancel.tla"),
+            &live.path().join("LiveCancel.cfg"),
+            Limits {
+                timeout: Some(Duration::from_millis(timeout_ms)),
+                workers: 4,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            r.actual,
+            Actual::Budget(BudgetKind::Timeout),
+            "recorded-graph cancel at {timeout_ms}ms must return Budget, not panic or Pass"
+        );
+        assert!(r.trace.is_empty());
+    }
+}
+
+#[test]
+fn invariant_temporal_and_deadlock_verdicts_match_across_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r#"---- MODULE Kinds ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Step ==
+    \/ (x < 3 /\ x' = x + 1 /\ UNCHANGED y)
+    \/ (y < 3 /\ y' = y + 1 /\ UNCHANGED x)
+Next == Step
+Spec == Init /\ [][Next]_<<x, y>>
+FairSpec == Spec /\ WF_<<x, y>>(Next)
+InvBad == x + y < 5
+LivenessBad == <>(x = 9)
+====
+"#;
+    let spec_path = write(dir.path(), "Kinds.tla", spec);
+    let cases = [
+        (
+            "inv.cfg",
+            "SPECIFICATION Spec\nINVARIANT InvBad\n",
+            false,
+            Actual::Violates {
+                kind: "invariant".into(),
+                name: "InvBad".into(),
+            },
+        ),
+        (
+            "live.cfg",
+            "SPECIFICATION FairSpec\nPROPERTY LivenessBad\n",
+            false,
+            Actual::Violates {
+                kind: "property".into(),
+                name: "LivenessBad".into(),
+            },
+        ),
+        (
+            "dead.cfg",
+            "SPECIFICATION Spec\n",
+            true,
+            Actual::Violates {
+                kind: "deadlock".into(),
+                name: "Deadlock".into(),
+            },
+        ),
+    ];
+    for (cfg_name, cfg_body, check_deadlock, expected) in cases {
+        let cfg_path = write(dir.path(), cfg_name, cfg_body);
+        let one = run_model(
+            &spec_path,
+            &cfg_path,
+            Limits {
+                check_deadlock,
+                workers: 1,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(one.actual, expected, "{cfg_name}");
+        let four = run_model(
+            &spec_path,
+            &cfg_path,
+            Limits {
+                check_deadlock,
+                workers: 4,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            (four.actual, four.distinct, four.generated, four.depth),
+            (one.actual, one.distinct, one.generated, one.depth),
+            "{cfg_name}: workers=4 must match workers=1"
+        );
+    }
+}

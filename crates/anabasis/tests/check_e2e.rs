@@ -173,3 +173,135 @@ fn the_mcp_tool_runs_a_manifest() {
         "{text}"
     );
 }
+
+#[test]
+fn mid_search_memory_limit_in_subprocess_is_inconclusive_with_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Big.tla"),
+        "---- MODULE Big ----\nEXTENDS Naturals\nVARIABLES a, b, c, d\n\
+         Init == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0\n\
+         Next == (a < 80 /\\ a' = a + 1 /\\ UNCHANGED <<b, c, d>>)\n\
+              \\/ (b < 80 /\\ b' = b + 1 /\\ UNCHANGED <<a, c, d>>)\n\
+              \\/ (c < 80 /\\ c' = c + 1 /\\ UNCHANGED <<a, b, d>>)\n\
+              \\/ (d < 80 /\\ d' = d + 1 /\\ UNCHANGED <<a, b, c>>)\n\
+         Spec == Init /\\ [][Next]_<<a, b, c, d>>\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Big.cfg"), "SPECIFICATION Spec\n").unwrap();
+
+    for workers in ["1", "4"] {
+        let out = Command::new(ANABASIS_BIN)
+            .args([
+                "check",
+                dir.path().join("Big.tla").to_str().unwrap(),
+                "--workers",
+                workers,
+                "--max-memory-mb",
+                "80",
+                "--timeout-s",
+                "30",
+            ])
+            .output()
+            .expect("run anabasis check");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "workers={workers}: expected exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse check json");
+        let item = &report["checks"][0];
+        assert_eq!(item["status"], "budget", "workers={workers}: {item}");
+        assert_eq!(
+            item["actual"]["budget"], "max_memory",
+            "workers={workers}: {item}"
+        );
+        assert!(
+            item["distinct_states"].as_u64().unwrap_or(0) > 0,
+            "workers={workers}: expected mid-search progress before hitting ceiling: {item}"
+        );
+    }
+}
+
+#[test]
+fn small_checks_still_pass_after_a_large_check_hits_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Huge.tla"),
+        "---- MODULE Huge ----\nEXTENDS Naturals\nVARIABLES a, b, c, d, e, log\n\
+         Init == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0 /\\ e = 0 /\\ log = [k \\in 1..8 |-> 0]\n\
+         Next == (a < 49 /\\ a' = a + 1 /\\ log' = [log EXCEPT ![1] = a] /\\ UNCHANGED <<b, c, d, e>>)\n\
+              \\/ (b < 49 /\\ b' = b + 1 /\\ log' = [log EXCEPT ![2] = b] /\\ UNCHANGED <<a, c, d, e>>)\n\
+              \\/ (c < 49 /\\ c' = c + 1 /\\ log' = [log EXCEPT ![3] = c] /\\ UNCHANGED <<a, b, d, e>>)\n\
+              \\/ (d < 49 /\\ d' = d + 1 /\\ log' = [log EXCEPT ![4] = d] /\\ UNCHANGED <<a, b, c, e>>)\n\
+              \\/ (e < 49 /\\ e' = e + 1 /\\ log' = [log EXCEPT ![5] = e] /\\ UNCHANGED <<a, b, c, d>>)\n\
+         Spec == Init /\\ [][Next]_<<a, b, c, d, e, log>>\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Huge.cfg"), "SPECIFICATION Spec\n").unwrap();
+    std::fs::write(
+        dir.path().join("Small.tla"),
+        "---- MODULE Small ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Init == x = 0\n\
+         Next == x < 10 /\\ x' = x + 1\n\
+         Spec == Init /\\ [][Next]_x\n\
+         Safe == x <= 10\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Small.cfg"),
+        "SPECIFICATION Spec\nINVARIANT Safe\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("checks.yaml"),
+        "version: 1\nchecks:\n\
+         - { name: huge-1, spec: Huge.tla, cfg: Huge.cfg, expect: pass }\n\
+         - { name: small-1, spec: Small.tla, cfg: Small.cfg, expect: pass }\n\
+         - { name: small-2, spec: Small.tla, cfg: Small.cfg, expect: pass }\n\
+         - { name: small-3, spec: Small.tla, cfg: Small.cfg, expect: pass }\n",
+    )
+    .unwrap();
+
+    let out = Command::new(ANABASIS_BIN)
+        .args([
+            "check",
+            "--manifest",
+            dir.path().join("checks.yaml").to_str().unwrap(),
+            "--jobs",
+            "1",
+            "--workers",
+            "4",
+            "--max-memory-mb",
+            "120",
+            "--timeout-s",
+            "30",
+        ])
+        .output()
+        .expect("run anabasis check");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 because huge-1 hit budget, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse check json");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 4);
+    assert_eq!(checks[0]["name"], "huge-1");
+    assert_eq!(checks[0]["status"], "budget");
+    assert_eq!(checks[0]["actual"]["budget"], "max_memory");
+    assert!(checks[0]["distinct_states"].as_u64().unwrap_or(0) > 0);
+    for (idx, name) in [(1, "small-1"), (2, "small-2"), (3, "small-3")] {
+        assert_eq!(checks[idx]["name"], name);
+        assert_eq!(
+            checks[idx]["status"], "ok",
+            "{name} must still pass after huge-1 hit max_memory: {}",
+            checks[idx]
+        );
+        assert_eq!(checks[idx]["actual"]["verdict"], "pass");
+        assert_eq!(checks[idx]["distinct_states"], 11);
+    }
+}

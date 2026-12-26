@@ -2126,7 +2126,9 @@ pub fn hand_over(ck: &mut Checker) {
 
 /// Called when the search is over: the workers leave, and the states are rebuilt when the caller will
 /// read them all (`-dump`, liveness).
-pub fn finish(ck: &mut Checker) {
+/// anabasis: skips `hand_over` when `cancelled` so a stopped run neither allocates rows nor reads an
+/// aborted level.
+pub fn finish(ck: &mut Checker, cancelled: bool) {
     with_par(ck, (), |par, ck| {
         if par.paused.take().is_some() {
             par.stats.2 = Some("liveness violation in a periodic check".into());
@@ -2148,11 +2150,11 @@ pub fn finish(ck: &mut Checker) {
         }
         par.engine = None;
         par.starting = None;
-        if ck.opts.record_graph && ck.bits.is_none() {
+        if !cancelled && ck.opts.record_graph && ck.bits.is_none() {
             par.hand_over(ck);
-            par.store = vec![];
-            par.rows = RowMemo::default();
         }
+        par.store = vec![];
+        par.rows = RowMemo::default();
     })
 }
 
@@ -2393,6 +2395,10 @@ impl Par {
         eng.swap_fps(&mut ck.fps);
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
+        // anabasis: skip merging initial states if already cancelled (timeout/memory limit)
+        if ck.ev.host.borrow().cancelled() {
+            return n;
+        }
         self.init_merge(ck, events, &frontier, chunks, stop, t2)
     }
 
@@ -2408,6 +2414,10 @@ impl Par {
         }
         let block = if self.cfg.chunk > 0 { self.cfg.chunk } else { INIT_BLOCK };
         let chunks = self.engine.as_mut().unwrap().run_enum(block);
+        // anabasis: skip merging initial states if already cancelled (timeout/memory limit)
+        if ck.ev.host.borrow().cancelled() {
+            return true;
+        }
         let debug = std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some();
         if chunks.iter().any(|c| c.event.is_some()) {
             if debug {
@@ -2506,6 +2516,10 @@ impl Par {
     /// new states in that order. (The ids kept in the set are not those of the states: nothing reads
     /// them without the state graph.)
     fn level_ids(&mut self, ck: &mut Checker, events: &mut dyn Events, frontier: Arc<Batch>, lvl: u32, chunk: usize, t1: f64) -> bool {
+        // anabasis: bail out before allocating Firsts/chunks when already cancelled
+        if ck.ev.host.borrow().cancelled() {
+            return true;
+        }
         let (a, n) = (frontier.base, frontier.len());
         let eng = self.engine.as_mut().unwrap();
         eng.swap_fps(&mut ck.fps);
@@ -2515,6 +2529,13 @@ impl Par {
         let (chunks, stop) = eng.run(false, frontier, ck.states.len(), lvl, chunk, Some(firsts), Some(self.dict.clone()));
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
+        // anabasis: if cancelled during worker expansion (e.g. memory limit or timeout),
+        // drop chunks and skip make_room / Claim / found allocations before returning to stopped().
+        if ck.ev.host.borrow().cancelled() {
+            drop(chunks);
+            eng.swap_fps(&mut ck.fps);
+            return true;
+        }
         ck.cont.marked.extend(chunks.iter().flat_map(|c| &c.marked));
         // the level ends at the first state a worker stopped at
         let p = stop.min(n);
@@ -2523,12 +2544,24 @@ impl Par {
         let upto: Vec<usize> = chunks.iter().zip(&states).map(|(c, &u)| c.src[..u].iter().map(|x| x.1 as usize).sum()).collect();
         let cands = upto.iter().sum();
         eng.make_room(cands);
+        if ck.ev.host.borrow().cancelled() {
+            drop(chunks);
+            eng.swap_fps(&mut ck.fps);
+            return true;
+        }
         let wins = (0..CLAIM_GROUPS).map(|_| Default::default()).collect();
         let claim = Arc::new(Claim { chunks, upto, fps: eng.fps.clone(), next: AtomicUsize::new(0), wins });
         let tb = ck.ev.host.borrow().now_ms();
         eng.claim(claim.clone());
         let tc = ck.ev.host.borrow().now_ms();
         let Claim { chunks, wins, fps: shared, .. } = Arc::into_inner(claim).expect("parallel search: a worker still holds the claim");
+        if ck.ev.host.borrow().cancelled() {
+            drop(chunks);
+            drop(wins);
+            drop(shared);
+            eng.swap_fps(&mut ck.fps);
+            return true;
+        }
         // per chunk, one bit per entry: a new state
         let mut win: Vec<Vec<u64>> = chunks.iter().map(|c| vec![0; c.ent.len().div_ceil(64)]).collect();
         let mut news = 0;
@@ -2706,6 +2739,15 @@ impl Par {
         let stop = job.stop.load(Ordering::Relaxed);
         drop(job);
         self.engine.as_mut().unwrap().swap_fps(&mut ck.fps);
+        // anabasis: skip sequential merge if cancelled during the level; keep any states already
+        // placed in `ck.states` by early merge so `self.store` stays consistent.
+        if ck.ev.host.borrow().cancelled() {
+            drop(pending);
+            if found.len() > 0 {
+                self.store.push(Arc::new(found));
+            }
+            return true;
+        }
 
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;

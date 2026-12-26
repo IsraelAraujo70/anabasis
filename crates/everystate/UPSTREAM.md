@@ -82,11 +82,18 @@ thread-local read at each of these points.
   at each step of the enumeration of the initial states (`src/checker.rs`).
   `src/model.rs` asks at every element while it closes the symmetry group.
 - `src/checker.rs`: the search asks every 1024 states expanded on one thread,
-  after the initial states and after each level of the workers, and ends with the
+  after the initial states (including after `par::init`) and after each level of the workers, and ends with the
   status `cancelled`.
 - `src/par.rs`: while the main thread waits for the workers it asks its host, and
   sets `Engine::stop`, which the workers' host answers with; they ask at every
-  state too. Upstream's workers cannot be stopped.
+  state too. Upstream's workers cannot be stopped. When cancelled, `init`, `init_enum`,
+  `level_ids`, and `level` return early without allocating merge/claim buffers, and
+  `finish` skips `hand_over` on a cancelled run.
+- `src/memlimit.rs`: `set_reclaim()` / `reclaim()` calls a registered binary
+  allocator hook (e.g. `reclaim_mimalloc` / `mi_collect(true)` for `mimalloc`
+  on musl), or falls back to `malloc_trim(0)` on glibc Linux,
+  `malloc_zone_pressure_relief(NULL, 0)` on macOS, and `HeapCompact` on Windows
+  so freed heap pages are returned to the OS between checks.
 - `Host::state_limit`, `par::Overrun`: with a limit of states, a level that is
   sure to pass it is not finished by the workers. They stop at a prefix of the
   level and the one-thread search goes on from there, so that the limit is passed,

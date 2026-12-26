@@ -116,7 +116,7 @@ pub struct Limits {
     pub timeout: Option<Duration>,
     /// The search may reach this many distinct states and no more.
     pub max_states: Option<u64>,
-    /// The memory of the process may grow by this many bytes while it runs.
+    /// Ceiling on the process's resident + swapped memory, in bytes.
     pub max_memory: Option<u64>,
     pub check_deadlock: bool,
     /// Threads the search may use (`0` counts as 1). They change how long a
@@ -157,13 +157,22 @@ struct MemoryLimit {
 const MEMORY_EVERY: Duration = Duration::from_millis(20);
 
 impl MemoryLimit {
-    /// Memory that an earlier check gave back may still be held by the process,
-    /// so only what is taken from now on counts.
-    fn new(more: u64) -> Option<MemoryLimit> {
+    /// Absolute ceiling on the process's resident + swapped memory.
+    ///
+    /// A relative delta stacks across sequential checks (when freed pages stay
+    /// resident) and across concurrent `--jobs`, letting the process exceed the
+    /// configured limit and hit the OS/cgroup OOM killer.
+    fn new(limit: u64) -> Option<MemoryLimit> {
+        everystate::memlimit::used()?;
         Some(MemoryLimit {
-            bytes: everystate::memlimit::used()?.saturating_add(more),
+            bytes: limit,
             next: Cell::new(Instant::now()),
         })
+    }
+
+    fn passed_now(&self) -> bool {
+        self.next.set(Instant::now() + MEMORY_EVERY);
+        everystate::memlimit::used().is_some_and(|used| used > self.bytes)
     }
 
     fn passed(&self) -> bool {
@@ -171,8 +180,7 @@ impl MemoryLimit {
         if now < self.next.get() {
             return false;
         }
-        self.next.set(now + MEMORY_EVERY);
-        everystate::memlimit::used().is_some_and(|used| used > self.bytes)
+        self.passed_now()
     }
 }
 
@@ -281,7 +289,7 @@ fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
             )));
         }
     };
-    match handle.join() {
+    let result = match handle.join() {
         Ok(result) => result,
         Err(payload) => {
             let detail = payload
@@ -291,7 +299,11 @@ fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
                 .unwrap_or("unknown panic");
             RunResult::of(Actual::Error(format!("the checker panicked: {detail}")))
         }
+    };
+    if limits.max_memory.is_some() {
+        everystate::memlimit::reclaim();
     }
+    result
 }
 
 fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResult {
@@ -299,13 +311,24 @@ fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResul
     everystate::eval::set_stack_limit(CHECK_THREAD_STACK_BYTES - STACK_HEADROOM_BYTES);
     let out = Rc::new(RefCell::new(String::new()));
     let tripped = Rc::new(Cell::new(None));
+    let deadline = limits.timeout.and_then(|t| Instant::now().checked_add(t));
+    let memory = limits.max_memory.and_then(MemoryLimit::new);
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return RunResult::of(Actual::Budget(BudgetKind::Timeout));
+    }
+    if memory.as_ref().is_some_and(MemoryLimit::passed_now) {
+        everystate::memlimit::reclaim();
+        if memory.as_ref().is_some_and(MemoryLimit::passed_now) {
+            return RunResult::of(Actual::Budget(BudgetKind::MaxMemory));
+        }
+    }
     let host: HostRef = Rc::new(CheckHost {
         inner: NativeHost,
         files,
         out: out.clone(),
-        deadline: limits.timeout.and_then(|t| Instant::now().checked_add(t)),
+        deadline,
         max_states: limits.max_states,
-        memory: limits.max_memory.and_then(MemoryLimit::new),
+        memory,
         tripped: tripped.clone(),
     });
     let mut argv = vec!["-json".to_string(), "-config".to_string(), cfg.to_string()];
