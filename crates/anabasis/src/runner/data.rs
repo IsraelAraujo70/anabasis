@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 use crate::aws;
 use crate::cause::Cause;
 use crate::env_guard;
+use crate::flow::look::Select;
 use crate::json_match::{
     check_with, extract_saves, interpolate, interpolate_conditions, interpolate_json,
 };
+use crate::mysql_db;
 use crate::redact::{marked, redact_value};
 use crate::redis;
 use crate::spec::{
@@ -36,7 +38,15 @@ fn connect_postgres(dsn: Option<&str>) -> Result<postgres::Client> {
         .context("failed to connect to Postgres database")
 }
 
+/// The address, when it is of a MySQL.
+fn mysql_url(dsn: Option<&str>) -> Option<&str> {
+    dsn.filter(|url| mysql_db::is_mysql(url))
+}
+
 pub(super) fn execute_sql_fixture(dsn: Option<&str>, sql: &str) -> Result<()> {
+    if let Some(url) = mysql_url(dsn) {
+        return mysql_db::run_script(url, sql);
+    }
     let mut client = connect_postgres(dsn)?;
     let mut tx = client.transaction()?;
     tx.batch_execute(sql)?;
@@ -77,6 +87,9 @@ pub(super) fn write_sql(
     given: &[String],
     within: Duration,
 ) -> Result<u64> {
+    if let Some(url) = mysql_url(dsn) {
+        return mysql_db::write(url, query, given, Some(within));
+    }
     let mut client = connect_postgres(dsn)?;
     let mut tx = client.transaction()?;
     let limit = format!("SET LOCAL statement_timeout = {}", within.as_millis());
@@ -94,12 +107,15 @@ pub(super) fn query_sql_json(dsn: Option<&str>, query: &str) -> Result<Value> {
     query_sql_json_with(dsn, query, &[])
 }
 
-/// The same, with these texts for `$1`, `$2`...
+/// The same, with these texts for `$1`, `$2`... (`?` in MySQL)
 pub(super) fn query_sql_json_with(
     dsn: Option<&str>,
     query: &str,
     given: &[String],
 ) -> Result<Value> {
+    if let Some(url) = mysql_url(dsn) {
+        return mysql_db::query(url, query, given);
+    }
     let mut client = connect_postgres(dsn)?;
     let mut tx = client.build_transaction().read_only(true).start()?;
     let wrapped = format!(
@@ -114,6 +130,12 @@ pub(super) fn query_sql_json_with(
     let json_text: String = row.get(0);
     tx.rollback()?;
     Ok(serde_json::from_str(&json_text)?)
+}
+
+/// The row that each of these finds in MySQL, by name.
+pub(super) fn query_sql_each(dsn: Option<&str>, selects: &[Select]) -> Result<Value> {
+    let url = mysql_url(dsn).context("the database is not a MySQL")?;
+    mysql_db::query_each(url, selects)
 }
 
 /// A database that answered with a syntax/data/integrity error blames the spec; a failure to
@@ -207,6 +229,9 @@ pub(super) fn step_sql_write(
     };
     let sent = json!({ "statement": statement, "rows": s.rows });
     let affected = (|| -> Result<u64> {
+        if let Some(url) = mysql_url(ctx.target.database_url.as_deref()) {
+            return mysql_db::write(url, &statement, &[], None);
+        }
         let mut client = connect_postgres(ctx.target.database_url.as_deref())?;
         let mut tx = client.transaction()?;
         let n = tx.execute(statement.as_str(), &[])?;

@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::mysql_db;
+
 /// Why a result did not pass.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +39,12 @@ impl Cause {
     /// error blames the spec; every other failure (connect, timeout, transport) the environment.
     pub fn of_error(err: &anyhow::Error) -> Cause {
         for cause in err.chain() {
+            if let Some(blames_statement) = mysql_db::blames_statement(cause) {
+                return match blames_statement {
+                    true => Cause::Spec,
+                    false => Cause::Environment,
+                };
+            }
             if let Some(pg) = cause.downcast_ref::<postgres::Error>()
                 && let Some(db) = pg.as_db_error()
             {
@@ -109,7 +117,7 @@ impl CauseCounts {
 /// Wall-clock milliseconds per phase of one run (or, summed, of a spec or a whole suite).
 ///
 /// - `teardown`: `lifecycle.down` before and after the run, and stopping services/providers.
-/// - `database`: Postgres template check and clone, Redis flush.
+/// - `database`: database template check and clone, Redis flush.
 /// - `startup`: containers, `build`, `reset`, fake providers, `up`, and health verification.
 /// - `steps`: the spec's setup and proof steps, including fixtures and seeds.
 /// - `probes`: formal observation probes captured during the run.

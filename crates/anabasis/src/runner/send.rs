@@ -411,7 +411,7 @@ fn go_on(
     if alone && ctx.pending.is_empty() {
         return Ok("the call of the test ended".into());
     }
-    let asks = s.look.asks();
+    let asks = s.look.asks(ctx.config.database_kind());
     let mut last: Option<(Vec<Value>, Instant)> = None;
     let started = Instant::now();
     loop {

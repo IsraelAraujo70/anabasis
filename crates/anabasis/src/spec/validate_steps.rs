@@ -6,7 +6,7 @@ use crate::chaos::{self, MAX_CHAOS_DELAY_MS, MAX_DUPLICATE_TIMES, MIN_DUPLICATE_
 use crate::env_guard;
 use crate::json_match;
 
-use super::sql::validate_single_sql_statement;
+use super::sql::{SqlPlace, validate_single_sql_statement};
 use super::validate::{validate_observe, validate_saves};
 use super::{
     Actor, ChaosAction, ClockAction, Condition, DynamodbAction, ExecJsonSource, HEADER_NAME,
@@ -198,14 +198,7 @@ impl ReproductionSpec {
                 &s.expect.body
             }
             Step::Sql(s) => {
-                validate_single_sql_statement(
-                    &s.query,
-                    "query cannot be empty",
-                    "sql",
-                    "SQL query per step",
-                    "split into separate sql steps",
-                )
-                .with_context(ctx)?;
+                validate_single_sql_statement(&s.query, SqlPlace::Query, None).with_context(ctx)?;
                 validate_saves(&s.save, false).with_context(ctx)?;
                 &s.expect
             }
@@ -213,14 +206,8 @@ impl ReproductionSpec {
                 if s.role != Role::Setup {
                     bail!("{}: sql_write requires role: setup", ctx());
                 }
-                validate_single_sql_statement(
-                    &s.statement,
-                    "statement cannot be empty",
-                    "sql_write",
-                    "SQL command per step",
-                    "split into separate sql_write steps",
-                )
-                .with_context(ctx)?;
+                validate_single_sql_statement(&s.statement, SqlPlace::Write, None)
+                    .with_context(ctx)?;
                 &[]
             }
             Step::Redis(r) => {

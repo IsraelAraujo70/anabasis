@@ -6,9 +6,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 
 use crate::aws::ResolvedAwsConfig;
-use crate::config::ProjectConfig;
+use crate::config::{DatabaseKind, ProjectConfig};
 use crate::containers;
 use crate::env_guard;
+use crate::mysql_db;
 use crate::redis::RedisEndpoint;
 use crate::runner;
 
@@ -404,6 +405,9 @@ impl SlotContext {
         let port = self
             .database_port
             .ok_or_else(|| anyhow!("database requires url or port"))?;
+        if db.kind == DatabaseKind::Mysql {
+            return mysql_db::url_of(db, port).map(Some);
+        }
         let dbname = db
             .database
             .as_deref()
@@ -422,7 +426,7 @@ impl SlotContext {
         Ok(Some(dsn))
     }
 
-    /// Resolves the admin Postgres connection URL/DSN for template & database DDL.
+    /// Resolves the admin connection URL/DSN for template & database DDL.
     pub fn database_admin_url(&self, config: &ProjectConfig) -> Result<Option<String>> {
         let Some(db) = &config.database else {
             return Ok(None);
@@ -430,7 +434,14 @@ impl SlotContext {
         let empty = BTreeMap::new();
         if let Some(admin_url) = &db.admin_url {
             let rendered = self.render_template(admin_url, "", &empty)?;
+            if db.kind == DatabaseKind::Mysql {
+                env_guard::validate_dsn_url(&rendered, &config.env_guard)
+                    .context("database.admin_url")?;
+            }
             return Ok(Some(rendered));
+        }
+        if db.kind == DatabaseKind::Mysql {
+            return Ok(None);
         }
         let Some(port) = self.database_port else {
             return Ok(None);

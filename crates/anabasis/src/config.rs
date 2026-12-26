@@ -14,6 +14,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::chaos::{self, ChaosProviderConfig};
+use crate::env_guard;
+use crate::mysql_db;
 use crate::spec::HttpMethod;
 
 pub const CONFIG_VERSION: u32 = 2;
@@ -276,6 +278,8 @@ fn default_aws_test_cred() -> String {
 pub enum DatabaseKind {
     #[default]
     Postgres,
+    /// 5.7 or later.
+    Mysql,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -782,9 +786,20 @@ impl ProjectConfig {
 
     /// Parses and validates an `anabasis.yaml` document from a string.
     pub fn parse_str(yaml: &str) -> Result<Self> {
-        let cfg: Self = serde_yaml::from_str(yaml).context("failed to parse anabasis.yaml")?;
+        let mut cfg: Self = serde_yaml::from_str(yaml).context("failed to parse anabasis.yaml")?;
+        if cfg.database_kind() == DatabaseKind::Mysql
+            && !cfg.env_guard.allow.iter().any(|a| a.starts_with("MYSQL"))
+        {
+            // As `POSTGRES*` and `PG*`, which are always protected.
+            cfg.env_guard.deny.push("MYSQL_".into());
+        }
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// The database whose SQL the specs have.
+    pub fn database_kind(&self) -> DatabaseKind {
+        self.database.as_ref().map(|db| db.kind).unwrap_or_default()
     }
 
     /// Returns `true` when Level 2 features (repo, slots, or lifecycle hooks) are configured.
@@ -1119,6 +1134,83 @@ impl ProjectConfig {
             && (role.name.trim().is_empty() || role.password.trim().is_empty())
         {
             bail!("database.role requires non-empty name and password");
+        }
+        let urls = [
+            ("database.url", &db.url),
+            ("database.admin_url", &db.admin_url),
+        ];
+        for (label, url) in urls {
+            let Some(url) = url else { continue };
+            match db.kind {
+                DatabaseKind::Postgres if mysql_db::is_mysql(url) => {
+                    bail!("{label} is the address of a MySQL: add `kind: mysql` to `database`")
+                }
+                DatabaseKind::Mysql => self.validate_mysql_url(label, url)?,
+                DatabaseKind::Postgres => {}
+            }
+        }
+        match db.kind {
+            DatabaseKind::Mysql => self.validate_mysql(db),
+            DatabaseKind::Postgres => Ok(()),
+        }
+    }
+
+    fn validate_mysql_url(&self, label: &str, url: &str) -> Result<()> {
+        // What a template leaves is held to the same when it is rendered.
+        if url.contains("{{") && mysql_db::is_mysql(url) {
+            return Ok(());
+        }
+        let opts = mysql_db::parse_url(url).map_err(|why| anyhow::anyhow!("{label} {why}"))?;
+        env_guard::validate_dsn_url(url, &self.env_guard).context(label.to_string())?;
+        if label == "database.url" && opts.get_db_name().is_none_or(str::is_empty) {
+            bail!(
+                "{label} has to end with the name of a database, as in mysql://user:password@127.0.0.1:3306/shop"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_mysql(&self, db: &DatabaseConfig) -> Result<()> {
+        if db.schema != default_schema() {
+            bail!(
+                "database.schema is only for Postgres: in MySQL a schema is a database, and its name goes in database.database"
+            );
+        }
+        if db.url.is_none() && db.role.is_none() {
+            bail!("{}", mysql_db::NO_USER);
+        }
+        let Some(template) = &db.template else {
+            return Ok(());
+        };
+        if !self.is_level2() {
+            bail!(
+                "database.template is cloned for each run only with `lifecycle`, `slots` or `repo`: add one, or use `reset` in its place"
+            );
+        }
+        let Some(name) = &db.database else {
+            bail!("database.template requires database.database");
+        };
+        if template.eq_ignore_ascii_case(name) {
+            bail!("database.template and database.database cannot be the same");
+        }
+        let Some(admin) = &db.admin_url else {
+            bail!(
+                "database.template needs database.admin_url, of a user that may create databases: MySQL has no default one"
+            );
+        };
+        if let Some(role) = &db.role {
+            if role.name.len() > 32 {
+                bail!(
+                    "database.role.name '{}' is longer than 32 characters",
+                    role.name
+                );
+            }
+            let is_admin = |opts: mysql::Opts| opts.get_user() == Some(role.name.as_str());
+            if mysql_db::parse_url(&admin.replace("{{database.port}}", "1")).is_ok_and(is_admin) {
+                bail!(
+                    "database.role is the user of database.admin_url, and it would lose its privileges: give the role a user of its own"
+                );
+            }
         }
         Ok(())
     }

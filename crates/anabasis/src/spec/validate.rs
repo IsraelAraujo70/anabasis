@@ -5,11 +5,11 @@ use anyhow::{Context, Error, Result, anyhow, bail};
 use regex::Regex;
 
 use crate::chaos::{self, ChaosCallback};
-use crate::config::{FormalDefaults, ProjectConfig};
+use crate::config::{DatabaseKind, FormalDefaults, ProjectConfig};
 use crate::env_guard::{self, EnvOrigin};
 use crate::json_match;
 
-use super::sql::validate_single_sql_statement;
+use super::sql::{SqlPlace, validate_single_sql_statement};
 use super::{
     FormalMode, FormalProbe, FormalSpec, HttpRequest, MAX_EXEC_PROBE_TIMEOUT_S, MAX_FORMAL_HIDDEN,
     MAX_FORMAL_LIMIT, MAX_REGEX_LEN, ORIGIN_IP_HEADERS, ObserveDefaults, ObserveSpec,
@@ -284,6 +284,11 @@ impl ReproductionSpec {
         if let Some(formal) = &self.formal {
             for (name, probe) in &formal.probes {
                 match probe {
+                    FormalProbe::Sql { query } => {
+                        let kind = Some(config.database_kind());
+                        validate_single_sql_statement(query, SqlPlace::Probe, kind)
+                            .with_context(|| format!("formal.probes.{name}"))?;
+                    }
                     FormalProbe::Http {
                         service,
                         persona,
@@ -453,14 +458,8 @@ impl ReproductionSpec {
             }
             match probe {
                 FormalProbe::Sql { query } => {
-                    validate_single_sql_statement(
-                        query,
-                        "sql query cannot be empty",
-                        "sql probe",
-                        "SQL query",
-                        "split into separate sql probes",
-                    )
-                    .with_context(|| format!("formal.probes.{name}"))?;
+                    validate_single_sql_statement(query, SqlPlace::Probe, None)
+                        .with_context(|| format!("formal.probes.{name}"))?;
                 }
                 FormalProbe::Http { service, path, .. } => {
                     if service.trim().is_empty() {
@@ -812,6 +811,9 @@ fn validate_step_against_config(
                     s.name
                 );
             }
+            if s.interleave.is_some() && config.database_kind() == DatabaseKind::Mysql {
+                bail!("step '{}': {}", s.name, crate::mysql_db::NO_INTERLEAVE);
+            }
             Ok(())
         }
         Step::Compute(c) => {
@@ -848,6 +850,16 @@ fn validate_step_against_config(
             Ok(())
         }
         Step::WaitUntil(w) => validate_step_against_config(&w.step, spec, config, forge_origin_ip),
+        Step::Sql(s) => {
+            let kind = Some(config.database_kind());
+            validate_single_sql_statement(&s.query, SqlPlace::Query, kind)
+                .with_context(|| format!("step '{}'", s.name))
+        }
+        Step::SqlWrite(s) => {
+            let kind = Some(config.database_kind());
+            validate_single_sql_statement(&s.statement, SqlPlace::Write, kind)
+                .with_context(|| format!("step '{}'", s.name))
+        }
         Step::Exec(e) => {
             for (k, raw_v) in &e.env {
                 // Static env_guard check: substitute `{{...}}` placeholders with safe probes;

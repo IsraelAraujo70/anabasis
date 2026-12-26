@@ -23,6 +23,7 @@ mod markdown;
 pub mod mcp;
 pub mod mutant;
 pub mod mutant_suite;
+mod mysql_db;
 pub mod pair;
 pub mod pr_proof;
 pub mod provider;

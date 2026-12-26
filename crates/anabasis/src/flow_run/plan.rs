@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::cause::Cause;
+use crate::config::DatabaseKind;
 use crate::env_guard::{self, EnvOrigin};
 use crate::flow::look::{Ask, Asks, Look};
 use crate::flow::{Begins, FlowFile, Scenic};
@@ -33,6 +34,7 @@ pub(super) struct Plan {
     stem: String,
     requires: Requires,
     has_clock: bool,
+    database: DatabaseKind,
 }
 
 impl Plan {
@@ -90,6 +92,7 @@ impl Plan {
             stem: stem.to_string(),
             requires,
             has_clock: workbench.config.clock.is_some(),
+            database: workbench.config.database_kind(),
         })
     }
 
@@ -131,7 +134,11 @@ impl Plan {
             }?;
             Some(format!("line {line}: {why}"))
         };
-        let why = self.file.scenes(i).into_iter().find_map(find)?;
+        let why = self
+            .file
+            .scenes(i, self.database)
+            .into_iter()
+            .find_map(find)?;
         Some((Status::NotRun, None, why))
     }
 
@@ -141,7 +148,7 @@ impl Plan {
             return Ok(());
         }
         let (mut spec, _) = self.spec(i, None, Duration::from_secs(1));
-        let gets = self.look(i, Asks::Start).asks().into_iter();
+        let gets = self.look(i, Asks::Start).asks(self.database).into_iter();
         let gets = gets.filter_map(|ask| match ask {
             Ask::Route {
                 path,
@@ -152,7 +159,7 @@ impl Plan {
                 headers: headers.into_iter().collect(),
                 ..self.request(HttpMethod::Get, path)
             }),
-            Ask::Tables { .. } | Ask::StandIn(_) => None,
+            Ask::Tables { .. } | Ask::Selects(_) | Ask::StandIn(_) => None,
         });
         let gets = gets.enumerate().map(|(n, r)| http(format!("read {n}"), r));
         spec.steps.extend(gets);
@@ -263,7 +270,9 @@ impl Plan {
             Asks::Start,
         ));
         of_step.push(None);
-        for (step, (line, text, scene)) in self.file.scenes(i).into_iter().enumerate() {
+        for (step, (line, text, scene)) in
+            self.file.scenes(i, self.database).into_iter().enumerate()
+        {
             let name = format!("line {line}: {text}");
             match scene {
                 Scenic::Calls(calls) => {

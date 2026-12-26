@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 use super::FlowFile;
 use super::look::{bound, json_of, text_of};
 use super::program::{SceneKind, Trigger};
+use crate::config::DatabaseKind;
 use crate::spec::HttpMethod;
 use crate::stand_in::StandIn;
 
@@ -105,7 +106,8 @@ impl FlowFile {
     }
 
     /// The steps of a scenario, each with its line and its text.
-    pub(crate) fn scenes(&self, i: usize) -> Vec<(usize, String, Scenic)> {
+    /// `kind` is the database that their SQL is for.
+    pub(crate) fn scenes(&self, i: usize, kind: DatabaseKind) -> Vec<(usize, String, Scenic)> {
         let steps = self.program.scenarios[i].steps.iter();
         steps
             .map(|s| {
@@ -113,7 +115,7 @@ impl FlowFile {
                 let scene = match &s.kind {
                     SceneKind::Calls(all) => Scenic::Calls(
                         (all.iter())
-                            .map(|(f, id)| self.begins(*f, id.as_deref()))
+                            .map(|(f, id)| self.begins(*f, id.as_deref(), kind))
                             .collect(),
                     ),
                     SceneKind::Called(p) => Scenic::Provider(self.stands_for(*p), None),
@@ -157,13 +159,13 @@ impl FlowFile {
         self.program.stand_ins.iter().filter_map(of).collect()
     }
 
-    fn begins(&self, flow: usize, id: Option<&str>) -> Begins {
+    fn begins(&self, flow: usize, id: Option<&str>, kind: DatabaseKind) -> Begins {
         let flow = &self.program.flows[flow];
         let r = match &flow.trigger {
             Some(Trigger::Request(r)) => r,
             Some(Trigger::Sql(sql)) => {
                 let mut ids = Vec::new();
-                let query = bound(sql, id, &mut ids);
+                let query = bound(kind, sql, id, &mut ids);
                 return Begins::Sql { query, ids };
             }
             Some(Trigger::Command(all)) => {

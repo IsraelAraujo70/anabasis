@@ -19,6 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::cause::Cause;
+use crate::config::DatabaseKind;
 use crate::explore::ExploreSession;
 use crate::flow::{self, FlowFile, look::Seen};
 use crate::lifecycle::{RunOnceOptions, Workbench, create_unique_dir, utc_timestamp};
@@ -246,7 +247,16 @@ impl Runner<'_> {
             run.fill(self.plan, i, &of_step, &result, self.out)?;
             return Ok(());
         }
-        let mut why = "there is no `database` in anabasis.yaml, so nothing orders the requests";
+        let config = &self.workbench.config;
+        let can_order = config.database.is_some() && config.database_kind() != DatabaseKind::Mysql;
+        let mut why = match config.database_kind() {
+            DatabaseKind::Mysql => {
+                "the database is MySQL, and requests are ordered only in Postgres"
+            }
+            DatabaseKind::Postgres => {
+                "there is no `database` in anabasis.yaml, so nothing orders the requests"
+            }
+        };
         let not_controlled;
         if holds {
             why = match speaks {
@@ -258,7 +268,7 @@ impl Runner<'_> {
                     "only requests can be ordered in the database, and not a `sql` or a `command`"
                 }
             };
-        } else if self.workbench.config.database.is_some() {
+        } else if can_order {
             let mut ordered = spec.clone();
             let orders = self.options.tries.unwrap_or(ORDERS);
             crate::interleave::request_search(&mut ordered, orders, 0);
@@ -284,7 +294,7 @@ impl Runner<'_> {
         }
         let tries = self.options.tries.unwrap_or(1);
         for k in 1..=tries {
-            let first = holds || self.workbench.config.database.is_none();
+            let first = holds || !can_order;
             let dir = match (tries, !first) {
                 (1, false) => name.clone(),
                 _ => format!("{name}/by-chance-{k}"),

@@ -1,4 +1,4 @@
-//! PostgreSQL-aware SQL statement counter for prepared-statement validation.
+//! SQL statement counter for prepared-statement validation, by the lexical rules of each database.
 //!
 //! `sql_write`, `sql`, and SQL `formal.probes` execute via PostgreSQL's extended
 //! query protocol (`tx.execute` / `tx.query_one`), which rejects multiple commands
@@ -7,6 +7,8 @@
 //! permits multi-statement scripts.
 
 use anyhow::{Result, bail};
+
+use crate::config::DatabaseKind;
 
 /// Counts non-empty top-level SQL statements in `sql` according to PostgreSQL
 /// lexical rules (`scan.l`, `standard_conforming_strings = on`).
@@ -131,15 +133,113 @@ pub fn count_sql_statements(sql: &str) -> usize {
     statements
 }
 
-/// Validates that `sql` contains exactly one top-level SQL statement.
+/// [`count_sql_statements`] by the rules of MySQL: `\'` ends no string, `` `a;b` `` is a name, `#`
+/// begins a comment, `--` only does before a space, and comments do not nest.
+pub fn count_mysql_statements(sql: &str) -> usize {
+    let mut statements = 0;
+    let mut in_statement = false;
+    let mut rest = sql;
+    while let Some((token, after)) = next_mysql_token(rest) {
+        match token {
+            ";" => in_statement = false,
+            _ if !in_statement => {
+                in_statement = true;
+                statements += 1;
+            }
+            _ => {}
+        }
+        rest = after;
+    }
+    statements
+}
+
+/// The word a statement begins with, in MySQL.
+pub(crate) fn first_mysql_word(sql: &str) -> &str {
+    next_mysql_token(sql).map_or("", |(token, _)| token)
+}
+
+/// The next word, string, quoted name or sign, and what comes after it.
+fn next_mysql_token(sql: &str) -> Option<(&str, &str)> {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        let dashes = rest
+            .strip_prefix("--")
+            .is_some_and(|r| !r.starts_with(|c: char| !c.is_whitespace() && !c.is_control()));
+        if rest.starts_with('#') || dashes {
+            rest = rest.split_once('\n')?.1;
+        } else if rest.starts_with("/*") && !rest.starts_with("/*!") {
+            rest = rest[2..].split_once("*/")?.1;
+        } else {
+            break;
+        }
+    }
+    let first = rest.chars().next()?;
+    let end = match first {
+        '\'' | '"' => consume_quoted(rest, first, true),
+        '`' => consume_quoted(rest, first, false),
+        // The server runs what is inside.
+        '/' if rest.starts_with("/*!") => rest.find("*/").map_or(rest.len(), |at| at + 2),
+        _ if is_ident_start(rest, 0) => consume_ident(rest, 0),
+        _ => first.len_utf8(),
+    };
+    Some(rest.split_at(end))
+}
+
+/// Where a string or a name in quotes ends. A doubled quote is one more character of it.
+fn consume_quoted(sql: &str, quote: char, backslash_escapes: bool) -> usize {
+    let mut chars = sql.char_indices().skip(1).peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' && backslash_escapes {
+            chars.next();
+        } else if c == quote && chars.next_if(|(_, next)| *next == quote).is_none() {
+            return at + quote.len_utf8();
+        }
+    }
+    sql.len()
+}
+
+/// Where a spec has SQL that is one statement.
+#[derive(Clone, Copy)]
+pub(super) enum SqlPlace {
+    Query,
+    Write,
+    Probe,
+}
+
+/// Validates that `sql` contains exactly one top-level SQL statement. Without a `kind`, when the
+/// configuration was not read yet, it is enough that one of the databases takes it as one.
 pub(super) fn validate_single_sql_statement(
     sql: &str,
-    empty_err: &str,
-    multi_subject: &str,
-    unit: &str,
-    split_hint: &str,
+    place: SqlPlace,
+    kind: Option<DatabaseKind>,
 ) -> Result<()> {
-    match count_sql_statements(sql) {
+    let (empty_err, multi_subject, unit, split_hint) = match place {
+        SqlPlace::Query => (
+            "query cannot be empty",
+            "sql",
+            "SQL query per step",
+            "split into separate sql steps",
+        ),
+        SqlPlace::Write => (
+            "statement cannot be empty",
+            "sql_write",
+            "SQL command per step",
+            "split into separate sql_write steps",
+        ),
+        SqlPlace::Probe => (
+            "sql query cannot be empty",
+            "sql probe",
+            "SQL query",
+            "split into separate sql probes",
+        ),
+    };
+    let found = match kind {
+        Some(DatabaseKind::Mysql) => count_mysql_statements(sql),
+        None if count_mysql_statements(sql) == 1 => 1,
+        Some(DatabaseKind::Postgres) | None => count_sql_statements(sql),
+    };
+    match found {
         0 => bail!("{empty_err}"),
         1 => Ok(()),
         n => bail!(

@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 
-use crate::config::DatabaseConfig;
+use crate::config::{DatabaseConfig, DatabaseKind};
 
 use super::Workbench;
 use super::context::SlotContext;
-use super::util::short_sha;
+use super::mysql;
+use super::util::{random_hex_32, short_sha};
 
 static PG_IDENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$").unwrap());
@@ -40,11 +41,22 @@ impl TemplateStatus {
     }
 }
 
-/// Validates a Postgres identifier before interpolating into DDL statements.
+/// The commit a template is stamped with. Without a `repo` there is none, and a template is good
+/// for as long as this process runs.
+fn stamp(ctx: &SlotContext) -> &str {
+    static THIS_PROCESS: LazyLock<String> =
+        LazyLock::new(|| format!("process-{}", random_hex_32()));
+    match ctx.sha.as_str() {
+        "" => &THIS_PROCESS,
+        sha => sha,
+    }
+}
+
+/// Validates an identifier (the rule is good for both databases) before interpolating into DDL statements.
 pub fn validate_pg_ident(ident: &str, label: &str) -> Result<()> {
     if !PG_IDENT_RE.is_match(ident) {
         bail!(
-            "{label} '{ident}' is not a safe Postgres identifier (expected [A-Za-z_][A-Za-z0-9_]{{0,62}})"
+            "{label} '{ident}' is not a safe database identifier (expected [A-Za-z_][A-Za-z0-9_]{{0,62}})"
         );
     }
     Ok(())
@@ -114,6 +126,12 @@ impl Workbench {
         let Some(admin_url) = ctx.database_admin_url(&self.config)? else {
             return Ok(TemplateStatus::Missing);
         };
+        if db.kind == DatabaseKind::Mysql {
+            let Ok(mut admin) = mysql::admin(&admin_url) else {
+                return Ok(TemplateStatus::Missing);
+            };
+            return mysql::template_status(&mut admin, template_name, stamp(ctx));
+        }
 
         let Ok(mut admin) = postgres::Client::connect(&admin_url, postgres::NoTls) else {
             return Ok(TemplateStatus::Missing);
@@ -123,7 +141,7 @@ impl Workbench {
             &[template_name],
         )?;
         let comment: Option<String> = row.map(|r| r.get(0));
-        Ok(TemplateStatus::from_comment(comment.as_deref(), &ctx.sha))
+        Ok(TemplateStatus::from_comment(comment.as_deref(), stamp(ctx)))
     }
 
     /// Ensures the clean Postgres template DB exists and matches `ctx.sha`.
@@ -230,6 +248,17 @@ impl Workbench {
         let admin_url = ctx.database_admin_url(&self.config)?.ok_or_else(|| {
             anyhow!("database.template requires database.admin_url or database.port")
         })?;
+        let created = format!(
+            "database template '{template_name}' created for {} (was {status:?})",
+            short_sha(&ctx.sha)
+        );
+        if db.kind == DatabaseKind::Mysql {
+            let mut admin = mysql::admin(&admin_url)?;
+            let from = custom_template_hook.is_none().then_some(dbname);
+            mysql::make_template(&mut admin, from, template_name, stamp(ctx))?;
+            mysql::grant_role(&mut admin, db, dbname)?;
+            return Ok(Some(created));
+        }
         let mut admin = postgres::Client::connect(&admin_url, postgres::NoTls)
             .context("failed to connect to Postgres admin database to build template")?;
 
@@ -259,13 +288,10 @@ impl Workbench {
         }
         admin.batch_execute(&format!(
             "COMMENT ON DATABASE {template_name} IS '{}'",
-            escape_pg_literal(&ctx.sha)
+            escape_pg_literal(stamp(ctx))
         ))?;
 
-        Ok(Some(format!(
-            "database template '{template_name}' created for {} (was {status:?})",
-            short_sha(&ctx.sha)
-        )))
+        Ok(Some(created))
     }
 
     /// Drops the slot's database, when [`Self::clone_from_template`] will make it again. Until
@@ -282,6 +308,9 @@ impl Workbench {
         let admin_url = ctx.database_admin_url(&self.config)?.ok_or_else(|| {
             anyhow!("database.template requires database.admin_url or database.port")
         })?;
+        if db.kind == DatabaseKind::Mysql {
+            return mysql::drop_database(&mut mysql::admin(&admin_url)?, dbname);
+        }
         postgres::Client::connect(&admin_url, postgres::NoTls)
             .context("failed to connect to Postgres admin database to drop the last clone")?
             .batch_execute(&format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)"))?;
@@ -316,6 +345,16 @@ impl Workbench {
         let admin_url = ctx.database_admin_url(&self.config)?.ok_or_else(|| {
             anyhow!("database.template requires database.admin_url or database.port")
         })?;
+        let cloned = format!(
+            "{dbname} cloned from {template_name} ({})",
+            short_sha(&ctx.sha)
+        );
+        if db.kind == DatabaseKind::Mysql {
+            let mut admin = mysql::admin(&admin_url)?;
+            mysql::clone_template(&mut admin, template_name, dbname)?;
+            mysql::grant_role(&mut admin, db, dbname)?;
+            return Ok(Some(cloned));
+        }
         let mut admin = postgres::Client::connect(&admin_url, postgres::NoTls)
             .context("failed to connect to Postgres admin database for template clone")?;
 
@@ -341,10 +380,7 @@ impl Workbench {
             grant_role_on_database(&mut db_admin, db)?;
         }
 
-        Ok(Some(format!(
-            "{dbname} cloned from {template_name} ({})",
-            short_sha(&ctx.sha)
-        )))
+        Ok(Some(cloned))
     }
 }
 

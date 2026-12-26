@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use crate::config::DatabaseKind;
 use crate::flow::look::{Ask, Asks, Came, Look, Verdict};
 
 const FLOW: &str = "import { flow, GET, many, never, one, POST, quiet, readFrom, refused, scenario, service, table, together } from 'anabasis'
@@ -61,7 +62,7 @@ fn look(body: serde_json::Value, rows: serde_json::Value) -> Result<Vec<Verdict>
         scenario: 0,
         asks: Asks::Start,
     };
-    let came = look.asks().into_iter().map(|ask| {
+    let came = look.asks(DatabaseKind::Postgres).into_iter().map(|ask| {
         let body = match &ask {
             Ask::Route { .. } => &body,
             _ => &rows,
@@ -111,7 +112,7 @@ fn the_tables_are_read_in_one_statement() {
         scenario: 0,
         asks: Asks::Start,
     };
-    let asks = look.asks();
+    let asks = look.asks(DatabaseKind::Postgres);
     let queries: Vec<_> = (asks.iter())
         .filter_map(|a| match a {
             Ask::Tables { query, ids } => {
@@ -151,7 +152,7 @@ service('api')
         scenario: 0,
         asks: Asks::Start,
     };
-    let came = look.asks().into_iter().map(|ask| {
+    let came = look.asks(DatabaseKind::Postgres).into_iter().map(|ask| {
         let Ask::Route { path, .. } = &ask else {
             panic!("only routes")
         };
@@ -246,7 +247,7 @@ readFrom(txs, GET('/tx/{{id}}'))
         asks: Asks::Rules,
     };
     let picture = |body: &serde_json::Value| {
-        let came = look.asks().into_iter().map(|ask| {
+        let came = look.asks(DatabaseKind::Postgres).into_iter().map(|ask| {
             let Ask::Route { path, .. } = &ask else {
                 panic!("only routes")
             };

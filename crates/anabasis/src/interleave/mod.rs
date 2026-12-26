@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, PhaseTimings};
+use crate::mysql_db;
 use crate::redact;
 use crate::runner::{Outcome, RunResult};
 use crate::spec::{HttpConcurrentStep, ReproductionSpec, Step};
@@ -502,6 +503,9 @@ pub(crate) fn start(
         return Ok(None);
     }
     let url = database_url.context("interleave needs a 'database' in anabasis.yaml")?;
+    if mysql_db::is_mysql(url) {
+        bail!(mysql_db::NO_INTERLEAVE);
+    }
     let config: postgres::Config = url.parse().context("invalid database address")?;
     let host = match config.get_hosts().first() {
         Some(postgres::config::Host::Tcp(host)) => host.clone(),
