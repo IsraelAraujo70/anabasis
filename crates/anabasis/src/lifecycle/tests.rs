@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::database::override_pg_dbname;
 use super::*;
 use crate::config::{HookSpec, ProjectConfig};
 
@@ -889,4 +890,22 @@ fn down_stops_the_process_of_the_pid_file_and_no_other() {
     assert!(!alive && said.contains("'api' stopped"), "{said}");
     let (alive, said) = down(Duration::from_secs(3600));
     assert!(alive && said.contains("left alone"), "{said}");
+}
+
+/// The address with another database is made from one that was already looked at.
+#[test]
+fn another_database_name_never_changes_the_host() {
+    for address in [
+        "postgres://u:p@127.0.0.1:5432/shop",
+        "postgres://u:p@localhost?host=127.0.0.1&hostaddr=127.0.0.1",
+        "host=localhost port=5432 user=u password='a b' dbname=shop",
+        "host=/var/run/postgresql,localhost user=u",
+    ] {
+        let read = |address: &str| address.parse::<postgres::Config>().unwrap();
+        let (before, after) = (read(address), read(&override_pg_dbname(address, "other")));
+        assert_eq!(after.get_dbname(), Some("other"), "{address}");
+        assert_eq!(after.get_hosts(), before.get_hosts(), "{address}");
+        assert_eq!(after.get_hostaddrs(), before.get_hostaddrs(), "{address}");
+        assert_eq!(after.get_ports(), before.get_ports(), "{address}");
+    }
 }

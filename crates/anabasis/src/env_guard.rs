@@ -850,6 +850,17 @@ mod tests {
         }
     }
 
+    /// Why the options of the URL are looked at: the client goes to the host in them.
+    #[test]
+    fn the_postgres_client_connects_to_the_host_of_the_options() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let called = std::thread::spawn(move || server.accept().is_ok());
+        let url = format!("postgres://u:p@127.0.0.1:1/db?host=localhost&port={port}");
+        assert!(postgres::Client::connect(&url, postgres::NoTls).is_err());
+        assert!(called.join().unwrap());
+    }
+
     #[test]
     fn accepts_booleans_safe_integers_identifiers_and_loopback_urls() {
         let cfg = verify_prefix_cfg();
@@ -1299,6 +1310,8 @@ mod tests {
         }
         for remote in [
             "postgres://u:secret@prod.db:5432/db",
+            "postgres://u:secret@127.0.0.1/db?hostaddr=10.0.0.7",
+            "host=localhost,prod.db user=u password=secret",
             "postgres://u:secret@127.0.0.1/db?host=prod.db",
             "postgres://u:secret@localhost,prod.db/db",
             "host=prod.db user=u password=secret",
@@ -1307,6 +1320,10 @@ mod tests {
         ] {
             let why = validate_postgres_dsn(remote, &cfg).unwrap_err().to_string();
             assert!(!why.contains("secret"), "{why}");
+            assert!(
+                why.contains("allow_non_loopback_services") || why.contains("not a connection"),
+                "{why}"
+            );
         }
 
         let relaxed = EnvGuardConfig {
