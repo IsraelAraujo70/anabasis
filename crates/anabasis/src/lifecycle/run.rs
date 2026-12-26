@@ -163,6 +163,7 @@ impl Workbench {
         secrets: &[String],
         pg_proxy: Option<&Arc<PgProxy>>,
     ) -> Result<String> {
+        let ctx = &ctx.behind(pg_proxy);
         for (k, v) in flags {
             env_guard::validate_env(EnvOrigin::Flag, k, v, &self.config.env_guard)?;
         }
@@ -931,9 +932,10 @@ impl Workbench {
         // The services of a reused environment go on with the proxy they were started with.
         let started = match parts.pg_proxy.clone() {
             Some(kept) => Ok(Some(kept)),
-            None => ctx
-                .database_url(&self.config)
-                .and_then(|url| interleave::start(spec, url.as_deref())),
+            None => ctx.database_url(&self.config).and_then(|url| {
+                let admin_url = ctx.database_admin_url(&self.config)?;
+                interleave::start(spec, url.as_deref(), admin_url)
+            }),
         };
         let pg_proxy = match started {
             Ok(p) => p,
@@ -1270,6 +1272,7 @@ impl Workbench {
         port_wait: Duration,
         pg_proxy: Option<&Arc<PgProxy>>,
     ) -> Result<SlotManagedChild> {
+        let ctx = &ctx.behind(pg_proxy);
         let port = ctx.service_ports.get(name).copied();
         if let Some(p) = port
             && !provider::wait_port_free(p, port_wait)

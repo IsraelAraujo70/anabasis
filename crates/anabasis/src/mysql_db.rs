@@ -26,8 +26,10 @@ const LOCK_WAIT_S: u32 = 50;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) const NO_INTERLEAVE: &str = "`interleave` orders commands only in Postgres, and the database is MySQL: take it out, and \
-     the requests go at the same time in whatever order they arrive";
+pub(crate) const NEEDS_ADMIN: &str =
+    "in MySQL only an administrator sees who waits for a lock: set database.admin_url";
+/// What is said of a connection that stays after a KILL, until the server starts again.
+pub(crate) const KEPT_CONNECTION: &str = "MySQL 5.7 has this defect";
 
 pub(crate) fn is_mysql(url: &str) -> bool {
     url.starts_with(SCHEME)

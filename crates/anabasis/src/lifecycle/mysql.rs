@@ -244,7 +244,8 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
                 );
             }
             bail!(
-                "connection {id} of the user '{user}' was closed, and MySQL still has it, with whatever it had locked, so the database '{database}' is not put back. MySQL 5.7 has this defect, when another connection comes at the instant of the KILL, and another KILL does not help: restart MySQL"
+                "connection {id} of the user '{user}' was closed, and MySQL still has it, with whatever it had locked, so the database '{database}' is not put back. {}, when another connection comes at the instant of the KILL, and another KILL does not help: restart MySQL",
+                mysql_db::KEPT_CONNECTION
             );
         }
         before = now;

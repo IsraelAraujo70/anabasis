@@ -631,7 +631,7 @@ pub(super) fn step_http_concurrent(
     let targets: Vec<_> = prepared.iter().map(PreparedRequest::target).collect();
     if let Some(interleave) = &s.interleave {
         let Some(proxy) = &ctx.target.pg_proxy else {
-            let why = "interleave: no Postgres proxy was started".to_string();
+            let why = "interleave: no proxy of the database was started".to_string();
             return (StepOutcome::Error(why), sent, Value::Null, Value::Null);
         };
         let (shots, report) = paced(limit, &targets, || {

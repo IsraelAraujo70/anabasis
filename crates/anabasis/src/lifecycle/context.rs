@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
@@ -9,6 +9,7 @@ use crate::aws::ResolvedAwsConfig;
 use crate::config::{DatabaseKind, ProjectConfig};
 use crate::containers;
 use crate::env_guard;
+use crate::interleave::PgProxy;
 use crate::mysql_db;
 use crate::redis::RedisEndpoint;
 use crate::runner;
@@ -40,6 +41,8 @@ pub struct SlotContext {
     pub container_ports: BTreeMap<String, u16>,
     pub container_extra_ports: BTreeMap<String, BTreeMap<String, u16>>,
     pub database_port: Option<u16>,
+    /// The port of the proxy of `interleave`, for the services of a run whose order it controls.
+    pub interleave_port: Option<u16>,
     pub redis_port: Option<u16>,
     pub provider_port_base: u16,
     pub aux_ports: BTreeMap<String, u16>,
@@ -136,6 +139,7 @@ impl SlotContext {
             container_ports,
             container_extra_ports,
             database_port,
+            interleave_port: None,
             redis_port,
             provider_port_base,
             aux_ports,
@@ -193,7 +197,7 @@ impl SlotContext {
     /// Supported tokens:
     /// - `{{slot}}`, `{{sha}}`, `{{sha7}}`, `{{workdir}}`, `{{worktree}}`
     /// - `{{ports.<name>}}`, `{{services.<name>.port}}`
-    /// - `{{database.port}}`, `{{redis.port}}`, `{{random_hex_32}}`
+    /// - `{{database.port}}`, `{{interleave.port}}`, `{{redis.port}}`, `{{random_hex_32}}`
     /// - Any extra key supplied in `extra` (such as `services` or `env_file`).
     ///
     /// Tokens starting with `.` (e.g. Go templates such as `{{.State.Health}}`) are
@@ -235,6 +239,14 @@ impl SlotContext {
         Ok(rendered.into_owned())
     }
 
+    /// The same, for services that the proxy of `interleave` stands before.
+    pub(super) fn behind(&self, proxy: Option<&Arc<PgProxy>>) -> Self {
+        Self {
+            interleave_port: proxy.map(|p| p.port()),
+            ..self.clone()
+        }
+    }
+
     fn resolve_token(&self, key: &str, random_hex: &str) -> Result<String> {
         match key {
             "slot" => Ok(self.slot.to_string()),
@@ -248,6 +260,13 @@ impl SlotContext {
                 .database_port
                 .map(|p| p.to_string())
                 .ok_or_else(|| anyhow!("template '{{{{database.port}}}}' requires database.port")),
+            "interleave.port" => self
+                .interleave_port
+                .or(self.database_port)
+                .map(|p| p.to_string())
+                .ok_or_else(|| {
+                    anyhow!("template '{{{{interleave.port}}}}' requires database.port")
+                }),
             "redis.port" => self
                 .redis_port
                 .map(|p| p.to_string())

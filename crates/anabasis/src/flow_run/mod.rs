@@ -19,7 +19,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::cause::Cause;
-use crate::config::DatabaseKind;
 use crate::explore::ExploreSession;
 use crate::flow::{self, FlowFile, look::Seen};
 use crate::lifecycle::{RunOnceOptions, Workbench, create_unique_dir, utc_timestamp};
@@ -248,15 +247,10 @@ impl Runner<'_> {
             return Ok(());
         }
         let config = &self.workbench.config;
-        let can_order = config.database.is_some() && config.database_kind() != DatabaseKind::Mysql;
-        let mut why = match config.database_kind() {
-            DatabaseKind::Mysql => {
-                "the database is MySQL, and requests are ordered only in Postgres"
-            }
-            DatabaseKind::Postgres => {
-                "there is no `database` in anabasis.yaml, so nothing orders the requests"
-            }
-        };
+        let lacks = crate::interleave::lacks(config);
+        let can_order = config.database.is_some() && lacks.is_none();
+        let mut why = lacks
+            .unwrap_or("there is no `database` in anabasis.yaml, so nothing orders the requests");
         let not_controlled;
         if holds {
             why = match speaks {
