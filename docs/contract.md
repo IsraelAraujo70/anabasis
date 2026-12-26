@@ -427,9 +427,10 @@ goes on, its `warning` says that nobody looked, and `listen_addrs` in
 
 At the end of a run, on Linux, what a provider or the `start` of a service started
 ends with it, as the server of `npm run`. With `lifecycle.reuse_environment`, a
-service that is kept ends when its environment does. What was no longer of it by
-then stays: a process whose parent ended before. On other systems only the process
-that anabasis started is ended.
+service that is kept ends when its environment does. Two kinds stay: a process that
+opened a session of its own (`setsid`, `detached: true` in Node), as the daemon of a
+build tool that other terminals share, and one whose parent ended before. On other
+systems only the process that anabasis started is ended.
 
 ### 3.8 Level 2: `slots`, `lifecycle`, `mutant`, `formal`
 

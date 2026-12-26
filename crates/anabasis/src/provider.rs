@@ -607,7 +607,7 @@ fn listening(pid: u32, port: Option<u16>) -> Listening {
     let mut unseen = (!is_whole).then_some(HIDDEN);
     if !seen.iter().any(of_port) {
         let (mut started, mut are_whole) = (Vec::new(), true);
-        for (pid, _) in descendants(pid) {
+        for (pid, _) in descendants(pid, Of::AnySession) {
             let (inodes, is_whole) = sockets_of(pid);
             started.extend(inodes);
             are_whole &= is_whole;
@@ -767,7 +767,7 @@ fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>, grace: Duration) -> R
     if !matches_provider {
         return Ok(());
     }
-    if !terminate_tree(pid, grace) {
+    if terminate_tree(pid, grace) == Ended::No {
         bail!("leftover fake provider pid {pid} did not exit after SIGKILL");
     }
     Ok(())
@@ -778,7 +778,7 @@ pub(crate) fn end_child(child: &mut Child, ask: impl FnOnce()) {
     // Listed before: once it ends, nobody says any more that they are of it. And the number of one
     // that already ended may be of another program by now.
     let started = match child.try_wait() {
-        Ok(None) => descendants(child.id()),
+        Ok(None) => descendants(child.id(), Of::ItsSession),
         _ => Vec::new(),
     };
     ask();
@@ -787,17 +787,40 @@ pub(crate) fn end_child(child: &mut Child, ask: impl FnOnce()) {
     end_processes(&started);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Yes,
+    No,
+    /// This process runs under it.
+    LeftAlone,
+}
+
 /// Asks a process of an earlier run to end, kills it after `grace`, and ends what it started.
-/// Returns whether it is gone. Never one that has this process under it.
-pub(crate) fn terminate_tree(pid: u32, grace: Duration) -> bool {
-    let started = descendants(pid);
-    let own = std::process::id();
-    if pid == own || started.iter().any(|(pid, _)| *pid == own) {
-        return true;
+pub(crate) fn terminate_tree(pid: u32, grace: Duration) -> Ended {
+    if is_over_this_one(pid) {
+        return Ended::LeftAlone;
     }
-    let ended = terminate_pid(pid, grace);
+    if pid_alive(pid) == Some(false) {
+        return Ended::Yes;
+    }
+    let started = descendants(pid, Of::ItsSession);
+    if !terminate_pid(pid, grace) {
+        // It may be of another user, and then what it started is not of the project either.
+        return Ended::No;
+    }
     end_processes(&started);
-    ended
+    Ended::Yes
+}
+
+/// Whether `pid` is this process, or one that has it under it. For `kill`, 0 is its whole group.
+fn is_over_this_one(pid: u32) -> bool {
+    let own = std::process::id();
+    #[cfg(target_os = "linux")]
+    if is_own_proc() {
+        let parent = |of: &u32| stat_of(*of)?.get(1)?.parse().ok();
+        return std::iter::successors(Some(own), parent).any(|above| above == pid);
+    }
+    pid == own || pid == 0
 }
 
 /// By the shell, which has its own `kill`: a small container may not have the program.
@@ -813,15 +836,30 @@ fn signal(sig: &str, pid: u32) {
 /// A process and when it started: the system gives the number of one that ended to another one.
 type Started = (u32, u64);
 
+/// Which of the processes that another one started.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// The ones that end with it. One that opened a session of its own said that it goes on after
+    /// it: the daemon that a build tool starts, and shares with other terminals.
+    ItsSession,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    AnySession,
+}
+
+/// Not so with a `/proc` of other numbers, as one that a container got from outside.
+#[cfg(target_os = "linux")]
+fn is_own_proc() -> bool {
+    let own = std::fs::read_link("/proc/self").ok();
+    own == Some(PathBuf::from(std::process::id().to_string()))
+}
+
 /// The processes that `pid` started, and the ones that those started. Only Linux says them.
 #[cfg(target_os = "linux")]
-fn descendants(pid: u32) -> Vec<Started> {
-    // A `/proc` of other numbers, as one that a container got from outside.
-    let own = std::fs::read_link("/proc/self").ok();
-    if own != Some(PathBuf::from(std::process::id().to_string())) {
+fn descendants(pid: u32, of: Of) -> Vec<Started> {
+    if !is_own_proc() {
         return Vec::new();
     }
-    let Some(started) = started_at(pid) else {
+    let (Some(started), Some(session)) = (started_at(pid), session_of(pid)) else {
         return Vec::new();
     };
     let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
@@ -829,6 +867,9 @@ fn descendants(pid: u32) -> Vec<Started> {
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse().ok()?;
             let stat = stat_of(pid)?;
+            if of == Of::ItsSession && stat.get(3) != Some(&session) {
+                return None;
+            }
             Some((
                 stat.get(1)?.parse().ok()?,
                 (pid, stat.get(19)?.parse().ok()?),
@@ -865,6 +906,11 @@ fn tree_of(
     found
 }
 
+#[cfg(target_os = "linux")]
+fn session_of(pid: u32) -> Option<String> {
+    stat_of(pid)?.get(3).cloned()
+}
+
 /// When `pid` started, in hundredths of a second after the boot.
 #[cfg(target_os = "linux")]
 fn started_at(pid: u32) -> Option<u64> {
@@ -877,7 +923,7 @@ fn started_at(_pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn descendants(_pid: u32) -> Vec<Started> {
+fn descendants(_pid: u32, _of: Of) -> Vec<Started> {
     Vec::new()
 }
 
@@ -900,8 +946,8 @@ fn end_processes(listed: &[Started]) {
     let _ = listed;
 }
 
-/// What `/proc/<pid>/stat` has after the name: the state, the parent and, in the places 17 and 19,
-/// how many threads it has and when it started.
+/// What `/proc/<pid>/stat` has after the name: the state, the parent and, in the places 3, 17
+/// and 19, its session, how many threads it has and when it started.
 #[cfg(target_os = "linux")]
 fn stat_of(pid: u32) -> Option<Vec<String>> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -1004,7 +1050,9 @@ pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
 fn is_pid_alive(pid: u32) -> bool {
     // The first thread may have ended while others still have the files and the ports.
     stat_of(pid).is_some_and(|stat| {
-        let has_ended = matches!(stat[0].as_str(), "Z" | "X");
+        let has_ended = stat
+            .first()
+            .is_some_and(|state| state == "Z" || state == "X");
         !has_ended || stat.get(17).is_some_and(|n| n != "0" && n != "1")
     })
 }
@@ -1403,7 +1451,12 @@ srv.listen(Number(e.PORT), '127.0.0.1');
             let server = std::fs::read_to_string(&up).unwrap();
             std::fs::write(&up, server.replace("127.0.0.1", host)).unwrap();
             let (up, pid_file) = (up.display(), dir.path().join("server.pid"));
-            let shell = format!("node '{up}' &\necho $! > '{}'\nwait\n", pid_file.display());
+            let daemon_file = dir.path().join("daemon.pid");
+            let shell = format!(
+                "setsid sleep 60 &\necho $! > '{}'\nnode '{up}' &\necho $! > '{}'\nwait\n",
+                daemon_file.display(),
+                pid_file.display()
+            );
             std::fs::write(dir.path().join("providers/up.sh"), shell).unwrap();
             provider.script = "up.sh".into();
             cfg.runtime = "sh".into();
@@ -1421,6 +1474,8 @@ srv.listen(Number(e.PORT), '127.0.0.1');
             assert_eq!(started.is_ok(), is_local);
             let server = std::fs::read_to_string(&pid_file).unwrap();
             let server: u32 = server.trim().parse().unwrap();
+            let daemon = std::fs::read_to_string(&daemon_file).unwrap();
+            let daemon: u32 = daemon.trim().parse().unwrap();
             if let Ok(running) = started {
                 let (addrs, unseen) = look_at_providers(&running.records).unwrap();
                 assert_eq!(addrs["up"], [format!("127.0.0.1:{port}")]);
@@ -1432,6 +1487,8 @@ srv.listen(Number(e.PORT), '127.0.0.1');
                 assert!(is_pid_alive(server));
             }
             wait_until_gone(server);
+            assert!(is_pid_alive(daemon), "it opened a session of its own");
+            signal("-KILL", daemon);
             assert!(!is_port_busy(port));
         }
     }
@@ -1485,6 +1542,9 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         leave(pid, &format!("sleep\n{started}"), Duration::from_secs(3600));
         assert!(!is_pid_alive(pid));
 
+        for pid in [0, std::process::id(), std::os::unix::process::parent_id()] {
+            assert_eq!(terminate_tree(pid, Duration::ZERO), Ended::LeftAlone);
+        }
         // The end of this process would be the end of the test.
         let own = std::env::args().next().unwrap();
         leave(std::process::id(), &own, Duration::ZERO);
@@ -1496,7 +1556,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         let child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
         let _child = KillOnDrop(Some(child));
-        let listed = descendants(std::process::id());
+        let listed = descendants(std::process::id(), Of::ItsSession);
         let (_, started) = listed.iter().find(|(seen, _)| *seen == pid).unwrap();
         end_processes(&[(pid, started + 1)]);
         std::thread::sleep(Duration::from_millis(100));

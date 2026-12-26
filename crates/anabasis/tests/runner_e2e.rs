@@ -972,9 +972,10 @@ steps:
 #[cfg(target_os = "linux")]
 #[test]
 fn e2e_what_a_service_started_ends_with_it_and_not_before() {
-    let is_alive = |pid: &str| {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|stat| !stat.rsplit_once(')').unwrap().1.starts_with(" Z"))
+    // One that ended has no command line, and its number may be of another process.
+    let is_alive = |pid: &str, what: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|line| line.contains(what))
     };
     let level2 = "slots: { default: 1, max: 1 }\nlifecycle: { reuse_environment: true }\n";
     for (level, starts) in [("", 2), (level2, 1)] {
@@ -984,7 +985,10 @@ fn e2e_what_a_service_started_ends_with_it_and_not_before() {
         std::fs::write(
             root.join("api.mjs"),
             "import http from 'node:http'; import fs from 'node:fs';\n\
+             import { spawn } from 'node:child_process';\n\
              fs.appendFileSync('servers.txt', `${process.pid}\\n`);\n\
+             const daemon = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });\n\
+             daemon.unref(); fs.appendFileSync('daemons.txt', `${daemon.pid}\\n`);\n\
              http.createServer((_q, r) => r.end('ok')).listen(process.env.PORT, '127.0.0.1');\n",
         )
         .unwrap();
@@ -1000,16 +1004,17 @@ fn e2e_what_a_service_started_ends_with_it_and_not_before() {
             let text = format!("id: {id}\ntitle: t\nsource: e2e\nsteps:\n  {steps}\n");
             std::fs::write(specs.join(format!("{id}.yaml")), text).unwrap();
         }
-        let servers = || {
-            let pids = std::fs::read_to_string(root.join("servers.txt")).unwrap();
+        let pids = |file: &str| {
+            let pids = std::fs::read_to_string(root.join(file)).unwrap();
             pids.lines().map(str::to_string).collect::<Vec<_>>()
         };
+        let servers = || pids("servers.txt");
 
         let out = root.join("out");
         let (code, res, stderr) = run_cli(&config, &specs, &["--out", out.to_str().unwrap()]);
         assert_eq!(code, 0, "{res}\n{stderr}");
         assert_eq!(servers().len(), starts, "a kept service is started once");
-        assert!(!servers().iter().any(|pid| is_alive(pid)));
+        assert!(!servers().iter().any(|pid| is_alive(pid, "api.mjs")));
         assert!(!is_port_open(port));
 
         // What a run that was cut short left behind. Level 2 stops it with `lifecycle.down`.
@@ -1021,7 +1026,8 @@ fn e2e_what_a_service_started_ends_with_it_and_not_before() {
                 .spawn()
                 .unwrap();
             std::fs::write(root.join("api.pid"), left.id().to_string()).unwrap();
-            while !is_port_open(port) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !is_port_open(port) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
             let down = Command::new(ANABASIS_BIN)
@@ -1030,8 +1036,20 @@ fn e2e_what_a_service_started_ends_with_it_and_not_before() {
                 .unwrap();
             left.wait().unwrap();
             assert!(down.status.success(), "{down:?}");
-            assert!(!is_alive(servers().last().unwrap()));
+            assert!(!is_alive(servers().last().unwrap(), "api.mjs"));
             assert!(!is_port_open(port));
         }
+
+        // As the one of a build tool, which other terminals use too.
+        let daemons = pids("daemons.txt");
+        assert!(
+            daemons.iter().all(|pid| is_alive(pid, "sleep")),
+            "it opened a session of its own"
+        );
+        Command::new("kill")
+            .arg("-9")
+            .args(&daemons)
+            .status()
+            .unwrap();
     }
 }
