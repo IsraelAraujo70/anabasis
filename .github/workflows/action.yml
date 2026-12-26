@@ -249,3 +249,39 @@ jobs:
           test -f "$OUT_DIR/repro-1.yaml"
           test -f "$OUT_DIR/repro-1-replay.html"
           node -e 'const e = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (e.bugs_found < 1 || !e.shrunk_repros.length) process.exit(1);' "$OUT_DIR/explore.json"
+
+      # The service of the example writes nothing, and its log has to be in the artifact too.
+      - run: |
+          sed 's/start: "/start: "echo the wallet starts; exec /' anabasis-buggy.yaml > anabasis-noisy.yaml
+        working-directory: examples/python-wallet
+
+      - id: flow_buggy
+        name: Action run on a flow file (--buggy-race)
+        continue-on-error: true
+        uses: ./
+        with:
+          command: run
+          working-directory: examples/python-wallet
+          config: anabasis-noisy.yaml
+          target: anabasis/flows/double-click.ts
+          package: ${{ steps.pack.outputs.package }}
+          artifact-name: python-wallet-flow-buggy
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-wallet-flow-buggy
+          path: flow-artifact
+
+      - name: Assert that the artifact has the evidence of the scenario that failed
+        env:
+          EXIT_CODE: ${{ steps.flow_buggy.outputs.exit-code }}
+          REPORT: ${{ steps.flow_buggy.outputs.report }}
+        run: |
+          [ "$EXIT_CODE" = "1" ] || { echo "expected exit-code 1, got $EXIT_CODE" >&2; exit 1; }
+          [ "$(basename "$REPORT")" = "flow-run.json" ] || { echo "unexpected report $REPORT" >&2; exit 1; }
+          node -e '
+            const fs = require("fs");
+            const run = JSON.parse(fs.readFileSync("flow-artifact/flow-run.json", "utf8"));
+            const [failed] = run.scenarios.filter((s) => s.status === "failed");
+            for (const file of [failed.evidence, failed.replay, failed.logs[0]]) fs.accessSync(`flow-artifact/${file}`);
+          '

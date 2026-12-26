@@ -16,6 +16,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 **Fixed**
 
 - **`explore` does not take the right refusal of a burst of three requests for a bug.** It expects every request of a burst to work when the model allows them in any order, and it only looked at two of the six orders. With money for one debit, "debit t1, reverse t2, debit t3" works in that order and in the opposite one, and the service has to refuse a debit when both come before the reversal. Every order is looked at now, and such a burst accepts a refusal.
+- **The Action uploads what a flow file leaves behind.** `run` of a `.ts` wrote `flow-run.json` and, for each scenario, its evidence, its replay and the logs of its services, and the Action uploaded none of it: a scenario that failed in CI could not be looked at. They are in the artifact now, and `report` is the path of `flow-run.json`.
 
 ## 4.0.0 - 2026-12-25
 
