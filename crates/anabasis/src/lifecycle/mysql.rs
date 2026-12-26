@@ -151,9 +151,11 @@ fn drop_database(conn: &mut Conn, place: Place<'_>) -> Result<()> {
 
 /// A connection that was in a database in every look since the first of these.
 struct Seen {
+    /// `Sleep`, `Query`, `Killed`...
+    command: String,
     /// What it runs, which is nothing when it is at rest.
     statement: String,
-    /// Since when it runs that.
+    /// Since when it does that.
     since: Instant,
     /// It was at rest there in some look.
     rested: bool,
@@ -171,6 +173,7 @@ struct Seen {
 fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
     const HELD: Duration = Duration::from_secs(2);
     const LEAVES: Duration = Duration::from_secs(8);
+    const CUT_OFF: Duration = Duration::from_millis(200);
     let own = u64::from(conn.connection_id());
     let began = Instant::now();
     let mut before: BTreeMap<u64, Seen> = BTreeMap::new();
@@ -190,11 +193,12 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
             if !is_role && !is_there {
                 continue;
             }
-            let at_rest = text(row, 4).as_deref() == Some("Sleep");
+            let command = text(row, 4).unwrap_or_default();
+            let at_rest = command == "Sleep";
             let statement = text(row, 7).filter(|_| !at_rest).unwrap_or_default();
             let last = before.remove(&id);
             let since = (last.as_ref())
-                .filter(|seen| seen.statement == statement)
+                .filter(|seen| seen.command == command && seen.statement == statement)
                 .map_or_else(Instant::now, |seen| seen.since);
             let rested = last.as_ref().is_some_and(|seen| seen.rested);
             // The server counts again for each statement, also when its words are the same: one that
@@ -202,7 +206,14 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
             let is_one =
                 matches!(row.get_opt::<i64, _>(5), Some(Ok(s)) if s >= HELD.as_secs() as i64);
             let held = since.elapsed() >= HELD && is_one && !reads_definitions(&statement);
-            let closes = last.is_some() && (is_role || rested || held);
+            let is_killed = command == "Killed";
+            // 5.7 may leave one in the list for good, mostly when it is killed twice. Its client is
+            // cut off, and nothing of it runs. A lock that it still had would make what comes next
+            // wait, and then fail.
+            if is_killed && statement.is_empty() && since.elapsed() >= CUT_OFF {
+                continue;
+            }
+            let closes = last.is_some() && !is_killed && (is_role || rested || held);
             if closes {
                 match conn.query_drop(format!("KILL {id}")) {
                     // It ended by itself.
@@ -212,6 +223,7 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
             }
             let rested = rested || at_rest;
             let seen = Seen {
+                command,
                 statement,
                 since,
                 rested,
