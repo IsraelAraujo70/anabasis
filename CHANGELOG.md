@@ -6,6 +6,12 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Fixed**
+
+- **`explore` does not take the right refusal of a burst of three requests for a bug.** It expects every request of a burst to work when the model allows them in any order, and it only looked at two of the six orders. With money for one debit, "debit t1, reverse t2, debit t3" works in that order and in the opposite one, and the service has to refuse a debit when both come before the reversal. Every order is looked at now, and such a burst accepts a refusal.
+
 ## 4.0.0 - 2026-12-25
 
 Two things. A flow can now be written in **TypeScript** instead of TLA+: one file says what the

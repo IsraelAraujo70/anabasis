@@ -1,7 +1,7 @@
 //! Coverage-guided walk strategy, transition weighting, commuting/competing
 //! concurrent burst synthesis, and TLA+ enabled-action enumeration.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
@@ -676,21 +676,28 @@ pub(super) fn execute_commuting_sequence(
         cur_json = next_json;
     }
 
-    // Reverse execution must also succeed and land on the exact same state hash.
-    let mut rev_cur = start_state.clone();
-    let mut rev_last_hash = 0u64;
-    for &act_idx in act_indices.iter().rev() {
-        let Some((next_state, next_hash)) =
-            find_action_successor(model, ck, &rev_cur, act_idx, nvars, respect_constraints)?
-        else {
-            return Ok(None);
-        };
-        rev_cur = next_state;
-        rev_last_hash = next_hash;
-    }
-
-    if rev_last_hash != last_hash {
-        return Ok(None);
+    // The service may take the requests in any order, and each of them has to work and end in the
+    // same state. `reached` has the states after each set of actions, as the bits of its index.
+    let mut reached = vec![HashMap::new(); 1 << act_indices.len()];
+    reached[0].insert(0, start_state.clone());
+    for done in 0..reached.len() {
+        for state in std::mem::take(&mut reached[done]).into_values() {
+            for (i, &act_idx) in act_indices.iter().enumerate() {
+                if done & (1 << i) != 0 {
+                    continue;
+                }
+                let Some((next_state, next_hash)) =
+                    find_action_successor(model, ck, &state, act_idx, nvars, respect_constraints)?
+                else {
+                    return Ok(None);
+                };
+                let after = done | (1 << i);
+                if after + 1 == reached.len() && next_hash != last_hash {
+                    return Ok(None);
+                }
+                reached[after].insert(next_hash, next_state);
+            }
+        }
     }
 
     Ok(Some((
