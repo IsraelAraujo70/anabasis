@@ -12,7 +12,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - **`as('admin')` in flow files.** Who asks goes in front of the request: `const admin = as('admin')`, and then `admin.POST('/pay', { tx })` or `admin.GET('/state')`. It is the same as `{ as: 'admin' }` after the body, which goes on. Section 6.4.1.
 - **`test`: plain tests of an API in TypeScript, without a model (experimental).** `expect(await ana.GET('/orders/1')).toAnswer(404)`: calls, and what is expected of them, in `anabasis/tests/<name>.ts`. The file is read, never run, and each `test` becomes the steps of a spec, for the same engine. `run`, `check`, `validate` and a folder of specs take it. Section 6.4.3.
-- Library: `SaveSpec::Whole`, `WholeSave`, `Operator::Same`, `Operator::Undefined`, `Condition.same` and `Condition.undefined`, which only a file of tests gives. No YAML has them, and what a YAML saves and compares is as before.
+- Library: `SaveSpec::Whole`, `WholeSave`, `Operator::Same`, `Includes`, `Operator::Undefined`, `Operator::Includes`, `Condition.same`, `Condition.undefined` and `Condition.includes`, which only a file of tests gives. No YAML has them, and what a YAML saves and compares is as before.
 
 **Fixed**
 

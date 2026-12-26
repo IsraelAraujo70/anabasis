@@ -62,11 +62,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 TOKEN = '-'.join(['tok', 'of', 'ana', '7731'])
 ANSWERS = {
     '/a': {'total': 10, 'big': 9007199254740993, 'nil': None, 'token': TOKEN, 'session': {'token': TOKEN}},
+    '/c': {'text': 'a pencil', 'tags': ['pencil', 'cart:10', 'cart:10'], 'numbers': [10, 15], 'rows': [{'id': 'x'}],
+           'none': [], 'object': {'unpaid': True}, 'yes': True, 'nil': None, 'quoted': 'say "7731"'},
+    '/plain': 'say "hi"',
     '/b': {'total': 10.0, 'big': 9007199254740992, 'nil': None, 'token': 'another'},
 }
 class S(BaseHTTPRequestHandler):
-    def answer(self, status, body):
-        body = json.dumps(body).encode()
+    def answer(self, status, body, plain=False):
+        body = (body if plain else json.dumps(body)).encode()
         self.send_response(status)
         self.send_header('content-length', str(len(body)))
         self.end_headers()
@@ -77,7 +80,7 @@ class S(BaseHTTPRequestHandler):
         elif self.path == '/breaks':
             self.answer(500, {})
         else:
-            self.answer(200, ANSWERS.get(self.path, {}))
+            self.answer(200, ANSWERS.get(self.path, {}), self.path == '/plain')
     def do_POST(self):
         text = self.rfile.read(int(self.headers.get('content-length', 0)))
         self.answer(201, {'got': json.loads(text), 'raw': text.decode()})
@@ -188,4 +191,113 @@ fn a_value_of_an_answer_is_compared_as_it_is() {
         }
     }
     assert!(files > 9);
+}
+
+/// Each cell of the table of `toContain` in the contract. What it cannot look at is never green.
+#[test]
+fn to_contain_looks_at_what_the_value_is() {
+    let cases = [
+        ("c.body.text", "toContain('pen')", true),
+        ("c.body.text", "toContain('pen', { times: 1 })", true),
+        ("c.body.text", "toContain('pen', { times: 2 })", false),
+        ("c.body.text", "toContain('paper')", false),
+        ("c.body.text", "toContain(1)", false),
+        ("c.body.text", "not.toContain('paper')", true),
+        ("c.body.text", "not.toContain('pen')", false),
+        ("c.body.text", "not.toContain(1)", false),
+        ("c.body.tags", "toContain('pencil')", true),
+        ("c.body.tags", "toContain('pen')", false),
+        ("c.body.tags", "toContain('cart:1')", false),
+        ("c.body.tags", "not.toContain('cart:1')", true),
+        ("c.body.tags", "not.toContain('cart:10')", false),
+        ("c.body.tags", "toContain('cart:10', { times: 2 })", true),
+        ("c.body.tags", "toContain('cart:10', { times: 1 })", false),
+        ("c.body.tags", "not.toContain(10)", false),
+        ("c.body.numbers", "toContain(10)", true),
+        ("c.body.numbers", "toContain('10')", false),
+        ("c.body.numbers", "not.toContain('10')", false),
+        ("c.body.numbers", "not.toContain(1)", true),
+        ("c.body.rows", "not.toContain('secret')", false),
+        ("c.body.none", "not.toContain('secret')", true),
+        ("c.body.none", "toContain('secret')", false),
+        ("c.body", "toContain('paid')", false),
+        ("c.body", "not.toContain('secret')", false),
+        ("c.body.yes", "toContain('true')", false),
+        ("c.body.yes", "not.toContain('x')", false),
+        ("c.body.nil", "toContain('null')", false),
+        ("c.body.nil", "not.toContain('x')", false),
+        ("c.body.gone", "toContain('x')", false),
+        ("c.body.gone", "not.toContain('x')", false),
+        (
+            "JSON.stringify(c.body)",
+            "toContain('\"unpaid\":true')",
+            true,
+        ),
+        (
+            "JSON.stringify(c.body)",
+            "toContain('cart:1', { times: 2 })",
+            true,
+        ),
+        (
+            "JSON.stringify(c.body)",
+            "toContain('\"nil\":null,\"none\":[]')",
+            true,
+        ),
+        ("JSON.stringify(c.body)", "not.toContain('secret')", true),
+        ("JSON.stringify(c.body)", "not.toContain('unpaid')", false),
+        (
+            "JSON.stringify(c.body)",
+            "not.toContain('say \"7731\"')",
+            false,
+        ),
+        ("JSON.stringify(c.body.gone)", "not.toContain('x')", false),
+        ("plain.body", "toContain('say \"hi\"')", true),
+        (
+            "JSON.stringify(plain.body)",
+            "toContain('say \"hi\"')",
+            false,
+        ),
+        ("JSON.stringify(plain.body)", "toContain('\"say ')", true),
+        (
+            "JSON.stringify(plain.body)",
+            "not.toContain('say \"hi\"')",
+            false,
+        ),
+    ];
+    // Several files at the same time, since what fails is tried twice.
+    let run = |cases: &[(&str, &str, bool)]| {
+        let tests = cases.iter().enumerate().map(|(i, (of, says, _))| {
+            let from = if of.contains("plain") { "/plain" } else { "/c" };
+            let of = of.replace("plain.", "c.");
+            format!("test('n{i:02}', async () => {{ const c = await GET('{from}'); expect({of}).{says} }})")
+        });
+        let (ends, _dir) = ended(&tests.collect::<Vec<_>>().join("\n"));
+        assert_eq!(ends.len(), cases.len());
+        for ((of, says, green), (how, why)) in cases.iter().zip(ends) {
+            let right = if *green { "Pass" } else { "Fail" };
+            assert_eq!(how, right, "expect({of}).{says}: {why}");
+        }
+    };
+    std::thread::scope(|scope| {
+        for part in cases.chunks(11) {
+            scope.spawn(move || run(part));
+        }
+    });
+}
+
+/// There is no model to search, so an option of `check` would be left out without a word.
+#[test]
+fn check_of_a_file_of_tests_takes_no_option() {
+    for option in [
+        "--name=a",
+        "--cfg=a.cfg",
+        "--jobs=2",
+        "--out=a",
+        "--max-states=5",
+    ] {
+        let out = anabasis(&["check", "anabasis/tests/open.ts", option]);
+        let says = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{option}: {says}");
+        assert!(says.contains("takes no option"), "{option}: {says}");
+    }
 }

@@ -185,7 +185,8 @@ type Matchers<After> = {
   toBeOneOf(values: readonly (string | number | boolean | null | Found)[]): After
   /** Exactly this list or object, whole. */
   toEqual(value: readonly Value[] | Fields): After
-  toContain(text: string | Found, options?: { times: number }): After
+  /** A text with this piece, or a list with an item equal to this. Of an object, look at a field, or use `JSON.stringify`. */
+  toContain(item: string | number | boolean | Found, options?: { times: number }): After
   toHaveLength(length: number): After
   toBeGreaterThan(value: number): After
   toBeGreaterThanOrEqual(value: number): After
@@ -196,7 +197,7 @@ type Matchers<After> = {
   /** The field is there, even if it is `null`. */
   toBeDefined(): After
   toBeUndefined(): After
-  readonly not: { toContain(text: string | Found): After }
+  readonly not: { toContain(item: string | number | boolean | Found): After }
 }
 type AnswerMatchers<After> = {
   /** The status, and fields that the body has among others: `toAnswer(409, { code: 'IN_USE' })`. It gives the answer back. */
@@ -208,7 +209,19 @@ type AnswersMatchers = {
 }
 type UntilAnswer = AnswerMatchers<Promise<Answer>> & { readonly until: 'answer' }
 type UntilFound = Matchers<Promise<Found>> & { readonly until: 'found' }
+type Json = string & { readonly json: unique symbol }
+type JsonMatchers = {
+  toContain(text: string | Found, options?: { times: number }): void
+  readonly not: { toContain(text: string | Found): void }
+}
+declare global {
+  interface JSON {
+    /** In a `test`, all that an answer gave as one text, only to look for a piece: `expect(JSON.stringify(answer.body)).toContain('...')`. */
+    stringify(value: Found): Json
+  }
+}
 /** What a `test` proves. When it is not so, the test fails. */
+export function expect(json: Json): JsonMatchers
 export function expect(waiting: UntilAnswer): AnswerMatchers<Promise<Answer>>
 export function expect(waiting: UntilFound): Matchers<Promise<Found>>
 export function expect(answers: Answers): AnswersMatchers
@@ -264,6 +277,7 @@ export function trigger(flow: (...args: never[]) => Promise<void>, how: Promise<
 export function test(name: string, body: () => Promise<void>): void
 export function test(name: string, options: { tags?: readonly string[]; fresh?: boolean }, body: () => Promise<void>): void
 /** What has to be so before the test proves anything. When it is not, the test says nothing (inconclusive) and does not fail. */
+export function given(json: Json): JsonMatchers
 export function given(answers: Answers): AnswersMatchers
 export function given(answer: Answer): AnswerMatchers<Answer>
 export function given(status: number): { toBe(status: number): void; toBeOneOf(statuses: readonly number[]): void }

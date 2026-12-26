@@ -42,7 +42,8 @@ pub use crate::env_guard::ORIGIN_IP_HEADERS;
 
 pub use actor::Actor;
 pub use conditions::{
-    Condition, ExtractSave, IntegritySave, Occurrences, Operator, SaveSpec, SriAlgorithm, WholeSave,
+    Condition, ExtractSave, Includes, IntegritySave, Occurrences, Operator, SaveSpec, SriAlgorithm,
+    WholeSave,
 };
 pub use formal::{
     BurstAction, DynamodbReadAction, FormalMode, FormalProbe, FormalSpec, ObserveDefaults,

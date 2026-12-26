@@ -47,8 +47,21 @@ fn same_as(body: &str, yaml: &str) {
                         _ => o.insert("one_of".into(), Json::Array(all)),
                     };
                 }
-                if let (2, Some(path)) = (o.len(), o.get("whole")) {
-                    return path.clone();
+                if let Some(i) = o.remove("includes") {
+                    let item = plain(i["item"].clone());
+                    match (&i["not"], &i["times"]) {
+                        (Json::Bool(true), _) => o.insert("not_contains".into(), item),
+                        (_, Json::Null) => o.insert("contains".into(), item),
+                        (_, n) => {
+                            o.insert("occurrences".into(), json!({ "needle": item, "count": n }))
+                        }
+                    };
+                }
+                if let (3, Some(path)) = (o.len(), o.get("whole")) {
+                    return match &o["piece"] {
+                        Json::Null => path.clone(),
+                        piece => json!({ "path": path, "regex": piece }),
+                    };
                 }
                 o.into_iter().map(|(k, v)| (k, plain(v))).collect()
             }
@@ -351,7 +364,11 @@ fn a_value_keeps_its_type_when_it_is_all_there_is() {
     };
     let saves = [false, true].map(|as_text| {
         let whole = "total".into();
-        SaveSpec::Whole(WholeSave { whole, as_text })
+        SaveSpec::Whole(WholeSave {
+            whole,
+            as_text,
+            piece: None,
+        })
     });
     assert!(saves.iter().all(|s| a.save.values().any(|x| x == s)));
     let name = |s: &SaveSpec| a.save.iter().find(|x| x.1 == s).unwrap().0.clone();
@@ -606,5 +623,32 @@ fn what_is_close_to_what_is_refused_still_goes() {
     assert!(
         body["text"].as_str().unwrap().starts_with("{{{v_id_"),
         "{body}"
+    );
+}
+
+#[test]
+fn a_json_as_text_is_only_looked_at() {
+    let of = "const a = await GET('/a')\n";
+    for line in [
+        "await POST('/b', JSON.stringify(a.body))",
+        "await POST('/b', { x: JSON.stringify(a.body) })",
+        "await GET(`/b/${JSON.stringify(a.body)}`)",
+        "expect(JSON.stringify(a.body)).toBe('{}')",
+        "expect(JSON.stringify(a.body)).toHaveLength(2)",
+        "expect(JSON.stringify({ x: 1 })).toContain('x')",
+        "expect(JSON.stringify(a)).toContain('x')",
+        "expect(JSON.parse(a.body.x)).toContain('x')",
+        "expect(a.body.x).toBe(JSON.stringify(a.body))",
+    ] {
+        refused(
+            &format!("{of}{line}\nexpect(await GET('/z')).toAnswer(200)"),
+            5,
+            "`JSON.stringify` only goes",
+        );
+    }
+    refused(
+        &format!("{of}expect(a.body.x).toContain('')"),
+        5,
+        "an empty one",
     );
 }

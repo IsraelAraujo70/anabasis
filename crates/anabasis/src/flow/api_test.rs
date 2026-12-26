@@ -24,10 +24,10 @@ use super::syntax::{at, parse};
 use crate::config::ProjectConfig;
 use crate::json_match::whole_placeholder;
 use crate::spec::{
-    BasicAuth, BytesFormat, ComputeStep, Condition, ExtractSave, FakeProvider, HmacAlgorithm,
-    HmacSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest,
-    HttpStep, LogStep, MAX_REGEX_LEN, MultipartPart, Occurrences, RawExpect, RedisHset, RedisSeed,
-    RedisSet, RedisStep, RedisWriteStep, ReproductionSpec, Requires, ResponseGroup, Role, SaveSpec,
+    BasicAuth, BytesFormat, ComputeStep, Condition, FakeProvider, HmacAlgorithm, HmacSpec,
+    HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod, HttpRequest, HttpStep,
+    Includes, LogStep, MAX_REGEX_LEN, MultipartPart, RawExpect, RedisHset, RedisSeed, RedisSet,
+    RedisStep, RedisWriteStep, ReproductionSpec, Requires, ResponseGroup, Role, SaveSpec,
     SleepStep, SqlFixture, SqlStep, SqlWriteStep, StatusExpect, StatusOneOf, Step, TotpSpec,
     WaitUntilStep, WholeSave,
 };
@@ -47,6 +47,8 @@ const SHARED: &[&str] = &[
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 const NOT_WAITED: &str = "this needs an `await`, or it may not have happened yet";
+const STRINGIFY: &str = "`JSON.stringify` only goes in an `expect` or a `given`: \
+                         `expect(JSON.stringify(answer.body)).toContain('...')`";
 const TWO_BRACES: &str = "a text cannot have `{{`: put a value in it with `${...}`";
 const WHO: &str = "write `as('admin')`, `as('admin', { headers: { ... } })`, `as({ to: 'bank' })` or \
                    `as({ basic: ['user', 'password'] })`";
@@ -236,6 +238,8 @@ enum Part {
     Size,
     /// What a service wrote in its log.
     Log,
+    /// `JSON.stringify(answer.body)`: a place in the body, as one text.
+    Json,
 }
 
 /// Who calls, and where: `as('admin', { headers })`.
@@ -1032,6 +1036,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         if let Some(says) = self.saved.get(&key) {
             return Ok(says.clone());
         }
+        if f.part == Part::Json {
+            return refuse(here, STRINGIFY);
+        }
         if f.part != Part::Body {
             return refuse(
                 here,
@@ -1054,20 +1061,17 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 SaveSpec::Whole(WholeSave {
                     whole: path,
                     as_text: false,
+                    piece: None,
                 }),
             ),
-            None => (
+            piece => (
                 format!("{{{{{name}}}}}"),
                 SaveSpec::Whole(WholeSave {
                     whole: path,
                     as_text: true,
+                    piece: piece.clone(),
                 }),
             ),
-            Some(regex) => {
-                let regex = regex.clone();
-                let save = SaveSpec::Extract(ExtractSave { path, regex });
-                (format!("{{{{{name}}}}}"), save)
-            }
         };
         saves.insert(name, save);
         self.saved.insert(key, says.clone());
@@ -1187,6 +1191,20 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 self.known(here, "redis")?;
                 let args = self.values(&c.arguments, env)?;
                 return self.redis(here, name, args);
+            }
+            if matches!(&m.object, ts::Expression::Identifier(i) if i.name == "JSON")
+                && env.get("JSON").is_none()
+            {
+                let args = self.values(&c.arguments, env)?;
+                return match (name, <[Value; 1]>::try_from(args)) {
+                    ("stringify", Ok([Value::Found(f)]))
+                        if f.part == Part::Body && f.piece.is_none() =>
+                    {
+                        let part = Part::Json;
+                        Ok(Value::Found(Found { part, ..f }))
+                    }
+                    _ => refuse(here, STRINGIFY),
+                };
             }
             let v = self.value(&m.object, env)?;
             return match v {
@@ -2276,13 +2294,32 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         let found = matches!(args.as_slice(), [Value::Found(_)]);
         let mut all = Vec::new();
         for v in args {
-            // `toContain` looks for a text, and the others compare the value whole.
-            all.push(match v {
-                Value::Found(f) if name.ends_with("toContain") => {
-                    json!(self.save(here, &f, false)?)
-                }
-                v => self.json(here, v)?,
+            all.push(self.json(here, v)?);
+        }
+        let mut includes = |item: &mut Json, times, not| {
+            if *item == "" {
+                return refuse(here, "every text contains an empty one");
+            }
+            c.includes = Some(Includes {
+                item: item.take(),
+                times,
+                not,
+                in_json: f.part == Part::Json,
             });
+            Ok(())
+        };
+        match (name, all.as_mut_slice()) {
+            ("toContain", [item]) => includes(item, None, false)?,
+            ("not.toContain", [item]) => includes(item, None, true)?,
+            ("toContain", [item, o]) if only(o, &["times"]) && o["times"].is_u64() => {
+                let times = o["times"].as_u64().unwrap_or_default() as usize;
+                includes(item, Some(times), false)?;
+            }
+            _ if f.part == Part::Json => return refuse(here, STRINGIFY),
+            _ => {}
+        }
+        if c.includes.is_some() {
+            return Ok(c);
         }
         let is_whole = |v: &Json| v.is_array() || v.is_object();
         match (name, all.as_mut_slice()) {
@@ -2293,16 +2330,6 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
             ("toEqual", [_]) => return refuse(here, "one value is compared with `toBe`"),
             ("toBeOneOf", [Json::Array(all)]) if !all.is_empty() => {
                 c.same = Some(std::mem::take(all));
-            }
-            ("toContain", [Json::String(text)]) => c.contains = Some(std::mem::take(text)),
-            ("not.toContain", [Json::String(text)]) => c.not_contains = Some(std::mem::take(text)),
-            ("toContain", [Json::String(text), o])
-                if only(o, &["times"]) && o["times"].is_u64() =>
-            {
-                c.occurrences = Some(Occurrences {
-                    needle: std::mem::take(text),
-                    count: o["times"].as_u64().unwrap_or_default() as usize,
-                });
             }
             ("toHaveLength", [n]) if n.is_u64() => c.length = n.as_u64().map(|n| n as usize),
             ("toBeGreaterThan", [Json::Number(n)]) => c.gt = Some(n.clone()),
@@ -2557,11 +2584,10 @@ fn finish(made: Made) -> Read<Step> {
                 }
                 for save in g.save.values() {
                     let path = match save {
-                        SaveSpec::Path(path) | SaveSpec::Whole(WholeSave { whole: path, .. }) => {
-                            path
+                        SaveSpec::Whole(WholeSave { whole: path, .. }) => path,
+                        SaveSpec::Path(_) | SaveSpec::Extract(_) | SaveSpec::Integrity(_) => {
+                            unreachable!("only a YAML has these")
                         }
-                        SaveSpec::Extract(e) => &e.path,
-                        SaveSpec::Integrity(_) => continue,
                     };
                     if !g.body.iter().any(|c| c.path == *path) {
                         g.body.push(Condition {

@@ -2453,7 +2453,7 @@ test('ana does not change an order of bob', async () => {
 })
 ```
 
-- `run <FILE.ts>` runs its tests, `check <FILE.ts>` and `validate <FILE.ts>` read them and start nothing, and a
+- `run <FILE.ts>` runs its tests, `check <FILE.ts>` (with no option) and `validate <FILE.ts>` read them and start nothing, and a
   folder may have files of tests next to its YAML. `pair`, `mutant <FILE.ts>`, `explore` and `replay` do not take
   one. The id is the name of the file, and with several tests `<file>.<name of the test>`.
 - **What proves and what prepares.** `expect` proves: when it is not so, the run is `Fail`. Anything else
@@ -2476,7 +2476,7 @@ test('ana does not change an order of bob', async () => {
 | `as(persona, { headers, to, basic })`, `as({ ... })` | Who calls, in front: `const ana = as('ana')`, `ana.GET('/me')`. `to` is another service, or a provider. `basic` is `[user, password]`. Nothing about who calls goes after the body |
 | `expect(answer).toAnswer(409, { code: 'IN_USE' })` | The status, and fields that the body has among others. It gives the answer back |
 | `answer.status`, `.body`, `.headers`, `.size` | Used in a later call, or compared. `.size` is the bytes of the body, with `toBeGreaterThanOrEqual` |
-| `toBe`, `toEqual`, `toBeOneOf`, `toContain`, `not.toContain`, `toHaveLength`, `toBeDefined`, `toBeUndefined`, `toBeGreaterThan`, `toBeLessThan` and their `OrEqual` | `toEqual` compares the whole list or object. `toContain(text, { times: 2 })` counts. `toStartWith` is only of a whole body that is not JSON |
+| `toBe`, `toEqual`, `toBeOneOf`, `toContain`, `not.toContain`, `toHaveLength`, `toBeDefined`, `toBeUndefined`, `toBeGreaterThan`, `toBeLessThan` and their `OrEqual` | `toEqual` compares the whole list or object. `toContain` is below. `toStartWith` is only of a whole body that is not JSON |
 | `sql(text, { rows })` | A `SELECT` gives its rows. What writes prepares, and `rows` is how many it has to change |
 | `redis.get`, `.keys`, `.set`, `.hset`, `.delete` | `get` gives `exists`, `value`, `kind`, `ttl_ms` and `length`. `delete(pattern, { keys: 2 })` says how many it has to delete |
 | `queue(name, { data: { to } })` | The jobs of a BullMQ queue with these fields, the newest first |
@@ -2492,6 +2492,20 @@ test('ana does not change an order of bob', async () => {
 **Values of an answer.** Used as a whole (`toBe(a.body.total)`, `{ total: a.body.total }`), a value keeps its
 type. In a text, a path or a header it is its text. A field that is not there is never equal to anything, also when
 neither answer has it: the step that should have given it does not match. A `null` that is there is a value.
+
+**`toContain`** looks at what the value is. What it cannot look at fails, with `not` too, and says what to write.
+
+| The value is | `toContain(x)` | `not.toContain(x)` |
+|---|---|---|
+| a text | it has this piece | it does not |
+| a list | it has an item equal to `x`, whole: `['pencil']` does not contain `'pen'` | no item is equal, and all of them are of the type of `x`. An empty list passes |
+| anything else, `null`, or not there | fails | fails |
+
+`{ times: 2 }` counts the pieces, or the items. To look for a piece anywhere in an answer, also in the names of the
+fields, say it: `expect(JSON.stringify(answer.body)).toContain('"paid":true')`. That is the JSON that a `contains` of
+a YAML looks at: without spaces, with the names in alphabetical order, and `10.0` as `10.0`. As in JavaScript, a text in it has
+quotes around it, and its own quotes have a `\` before them. There `not.toContain` looks for the piece as it is
+written and also as it is in a JSON. It goes only in an `expect` or a `given`, and never in a request.
 
 **Numbers.** `10` and `10.0` are the same, as in TypeScript; in the `equals` of a YAML they are not. Whole numbers are
 compared digit by digit, also inside a list or an object, which is stricter than JavaScript. Past 2^53, a number with

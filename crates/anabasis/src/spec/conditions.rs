@@ -45,6 +45,20 @@ pub struct Condition {
     /// `test(...)`.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub undefined: Option<bool>,
+    /// `toContain` of a file of `test(...)`, which looks at a text and at a list each in its way.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub includes: Option<Includes>,
+}
+
+/// A piece of a text, or an item of a list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Includes {
+    pub item: serde_json::Value,
+    /// How many times, or at least once.
+    pub times: Option<usize>,
+    pub not: bool,
+    /// Looks in the JSON of the value, as one text: `JSON.stringify(...)`.
+    pub in_json: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -78,6 +92,7 @@ pub enum Operator<'a> {
     Lte(&'a serde_json::Number),
     Same(&'a [serde_json::Value]),
     Undefined,
+    Includes(&'a Includes),
 }
 
 impl Condition {
@@ -125,6 +140,15 @@ impl Condition {
         if self.undefined == Some(true) {
             ops.push(Operator::Undefined);
         }
+        if let Some(i) = &self.includes {
+            if i.item == "" {
+                bail!(
+                    "condition at '{}': every text contains an empty one",
+                    self.path
+                );
+            }
+            ops.push(Operator::Includes(i));
+        }
         if matches!(
             ops.as_slice(),
             [Operator::Contains("") | Operator::NotContains("") | Operator::Occurrences("", _)]
@@ -164,6 +188,8 @@ pub struct WholeSave {
     pub whole: String,
     /// For the middle of a text, as a [`SaveSpec::Path`]. What is secret in it is told apart too.
     pub as_text: bool,
+    /// Only what the group of this pattern has, of something that is a text.
+    pub piece: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

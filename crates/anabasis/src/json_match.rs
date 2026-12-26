@@ -13,7 +13,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::redact::{MAX_SHOWN, REDACTED, marked, redact_value};
-use crate::spec::{Condition, Operator, SaveSpec};
+use crate::spec::{Condition, Includes, Operator, SaveSpec};
 
 pub use crate::redact::is_secret_field;
 
@@ -74,6 +74,54 @@ fn same(a: &Value, b: &Value) -> bool {
         }
         (a, b) => a == b,
     }
+}
+
+/// Why `toContain` does not hold. What it cannot look at never holds, with `not` either.
+fn not_included(found: &Value, i: &Includes) -> Option<String> {
+    let of_text = |text: &str| match &i.item {
+        Value::String(piece) => {
+            // In a JSON a quote has a `\` before it, so what must not be there is looked for both ways.
+            let escaped = i.in_json && i.not && text.contains(json_inside(piece).as_str());
+            Ok(text
+                .matches(piece.as_str())
+                .count()
+                .max(usize::from(escaped)))
+        }
+        _ => Err("a text has only texts in it"),
+    };
+    let counted = match found {
+        found if i.in_json => of_text(&found.to_string()),
+        Value::String(text) => of_text(text),
+        Value::Array(items) => {
+            let other = |v: &&Value| std::mem::discriminant(*v) != std::mem::discriminant(&i.item);
+            match i.not && items.iter().any(|v| other(&v)) {
+                true => {
+                    Err("the list has items of another type, which are never equal to this one")
+                }
+                false => Ok(items.iter().filter(|v| same(v, &i.item)).count()),
+            }
+        }
+        _ => Err("this is neither a text nor a list"),
+    };
+    match counted {
+        Err(why) => Some(format!(
+            "{why}: say it of a field, or of `JSON.stringify(...)`"
+        )),
+        Ok(n) => {
+            let right = match (i.not, i.times) {
+                (true, _) => n == 0,
+                (false, None) => n > 0,
+                (false, Some(times)) => n == times,
+            };
+            (!right).then(|| format!("it is there {n} times"))
+        }
+    }
+}
+
+/// The text as it is inside a JSON, without the quotes around it.
+fn json_inside(text: &str) -> String {
+    let json = Value::from(text).to_string();
+    json[1..json.len() - 1].to_string()
 }
 
 /// Every text, number and boolean in `value`, as it is without quotes, and whether its path or
@@ -152,6 +200,18 @@ pub fn check_with(value: &Value, conditions: &[Condition], opaque: bool) -> Resu
                         [one] => format!("expected {one}"),
                         all => format!("expected one of [{}]", all.join(", ")),
                     }
+                })
+            }
+            Operator::Includes(i) => {
+                let why = match found {
+                    None => Some("there is nothing there".to_string()),
+                    Some(found) => not_included(found, i),
+                };
+                why.map(|why| {
+                    format!(
+                        "expected {} ({why})",
+                        includes_text(i, &show(Some(&i.item)))
+                    )
                 })
             }
             Operator::Undefined => {
@@ -267,6 +327,13 @@ where
     (!ok).then(|| format!("expected {op_symbol} {expected}"))
 }
 
+fn includes_text(i: &Includes, item: &str) -> String {
+    let not = if i.not { "not " } else { "" };
+    let times = i.times.map_or(String::new(), |n| format!(" {n} times"));
+    let json = if i.in_json { " in its JSON" } else { "" };
+    format!("{not}to contain {item}{times}{json}")
+}
+
 fn label(path: &str) -> &str {
     if path.is_empty() {
         "(whole value)"
@@ -309,6 +376,7 @@ pub fn describe_with(cond: &Condition, opaque: bool) -> String {
     let lbl = label(&cond.path);
     match cond.operator() {
         Ok(Operator::Equals(e)) => format!("{lbl} = {}", show(e)),
+        Ok(Operator::Includes(i)) => format!("{lbl} {}", includes_text(i, &show(&i.item))),
         Ok(Operator::Same([one])) => format!("{lbl} = {}", show(one)),
         Ok(Operator::OneOf(list) | Operator::Same(list)) => format!(
             "{lbl} in [{}]",
@@ -398,8 +466,12 @@ pub fn interpolate_conditions(
     vars: &BTreeMap<String, String>,
 ) -> Result<Vec<Condition>> {
     let mut mapped = map_condition_strings(conditions, &mut |s| interpolate(s, vars))?;
-    for value in mapped.iter_mut().flat_map(|c| c.same.iter_mut().flatten()) {
-        *value = interpolate_json(value, vars)?;
+    for c in &mut mapped {
+        let item = c.includes.as_mut().map(|i| &mut i.item);
+        for value in c.same.iter_mut().flatten().chain(item) {
+            *value = interpolate_json(value, vars)?;
+        }
+        c.operator()?;
     }
     Ok(mapped)
 }
@@ -473,11 +545,25 @@ pub fn extract_saves(
                 };
                 let secret = is_secret_field(name) || w.whole.split('.').any(is_secret_field);
                 let kept = match found {
+                    Value::String(s) if w.piece.is_some() => {
+                        let re = Regex::new(w.piece.as_deref().unwrap_or_default())?;
+                        match re.captures(s).and_then(|caps| caps.get(1)) {
+                            Some(m) if !m.as_str().is_empty() => m.as_str().to_string(),
+                            _ => bail!("the pattern finds nothing at '{}'", label(&w.whole)),
+                        }
+                    }
+                    _ if w.piece.is_some() => bail!("'{}' is not a text", label(&w.whole)),
                     Value::Null if w.as_text => bail!("'{}' is null", label(&w.whole)),
                     Value::String(s) if w.as_text => s.clone(),
                     found => found.to_string(),
                 };
                 leaves(found, secret, &mut extracted);
+                if w.piece.is_some() {
+                    if secret {
+                        extracted.secrets.push(kept.clone());
+                    }
+                    extracted.all.push(kept.clone());
+                }
                 vars.insert(kept_as(name, spec), kept);
                 continue;
             }
@@ -1008,10 +1094,28 @@ mod tests {
         assert!(interpolate("{{=v}}", &BTreeMap::new()).is_err());
     }
 
+    /// A `contains` of a YAML looks at the JSON of a list or of an object, and this stays so.
+    #[test]
+    fn a_contains_of_a_yaml_looks_at_the_text_of_the_json() {
+        let answer = json!({ "tags": ["pencil"], "unpaid": true, "quoted": "a\"b" });
+        let looks = |yaml: &str| {
+            let cond: Condition = serde_yaml::from_str(yaml).unwrap();
+            eval(&answer, &[cond]).unwrap().is_none()
+        };
+        assert!(looks("{ path: tags, contains: pen }"));
+        assert!(looks("{ path: '', contains: paid }"));
+        assert!(looks("{ path: '', not_contains: 'a\"b' }"));
+        assert!(looks(
+            "{ path: tags, occurrences: { needle: pen, count: 1 } }"
+        ));
+        assert!(looks("{ path: unpaid, contains: 'true' }"));
+    }
+
     fn whole(path: &str) -> BTreeMap<String, SaveSpec> {
         let whole = crate::spec::WholeSave {
             whole: path.into(),
             as_text: false,
+            piece: None,
         };
         BTreeMap::from([("v".to_string(), SaveSpec::Whole(whole))])
     }

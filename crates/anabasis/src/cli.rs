@@ -1000,6 +1000,25 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             if let (Some(tests), None) = (&spec, &manifest)
                 && crate::flow::api_test::is_api_test(tests)
             {
+                let o = &options;
+                let s = &o.selection;
+                let lists = [&s.names, &s.tags, &s.exclude_tags, &s.dirs];
+                let numbers = [o.timeout_s, o.max_states, o.max_memory_mb, o.budget_min];
+                if cfg.is_some()
+                    || out.is_some()
+                    || s.shard.is_some()
+                    || o.workers.is_some()
+                    || o.jobs != 1
+                    || o.deadlock
+                    || lists.iter().any(|l| !l.is_empty())
+                    || numbers.iter().any(Option::is_some)
+                {
+                    bail!(
+                        "'{}' is a file of tests, which `check` only reads: there is no model to \
+                         search, so it takes no option",
+                        tests.display()
+                    );
+                }
                 let config = (cli.config.clone()).unwrap_or_else(|| "anabasis.yaml".into());
                 let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
                 let summary = validate_target(&workbench, &config, Some(tests), true)?;
