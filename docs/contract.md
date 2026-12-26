@@ -162,7 +162,11 @@ http_rate_limit: { max: 3, per_ms: 1000, clear: { redis: 'throttle:*' } }
   else: what matches it is changed and deleted. It begins with a fixed part and
   has a `*`. Unlike in the keys of a step, any visible ASCII character may be in
   it, such as `/`, but not `?`, `[`, `]` or `\`. Every service of the config has
-  to count there, since `http_rate_limit` is one for all.
+  to count there, since `http_rate_limit` is one for all, and only there: a block
+  that a service also keeps in its memory does not go on.
+- It is for windows that begin with the first request. In one that begins with
+  each second or minute of the clock, what is refused depends on the moment of
+  the request, and the keys do not always tell. Do not use it with those.
 - Before a request that would wait, each count gets as much less time to live
   as the wait is long, and the ones that would have ended are deleted. Then the
   request goes. A longer window (100 in a minute) and a block of some minutes are
@@ -171,11 +175,10 @@ http_rate_limit: { max: 3, per_ms: 1000, clear: { redis: 'throttle:*' } }
   ends stays as it is.
 - It waits as without `clear` when that is not what a wait does: a key is not a
   plain count, as the list of a sliding window, or may be kept for longer than its
-  window (it has between one and two `per_ms` left), as with windows that begin
-  with each second of the clock. It also waits in a flow file, whose calls may
-  still be on their way, and when Redis refuses. All the keys change in one
-  script (`EVAL`), or none does. If its answer is lost, the run is `Inconclusive`
-  (cause `environment`).
+  window (it has between one and two `per_ms` left). It also waits in a flow
+  file, whose calls may still be on their way, and when Redis refuses. All the
+  keys change in one script (`EVAL`). If its answer is lost, or Redis refuses
+  only some of the keys, the run is `Inconclusive` (cause `environment`).
 - A run that waited each time, and never had a count to move on, has a `warning`
   with the reason, such as a pattern that no key has. Its verdict is the same.
 - `requires.keep_rate_limit: true` in a spec, or `keepRateLimit: true` in a
