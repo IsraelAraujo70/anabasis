@@ -31,7 +31,7 @@ pub use self::report::{
     Status, StepRun,
 };
 
-/// Orders of the requests of a `together` to try in Postgres, when nobody says how many.
+/// Orders of the requests of a `together` to try in the database, when nobody says how many.
 const ORDERS: usize = 20;
 /// Seconds that an `until` waits, when nobody says how many.
 pub const DEFAULT_UNTIL_S: u64 = 30;
@@ -43,7 +43,7 @@ pub struct FlowRunOptions<'a> {
     /// Only the scenarios with these names, as `check` has them; `*` matches any text.
     pub names: &'a [String],
     /// How many times to make a scenario with a `together`: each time in another order when
-    /// Postgres can be ordered, and in whatever order they arrive otherwise.
+    /// the database can be ordered, and in whatever order they arrive otherwise.
     pub tries: Option<usize>,
     pub until_s: u64,
 }
@@ -277,7 +277,8 @@ impl Runner<'_> {
             match nothing_to_order(&result) {
                 None => {
                     run.fill(self.plan, i, &of_step, &result, self.out)?;
-                    run.order = result.interleave.as_ref().map(Order::controlled);
+                    run.order = (result.interleave.as_ref())
+                        .map(|i| Order::controlled(config.database_kind(), i));
                     return Ok(());
                 }
                 Some(reason) => {

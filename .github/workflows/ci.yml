@@ -274,7 +274,8 @@ jobs:
           anabasis --config legacy.yaml run specs --out report/legacy > /dev/null
           anabasis --config rewrite.yaml run specs --out report/rewrite > /dev/null
           anabasis check flows/rental.ts > /dev/null
-          anabasis --config rewrite.yaml run flows/rental.ts --tries 5 > /dev/null
+          anabasis --config rewrite.yaml run flows/rental.ts > rental.json
+          grep -q '"by": *"mysql"' rental.json
           set +e
           DEFECT=cents anabasis --config rewrite.yaml run specs --out report/cents > /dev/null 2> cents.txt
           code=$?

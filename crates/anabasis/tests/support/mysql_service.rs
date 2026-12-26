@@ -13,6 +13,7 @@ pub const SCHEMA: &str = "
     CREATE TABLE charges (id INT AUTO_INCREMENT PRIMARY KEY, order_id INT NOT NULL) ENGINE=InnoDB;
     CREATE TABLE accounts (id INT PRIMARY KEY, balance INT NOT NULL) ENGINE=InnoDB;
     CREATE TABLE doctors (id INT PRIMARY KEY, on_call BOOL NOT NULL) ENGINE=InnoDB;
+    CREATE TABLE settings (id INT PRIMARY KEY) ENGINE=InnoDB;
     INSERT INTO orders VALUES (1, 'open');
     INSERT INTO accounts VALUES (1, 0), (2, 0);
     INSERT INTO doctors VALUES (1, 1), (2, 1);";
@@ -55,12 +56,6 @@ fn work(conn: &mut Conn, path: &str, fixed: bool) -> Result<u16> {
     match path {
         "/charge" => move_order(conn, lock, "paid"),
         "/cancel" => move_order(conn, lock, "cancelled"),
-        "/ship" => {
-            for _ in 0..6 {
-                conn.query_drop("SELECT on_call FROM doctors ORDER BY id")?;
-            }
-            move_order(conn, lock, "shipped")
-        }
         "/deposit" => {
             let sql = format!("SELECT balance FROM accounts WHERE id = 1{lock}");
             let balance: Option<i64> = conn.query_first(sql)?;
@@ -99,11 +94,6 @@ fn work(conn: &mut Conn, path: &str, fixed: bool) -> Result<u16> {
             conn.query_drop("SELECT RELEASE_LOCK('charge')")?;
             code
         }
-        // It changes a table that the other one is reading.
-        "/migrate" => {
-            conn.query_drop("ALTER TABLE orders ADD note INT")?;
-            Ok(201)
-        }
         _ => Ok(404),
     }
 }
@@ -117,9 +107,15 @@ fn answer(pool: &Pool, path: &str, fixed: bool) -> u16 {
     let mut conn = kept
         .and_then(|mut conn| conn.ping().is_ok().then_some(conn))
         .unwrap_or_else(connect);
+    let late = path.strip_prefix("/late");
     let mut run = || -> Result<u16> {
+        // It looks up thirty other things first, so when it is sent together with another request,
+        // that one has long ended. In the transaction they would fix what it sees to that moment.
+        for _ in 0..if late.is_some() { 30 } else { 0 } {
+            conn.query_drop("SELECT COUNT(*) FROM settings")?;
+        }
         conn.query_drop("START TRANSACTION")?;
-        let code = work(&mut conn, path, fixed)?;
+        let code = work(&mut conn, late.unwrap_or(path), fixed)?;
         conn.query_drop("COMMIT")?;
         Ok(code)
     };

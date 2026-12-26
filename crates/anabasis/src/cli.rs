@@ -107,7 +107,7 @@ pub enum Command {
         /// (repeatable).
         #[arg(long = "name")]
         names: Vec<String>,
-        /// Flow file only: how many clean runs to give a scenario with a `together`. With Postgres
+        /// Flow file only: how many clean runs to give a scenario with a `together`. With a database
         /// each one takes the requests in another order (at most N, 20 by default). Without it they
         /// go as they arrive (N times, 1 by default).
         #[arg(long, value_name = "N")]
@@ -284,7 +284,7 @@ pub enum Command {
         /// Maximum live shrinking attempts per discovered bug.
         #[arg(long, default_value_t = crate::explore::DEFAULT_EXPLORE_SHRINK_BUDGET)]
         shrink_budget: usize,
-        /// Control the order of each concurrent burst in Postgres, trying N schedules per run
+        /// Control the order of each concurrent burst in the database, trying N schedules per run
         /// (each one from a clean state). 0 leaves the order to chance.
         #[arg(long, value_name = "N", default_value_t = 0)]
         interleave: usize,

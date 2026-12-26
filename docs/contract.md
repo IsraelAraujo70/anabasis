@@ -2292,7 +2292,7 @@ the output says why. A scenario passes only when some `expect` or `until` of it 
 [`interleave`](#47-interleave-the-order-of-concurrent-requests-in-the-database), which
 stops each one before each of its commands and lets another one go first. That takes one
 clean run for each order, at most `--tries` (default 20), and ends when every single switch was
-tried; `lifecycle.reuse_environment` keeps the services between them. Without Postgres, or when
+tried; `lifecycle.reuse_environment` keeps the services between them. Without a database, or when
 the order cannot be controlled, the requests are sent at the same moment and go as they arrive,
 `--tries` times (default 1). The result says which of the two it was (`order`), and why. A green by
 chance is weaker, and a red by chance may not come back.
@@ -2370,7 +2370,7 @@ added; `version` changes when one is renamed or goes away.
 |---|---|
 | `version`, `experimental`, `file`, `sha`, `status`, `exit_code`, `out` | `status` as of a scenario |
 | `scenarios[]` | `name`, `text`, `file`, `line`, `kind` (`scenario` or `regression`), `status` (`passed`, `failed`, `inconclusive`, `not_run`, `invalid`), `cause` ([6.5](#65-cause-timing-and-environment-reuse)), `message`, `order`, `steps`, `claims`, `rules`, `not_read` (`what`, `why`), `warnings`, `evidence`, `replay`, `logs`, `duration_ms` |
-| `scenarios[].order` | `{ by: "postgres", times, every_switch, orders }` or `{ by: "chance", times, why }`. Absent without `together` |
+| `scenarios[].order` | `{ by: "postgres", times, every_switch, orders }`, the same with `"mysql"`, or `{ by: "chance", times, why }`. Absent without `together` |
 | `scenarios[].steps[]` | `line`, `text`, `result` (`ok`, `wrong`, `error`, `not_reached`) and `calls` (`by`: `http`, `sql`, `command` or `clock`; `method`, `path`, `persona`, `body`; `sql`, `with`; `command`; `seconds`; `status`, `response`), or `provider` (`name`, `call`, `answer`, `reply`) |
 | `scenarios[].claims[]` | Each `expect` and `until`: `kind`, `text`, `file`, `line`, `status`, `seen`, `expected`, `found`, `read`, `why`, `evidence` |
 | `scenarios[].rules[]` | Each `never` in that scenario: `text`, `file`, `line`, `status`, `seen`, `looks` and `checked` (how many times the service was read, and in how many it could tell), `read`, `why`, `evidence` |

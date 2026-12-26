@@ -694,26 +694,29 @@ const CHARGE: Race = Race {
     invariant: "SELECT COUNT(*) <= 1 AS ok FROM charges",
 };
 const RACES: [Race; 5] = [
-    CHARGE,
     Race {
-        paths: ["/deposit", "/deposit"],
+        paths: ["/charge", "/late/charge"],
+        ..CHARGE
+    },
+    Race {
+        paths: ["/deposit", "/late/deposit"],
         statuses: "[201]",
         invariant: "SELECT balance = 20 AS ok FROM accounts WHERE id = 1",
     },
     Race {
-        paths: ["/leave/1", "/leave/2"],
+        paths: ["/leave/1", "/late/leave/2"],
         statuses: "[201, 409]",
         invariant: "SELECT COUNT(*) >= 1 AS ok FROM doctors WHERE on_call",
     },
     // A cancelled order that was charged.
     Race {
-        paths: ["/cancel", "/charge"],
+        paths: ["/cancel", "/late/charge"],
         statuses: "[201, 409]",
         invariant: "SELECT COUNT(*) = 0 AS ok FROM charges JOIN orders ON orders.id = order_id WHERE status <> 'paid'",
     },
     // The database ends a deadlock with an error, which the service answers with a 500.
     Race {
-        paths: ["/transfer/1/2", "/transfer/2/1"],
+        paths: ["/transfer/1/2", "/late/transfer/2/1"],
         statuses: "[201]",
         invariant: "SELECT SUM(balance) = 0 AS ok FROM accounts",
     },
