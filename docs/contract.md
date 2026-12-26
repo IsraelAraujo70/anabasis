@@ -217,7 +217,7 @@ Validation rules:
 |---|---|---|
 | `kind` | `DatabaseKind` | `postgres` (default) or `mysql` (5.7 or later, see [3.3.1](#331-mysql)). |
 | `url` | `Option<String>` | Connection URL for Level 1 (supports templates). |
-| `admin_url` | `Option<String>` | Admin connection URL for Level 2 DB drop/create/template operations. |
+| `admin_url` | `Option<String>` | Admin connection URL for Level 2 DB drop/create/template operations. Every host in it must be loopback unless `env_guard.allow_non_loopback_services: true`, as in `url`. |
 | `host` | `String` | Default `"127.0.0.1"`. |
 | `port` | `Option<u16>` | Base port (shifted by slot offset in Level 2). |
 | `database` | `Option<String>` | Target database name (e.g. `shop_verify`). |

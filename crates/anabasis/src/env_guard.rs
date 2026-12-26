@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
+use postgres::config::Host;
 use regex::Regex;
 
 use crate::config::EnvGuardConfig;
@@ -680,6 +681,31 @@ pub fn validate_dsn_url(url: &str, config: &EnvGuardConfig) -> Result<()> {
     Ok(())
 }
 
+/// Validates the address of a Postgres against `config.allow_non_loopback_services`, as its client
+/// reads it: the options of a URL may name more hosts (`?host=`), and a DSN is not a URL.
+pub fn validate_postgres_dsn(dsn: &str, config: &EnvGuardConfig) -> Result<()> {
+    if config.allow_non_loopback_services {
+        return Ok(());
+    }
+    // The error of the parser is left out: the address has a password.
+    let Ok(parsed) = dsn.parse::<postgres::Config>() else {
+        bail!("not a connection url or DSN that Postgres takes");
+    };
+    let is_local = |host: &Host| match host {
+        Host::Tcp(name) => is_loopback_host(name),
+        #[cfg(unix)]
+        Host::Unix(_) => true,
+    };
+    if !parsed.get_hosts().iter().all(is_local)
+        || !parsed.get_hostaddrs().iter().all(|addr| addr.is_loopback())
+    {
+        bail!(
+            "every host must be loopback (127.0.0.1, localhost, or ::1) unless env_guard.allow_non_loopback_services is true"
+        );
+    }
+    Ok(())
+}
+
 /// Validates a DB/Redis host against `config.allow_non_loopback_services`.
 pub fn validate_host(host: &str, config: &EnvGuardConfig) -> Result<()> {
     if !config.allow_non_loopback_services && !is_loopback_host(host) {
@@ -1263,6 +1289,25 @@ mod tests {
         validate_dsn_url("postgres://u:p@127.0.0.1:5432/db", &cfg).unwrap();
         validate_dsn_url("redis://:pass@[::1]:6379", &cfg).unwrap();
         assert!(validate_dsn_url("postgres://u:p@prod.db:5432/db", &cfg).is_err());
+        for local in [
+            "postgres://u:p@127.0.0.1:5432/db",
+            "postgres://u:p@[::1]/db",
+            "host=localhost port=5432 user=u password='a b' dbname=db",
+            "host=/var/run/postgresql user=u",
+        ] {
+            validate_postgres_dsn(local, &cfg).unwrap();
+        }
+        for remote in [
+            "postgres://u:secret@prod.db:5432/db",
+            "postgres://u:secret@127.0.0.1/db?host=prod.db",
+            "postgres://u:secret@localhost,prod.db/db",
+            "host=prod.db user=u password=secret",
+            "host=localhost hostaddr=10.0.0.7 user=u password=secret",
+            "host=localhost port=secret",
+        ] {
+            let why = validate_postgres_dsn(remote, &cfg).unwrap_err().to_string();
+            assert!(!why.contains("secret"), "{why}");
+        }
 
         let relaxed = EnvGuardConfig {
             allow_non_loopback_services: true,
@@ -1270,6 +1315,7 @@ mod tests {
         };
         validate_service_url("https://staging.example.com", &relaxed).unwrap();
         validate_dsn_url("postgres://u:p@staging.db:5432/db", &relaxed).unwrap();
+        validate_postgres_dsn("host=staging.db", &relaxed).unwrap();
     }
 
     #[cfg(target_os = "linux")]

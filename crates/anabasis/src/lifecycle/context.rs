@@ -403,6 +403,10 @@ impl SlotContext {
         if let Some(url) = &db.url {
             let rendered = self.render_template(url, "", &empty)?;
             env_guard::validate_dsn_url(&rendered, &config.env_guard)?;
+            if db.kind == DatabaseKind::Postgres {
+                env_guard::validate_postgres_dsn(&rendered, &config.env_guard)
+                    .context("database.url")?;
+            }
             return Ok(Some(rendered));
         }
         let port = self
@@ -437,10 +441,13 @@ impl SlotContext {
         let empty = BTreeMap::new();
         if let Some(admin_url) = &db.admin_url {
             let rendered = self.render_template(admin_url, "", &empty)?;
-            if db.kind == DatabaseKind::Mysql {
-                env_guard::validate_dsn_url(&rendered, &config.env_guard)
-                    .context("database.admin_url")?;
+            match db.kind {
+                DatabaseKind::Mysql => env_guard::validate_dsn_url(&rendered, &config.env_guard),
+                DatabaseKind::Postgres => {
+                    env_guard::validate_postgres_dsn(&rendered, &config.env_guard)
+                }
             }
+            .context("database.admin_url")?;
             return Ok(Some(rendered));
         }
         if db.kind == DatabaseKind::Mysql {

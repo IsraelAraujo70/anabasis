@@ -1152,7 +1152,11 @@ impl ProjectConfig {
                     bail!("{label} is the address of a MySQL: add `kind: mysql` to `database`")
                 }
                 DatabaseKind::Mysql => self.validate_mysql_url(label, url)?,
-                DatabaseKind::Postgres => {}
+                // One with a template is looked at when it is filled in and used.
+                DatabaseKind::Postgres if url.contains("{{") => {}
+                DatabaseKind::Postgres => {
+                    env_guard::validate_postgres_dsn(url, &self.env_guard).context(label)?;
+                }
             }
         }
         match db.kind {
@@ -1930,6 +1934,19 @@ database:
                 ProjectConfig::parse_str(&yaml).is_err(),
                 "should reject {bad_url}"
             );
+        }
+        for (label, address) in [
+            ("url", "postgres://u:p@127.0.0.1/shop?host=db.example.com"),
+            ("admin_url", "postgres://postgres:p@db.example.com/postgres"),
+            ("admin_url", "host=db.example.com user=postgres"),
+        ] {
+            let yaml = format!(
+                "services: {{ api: {{ url: 'http://127.0.0.1:1' }} }}\ndatabase: {{ port: 5432, database: shop, {label}: '{address}' }}\n"
+            );
+            let error = format!("{:#}", ProjectConfig::parse_str(&yaml).unwrap_err());
+            assert!(error.contains("loopback"), "{address}: {error}");
+            let allowed = format!("{yaml}env_guard: {{ allow_non_loopback_services: true }}\n");
+            ProjectConfig::parse_str(&allowed).unwrap();
         }
     }
 

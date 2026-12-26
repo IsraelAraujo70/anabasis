@@ -211,6 +211,16 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
     assert!(target_admin.contains("dbname=app_verify"), "{target_admin}");
     assert!(target_admin.contains("port=57632"), "{target_admin}");
 
+    // What a template hides from the validation of the file is looked at once it is filled in.
+    let mut remote = cfg.clone();
+    let db = remote.database.as_mut().unwrap();
+    db.admin_url = Some("host=db.example.com port={{database.port}} user=postgres".into());
+    db.url = Some("postgres://u:p@127.0.0.1:{{database.port}}/shop?host=db.example.com".into());
+    for refused in [ctx2.database_admin_url(&remote), ctx2.database_url(&remote)] {
+        let why = format!("{:#}", refused.unwrap_err());
+        assert!(why.contains("loopback"), "{why}");
+    }
+
     // Unknown placeholder fails, Go-template `{{.State}}` passes through untouched.
     let empty = BTreeMap::new();
     assert!(
