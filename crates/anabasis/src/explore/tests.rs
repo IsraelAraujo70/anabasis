@@ -501,68 +501,100 @@ fn reground_trace_recalculates_states_and_rejects_invalid_deletions() {
     assert!(FailureKind::ConcreteProof.matches_for_shrink(&FailureKind::ConcreteProof));
 }
 
+/// Whether `burst` is one that has to work whatever the order, after the action `first`.
+fn commutes(tla: &Path, cfg: &str, map: &ActionMap, first: Option<&str>, burst: [&str; 3]) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("model.cfg");
+    std::fs::write(&cfg_path, format!("SPECIFICATION Spec\n{cfg}\n")).unwrap();
+    let driver = ModelDriver::spawn(
+        build_probe_formal_spec(tla, Some(&cfg_path), map).unwrap(),
+        FormalDefaults::default(),
+        vec![tla.parent().unwrap().to_path_buf()],
+        map,
+        7,
+    )
+    .unwrap();
+    let mut found = BTreeMap::new();
+    for _ in 0..100 {
+        let trace = driver.generate_trace(6, 0.0, &BTreeSet::new()).unwrap();
+        for event in trace.events {
+            if let CandidateEvent::Sequential {
+                act_idx,
+                transition,
+                ..
+            } = event
+            {
+                found.insert(transition.action_label.unwrap(), act_idx);
+            }
+        }
+    }
+    let mut plan: Vec<EventPlan> = (first.iter())
+        .map(|label| EventPlan::Sequential {
+            act_idx: found[*label],
+        })
+        .collect();
+    plan.push(EventPlan::ConcurrentBurst {
+        act_indices: burst.iter().map(|label| found[*label]).collect(),
+        commuting: true,
+    });
+    let trace = (driver.reground_trace(0, plan).unwrap()).expect("each action is enabled");
+    matches!(
+        trace.events.last(),
+        Some(CandidateEvent::ConcurrentBurst {
+            commuting: true,
+            ..
+        })
+    )
+}
+
 /// Three requests are sent together: the service may take them in any of six orders.
 #[test]
 fn a_burst_of_three_commutes_only_when_every_order_works() {
     let tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
-    let dir = tempfile::tempdir().unwrap();
-    let action_map = wallet_action_map();
-    let commutes = |balance: u32| {
-        let cfg = dir.path().join(format!("{balance}.cfg"));
-        let constants = "Txs = {t1, t2, t3} Amount = 3 Fee = 1 InitialBalance =";
-        std::fs::write(
-            &cfg,
-            format!("SPECIFICATION Spec\nCONSTANTS {constants} {balance}\n"),
-        )
-        .unwrap();
-        let driver = ModelDriver::spawn(
-            build_probe_formal_spec(&tla, Some(&cfg), &action_map).unwrap(),
-            FormalDefaults::default(),
-            vec![tla.parent().unwrap().to_path_buf()],
-            &action_map,
-            7,
-        )
-        .unwrap();
-        let mut found = BTreeMap::new();
-        for _ in 0..100 {
-            let trace = driver.generate_trace(6, 0.0, &BTreeSet::new()).unwrap();
-            for event in trace.events {
-                if let CandidateEvent::Sequential {
-                    act_idx,
-                    transition,
-                    ..
-                } = event
-                {
-                    found.insert(transition.action_label.unwrap(), act_idx);
-                }
-            }
-        }
+    let with = |balance: u32| {
+        let cfg =
+            format!("CONSTANTS Txs = {{t1, t2, t3}} Amount = 3 Fee = 1 InitialBalance = {balance}");
         let burst = ["OpenAndDebit(t1)", "FailAndReverse(t2)", "OpenAndDebit(t3)"];
-        let plan = vec![
-            EventPlan::Sequential {
-                act_idx: found["OpenAndDebit(t2)"],
-            },
-            EventPlan::ConcurrentBurst {
-                act_indices: burst.iter().map(|label| found[*label]).collect(),
-                commuting: true,
-            },
-        ];
-        let trace = driver
-            .reground_trace(0, plan)
-            .unwrap()
-            .expect("each action is enabled");
-        matches!(
-            trace.events[1],
-            CandidateEvent::ConcurrentBurst {
-                commuting: true,
-                ..
-            }
-        )
+        let first = Some("OpenAndDebit(t2)");
+        commutes(&tla, &cfg, &wallet_action_map(), first, burst)
     };
     // After t2 opens there is money for t1 and t3, or for one of them until t2 is reversed: then
     // it works in the order of the burst and in the opposite one, and not in "t1, t3, t2".
-    assert!(commutes(12));
-    assert!(!commutes(8));
+    assert!(with(12));
+    assert!(!with(8));
+}
+
+#[test]
+fn a_burst_of_three_commutes_only_when_every_order_ends_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = dir.path().join("Three.tla");
+    let map = r#"
+id_prefix: three
+requires: { services: [svc] }
+formal:
+  probes: { state: { type: http, service: svc, method: GET, path: /state } }
+  initial: { probes: [state], state: { x: { from: probe.state.x, as: int } } }
+calls:
+  A: { POST: svc/a, expect: 200 }
+  B: { POST: svc/b, expect: 200 }
+  C: { POST: svc/c, expect: 200 }
+"#;
+    let map = ActionMap::parse_str(map).unwrap();
+    // Every order works. `late` is what A writes when it comes after B and before C.
+    let with = |late: u32| {
+        let model = format!(
+            "---- MODULE Three ----\nEXTENDS Integers\nVARIABLES a, b, c, x\n\
+             Init == a = 0 /\\ b = 0 /\\ c = 0 /\\ x = 0\n\
+             A == a = 0 /\\ a' = 1 /\\ x' = (IF b = 1 /\\ c = 0 THEN {late} ELSE 0) /\\ UNCHANGED <<b, c>>\n\
+             B == b = 0 /\\ b' = 1 /\\ UNCHANGED <<a, c, x>>\n\
+             C == c = 0 /\\ c' = 1 /\\ UNCHANGED <<a, b, x>>\n\
+             Next == A \\/ B \\/ C\nSpec == Init /\\ [][Next]_<<a, b, c, x>>\n====\n"
+        );
+        std::fs::write(&tla, model).unwrap();
+        commutes(&tla, "", &map, None, ["A", "B", "C"])
+    };
+    assert!(with(0));
+    assert!(!with(9));
 }
 
 #[test]
