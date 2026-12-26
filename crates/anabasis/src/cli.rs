@@ -418,7 +418,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ("Model", &["check", "explore", "synthesize"]),
     (
         "Reproductions",
-        &["run", "pair", "mutant", "validate", "replay"],
+        &["run", "compare", "pair", "mutant", "validate", "replay"],
     ),
     ("Environment", &["init", "doctor", "down", "mcp"]),
     (

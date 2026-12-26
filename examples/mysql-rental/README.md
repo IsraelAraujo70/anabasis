@@ -13,6 +13,8 @@ cd examples/mysql-rental && npm install
 anabasis --config legacy.yaml run specs --out report/legacy          # exit 0
 anabasis --config rewrite.yaml run specs --out report/rewrite        # exit 0
 
+anabasis compare report/legacy report/rewrite --ignore rented_at     # exit 0
+
 docker rm -f mysql-rental
 ```
 
@@ -27,6 +29,18 @@ DEFECT=cents anabasis --config rewrite.yaml run specs                # exit 1
 
 ```
 'rent for three days': total: expected "3.45", got "3.42"
+```
+
+**A row that is missing.** `DEFECT=visits` makes the rewrite forget a table that no answer shows, and
+that no `expect` looks at. Its specs pass, and `compare` finds it:
+
+```bash
+DEFECT=visits anabasis --config rewrite.yaml run specs --out report/visits   # exit 0
+anabasis compare report/legacy report/visits --ignore rented_at              # exit 1
+```
+
+```
+| what was written down | `rows.length` | `2` | `0` |
 ```
 
 **Two people and one tool.** The [flow file](flows/rental.ts) reads the tables, and sends two requests

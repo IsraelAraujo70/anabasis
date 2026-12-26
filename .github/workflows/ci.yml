@@ -190,3 +190,11 @@ jobs:
           cat cents.txt
           [ "$code" = "1" ] || { echo "expected exit 1 for the lost cent, got $code" >&2; exit 1; }
           grep -q '3.42' cents.txt
+          anabasis compare report/legacy report/rewrite --ignore rented_at > /dev/null
+          # The specs do not see that the rewrite forgets a table, and the comparison does.
+          DEFECT=visits anabasis --config rewrite.yaml run specs --out report/visits > /dev/null
+          set +e
+          anabasis compare report/legacy report/visits --ignore rented_at > /dev/null
+          code=$?
+          set -e
+          [ "$code" = "1" ] || { echo "expected exit 1 for the missing rows, got $code" >&2; exit 1; }

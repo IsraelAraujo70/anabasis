@@ -75,6 +75,7 @@ sequential implementation slices:
 | `stand_in.rs` | Serves the files of `providers/` of a flow file (Section 6.4.2) | v3 |
 | `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) | v3 |
 | `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 / 16A |
+| `compare.rs` | `anabasis compare`: the answers and the rows of two targets, from the evidence of their runs (Section 6.2.1) | v4 |
 | `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
 | `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` | Slice 5 |
 | `mutant_suite/` | Multi-patch Formal Mutation Score runner (`mod.rs`, `discovery.rs`, `score.rs`, `report.rs`), concrete vs formal kill classification, `--min-formal-score` / `--min-score` gates, `mutant_suite.{json,md}` | Slice 13 / 16B |
@@ -263,7 +264,7 @@ configuration or the spec shows it.
 | `table(...)` and `sql(...)` of a flow file | Work. There is one statement for each row, all in one snapshot. `1` and `0` are read as true and false |
 | `together` of a flow file | The requests go at the same moment, in whatever order they arrive (`order.by` is `chance`) |
 | `interleave`, `explore --interleave` | Refused: only Postgres is ordered |
-| `lifecycle.reuse_environment`, `pair`, `mutant`, `explore`, suites | Work |
+| `lifecycle.reuse_environment`, `pair`, `mutant`, `explore`, suites, `compare` | Work |
 | `requires.env` | `MYSQL_*` is protected, as `POSTGRES*` and `PG*` are. `env_guard.allow` lets one through |
 | `cause` | A statement that the server rejects is `spec`. A lock that does not come (50 s), a deadlock or a full server is `environment` |
 
@@ -1766,6 +1767,7 @@ anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <cou
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
 anabasis run <FLOW.ts> [--sha <REF>] [--out <DIR>] [--name <NAME|PATTERN>]... [--tries <N>] [--until-s <S>]
+anabasis compare <RUN_A> <RUN_B> [--ignore <FIELD>]... [--out <DIR>]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>] [--out <DIR>]
 anabasis mutant <SPEC|DIR> --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
@@ -1801,6 +1803,7 @@ the command to run instead, with the arguments they were given.
 - `run <FLOW.ts>` (experimental): makes each scenario of a flow file against the service, and
   writes `flow-run.json` ([6.4.2](#642-run-of-a-flow-file-experimental)). Prints it to stdout, and
   what a person needs to stderr.
+- `compare`: Holds the evidence of two targets to each other ([6.2.1](#621-two-targets-compare)).
 - `pair`: Runs `<SPEC>` 2× on `--before` and 2× on `--after` from clean state.
   Verdicts: `Valid` (2× Fail before + 2× Pass after), `DoesNotFailBefore`,
   `DoesNotPassAfter`, `Flaky`, `Inconclusive`. Prints `pair.json` to stdout and
@@ -1931,6 +1934,47 @@ the command to run instead, with the arguments they were given.
   `anabasis_validate`, `anabasis_run` (a file or a folder in `spec`),
   `anabasis_pair` and `anabasis_down`. A tool that v3 removed answers with the
   JSON-RPC error `-32602` and the tool or the command to use instead.
+
+#### 6.2.1 Two Targets (`compare`)
+
+For a system that takes the place of another one: the same specs against both, each with a database of
+its own. Each target has its `anabasis.yaml`, with its services and its `database`, and both make
+their template from the same schema and rows.
+
+```sh
+anabasis --config legacy.yaml run specs --out report/legacy
+anabasis --config rewrite.yaml run specs --out report/rewrite
+anabasis compare report/legacy report/rewrite --ignore created_at --out report/compare
+```
+
+Each `run` holds its target to the `expect` of the specs. `compare` holds the targets to each other,
+also in what no `expect` looks at. It starts nothing: it reads the evidence of the two runs (the
+`--out` of a file or of a folder), so the targets need not be up at the same time.
+
+| Step | What is compared |
+|---|---|
+| `http` | The status, the whole body, and the headers that the spec has in `expect` |
+| `http_concurrent` | The same for each answer, in any order of arrival |
+| `sql` | Every row, in order: write an `ORDER BY`. A step without `expect` is enough to compare a table |
+| `sql_write` | The number of rows |
+| `wait_until` | What its step received last |
+| the others | Nothing: logs, queues and commands say more of the target than of what it did |
+
+`10` and `10.0` are the same, `10` and `"10"` are not, and a field that is not there is not a `null`.
+To compare the state after each request, put a `sql` step after it.
+
+- `--ignore <FIELD>` leaves out a field that has to be different, such as a time: its name, or the
+  end of its path (`meta.id`). The report says how many values each one left out, and when it was none.
+- Secrets are not in the evidence, so they are not compared. The report lists them.
+- An answer that is not JSON is compared by its size and its first 200 characters. When that is not all
+  of it, and nothing was different, the spec is `inconclusive`.
+- A run ends at the first step that does not pass. What comes after it was not compared, so without a
+  difference the spec is `inconclusive`, also when both ended at the same step.
+
+Prints `compare.json` to stdout and the Markdown to stderr, and with `--out` writes `compare.json` and
+`compare.md`. Exit `0`: all the same. `1`: something is different. `2`: nothing different was seen, and
+not all of it could be compared, or a spec is in only one of the runs. `3`: not the evidence of a run,
+no spec in common, or two versions of a spec.
 
 ### 6.3 Exit Codes
 

@@ -148,6 +148,8 @@ Also useful:
 - `anabasis pair <spec> --before <ref> --after <ref>` shows that a spec fails on
   the commit with the bug and passes on the fix. `anabasis mutant` does it with a
   patch that plants the bug.
+- `anabasis compare <run> <run>` holds two targets to each other after the same specs ran on both, such as
+  an old system and the one that takes its place: every answer and every row.
 - `explore --interleave <N>` controls the order of concurrent requests in
   Postgres instead of leaving it to chance. See [`examples/pg-race`](examples/pg-race).
 - **Postgres or MySQL** (5.7 and 8.0): a clean database for each run, fixtures, and the rows in any step.
