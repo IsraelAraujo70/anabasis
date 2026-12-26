@@ -59,7 +59,10 @@ Upstream checks one model per process and says so (`src/lib.rs`).
 - `src/par.rs`: a worker that panics says so and the check fails; the main
   thread would wait for it for ever otherwise (upstream's process aborts).
   Dropping the workers waits for their threads to end, so that the next check
-  starts without them.
+  starts without them. `par::prepare` does not spawn workers eagerly before
+  `Init`; `Par::ready` spawns them lazily only when a level reaches the parallel
+  threshold (`BIG_LEVEL` / 50 ms, or `EVERYSTATE_PAR_MIN`), avoiding `W`
+  redundant model loads/compiles and thread joins on small checks.
 
 ### To tell what a predicate reads
 
@@ -86,7 +89,12 @@ thread-local read at each of these points.
   status `cancelled`.
 - `src/par.rs`: while the main thread waits for the workers it asks its host, and
   sets `Engine::stop`, which the workers' host answers with; they ask at every
-  state too. Upstream's workers cannot be stopped. When cancelled, `init`, `init_enum`,
+  state too. Upstream's workers cannot be stopped. `worker_main` also checks
+  `stop` before loading/compiling (`factory`, `Checker::new`, `PreparedLiveness`),
+  `Engine::wait_ready` sets `stop` on the first worker error while keeping that
+  first reason, and `Par::ready` / `open_level` / `init_enum` exit cleanly on
+  cancellation before or during worker startup without emitting a 1-worker
+  fallback note or calling `hand_over`. When cancelled, `init`, `init_enum`,
   `level_ids`, and `level` return early without allocating merge/claim buffers, and
   `finish` skips `hand_over` on a cancelled run.
 - `src/memlimit.rs`: `set_reclaim()` / `reclaim()` calls a registered binary

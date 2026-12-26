@@ -3137,7 +3137,7 @@ Bad == ~(x = 3 /\\ y = 17 /\\ z = 23)
             res.notes
         );
 
-        // Also when `factory` succeeds right as cancellation trips (`started` is `Ok(e)`).
+        // Also when cancellation flips right as a worker finishes `factory` (returning `Ok(model)`).
         let cancelled2 = Arc::new(AtomicBool::new(false));
         let cancelled2_f = cancelled2.clone();
         let base = model_factory("Test".into(), ok_cfg.into(), vec![("Test".into(), CROSSING_SPEC.into())]);
@@ -3176,5 +3176,59 @@ Bad == ~(x = 3 /\\ y = 17 /\\ z = 23)
             "expected 1-worker fallback note with original load error, got: {:?}",
             res.notes
         );
+    }
+
+    #[test]
+    fn lazy_workers_liveness_crossing_big_level_matches_single_worker() {
+        const LIVE_SPEC: &str = "\
+---- MODULE Test ----
+EXTENDS Naturals
+VARIABLES x, y, z
+Init == x = 0 /\\ y = 0 /\\ z = 0
+Next ==
+    \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..31 /\\ z' = 0)
+    \\/ (x = 1 /\\ x' = 2 /\\ y' = y /\\ z' \\in 0..31)
+    \\/ (x = 2 /\\ x' = 3 /\\ y' = y /\\ z' = z)
+    \\/ (x = 3 /\\ x' = 3 /\\ y' = y /\\ z' = z)
+Spec == Init /\\ [][Next]_<<x, y, z>> /\\ WF_<<x, y, z>>(Next)
+ReachesThree == <>(x = 3)
+ReachesFour == <>(x = 4)
+====
+";
+        let ok_cfg = "SPECIFICATION Spec\nPROPERTY ReachesThree\n";
+        let ok1 = run_spec(LIVE_SPEC, ok_cfg, 1, null_host, None);
+        assert_eq!(ok1.status, "ok");
+        assert_eq!(ok1.distinct, 1 + 32 + 1024 + 1024);
+
+        for workers in [2, 4] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let base = model_factory("Test".into(), ok_cfg.into(), vec![("Test".into(), LIVE_SPEC.into())]);
+            let calls_f = calls.clone();
+            let counted: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> = Arc::new(move |stop| {
+                calls_f.fetch_add(1, Ordering::SeqCst);
+                base(stop)
+            });
+            let rw = run_spec(LIVE_SPEC, ok_cfg, workers, null_host, Some(counted));
+            assert_eq!(rw.status, ok1.status);
+            assert_eq!(rw.distinct, ok1.distinct);
+            assert_eq!(rw.generated, ok1.generated);
+            assert_eq!(rw.depth, ok1.depth);
+            assert!(rw.notes.is_empty(), "unexpected notes for {}w liveness ok: {:?}", workers, rw.notes);
+            assert_eq!(calls.load(Ordering::SeqCst), workers, "liveness crossing BIG_LEVEL must spawn workers");
+        }
+
+        let bad_cfg = "SPECIFICATION Spec\nPROPERTY ReachesFour\n";
+        let bad1 = run_spec(LIVE_SPEC, bad_cfg, 1, null_host, None);
+        assert_eq!(bad1.status, "liveness");
+        assert!(!bad1.trace.is_empty());
+        for workers in [2, 4] {
+            let badw = run_spec(LIVE_SPEC, bad_cfg, workers, null_host, None);
+            assert_eq!(badw.status, bad1.status);
+            assert_eq!(badw.distinct, bad1.distinct);
+            assert_eq!(badw.generated, bad1.generated);
+            assert_eq!(badw.depth, bad1.depth);
+            assert_eq!(badw.trace, bad1.trace, "liveness counterexample trace mismatch for {} workers", workers);
+            assert!(badw.notes.is_empty(), "unexpected notes for {}w liveness bad: {:?}", workers, badw.notes);
+        }
     }
 }
