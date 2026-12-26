@@ -1433,3 +1433,19 @@ fn who_asks_is_said_once_and_well() {
         assert!(why.contains(says), "{bad}: {why}");
     }
 }
+
+/// The names in `as(...)` are the ones where it is written, and not where it calls.
+#[test]
+fn a_local_name_does_not_change_who_asks() {
+    let sent = |row: &str| {
+        let text = format!(
+            "{HEAD}const who = 'boss'\nconst admin = as('admin', {{ headers: {{ 'x-who': who }} }})\n\
+             flow('pay', rows, async ({row}) => {{ await admin.POST('/pay', {{}}); {row}.k = 1 }})"
+        );
+        let label = "x.ts".into();
+        let (program, ..) = compile(&Text { label, text }, "X".into()).unwrap();
+        format!("{:?}", program.flows[0].trigger)
+    };
+    assert!(sent("who").contains("Text(\"boss\")"), "{}", sent("who"));
+    assert_eq!(sent("who"), sent("row"));
+}

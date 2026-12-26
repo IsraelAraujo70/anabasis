@@ -109,8 +109,8 @@ enum Named {
     Flow(usize),
     Defect(MutantId),
     Type(TypeExpr),
-    /// `as('admin')`, read again where it calls.
-    Caller(Expr),
+    /// `as('admin')`, read where it is written: a flow may have the same names for other things.
+    Caller(Who),
     Local(LocalId),
 }
 
@@ -400,7 +400,7 @@ impl Resolver {
     fn word_called(&self, call: &Expr) -> Option<&'static str> {
         let (callee, _) = called(call)?;
         match &callee.kind {
-            ExprKind::Field(who, word) if self.caller(who).is_some() => {
+            ExprKind::Field(who, word) if self.is_caller(who) => {
                 let mut words = REQUESTS.iter().chain(&["GET"]);
                 words.find(|w| *w == word).copied()
             }
@@ -412,14 +412,11 @@ impl Resolver {
         }
     }
 
-    /// The `as(...)` that this is, or that it names.
-    fn caller(&self, e: &Expr) -> Option<Expr> {
+    /// Whether this is an `as(...)`, or the name of one.
+    fn is_caller(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Name(n) => match self.lookup(n) {
-                Some(Named::Caller(call)) => Some(call),
-                _ => None,
-            },
-            _ => (self.word_called(e) == Some("as")).then(|| e.clone()),
+            ExprKind::Name(n) => matches!(self.lookup(n), Some(Named::Caller(_))),
+            _ => self.word_called(e) == Some("as"),
         }
     }
 
@@ -695,10 +692,7 @@ impl Resolver {
             Some("provider") => self.provider(&value)?,
             Some("topic") => Named::Topic(self.topic(&name, &value)?),
             Some("finding") => Named::Defect(self.mutant(&value, true)?),
-            Some("as") => {
-                self.who_is(&value)?;
-                Named::Caller(value)
-            }
+            Some("as") => Named::Caller(self.who_is(&value)?),
             Some(word) => return refuse(value.at, format!("`{word}` gives no value to keep")),
             None => {
                 let (v, ty) = self.start(&value)?;
@@ -2502,16 +2496,21 @@ impl Resolver {
     /// Who is in front of the request, `admin.POST(...)`, or in its options.
     fn who_asks(&mut self, call: &Expr, options: Option<&Expr>) -> Read<Who> {
         let front = match called(call).map(|c| &c.0.kind) {
-            Some(ExprKind::Field(who, _)) => self.caller(who),
-            _ => None,
+            Some(ExprKind::Field(who, _)) => who,
+            _ => return self.who(call, options),
         };
-        match (front, options) {
-            (Some(_), Some(extra)) => refuse(
+        if let Some(extra) = options {
+            return refuse(
                 extra.at,
                 "who asks is already in front: `as('admin', { headers: { ... } }).POST(...)`",
-            ),
-            (Some(who), None) => self.who_is(&who),
-            (None, options) => self.who(call, options),
+            );
+        }
+        match &front.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Caller(who)) => Ok(who),
+                _ => self.unknown(front.at, n),
+            },
+            _ => self.who_is(front),
         }
     }
 
@@ -3322,7 +3321,7 @@ impl Resolver {
             ExprKind::Field(on, _) if self.word_called(on) == Some("expect") => {
                 refuse(e.at, "`expect` goes in a `scenario` or a `regression`")
             }
-            ExprKind::Field(who, _) if self.caller(who).is_some() => refuse(e.at, ONLY_FIRST),
+            ExprKind::Field(who, _) if self.is_caller(who) => refuse(e.at, ONLY_FIRST),
             ExprKind::Field(on, method) => match method.as_str() {
                 "some" => Ok((self.over(Over::Some, e, on, args)?, Type::Bool)),
                 "every" => Ok((self.over(Over::Every, e, on, args)?, Type::Bool)),
