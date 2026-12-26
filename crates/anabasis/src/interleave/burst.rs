@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::cause::Cause;
+use crate::config::DatabaseKind;
 use crate::redact;
 
-use super::pg;
 use super::proxy::{
     BurstState, Conn, PgProxy, Phase, SILENCE, SILENCE_AFTER_MOVE, Shared, State, Whose,
 };
 use super::schedule::{Choice, Chooser, Plan, Standing};
+use super::{mysql, pg};
 
 /// Silence that ends a step once the request is back: a request may use two connections at once.
 const LINGER: Duration = Duration::from_millis(2);
@@ -152,12 +153,12 @@ impl Burst<'_> {
             launched_at: vec![None; self.requests],
             ran: vec![Duration::ZERO; self.requests],
         };
-        let mut why = match pg::Locks::connect(database_url) {
+        let mut why = match Locks::connect(self.shared.kind, database_url) {
             Ok(locks) => {
                 driver.locks = Some(locks);
                 driver.run().err()
             }
-            Err(e) => Some(no_locks(&e)),
+            Err(stop) => Some(stop),
         };
         // From here on nothing is held.
         let mut state = self.shared.lock();
@@ -182,7 +183,7 @@ impl Burst<'_> {
         let is_disturbed = held_too_long || disturbed.is_some();
         let few = || {
             match connections {
-            0 if tls_refused => TLS_REFUSED.to_string(),
+            0 if tls_refused => super::burst::tls_refused(self.shared.kind),
             0 => "no command of the requests reached the database".to_string(),
             1 => "only 1 connection reached the database, so there was no order to choose (a pool of size 1?)".to_string(),
             _ => "no two requests were at the database at the same time".to_string(),
@@ -218,22 +219,72 @@ impl Burst<'_> {
     }
 }
 
-pub(super) const TLS_REFUSED: &str =
-    "the service asks for TLS, which the proxy of interleave does not offer: use sslmode=disable";
+pub(super) fn tls_refused(kind: DatabaseKind) -> String {
+    let instead = match kind {
+        DatabaseKind::Postgres => "use sslmode=disable",
+        DatabaseKind::Mysql => "turn it off for this database",
+    };
+    format!("the service asks for TLS, which the proxy of interleave does not offer: {instead}")
+}
 const HELD_TOO_LONG: &str = "a request was held for 1.5 s, long enough for a timeout of the service to answer instead of its logic";
 
 /// Why the driver stopped ordering, and whose problem it is.
-type Stop = (Cause, String);
+pub(super) type Stop = (Cause, String);
 
-fn no_locks(e: &postgres::Error) -> Stop {
+pub(super) fn no_locks(e: &dyn std::fmt::Display) -> Stop {
     let why = format!("cannot ask the database about locks: {e}");
     (Cause::Environment, why)
+}
+
+/// Where to ask who waits for whom.
+enum Locks {
+    Postgres(Box<pg::Locks>),
+    Mysql(mysql::Locks),
+}
+
+impl Locks {
+    fn connect(kind: DatabaseKind, url: &str) -> Result<Self, Stop> {
+        match kind {
+            DatabaseKind::Postgres => pg::Locks::connect(url)
+                .map(|locks| Self::Postgres(Box::new(locks)))
+                .map_err(|e| no_locks(&e)),
+            DatabaseKind::Mysql => mysql::Locks::connect(url)
+                .map(Self::Mysql)
+                .map_err(|e| no_locks(&format!("{e:#}"))),
+        }
+    }
+
+    /// For each connection that waits, those that keep it waiting: at least for the ones `asked`,
+    /// and for whoever of the others is in their way and not one of `ours`. `None` while the
+    /// database does not say how it is now.
+    fn waits(
+        &mut self,
+        asked: &[i32],
+        ours: &BTreeSet<i32>,
+    ) -> Result<Option<BTreeMap<i32, Vec<i32>>>, Stop> {
+        let locks = match self {
+            Self::Mysql(locks) => return locks.waits(asked),
+            Self::Postgres(locks) => locks,
+        };
+        let mut waits: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+        let mut next = asked.to_vec();
+        while !next.is_empty() {
+            let mut found = Vec::new();
+            for (pid, blockers) in locks.blockers(&next).map_err(|e| no_locks(&e))? {
+                found.extend(blockers.iter().copied().filter(|p| !ours.contains(p)));
+                waits.insert(pid, blockers);
+            }
+            found.retain(|pid| !waits.contains_key(pid));
+            next = found;
+        }
+        Ok(Some(waits))
+    }
 }
 
 struct Driver<'a> {
     shared: &'a Shared,
     chooser: Chooser,
-    locks: Option<pg::Locks>,
+    locks: Option<Locks>,
     order: Vec<usize>,
     /// Requests that were at the database at the same time: for each one `None`, or the number of
     /// its command when that one is only presumed to be its own.
@@ -497,9 +548,12 @@ impl Driver<'_> {
             // Whatever just ended may have let a blocked command go on.
             if longest.is_none() || longest >= Some(BLOCK_CHECK_AFTER) {
                 drop(state);
-                self.check_locks()?;
-                checked = true;
+                checked = self.check_locks()?;
                 if longest.is_none() {
+                    if !checked {
+                        let state = self.shared.lock();
+                        drop(self.shared.wait(state, Duration::from_millis(1)));
+                    }
                     continue;
                 }
             } else {
@@ -518,8 +572,8 @@ impl Driver<'_> {
     }
 
     /// Asks the database which commands of the burst wait for a lock that a connection of the proxy
-    /// holds, directly or behind others.
-    fn check_locks(&mut self) -> Result<(), Stop> {
+    /// holds, directly or behind others. `false` when the database does not know yet.
+    fn check_locks(&mut self) -> Result<bool, Stop> {
         let (ours, asked): (BTreeSet<i32>, Vec<i32>) = {
             let state = self.shared.lock();
             let in_database = |phase| matches!(phase, Phase::Running | Phase::Blocked);
@@ -539,19 +593,11 @@ impl Driver<'_> {
             )
         };
         let Some(locks) = &mut self.locks else {
-            return Ok(());
+            return Ok(true);
         };
-        let mut waits: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
-        let mut next = asked.clone();
-        while !next.is_empty() {
-            let mut found = Vec::new();
-            for (pid, blockers) in locks.blockers(&next).map_err(|e| no_locks(&e))? {
-                found.extend(blockers.iter().copied().filter(|p| !ours.contains(p)));
-                waits.insert(pid, blockers);
-            }
-            found.retain(|pid| !waits.contains_key(pid));
-            next = found;
-        }
+        let Some(waits) = locks.waits(&asked, &ours)? else {
+            return Ok(false);
+        };
         let waits_for_us = |pid: i32| {
             let mut seen = BTreeSet::from([pid]);
             let mut stack = vec![pid];
@@ -586,7 +632,7 @@ impl Driver<'_> {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn check_limit(&self) -> Result<(), Stop> {

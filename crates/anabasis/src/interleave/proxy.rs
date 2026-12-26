@@ -1,5 +1,5 @@
 //! The proxy: one loopback listener, two threads per connection, and the state they share with the
-//! burst that schedules them. What goes through it is for `pg.rs` to understand.
+//! burst that schedules them. What goes through it is for `pg.rs` and `mysql.rs` to understand.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::pg;
+use crate::config::DatabaseKind;
+
+use super::{mysql, pg};
 
 /// How long a request stays silent before a command that the service also sends by itself is taken
 /// as its own, when the command came right after the request moved, on a connection of requests.
@@ -41,6 +43,7 @@ impl std::fmt::Debug for PgProxy {
 }
 
 pub(super) struct Shared {
+    pub(super) kind: DatabaseKind,
     pub(super) upstream: (String, u16),
     state: Mutex<State>,
     pub(super) changed: Condvar,
@@ -426,6 +429,20 @@ impl Shared {
         });
     }
 
+    pub(super) fn in_transaction(&self, id: u64) -> bool {
+        self.lock().conns.get(&id).is_some_and(|c| c.in_transaction)
+    }
+
+    /// Waits until the database answered every command of a connection, and says whether a
+    /// transaction is open there.
+    pub(super) fn wait_ready(&self, id: u64) -> bool {
+        let mut state = self.lock();
+        while !state.shutdown && state.conns.get(&id).is_some_and(|c| c.pending > 0) {
+            state = self.wait(state, Duration::from_millis(50));
+        }
+        state.conns.get(&id).is_some_and(|c| c.in_transaction)
+    }
+
     /// Something happened that the hold itself may have caused.
     pub(super) fn disturb(&self, what: &str) {
         self.update(|state| {
@@ -487,10 +504,16 @@ impl PgProxy {
     /// Listens on a free loopback port and forwards to `host:port`, which does not have to be up
     /// yet.
     pub fn start(host: &str, port: u16) -> Result<Self> {
+        Self::start_for(DatabaseKind::Postgres, host, port)
+    }
+
+    /// The same, for either database.
+    pub fn start_for(kind: DatabaseKind, host: &str, port: u16) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .context("failed to open a loopback port for the Postgres proxy")?;
+            .context("failed to open a loopback port for the proxy of the database")?;
         let own_port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
+            kind,
             upstream: (host.to_string(), port),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -499,7 +522,7 @@ impl PgProxy {
         let accept = std::thread::Builder::new()
             .name("anabasis-pg-proxy".to_string())
             .spawn(move || accept_loop(&listener, &accept_shared))
-            .context("failed to start the Postgres proxy")?;
+            .context("failed to start the proxy of the database")?;
         Ok(Self {
             shared,
             port: own_port,
@@ -516,10 +539,14 @@ impl PgProxy {
         format!("{}:{}", self.shared.upstream.0, self.shared.upstream.1)
     }
 
-    /// `value` with the address of the proxy, when it is a Postgres URL of the database.
+    /// `value` with the address of the proxy, when it is a URL of the database.
     pub(super) fn redirect_url(&self, value: &str) -> Option<String> {
         let (scheme, rest) = value.split_once("://")?;
-        if !scheme.contains("postgres") {
+        let (names, usual_port): (&[&str], u16) = match self.shared.kind {
+            DatabaseKind::Postgres => (&["postgres"], 5432),
+            DatabaseKind::Mysql => (&["mysql", "mariadb"], 3306),
+        };
+        if !names.iter().any(|name| scheme.contains(name)) {
             return None;
         }
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -530,7 +557,7 @@ impl PgProxy {
         };
         let (host, port) = match address.rsplit_once(':') {
             Some((host, port)) if !port.ends_with(']') => (host, port.parse().ok()?),
-            _ => (address, 5432),
+            _ => (address, usual_port),
         };
         let local = |host: &str| matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
         let (own_host, own_port) = &self.shared.upstream;
@@ -539,6 +566,10 @@ impl PgProxy {
         }
         self.redirected.store(true, Ordering::Relaxed);
         Some(format!("{scheme}://{user}127.0.0.1:{}{path}", self.port))
+    }
+
+    pub(super) fn kind(&self) -> DatabaseKind {
+        self.shared.kind
     }
 
     pub(super) fn refused_tls(&self) -> bool {
@@ -603,7 +634,10 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         let spawned = std::thread::Builder::new()
             .name("anabasis-pg-conn".to_string())
             .spawn(move || {
-                let _ = pg::serve(client, &conn_shared);
+                let _ = match conn_shared.kind {
+                    DatabaseKind::Postgres => pg::serve(client, &conn_shared),
+                    DatabaseKind::Mysql => mysql::serve(client, &conn_shared),
+                };
             });
         workers.extend(spawned);
     }
@@ -617,8 +651,8 @@ pub(super) fn relay(
     client: TcpStream,
     database: TcpStream,
     shared: &Arc<Shared>,
-    commands: fn(u64, &TcpStream, &TcpStream, &Shared) -> io::Result<()>,
-    answers: fn(u64, &TcpStream, &TcpStream, &Shared) -> io::Result<()>,
+    commands: impl FnOnce(u64, &TcpStream, &TcpStream, &Shared) -> io::Result<()>,
+    answers: impl FnOnce(u64, &TcpStream, &TcpStream, &Shared) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     let id = shared.opened([client.try_clone()?, database.try_clone()?]);
     let answers = {

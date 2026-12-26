@@ -1,4 +1,4 @@
-//! Controls the order in which concurrent requests move in Postgres (`interleave:` of an
+//! Controls the order in which concurrent requests move in the database (`interleave:` of an
 //! `http_concurrent` step), to find races on purpose and to repeat the same order later.
 //!
 //! [`PgProxy`] sits between the services and the database for the runs that ask for it, and only
@@ -6,6 +6,7 @@
 //! [`search`] repeats a run, each time from a clean environment, with one schedule after another.
 
 mod burst;
+mod mysql;
 mod pg;
 mod proxy;
 mod schedule;
@@ -19,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, PhaseTimings};
+use crate::config::DatabaseKind;
 use crate::mysql_db;
 use crate::redact;
 use crate::runner::{Outcome, RunResult};
@@ -505,7 +507,10 @@ pub(crate) fn start(
     }
     let url = database_url.context("interleave needs a 'database' in anabasis.yaml")?;
     if mysql_db::is_mysql(url) {
-        bail!(mysql_db::NO_INTERLEAVE);
+        let address = mysql_db::parse_url(url).context("invalid database address")?;
+        let (host, port) = (address.get_ip_or_hostname(), address.get_tcp_port());
+        let proxy = PgProxy::start_for(DatabaseKind::Mysql, &host, port)?;
+        return Ok(Some(Arc::new(proxy)));
     }
     let config: postgres::Config = url.parse().context("invalid database address")?;
     let host = match config.get_hosts().first() {
@@ -543,8 +548,8 @@ pub(crate) fn blame_spec(mut result: RunResult) -> RunResult {
 
 /// Says why a service did not start, when the proxy knows more than the service said.
 pub(crate) fn explain(proxy: Option<&Arc<PgProxy>>, mut result: RunResult) -> RunResult {
-    if proxy.is_some_and(|p| p.refused_tls()) {
-        result.summary = format!("{}; {}", burst::TLS_REFUSED, result.summary);
+    if let Some(proxy) = proxy.filter(|p| p.refused_tls()) {
+        result.summary = format!("{}; {}", burst::tls_refused(proxy.kind()), result.summary);
         return blame_spec(result);
     }
     result
@@ -556,7 +561,11 @@ pub(crate) fn check_redirected(proxy: Option<&Arc<PgProxy>>) -> Result<()> {
         && !proxy.was_redirected()
     {
         bail!(
-            "interleave: no environment variable of the services holds a postgres:// URL with the address of the database, {}; set one in services.<name>.env or slots.env",
+            "interleave: no environment variable of the services holds a {}:// URL with the address of the database, {}; set one in services.<name>.env or slots.env",
+            match proxy.kind() {
+                DatabaseKind::Postgres => "postgres",
+                DatabaseKind::Mysql => "mysql",
+            },
             proxy.database()
         );
     }
