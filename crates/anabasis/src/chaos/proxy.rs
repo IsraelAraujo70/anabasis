@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::spec::HttpMethod;
+use crate::runner::method_name;
 
 use super::callback::{apply_reorder, deliver_rendered_callback, now_epoch_ms, render_callback};
 use super::controller::{ActiveFaultRule, ChaosServerInner, RenderedCallback};
@@ -392,7 +392,7 @@ fn find_matching_route<'a>(
     routes.iter().find(|r| {
         let method_ok = r
             .method
-            .is_none_or(|m| http_method_str(m).eq_ignore_ascii_case(method));
+            .is_none_or(|m| method_name(m).eq_ignore_ascii_case(method));
         method_ok && path_matches_pattern(&r.path, path)
     })
 }
@@ -407,17 +407,6 @@ pub(super) fn path_matches_pattern(pattern: &str, path: &str) -> bool {
 
 fn strip_query(target: &str) -> &str {
     target.split_once('?').map_or(target, |(p, _)| p)
-}
-
-pub(super) fn http_method_str(m: HttpMethod) -> &'static str {
-    match m {
-        HttpMethod::Get => "GET",
-        HttpMethod::Post => "POST",
-        HttpMethod::Put => "PUT",
-        HttpMethod::Patch => "PATCH",
-        HttpMethod::Delete => "DELETE",
-        HttpMethod::Options => "OPTIONS",
-    }
 }
 
 fn build_route_response(

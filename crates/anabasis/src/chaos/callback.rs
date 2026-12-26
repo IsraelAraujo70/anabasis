@@ -7,10 +7,10 @@ use serde_json::Value;
 
 use crate::env_guard;
 use crate::json_match;
+use crate::runner::method_name;
 
 use super::MAX_CALLBACK_RESPONSE_BYTES;
 use super::controller::{ChaosServerInner, RenderedCallback};
-use super::proxy::http_method_str;
 use super::rules::{CallbackDeliveryRecord, ChaosCallback, DeliverySummary};
 
 static REQUEST_BODY_PLACEHOLDER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -120,7 +120,7 @@ pub(super) fn deliver_rendered_callback(
     inner: &ChaosServerInner,
     cb: &RenderedCallback,
 ) -> CallbackDeliveryRecord {
-    let method_str = http_method_str(cb.method).to_string();
+    let method_str = method_name(cb.method).to_string();
     let base_url = {
         let guard = inner.service_urls.read().unwrap_or_else(|e| e.into_inner());
         guard.get(&cb.service).cloned()

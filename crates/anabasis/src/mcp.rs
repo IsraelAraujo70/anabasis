@@ -276,12 +276,7 @@ pub fn handle_raw_message(raw: &str) -> Option<Value> {
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     // Notifications (no `id`) never produce a response under JSON-RPC 2.0.
-    let Some(req_id) = id else {
-        // Known notifications (`notifications/initialized`, `notifications/cancelled`, etc.)
-        // are accepted silently.
-        let _ = (method, params);
-        return None;
-    };
+    let req_id = id?;
 
     match method {
         "initialize" => Some(jsonrpc_result(
