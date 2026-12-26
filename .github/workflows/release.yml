@@ -27,7 +27,8 @@ permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # Never cancel a tagged release; superseded PR dry runs cancel immediately so they do not hold runners.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -69,7 +70,7 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
-          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: x86_64-apple-darwin, os: macos-15 }
           - { target: aarch64-apple-darwin, os: macos-15 }
           - { target: x86_64-pc-windows-msvc, os: windows-2025 }
     runs-on: ${{ matrix.os }}
@@ -83,23 +84,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No build cache: a released binary is built from the tagged source only.
+      # No build cache: a released binary is built from the tagged source only
+      # (and adding 6 release caches per PR would evict CI/Action caches on the 10 GB cap).
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
       - name: Install the musl C toolchain (for mimalloc)
         if: endsWith(matrix.target, '-linux-musl')
         run: |
-          sudo apt-get update
+          sudo find /etc/apt/sources.list.d -name ubuntu.sources \
+            -exec sed -i 's/^Components: .*/Components: main universe/' {} +
+          sudo apt-get update -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
           sudo apt-get install -y --no-install-recommends musl-tools
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo build --release --locked --target "$TARGET" -p anabasis
-      # Every target is built on a runner of its own architecture, so each
-      # binary runs here before it is packed.
+      - name: Ensure Rosetta for macOS x64 smoke check
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          if [[ "$(uname -m)" == "arm64" ]] && ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+      # Every binary runs before it is packed (x86_64-apple-darwin via Rosetta on macos-15;
+      # npm-test still exercises the packed tarball on native macos-15-intel).
       - name: The binary runs and reports its version
         run: |
           exe=target/$TARGET/release/anabasis
           [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            archs=$(lipo -archs "$exe" | xargs)
+            [ "$archs" = "x86_64" ] || { echo "expected x86_64 Mach-O, got $archs" >&2; exit 1; }
+          fi
           out=$("$exe" --version)
           echo "$out"
           [ "$out" = "anabasis $VERSION" ]
