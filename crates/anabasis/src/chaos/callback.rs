@@ -29,7 +29,8 @@ pub(super) fn render_callback(
 ) -> Result<RenderedCallback> {
     let path = render_callback_str(&cb.path, request_body, call_index)?;
     if !path.starts_with('/') || path.bytes().any(|b| b <= 0x1F || b == 0x7F) {
-        bail!("rendered callback path '{path}' must start with '/' and contain no control chars");
+        // Not the path itself: it may have a credential of the request.
+        bail!("rendered callback path must start with '/' and contain no control chars");
     }
 
     let mut headers = Vec::with_capacity(cb.headers.len());

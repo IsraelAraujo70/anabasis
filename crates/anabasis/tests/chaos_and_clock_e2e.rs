@@ -571,6 +571,171 @@ steps:
     assert_eq!(res["outcome"], "pass");
 }
 
+#[test]
+fn e2e_chaos_callback_that_cannot_be_made_is_never_a_pass() {
+    let callback =
+        r#"{ service: app, method: POST, path: /hook, body: { txId: "{{request.body.txId}}" } }"#;
+    let mut wrong = Vec::new();
+    for fault in [
+        format!("{{ type: timeout_after_accept, hold_ms: 50, callback: {callback} }}"),
+        format!("{{ type: duplicate, times: 2, callback: {callback} }}"),
+        format!("{{ type: reorder, buffer_size: 2, callback: {callback} }}"),
+        // The service gives up before the delay ends.
+        format!(
+            "{{ type: delay, delay_ms: 500, inner: {{ type: duplicate, times: 2, callback: {callback} }} }}"
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let gw_port = ports::free_port();
+        // The service sends no `txId`, whatever the gateway answers.
+        let app = HttpTestServer::start(move |_, _, _, _| {
+            let _ = ureq::post(&format!("http://127.0.0.1:{gw_port}/v1/send"))
+                .timeout(Duration::from_millis(150))
+                .send_json(json!({ "amount": 4200 }));
+            (200, vec![], json!({ "ok": true }).to_string())
+        });
+        let cfg_path = dir.path().join("anabasis.yaml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+version: 2
+services:
+  app:
+    url: http://127.0.0.1:{}
+chaos_providers:
+  - name: bank-gw
+    port: {gw_port}
+    routes:
+      - {{ method: POST, path: /v1/send, status: 200, body: {{ ok: true }} }}
+"#,
+                app.port
+            ),
+        )
+        .unwrap();
+        let spec_path = dir.path().join("callback.yaml");
+        std::fs::write(
+            &spec_path,
+            format!(
+                r#"
+id: chaos-callback-not-made
+title: The callback takes a field that the request does not have
+source: e2e
+steps:
+  - type: chaos
+    name: arm the fault
+    provider: bank-gw
+    action: set_fault
+    fault: {fault}
+  - type: http
+    name: pay
+    service: app
+    method: POST
+    path: /payouts
+    expect: {{ status: 200 }}
+"#
+            ),
+        )
+        .unwrap();
+
+        let out_dir = dir.path().join("out");
+        let (code, res, _) = run_anabasis_cli(&cfg_path, &spec_path, &out_dir);
+        let told = res["summary"].as_str().is_some_and(|summary| {
+            summary.contains("'pay': chaos 'bank-gw' did not send its callback")
+                && summary.contains("{{request.body.txId}}")
+        });
+        if (code, &res["cause"], told) != (2, &json!("spec"), true) {
+            wrong.push(format!("{fault}: exit {code}, {res}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn e2e_chaos_callback_that_the_last_probe_asks_for_is_never_judged_by_the_model() {
+    // The model allows `x = 1` after `Go`, and not `x = 0`.
+    for (x, formal) in [(1, "conforms"), (0, "mismatch")] {
+        let (code, res) = run_with_a_gateway_that_only_the_probe_calls(x);
+        assert_eq!(res["formal"]["status"], formal, "{res}");
+        assert_eq!((code, &res["cause"]), (2, &json!("spec")), "{res}");
+    }
+}
+
+fn run_with_a_gateway_that_only_the_probe_calls(x: i64) -> (i32, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let gw_port = ports::free_port();
+    // Only a read of the state makes the service call the gateway.
+    let app = HttpTestServer::start(move |_, path, _, _| {
+        if path == "/state" {
+            let _ = ureq::post(&format!("http://127.0.0.1:{gw_port}/v1/send")).send_json(json!({}));
+        }
+        (200, vec![], json!({ "x": x }).to_string())
+    });
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "One.tla",
+        "---- MODULE One ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nGo == x = 0 /\\ x' = 1\n\
+         Next == Go\nSpec == Init /\\ [][Next]_x\n====\n",
+    );
+    write("One.cfg", "SPECIFICATION Spec\n");
+    write(
+        "anabasis.yaml",
+        &format!(
+            r#"
+version: 2
+services:
+  app:
+    url: http://127.0.0.1:{}
+chaos_providers:
+  - name: bank-gw
+    port: {gw_port}
+    routes:
+      - {{ method: POST, path: /v1/send, status: 200, body: {{ ok: true }} }}
+"#,
+            app.port
+        ),
+    );
+    write(
+        "probe.yaml",
+        r#"
+id: chaos-callback-of-a-probe
+title: The callback is asked for by the probe of the last step
+source: e2e
+formal:
+  spec: One.tla
+  cfg: One.cfg
+  probes:
+    state: { type: http, service: app, method: GET, path: /state }
+  initial: { state: { x: 0 } }
+steps:
+  - type: chaos
+    name: arm the fault
+    provider: bank-gw
+    action: set_fault
+    fault:
+      type: duplicate
+      times: 2
+      callback: { service: app, method: POST, path: /hook, body: { txId: "{{request.body.txId}}" } }
+  - type: http
+    name: go
+    service: app
+    method: POST
+    path: /go
+    expect: { status: 200 }
+    observe:
+      action: Go
+      probes: [state]
+      state: { x: { from: probe.state.x, as: int } }
+"#,
+    );
+    let (code, res, _) = run_anabasis_cli(
+        &dir.path().join("anabasis.yaml"),
+        &dir.path().join("probe.yaml"),
+        &dir.path().join("out"),
+    );
+    (code, res)
+}
+
 // -----------------------------------------------------------------------------
 // 4. Status (429 rate-limit) with for_calls: 1 -> 1st call 429, 2nd call 200
 // -----------------------------------------------------------------------------

@@ -259,6 +259,14 @@ pub struct RunTarget {
 }
 
 impl RunTarget {
+    /// Why a chaos fault that the spec asks for did not happen in full.
+    fn chaos_not_done(&self) -> Option<String> {
+        self.chaos_providers.iter().find_map(|(name, chaos)| {
+            let why = chaos.callback_error()?;
+            Some(format!("chaos '{name}' did not send its callback: {why}"))
+        })
+    }
+
     /// Tells the Postgres proxy, if there is one, that the run starts to use the services.
     pub(super) fn request_sent(&self) {
         if let Some(proxy) = &self.pg_proxy {
@@ -422,6 +430,16 @@ pub fn execute(
             ..PhaseTimings::default()
         };
         let formal_started = Instant::now();
+
+        // The probes of the last step may make the service call a provider too. What they
+        // read is then not the fault of the service, whatever the model says of it.
+        if outcome == Outcome::Pass
+            && let Some(why) = target.chaos_not_done()
+        {
+            outcome = Outcome::Inconclusive;
+            cause = Some(Cause::Spec);
+            summary = why;
+        }
 
         if !target.skip_formal
             && let Some(formal_spec) = &spec.formal
@@ -947,7 +965,13 @@ fn run_step(
     let t = Instant::now();
     let bursts_before = ctx.bursts.len();
     ctx.step = step_num;
-    let (outcome, sent, received, raw_output) = execute_step_inner(ctx, step);
+    let (mut outcome, sent, received, raw_output) = execute_step_inner(ctx, step);
+    // Whatever the step found, it found it without the fault that the spec asks for.
+    if matches!(outcome, StepOutcome::Match(_) | StepOutcome::Mismatch(_))
+        && let Some(why) = ctx.target.chaos_not_done()
+    {
+        outcome = StepOutcome::SpecError(why);
+    }
     let statuses = http_statuses(step, &received);
     if matches!(step, Step::Http(_) | Step::HttpConcurrent(_)) {
         ctx.calls = statuses.iter().copied().map(Told::Status).collect();

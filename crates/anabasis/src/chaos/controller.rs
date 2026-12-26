@@ -55,6 +55,8 @@ pub(super) struct ChaosState {
     pub(super) reorder_buffer: Vec<RenderedCallback>,
     pub(super) reorder_config: Option<(usize, Option<Vec<usize>>)>,
     pub(super) delivery_counter: usize,
+    /// The first callback of a fault that could not be made from the request it answers.
+    pub(super) callback_error: Option<String>,
 }
 
 pub(super) struct ChaosServerInner {
@@ -256,6 +258,7 @@ where
                 reorder_buffer: Vec::new(),
                 reorder_config: None,
                 delivery_counter: 0,
+                callback_error: None,
             }),
             service_urls: RwLock::new(BTreeMap::new()),
             shutdown_flag: AtomicBool::new(false),
@@ -566,6 +569,13 @@ impl ChaosProviderHandle {
         self.wait_for_in_flight_callbacks(Duration::from_secs(5));
         let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.calls.clone()
+    }
+
+    /// Why a fault could not send its callback: the request lacks what the callback takes
+    /// from it. The fault that the spec asks for did not happen.
+    pub(crate) fn callback_error(&self) -> Option<String> {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.callback_error.clone()
     }
 
     fn wait_for_in_flight_callbacks(&self, timeout: Duration) {
