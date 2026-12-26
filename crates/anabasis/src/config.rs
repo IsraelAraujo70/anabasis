@@ -1156,8 +1156,10 @@ impl ProjectConfig {
     }
 
     fn validate_mysql_url(&self, label: &str, url: &str) -> Result<()> {
-        // Level 2 fills it in, and holds the address to the same then. Level 1 takes it as it is.
-        if url.contains("{{") && self.is_level2() && mysql_db::is_mysql(url) {
+        // Level 2 fills it in, and holds the address to the same then. Level 1 takes `url` as it is,
+        // and never uses `admin_url`.
+        let is_filled_in = self.is_level2() || label == "database.admin_url";
+        if url.contains("{{") && is_filled_in && mysql_db::is_mysql(url) {
             return Ok(());
         }
         let opts = mysql_db::parse_url(url).map_err(|why| anyhow::anyhow!("{label} {why}"))?;
