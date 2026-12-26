@@ -2626,7 +2626,8 @@ lifecycle:
 1. **Single-Exit Redaction (`redact.rs`):** Every line of `steps.jsonl`,
    `formal.json`, summaries, `card.md`, `replay.json`, `replay.html`, and
    `replay.md` passes through a single redaction pipeline that:
-   - Redacts secret-named JSON keys and credential headers to `<redacted>`.
+   - Redacts secret-named JSON keys and credential headers to `<redacted>`, also when the
+     name says that it was typed again: `transactionPinConfirmation`, `confirm_pin`.
    - Scrubs JWT-shaped tokens (`eyJ…`) in free text.
    - Hides the value of a secret-named parameter in the query of a URL, or after its
      `#`, in any text: `/reset?token=<redacted>`. That is the path of a request, a

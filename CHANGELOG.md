@@ -17,6 +17,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 **Fixed**
 
+- **The confirmation of a secret is hidden too.** `transactionPin` was `<redacted>` in the evidence, and `transactionPinConfirmation` or `transaction_pin_confirmation`, which has the same value, was not. A secret name with `confirmation` or `confirm` after or before it, as in `confirmPin`, is now hidden, and names such as `pinned` or `orderConfirmation` still show. Section 7.
 - **A flow file with `http_rate_limit` no longer gets a `429` that anabasis provoked.** With calls held at a provider, `run` could send the next one before the service had room for it. A right service failed, or the `429` passed for a refusal that the design expects.
 - **A call to a provider is no longer taken for one of the next step.** When it came while `run` waited for the rate limit, the new call was told as held at the provider, and a right service failed.
 
