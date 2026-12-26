@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{EnvGuardConfig, ProvidersConfig};
 use crate::env_guard;
+use crate::redact::RawLog;
 use crate::spec::FakeProvider;
 
 /// Maximum time to wait for a fake provider to start listening on its port.
@@ -96,6 +97,8 @@ pub struct RunningProviders {
     /// Every port a child was spawned for (including a child that never became ready).
     ports: Vec<u16>,
     pids_dir: PathBuf,
+    /// What they write, redacted once they ended.
+    logs: Vec<RawLog>,
 }
 
 impl RunningProviders {
@@ -184,6 +187,7 @@ pub fn start_providers_waiting(
         children: Vec::new(),
         ports: Vec::new(),
         pids_dir: pids_dir.to_path_buf(),
+        logs: Vec::new(),
     };
 
     if providers.len() > providers_cfg.max_per_run {
@@ -219,6 +223,8 @@ pub fn start_providers_waiting(
         let out_path = evidence_dir.join(format!("provider-{}.out", provider.name));
         let out_file = std::fs::File::create(&out_path)?;
         let err_file = out_file.try_clone()?;
+        running.logs.push(RawLog(log_path.clone()));
+        running.logs.push(RawLog(out_path.clone()));
 
         let substitute = |val: &str| match val {
             "{port}" => port.to_string(),

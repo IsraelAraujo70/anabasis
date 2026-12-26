@@ -695,7 +695,7 @@ pub fn run_mutant(
     let card_path = evidence_dir.join("card.md");
     let output = MutantOutput {
         spec_id: spec.id.clone(),
-        title: spec.title.clone(),
+        title: redact::text(&spec.title, &[]),
         source: redact::text(&spec.source, &[]),
         sha,
         mutant: patch,

@@ -2584,6 +2584,10 @@ lifecycle:
      tells such a value apart as hidden, as any other. A secret in the path itself,
      `/reset/<secret>`, is not known, and is shown. The YAML that `explore` and
      `synthesize` write keeps the value, because it has to run again.
+   - Takes `service-<name>.log`, `provider-<name>.out` and `provider-<name>.log.jsonl`
+     of the evidence line by line, once the process that writes them has ended.
+     Until then they are as the process wrote them, and stay so if anabasis is
+     killed. A `log_file` of your own is never changed.
    - Masks all runtime secrets (tokens, Redis reads, `compute` outputs/secrets,
      saved secret fields; length ≥ 4, including JSON-escaped forms) across the
      entire `steps.jsonl` via final rewrite.

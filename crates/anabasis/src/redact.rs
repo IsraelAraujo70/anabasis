@@ -16,7 +16,7 @@
 //! outside this module.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -122,14 +122,60 @@ pub fn log(from: &Path, to: &Path, secrets: &[String]) -> Result<()> {
         out.push_str(&format!("(the {skipped} bytes before this are not here)\n"));
     }
     for line in lines {
-        let line = match serde_json::from_str::<Value>(line) {
-            Ok(json @ (Value::Object(_) | Value::Array(_))) => value(&json, secrets).to_string(),
-            _ => text(line, secrets),
-        };
-        out.push_str(&URL_PASSWORD.replace_all(&line, format!("${{1}}{REDACTED}@")));
+        out.push_str(&log_line(line, secrets));
         out.push('\n');
     }
     std::fs::write(to, out).with_context(|| format!("failed to write '{}'", to.display()))
+}
+
+fn log_line(line: &str, secrets: &[String]) -> String {
+    let line = match serde_json::from_str::<Value>(line) {
+        Ok(json @ (Value::Object(_) | Value::Array(_))) => match value(&json, secrets) {
+            same if same == json => line.to_string(),
+            hidden => hidden.to_string(),
+        },
+        _ => text(line, secrets),
+    };
+    let hidden = format!("${{1}}{REDACTED}@");
+    URL_PASSWORD.replace_all(&line, hidden).into_owned()
+}
+
+/// A file of the evidence that another process writes, such as the log of a service. When this is
+/// dropped the process has ended, and each line goes through the redaction.
+#[derive(Debug)]
+pub(crate) struct RawLog(pub PathBuf);
+
+impl Drop for RawLog {
+    fn drop(&mut self) {
+        if let Err(e) = self.redact() {
+            eprintln!("anabasis: '{}' was not redacted: {e:#}", self.0.display());
+        }
+    }
+}
+
+impl RawLog {
+    fn redact(&self) -> Result<()> {
+        if !self.0.is_file() {
+            return Ok(());
+        }
+        let mut name = self.0.clone().into_os_string();
+        name.push(".tmp");
+        let mut from = BufReader::new(File::open(&self.0)?);
+        let mut to = BufWriter::new(File::create(&name)?);
+        let mut line = Vec::new();
+        while from.read_until(b'\n', &mut line)? > 0 {
+            let whole = line.last() == Some(&b'\n');
+            let text = String::from_utf8_lossy(&line);
+            to.write_all(log_line(text.trim_end_matches('\n'), &[]).as_bytes())?;
+            if whole {
+                to.write_all(b"\n")?;
+            }
+            line.clear();
+        }
+        to.flush()?;
+        std::fs::rename(&name, &self.0)?;
+        Ok(())
+    }
 }
 
 /// Marks `input` to be truncated to at most `max` characters (with `…`) at the
@@ -154,26 +200,70 @@ pub fn marked(input: &str, max: usize) -> String {
 /// Scrubs JWT-shaped tokens (`eyJ…`), and the values of secret-named parameters in the query of a
 /// URL (`?token=...`), in free text.
 pub fn redact_text(input: &str) -> String {
-    redact_queries(&JWT_RE.replace_all(input, REDACTED_JWT)).into_owned()
+    redact_queries(&JWT_RE.replace_all(input, REDACTED_JWT))
 }
 
-/// One parameter of a query, or of what comes after `#`. In a JSON or in HTML the `&` may be escaped.
-static QUERY_PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"([?&#;]|\\u0026)([^=&?\s"'`<>\\/;]+)=([^&\s"'`<>\\#]+)"#).unwrap()
+/// Where a parameter of a query begins, or of what comes after a `#`: `?token=`. In a JSON or in HTML
+/// the `&` may be escaped, and in a URL that is a value of another all of it is.
+static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
+    let before = r"[?&#;]|\\u0026|%3[FfBb]|%2[36]";
+    let name = r"(?:[\w.~+\[\]-]|%(?:[0-24-9A-Fa-f][0-9A-Fa-f]|3[0-9A-Ca-cE-Fe-f]))+";
+    Regex::new(&format!("(?:{before})({name})(=|%3[Dd])")).unwrap()
 });
+/// What it has. A quote ends the text that the URL is in, unless something goes on right after it.
+static ITS_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    let marks = r"\x{E000}\x{E001}\x{F0000}-\x{FFFFF}";
+    Regex::new(&format!(r#"^(?:[^&\s"'`<>\\#{marks}]|\\?["'`]\w)+"#)).unwrap()
+});
+/// The place of a value that is only known later, and nothing else.
+static PLACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\{\{[^{}]*\}\}|\$\{[^{}]*\})$").unwrap());
 
-/// Hides what a secret-named parameter of a query has. The place of a value that is only known
-/// later, `{{name}}` of a YAML or `${name}` of a `.ts`, is no secret, and stays.
-fn redact_queries(input: &str) -> std::borrow::Cow<'_, str> {
-    QUERY_PARAMETER.replace_all(input, |found: &regex::Captures<'_>| {
-        let (before, name, value) = (&found[1], &found[2], &found[3]);
-        let is_place =
-            ["{{", "${"].iter().any(|open| value.starts_with(open)) && value.ends_with('}');
-        match is_secret_field(name) && !is_place {
-            true => format!("{before}{name}={REDACTED}"),
-            false => found[0].to_string(),
+/// Hides what a secret-named parameter of a query has. The place of a value, `{{name}}` of a YAML or
+/// `${name}` of a `.ts`, is no secret, and stays.
+fn redact_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut at = 0;
+    while let Some(found) = PARAMETER.captures_at(input, at) {
+        let from = found.get(0).expect("the whole match").end();
+        out.push_str(&input[at..from]);
+        at = from;
+        if !is_secret_field(&percent_decoded(&found[1])) {
+            continue;
         }
-    })
+        let Some(value) = ITS_VALUE.find(&input[from..]).map(|v| v.as_str()) else {
+            continue;
+        };
+        // A parameter that is all escaped ends at an escaped `&`.
+        let ends = match found[2].starts_with('%') {
+            true => ["%26", "%23"].iter().filter_map(|e| value.find(e)).min(),
+            false => None,
+        };
+        let value = &value[..ends.unwrap_or(value.len())];
+        if !value.is_empty() && !PLACE.is_match(value) {
+            out.push_str(REDACTED);
+            at += value.len();
+        }
+    }
+    out.push_str(&input[at..]);
+    out
+}
+
+/// `%74oken` as `token`.
+fn percent_decoded(name: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut left = name.as_bytes();
+    while let Some((&first, rest)) = left.split_first() {
+        let escaped = (first == b'%')
+            .then(|| std::str::from_utf8(rest.get(..2)?).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        (bytes, left) = match escaped {
+            Some(byte) => ([bytes, vec![byte]].concat(), &rest[2..]),
+            None => ([bytes, vec![first]].concat(), rest),
+        };
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Returns a copy of `value` with secret-named keys replaced by `<redacted>`
@@ -442,6 +532,27 @@ mod tests {
     #[test]
     fn a_secret_in_a_query_is_hidden_wherever_it_is_shown() {
         for (shown, hidden) in [
+            ("/a?x=1;token=abc", "/a?x=1;token=<redacted>"),
+            (
+                "/login?next=/reset?token=abc",
+                "/login?next=/reset?token=<redacted>",
+            ),
+            ("/a?token={{a}}:abc-{{b}}", "/a?token=<redacted>"),
+            (
+                "GET(`/a?token=${a}:abc-${b}`)",
+                "GET(`/a?token=<redacted>`)",
+            ),
+            ("/a?password=p'ss-abc", "/a?password=<redacted>"),
+            (
+                r#"{"path":"/a?password=p\"ss-abc","b":1}"#,
+                r#"{"path":"/a?password=<redacted>","b":1}"#,
+            ),
+            (
+                "/login?next=http%3A%2F%2Fshop%2Freset%3Fx%3D1%26token%3Dabc%26b%3D2&c=3",
+                "/login?next=http%3A%2F%2Fshop%2Freset%3Fx%3D1%26token%3D<redacted>%26b%3D2&c=3",
+            ),
+            ("/a?%74oken=abc", "/a?%74oken=<redacted>"),
+            ("/a?user[password]=abc", "/a?user[password]=<redacted>"),
             ("/a?x=1&token=abc&b=2", "/a?x=1&token=<redacted>&b=2"),
             (
                 "GET /a?API_KEY=abc as ana",
@@ -456,8 +567,8 @@ mod tests {
                 "http://127.0.0.1:1/cb#access_token=<redacted>&x=1",
             ),
             (
-                r#"{"at":"/a?x=1\u0026token=abc\"x"}"#,
-                r#"{"at":"/a?x=1\u0026token=<redacted>\"x"}"#,
+                r#"{"at":"/a?x=1\u0026token=abc\" x"}"#,
+                r#"{"at":"/a?x=1\u0026token=<redacted>\" x"}"#,
             ),
             (
                 "<a href=\"/a?x=1&amp;token=abc\">",
@@ -467,6 +578,11 @@ mod tests {
             assert_eq!(redact_text(shown), hidden);
             assert_eq!(redact_text(hidden), hidden);
         }
+        let near = format!("near '{}': write it well", marked("{{bad}}&token=abc", 60));
+        assert_eq!(
+            text(&near, &[]),
+            "near '{{bad}}&token=<redacted>': write it well"
+        );
         for same in [
             "/a?x=1&token={{v_token_1}}",
             "GET(`/a?token=${a.body.token}`)",

@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use crate::config::MAX_SLOTS_LIMIT;
 use crate::containers;
 use crate::provider;
-use crate::redact;
+use crate::redact::{self, RawLog};
 use crate::runner;
 
 use super::Workbench;
@@ -265,6 +265,8 @@ pub(super) struct SlotManagedChild {
     pub(super) stop_cmd: Option<String>,
     pub(super) cwd: PathBuf,
     pub(super) pid_file: Option<PathBuf>,
+    /// Its log, when it is in the evidence.
+    pub(super) _log: Option<RawLog>,
 }
 
 pub(super) fn stop_managed_children(children: &mut Vec<SlotManagedChild>) {

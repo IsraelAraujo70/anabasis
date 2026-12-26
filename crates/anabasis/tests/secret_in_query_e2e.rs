@@ -15,7 +15,7 @@ class S(BaseHTTPRequestHandler):
             return self.connection.close()
         came = 'hidden-7731' in self.path or 'login-7731' in self.path
         body = json.dumps({'came': came, 'token': 'given', 'n': 0, 'url': 'http://shop' + self.path}).encode()
-        self.send_response(200 if came or self.path == '/health' else 401)
+        self.send_response(200 if came or self.path.startswith('/health') else 401)
         self.send_header('content-length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -39,6 +39,32 @@ steps:
   - { type: wait_until, name: waits, timeout_s: 2, interval_s: 1, step: { type: http, name: in, service: shop, method: GET, path: "/d?password=hidden-7731", expect: { status: 200 } } }
 "#;
 
+/// It writes each call in its log, and in what it prints.
+const BANK: &str = r#"
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class S(BaseHTTPRequestHandler):
+    def do_GET(self):
+        print('GET ' + self.path, flush=True)
+        with open(sys.argv[2], 'a') as log: log.write(json.dumps({'n': 1.50, 'path': self.path}) + '\\n')
+        self.send_response(200)
+        self.send_header('content-length', '2')
+        self.end_headers()
+        self.wfile.write(b'{}')
+    def log_message(self, *a): pass
+HTTPServer(('127.0.0.1', int(sys.argv[1])), S).serve_forever()
+"#;
+
+const ASKS_BANK: &str = r#"
+id: bank
+title: "GET /a?token=hidden-7731"
+source: "GET /a?token=hidden-7731"
+requires: { providers: [{ name: bank, script: bank.py, args: ["{port}", "{log}"] }] }
+steps:
+  - { type: http, name: "GET /a?token=hidden-7731", service: shop, method: GET, path: "/a?token=hidden-7731", expect: { status: 200 } }
+  - { type: http, name: bank, provider: bank, method: GET, path: "/x?a=1;token=hidden-7731", expect: { status: 200 } }
+"#;
+
 const DIES: &str = r#"  - { type: http, name: dies, service: shop, method: GET, path: "/dies?secret=hidden-7731", expect: { status: 200 } }
 "#;
 const FAILS: &str = r#"  - { type: http, name: fails, service: shop, method: GET, path: "/e?secret=hidden-7731", expect: { status: 404 } }
@@ -56,7 +82,7 @@ const FLOW: &str =
     "import { flow, GET, never, one, POST, readFrom, scenario, service, expect } from 'anabasis'
 service('shop')
 const w = one('W', { n: 0 })
-const go = flow('go', async () => { await POST('/a?token=hidden-7731'); w.n += 1 })
+const go = flow('go', { times: 1 }, async () => { await POST('/a?token=hidden-7731'); w.n += 1 })
 never('below', () => w.n < 0)
 readFrom(w, GET('/w?token=hidden-7731'))
 scenario('goes', async () => { await go(); expect(w.n).toBe(1) })
@@ -86,15 +112,22 @@ fn a_secret_in_a_query_goes_only_to_the_service() {
         std::fs::write(file, text).unwrap();
     };
     write("service.py", SERVICE.into());
-    write(
-        "anabasis.yaml",
-        format!(
-            "version: 2\nservices:\n  shop: {{ start: 'python3 service.py {port} > shop.log', port: {port}, \
-             log_file: shop.log, healthcheck: {{ path: /health, timeout_s: 15 }} }}\n\
-             personas:\n  ana: {{ service: shop, auth: {{ type: http_login, path: '/login?token=login-7731', token_path: token }} }}\n\
-             \x20 bob: {{ service: shop, auth: {{ type: http_login, path: '/dies?token=login-7731', token_path: token }} }}\n"
-        ),
-    );
+    // With a log of its own, and with one that anabasis puts in the evidence.
+    for (name, start, log) in [
+        ("anabasis.yaml", "> shop.log", "log_file: shop.log, "),
+        ("no-log.yaml", "", ""),
+    ] {
+        write(
+            name,
+            format!(
+                "version: 2\nservices:\n  shop: {{ start: 'python3 service.py {port} {start}', port: {port}, \
+                 {log}healthcheck: {{ path: '/health?token=login-7731', timeout_s: 15 }} }}\n\
+                 providers: {{ runtime: python3, search_paths: [.] }}\n\
+                 personas:\n  ana: {{ service: shop, auth: {{ type: http_login, path: '/login?token=login-7731', token_path: token }} }}\n\
+                 \x20 bob: {{ service: shop, auth: {{ type: http_login, path: '/dies?token=login-7731', token_path: token }} }}\n"
+            ),
+        );
+    }
     let spec = |name: &str, more: &str| SPEC.replace("NAME", name) + more;
     write("specs/dies.yaml", spec("dies", DIES));
     write("specs/fails.yaml", spec("fails", FAILS));
@@ -105,6 +138,12 @@ fn a_secret_in_a_query_goes_only_to_the_service() {
     write("specs/tests.ts", TESTS.into());
     write("flow.ts", FLOW.into());
     write("passes.yaml", spec("passes", ""));
+    write("bank.yaml", ASKS_BANK.into());
+    write("bank.py", BANK.into());
+    write(
+        "far.yaml",
+        "version: 2\nservices:\n  shop: { url: 'http://127.0.0.1:9', healthcheck: { path: '/health?token=login-7731' } }\n".into(),
+    );
 
     let sources = files_under(dir.path());
     let mut leaks = Vec::new();
@@ -114,6 +153,30 @@ fn a_secret_in_a_query_goes_only_to_the_service() {
         (vec!["run", "specs", "--out", "out/all"], 1),
         (vec!["run", "flow.ts", "--out", "out/flow"], 1),
         (vec!["validate", "specs", "--requests"], 0),
+        (vec!["check", "flow.ts", "--out", "out/check"], 0),
+        (vec!["--config", "far.yaml", "doctor"], 1),
+        (
+            vec![
+                "--config",
+                "no-log.yaml",
+                "run",
+                "bank.yaml",
+                "--out",
+                "out/bank",
+            ],
+            0,
+        ),
+        (
+            vec![
+                "--config",
+                "no-log.yaml",
+                "run",
+                "specs",
+                "--out",
+                "out/no-log",
+            ],
+            1,
+        ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
             .args(&args)
@@ -129,6 +192,9 @@ fn a_secret_in_a_query_goes_only_to_the_service() {
             Some(code),
             "{args:?}: {stderr}\n{stdout}"
         );
+        if args.contains(&"doctor") {
+            assert!(stdout.contains("/health?token=<redacted>"), "{stdout}");
+        }
         for (what, text) in [("stdout", stdout), ("stderr", stderr)] {
             if let Some(at) = text.find("-7731") {
                 let from = text.floor_char_boundary(at.saturating_sub(60));
@@ -150,6 +216,14 @@ fn a_secret_in_a_query_goes_only_to_the_service() {
         }
     }
     assert!(seen > 20, "{seen}");
+    let kept =
+        |name: &str| std::fs::read_to_string(dir.path().join("out/bank").join(name)).unwrap();
+    assert!(kept("service-shop.log").contains("GET /a?token=<redacted>"));
+    assert!(kept("provider-bank.out").contains("GET /x?a=1;token=<redacted>"));
+    assert_eq!(
+        kept("provider-bank.log.jsonl"),
+        "{\"n\":1.5,\"path\":\"/x?a=1;token=<redacted>\"}\n"
+    );
     assert!(
         leaks.is_empty(),
         "{} leaks:\n{}",

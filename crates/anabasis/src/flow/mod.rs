@@ -53,14 +53,15 @@ pub struct Text {
     text: String,
 }
 
-struct Place<'a> {
+struct Place {
     line: usize,
     column: usize,
-    text: &'a str,
+    /// The line, to be shown.
+    text: String,
 }
 
 impl Text {
-    fn place(&self, at: At) -> Place<'_> {
+    fn place(&self, at: At) -> Place {
         let at = (at.0 as usize).min(self.text.len());
         let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
         let end = self.text[at..]
@@ -69,7 +70,7 @@ impl Text {
         Place {
             line: self.text[..start].matches('\n').count() + 1,
             column: self.text[start..at].chars().count() + 1,
-            text: self.text[start..end].trim(),
+            text: crate::redact::redact_text(self.text[start..end].trim()),
         }
     }
 
@@ -373,7 +374,7 @@ impl FlowFile {
     pub fn scene(&self, check: usize, step: usize) -> Option<(String, usize)> {
         let scenario = &self.program.scenarios[self.model.checks[check].scenario?];
         let place = self.source.place(scenario.steps.get(step)?.at);
-        Some((place.text.to_string(), place.line))
+        Some((place.text, place.line))
     }
 
     pub fn cfg(&self, check: usize) -> &str {

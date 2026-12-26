@@ -125,7 +125,7 @@ impl FlowFile {
                     SceneKind::Until(_, within) => Scenic::Until(*within),
                     SceneKind::Expect { .. } => Scenic::Expect,
                 };
-                (place.line, place.text.to_string(), scene)
+                (place.line, place.text, scene)
             })
             .collect()
     }
