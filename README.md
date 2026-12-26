@@ -151,7 +151,7 @@ Also useful:
 - `anabasis compare <run> <run>` holds two targets to each other after the same specs ran on both, such as
   an old system and the one that takes its place: every answer and every row.
 - `explore --interleave <N>` controls the order of concurrent requests in
-  Postgres instead of leaving it to chance. See [`examples/pg-race`](examples/pg-race).
+  the database instead of leaving it to chance. See [`examples/pg-race`](examples/pg-race).
 - **Postgres or MySQL** (5.7 and 8.0): a clean database for each run, fixtures, and the rows in any step.
   [`examples/mysql-rental`](examples/mysql-rental) has an old MySQL schema, with zero dates and
   MyISAM.
@@ -205,8 +205,8 @@ pass, and every `run` that did not pass says whose fault it is (`cause`).
 - **Coverage has three kinds.** Covered: the service was seen doing it.
   `inferred_actions`: the checker assumed it. `simulated_actions`: the test did
   it. Only the first counts in the percentage.
-- **Races are controlled only in Postgres**, with `interleave`. In memory, in
-  Redis, in queues or in MySQL, a race shows up by chance. When
+- **Races are controlled only in Postgres and MySQL**, with `interleave`. In memory,
+  in Redis or in queues, a race shows up by chance. When
   `interleave` could not control the order, the result is exit `2`. A green that
   did not switch at every command of the requests says how many it tried (`only 5
   of 54 single switches`), because a request of dozens of commands needs a large

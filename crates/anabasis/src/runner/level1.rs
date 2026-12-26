@@ -243,7 +243,11 @@ pub(crate) fn run_level1_full(
         .map(|p| p.records.clone())
         .unwrap_or_default();
 
-    let pg_proxy = match interleave::start(spec, database_url.as_deref()) {
+    let admin_url = match interleave::is_used(spec) {
+        true => slot_ctx.database_admin_url(config)?,
+        false => None,
+    };
+    let pg_proxy = match interleave::start(spec, database_url.as_deref(), admin_url) {
         Ok(p) => p,
         Err(e) => {
             let result = early_inconclusive(spec, &evidence_dir, format!("interleave: {e:#}"));
@@ -708,6 +712,11 @@ fn start_managed_service(
         let rendered = match svc.port {
             Some(port) => v.replace("{{port}}", &port.to_string()),
             None => v.clone(),
+        };
+        let database_port = interleave::port_of(pg_proxy, config);
+        let rendered = match database_port {
+            Some(port) => rendered.replace("{{interleave.port}}", &port.to_string()),
+            None => rendered,
         };
         env.insert(k.clone(), rendered);
     }

@@ -1378,5 +1378,8 @@ fn each_database_takes_its_own_sql() {
         .validate_against_config(&mysql)
         .unwrap_err()
         .to_string();
-    assert!(why.contains("only in Postgres"), "{why}");
+    assert!(why.contains("set database.admin_url"), "{why}");
+    let with_admin =
+        "{ kind: mysql, url: 'mysql://a:b@127.0.0.1/shop', admin_url: 'mysql://root:c@127.0.0.1' }";
+    race.validate_against_config(&config(with_admin)).unwrap();
 }

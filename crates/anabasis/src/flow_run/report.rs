@@ -119,17 +119,24 @@ pub struct ScenarioRun {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Order {
-    /// anabasis chose which request goes at each command of Postgres.
-    Postgres {
-        /// Clean runs, each in another order.
-        times: usize,
-        /// Each request was stopped before each of its commands, with another one going first.
-        every_switch: bool,
-        /// The order of the run that this result describes, by request, from 1.
-        orders: Vec<Vec<usize>>,
-    },
+    Postgres(Chosen),
+    Mysql(Chosen),
     /// The requests were sent together, and went as they arrived.
-    Chance { times: usize, why: String },
+    Chance {
+        times: usize,
+        why: String,
+    },
+}
+
+/// anabasis chose which request goes at each command of the database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Chosen {
+    /// Clean runs, each in another order.
+    pub times: usize,
+    /// Each request was stopped before each of its commands, with another one going first.
+    pub every_switch: bool,
+    /// The order of the run that this result describes, by request, from 1.
+    pub orders: Vec<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -732,16 +739,17 @@ impl ScenarioRun {
             let _ = writeln!(out, "    {held} of {all} `never` held{untried}");
         }
         match &self.order {
-            Some(Order::Postgres {
-                times,
-                every_switch,
-                orders,
-            }) => {
-                let every = match every_switch {
+            Some(order @ (Order::Postgres(chosen) | Order::Mysql(chosen))) => {
+                let Chosen { times, orders, .. } = chosen;
+                let database = match order {
+                    Order::Mysql(_) => "MySQL",
+                    _ => "Postgres",
+                };
+                let every = match chosen.every_switch {
                     true => ", with every single switch",
                     false => "",
                 };
-                let _ = writeln!(out, "    order: chosen in Postgres, {times} runs{every}");
+                let _ = writeln!(out, "    order: chosen in {database}, {times} runs{every}");
                 if self.status == Status::Failed {
                     let _ = writeln!(out, "      it fails in the order {orders:?}");
                 }
@@ -796,13 +804,17 @@ fn short(v: &Value) -> String {
 }
 
 impl Order {
-    pub(super) fn controlled(summary: &InterleaveSummary) -> Order {
-        Order::Postgres {
+    pub(super) fn controlled(kind: DatabaseKind, summary: &InterleaveSummary) -> Order {
+        let chosen = Chosen {
             times: summary.schedules,
             every_switch: !summary.reach.is_empty() && summary.reach.iter().all(|r| r.complete()),
             orders: (summary.bursts.iter())
                 .map(|b| b.report.order.clone())
                 .collect(),
+        };
+        match kind {
+            DatabaseKind::Postgres => Order::Postgres(chosen),
+            DatabaseKind::Mysql => Order::Mysql(chosen),
         }
     }
 }

@@ -5,7 +5,7 @@ use anyhow::{Context, Error, Result, anyhow, bail};
 use regex::Regex;
 
 use crate::chaos::{self, ChaosCallback};
-use crate::config::{DatabaseKind, FormalDefaults, ProjectConfig};
+use crate::config::{FormalDefaults, ProjectConfig};
 use crate::env_guard::{self, EnvOrigin};
 use crate::json_match;
 
@@ -824,8 +824,10 @@ fn validate_step_against_config(
                     s.name
                 );
             }
-            if s.interleave.is_some() && config.database_kind() == DatabaseKind::Mysql {
-                bail!("step '{}': {}", s.name, crate::mysql_db::NO_INTERLEAVE);
+            if s.interleave.is_some()
+                && let Some(why) = crate::interleave::lacks(config)
+            {
+                bail!("step '{}': interleave: {why}", s.name);
             }
             Ok(())
         }

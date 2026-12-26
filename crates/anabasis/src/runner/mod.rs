@@ -300,7 +300,7 @@ pub struct RunTarget {
     pub skip_formal: bool,
     /// What stands for the providers of a flow file, by name.
     pub stand_ins: BTreeMap<String, crate::stand_in::Handle>,
-    /// The proxy between the services and Postgres, when a step has `interleave`.
+    /// The proxy between the services and the database, when a step has `interleave`.
     pub pg_proxy: Option<Arc<PgProxy>>,
 }
 
@@ -318,7 +318,7 @@ impl RunTarget {
         self.applied_flags.iter().chain(&self.applied_env)
     }
 
-    /// Tells the Postgres proxy, if there is one, that the run starts to use the services.
+    /// Tells the proxy of the database, if there is one, that the run starts to use the services.
     pub(super) fn request_sent(&self) {
         if let Some(proxy) = &self.pg_proxy {
             proxy.request_sent();

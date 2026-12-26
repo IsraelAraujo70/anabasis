@@ -69,6 +69,11 @@ impl Db {
     fn client(&self) -> Client {
         Client::connect(&self.url, NoTls).unwrap()
     }
+
+    fn client_port(&self) -> u16 {
+        let config: postgres::Config = self.url.parse().unwrap();
+        config.get_ports()[0]
+    }
 }
 
 impl Drop for Db {
@@ -650,6 +655,26 @@ fn a_worker_is_not_taken_for_a_request_that_never_came() {
             assert_eq!(out.json["cause"], "spec", "{}", out.log);
         }
     }
+}
+
+/// A service that puts the address together by itself gets the port of the proxy, and of the database
+/// when nothing is ordered.
+#[test]
+fn a_service_may_take_the_port_by_itself() {
+    let Some(db) = Db::create() else { return };
+    let port = format!(":{}/", db.client_port());
+    let url = db.url.replace(&port, ":{{interleave.port}}/");
+    let project = Project::new(&db, "FIXED: '0'");
+    let config = project.dir.path().join("anabasis.yaml");
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let yaml = yaml.replacen(&db.url, &url, 1);
+    std::fs::write(config, yaml).unwrap();
+    let out = project.run(&CHARGE, "{ schedules: 8 }");
+    out.expect(1, "the race, by its order");
+    assert_eq!(out.burst()["uncontrolled"], Value::Null, "{}", out.log);
+    // By chance it may show up or not, but the service reaches the database.
+    let out = project.run(&CHARGE, "");
+    assert!([0, 1].contains(&out.exit), "{}", out.log);
 }
 
 #[test]

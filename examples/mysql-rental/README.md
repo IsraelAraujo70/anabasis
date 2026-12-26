@@ -44,11 +44,13 @@ anabasis compare report/legacy report/visits --ignore rented_at              # e
 ```
 
 **Two people and one tool.** The [flow file](flows/rental.ts) reads the tables, and sends two requests
-at the same moment. In MySQL nothing orders their commands, so a race shows up by chance, and
-`--tries` gives it more of them:
+at the same moment. anabasis decides whose command goes first, and tries one order after another:
 
 ```bash
-anabasis --config rewrite.yaml run flows/rental.ts --tries 5         # exit 0
+anabasis --config rewrite.yaml run flows/rental.ts          # exit 0
+anabasis --config legacy.yaml run flows/rental.ts           # exit 1
 ```
 
-The rewrite locks the row of the tool. The old service does not, and may rent it twice.
+The rewrite locks the row of the tool, and passes in every order. The old service does not, and rents
+it twice. It uses one connection for everybody, so there is no order to choose there, and the result
+says that too.

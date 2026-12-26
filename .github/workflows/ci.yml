@@ -51,11 +51,11 @@ jobs:
           filter = 'binary(docs) | test(=python_wallet_example_validates_and_passes_suite_with_formal_coverage)'
           test-group = 'port-18090'
           EOF
-          # `warm_environment_e2e`, `live_pg_redis`, `interleave_pg`, and `live_mysql`
+          # `warm_environment_e2e`, `live_pg_redis`, `interleave_pg`, `live_mysql` and `interleave_mysql`
           # run in full in the live database integration jobs below.
           cargo nextest run --locked --workspace --lib --bins --tests --examples \
             --config-file "$RUNNER_TEMP/nextest.toml" \
-            -E 'not (binary(warm_environment_e2e) | binary(live_pg_redis) | binary(interleave_pg) | binary(live_mysql))'
+            -E 'not (binary(warm_environment_e2e) | binary(live_pg_redis) | binary(interleave_pg) | binary(live_mysql) | binary(interleave_mysql))'
       - name: Run doc-tests
         run: cargo test --doc --locked
 
@@ -264,6 +264,7 @@ jobs:
         run: |
           cargo test --locked -p anabasis --lib mysql
           cargo test --locked -p anabasis --test live_mysql -- --nocapture
+          cargo test --locked -p anabasis --test interleave_mysql -- --nocapture
       - name: The example passes on both services, and a planted defect does not
         run: |
           cargo build --locked -p anabasis
@@ -273,7 +274,8 @@ jobs:
           anabasis --config legacy.yaml run specs --out report/legacy > /dev/null
           anabasis --config rewrite.yaml run specs --out report/rewrite > /dev/null
           anabasis check flows/rental.ts > /dev/null
-          anabasis --config rewrite.yaml run flows/rental.ts --tries 5 > /dev/null
+          anabasis --config rewrite.yaml run flows/rental.ts > rental.json
+          grep -q '"by": *"mysql"' rental.json
           set +e
           DEFECT=cents anabasis --config rewrite.yaml run specs --out report/cents > /dev/null 2> cents.txt
           code=$?

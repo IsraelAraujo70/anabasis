@@ -871,7 +871,7 @@ pub fn list_tools() -> Vec<Value> {
                     "concurrency": { "type": "number", "minimum": 0, "maximum": 1 },
                     "max_bugs": { "type": "integer", "minimum": 1 },
                     "shrink_budget": { "type": "integer", "minimum": 0 },
-                    "interleave": { "type": "integer", "minimum": 0, "description": "Schedules to try per run, controlling the order of each concurrent burst in Postgres (0 = off)." },
+                    "interleave": { "type": "integer", "minimum": 0, "description": "Schedules to try per run, controlling the order of each concurrent burst in the database (0 = off)." },
                     "swarm": { "type": "boolean", "description": "Each walk turns on only a random half of the actions." },
                     "require": { "type": "array", "items": { "type": "string" }, "description": "Actions the service has to be seen doing; if one is not, the exit code is 4." },
                     "budget_min": { "type": "integer", "minimum": 1, "description": "Minutes after which no walk starts." },
