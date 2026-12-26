@@ -6,6 +6,14 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Added**
+
+- **`pair` and `mutant` take a file of tests**, and show that it notices a defect as they do with a YAML. `pair <FILE.ts>` takes one test, and `mutant <FILE.ts>` takes them all and always gives the scores. A patch cannot change the tests, which are read before it. Section 6.4.3.
+- **`--name <ID|PATTERN>` chooses tests of a file** in `run`, `pair` and `mutant`, and `name` in the MCP tool `anabasis_pair`. A name that finds none is exit `3`, with the ids next to the names. When some tests were left out, also by `--tag`, the reports say it, and `suite.json` and `mutant_suite.json` have `out_of`.
+- Library: `SuiteOptions.names`, `MutantSuiteOptions.names`, `SuiteOutput.out_of`, `MutantSuiteOutput.out_of`, `SuiteSummary.out_of` and `MutantSuiteSummary.tests_left_out`. `list_suite_specs` also takes the names.
+
 ## 6.0.0 - 2026-12-26
 
 Plain tests of an API can now be written in **TypeScript**, without a model: `test`, which is
