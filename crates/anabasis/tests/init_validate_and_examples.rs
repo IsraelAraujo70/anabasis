@@ -6,6 +6,9 @@
 //!    real Python 3 stdlib wallet server verifying `Pass`, `formal_coverage`, uncovered-action
 //!    witnesses, and `replay.html`.
 
+#[path = "support/live_env.rs"]
+mod live_env;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -174,12 +177,7 @@ fn python_wallet_example_validates_and_passes_suite_with_formal_coverage() {
     assert_eq!(vjson["formal_models"].as_array().unwrap().len(), 2);
 
     // 2. Live suite run against Python 3 stdlib server.
-    let has_python3 = Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !has_python3 {
-        eprintln!("skipping live python-wallet suite: python3 not found on PATH");
+    if !live_env::require_python3("live python-wallet suite") {
         return;
     }
 

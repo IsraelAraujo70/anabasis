@@ -1,6 +1,9 @@
 //! MySQL against a real server, 5.7 or 8: the clean database of each run, and what an old one has.
 //! `ANABASIS_TEST_MYSQL_ADMIN_URL=mysql://root:password@127.0.0.1:3306` turns these on.
 
+#[path = "support/live_env.rs"]
+mod live_env;
+
 use std::path::Path;
 
 use anabasis::cause::Cause;
@@ -65,11 +68,7 @@ struct Server {
 }
 
 fn server() -> Option<Server> {
-    let admin = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL").ok()?;
-    let admin = admin.trim().trim_end_matches('/').to_string();
-    if admin.is_empty() {
-        return None;
-    }
+    let admin = live_env::require_mysql_admin_url("live_mysql")?;
     let port = Opts::from_url(&admin).unwrap().get_tcp_port();
     Some(Server { admin, port })
 }

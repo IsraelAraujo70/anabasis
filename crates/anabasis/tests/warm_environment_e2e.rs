@@ -6,6 +6,8 @@
 //! run only when `ANABASIS_TEST_PG_ADMIN_URL` and `ANABASIS_TEST_REDIS_PORT` are set, like
 //! `live_pg_redis`; the CI `integration` job sets both.
 
+#[path = "support/live_env.rs"]
+mod live_env;
 #[path = "support/ports.rs"]
 mod ports;
 
@@ -838,20 +840,42 @@ struct LiveEnv {
     redis_port: u16,
 }
 
-fn load_live_env() -> Option<LiveEnv> {
-    let pg_admin_url = std::env::var("ANABASIS_TEST_PG_ADMIN_URL").ok()?;
+fn load_live_env(context: &str) -> Option<LiveEnv> {
+    let pg_admin_url = std::env::var("ANABASIS_TEST_PG_ADMIN_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pg_port = pg_admin_url.as_deref().and_then(|url| {
+        url.split_whitespace()
+            .find_map(|t| t.strip_prefix("port=")?.parse().ok())
+    });
     let redis_port = std::env::var("ANABASIS_TEST_REDIS_PORT")
-        .ok()?
-        .parse()
-        .ok()?;
-    let pg_port = pg_admin_url
-        .split_whitespace()
-        .find_map(|t| t.strip_prefix("port=")?.parse().ok())?;
-    Some(LiveEnv {
-        pg_admin_url,
-        pg_port,
-        redis_port,
-    })
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+
+    match (pg_admin_url, pg_port, redis_port) {
+        (Some(pg_admin_url), Some(pg_port), Some(redis_port)) => Some(LiveEnv {
+            pg_admin_url,
+            pg_port,
+            redis_port,
+        }),
+        (pg_url, pg_port, redis) => {
+            let mut missing = Vec::new();
+            if pg_url.is_none() || pg_port.is_none() {
+                missing.push("postgres");
+            }
+            if redis.is_none() {
+                missing.push("redis");
+            }
+            let hint = if pg_url.is_some() && pg_port.is_none() {
+                "ANABASIS_TEST_PG_ADMIN_URL must include port=N, and set ANABASIS_TEST_REDIS_PORT"
+            } else {
+                "set ANABASIS_TEST_PG_ADMIN_URL (with port=N) and ANABASIS_TEST_REDIS_PORT"
+            };
+            live_env::skip_or_fail(&missing, &format!("{context}: {hint}"));
+            None
+        }
+    }
 }
 
 struct DropDb {
@@ -940,10 +964,7 @@ fn live_fixture(env: &LiveEnv) -> (Fixture, DropDb) {
 
 #[test]
 fn reused_environment_never_shows_the_previous_specs_database_redis_or_log_state() {
-    let Some(env) = load_live_env() else {
-        eprintln!(
-            "skipping live reuse test: set ANABASIS_TEST_PG_ADMIN_URL and ANABASIS_TEST_REDIS_PORT"
-        );
+    let Some(env) = load_live_env("live reuse test") else {
         return;
     };
     let (fx, _cleanup) = live_fixture(&env);
@@ -1042,10 +1063,7 @@ steps:
 
 #[test]
 fn a_database_that_rejects_the_spec_blames_the_spec_not_the_environment() {
-    let Some(env) = load_live_env() else {
-        eprintln!(
-            "skipping live cause test: set ANABASIS_TEST_PG_ADMIN_URL and ANABASIS_TEST_REDIS_PORT"
-        );
+    let Some(env) = load_live_env("live cause test") else {
         return;
     };
     let (fx, _cleanup) = live_fixture(&env);
