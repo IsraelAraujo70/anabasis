@@ -3966,12 +3966,25 @@ impl Evaluator {
     fn enum_unchanged(&self, e: N, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {
         if let E::Op(K::Tuple, items) = &e.e {
             // The usual shape, a tuple of variables: one pass instead of a continuation per variable.
-            let mut idxs = [0u32; 32];
-            let mut plain = items.len() <= 32;
-            if plain {
+            // anabasis: support arbitrarily many variables and variable indices >= 64 (not capped at 32/64).
+            let mut small = [0u32; 32];
+            let mut big: Vec<u32> = Vec::new();
+            let mut plain = true;
+            if items.len() <= 32 {
                 for (j, it) in items.iter().enumerate() {
                     match plain_var(it, ctx) {
-                        Some(i) => idxs[j] = i as u32,
+                        Some(i) => small[j] = i as u32,
+                        None => {
+                            plain = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                big.reserve(items.len());
+                for it in items {
+                    match plain_var(it, ctx) {
+                        Some(i) => big.push(i as u32),
                         None => {
                             plain = false;
                             break;
@@ -3982,14 +3995,26 @@ impl Evaluator {
             if plain {
                 let nxt = self.nxt.borrow().as_ref().unwrap().clone();
                 let cur = self.cur.borrow().clone();
-                let ids = &idxs[..items.len()];
+                let ids: &[u32] = if items.len() <= 32 { &small[..items.len()] } else { &big };
                 // Nearly always: distinct variables, none assigned yet, all defined. Copy them over in one go.
-                let mut seen: u64 = 0;
-                let distinct = ids.iter().all(|&i| {
-                    let fresh = i < 64 && seen & (1 << i) == 0;
-                    seen |= 1 << (i & 63);
-                    fresh
-                });
+                let max_idx = ids.iter().copied().max().unwrap_or(0) as usize;
+                let distinct = if max_idx < 64 {
+                    let mut seen: u64 = 0;
+                    ids.iter().all(|&i| {
+                        let fresh = seen & (1u64 << i) == 0;
+                        seen |= 1u64 << i;
+                        fresh
+                    })
+                } else {
+                    let mut seen = vec![0u64; (max_idx / 64) + 1];
+                    ids.iter().all(|&i| {
+                        let w = (i as usize) / 64;
+                        let bit = 1u64 << ((i as usize) % 64);
+                        let fresh = seen[w] & bit == 0;
+                        seen[w] |= bit;
+                        fresh
+                    })
+                };
                 if distinct && !Rc::ptr_eq(&nxt, &cur) && nxt.can_fill(&cur, ids) {
                     nxt.fill(&cur, ids);
                     drop(cur);
@@ -4002,11 +4027,11 @@ impl Evaluator {
                     self.n_assigned.set(self.n_assigned.get() - ids.len() as i64);
                     return r;
                 }
-                let mut set: u32 = 0; // the items assigned here
+                let mut set: Vec<u32> = Vec::new(); // the items assigned here
                 let mut r: R<()> = Ok(());
                 let mut go_on = true;
                 for (j, it) in items.iter().enumerate() {
-                    let idx = idxs[j] as usize;
+                    let idx = ids[j] as usize;
                     if nxt.is_undef(idx) {
                         let v = cur.get(idx);
                         self.st_touch.set(self.st_touch.get() + 1);
@@ -4017,7 +4042,7 @@ impl Evaluator {
                         }
                         nxt.set(idx, v);
                         self.n_assigned.set(self.n_assigned.get() + 1);
-                        set |= 1 << j;
+                        set.push(ids[j]);
                     } else {
                         match val_eq(&nxt.get(idx), &cur.get(idx)) {
                             Ok(true) => {}
@@ -4037,12 +4062,10 @@ impl Evaluator {
                 if go_on {
                     r = k();
                 }
-                for j in (0..items.len()).rev() {
-                    if set & (1 << j) != 0 {
-                        nxt.clear(idxs[j] as usize);
-                    }
+                for &i in set.iter().rev() {
+                    nxt.clear(i as usize);
                 }
-                self.n_assigned.set(self.n_assigned.get() - set.count_ones() as i64);
+                self.n_assigned.set(self.n_assigned.get() - set.len() as i64);
                 return r;
             }
             fn go(ev: &Evaluator, items: &'static [Node], i: usize, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {

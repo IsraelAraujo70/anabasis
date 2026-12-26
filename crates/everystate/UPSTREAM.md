@@ -149,6 +149,23 @@ Upstream accepts these specs and checks them; TLC 1.7.4 and 1.8.0 exit 150.
   `<<>>`; `DyadicRationals!Reduce` and `Combinatorics!choose` fail where TLC's
   arithmetic does; `IOUtils!atoi` reads Java's decimal digits (#157).
 
+### Compiler & evaluator (`compile.rs`, `eval.rs`)
+
+- `src/compile.rs`:
+  - `K::Unchanged` supports arbitrarily many variables and variable indices >= 64
+    (removes the 32-variable / 64-index cap that forced wide specs onto the
+    interpreter fallback).
+  - `const_bool` folds pure boolean constants (literals, non-overridden
+    `CONSTANTS`, local constants, zero-arg `LET`s, `~`, `/\`, and `\/` in
+    expression context only — never folding `\/` in action context so both
+    disjuncts are still enumerated and errors are preserved) in `IF`, `~`, `/\`,
+    `\/`, and action prefixes.
+  - `Quick` (`QKind`) handles integer order comparisons (`<`, `<=`, `>`, `>=`)
+    against integer constants, falling back to full evaluation for non-integers
+    or `BigInt` so TLC error parity is preserved.
+- `src/eval.rs`: removes the matching 32-variable / 64-index cap in
+  `Evaluator::enum_unchanged`.
+
 ## Dropped with 0.4.13
 
 Upstream now does these itself: a constant invariant is decided before the

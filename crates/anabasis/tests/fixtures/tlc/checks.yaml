@@ -19,3 +19,8 @@ checks:
   # The wallet of the examples.
   - { name: wallet-ledger, spec: ../../../../../examples/python-wallet/WalletLedger.tla, expect: pass }
   - { name: wallet-ledger-no-guard, spec: ../../../../../examples/python-wallet/WalletLedgerNoGuard.tla, expect: { violates: AvailableNeverNegative } }
+  # >64 variables, constant IF/AND, \/ in action, and order guards (<, <=, >, >=).
+  - { name: wide-safe, spec: Wide70.tla, cfg: wide-safe.cfg, expect: pass }
+  - { name: wide-mutant, spec: Wide70.tla, cfg: wide-mutant.cfg, expect: { violates: Safe } }
+  - { name: wide-liveness, spec: Wide70.tla, cfg: wide-liveness.cfg, expect: { violates: LivenessBad } }
+  - { name: wide-deadlock, spec: Wide70.tla, cfg: wide-safe.cfg, deadlock: true, expect: { violates: Deadlock } }
