@@ -2139,6 +2139,7 @@ mutant('pays without looking at the balance', 'negative balance', swap(enough, (
 | `one(name, fields)` | One thing. A field starts with a whole number, `true`/`false`, a text, or a list of words: a status, which starts as the first |
 | `many(name, n or ids, fields)` | Several of the same thing. Read with `some`, `every`, `filter(...).length` and `length` |
 | `flow(name, [rows], [{ times, atOnce }], async (row) => ...)` | What the system does from what starts it, in its first line, to its end. It starts with `await POST/PUT/PATCH/DELETE(...)`, `webhook(name)`, `clock(what)` or `someone(what)`. `times`: how often it may happen in all (default: any number). `atOnce`: how many runs may be in the middle at once (default 2, the double click), only for a flow that waits |
+| `as(persona, { headers })` | Who asks, in front of the request: `const admin = as('admin')`, and then `admin.POST('/pay', { tx })` or `admin.GET('/state')`. `as({ headers })` has no persona. It is the same as `{ as: 'admin', headers }` after the body, `POST('/pay', { tx }, { as: 'admin' })`, and a request takes one of the two |
 | `await commit()` | The write is saved, and others may get in before the next line. `await clock(...)`, `webhook(...)` and `someone(...)` in the middle do the same |
 | `await until(() => ...)` | Waits until it is true |
 | `await provider('paid', 'refused')` | Asks a provider, who gives any of these answers |

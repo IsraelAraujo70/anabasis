@@ -61,6 +61,17 @@ export function POST(path: string, body?: Record<string, unknown>, options?: Req
 export function PUT(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
 export function PATCH(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
 export function DELETE(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
+type Source = { readonly source: unique symbol }
+type Person = {
+  GET(path: string): Source
+  POST(path: string, body?: Record<string, unknown>): Promise<void>
+  PUT(path: string, body?: Record<string, unknown>): Promise<void>
+  PATCH(path: string, body?: Record<string, unknown>): Promise<void>
+  DELETE(path: string, body?: Record<string, unknown>): Promise<void>
+}
+/** Who asks, a persona of `anabasis.yaml`: `const admin = as('admin')`, and then `admin.POST('/orders', { item })`. */
+export function as(persona: string, options?: { headers?: Record<string, unknown> }): Person
+export function as(options: { headers: Record<string, unknown> }): Person
 /** The API says no (4xx) and nothing changes: `return refused()`. */
 export function refused(): void
 
@@ -142,7 +153,6 @@ export function service(...names: [string, ...string[]]): void
 export function setup(file: string): void
 /** What stands for a provider in a test: `providers/<name>.ts`, or a program of your own with a mode for each answer. */
 export function answers<A extends string>(provider: Provider<A>, name: string, modes?: Record<A, string>): void
-type Source = { readonly source: unique symbol }
 /** A route that answers JSON. `{id}` is the id of the row, and a 404 there says that the row does not exist. */
 export function GET(path: string, options?: RequestOptions): Source
 /** A table, and the condition of its row, where `{id}` is a parameter: `table('orders', 'id = {id}')`. */
