@@ -15,6 +15,11 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`--name <ID|PATTERN>` chooses tests of a file** in `run`, `pair` and `mutant`, and `name` in the MCP tool `anabasis_pair`. A name that finds none is exit `3`, with the ids next to the names. When some tests were left out, also by `--tag`, the reports say it, and `suite.json` and `mutant_suite.json` have `out_of`.
 - Library: `SuiteOptions.names`, `MutantSuiteOptions.names`, `SuiteOutput.out_of`, `MutantSuiteOutput.out_of`, `SuiteSummary.out_of` and `MutantSuiteSummary.tests_left_out`. `list_suite_specs` also takes the names.
 
+**Fixed**
+
+- **A flow file with `http_rate_limit` no longer gets a `429` that anabasis provoked.** With calls held at a provider, `run` could send the next one before the service had room for it. A right service failed, or the `429` passed for a refusal that the design expects.
+- **A call to a provider is no longer taken for one of the next step.** When it came while `run` waited for the rate limit, the new call was told as held at the provider, and a right service failed.
+
 ## 6.0.0 - 2026-12-26
 
 Plain tests of an API can now be written in **TypeScript**, without a model: `test`, which is
