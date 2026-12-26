@@ -141,16 +141,16 @@ pub fn discover_and_validate_mutants(
     Ok(validated)
 }
 
-/// Loads and validates either a single `.yaml` spec file or a directory of `*.yaml` specs.
+/// Loads and validates a `.yaml` spec, a file of tests, or a directory of them.
 pub(super) fn load_target_specs(
     spec_target: &Path,
     workbench: &Workbench,
 ) -> Result<(Vec<LoadedSpec>, bool)> {
     let meta = std::fs::metadata(spec_target)
         .with_context(|| format!("spec target '{}' is not accessible", spec_target.display()))?;
-    if meta.is_dir() {
+    if meta.is_dir() || suite::is_file_of_tests(spec_target) {
         let (specs, _skipped) = suite::discover_and_validate_specs(spec_target, &workbench.config)?;
-        Ok((specs, true))
+        Ok((specs, meta.is_dir()))
     } else if meta.is_file() {
         crate::flow::not_here(spec_target)?;
         let ext = spec_target.extension().and_then(|e| e.to_str());

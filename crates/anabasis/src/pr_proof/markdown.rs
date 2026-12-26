@@ -144,8 +144,15 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
                 pct_two_dec(concrete_killed, total_eval),
             )
         };
+        let left_out: usize = (bundle.mutant_suites.iter())
+            .filter_map(|m| m.tests_left_out)
+            .sum();
+        let left_out = match left_out {
+            0 => String::new(),
+            n => format!("; tests left out by `--name`: {n}"),
+        };
         md.push_str(&format!(
-            "| Formal Mutation Score | `{}` | {detail} |\n",
+            "| Formal Mutation Score | `{}` | {detail}{left_out} |\n",
             status.as_str()
         ));
     }
@@ -156,8 +163,12 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
         } else {
             format!("; by cause: {}", suite.causes.describe())
         };
+        let only = match suite.out_of {
+            Some(all) => format!("; only {} of the {all} tests of the file", suite.total),
+            None => String::new(),
+        };
         md.push_str(&format!(
-            "| Suite | `{}` | {}/{} passed ({} failed, {} flaky, {} inconclusive, {} not run){by_cause} |\n",
+            "| Suite | `{}` | {}/{} passed ({} failed, {} flaky, {} inconclusive, {} not run){by_cause}{only} |\n",
             suite.status.as_str(),
             suite.passed,
             suite.total,

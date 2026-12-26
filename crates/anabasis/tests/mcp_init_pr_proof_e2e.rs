@@ -55,6 +55,7 @@ fn write_suite_json(path: &Path, status: SuiteStatus, replay_rel: Option<&str>) 
         budget_min: None,
         duration_ms: 85,
         total: 1,
+        out_of: None,
         passed,
         failed,
         flaky,

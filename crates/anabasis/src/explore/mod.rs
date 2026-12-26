@@ -268,6 +268,9 @@ fn open_model(
     workbench: &Workbench,
     opts: &ExploreOptions<'_>,
 ) -> Result<(ActionMap, ModelDriver, Vec<String>)> {
+    let mut places = (workbench.search_roots().into_iter()).map(|root| root.join(opts.spec));
+    let found = places.find(|p| !opts.spec.is_file() && p.is_file());
+    crate::flow::not_here(found.as_deref().unwrap_or(opts.spec))?;
     validate_explore_options(workbench, opts)?;
 
     let action_map = ActionMap::load(opts.map)?;

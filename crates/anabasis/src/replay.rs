@@ -433,6 +433,9 @@ pub fn try_write_replay_files(evidence_dir: &Path, index: &ReplayIndex) -> Optio
 /// Reads an existing `replay.json` from `evidence_dir` and regenerates
 /// `replay.html` and `replay.md` without executing any services.
 pub fn regenerate_replay(evidence_dir: &Path) -> Result<ReplayOutputs> {
+    if evidence_dir.is_file() {
+        crate::flow::not_here(evidence_dir)?;
+    }
     let index_path = evidence_dir.join(INDEX_FILE);
     let raw = std::fs::read_to_string(&index_path)
         .with_context(|| format!("failed to read {}", index_path.display()))?;

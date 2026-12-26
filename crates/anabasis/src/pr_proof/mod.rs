@@ -345,7 +345,11 @@ pub fn build_pr_proof(opts: &PrProofOptions) -> Result<PrProofBundle> {
             LayerStatus::Pass | LayerStatus::FindingsReported => {}
         }
         layer_statuses.push(status);
+        let tests_left_out = parsed
+            .out_of
+            .map(|all| all.saturating_sub(parsed.spec_ids.len()));
         mutant_suites.push(MutantSuiteSummary {
+            tests_left_out,
             spec_id: redact::text(&parsed.spec_id, &[]),
             title: redact::text(&parsed.title, &[]),
             sha: redact::text(&parsed.sha, &[]),

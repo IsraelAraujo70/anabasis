@@ -27,7 +27,6 @@ use crate::explore::{
 };
 use crate::redact;
 use crate::removed;
-use crate::spec::ReproductionSpec;
 
 /// MCP protocol version advertised during `initialize`.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -503,6 +502,8 @@ struct PairArgs {
     before: String,
     after: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     source: Option<String>,
 }
 
@@ -712,7 +713,7 @@ fn exec_pair(args: PairArgs) -> Result<(u8, Value)> {
     if workbench.repo.is_none() {
         bail!("'anabasis_pair' requires Level 2 configuration with 'repo' (or repo parameter)");
     }
-    let spec = ReproductionSpec::load_for(&args.spec, &workbench.config)?;
+    let spec = crate::suite::load_one(&args.spec, &workbench.config, args.name.as_deref())?;
     let spec_dir = spec_parent_dir(&args.spec);
     let output = crate::pair::run_pair(
         &workbench,
@@ -906,7 +907,7 @@ pub fn list_tools() -> Vec<Value> {
                 "additionalProperties": false,
                 "required": ["spec"],
                 "properties": {
-                    "spec": { "type": "string", "description": "A reproduction *.yaml, a folder of them, or a flow file (*.ts)." },
+                    "spec": { "type": "string", "description": "A reproduction *.yaml, a file of tests (*.ts), a folder of them, or a flow file (*.ts)." },
                     "config": { "type": "string" },
                     "workdir": { "type": "string" },
                     "repo": { "type": "string" },
@@ -914,11 +915,11 @@ pub fn list_tools() -> Vec<Value> {
                     "sha": { "type": "string", "description": "Git commit/ref to test (Level 2)." },
                     "out": { "type": "string", "description": "Output directory: evidence and replay of a file, suite.json and suite.md of a folder." },
                     "no_formal": { "type": "boolean", "description": "Skip TLA+ formal conformance checking." },
-                    "parallel": { "type": "integer", "minimum": 1, "description": "Folder only: specs to run at the same time (default: 1)." },
-                    "budget_min": { "type": "integer", "minimum": 1, "description": "Folder only: time budget in minutes." },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Folder only: run the specs with any of these tags." },
-                    "list": { "type": "boolean", "description": "Folder only: list the specs without running them." },
-                    "names": { "type": "array", "items": { "type": "string" }, "description": "Flow file only: run the scenarios with these names, as `check` has them; `*` matches any text." },
+                    "parallel": { "type": "integer", "minimum": 1, "description": "Folder or file of tests only: specs to run at the same time (default: 1)." },
+                    "budget_min": { "type": "integer", "minimum": 1, "description": "Folder or file of tests only: time budget in minutes." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Folder or file of tests only: run the specs with any of these tags." },
+                    "list": { "type": "boolean", "description": "Folder or file of tests only: list the specs without running them." },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Flow file or file of tests only: run the scenarios or tests with these names, as the report has them; `*` matches any text." },
                     "tries": { "type": "integer", "minimum": 1, "description": "Flow file only: clean runs of a scenario with a `together`, each in another order when Postgres can be ordered." },
                     "until_s": { "type": "integer", "minimum": 1, "description": "Flow file only: seconds that an `until` waits when it does not say `within` (default: 30)." }
                 }
@@ -932,7 +933,8 @@ pub fn list_tools() -> Vec<Value> {
                 "additionalProperties": false,
                 "required": ["spec", "before", "after"],
                 "properties": {
-                    "spec": { "type": "string", "description": "Path to the reproduction YAML spec file." },
+                    "spec": { "type": "string", "description": "Path to the reproduction YAML spec file, or to a file of tests (.ts)." },
+                    "name": { "type": "string", "description": "File of tests only: the id of the one test to use, as `run` shows it; `*` matches any text. Not needed when the file has one test." },
                     "before": { "type": "string", "description": "Git commit containing the bug." },
                     "after": { "type": "string", "description": "Git commit containing the fix." },
                     "source": { "type": "string", "description": "Optional rule/finding source override." },
