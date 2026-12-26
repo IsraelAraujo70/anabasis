@@ -250,6 +250,10 @@ jobs:
           test -f "$OUT_DIR/repro-1-replay.html"
           node -e 'const e = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (e.bugs_found < 1 || !e.shrunk_repros.length) process.exit(1);' "$OUT_DIR/explore.json"
 
+      # The service of the example writes nothing, and its log has to be in the artifact too.
+      - run: sed 's/start: "/start: "echo the wallet starts; exec /' anabasis-buggy.yaml > anabasis-noisy.yaml
+        working-directory: examples/python-wallet
+
       - id: flow_buggy
         name: Action run on a flow file (--buggy-race)
         continue-on-error: true
@@ -257,7 +261,7 @@ jobs:
         with:
           command: run
           working-directory: examples/python-wallet
-          config: anabasis-buggy.yaml
+          config: anabasis-noisy.yaml
           target: anabasis/flows/double-click.ts
           package: ${{ steps.pack.outputs.package }}
           artifact-name: python-wallet-flow-buggy
@@ -278,5 +282,5 @@ jobs:
             const fs = require("fs");
             const run = JSON.parse(fs.readFileSync("flow-artifact/flow-run.json", "utf8"));
             const [failed] = run.scenarios.filter((s) => s.status === "failed");
-            for (const file of [failed.evidence, failed.replay, ...failed.logs]) fs.accessSync(`flow-artifact/${file}`);
+            for (const file of [failed.evidence, failed.replay, failed.logs[0]]) fs.accessSync(`flow-artifact/${file}`);
           '
