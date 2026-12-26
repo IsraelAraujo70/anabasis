@@ -6,6 +6,13 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Fixed**
+
+- **A flow file with `http_rate_limit` no longer gets a `429` that anabasis provoked.** With calls held at a provider, `run` could send the next one before the service had room for it. A right service failed, or the `429` passed for a refusal that the design expects.
+- **A call to a provider is no longer taken for one of the next step.** When it came while `run` waited for the rate limit, the new call was told as held at the provider, and a right service failed.
+
 ## 6.0.0 - 2026-12-26
 
 Plain tests of an API can now be written in **TypeScript**, without a model: `test`, which is
