@@ -30,7 +30,7 @@ pub const DEFAULT_PORT_FREE_WAIT: Duration = Duration::from_secs(10);
 /// were killed and reaped, so the next run never races a socket that is still closing.
 const PORT_RELEASE_ON_DROP: Duration = Duration::from_secs(5);
 
-/// Waits until nothing accepts connections on `127.0.0.1:port`, polling every 50 ms.
+/// Waits until nothing has `127.0.0.1:port`, polling every 50 ms.
 /// Returns `false` when the port is still busy after `timeout`.
 pub fn wait_port_free(port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
@@ -59,7 +59,7 @@ pub(crate) fn wait_port_open(
         {
             bail!("{what} exited with {status} before listening on 127.0.0.1:{port}");
         }
-        if is_port_busy(port) {
+        if port_answers(port) {
             return Ok(());
         }
         if start.elapsed() >= timeout {
@@ -460,10 +460,24 @@ fn is_node_runtime(runtime: &str) -> bool {
     matches!(base.as_str(), "node" | "node.exe")
 }
 
-/// Returns `true` if `127.0.0.1:<port>` is already accepting TCP connections.
-pub fn is_port_busy(port: u16) -> bool {
+fn connect(port: u16) -> std::io::Result<TcpStream> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+}
+
+/// Whether something on `127.0.0.1:<port>` takes connections. When in doubt, it does not.
+fn port_answers(port: u16) -> bool {
+    connect(port).is_ok()
+}
+
+/// Whether nobody else can listen on `127.0.0.1:<port>`. When in doubt, it is busy: a server that
+/// hangs has the port, and connections to it time out once its queue is full.
+pub fn is_port_busy(port: u16) -> bool {
+    match connect(port) {
+        Ok(_) => true,
+        // Windows takes longer than this to refuse, and refuses when the queue is full.
+        Err(e) => cfg!(unix) && e.kind() != std::io::ErrorKind::ConnectionRefused,
+    }
 }
 
 /// Verifies that every recorded provider is still listening on loopback.
@@ -481,7 +495,7 @@ pub fn verify_providers_alive(records: &[ProviderRecord]) -> Result<BTreeMap<Str
             ensure_loopback_addrs(&rec.name, &addrs)?;
             out.insert(rec.name.clone(), addrs);
         } else {
-            if !is_port_busy(rec.port) {
+            if !port_answers(rec.port) {
                 bail!(
                     "fake provider '{}' is no longer accepting connections on 127.0.0.1:{}",
                     rec.name,
@@ -514,7 +528,7 @@ fn wait_for_ready(child: &mut Child, pid: u32, port: u16, out_path: &Path) -> Re
                 ensure_loopback_addrs("provider", &addrs)?;
                 return Ok(addrs);
             }
-        } else if is_port_busy(port) {
+        } else if port_answers(port) {
             return Ok(vec![format!("127.0.0.1:{port}")]);
         }
 
@@ -738,6 +752,8 @@ fn read_pid_cmdline(pid: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     #[test]
@@ -864,22 +880,38 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         assert!(!is_port_busy(port), "provider port stayed open after drop");
     }
 
-    /// Holds `port` on loopback for `hold`, then releases it. The thread is ready when this returns.
-    fn hold_port(port: u16, hold: Duration) -> std::thread::JoinHandle<()> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-            tx.send(()).unwrap();
-            // Accept in the background so connect probes succeed while the port is held.
-            listener.set_nonblocking(true).unwrap();
-            let start = Instant::now();
-            while start.elapsed() < hold {
-                let _ = listener.accept();
-                std::thread::sleep(Duration::from_millis(10));
+    struct KillOnDrop(Option<Child>);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
             }
-        });
-        rx.recv().unwrap();
-        handle
+        }
+    }
+
+    /// Holds `port` for `hold` in a process of its own, from when this returns. The processes that
+    /// other tests start would get a socket of this one, and keep it until they run their program.
+    fn hold_port(port: u16, hold: Duration) -> KillOnDrop {
+        let script = format!(
+            "require('node:net').createServer().listen({port}, '127.0.0.1', () => {{\
+               console.log('held'); setTimeout(() => process.exit(), {}); }})",
+            hold.as_millis()
+        );
+        let mut holder = Command::new("node")
+            .args(["-e", &script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0; 4];
+        holder
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut said)
+            .unwrap();
+        KillOnDrop(Some(holder))
     }
 
     fn listening_provider(root: &Path) -> (FakeProvider, ProvidersConfig) {
@@ -909,16 +941,15 @@ srv.listen(Number(e.PORT), '127.0.0.1');
     #[test]
     fn wait_port_free_returns_once_the_port_is_released() {
         let port = crate::test_ports::free_port();
-        let holder = hold_port(port, Duration::from_millis(300));
+        let _holder = hold_port(port, Duration::from_millis(300));
         assert!(is_port_busy(port));
         assert!(wait_port_free(port, Duration::from_secs(5)));
-        holder.join().unwrap();
     }
 
     #[test]
     fn wait_port_free_gives_up_when_the_port_never_releases() {
         let port = crate::test_ports::free_port();
-        let _holder = hold_port(port, Duration::from_secs(2));
+        let _holder = hold_port(port, Duration::from_secs(60));
         let started = Instant::now();
         assert!(!wait_port_free(port, Duration::from_millis(300)));
         assert!(
@@ -927,12 +958,29 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         );
     }
 
+    /// A server that hangs: its socket listens, and nobody takes the connections.
+    #[cfg(unix)]
+    #[test]
+    fn a_port_whose_server_does_not_answer_is_busy_and_not_ready() {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        // Each one stays in the queue after this side closes it.
+        let full = (0..10_000).find_map(|_| connect(port).err());
+        assert_eq!(full.unwrap().kind(), std::io::ErrorKind::TimedOut);
+
+        assert!(is_port_busy(port));
+        assert!(!wait_port_free(port, Duration::from_millis(300)));
+        let ready = wait_port_open("service", port, Duration::from_millis(300), None);
+        let why = ready.unwrap_err().to_string();
+        assert!(why.contains("did not listen"), "{why}");
+    }
+
     #[test]
     fn provider_start_reuses_a_port_that_frees_up_while_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let (provider, cfg) = listening_provider(dir.path());
         let port = crate::test_ports::free_port();
-        let holder = hold_port(port, Duration::from_millis(500));
+        let _holder = hold_port(port, Duration::from_millis(500));
         let running = start_providers_waiting(
             &[provider],
             &cfg,
@@ -945,7 +993,6 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         )
         .expect("the port frees up inside the wait budget");
         assert_eq!(running.records[0].port, port);
-        holder.join().unwrap();
     }
 
     #[test]
@@ -953,7 +1000,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         let dir = tempfile::tempdir().unwrap();
         let (provider, cfg) = listening_provider(dir.path());
         let port = crate::test_ports::free_port();
-        let _holder = hold_port(port, Duration::from_secs(2));
+        let _holder = hold_port(port, Duration::from_secs(60));
         let err = start_providers_waiting(
             &[provider],
             &cfg,
@@ -1037,16 +1084,6 @@ srv.listen(Number(e.PORT), '127.0.0.1');
     #[test]
     fn cleanup_leftovers_terminates_stale_provider_process() {
         use std::os::unix::process::ExitStatusExt;
-
-        struct KillOnDrop(Option<Child>);
-        impl Drop for KillOnDrop {
-            fn drop(&mut self) {
-                if let Some(mut child) = self.0.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
 
         let spawn_stale = |script: &str| -> KillOnDrop {
             let child = Command::new("bash").args(["-c", script]).spawn().unwrap();
