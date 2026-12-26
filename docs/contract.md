@@ -263,7 +263,7 @@ configuration or the spec shows it.
 | `table(...)` and `sql(...)` of a flow file | Work. There is one statement for each row, all in one snapshot. `1` and `0` are read as true and false |
 | `together` of a flow file | The requests go at the same moment, in whatever order they arrive (`order.by` is `chance`) |
 | `interleave`, `explore --interleave` | Refused: only Postgres is ordered |
-| `lifecycle.reuse_environment`, `pair`, `mutant`, `explore`, suites, `compare` | Work |
+| `lifecycle.reuse_environment`, `pair`, `mutant`, `explore`, suites | Work |
 | `requires.env` | `MYSQL_*` is protected, as `POSTGRES*` and `PG*` are. `env_guard.allow` lets one through |
 | `cause` | A statement that the server rejects is `spec`. A lock that does not come (50 s), a deadlock or a full server is `environment` |
 

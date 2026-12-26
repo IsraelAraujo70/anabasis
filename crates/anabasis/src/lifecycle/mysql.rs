@@ -198,6 +198,8 @@ struct Table {
     name: String,
     /// Without its next AUTO_INCREMENT.
     made: Definition,
+    /// With it.
+    whole: Definition,
     next: u64,
     /// Those that take a value, in quotes.
     columns: String,
@@ -272,6 +274,11 @@ impl Shape {
                     "the table '{name}' is FEDERATED: its rows are in another server, so a copy would not be isolated"
                 );
             }
+            let whole = Definition {
+                what: format!("the table '{name}'"),
+                sql: sql.clone(),
+                session: None,
+            };
             let (sql, next) = without_next(sql);
             shape.tables.push(Table {
                 made: Definition {
@@ -279,6 +286,7 @@ impl Shape {
                     sql,
                     session: None,
                 },
+                whole,
                 next,
                 columns: columns.remove(&name).unwrap_or_default().join(", "),
                 has_own_rows: !engine.eq_ignore_ascii_case("MRG_MYISAM"),
@@ -377,14 +385,11 @@ fn create_copy(conn: &mut Conn, from: &Shape, to: &str) -> Result<()> {
     ))?;
     conn.query_drop(format!("USE `{to}`"))?;
     for table in &from.tables {
-        table.made.create(conn, to)?;
+        table.whole.create(conn, to)?;
     }
     conn.query_drop("START TRANSACTION")?;
     from.copy_rows(conn, &from.database, to)?;
     conn.query_drop("COMMIT")?;
-    for table in &from.tables {
-        set_next(conn, to, table, 1)?;
-    }
     for routine in &from.routines {
         routine.create(conn, to)?;
     }
@@ -430,23 +435,16 @@ fn refill(conn: &mut Conn, now: &Shape, clean: Option<&Shape>) -> Result<()> {
         clean.copy_rows(conn, &clean.database, to)?;
     }
     conn.query_drop("COMMIT")?;
-    for (clean, now) in clean.iter().flat_map(|c| c.tables.iter().zip(&now.tables)) {
-        set_next(conn, to, clean, now.next)?;
-    }
-    for (_, trigger) in &now.triggers {
-        trigger.create(conn, to)?;
-    }
-    Ok(())
-}
-
-/// Makes the next id of a table that of `clean`, when it is at `now`.
-fn set_next(conn: &mut Conn, to: &str, clean: &Table, now: u64) -> Result<()> {
-    if clean.next != now {
+    let tables = clean.iter().flat_map(|c| c.tables.iter().zip(&now.tables));
+    for (clean, _) in tables.filter(|(clean, now)| clean.next != now.next) {
         conn.query_drop(format!(
             "ALTER TABLE `{to}`.{} AUTO_INCREMENT = {}",
             quoted(&clean.name),
             clean.next
         ))?;
+    }
+    for (_, trigger) in &now.triggers {
+        trigger.create(conn, to)?;
     }
     Ok(())
 }
@@ -469,7 +467,8 @@ fn program(conn: &mut Conn, kind: &str, database: &str, name: &str) -> Result<De
     match (text(&row, 1), text(&row, 2), text(&row, 4)) {
         (Some(mode), Some(sql), Some(collation)) => Ok(Definition {
             what,
-            sql,
+            // One that was created in a script keeps the `;` after it, and its copy does not.
+            sql: sql.trim_end_matches([';', ' ', '\n']).to_string(),
             session: Some((mode, collation)),
         }),
         _ => bail!("the user of database.admin_url may not see the definition of {what}"),

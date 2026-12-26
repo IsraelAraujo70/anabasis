@@ -4,8 +4,7 @@
 //! A `mysql://` address is what tells the two databases apart after the configuration was read.
 
 use std::fmt::Write as _;
-use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use mysql::consts::{CapabilityFlags, ColumnType};
@@ -155,6 +154,7 @@ pub(crate) fn write(
 ) -> Result<u64> {
     let mut conn = connect(url, within)?;
     conn.query_drop("START TRANSACTION")?;
+    let started = Instant::now();
     let done = (|| {
         let mut result = conn.exec_iter(statement, params(given))?;
         let rows = result.affected_rows();
@@ -170,7 +170,11 @@ pub(crate) fn write(
             conn.query_drop("COMMIT")?;
             Ok(rows)
         }
-        Err(mysql::Error::IoError(e)) if timed_out(&e) => {
+        // The error is of the socket, and the client says it in more than one way.
+        Err(e)
+            if !matches!(e, mysql::Error::MySqlError(_))
+                && within.is_some_and(|w| started.elapsed() >= w) =>
+        {
             // The server goes on with a statement whose client went away.
             let id = conn.connection_id();
             connect(url, None)?
@@ -183,13 +187,6 @@ pub(crate) fn write(
         }
         Err(e) => Err(undo(&mut conn, e)),
     }
-}
-
-fn timed_out(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
 }
 
 /// Takes back what was done before `error`, and says so when some of it cannot be.
