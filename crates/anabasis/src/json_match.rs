@@ -13,7 +13,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::redact::{MAX_SHOWN, REDACTED, marked, redact_value};
-use crate::spec::{Condition, Occurrences, Operator, SaveSpec};
+use crate::spec::{Condition, Operator, SaveSpec};
 
 pub use crate::redact::is_secret_field;
 
@@ -297,21 +297,7 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> Result<Strin
 
 /// Recursively applies [`interpolate`] to every string inside a JSON value.
 pub fn interpolate_json(value: &Value, vars: &BTreeMap<String, String>) -> Result<Value> {
-    Ok(match value {
-        Value::String(s) => Value::String(interpolate(s, vars)?),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| interpolate_json(v, vars))
-                .collect::<Result<_>>()?,
-        ),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| Ok((k.clone(), interpolate_json(v, vars)?)))
-                .collect::<Result<_>>()?,
-        ),
-        other => other.clone(),
-    })
+    map_strings(value, &mut |s| interpolate(s, vars))
 }
 
 /// Interpolates `{{var}}` in `equals`, `one_of`, `contains`, `not_contains`,
@@ -321,56 +307,49 @@ pub fn interpolate_conditions(
     conditions: &[Condition],
     vars: &BTreeMap<String, String>,
 ) -> Result<Vec<Condition>> {
-    conditions
-        .iter()
-        .map(|c| {
-            let replaced = Condition {
-                path: c.path.clone(),
-                equals: c
-                    .equals
-                    .as_ref()
-                    .map(|v| interpolate_json(v, vars))
-                    .transpose()?,
-                one_of: c
-                    .one_of
-                    .as_ref()
-                    .map(|list| {
-                        list.iter()
-                            .map(|v| interpolate_json(v, vars))
-                            .collect::<Result<_>>()
-                    })
-                    .transpose()?,
-                contains: c
-                    .contains
-                    .as_deref()
-                    .map(|t| interpolate(t, vars))
-                    .transpose()?,
-                not_contains: c
-                    .not_contains
-                    .as_deref()
-                    .map(|t| interpolate(t, vars))
-                    .transpose()?,
-                exists: c.exists,
-                length: c.length,
-                occurrences: c
-                    .occurrences
-                    .as_ref()
-                    .map(|o| {
-                        Ok::<_, anyhow::Error>(Occurrences {
-                            needle: interpolate(&o.needle, vars)?,
-                            count: o.count,
-                        })
-                    })
-                    .transpose()?,
-                gt: c.gt.clone(),
-                gte: c.gte.clone(),
-                lt: c.lt.clone(),
-                lte: c.lte.clone(),
-            };
-            replaced.operator()?;
-            Ok(replaced)
-        })
-        .collect()
+    map_condition_strings(conditions, &mut |s| interpolate(s, vars))
+}
+
+/// `value` with each string, except the keys, replaced by what `f` gives for it.
+pub(crate) fn map_strings(
+    value: &Value,
+    f: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<Value> {
+    Ok(match value {
+        Value::String(s) => Value::String(f(s)?),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| map_strings(v, f))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| Ok((k.clone(), map_strings(v, f)?)))
+                .collect::<Result<_>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+/// [`map_strings`] for what the conditions compare with. The operator of each is looked at again.
+pub(crate) fn map_condition_strings(
+    conditions: &[Condition],
+    f: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<Vec<Condition>> {
+    let mut mapped = conditions.to_vec();
+    for c in &mut mapped {
+        for value in c.equals.iter_mut().chain(c.one_of.iter_mut().flatten()) {
+            *value = map_strings(value, f)?;
+        }
+        let needle = c.occurrences.as_mut().map(|o| &mut o.needle);
+        let texts = [c.contains.as_mut(), c.not_contains.as_mut(), needle];
+        for text in texts.into_iter().flatten() {
+            *text = f(text)?;
+        }
+        c.operator()?;
+    }
+    Ok(mapped)
 }
 
 /// Extracts variables specified in `saves` from `value`, inserting them into
@@ -422,7 +401,7 @@ pub fn extract_saves(
 mod tests {
     use super::*;
     use crate::redact::{mask_text, text as redact_exit};
-    use crate::spec::ExtractSave;
+    use crate::spec::{ExtractSave, Occurrences};
     use serde_json::json;
 
     fn eval(value: &Value, conditions: &[Condition]) -> Result<Option<String>> {

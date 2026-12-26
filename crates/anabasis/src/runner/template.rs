@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::config::PersonaAuth;
-use crate::json_match::lookup;
+use crate::json_match::{lookup, map_condition_strings, map_strings};
 use crate::redact::{self, is_secret_field, marked};
 use crate::spec::Condition;
 
@@ -88,21 +88,7 @@ pub(super) fn interpolate_runtime_json(
     vars: &BTreeMap<String, String>,
     templates: &BTreeMap<String, String>,
 ) -> Result<Value> {
-    Ok(match value {
-        Value::String(s) => Value::String(interpolate_runtime(s, vars, templates)?),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| interpolate_runtime_json(v, vars, templates))
-                .collect::<Result<_>>()?,
-        ),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| Ok((k.clone(), interpolate_runtime_json(v, vars, templates)?)))
-                .collect::<Result<_>>()?,
-        ),
-        other => other.clone(),
-    })
+    map_strings(value, &mut |s| interpolate_runtime(s, vars, templates))
 }
 
 pub(super) fn interpolate_conditions_runtime(
@@ -110,56 +96,7 @@ pub(super) fn interpolate_conditions_runtime(
     vars: &BTreeMap<String, String>,
     templates: &BTreeMap<String, String>,
 ) -> Result<Vec<Condition>> {
-    conditions
-        .iter()
-        .map(|c| {
-            let replaced = Condition {
-                path: c.path.clone(),
-                equals: c
-                    .equals
-                    .as_ref()
-                    .map(|v| interpolate_runtime_json(v, vars, templates))
-                    .transpose()?,
-                one_of: c
-                    .one_of
-                    .as_ref()
-                    .map(|list| {
-                        list.iter()
-                            .map(|v| interpolate_runtime_json(v, vars, templates))
-                            .collect::<Result<_>>()
-                    })
-                    .transpose()?,
-                contains: c
-                    .contains
-                    .as_deref()
-                    .map(|t| interpolate_runtime(t, vars, templates))
-                    .transpose()?,
-                not_contains: c
-                    .not_contains
-                    .as_deref()
-                    .map(|t| interpolate_runtime(t, vars, templates))
-                    .transpose()?,
-                exists: c.exists,
-                length: c.length,
-                occurrences: c
-                    .occurrences
-                    .as_ref()
-                    .map(|o| {
-                        Ok::<_, anyhow::Error>(crate::spec::Occurrences {
-                            needle: interpolate_runtime(&o.needle, vars, templates)?,
-                            count: o.count,
-                        })
-                    })
-                    .transpose()?,
-                gt: c.gt.clone(),
-                gte: c.gte.clone(),
-                lt: c.lt.clone(),
-                lte: c.lte.clone(),
-            };
-            replaced.operator()?;
-            Ok(replaced)
-        })
-        .collect()
+    map_condition_strings(conditions, &mut |s| interpolate_runtime(s, vars, templates))
 }
 
 pub(super) fn resolve_persona_headers(
@@ -276,7 +213,11 @@ pub(super) fn resolve_persona_headers(
                 interpolate_fixtures_str(path, fixtures.as_ref(), &mut fixture_secrets)?;
             let resolved_body = body
                 .as_ref()
-                .map(|b| interpolate_fixtures_json(b, fixtures.as_ref(), &mut fixture_secrets))
+                .map(|b| {
+                    map_strings(b, &mut |s| {
+                        interpolate_fixtures_str(s, fixtures.as_ref(), &mut fixture_secrets)
+                    })
+                })
                 .transpose()?;
             let mut resolved_headers = Vec::with_capacity(login_headers.len());
             for (hk, hv) in login_headers {
@@ -402,33 +343,4 @@ fn interpolate_fixtures_str(
         bail!("credentials_file missing value at 'fixtures.{path}'");
     }
     Ok(replaced.into_owned())
-}
-
-fn interpolate_fixtures_json(
-    value: &Value,
-    fixtures: Option<&Value>,
-    collected_secrets: &mut Vec<String>,
-) -> Result<Value> {
-    Ok(match value {
-        Value::String(s) => {
-            Value::String(interpolate_fixtures_str(s, fixtures, collected_secrets)?)
-        }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| interpolate_fixtures_json(v, fixtures, collected_secrets))
-                .collect::<Result<_>>()?,
-        ),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    Ok((
-                        k.clone(),
-                        interpolate_fixtures_json(v, fixtures, collected_secrets)?,
-                    ))
-                })
-                .collect::<Result<_>>()?,
-        ),
-        other => other.clone(),
-    })
 }
