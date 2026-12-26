@@ -4,16 +4,15 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, CauseCounts, PhaseTimings};
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::{FormalReport, FormalStatus, WitnessStatus};
+use crate::markdown::{md_code_inner, md_inline_code, md_link, md_prose};
 use crate::redact;
 use crate::runner::{FORGED_IP_NOTICE, FormalSummary};
 
@@ -25,12 +24,6 @@ use super::scheduler::SuiteStatus;
 pub const MAX_SUITE_MARKDOWN_CHARS: usize = 60_000;
 
 const CAUSE_LEGEND: &str = "product = assertion or conformance failed; environment = services, ports, health, providers, or containers; spec = fixture, SQL, or projection invalid; limit = formal bounds or time budget";
-
-/// Zero-width space inserted to neutralize GitHub auto-links (`@user`, `#123`, `://`, `www.`).
-const ZERO_WIDTH_SPACE: char = '\u{200B}';
-
-static WWW_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(www)\.").expect("static regex"));
 
 /// Result of one reproduction spec inside [`SuiteOutput`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -369,7 +362,7 @@ impl SuiteOutput {
                 None => "—".to_string(),
             };
             let replay_cell = match &item.replay {
-                Some(rel) => format_replay_link(rel),
+                Some(rel) => md_link(rel),
                 None => "—".to_string(),
             };
             let forged_marker = if item.forged_ip { " (forged IP)" } else { "" };
@@ -441,7 +434,7 @@ impl SuiteOutput {
                     md.push_str(&format!(" Evidence: {}", md_path_code(ev)));
                 }
                 if let Some(rel) = &item.replay {
-                    md.push_str(&format!(" Replay: {}", format_replay_link(rel)));
+                    md.push_str(&format!(" Replay: {}", md_link(rel)));
                 }
                 md.push('\n');
             }
@@ -710,48 +703,6 @@ fn format_witness_path(steps: &[crate::formal::WitnessStep]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" -> ")
-}
-
-fn format_replay_link(rel: &str) -> String {
-    let clean = redact::text(rel, &[]).replace(['\r', '\n', ')', '(', ']', '[', '`', '|'], "");
-    format!("[`{clean}`]({clean})")
-}
-
-pub(super) fn md_prose(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bounded = redact::text(&redact::marked(&single_line, max), &[]);
-    let no_scheme = bounded.replace("://", ":\u{200B}//");
-    let no_www = WWW_RE.replace_all(&no_scheme, "$1\u{200B}.");
-
-    let mut out = String::with_capacity(no_www.len());
-    for c in no_www.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '@' | '#' => {
-                out.push(c);
-                out.push(ZERO_WIDTH_SPACE);
-            }
-            '|' => out.push('│'),
-            '\\' | '`' | '*' | '_' | '[' | ']' | '~' => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn md_code_inner(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bounded = redact::text(&redact::marked(&single_line, max), &[]);
-    bounded.replace('`', "'").replace('|', "│")
-}
-
-fn md_inline_code(text: &str, max: usize) -> String {
-    format!("`{}`", md_code_inner(text, max))
 }
 
 fn md_path_code(path: &Path) -> String {

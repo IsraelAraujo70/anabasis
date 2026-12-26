@@ -1,21 +1,12 @@
 //! GitHub-safe Markdown rendering (`pr-proof.md`, <= 60_000 chars) and sanitization
 //! helpers for `anabasis pr-proof`.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-
+use crate::markdown::{ZERO_WIDTH_SPACE, unlinked_line};
 use crate::mutant::MutantVerdict;
 use crate::pair::PairVerdict;
 use crate::redact;
 
 use super::schema::{FormalModelDelta, LayerStatus, MAX_PR_PROOF_MARKDOWN_CHARS, PrProofBundle};
-
-/// Zero-width space inserted to neutralize GitHub auto-links (`@user`, `#123`, `://`, `www.`).
-const ZERO_WIDTH_SPACE: char = '\u{200B}';
-
-static WWW_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(www)\.").expect("static regex"));
 
 pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
     let commit_short = bundle
@@ -474,13 +465,10 @@ fn format_safe_md_link(rel: &str) -> String {
 }
 
 pub(super) fn md_prose(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bounded = redact::text(&redact::marked(&single_line, max), &[]);
-    let no_scheme = bounded.replace("://", ":\u{200B}//");
-    let no_www = WWW_RE.replace_all(&no_scheme, "$1\u{200B}.");
+    let line = unlinked_line(text, max);
 
-    let mut out = String::with_capacity(no_www.len());
-    for c in no_www.chars() {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -502,12 +490,9 @@ pub(super) fn md_prose(text: &str, max: usize) -> String {
 }
 
 pub(super) fn md_code_inner(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bounded = redact::text(&redact::marked(&single_line, max), &[]);
-    let no_scheme = bounded.replace("://", ":\u{200B}//");
-    let no_www = WWW_RE.replace_all(&no_scheme, "$1\u{200B}.");
-    let mut out = String::with_capacity(no_www.len());
-    for c in no_www.chars() {
+    let line = unlinked_line(text, max);
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
         match c {
             '`' => out.push('\''),
             '|' => out.push('│'),

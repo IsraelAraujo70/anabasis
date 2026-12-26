@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ProjectConfig;
 use crate::lifecycle::Workbench;
+use crate::markdown::md_prose;
 use crate::redact;
 use crate::spec::ReproductionSpec;
 
 use super::SuiteOptions;
-use super::report::md_prose;
 
 /// One discovered and pre-validated reproduction spec ready to run in a suite.
 #[derive(Debug, Clone)]

@@ -853,9 +853,7 @@ function renderStage() {
 // -----------------------------------------------------------------------------
 
 function formatCompactVal(v) {
-  if (v === null || v === undefined) return "null";
-  if (typeof v === "string") return JSON.stringify(v);
-  return JSON.stringify(v);
+  return JSON.stringify(v ?? null);
 }
 
 function renderFormalStateTable(stateObj, changedVars) {

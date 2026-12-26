@@ -22,14 +22,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::formal::{FormalBehaviorStep, FormalDiagnostics, FormalReport, FormalStatus};
+use crate::markdown::{md_inline_code, md_prose};
 use crate::redact;
 use crate::runner::FORGED_IP_NOTICE;
 use crate::spec::{ReproductionSpec, Role, Step};
@@ -63,12 +62,6 @@ const COLLAPSE_SETUP_RUN: usize = 4;
 const HTML_TEMPLATE: &str = include_str!("replay.html");
 const TITLE_PLACEHOLDER: &str = "__TITLE__";
 const DATA_PLACEHOLDER: &str = "__DATA__";
-
-/// Zero-width space inserted to neutralize GitHub auto-links (`@user`, `#123`, `://`, `www.`).
-const ZERO_WIDTH_SPACE: char = '\u{200B}';
-
-static WWW_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(www)\.").expect("static regex"));
 
 /// All step `type` values emitted by `runner.rs` in `steps.jsonl`.
 /// Any line carrying an unrecognized `type` is rejected by the replay reader.
@@ -578,10 +571,6 @@ fn resolve_safe_evidence_file(
     Ok(real)
 }
 
-fn is_known_step_type(kind: &str) -> bool {
-    KNOWN_STEP_TYPES.contains(&kind)
-}
-
 fn read_steps_jsonl(evidence_dir: &Path, relative: &str) -> Result<Vec<Value>> {
     let real = resolve_safe_evidence_file(evidence_dir, relative, "steps", MAX_STEPS_FILE_BYTES)?;
     let raw = std::fs::read_to_string(&real)
@@ -605,7 +594,7 @@ fn read_steps_jsonl(evidence_dir: &Path, relative: &str) -> Result<Vec<Value>> {
         let verdict_ok = matches!(field_str("verdict"), Some("match" | "mismatch" | "error"));
 
         match kind_str {
-            Some(k) if !is_known_step_type(k) => {
+            Some(k) if !KNOWN_STEP_TYPES.contains(&k) => {
                 bail!("{}: unknown step type '{k}'", loc());
             }
             None => {
@@ -853,22 +842,11 @@ fn render_html(index: &ReplayIndex, loaded: &[LoadedExecution]) -> Result<String
             .as_object_mut()
             .context("replay execution must serialize as an object")?;
         obj.insert("steps".to_string(), Value::Array(item.steps.clone()));
-        match &item.formal {
-            Some(rep) => {
-                obj.insert("formal".to_string(), serde_json::to_value(rep)?);
-            }
-            None => {
-                obj.insert("formal".to_string(), Value::Null);
-            }
-        }
-        match &item.formal_track {
-            Some(track) => {
-                obj.insert("formal_track".to_string(), serde_json::to_value(track)?);
-            }
-            None => {
-                obj.insert("formal_track".to_string(), Value::Null);
-            }
-        }
+        obj.insert("formal".to_string(), serde_json::to_value(&item.formal)?);
+        obj.insert(
+            "formal_track".to_string(),
+            serde_json::to_value(&item.formal_track)?,
+        );
     }
 
     let escaped_json = escape_embedded_json(&serde_json::to_string(&payload)?);
@@ -911,48 +889,6 @@ fn escape_html_text(text: &str) -> String {
 // -----------------------------------------------------------------------------
 // Markdown generator (`replay.md`, strictly <= 60,000 chars)
 // -----------------------------------------------------------------------------
-
-/// Sanitizes free text for GitHub-Flavored Markdown:
-/// - Collapses whitespace to a single line and bounds length via `redact::marked`
-///   + `redact::text` (single-exit redaction + truncation).
-/// - Neutralizes `@mentions`, `#123` references, `://` URLs, and `www.` links.
-/// - Escapes HTML tags (`<`, `>`, `&`) and Markdown formatting characters.
-/// - Replaces `|` with `│` (U+2502) so table cells can never break.
-fn md_prose(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bounded = redact::text(&redact::marked(&single_line, max), &[]);
-    let no_scheme = bounded.replace("://", ":\u{200B}//");
-    let no_www = WWW_RE.replace_all(&no_scheme, "$1\u{200B}.");
-
-    let mut out = String::with_capacity(no_www.len());
-    for c in no_www.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '@' | '#' => {
-                out.push(c);
-                out.push(ZERO_WIDTH_SPACE);
-            }
-            '|' => out.push('│'),
-            '\\' | '`' | '*' | '_' | '[' | ']' | '~' => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Sanitizes inline code text (routes, IDs, SHAs, spec paths):
-/// replaces backticks with `'` and pipes `|` with `│`, so the span stays
-/// inside a single backtick pair and cannot split a Markdown table row.
-fn md_inline_code(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bounded = redact::text(&redact::marked(&single_line, max), &[]);
-    format!("`{}`", bounded.replace('`', "'").replace('|', "│"))
-}
 
 /// Renders a JSON value inside a fenced code block whose fence is guaranteed to
 /// have one more backtick than the longest backtick run inside the payload.

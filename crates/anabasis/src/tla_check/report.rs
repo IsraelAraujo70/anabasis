@@ -16,6 +16,7 @@ use super::runner::{Actual, RunResult, TraceStep};
 use super::{CheckOptions, Model};
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_OK};
 use crate::flow::{Growth, Story};
+use crate::markdown::md_cell;
 use crate::redact;
 
 /// Hard character ceiling for `check.md` (below GitHub's 65,536-char comment limit).
@@ -349,18 +350,13 @@ fn flow_view(
         (Actual::Error(e) | Actual::Invalid(e), _) => format!("the checker failed: {e}"),
     };
     let design = about.mutant.is_none() && about.scenario.is_none();
-    let warnings = match about.mutant {
-        _ if !design => Vec::new(),
-        None => file.warnings(&extra.idle_guards),
-        Some(_) => Vec::new(),
+    let (warnings, untested) = match design {
+        true => (file.warnings(&extra.idle_guards), file.untested_rules()),
+        false => Default::default(),
     };
     let view = FlowView {
         warnings: warnings.into_iter().map(sentence).collect(),
-        untested: match about.mutant {
-            _ if !design => Vec::new(),
-            None => file.untested_rules().into_iter().map(sentence).collect(),
-            Some(_) => Vec::new(),
-        },
+        untested: untested.into_iter().map(sentence).collect(),
         file: about.file,
         finding: about.finding,
         mutant: about.mutant.map(sentence),
@@ -498,11 +494,6 @@ fn format_duration_ms(ms: u64) -> String {
     } else {
         format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000)
     }
-}
-
-fn md_cell(text: &str) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    redact::text(&single_line, &[]).replace('|', "\\|")
 }
 
 /// What was expected, as a cell of a table.
