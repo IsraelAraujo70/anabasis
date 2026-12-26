@@ -2293,8 +2293,9 @@ as it was; editing a flow, a `never`, a mutant or the data makes another model, 
 - `--no-reuse` searches everything again. With `CI` in the environment nothing is reused or kept, nor
   with a variable of the checker (`EVERYSTATE_...`).
 - The files are in `~/.cache/anabasis/searches` (`$XDG_CACHE_HOME/anabasis/searches`, or
-  `$ANABASIS_CACHE_DIR/searches`). Delete that folder whenever you want. Past 64 MB what was not
-  used for longest goes. They have values of your model, as `check.json` has. One that is damaged, or
+  `$ANABASIS_CACHE_DIR/searches`; on Windows, `%LOCALAPPDATA%\anabasis\searches`). Delete that folder whenever you want. Past 64 MB what was not
+  used for longest goes. They have the values of your model as they
+  are, also those that `check.json` hides, in a folder that only you can read. One that is damaged, or
   of another version, is a new search.
 
 **Generated model.** `anabasis/flows/pay.ts` leaves its TLA+, configurations and

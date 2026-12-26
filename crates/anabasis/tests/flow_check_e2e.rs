@@ -1153,15 +1153,15 @@ never('bad', () => s.bad)
 const SLOW: &str = "import { flow, mutant, never, one, POST, scenario } from 'anabasis'
 const w = one('W', { a: 0, b: 0 })
 const tooMuch = mutant('adds too much', 'a is large')
-const addA = flow('add a', { times: 1400 }, async () => {
+const addA = flow('add a', { times: 1800 }, async () => {
   await POST('/a')
   w.a += tooMuch ? 5000 : 1
 })
-flow('add b', { times: 1400 }, async () => {
+flow('add b', { times: 1800 }, async () => {
   await POST('/b')
   w.b += 1
 })
-never('a is large', () => w.a > 1400)
+never('a is large', () => w.a > 1800)
 scenario('one', async () => {
   await addA()
 })
@@ -1184,19 +1184,14 @@ fn a_model_that_did_not_change_is_not_searched_again() {
         assert_eq!(code(&out), 0, "{}", stderr(&out));
         out
     };
-    let entries = || std::fs::read_dir(kept.join("searches")).map_or(0, |all| all.count());
-    let (nothing, in_ci) = (("CI", ""), ("CI", "true"));
-    // Another way to search is not the one that the answers are of.
-    let tuned = ("EVERYSTATE_STEP_CACHE_MB", "32");
-    run(&[], in_ci);
-    run(&[], tuned);
-    run(&["--no-reuse"], nothing);
-    assert_eq!(entries(), 0, "none of them keeps anything");
+    let nothing = ("CI", "");
+    let searches = kept.join("searches");
 
     let first = run(&[], nothing);
     assert!(json(&first)["reused"].is_null());
     assert!(!stderr(&first).contains("reuse"), "{}", stderr(&first));
-    assert!(entries() > 0);
+    let entry = std::fs::read_dir(&searches).unwrap().next().unwrap();
+    let entry = entry.unwrap().path();
 
     // A comment moves every line, and the scenario is another one.
     let edited = format!(
@@ -1208,7 +1203,6 @@ fn a_model_that_did_not_change_is_not_searched_again() {
     let (report, told) = (json(&again), stderr(&again));
     assert_eq!(report["checks"][0]["searches"]["made"], 0, "{told}");
     assert!(report["checks"][0]["searches"]["reused"].as_u64() > Some(0));
-    let searches = kept.join("searches");
     assert_eq!(report["reused"]["dir"], searches.to_str().unwrap());
     for line in [
         "ok      slow: ",
@@ -1221,15 +1215,23 @@ fn a_model_that_did_not_change_is_not_searched_again() {
     let line = |report: &Value| report["checks"][1]["flow"]["mutant"]["line"].clone();
     assert_eq!((line(&json(&first)), line(&report)), (3.into(), 4.into()));
 
-    for out in [
-        run(&["--no-reuse"], nothing),
-        run(&[], in_ci),
-        run(&[], tuned),
+    // Neither used nor written again.
+    let written = || std::fs::metadata(&entry).unwrap().modified().unwrap();
+    let before = written();
+    for (args, env) in [
+        (&["--no-reuse"][..], nothing),
+        (&[], ("CI", "true")),
+        // Another way to search is not the one that the answer is of.
+        (&[], ("EVERYSTATE_STEP_CACHE_MB", "32")),
     ] {
-        assert!(json(&out)["reused"].is_null());
+        assert!(
+            json(&run(args, env))["reused"].is_null(),
+            "{args:?} {env:?}"
+        );
+        assert_eq!(written(), before, "{args:?} {env:?}");
     }
     // A rule that changed is another question.
-    let other = SLOW.replace("w.a > 1400", "w.a > 1401");
+    let other = SLOW.replace("w.a > 1800", "w.a > 1801");
     std::fs::write(dir.path().join("slow.ts"), other).unwrap();
     assert!(json(&run(&[], nothing))["checks"][0]["searches"].is_null());
 }

@@ -175,6 +175,17 @@ fn an_entry_that_is_not_whole_is_a_new_search() {
     keep(&Reuse::in_dir(&file.join("in"), "one"), &asked);
 }
 
+#[cfg(unix)]
+#[test]
+fn only_the_user_may_look_at_what_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("anabasis/searches");
+    keep(&Reuse::in_dir(&kept, "one"), &question());
+    let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 #[test]
 fn only_an_answer_is_kept() {
     let dir = tempfile::tempdir().unwrap();

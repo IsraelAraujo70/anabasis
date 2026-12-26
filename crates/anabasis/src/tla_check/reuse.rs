@@ -83,7 +83,8 @@ impl Reuse {
                 Path::new(&all).join("anabasis")
             }
             (None, _, Some(home)) => Path::new(&home).join(".cache/anabasis"),
-            _ => return None,
+            // Windows.
+            _ => Path::new(&var("LOCALAPPDATA")?).join("anabasis"),
         };
         Some(Reuse {
             dir: dir.join("searches"),
@@ -192,7 +193,7 @@ impl Reuse {
         if text.len() as u64 > MAX_ENTRY_BYTES {
             return None;
         }
-        fs::create_dir_all(&self.dir).ok()?;
+        private_dir(&self.dir).ok()?;
         write_atomic(&path, text).ok()?;
         self.wrote.store(true, Ordering::Relaxed);
         Some(())
@@ -236,6 +237,15 @@ impl Reuse {
             }
         }
     }
+}
+
+/// The values of a trace are kept as they are, so only the user may look.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut all = fs::DirBuilder::new();
+    all.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut all, 0o700);
+    all.create(dir)
 }
 
 /// The question of a search. Every part goes with its size, so that no two questions are the same
