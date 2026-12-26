@@ -96,7 +96,11 @@ pub fn is_secret_field(key: &str) -> bool {
         "qrcode",
         "qr_code",
     ];
-    SUBSTRINGS.iter().any(|s| k.contains(s)) || EXACT.contains(&k.as_str())
+    // The same secret, typed again: `transactionPinConfirmation`, `pin_confirm`.
+    const AGAIN: &[&str] = &["confirmation", "confirm"];
+    let once = AGAIN.iter().find_map(|again| k.strip_suffix(again));
+    let once = once.map_or(k.as_str(), |name| name.trim_end_matches(['_', '-']));
+    SUBSTRINGS.iter().any(|s| k.contains(s)) || EXACT.contains(&once)
 }
 
 /// The password of a URL, as in `postgres://user:password@host`.
@@ -772,6 +776,43 @@ mod tests {
         assert_eq!(out["text"], "Bearer <redacted-jwt>");
         assert_eq!(out["conflictCount"], 1);
         assert_eq!(out["name"], "alice");
+    }
+
+    #[test]
+    fn a_secret_typed_again_is_redacted_and_what_only_looks_like_one_is_not() {
+        for key in [
+            "transactionPinConfirmation",
+            "transaction_pin_confirmation",
+            "TRANSACTION_PIN_CONFIRMATION",
+            "pinConfirmation",
+            "pin_confirm",
+            "pin-confirmation",
+            "cardNumberConfirmation",
+            "passwordConfirmation",
+            "password_confirmation",
+        ] {
+            assert!(is_secret_field(key), "{key}");
+            let hidden = format!("/reset?{key}={REDACTED}&page=2");
+            assert_eq!(redact_text(&format!("/reset?{key}=1234&page=2")), hidden);
+            assert_eq!(redact_value(&json!({ key: "1234" }))[key], REDACTED);
+        }
+        for key in [
+            "pinned",
+            "pinnedAt",
+            "pinCount",
+            "pin_confirmed_at",
+            "pinConfirmationRequired",
+            "shippingConfirmation",
+            "spinConfirmation",
+            "company_confirmation",
+            "japanConfirmation",
+            "confirmation",
+            "confirm",
+            "orderConfirmation",
+        ] {
+            assert!(!is_secret_field(key), "{key}");
+            assert_eq!(redact_value(&json!({ key: "1234" }))[key], "1234");
+        }
     }
 
     #[test]
