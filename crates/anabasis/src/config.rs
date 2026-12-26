@@ -1832,6 +1832,75 @@ database:
     }
 
     #[test]
+    fn a_mysql_that_cannot_work_says_what_to_change() {
+        let parse = |database: &str, more: &str| {
+            ProjectConfig::parse_str(&format!(
+                "services: {{ api: {{ url: 'http://127.0.0.1:1' }} }}\n{more}\ndatabase: {{ {database} }}"
+            ))
+        };
+        let level2 = "lifecycle: { up: 'true' }";
+        let template = "kind: mysql, port: 3306, database: shop, template: clean, \
+                        role: { name: qa, password: verify-qa }";
+        let admin = |url: &str| format!("{template}, admin_url: '{url}'");
+        let good = admin("mysql://root:pw@127.0.0.1:{{database.port}}");
+        let config = parse(&good, level2).unwrap();
+        assert_eq!(config.database_kind(), DatabaseKind::Mysql);
+        let guard = |config: &ProjectConfig| {
+            let of = env_guard::EnvOrigin::Env;
+            env_guard::validate_env(of, "MYSQL_DATABASE", "other", &config.env_guard)
+        };
+        assert!(guard(&config).is_err());
+        let allowed = format!("{level2}\nenv_guard: {{ allow: [MYSQL_DATABASE] }}");
+        guard(&parse(&good, &allowed).unwrap()).unwrap();
+
+        for (database, more, why) in [
+            ("url: 'mysql://a:b@127.0.0.1/shop'", "", "add `kind: mysql`"),
+            (
+                "kind: mysql, url: 'postgres://a:b@127.0.0.1/shop'",
+                "",
+                "mysql:// address",
+            ),
+            (
+                "kind: mysql, url: 'mysql://a:b@127.0.0.1'",
+                "",
+                "the name of a database",
+            ),
+            (
+                "kind: mysql, url: 'mysql://a:b@db.example.com/shop'",
+                "",
+                "loopback",
+            ),
+            (
+                "kind: mysql, url: 'mysql://a:b@127.0.0.1/shop?host=db.example.com'",
+                "",
+                "no parameters",
+            ),
+            (
+                "kind: mysql, port: 3306, database: shop",
+                "",
+                "no default user",
+            ),
+            (
+                "kind: mysql, url: 'mysql://a:b@127.0.0.1/shop', schema: sales",
+                "",
+                "only for Postgres",
+            ),
+            (&good, "", "add one, or use `reset`"),
+            (template, level2, "needs database.admin_url"),
+            (&admin("mysql://root:pw@db.example.com"), level2, "loopback"),
+            (
+                &admin("mysql://qa:pw@127.0.0.1"),
+                level2,
+                "a user of its own",
+            ),
+            (&good.replace("clean", "SHOP"), level2, "cannot be the same"),
+        ] {
+            let error = format!("{:#}", parse(database, more).unwrap_err());
+            assert!(error.contains(why), "{database}: {error}");
+        }
+    }
+
+    #[test]
     fn rejects_non_loopback_urls_by_default() {
         for bad_url in [
             "https://prod.example.com",

@@ -20,6 +20,7 @@ CREATE TABLE customer (
   id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(60) CHARACTER SET latin1 NOT NULL,
   note VARCHAR(60) CHARACTER SET utf8mb4 NOT NULL DEFAULT '',
+  city VARCHAR(60) CHARACTER SET utf8mb3 NOT NULL DEFAULT 'São Tomé',
   active INT(1) NOT NULL DEFAULT 1,
   born DATE NOT NULL DEFAULT '0000-00-00',
   left_at DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00',
@@ -37,7 +38,7 @@ CREATE TABLE sale (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE import_line (code VARCHAR(10), amount DECIMAL(10,2)) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 CREATE TABLE audit (what VARCHAR(40) NOT NULL) ENGINE=MyISAM DEFAULT CHARSET=latin1;
-CREATE VIEW a_total AS SELECT customer_id, total FROM z_sale;
+CREATE VIEW a_total AS SELECT customer_id, total FROM sale;
 ";
 
 /// The views are made in an order that the names do not follow.
@@ -278,10 +279,9 @@ fn dump(shop: &Shop, database: &str) -> Vec<String> {
 }
 
 fn old_shop(server: &Server, test: &str) -> Shop {
-    let tables = OLD_SHOP.replace("FROM z_sale", "FROM sale");
     let views = "CREATE VIEW z_last AS SELECT id, total FROM sale; \
                  CREATE OR REPLACE VIEW a_total AS SELECT SUM(total) AS total FROM z_last";
-    let mut sql = vec![tables.as_str(), views];
+    let mut sql = vec![OLD_SHOP, views];
     sql.extend(PROGRAMS);
     sql.push(ROWS);
     Shop::new(server, test, &sql)
@@ -318,8 +318,36 @@ fn each_run_gets_the_database_as_the_template_has_it() {
     shop.clone_it();
     assert_eq!(dump(&shop, &shop.name), clean);
     assert!(service.query_drop("SELECT 1").is_err(), "it was closed");
-    shop.clone_it();
-    assert_eq!(dump(&shop, &shop.name), clean);
+
+    // Only rows are different now, so the tables stay, and the triggers do not run.
+    let mut conn = shop.conn_to(&shop.name);
+    let made = |conn: &mut Conn| -> Vec<(String, u64)> {
+        let id = "SELECT NAME, TABLE_ID FROM information_schema.INNODB_TABLES WHERE NAME LIKE ? ORDER BY 1";
+        let old = id.replace("INNODB_TABLES", "INNODB_SYS_TABLES");
+        let name = format!("{}/%", shop.name);
+        conn.exec(id, (&name,))
+            .or_else(|_| conn.exec(old, (&name,)))
+            .unwrap()
+    };
+    let before = made(&mut conn);
+    assert_eq!(before.len(), 3);
+    for change in [
+        "INSERT INTO sale (customer_id, total) VALUES (4, 1), (4, 2)",
+        "DELETE FROM sale; DELETE FROM customer; DELETE FROM import_line",
+        "UPDATE customer SET note = 'x', active = 1 - active; TRUNCATE audit",
+        "SELECT 1",
+    ] {
+        let mut service = shop.conn_to(&shop.name);
+        all(&mut service, "START TRANSACTION");
+        all(&mut service, change);
+        all(
+            &mut service,
+            "COMMIT; START TRANSACTION; UPDATE customer SET note = 'held'",
+        );
+        shop.clone_it();
+        assert_eq!(dump(&shop, &shop.name), clean, "{change}");
+    }
+    assert_eq!(made(&mut shop.conn_to(&shop.name)), before);
 }
 
 #[test]
@@ -332,12 +360,13 @@ fn a_value_of_an_old_database_is_read_as_it_is() {
         shop.rows("SELECT * FROM customer ORDER BY id"),
         json!([
             {
-                "id": 3, "name": "José Conceição", "note": "café ☕ 🎉", "active": 1,
+                "id": 3, "name": "José Conceição", "note": "café ☕ 🎉",
+                "city": "São Tomé", "active": 1,
                 "born": "0000-00-00", "left_at": "0000-00-00 00:00:00", "flags": 5,
                 "photo": "0x00FF10",
             },
             {
-                "id": 4, "name": "Ana", "note": "", "active": 0,
+                "id": 4, "name": "Ana", "note": "", "city": "São Tomé", "active": 0,
                 "born": "1980-02-29", "left_at": "2020-01-02 03:04:05", "flags": 5,
                 "photo": null,
             },
@@ -372,6 +401,12 @@ fn a_value_of_an_old_database_is_read_as_it_is() {
     );
     let zero = "SELECT id FROM customer WHERE left_at = '0000-00-00 00:00:00' -- it's; here";
     assert_eq!(shop.rows(zero), json!([{ "id": 3 }]));
+    // UTF-8 that an old program wrote through a connection in latin1.
+    let shown = "CONVERT(CAST(CONVERT(_utf8mb4'JosÃ©' USING latin1) AS BINARY) USING utf8mb4)";
+    assert_eq!(
+        shop.rows(&format!("SELECT {shown} AS name")),
+        json!([{ "name": "José" }])
+    );
     let quotes = r"SELECT 'it\'s; one' AS `a;b` # and; this";
     assert_eq!(shop.rows(quotes), json!([{ "a;b": "it's; one" }]));
     assert_eq!(
@@ -474,6 +509,10 @@ fn a_fixture_is_all_or_nothing_except_where_there_are_no_transactions() {
         shop.rows("SELECT name, note FROM customer WHERE id = 10"),
         json!([{ "name": "it's; João", "note": "a;b" }])
     );
+    // Only who asks for it gets a value that was cut.
+    let cut = "SET SESSION sql_mode = ''; UPDATE customer SET name = REPEAT('x', 99) WHERE id = 10";
+    let run = shop.run("cut", &[cut], json!([sql("SELECT 1 AS one")]));
+    assert_eq!(run.outcome, Outcome::Pass, "{}", run.summary);
     // The error is in the second statement.
     let bad = "INSERT INTO customer (id, name) VALUES (11, 'x'); INSERT INTO nowhere VALUES (1)";
     let run = shop.run("bad", &[bad], json!([sql("SELECT 1 AS one")]));

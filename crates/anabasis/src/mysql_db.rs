@@ -430,6 +430,30 @@ mod tests {
     }
 
     #[test]
+    fn a_statement_that_takes_too_long_is_stopped_in_the_server_too() {
+        let Ok(admin) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+            return;
+        };
+        let url = format!("{}/mysql", admin.trim_end_matches('/'));
+        let mark = format!("too-long-{}", std::process::id());
+        let slow = format!("DO SLEEP(20), '{mark}'");
+        let started = std::time::Instant::now();
+        let why = write(&url, &slow, &[], Some(Duration::from_secs(1))).unwrap_err();
+        assert!(why.to_string().contains("was stopped"), "{why:#}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(500));
+        let running: Option<u64> = connect(&url, None)
+            .unwrap()
+            .exec_first(
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                 WHERE INFO LIKE ? AND ID <> CONNECTION_ID()",
+                (format!("%{mark}%"),),
+            )
+            .unwrap();
+        assert_eq!(running, Some(0));
+    }
+
+    #[test]
     fn a_value_keeps_all_its_digits() {
         let of = |kind, decimals: u8, charset: u16, value| {
             let column = Column::new(kind)

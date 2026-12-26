@@ -1,6 +1,6 @@
 //! The clean database of each run in MySQL, which has no `CREATE DATABASE ... TEMPLATE`: the
-//! server copies every object of one database into another, and a table in the template says of
-//! which commit it is.
+//! server copies every object of one database into another, or only the rows when the rest did not
+//! change, and a table in the template says of which commit it is.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -27,6 +27,9 @@ pub(super) fn admin(url: &str) -> Result<Conn> {
         "SET SESSION sql_mode = '{COPY_MODE}', SESSION foreign_key_checks = 0, \
          SESSION unique_checks = 0, SESSION time_zone = '+00:00'"
     ))?;
+    // Nobody replicates it, and the log costs a write to the disk for each table. It takes a
+    // privilege that the user may not have.
+    let _ = conn.query_drop("SET SESSION sql_log_bin = 0");
     Ok(conn)
 }
 
@@ -65,7 +68,11 @@ pub(super) fn make_template(
     stamp: &str,
 ) -> Result<()> {
     match from {
-        Some(from) => copy_database(conn, from, template, false)?,
+        Some(from) => {
+            let shape = Shape::of(conn, from)?
+                .ok_or_else(|| anyhow!("there is no database '{from}' to make a template of"))?;
+            create_copy(conn, &shape, template)?;
+        }
         None if template_status(conn, template, stamp)? == TemplateStatus::Missing => {
             bail!("lifecycle.template did not create the database '{template}'")
         }
@@ -83,13 +90,30 @@ pub(super) fn make_template(
     Ok(())
 }
 
-/// Puts the database back as the template has it.
+/// Puts the database back as the template has it. When only rows changed since the last time, only
+/// rows are put back, in one transaction, which is many times faster than new tables.
 pub(super) fn clone_template(conn: &mut Conn, template: &str, database: &str) -> Result<()> {
-    copy_database(conn, template, database, true)
+    let clean = Shape::of(conn, template)?
+        .ok_or_else(|| anyhow!("there is no database '{template}' to copy"))?;
+    clean.check_leaves_its_name_out()?;
+    match Shape::of(conn, database)? {
+        Some(now) if now.is_like(&clean) => refill(conn, &now, Some(&clean)),
+        _ => create_copy(conn, &clean, database),
+    }
+}
+
+/// Takes every row out of the database until [`clone_template`] fills it again, or drops it when
+/// its tables are not those of the template.
+pub(super) fn empty_clone(conn: &mut Conn, template: &str, database: &str) -> Result<()> {
+    let clean = Shape::of(conn, template)?;
+    match (Shape::of(conn, database)?, clean) {
+        (Some(now), Some(clean)) if now.is_like(&clean) => refill(conn, &now, None),
+        _ => drop_database(conn, database),
+    }
 }
 
 /// Drops a database, and first closes whatever a service still has open in it.
-pub(super) fn drop_database(conn: &mut Conn, name: &str) -> Result<()> {
+fn drop_database(conn: &mut Conn, name: &str) -> Result<()> {
     close_connections(conn, name)?;
     conn.query_drop(format!("DROP DATABASE IF EXISTS `{name}`"))
         .with_context(|| format!("failed to drop the database '{name}'"))
@@ -144,6 +168,7 @@ fn quoted(name: &str) -> String {
 }
 
 /// Something to create, and what it is, for an error.
+#[derive(PartialEq)]
 struct Definition {
     what: String,
     sql: String,
@@ -152,7 +177,7 @@ struct Definition {
 }
 
 impl Definition {
-    fn create(&self, conn: &mut Conn) -> mysql::Result<()> {
+    fn create(&self, conn: &mut Conn, to: &str) -> Result<()> {
         if let Some((mode, collation)) = &self.session {
             conn.exec_drop(
                 "SET SESSION sql_mode = ?, SESSION collation_connection = ?",
@@ -165,134 +190,213 @@ impl Definition {
                 "SET NAMES utf8mb4, SESSION sql_mode = '{COPY_MODE}'"
             ))?;
         }
-        done
-    }
-
-    fn failed(&self, e: mysql::Error, to: &str) -> anyhow::Error {
-        anyhow::Error::from(e).context(format!("failed to create {} in '{to}'", self.what))
+        done.with_context(|| format!("failed to create {} in '{to}'", self.what))
     }
 }
 
-/// Drops `to` and makes it again with everything that `from` has: tables with their rows and
-/// their next AUTO_INCREMENT, foreign keys, views, triggers, procedures and functions.
-///
-/// What is copied from a template may not name it, or a run would read and change the template.
-fn copy_database(conn: &mut Conn, from: &str, to: &str, is_template: bool) -> Result<()> {
-    let of: Option<(String, String)> = conn.exec_first(
-        "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME \
-         FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
-        (from,),
-    )?;
-    let (charset, collation) =
-        of.ok_or_else(|| anyhow!("there is no database '{from}' to copy"))?;
-    refuse_events(conn, from)?;
+struct Table {
+    name: String,
+    /// Without its next AUTO_INCREMENT.
+    made: Definition,
+    next: u64,
+    /// Those that take a value, in quotes.
+    columns: String,
+    /// The rows of a MERGE table are those of other tables.
+    has_own_rows: bool,
+}
 
-    // The definitions name their own database only when another one is in use.
-    conn.query_drop(format!("USE `{from}`"))?;
-    let mut tables = Vec::new();
-    let mut views = Vec::new();
-    let all: Vec<(String, String, Option<String>)> = conn.exec(
-        "SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES \
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME <> ? ORDER BY 1",
-        (from, STAMP),
-    )?;
-    for (name, kind, engine) in all {
-        let row = show(conn, "TABLE", from, &name)?;
-        let sql = text(&row, 1).with_context(|| format!("no definition of '{name}'"))?;
-        if kind == "VIEW" {
-            views.push(Definition {
-                what: format!("the view '{name}'"),
-                sql,
-                session: None,
-            });
-            continue;
+/// Everything that a database has, but its rows.
+struct Shape {
+    database: String,
+    /// The character set and the collation of new tables.
+    text: (String, String),
+    tables: Vec<Table>,
+    views: Vec<Definition>,
+    routines: Vec<Definition>,
+    /// Their names, in the order in which they run.
+    triggers: Vec<(String, Definition)>,
+}
+
+impl Shape {
+    fn of(conn: &mut Conn, database: &str) -> Result<Option<Self>> {
+        let text_of: Option<(String, String)> = conn.exec_first(
+            "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME \
+             FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
+            (database,),
+        )?;
+        let Some(text_of) = text_of else {
+            return Ok(None);
+        };
+        refuse_events(conn, database)?;
+        // The definitions name their own database only when another one is in use.
+        conn.query_drop(format!("USE `{database}`"))?;
+
+        let mut columns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // By name, because `*` leaves out the invisible ones, and without the generated ones.
+        let every: Vec<(String, String)> = conn.exec(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = ? AND COALESCE(GENERATION_EXPRESSION, '') = '' \
+             ORDER BY 1, ORDINAL_POSITION",
+            (database,),
+        )?;
+        for (table, column) in every {
+            columns.entry(table).or_default().push(quoted(&column));
         }
-        let engine = engine.unwrap_or_default();
-        if engine.eq_ignore_ascii_case("FEDERATED") {
+        let mut shape = Self {
+            database: database.to_string(),
+            text: text_of,
+            tables: Vec::new(),
+            views: Vec::new(),
+            routines: Vec::new(),
+            triggers: Vec::new(),
+        };
+        let all: Vec<(String, String, Option<String>)> = conn.exec(
+            "SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME <> ? ORDER BY 1",
+            (database, STAMP),
+        )?;
+        for (name, kind, engine) in all {
+            let row = show(conn, "TABLE", database, &name)?;
+            let sql = text(&row, 1).with_context(|| format!("no definition of '{name}'"))?;
+            if kind == "VIEW" {
+                shape.views.push(Definition {
+                    what: format!("the view '{name}'"),
+                    sql,
+                    session: None,
+                });
+                continue;
+            }
+            let engine = engine.unwrap_or_default();
+            if engine.eq_ignore_ascii_case("FEDERATED") {
+                bail!(
+                    "the table '{name}' is FEDERATED: its rows are in another server, so a copy would not be isolated"
+                );
+            }
+            let (sql, next) = without_next(sql);
+            shape.tables.push(Table {
+                made: Definition {
+                    what: format!("the table '{name}'"),
+                    sql,
+                    session: None,
+                },
+                next,
+                columns: columns.remove(&name).unwrap_or_default().join(", "),
+                has_own_rows: !engine.eq_ignore_ascii_case("MRG_MYISAM"),
+                name,
+            });
+        }
+        let all: Vec<(String, String)> = conn.exec(
+            "SELECT ROUTINE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINES \
+             WHERE ROUTINE_SCHEMA = ? ORDER BY 1, 2",
+            (database,),
+        )?;
+        for (kind, name) in all {
+            let routine = program(conn, &kind, database, &name)?;
+            shape.routines.push(routine);
+        }
+        let all: Vec<String> = conn.exec(
+            "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? \
+             ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER",
+            (database,),
+        )?;
+        for name in all {
+            let trigger = program(conn, "TRIGGER", database, &name)?;
+            shape.triggers.push((name, trigger));
+        }
+        Ok(Some(shape))
+    }
+
+    /// Whether only rows, and the next ids, may be different.
+    fn is_like(&self, other: &Self) -> bool {
+        self.text == other.text
+            && (self.tables.iter().map(|t| &t.made)).eq(other.tables.iter().map(|t| &t.made))
+            && self.views == other.views
+            && self.routines == other.routines
+            && self.triggers == other.triggers
+    }
+
+    /// What is copied from a template may not name it, or a run would read and change the template.
+    fn check_leaves_its_name_out(&self) -> Result<()> {
+        let name = format!("{}.", self.database.to_lowercase());
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let names_it = |d: &&Definition| {
+            let sql = d.sql.replace('`', "").to_lowercase();
+            (sql.match_indices(&name)).any(|(at, _)| !sql[..at].ends_with(is_word))
+        };
+        let tables = self.tables.iter().map(|t| &t.made);
+        let mut all = (tables.chain(&self.views))
+            .chain(&self.routines)
+            .chain(self.triggers.iter().map(|(_, d)| d));
+        if let Some(it) = all.find(names_it) {
             bail!(
-                "the table '{name}' is FEDERATED: its rows are in another server, so a copy would not be isolated"
+                "{} names the template itself (`{name}`), so a run would leave its own database: take the name of the database out of its definition",
+                it.what
             );
         }
-        let table = Definition {
-            what: format!("the table '{name}'"),
-            sql,
-            session: None,
-        };
-        // The rows of a MERGE table are those of other tables.
-        tables.push((name, table, !engine.eq_ignore_ascii_case("MRG_MYISAM")));
-    }
-    let mut columns: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // By name, because `*` leaves out the invisible ones, and without the generated ones.
-    let every: Vec<(String, String)> = conn.exec(
-        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = ? AND COALESCE(GENERATION_EXPRESSION, '') = '' ORDER BY 1, ORDINAL_POSITION",
-        (from,),
-    )?;
-    for (table, column) in every {
-        columns.entry(table).or_default().push(quoted(&column));
+        Ok(())
     }
 
-    let mut routines = Vec::new();
-    let all: Vec<(String, String)> = conn.exec(
-        "SELECT ROUTINE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINES \
-         WHERE ROUTINE_SCHEMA = ? ORDER BY 1, 2",
-        (from,),
-    )?;
-    for (kind, name) in all {
-        routines.push(program(conn, &kind, from, &name)?);
+    /// The rows of each table come from `from`.
+    fn copy_rows(&self, conn: &mut Conn, from: &str, to: &str) -> Result<()> {
+        for table in self.tables.iter().filter(|t| t.has_own_rows) {
+            let (name, columns) = (quoted(&table.name), &table.columns);
+            conn.query_drop(format!(
+                "INSERT INTO `{to}`.{name} ({columns}) SELECT {columns} FROM `{from}`.{name}"
+            ))
+            .with_context(|| format!("failed to copy the rows of {} to '{to}'", table.made.what))?;
+        }
+        Ok(())
     }
-    let mut triggers = Vec::new();
-    let all: Vec<String> = conn.exec(
-        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? \
-         ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER",
-        (from,),
-    )?;
-    for name in all {
-        triggers.push(program(conn, "TRIGGER", from, &name)?);
-    }
+}
 
-    let names_it = |sql: &str| {
-        let sql = sql.replace('`', "").to_lowercase();
-        let name = format!("{}.", from.to_lowercase());
-        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-        (sql.match_indices(&name)).any(|(at, _)| !sql[..at].ends_with(is_word))
+/// Takes `AUTO_INCREMENT=50` out of the options of a table, which are in the last line that
+/// begins with `)`.
+fn without_next(mut sql: String) -> (String, u64) {
+    const NEXT: &str = " AUTO_INCREMENT=";
+    let options = sql.rfind("\n) ").unwrap_or(sql.len());
+    // Before any comment, which may say anything.
+    let end = (sql[options..].find('\'')).map_or(sql.len(), |at| options + at);
+    let Some(at) = sql[options..end].find(NEXT).map(|at| options + at) else {
+        return (sql, 1);
     };
-    let tables_of = tables.iter().map(|(_, table, _)| table);
-    let mut all = (tables_of.chain(&views).chain(&routines)).chain(&triggers);
-    if let Some(it) = all.find(|d| is_template && names_it(&d.sql)) {
-        bail!(
-            "{} names the template itself (`{from}.`), so a run would leave its own database: take the name of the database out of its definition",
-            it.what
-        );
-    }
+    let digits = at + NEXT.len();
+    let len = (sql[digits..].bytes())
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let next = sql[digits..digits + len].parse().unwrap_or(1);
+    sql.replace_range(at..digits + len, "");
+    (sql, next)
+}
 
+/// Drops `to` and makes it again with everything that `from` has.
+fn create_copy(conn: &mut Conn, from: &Shape, to: &str) -> Result<()> {
     drop_database(conn, to)?;
+    let (charset, collation) = &from.text;
     conn.query_drop(format!(
         "CREATE DATABASE `{to}` CHARACTER SET {charset} COLLATE {collation}"
     ))?;
     conn.query_drop(format!("USE `{to}`"))?;
-    for (_, table, _) in &tables {
-        table.create(conn).map_err(|e| table.failed(e, to))?;
+    for table in &from.tables {
+        table.made.create(conn, to)?;
     }
-    for (name, table, _) in tables.iter().filter(|(.., has_rows)| *has_rows) {
-        let columns = columns.get(name).map(|c| c.join(", ")).unwrap_or_default();
-        let name = quoted(name);
-        conn.query_drop(format!(
-            "INSERT INTO `{to}`.{name} ({columns}) SELECT {columns} FROM `{from}`.{name}"
-        ))
-        .with_context(|| format!("failed to copy the rows of {} to '{to}'", table.what))?;
+    conn.query_drop("START TRANSACTION")?;
+    from.copy_rows(conn, &from.database, to)?;
+    conn.query_drop("COMMIT")?;
+    for table in &from.tables {
+        set_next(conn, to, table, 1)?;
     }
-    for routine in &routines {
-        routine.create(conn).map_err(|e| routine.failed(e, to))?;
+    for routine in &from.routines {
+        routine.create(conn, to)?;
     }
     // A view may read another one that comes later.
+    let mut views: Vec<&Definition> = from.views.iter().collect();
     while !views.is_empty() {
         let before = views.len();
         let mut why = None;
-        views.retain(|view| match view.create(conn) {
+        views.retain(|view| match view.create(conn, to) {
             Ok(()) => false,
             Err(e) => {
-                why = Some(view.failed(e, to));
+                why = Some(e);
                 true
             }
         });
@@ -301,8 +405,48 @@ fn copy_database(conn: &mut Conn, from: &str, to: &str, is_template: bool) -> Re
         }
     }
     // After the rows, so that they do not run for each one.
-    for trigger in &triggers {
-        trigger.create(conn).map_err(|e| trigger.failed(e, to))?;
+    for (_, trigger) in &from.triggers {
+        trigger.create(conn, to)?;
+    }
+    Ok(())
+}
+
+/// Takes the rows of `now` out and puts those of `clean` in. To a service that is still there it
+/// happens at once, except in the tables without transactions.
+fn refill(conn: &mut Conn, now: &Shape, clean: Option<&Shape>) -> Result<()> {
+    let to = &now.database;
+    close_connections(conn, to)?;
+    conn.query_drop(format!("USE `{to}`"))?;
+    // They would run for each row.
+    for (name, _) in &now.triggers {
+        conn.query_drop(format!("DROP TRIGGER {}", quoted(name)))?;
+    }
+    conn.query_drop("START TRANSACTION")?;
+    for table in now.tables.iter().filter(|t| t.has_own_rows) {
+        conn.query_drop(format!("DELETE FROM `{to}`.{}", quoted(&table.name)))
+            .with_context(|| format!("failed to empty {}", table.made.what))?;
+    }
+    if let Some(clean) = clean {
+        clean.copy_rows(conn, &clean.database, to)?;
+    }
+    conn.query_drop("COMMIT")?;
+    for (clean, now) in clean.iter().flat_map(|c| c.tables.iter().zip(&now.tables)) {
+        set_next(conn, to, clean, now.next)?;
+    }
+    for (_, trigger) in &now.triggers {
+        trigger.create(conn, to)?;
+    }
+    Ok(())
+}
+
+/// Makes the next id of a table that of `clean`, when it is at `now`.
+fn set_next(conn: &mut Conn, to: &str, clean: &Table, now: u64) -> Result<()> {
+    if clean.next != now {
+        conn.query_drop(format!(
+            "ALTER TABLE `{to}`.{} AUTO_INCREMENT = {}",
+            quoted(&clean.name),
+            clean.next
+        ))?;
     }
     Ok(())
 }
@@ -357,4 +501,66 @@ pub(super) fn grant_role(conn: &mut Conn, db: &DatabaseConfig, database: &str) -
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a service that is kept between runs can see while the next one is prepared.
+    #[test]
+    fn a_kept_service_finds_no_row_until_the_next_run() {
+        let Ok(url) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+            return;
+        };
+        let name = format!("t{}_kept", std::process::id());
+        let clean = format!("{name}_clean");
+        let mut conn = admin(&url).unwrap();
+        mysql_db::run_all(
+            &mut conn,
+            &format!(
+                "DROP DATABASE IF EXISTS {name}; DROP DATABASE IF EXISTS {clean}; \
+                 CREATE DATABASE {clean}; USE {clean}; \
+                 CREATE TABLE outbox (id INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB; \
+                 CREATE TABLE seen (id INT) ENGINE=MyISAM; \
+                 CREATE TRIGGER t AFTER DELETE ON outbox FOR EACH ROW INSERT INTO seen VALUES (1); \
+                 INSERT INTO outbox VALUES (1), (2)"
+            ),
+        )
+        .unwrap();
+        let count = |conn: &mut Conn| -> (u64, u64) {
+            let of =
+                format!("(SELECT COUNT(*) FROM {name}.outbox), (SELECT COUNT(*) FROM {name}.seen)");
+            conn.query_first(format!("SELECT {of}")).unwrap().unwrap()
+        };
+        clone_template(&mut conn, &clean, &name).unwrap();
+        assert_eq!(count(&mut conn), (2, 0));
+        conn.query_drop(format!("INSERT INTO {name}.outbox VALUES (3)"))
+            .unwrap();
+        empty_clone(&mut conn, &clean, &name).unwrap();
+        assert_eq!(count(&mut conn), (0, 0));
+        // What it writes meanwhile is not of the next run.
+        conn.query_drop(format!("INSERT INTO {name}.outbox VALUES (9)"))
+            .unwrap();
+        clone_template(&mut conn, &clean, &name).unwrap();
+        assert_eq!(count(&mut conn), (2, 0));
+        // Its tables are not those of the template any more.
+        conn.query_drop(format!("ALTER TABLE {name}.outbox ADD a INT"))
+            .unwrap();
+        empty_clone(&mut conn, &clean, &name).unwrap();
+        assert!(Shape::of(&mut conn, &name).unwrap().is_none());
+        mysql_db::run_all(&mut conn, &format!("DROP DATABASE {clean}")).unwrap();
+    }
+
+    #[test]
+    fn the_next_id_is_taken_out_of_the_options_of_the_table() {
+        let of = |sql: &str| without_next(sql.to_string());
+        let column = "CREATE TABLE `t` (\n  `a` int COMMENT ' AUTO_INCREMENT=7'";
+        let made = format!("{column}\n) ENGINE=InnoDB AUTO_INCREMENT=50 DEFAULT CHARSET=latin1");
+        let without = format!("{column}\n) ENGINE=InnoDB DEFAULT CHARSET=latin1");
+        assert_eq!(of(&made), (without.clone(), 50));
+        assert_eq!(of(&without), (without, 1));
+        let said = "CREATE TABLE `t` (\n  `a` int\n) ENGINE=InnoDB COMMENT=' AUTO_INCREMENT=9'";
+        assert_eq!(of(said), (said.to_string(), 1));
+    }
 }

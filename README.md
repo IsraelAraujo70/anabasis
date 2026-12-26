@@ -150,6 +150,9 @@ Also useful:
   patch that plants the bug.
 - `explore --interleave <N>` controls the order of concurrent requests in
   Postgres instead of leaving it to chance. See [`examples/pg-race`](examples/pg-race).
+- **Postgres or MySQL** (5.7 and 8.0): a clean database for each run, fixtures, and the rows in any step.
+  [`examples/mysql-rental`](examples/mysql-rental) has an old MySQL schema, with zero dates and
+  MyISAM.
 - `explore --swarm` makes each walk turn on a random half of the actions, `explore --budget-min <M>`
   starts no walk after a deadline, `explore --allow-unanswered <N|P%>` accepts a few walks without
   an answer (by default one is enough for exit `2`), and `explore --dry-run` prints what the walks reach without a service.
@@ -201,7 +204,7 @@ pass, and every `run` that did not pass says whose fault it is (`cause`).
   `inferred_actions`: the checker assumed it. `simulated_actions`: the test did
   it. Only the first counts in the percentage.
 - **Races are controlled only in Postgres**, with `interleave`. In memory, in
-  Redis, in queues or in another database, a race shows up by chance. When
+  Redis, in queues or in MySQL, a race shows up by chance. When
   `interleave` could not control the order, the result is exit `2`. A green that
   did not switch at every command of the requests says how many it tried (`only 5
   of 54 single switches`), because a request of dozens of commands needs a large

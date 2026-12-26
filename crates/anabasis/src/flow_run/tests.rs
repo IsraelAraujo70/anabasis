@@ -382,3 +382,45 @@ fn a_rule_is_tried_when_one_side_alone_keeps_it_from_happening() {
     assert_eq!(tried(unread, paid), [false]);
     assert_eq!(tried(unread, refunded), [false]);
 }
+
+#[test]
+fn in_mysql_each_row_has_its_statement_and_true_is_one() {
+    let (_dir, file) = file();
+    let look = Look {
+        file,
+        scenario: 0,
+        asks: Asks::Start,
+    };
+    let asks = look.asks(DatabaseKind::Mysql);
+    let selects = asks.iter().find_map(|a| match a {
+        Ask::Selects(all) => Some(all),
+        _ => None,
+    });
+    let selects = selects.unwrap();
+    assert_eq!(selects.len(), 2);
+    assert_eq!(
+        (
+            selects[1].name.as_str(),
+            selects[1].query.as_str(),
+            &selects[1].ids[..]
+        ),
+        (
+            "r1_1",
+            "SELECT upper(state) AS f0, paid_at IS NOT NULL AS f1 FROM `tx` WHERE id = ?",
+            &["b".to_string()][..],
+        )
+    );
+    let picture = |paid: i64| {
+        let came = asks.iter().map(|ask| {
+            let body = match ask {
+                Ask::Route { .. } => serde_json::json!({ "data": { "available": 3 } }),
+                _ => serde_json::json!([{ "r1_0": { "f0": "PAID", "f1": paid }, "r1_1": null }]),
+            };
+            (ask.clone(), Came::Body(body))
+        });
+        look.picture(&came.collect()).map_err(|why| why.0)
+    };
+    assert!(picture(1).unwrap() != picture(0).unwrap());
+    let why = picture(2).err().unwrap();
+    assert!(why.contains("true or false"), "{why}");
+}

@@ -933,7 +933,8 @@ services:
     } else {
         out.push_str(
             r#"
-# Optional: Postgres, Redis, and reset command:
+# Optional: Postgres (or `kind: mysql`, with mysql://app:app@127.0.0.1:3306/app_test), Redis, and
+# reset command:
 # database:
 #   kind: postgres
 #   url: postgres://app:app@127.0.0.1:5432/app_test

@@ -301,7 +301,7 @@ impl Workbench {
         let Some(db) = &self.config.database else {
             return Ok(());
         };
-        let (Some(_), Some(dbname)) = (&db.template, &db.database) else {
+        let (Some(template), Some(dbname)) = (&db.template, &db.database) else {
             return Ok(());
         };
         validate_pg_ident(dbname, "database.database")?;
@@ -309,7 +309,7 @@ impl Workbench {
             anyhow!("database.template requires database.admin_url or database.port")
         })?;
         if db.kind == DatabaseKind::Mysql {
-            return mysql::drop_database(&mut mysql::admin(&admin_url)?, dbname);
+            return mysql::empty_clone(&mut mysql::admin(&admin_url)?, template, dbname);
         }
         postgres::Client::connect(&admin_url, postgres::NoTls)
             .context("failed to connect to Postgres admin database to drop the last clone")?
