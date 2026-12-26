@@ -1509,6 +1509,11 @@ impl ProjectConfig {
             }
         }
 
+        let max_provider_port = self
+            .providers
+            .port_base
+            .checked_add((self.providers.max_per_run - 1) as u16)
+            .ok_or_else(|| anyhow::anyhow!("providers port range overflows u16"))?;
         if let Some(slots) = &self.slots {
             if slots.max == 0 || slots.max > MAX_SLOTS_LIMIT {
                 bail!(
@@ -1550,11 +1555,6 @@ impl ProjectConfig {
                     );
                 }
             }
-            let max_provider_port = self
-                .providers
-                .port_base
-                .checked_add((self.providers.max_per_run - 1) as u16)
-                .ok_or_else(|| anyhow::anyhow!("providers port range overflows u16"))?;
             if max_provider_port.checked_add(max_offset).is_none() {
                 bail!(
                     "providers port range ending at {max_provider_port} + max slot offset {max_offset} exceeds 65535"
@@ -1562,11 +1562,6 @@ impl ProjectConfig {
             }
         }
         // Check provider port range against all declared base ports (both Level 1 and Level 2).
-        let max_provider_port = self
-            .providers
-            .port_base
-            .checked_add((self.providers.max_per_run - 1) as u16)
-            .ok_or_else(|| anyhow::anyhow!("providers port range overflows u16"))?;
         for p in self.providers.port_base..=max_provider_port {
             if let Some(owner) = seen.get(&p) {
                 bail!("provider port {p} collides with {owner}");

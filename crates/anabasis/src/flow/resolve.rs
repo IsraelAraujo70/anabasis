@@ -267,6 +267,14 @@ fn called(call: &Expr) -> Option<(&Expr, &[Expr])> {
     }
 }
 
+/// Refuses the first argument after the `most` that a word takes.
+fn no_more(args: &[Expr], most: usize) -> Read<()> {
+    match args.get(most) {
+        Some(extra) => refuse(extra.at, "there is an argument too many"),
+        None => Ok(()),
+    }
+}
+
 const OUT_OF_QUOTES: &str = "take `{id}` out of the quotes: it is a parameter, `id = {id}` or `id = \
                              'ord-' || {id}`";
 
@@ -703,9 +711,7 @@ impl Resolver {
                 "write its fields: `{ status: ['NEW', 'DONE'], count: 0 }`",
             );
         };
-        if args.len() > expected {
-            return refuse(args[expected].at, "there is an argument too many");
-        }
+        no_more(args, expected)?;
         if props.is_empty() {
             return refuse(call.at, "it has no fields, so nothing in it can change");
         }
@@ -893,9 +899,7 @@ impl Resolver {
             return refuse(call.at, format!("there is already a topic '{label}'"));
         }
         let each = args.get(1).map(|a| self.many(a)).transpose()?;
-        if let Some(extra) = args.get(2) {
-            return refuse(extra.at, "there is an argument too many");
-        }
+        no_more(args, 2)?;
         self.topics.push((
             call.at,
             Topic {
@@ -1304,9 +1308,7 @@ impl Resolver {
             Some(e) => return refuse(e.at, "write `{ duringProvider: true }`"),
             None => {}
         }
-        if let Some(extra) = args.get(2) {
-            return refuse(extra.at, "there is an argument too many");
-        }
+        no_more(args, 2)?;
         self.crashes = Some(Crashes {
             at: call.at,
             times,
@@ -1370,9 +1372,7 @@ impl Resolver {
                 Some("setup") => {
                     let (_, args) = called(call).expect("a call");
                     let file = self.text(args.first(), call, "the file")?;
-                    if let Some(extra) = args.get(1) {
-                        return refuse(extra.at, "there is an argument too many");
-                    }
+                    no_more(args, 1)?;
                     self.files.push((call.at, file));
                 }
                 Some("scenario" | "regression") => self.scenario(call, &flows)?,
@@ -1764,9 +1764,7 @@ impl Resolver {
             }
             Some(e) => return refuse(e.at, "write the mode of each answer: `{ paid: 'default' }`"),
         };
-        if let Some(extra) = args.get(3) {
-            return refuse(extra.at, "there is an argument too many");
-        }
+        no_more(args, 3)?;
         self.stand_ins.push(StandIn {
             at: call.at,
             provider: f,
@@ -2378,10 +2376,8 @@ impl Resolver {
     fn event(&mut self, call: &Expr) -> Read<String> {
         let (_, args) = called(call).expect("a call");
         let what = self.text(args.first(), call, "what happens")?;
-        match args.get(1) {
-            Some(extra) => refuse(extra.at, "there is an argument too many"),
-            None => Ok(what),
-        }
+        no_more(args, 1)?;
+        Ok(what)
     }
 
     /// `POST(path, body, options)`. The model does not use what it sends, so it
@@ -2404,15 +2400,13 @@ impl Resolver {
             None => None,
         };
         let who = self.who(call, args.get(2))?;
-        match args.get(3) {
-            Some(extra) => refuse(extra.at, "there is an argument too many"),
-            None => Ok(Request {
-                method,
-                path,
-                body,
-                who,
-            }),
-        }
+        no_more(args, 3)?;
+        Ok(Request {
+            method,
+            path,
+            body,
+            who,
+        })
     }
 
     /// `trigger(dispute, sql("INSERT ..."))`: how a test makes a flow begin that no request of
@@ -2584,9 +2578,7 @@ impl Resolver {
                 }
                 let (_, args) = called(e).expect("a call");
                 self.text(args.first(), e, "why")?;
-                if let Some(extra) = args.get(1) {
-                    return refuse(extra.at, "there is an argument too many");
-                }
+                no_more(args, 1)?;
                 out.push(Step::Throw {
                     defer: true,
                     at: s.at,
@@ -2980,9 +2972,7 @@ impl Resolver {
             let names: Vec<_> = s.source.params.iter().map(|p| p.name.clone()).collect();
             (s.params.len(), names)
         };
-        if args.len() > count {
-            return refuse(args[count].at, "there is an argument too many");
-        }
+        no_more(args, count)?;
         if args.len() < count {
             return refuse(call.at, format!("`{}` is missing", names[args.len()]));
         }
@@ -3024,9 +3014,7 @@ impl Resolver {
         if self.word_called(e) == Some("maybe") {
             let (_, args) = called(e).expect("a call");
             self.text(args.first(), e, "what may happen")?;
-            if let Some(extra) = args.get(1) {
-                return refuse(extra.at, "there is an argument too many");
-            }
+            no_more(args, 1)?;
             if position == Position::Part {
                 return refuse(
                     e.at,

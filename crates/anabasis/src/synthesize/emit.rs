@@ -8,17 +8,18 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::formal::{display_path, normalize_path};
+use crate::lifecycle::push_unique;
 use crate::spec::{
     BurstAction, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep,
     MAX_CONCURRENT_REQUESTS, ObserveDefaults, ObserveSpec, ReproductionSpec, Role, StatusExpect,
     StatusOneOf, Step, deep_merge_state_value,
 };
 
+use super::SynthesizedSpecSummary;
 use super::action_map::{ActionMap, ConcurrencyConfig, MappedAction};
 use super::observe::Observer;
 use super::placeholders::{interpolate_initial_observe, render_yaml_value};
 use super::trace::{ExtractedTrace, TraceKind, TraceTransition};
-use super::{SynthesizeOptions, SynthesizedSpecSummary};
 
 #[derive(Debug, Clone)]
 pub(super) struct CompiledSpec {
@@ -753,24 +754,17 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-pub(super) fn build_search_roots(opts: &SynthesizeOptions<'_>, spec_path: &Path) -> Vec<PathBuf> {
+/// The folders of `first`, then the ones of the model and of the action map, and the current one.
+pub(crate) fn build_search_roots(first: &[PathBuf], spec: &Path, map: &Path) -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let others = [spec.parent(), map.parent(), cwd.as_deref()];
     let mut roots = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && !roots.iter().any(|existing| existing == &p) {
-            roots.push(p);
-        }
-    };
-    for root in opts.search_roots {
-        push_unique(root.clone());
-    }
-    if let Some(parent) = spec_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        push_unique(parent.to_path_buf());
-    }
-    if let Some(map_dir) = opts.map.parent().filter(|p| !p.as_os_str().is_empty()) {
-        push_unique(map_dir.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        push_unique(cwd);
+    for root in first
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(others.into_iter().flatten())
+    {
+        push_unique(&mut roots, root);
     }
     roots
 }

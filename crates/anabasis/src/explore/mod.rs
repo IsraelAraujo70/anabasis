@@ -41,8 +41,8 @@ use crate::lifecycle::{
 use crate::runner::{Outcome, RunResult};
 use crate::spec::{MAX_FORMAL_HIDDEN, ReproductionSpec};
 use crate::synthesize::{
-    ActionMap, build_probe_formal_spec, display_path, refuse, render_and_validate_spec, slugify,
-    step_problems,
+    ActionMap, build_probe_formal_spec, build_search_roots, display_path, refuse,
+    render_and_validate_spec, slugify, step_problems,
 };
 use crate::tla_check::write_atomic;
 
@@ -53,13 +53,9 @@ pub use self::report::{
 };
 pub use self::unanswered::{AllowUnanswered, RepeatedWalks, UnansweredWalks};
 
-#[allow(unused_imports)]
-pub(crate) use self::compile::CompiledCandidate;
 use self::compile::FORBIDDEN_STEP_PREFIX;
 pub(crate) use self::compile::compile_candidate_trace;
-pub(crate) use self::driver::ModelDriver;
-#[allow(unused_imports)]
-pub(crate) use self::driver::{CandidateEvent, CandidateTrace, ModelInitInfo};
+pub(crate) use self::driver::{CandidateEvent, ModelDriver};
 
 use self::report::{
     build_bug_summary, build_bug_title, build_explore_report, copy_bug_replay, create_unique_dir,
@@ -279,7 +275,7 @@ fn open_model(
     validate_action_map_against_config(&action_map, workbench)?;
 
     let probe_formal = build_probe_formal_spec(opts.spec, opts.cfg, &action_map)?;
-    let model_search_roots = build_search_roots(workbench, opts.spec, opts.map);
+    let model_search_roots = build_search_roots(&workbench.search_roots(), opts.spec, opts.map);
 
     let driver = ModelDriver::spawn_swarm(
         probe_formal,
@@ -372,7 +368,7 @@ pub fn plan_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<W
 /// `repro-<n>.yaml`, `repro-<n>-replay.{html,md}`, `explore.json`, and `explore.md`.
 pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<ExploreReport> {
     let (action_map, driver, required) = open_model(workbench, &opts)?;
-    let output_search_roots = build_output_search_roots(workbench);
+    let output_search_roots = workbench.search_roots();
     let deadline = opts.budget_min.and_then(|minutes| {
         Instant::now().checked_add(std::time::Duration::from_secs(minutes.saturating_mul(60)))
     });
@@ -423,7 +419,6 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let mut session = ExploreSession::start(workbench, sha_ref, search);
 
     let declared_actions = driver.info.declared_actions.clone();
-    let total_actions = declared_actions.len();
     let spec_display = display_path(&driver.info.spec_path);
 
     let mut unanswered: Vec<UnansweredWalks> = Vec::new();
@@ -738,7 +733,6 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     report.repeated_walks = (repeated.walks > 0).then_some(repeated);
     let report = finish(report, stopped_by_budget);
 
-    debug_assert_eq!(report.total_actions, total_actions);
     write_explore_outputs(&out_dir, &report)?;
     Ok(report)
 }
@@ -806,44 +800,6 @@ fn validate_action_map_against_config(action_map: &ActionMap, workbench: &Workbe
     }
     refuse(&step_problems(action_map, Some(&workbench.config)))
         .context("the action map does not agree with anabasis.yaml")
-}
-
-fn build_output_search_roots(workbench: &Workbench) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(repo) = &workbench.repo
-        && repo.is_dir()
-    {
-        roots.push(repo.clone());
-    }
-    if !roots.iter().any(|r| r == &workbench.config_dir) {
-        roots.push(workbench.config_dir.clone());
-    }
-    roots
-}
-
-fn build_search_roots(workbench: &Workbench, spec_path: &Path, map_path: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && !roots.iter().any(|existing| existing == &p) {
-            roots.push(p);
-        }
-    };
-    if let Some(repo) = &workbench.repo
-        && repo.is_dir()
-    {
-        push_unique(repo.clone());
-    }
-    push_unique(workbench.config_dir.clone());
-    if let Some(parent) = spec_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        push_unique(parent.to_path_buf());
-    }
-    if let Some(map_dir) = map_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        push_unique(map_dir.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        push_unique(cwd);
-    }
-    roots
 }
 
 /// What the runs showed of each action, from their formal reports.

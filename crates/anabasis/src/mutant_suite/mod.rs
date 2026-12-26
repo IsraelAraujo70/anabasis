@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::cli::spec_parent_dir;
 use crate::formal::FormalStatus;
 use crate::lifecycle::{Workbench, create_unique_dir, utc_timestamp, verify_clean_worktree};
 use crate::mutant::{self, ValidatedPatch};
@@ -476,13 +477,6 @@ fn not_run_item(name: String, patch: ValidatedPatch, reason: String) -> MutantSu
         evidence_dir: None,
         runs: Vec::new(),
     }
-}
-
-fn spec_parent_dir(spec_path: &Path) -> &Path {
-    spec_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 fn sanitize_dir_segment(raw: &str) -> String {

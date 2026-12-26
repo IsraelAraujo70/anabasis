@@ -240,6 +240,13 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
+/// Adds `path` to a list of folders to look in, unless it is empty or already there.
+pub(crate) fn push_unique(paths: &mut Vec<PathBuf>, path: &Path) {
+    if !path.as_os_str().is_empty() && !paths.iter().any(|existing| existing == path) {
+        paths.push(path.to_path_buf());
+    }
+}
+
 pub(crate) fn resolve_under(base: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
