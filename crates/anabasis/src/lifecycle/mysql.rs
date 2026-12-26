@@ -482,6 +482,14 @@ pub(super) fn grant_role(conn: &mut Conn, db: &DatabaseConfig, database: &str) -
     };
     validate_pg_ident(&role.name, "database.role.name")?;
     let user = format!("'{}'@'%'", role.name);
+    // In a GRANT, the `_` of a name is any character, so `shop_1` would be `shopA1` too. With
+    // `partial_revokes` (8.0) it is only itself, and a `\\` would be of the name.
+    let literal: Option<(String, String)> =
+        conn.query_first("SHOW VARIABLES LIKE 'partial_revokes'")?;
+    let only = match literal {
+        Some((_, on)) if on == "ON" => database.to_string(),
+        _ => database.replace('_', "\\_"),
+    };
     let password = role.password.replace('\\', "\\\\").replace('\'', "\\'");
     for sql in [
         format!("CREATE USER IF NOT EXISTS {user} IDENTIFIED BY '{password}'"),
@@ -489,7 +497,7 @@ pub(super) fn grant_role(conn: &mut Conn, db: &DatabaseConfig, database: &str) -
         format!("REVOKE ALL PRIVILEGES ON *.* FROM {user}"),
         format!("REVOKE GRANT OPTION ON *.* FROM {user}"),
         format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE, CREATE TEMPORARY TABLES ON `{database}`.* TO {user}"
+            "GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE, CREATE TEMPORARY TABLES ON `{only}`.* TO {user}"
         ),
     ] {
         conn.query_drop(sql).with_context(|| {
@@ -549,6 +557,52 @@ mod tests {
         empty_clone(&mut conn, &clean, &name).unwrap();
         assert!(Shape::of(&mut conn, &name).unwrap().is_none());
         mysql_db::run_all(&mut conn, &format!("DROP DATABASE {clean}")).unwrap();
+    }
+
+    #[test]
+    fn the_role_does_not_reach_a_database_with_almost_the_same_name() {
+        let Ok(url) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+            return;
+        };
+        let pid = std::process::id();
+        let (own, other) = (format!("t{pid}_own"), format!("t{pid}Xown"));
+        let user = format!("t{pid}_reader");
+        let mut conn = admin(&url).unwrap();
+        for name in [&own, &other] {
+            let sql = format!("CREATE DATABASE {name}; CREATE TABLE {name}.a (id INT)");
+            mysql_db::run_all(&mut conn, &sql).unwrap();
+        }
+        let port = mysql_db::parse_url(&url).unwrap().get_tcp_port();
+        let db: DatabaseConfig = serde_yaml::from_str(&format!(
+            "{{ kind: mysql, port: {port}, database: {own}, role: {{ name: {user}, password: verify-r }} }}"
+        ))
+        .unwrap();
+        let role_url = mysql_db::url_of(&db, port).unwrap();
+        let has_partial = conn.server_version() >= (8, 0, 16);
+        let modes = if has_partial {
+            &["OFF", "ON"][..]
+        } else {
+            &["-"]
+        };
+        for mode in modes {
+            if has_partial {
+                let set = format!("SET GLOBAL partial_revokes = {mode}");
+                conn.query_drop(set).unwrap();
+            }
+            grant_role(&mut conn, &db, &own).unwrap();
+            let read =
+                |name: &str| mysql_db::query(&role_url, &format!("SELECT id FROM {name}.a"), &[]);
+            let (mine, not_mine) = (read(&own), read(&other));
+            mysql_db::run_all(&mut conn, &format!("DROP USER '{user}'@'%'")).unwrap();
+            if has_partial {
+                conn.query_drop("SET GLOBAL partial_revokes = OFF").unwrap();
+            }
+            mine.unwrap_or_else(|e| panic!("{mode}: {e:#}"));
+            let why = format!("{:#}", not_mine.expect_err(mode));
+            assert!(why.contains("denied"), "{mode}: {why}");
+        }
+        let drop = format!("DROP DATABASE {own}; DROP DATABASE {other}");
+        mysql_db::run_all(&mut conn, &drop).unwrap();
     }
 
     #[test]
