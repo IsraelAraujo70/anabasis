@@ -1081,3 +1081,22 @@ steps:
         "each spec must receive a distinct ANABASIS_RANDOM_UUID: {uuids:?}"
     );
 }
+
+/// A run finds the compose file at the root of the repository, wherever `anabasis.yaml` is.
+#[test]
+fn e2e_doctor_looks_for_the_compose_file_where_a_run_does() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("verify")).unwrap();
+    let config = dir.path().join("verify/anabasis.yaml");
+    let text = "repo: ..\nservices: { api: { url: 'http://127.0.0.1:1' } }\ncompose: { file: compose.yml }\n";
+    std::fs::write(&config, text).unwrap();
+    let compose_file = || {
+        let (_, stdout, report, stderr) = run_cli(&config, &["doctor"], &[]);
+        let checks = report["checks"].as_array().cloned().unwrap_or_default();
+        let found = checks.into_iter().find(|c| c["name"] == "compose_file");
+        found.unwrap_or_else(|| panic!("{stdout}\n{stderr}"))["status"].clone()
+    };
+    assert_eq!(compose_file(), "fail");
+    std::fs::write(dir.path().join("compose.yml"), "services: {}\n").unwrap();
+    assert_eq!(compose_file(), "ok");
+}

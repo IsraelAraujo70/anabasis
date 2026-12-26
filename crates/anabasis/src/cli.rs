@@ -1438,14 +1438,10 @@ pub fn run_doctor(workbench: &Workbench, config_path: &Path) -> DoctorReport {
         }
 
         if let Some(compose) = &cfg.compose {
-            let file_path = {
-                let p = Path::new(&compose.file);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    workbench.config_dir.join(p)
-                }
-            };
+            // Where a run looks: in the worktree, made from the repository, and then here.
+            let config_dir = &workbench.config_dir;
+            let root = workbench.repo.as_ref().unwrap_or(config_dir);
+            let file_path = containers::resolve_file(root, config_dir, &compose.file);
             if file_path.is_file() {
                 checks.push(DoctorCheck {
                     name: "compose_file".to_string(),

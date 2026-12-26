@@ -798,7 +798,7 @@ pub fn check_docker_compose() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn resolve_file(primary: &Path, fallback: &Path, raw: &str) -> PathBuf {
+pub(crate) fn resolve_file(primary: &Path, fallback: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
         return p.to_path_buf();
