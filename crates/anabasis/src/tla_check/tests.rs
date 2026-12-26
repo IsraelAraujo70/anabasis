@@ -990,3 +990,195 @@ fn a_model_given_as_text_is_not_read_from_the_disk() {
         assert_eq!(result.actual, wanted, "{rule}");
     }
 }
+
+#[test]
+fn wide_unchanged_const_fold_and_quick_order_guards_preserve_semantics() {
+    // 70 variables (>32 and >64) with constant-folded IF/AND/OR branches and
+    // integer order guards (`>`, `<=`, `<`, `>=`) in both 1 and 4 workers.
+    let vars: Vec<String> = (0..70).map(|i| format!("v{i}")).collect();
+    let var_list = vars.join(", ");
+    let init_rest = (1..70)
+        .map(|i| format!("v{i} = 0"))
+        .collect::<Vec<_>>()
+        .join(" /\\ ");
+    let unchanged_except_0 = (1..70)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unchanged_except_69 = (0..69)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let spec = format!(
+        r#"---- MODULE Wide70 ----
+EXTENDS Naturals
+CONSTANTS MutantOn, DeadBranch
+VARIABLES {var_list}
+vars == <<{var_list}>>
+Init == v0 = 0 /\ {init_rest}
+Inc0 ==
+    /\ v0 < 3
+    /\ v0 >= 0
+    /\ IF MutantOn THEN v0' = v0 + 2 ELSE v0' = v0 + 1
+    /\ UNCHANGED <<{unchanged_except_0}>>
+Inc69 ==
+    /\ v0 > 0
+    /\ v69 <= 1
+    /\ v69' = v69 + 1
+    /\ UNCHANGED <<{unchanged_except_69}>>
+Dead ==
+    /\ DeadBranch
+    /\ v0' = 1 \div 0
+    /\ UNCHANGED <<{unchanged_except_0}>>
+Next == Inc0 \/ Inc69 \/ Dead
+Spec == Init /\ [][Next]_vars
+FairSpec == Spec /\ WF_vars(Next)
+Safe == v0 <= 3 /\ v69 <= 2
+LivenessBad == <>(v69 = 9)
+====
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = write(dir.path(), "Wide70.tla", &spec);
+    let cases = [
+        (
+            "safe.cfg",
+            "SPECIFICATION Spec\nCONSTANTS MutantOn = FALSE DeadBranch = FALSE\nINVARIANT Safe\n",
+            false,
+            Actual::Pass,
+            Some(10u64),
+        ),
+        (
+            "mutant.cfg",
+            "SPECIFICATION Spec\nCONSTANTS MutantOn = TRUE DeadBranch = FALSE\nINVARIANT Safe\n",
+            false,
+            Actual::Violates {
+                kind: "invariant".into(),
+                name: "Safe".into(),
+            },
+            None,
+        ),
+        (
+            "live.cfg",
+            "SPECIFICATION FairSpec\nCONSTANTS MutantOn = FALSE DeadBranch = FALSE\nPROPERTY LivenessBad\n",
+            false,
+            Actual::Violates {
+                kind: "property".into(),
+                name: "LivenessBad".into(),
+            },
+            None,
+        ),
+        (
+            "dead.cfg",
+            "SPECIFICATION Spec\nCONSTANTS MutantOn = FALSE DeadBranch = FALSE\n",
+            true,
+            Actual::Violates {
+                kind: "deadlock".into(),
+                name: "Deadlock".into(),
+            },
+            None,
+        ),
+    ];
+    for (cfg_name, cfg_body, check_deadlock, expected, expected_distinct) in cases {
+        let cfg_path = write(dir.path(), cfg_name, cfg_body);
+        let one = run_model(
+            &spec_path,
+            &cfg_path,
+            Limits {
+                check_deadlock,
+                workers: 1,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(one.actual, expected, "{cfg_name}");
+        if let Some(d) = expected_distinct {
+            assert_eq!(one.distinct, d, "{cfg_name}");
+        }
+        let four = run_model(
+            &spec_path,
+            &cfg_path,
+            Limits {
+                check_deadlock,
+                workers: 4,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            (four.actual, four.distinct, four.generated, four.depth),
+            (one.actual, one.distinct, one.generated, one.depth),
+            "{cfg_name}: workers=4 must match workers=1"
+        );
+    }
+}
+
+#[test]
+fn action_or_with_true_still_enumerates_both_disjuncts_and_non_int_order_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    // (1) `TRUE \/ ...` inside an action must NOT fold away the right disjunct.
+    let or_spec = r#"---- MODULE OrAct ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (TRUE \/ x' = 2) /\ (x' = 1 \/ x' = 2) /\ x = 0
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let p = write(dir.path(), "OrAct.tla", or_spec);
+    let c = write(dir.path(), "OrAct.cfg", "SPECIFICATION Spec\n");
+    let r = run_model(
+        &p,
+        &c,
+        Limits {
+            workers: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r.actual, Actual::Pass);
+    assert_eq!(r.distinct, 3);
+    // 1 init + 2 from TRUE branch + 1 from x'=2 branch = 4 generated (would be 3 if folded!).
+    assert_eq!(r.generated, 4);
+
+    // (2) `TRUE \/ (1 \div 0 = 0)` inside an action must still evaluate and fail, not fold.
+    let err_or = r#"---- MODULE OrErr ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (TRUE \/ (1 \div 0 = 0)) /\ x' = x
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let p2 = write(dir.path(), "OrErr.tla", err_or);
+    let c2 = write(dir.path(), "OrErr.cfg", "SPECIFICATION Spec\n");
+    let r2 = run_model(
+        &p2,
+        &c2,
+        Limits {
+            workers: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(matches!(r2.actual, Actual::Error(_)), "got {:?}", r2.actual);
+
+    // (3) Non-integer value in `<, <=, >, >=` guard must fall back to the plan and error.
+    for op in ["<", "<=", ">", ">="] {
+        let bad = format!(
+            "---- MODULE BadCmp ----\nEXTENDS Naturals\nVARIABLE x\n\
+             Init == x = \"str\"\nNext == x {op} 0 /\\ x' = x\nSpec == Init /\\ [][Next]_x\n====\n"
+        );
+        let bp = write(dir.path(), "BadCmp.tla", &bad);
+        let bc = write(dir.path(), "BadCmp.cfg", "SPECIFICATION Spec\n");
+        let br = run_model(
+            &bp,
+            &bc,
+            Limits {
+                workers: 1,
+                ..Limits::default()
+            },
+        );
+        assert!(
+            matches!(br.actual, Actual::Error(_)),
+            "op `{op}` on string must error, got {:?}",
+            br.actual
+        );
+    }
+}

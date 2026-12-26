@@ -1670,6 +1670,11 @@ enum QKind {
     Def(&'static Def),
     /// `c \in t`
     Has(Value),
+    /// anabasis: integer order comparisons `t < c`, `t <= c`, `t > c`, `t >= c`
+    Lt(i64),
+    Le(i64),
+    Gt(i64),
+    Ge(i64),
 }
 impl QTerm {
     #[inline]
@@ -1707,6 +1712,10 @@ impl QTest {
                 _ => return None,
             },
             (QKind::Has(x), Value::Set(s)) if matches!(s.k, SetK::Enum(_)) => s.contains(x).ok()?,
+            (QKind::Lt(i), Value::Int(x)) => x < i,
+            (QKind::Le(i), Value::Int(x)) => x <= i,
+            (QKind::Gt(i), Value::Int(x)) => x > i,
+            (QKind::Ge(i), Value::Int(x)) => x >= i,
             (QKind::Val(y), x) => same(x, y)?,
             (QKind::Def(d), x) => match d.cache.borrow().as_ref() {
                 Some(y) if plain(y) => same(x, y)?,
@@ -1816,6 +1825,44 @@ fn qtest(n: N, sc: &Rc<Sc>) -> Option<QTest> {
         E::App { args, r, .. } if args.is_empty() && matches!(r.get(), Res::Decl(_)) => return Some(QTest { t: qterm(n, sc, 0)?, k: QKind::Bool(true), want: true }),
         E::Dot { .. } => return Some(QTest { t: qterm(n, sc, 0)?, k: QKind::Bool(true), want: true }),
         E::Op(K::Not, a) => return Some(QTest { t: qterm(&a[0], sc, 0)?, k: QKind::Bool(true), want: false }),
+        // anabasis: integer order comparisons against constants (e.g. `left > 0`, `crashes < N`)
+        E::App { args, r, .. } if args.len() == 2 => {
+            let Res::Def(d) = r.get() else { return None };
+            if d.over.get().is_some() {
+                return None;
+            }
+            let arith = d.builtin.get()?.arith;
+            if !(3..=6).contains(&arith) {
+                return None;
+            }
+            let named = matches!(&args[0].e, E::App { args: a0, r: r0, .. } if a0.is_empty() && !matches!(r0.get(), Res::Decl(_)));
+            let rhs = match &args[1].e {
+                E::Num(v) => Some(*v),
+                E::App { args: ra, r: rr, .. } if ra.is_empty() => match rr.get() {
+                    Res::Decl(d) if !d.is_var && d.subst.get().is_none() => match d.value.borrow().as_ref() {
+                        Some(Value::Int(v)) => Some(*v),
+                        _ => None,
+                    },
+                    Res::Local => match qconst(&args[1], sc, 0) {
+                        Some(Value::Int(v)) => Some(v),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => match qconst(&args[1], sc, 0) {
+                    Some(Value::Int(v)) => Some(v),
+                    _ => None,
+                },
+            }?;
+            let kind = match arith {
+                3 => QKind::Lt(rhs),
+                4 => QKind::Gt(rhs),
+                5 => QKind::Le(rhs),
+                6 => QKind::Ge(rhs),
+                _ => unreachable!(),
+            };
+            return Some(QTest { t: qterm(&args[0], sc, 0).filter(|_| !named)?, k: kind, want: true });
+        }
         E::Op(k, _) => k,
         _ => return None,
     };
@@ -3541,11 +3588,76 @@ impl Comp {
         }
     }
 
+    /// anabasis: static boolean value of `n` when it is a literal or known constant binding
+    /// (zero runtime evaluation or error is possible). `allow_or` is false in action context,
+    /// where `TRUE \/ action` must still enumerate both disjuncts.
+    fn const_bool(&self, n: N, sc: &Rc<Sc>, depth: u32, allow_or: bool) -> Option<bool> {
+        if depth > 8 {
+            return None;
+        }
+        match &n.e {
+            E::Bool(b) => Some(*b),
+            E::App { name, args, r, .. } if args.is_empty() => match r.get() {
+                Res::Decl(d) if !d.is_var && d.subst.get().is_none() => match d.value.borrow().as_ref() {
+                    Some(Value::Bool(b)) => Some(*b),
+                    _ => None,
+                },
+                Res::Local => match lookup(sc, *name) {
+                    Found::Const(Value::Bool(b)) => Some(b),
+                    Found::Arg(a) => match &a.k {
+                        ScK::Arg { bd: ArgBd::Const(Value::Bool(b)), .. } => Some(*b),
+                        ScK::Arg { node, sc: asc, bd: ArgBd::ByName { .. }, .. } => self.const_bool(node, asc, depth + 1, allow_or),
+                        _ => None,
+                    },
+                    Found::Let(def_sc, head) => match &def_sc.k {
+                        ScK::Let { d, .. } if d.params.is_empty() => self.const_bool(&d.body, &head, depth + 1, allow_or),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            E::Op(K::Not, a) => self.const_bool(&a[0], sc, depth + 1, allow_or).map(|b| !b),
+            E::Op(K::And, a) => {
+                for x in a {
+                    if !self.const_bool(x, sc, depth + 1, allow_or)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            E::Op(K::Or, a) if allow_or => {
+                for x in a {
+                    if self.const_bool(x, sc, depth + 1, true)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
     fn op(&mut self, n: N, k: K, a: &'static [Node], sc: &Rc<Sc>) -> CE {
         match k {
             K::And | K::Or => {
-                let ces: Vec<CE> = a.iter().map(|x| self.expr(x, sc)).collect();
                 let stop = k == K::Or;
+                // anabasis: fold constant-boolean prefixes without compiling unreachable tail
+                let mut ces = Vec::with_capacity(a.len());
+                let mut prefix = true;
+                for x in a {
+                    if prefix {
+                        match self.const_bool(x, sc, 0, true) {
+                            Some(b) if b == stop => return Box::new(move |_| Ok(Value::Bool(stop))),
+                            Some(_) => continue,
+                            None => prefix = false,
+                        }
+                    }
+                    ces.push(self.expr(x, sc));
+                }
+                if ces.is_empty() {
+                    return Box::new(move |_| Ok(Value::Bool(!stop)));
+                }
                 Box::new(move |cx| {
                     for c in &ces {
                         if truth(c(cx)?)? == stop {
@@ -3635,6 +3747,14 @@ impl Comp {
                 })
             }
             K::If => {
+                // anabasis: fold constant-boolean IF (e.g. mutant switches) so dead branches spend no
+                // compiler budget and the live branch preserves `shape`/`dshape` for the step cache.
+                if let Some(b) = self.const_bool(&a[0], sc, 0, true) {
+                    let live = self.expr(if b { &a[1] } else { &a[2] }, sc);
+                    self.shape_ok = self.shape.is_some();
+                    self.dshape_ok = self.dshape.is_some();
+                    return live;
+                }
                 let c: Rc<CE> = Rc::new(self.expr(&a[0], sc));
                 let t = self.expr(&a[1], sc);
                 let dt = self.dshape.take();
@@ -3964,6 +4084,8 @@ impl Comp {
         }
         let structural = match &n.e {
             E::Op(K::Or, _) | E::Let { .. } | E::Quant { forall: false, .. } => true,
+            // anabasis: descend through constant-boolean IF so the live branch keeps its skeleton
+            E::Op(K::If, a) if self.const_bool(&a[0], sc, 0, true).is_some() => true,
             E::App { r, .. } => matches!(r.get(), Res::Def(d) if d.over.get().unwrap_or(d).builtin.get().is_none()),
             _ => false,
         };
@@ -4019,7 +4141,23 @@ impl Comp {
                 K::And => {
                     self.quick_open = quick;
                     // (the first conjunct starts with the same assignments as the conjunction itself)
-                    let items: Vec<AE> = a.iter().enumerate().map(|(i, x)| if i == 0 { self.act_inner(x, sc) } else { self.act(x, sc) }).collect();
+                    // anabasis: fold constant-boolean prefixes (e.g. `Faults /\ ...` when Faults=FALSE)
+                    let mut items = Vec::with_capacity(a.len());
+                    let mut prefix = true;
+                    for x in a {
+                        if prefix {
+                            // Never fold `\/` inside an action: `TRUE \/ act` must enumerate both disjuncts.
+                            match self.const_bool(x, sc, 0, false) {
+                                Some(true) => continue,
+                                Some(false) => {
+                                    self.quick_open = false;
+                                    return Box::new(|_, _| Ok(()));
+                                }
+                                None => prefix = false,
+                            }
+                        }
+                        items.push(if items.is_empty() { self.act_inner(x, sc) } else { self.act(x, sc) });
+                    }
                     if items.is_empty() {
                         return Box::new(|_, k| k());
                     }
@@ -4054,6 +4192,15 @@ impl Comp {
                     })
                 }
                 K::If => {
+                    // anabasis: fold constant-boolean IF in actions (e.g. mutant switches) so dead
+                    // branches spend no compiler budget and `quick_open` / `skel` stay intact.
+                    if let Some(b) = self.const_bool(&a[0], sc, 0, true) {
+                        self.quick_open = quick;
+                        self.top = desc;
+                        let it = self.act_inner(if b { &a[1] } else { &a[2] }, sc);
+                        self.skel_out = self.skel.take();
+                        return it;
+                    }
                     let c = self.expr(&a[0], sc);
                     let (t, e) = (self.act_inner(&a[1], sc), self.act_inner(&a[2], sc));
                     Box::new(move |cx, k| if truth(c(cx)?)? { t(cx, k) } else { e(cx, k) })
@@ -4144,13 +4291,17 @@ impl Comp {
                 }
                 K::Unchanged => {
                     let mut idxs = vec![];
-                    if !self.unchanged_vars(&a[0], &mut idxs, 0) || idxs.len() > 32 {
+                    // anabasis: support arbitrarily many variables and variable indices >= 64
+                    if !self.unchanged_vars(&a[0], &mut idxs, 0) {
                         return fb_act(n, sc);
                     }
-                    let mut seen: u64 = 0;
+                    let max_idx = idxs.iter().copied().max().unwrap_or(0) as usize;
+                    let mut seen = vec![0u64; (max_idx / 64) + 1];
                     let distinct = idxs.iter().all(|&i| {
-                        let fresh = i < 64 && seen & (1 << i) == 0;
-                        seen |= 1 << (i & 63);
+                        let w = (i as usize) / 64;
+                        let bit = 1u64 << ((i as usize) % 64);
+                        let fresh = seen[w] & bit == 0;
+                        seen[w] |= bit;
                         fresh
                     });
                     Box::new(move |cx, k| {
@@ -4181,23 +4332,23 @@ impl Comp {
                             // (a comparison with the next state: not something an entry describes)
                             cx.rec.borrow_mut().bad = true;
                         }
-                        let mut set: u32 = 0;
+                        let mut set: Vec<u32> = Vec::new();
                         let mut r: R<()> = Ok(());
                         let mut go_on = true;
-                        for (j, &i) in idxs.iter().enumerate() {
-                            let i = i as usize;
-                            if cx.nxt.is_undef(i) {
-                                let v = cx.cur.get(i);
+                        for &i in &idxs {
+                            let idx = i as usize;
+                            if cx.nxt.is_undef(idx) {
+                                let v = cx.cur.get(idx);
                                 if matches!(v, Value::Undef) {
                                     r = bail();
                                     go_on = false;
                                     break;
                                 }
-                                cx.nxt.set(i, v);
+                                cx.nxt.set(idx, v);
                                 ev.n_assigned.set(ev.n_assigned.get() + 1);
-                                set |= 1 << j;
+                                set.push(i);
                             } else {
-                                match val_eq(&cx.nxt.get(i), &cx.cur.get(i)) {
+                                match val_eq(&cx.nxt.get(idx), &cx.cur.get(idx)) {
                                     Ok(true) => {}
                                     Ok(false) => {
                                         go_on = false;
@@ -4214,12 +4365,10 @@ impl Comp {
                         if go_on {
                             r = k();
                         }
-                        for j in (0..idxs.len()).rev() {
-                            if set & (1 << j) != 0 {
-                                cx.nxt.clear(idxs[j] as usize);
-                            }
+                        for &i in set.iter().rev() {
+                            cx.nxt.clear(i as usize);
                         }
-                        ev.n_assigned.set(ev.n_assigned.get() - set.count_ones() as i64);
+                        ev.n_assigned.set(ev.n_assigned.get() - set.len() as i64);
                         r
                     })
                 }
