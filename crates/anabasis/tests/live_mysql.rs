@@ -350,6 +350,30 @@ fn each_run_gets_the_database_as_the_template_has_it() {
     assert_eq!(made(&mut shop.conn_to(&shop.name)), before);
 }
 
+/// As two projects do on one server. Each one reads the triggers of the server, and closes who is in
+/// its own database.
+#[test]
+fn two_databases_are_put_back_at_the_same_time() {
+    let Some(server) = server() else { return };
+    let shops = ["one", "two"].map(|test| old_shop(&server, test));
+    std::thread::scope(|scope| {
+        for shop in &shops {
+            scope.spawn(|| {
+                shop.make_template().unwrap();
+                shop.clone_it();
+                let clean = dump(shop, &shop.name);
+                for _ in 0..60 {
+                    let mut service = shop.conn_to(&shop.name);
+                    all(&mut service, "INSERT INTO import_line VALUES ('B', 1)");
+                    shop.clone_it();
+                    assert!(service.query_drop("SELECT 1").is_err(), "it was closed");
+                }
+                assert_eq!(dump(shop, &shop.name), clean);
+            });
+        }
+    });
+}
+
 #[test]
 fn a_value_of_an_old_database_is_read_as_it_is() {
     let Some(server) = server() else { return };
