@@ -924,10 +924,7 @@ fn environment_of(
     };
     // Started here, with the environment that the spec asks for. The system may still hide it: a
     // program with capabilities, such as a `node` that may take port 80.
-    let by_hook = (config.lifecycle.as_ref()).is_some_and(|hooks| hooks.up.is_some());
-    let started_here = svc.pid.is_some()
-        && !by_hook
-        && (config.services.get(&svc.name)).is_some_and(|svc| svc.start.is_some());
+    let started_here = svc.pid.is_some() && config.starts(&svc.name);
     let denied = |e: &anyhow::Error| {
         e.downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)

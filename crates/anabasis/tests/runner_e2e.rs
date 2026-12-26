@@ -409,8 +409,6 @@ fn e2e_a_service_started_here_that_hides_its_environment_still_runs() {
     std::fs::write(dir.path().join("server.py"), server).unwrap();
     let config = dir.path().join("anabasis.yaml");
     let service = format!("start: exec python3 server.py, port: {port}");
-    let text = format!("version: 2\nservices: {{ app: {{ {service} }} }}\n");
-    std::fs::write(&config, text).unwrap();
     let spec = dir.path().join("spec.yaml");
     std::fs::write(
         &spec,
@@ -419,14 +417,20 @@ fn e2e_a_service_started_here_that_hides_its_environment_still_runs() {
          expect: { status: 200 } }\n",
     )
     .unwrap();
-    let out = dir.path().join("out");
-    let (code, res, stderr) = run_cli(&config, &spec, &["--out", out.to_str().unwrap()]);
-    assert_eq!(code, 0, "{res} {stderr}");
-    // Nothing is hidden from root.
-    let steps = std::fs::read_to_string(out.join("steps.jsonl")).unwrap();
-    let hidden = steps.contains("the system hides it");
-    assert!(hidden || steps.contains("dead proxy confirmed"), "{steps}");
-    assert_eq!(res["warning"].is_string(), hidden, "{res}");
+    // Level 1, and Level 2 with a `pid_file`, which another check reads before the first step.
+    for (level, more) in [("1", ""), ("2", "slots: { default: 1 }\n")] {
+        let service = format!("{service}, pid_file: app-{level}.pid");
+        let text = format!("version: 2\nservices: {{ app: {{ {service} }} }}\n{more}");
+        std::fs::write(&config, text).unwrap();
+        let out = dir.path().join(format!("out-{level}"));
+        let (code, res, stderr) = run_cli(&config, &spec, &["--out", out.to_str().unwrap()]);
+        assert_eq!(code, 0, "level {level}: {res} {stderr}");
+        // Nothing is hidden from root.
+        let steps = std::fs::read_to_string(out.join("steps.jsonl")).unwrap();
+        let hidden = steps.contains("the system hides it");
+        assert!(hidden || steps.contains("dead proxy confirmed"), "{steps}");
+        assert_eq!(res["warning"].is_string(), hidden, "{res}");
+    }
 }
 
 #[test]
