@@ -51,7 +51,9 @@ pub(crate) use conformance::{
     LIMIT_ADVICE, collect_declared_actions as declared_actions, everystate_json_to_serde,
     state_to_json_map,
 };
-pub(crate) use coverage::{BfsNode, hash_state, state_passes_constraints};
+pub(crate) use coverage::{
+    BfsNode, Hit, hash_state, search_actions, state_passes_constraints, steps_checker,
+};
 pub use coverage::{
     CoveredAction, ModelCoverageReport, SuiteFormalRun, UncoveredAction, WitnessBudget,
     WitnessStatus, WitnessStep, compute_model_coverage, compute_model_coverage_and_risk,

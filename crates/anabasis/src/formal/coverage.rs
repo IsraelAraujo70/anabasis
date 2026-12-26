@@ -365,12 +365,23 @@ pub(crate) struct BfsNode {
     pub(crate) depth: usize,
 }
 
-fn search_minimal_witnesses(
-    model: &Model,
-    targets: &BTreeSet<String>,
-    budget: WitnessBudget,
-) -> Result<WitnessSearchResult> {
-    let ck = Checker::new(
+/// Where a search first fired an action: in the step from the node `from` to `state`.
+pub(crate) struct Hit {
+    pub(crate) from: usize,
+    pub(crate) action_idx: usize,
+    pub(crate) state: StateRef,
+    pub(crate) states_explored: usize,
+}
+
+pub(crate) struct ActionSearch {
+    pub(crate) nodes: Vec<BfsNode>,
+    pub(crate) hits: BTreeMap<String, Hit>,
+    pub(crate) hit_budget: bool,
+}
+
+/// A checker that only gives the steps of `model`.
+pub(crate) fn steps_checker(model: &Model) -> Checker<'_> {
+    Checker::new(
         model,
         CheckOptions {
             check_deadlock: false,
@@ -381,8 +392,43 @@ fn search_minimal_witnesses(
             continuation: false,
             coverage: false,
         },
-    );
+    )
+}
 
+fn search_minimal_witnesses(
+    model: &Model,
+    targets: &BTreeSet<String>,
+    budget: WitnessBudget,
+) -> Result<WitnessSearchResult> {
+    let ck = steps_checker(model);
+    let search = search_actions(&ck, model, targets, budget)?;
+    let touched = changed_variables(&ck, model, &search, budget)?;
+    let witness = |(action, hit): (&String, &Hit)| {
+        let steps = reconstruct_witness(model, &search.nodes, hit);
+        let states_explored = hit.states_explored;
+        (
+            action.clone(),
+            FoundWitness {
+                steps,
+                states_explored,
+            },
+        )
+    };
+    Ok(WitnessSearchResult {
+        witnesses: search.hits.iter().map(witness).collect(),
+        touched,
+        states_explored: search.nodes.len(),
+        hit_budget: search.hit_budget,
+    })
+}
+
+/// Breadth first from `Init`, until each action of `targets` has fired once or `budget` ends.
+pub(crate) fn search_actions(
+    ck: &Checker<'_>,
+    model: &Model,
+    targets: &BTreeSet<String>,
+    budget: WitnessBudget,
+) -> Result<ActionSearch> {
     if let Some(res) = ck.check_assumptions() {
         bail!(
             "TLA+ assumption failed during witness search: {}",
@@ -395,8 +441,7 @@ fn search_minimal_witnesses(
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut visited: HashSet<u64> = HashSet::new();
     let mut remaining = targets.clone();
-    let mut found: BTreeMap<String, FoundWitness> = BTreeMap::new();
-    let mut found_from: BTreeMap<String, usize> = BTreeMap::new();
+    let mut hits: BTreeMap<String, Hit> = BTreeMap::new();
     let mut hit_budget = false;
 
     let init_states = ck
@@ -405,7 +450,7 @@ fn search_minimal_witnesses(
 
     for state in init_states {
         if budget.respect_constraints
-            && !state_passes_constraints(&ck, model, None, &state)
+            && !state_passes_constraints(ck, model, None, &state)
                 .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
         {
             continue;
@@ -449,7 +494,7 @@ fn search_minimal_witnesses(
 
         for (succ_state, &act_raw) in succs.iter().zip(acts.iter()) {
             if budget.respect_constraints
-                && !state_passes_constraints(&ck, model, Some(&cur_state), succ_state)
+                && !state_passes_constraints(ck, model, Some(&cur_state), succ_state)
                     .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
             {
                 continue;
@@ -462,12 +507,12 @@ fn search_minimal_witnesses(
             // already-visited states (e.g. idempotent/self-loop actions) still
             // produce a witness.
             if remaining.remove(act_name) {
-                found_from.insert(act_name.to_string(), cur_idx);
-                let steps = reconstruct_witness(model, &nodes, cur_idx, act_idx, succ_state);
-                found.insert(
+                hits.insert(
                     act_name.to_string(),
-                    FoundWitness {
-                        steps,
+                    Hit {
+                        from: cur_idx,
+                        action_idx: act_idx,
+                        state: succ_state.clone(),
                         states_explored: nodes.len(),
                     },
                 );
@@ -495,11 +540,9 @@ fn search_minimal_witnesses(
         }
     }
 
-    let touched = changed_variables(&ck, model, &nodes, &found_from, budget)?;
-    Ok(WitnessSearchResult {
-        witnesses: found,
-        touched,
-        states_explored: nodes.len(),
+    Ok(ActionSearch {
+        nodes,
+        hits,
         hit_budget,
     })
 }
@@ -524,18 +567,7 @@ fn walked_changes(
     model: &Model,
     budget: WitnessBudget,
 ) -> Result<BTreeMap<String, BTreeSet<usize>>> {
-    let ck = Checker::new(
-        model,
-        CheckOptions {
-            check_deadlock: false,
-            record_graph: false,
-            lncheck: LnCheck::Final,
-            par: None,
-            store: None,
-            continuation: false,
-            coverage: false,
-        },
-    );
+    let ck = steps_checker(model);
     let fail = |e: Box<everystate::intern::Fail>| anyhow!("{}", ck.describe_err(&e, true));
     let nvars = model.vars.len();
     let mut states: Vec<(StateRef, usize)> = Vec::new();
@@ -584,30 +616,29 @@ fn walked_changes(
     Ok(touched)
 }
 
-/// For each action in `found_from` (the node of the search it first fired from), the variables it
-/// changes in the steps it takes from that node. Looked at there, not over the whole search, which
+/// For each action that `search` found, the variables it changes in the steps it takes from the
+/// node it first fired from. Looked at there, not over the whole search, which
 /// stops when every action is found, so what an action changes does not depend on what else is
 /// uncovered.
 fn changed_variables(
     ck: &Checker<'_>,
     model: &Model,
-    nodes: &[BfsNode],
-    found_from: &BTreeMap<String, usize>,
+    search: &ActionSearch,
     budget: WitnessBudget,
 ) -> Result<BTreeMap<String, BTreeSet<usize>>> {
     let nvars = model.vars.len();
-    let by_node: BTreeSet<usize> = found_from.values().copied().collect();
+    let by_node: BTreeSet<usize> = search.hits.values().map(|hit| hit.from).collect();
     let mut touched: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let (mut succs, mut acts) = (Vec::new(), Vec::new());
     for idx in by_node {
-        let cur = &nodes[idx].state;
+        let cur = &search.nodes[idx].state;
         succs.clear();
         acts.clear();
         ck.successors(cur, &mut succs, &mut acts)
             .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
         for (next, &act) in succs.iter().zip(acts.iter()) {
             let name = model.actions[act as usize].part_name();
-            if found_from.get(name) != Some(&idx) {
+            if search.hits.get(name).map(|hit| hit.from) != Some(idx) {
                 continue;
             }
             if budget.respect_constraints
@@ -664,15 +695,9 @@ pub(crate) fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
     Ok(h.finish())
 }
 
-fn reconstruct_witness(
-    model: &Model,
-    nodes: &[BfsNode],
-    parent_idx: usize,
-    final_act_idx: usize,
-    final_state: &StateRef,
-) -> Vec<WitnessStep> {
+fn reconstruct_witness(model: &Model, nodes: &[BfsNode], hit: &Hit) -> Vec<WitnessStep> {
     let mut chain = Vec::new();
-    let mut cursor = Some(parent_idx);
+    let mut cursor = Some(hit.from);
     while let Some(idx) = cursor {
         let node = &nodes[idx];
         let (action, action_label) = match node.action_idx {
@@ -691,11 +716,11 @@ fn reconstruct_witness(
     }
     chain.reverse();
 
-    let act = &model.actions[final_act_idx];
+    let act = &model.actions[hit.action_idx];
     chain.push(WitnessStep {
         action: Some(act.part_name().to_string()),
         action_label: Some(format_action_label(act)),
-        state: state_to_json_map(model, final_state),
+        state: state_to_json_map(model, &hit.state),
     });
     chain
 }
