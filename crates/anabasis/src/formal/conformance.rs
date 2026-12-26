@@ -1099,7 +1099,7 @@ fn pairs_to_map(pairs: &[(String, EverystateJson)]) -> BTreeMap<String, Value> {
         .collect()
 }
 
-pub(super) fn state_to_json_map(model: &Model, state: &StateRef) -> BTreeMap<String, Value> {
+pub(crate) fn state_to_json_map(model: &Model, state: &StateRef) -> BTreeMap<String, Value> {
     model
         .vars
         .iter()
@@ -1114,7 +1114,7 @@ pub(super) fn state_to_json_map(model: &Model, state: &StateRef) -> BTreeMap<Str
         .collect()
 }
 
-fn everystate_json_to_serde(j: &EverystateJson) -> Value {
+pub(crate) fn everystate_json_to_serde(j: &EverystateJson) -> Value {
     match j {
         EverystateJson::Null => Value::Null,
         EverystateJson::Bool(b) => Value::Bool(*b),

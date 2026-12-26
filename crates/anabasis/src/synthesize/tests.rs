@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::config::FormalDefaults;
 use crate::spec::{ReproductionSpec, StatusExpect, Step, deep_merge_state_value};
 
-use super::placeholders::render_yaml_string;
+use super::placeholders::{parse_action_label_params, render_yaml_string};
 use super::*;
 
 fn repo_root() -> PathBuf {

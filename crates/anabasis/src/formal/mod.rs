@@ -34,7 +34,7 @@ mod tests;
 
 /// Stack size (8 MiB) for dedicated `everystate` arena worker threads so
 /// recursive TLA+ operators behave consistently across Linux, macOS, and Windows.
-const EVERYSTATE_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const EVERYSTATE_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default state-space cap for uncovered-action witness BFS.
 pub const DEFAULT_WITNESS_MAX_STATES: usize = 50_000;
@@ -47,12 +47,17 @@ pub use conformance::{
     FormalStatus, VerdictEffect, check_formal_trace, check_formal_trace_on_model,
     effective_conform_options, verdict_effect_for, write_formal_report,
 };
-pub(crate) use conformance::{LIMIT_ADVICE, collect_declared_actions as declared_actions};
+pub(crate) use conformance::{
+    LIMIT_ADVICE, collect_declared_actions as declared_actions, everystate_json_to_serde,
+    state_to_json_map,
+};
+pub(crate) use coverage::{BfsNode, hash_state, state_passes_constraints};
 pub use coverage::{
     CoveredAction, ModelCoverageReport, SuiteFormalRun, UncoveredAction, WitnessBudget,
     WitnessStatus, WitnessStep, compute_model_coverage, compute_model_coverage_and_risk,
     compute_model_coverage_and_risk_on_model, compute_model_coverage_on_model, risk_of_report,
 };
+pub(crate) use model::display_path;
 pub use model::{
     FormalLoadError, FormalLoadErrorKind, LoadedModel, ModelSummary, ResolvedFormalPaths,
     format_tla_constant, load_model, priority_model_files, priority_model_problems,
@@ -73,10 +78,11 @@ pub(crate) use risk::{PRIORITY_FACTOR, mark_priority, order_by as risk_order_by}
 /// Runs `f` inside `everystate::arena::run` on a fresh dedicated OS thread so
 /// repeated formal checks in one process never leak allocations or hit the
 /// once-per-thread arena invariant.
-pub(super) fn run_in_everystate_thread<T, F>(f: F) -> std::result::Result<T, FormalLoadError>
+pub(crate) fn run_in_everystate_thread<T, E, F>(f: F) -> std::result::Result<T, E>
 where
     T: Send + 'static,
-    F: FnOnce() -> std::result::Result<T, FormalLoadError> + Send + 'static,
+    E: From<FormalLoadError> + Send + 'static,
+    F: FnOnce() -> std::result::Result<T, E> + Send + 'static,
 {
     let handle = std::thread::Builder::new()
         .name("anabasis-everystate".to_string())
@@ -100,7 +106,8 @@ where
             Err(FormalLoadError::new(
                 FormalLoadErrorKind::InternalError,
                 format!("everystate worker panicked: {detail}"),
-            ))
+            )
+            .into())
         }
     }
 }

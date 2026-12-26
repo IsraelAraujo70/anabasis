@@ -21,7 +21,13 @@ pub(super) struct NamedAction {
 type Named<'a> = (&'a String, Option<&'a Value>);
 
 impl NamedAction {
-    fn all(place: &str, own: Option<Named>, burst: Vec<Option<Named>>) -> Vec<Self> {
+    fn all(
+        place: &str,
+        action: &Option<String>,
+        params: &Option<Value>,
+        burst: Vec<Option<Named>>,
+    ) -> Vec<Self> {
+        let own = action.as_ref().map(|a| (a, params.as_ref()));
         let named = |place, (action, params): Named| Self {
             place,
             action: action.clone(),
@@ -41,10 +47,8 @@ impl NamedAction {
         let burst = observe.burst.iter().map(Option::as_ref);
         Self::all(
             place,
-            observe
-                .action
-                .as_ref()
-                .map(|a| (a, observe.params.as_ref())),
+            &observe.action,
+            &observe.params,
             burst
                 .map(|b| b.map(|b| (&b.action, b.params.as_ref())))
                 .collect(),
@@ -57,10 +61,8 @@ impl NamedAction {
         let burst = observation.burst.iter().map(Option::as_ref);
         Self::all(
             &place,
-            observation
-                .action
-                .as_ref()
-                .map(|a| (a, observation.params.as_ref())),
+            &observation.action,
+            &observation.params,
             burst
                 .map(|b| b.map(|b| (&b.action, b.params.as_ref())))
                 .collect(),

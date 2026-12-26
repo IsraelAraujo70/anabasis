@@ -302,7 +302,7 @@ fn the_risk_of_an_action_does_not_depend_on_what_else_is_uncovered() {
             report
                 .uncovered_actions
                 .retain(|u| !covered.contains(&u.action.as_str()));
-            Ok(risk_of_report(&loaded, &report).unwrap())
+            Ok::<_, FormalLoadError>(risk_of_report(&loaded, &report).unwrap())
         })
         .unwrap()
     };

@@ -123,7 +123,7 @@ mod tests {
 
     use super::*;
     use crate::config::FormalDefaults;
-    use crate::formal::{load_model, run_in_everystate_thread};
+    use crate::formal::{FormalLoadError, load_model, run_in_everystate_thread};
     use crate::spec::FormalSpec;
 
     /// `edit` changes the text of the fixture `WalletOutbox`.
@@ -144,7 +144,7 @@ mod tests {
         run_in_everystate_thread(move || {
             let roots = vec![dir.path().to_path_buf()];
             let loaded = load_model(&formal, &FormalDefaults::default(), &roots)?;
-            Ok(test(&loaded.model))
+            Ok::<_, FormalLoadError>(test(&loaded.model))
         })
         .unwrap()
     }

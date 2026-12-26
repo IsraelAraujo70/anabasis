@@ -15,12 +15,12 @@ use everystate::value::Hasher;
 use serde_json::{Value, json};
 use serde_yaml::Value as Yaml;
 
-use crate::formal::{Relevance, Relevant};
+use crate::formal::{Relevance, Relevant, hash_state, state_to_json_map};
 use crate::json_match;
 use crate::spec::{HttpRequest, Step};
 use crate::synthesize::{
-    ActionMap, How, MappedAction, TraceTransition, expand_transition_steps, hash_state, saved_vars,
-    state_to_json_map, transition_from_action,
+    ActionMap, How, MappedAction, TraceTransition, expand_transition_steps, saved_vars,
+    transition_from_action,
 };
 
 use super::driver::{CandidateEvent, SplitMix64};

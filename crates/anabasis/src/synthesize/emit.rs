@@ -7,17 +7,18 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
+use crate::formal::display_path;
 use crate::spec::{
     BurstAction, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep,
     MAX_CONCURRENT_REQUESTS, ObserveDefaults, ObserveSpec, ReproductionSpec, Role, StatusExpect,
     StatusOneOf, Step, deep_merge_state_value,
 };
 
-use super::SynthesizeOptions;
 use super::action_map::{ActionMap, ConcurrencyConfig, MappedAction};
 use super::observe::Observer;
 use super::placeholders::{interpolate_initial_observe, render_yaml_value};
 use super::trace::{ExtractedTrace, TraceKind, TraceTransition};
+use super::{SynthesizeOptions, SynthesizedSpecSummary};
 
 #[derive(Debug, Clone)]
 pub(super) struct CompiledSpec {
@@ -28,6 +29,23 @@ pub(super) struct CompiledSpec {
     pub(super) actions: Vec<String>,
     /// Actions of the trace that no step runs or waits for.
     pub(super) not_driven: Vec<String>,
+}
+
+impl CompiledSpec {
+    pub(super) fn summary(self, target: &str, out_file: Option<PathBuf>) -> SynthesizedSpecSummary {
+        SynthesizedSpecSummary {
+            id: self.spec.id.clone(),
+            title: self.spec.title.clone(),
+            target: target.to_string(),
+            yaml: out_file.is_none().then_some(self.yaml),
+            out_file,
+            steps: self.spec.steps.len(),
+            trace_len: self.trace_len,
+            concurrent_groups: self.concurrent_groups,
+            actions: self.actions,
+            not_driven: self.not_driven,
+        }
+    }
 }
 
 struct ExpandedTransition {
@@ -286,7 +304,16 @@ fn merge_http_steps_into_concurrent(
     let first_idx = chunk.first().map(|c| c.step_index).unwrap_or(1);
     let last_idx = chunk.last().map(|c| c.step_index).unwrap_or(first_idx);
     let name = format!("concurrent-{}-{first_idx}-to-{last_idx}", slugify(action));
+    let burst = chunk.iter().map(|item| item.burst.clone()).collect();
+    concurrent_step(name, &http_steps, burst)
+}
 
+/// The requests of `http_steps` sent together. Each may be answered as in its own step.
+pub(crate) fn concurrent_step(
+    name: String,
+    http_steps: &[&HttpStep],
+    burst: Vec<Option<BurstAction>>,
+) -> HttpConcurrentStep {
     let role = if http_steps.iter().any(|h| h.role == Role::Proof) {
         Role::Proof
     } else {
@@ -298,7 +325,7 @@ fn merge_http_steps_into_concurrent(
     let mut all_statuses: BTreeSet<u16> = BTreeSet::new();
     let mut all_single = true;
     let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
-    for h in &http_steps {
+    for h in http_steps {
         match &h.expect.status {
             StatusExpect::Single(code) => {
                 all_statuses.insert(*code);
@@ -337,11 +364,14 @@ fn merge_http_steps_into_concurrent(
         _ => Vec::new(),
     };
 
+    // Merge post-burst observations and replace action/params with the burst's actions, so
+    // `everystate::conform` accepts any order of the ones that were answered with a success, and
+    // nothing else.
     let mut observe = merge_observations(http_steps.iter().filter_map(|h| h.observe.as_ref()));
     if let Some(obs) = &mut observe {
         obs.action = None;
         obs.params = None;
-        obs.burst = chunk.iter().map(|item| item.burst.clone()).collect();
+        obs.burst = burst;
     }
 
     HttpConcurrentStep {
@@ -359,9 +389,7 @@ fn merge_http_steps_into_concurrent(
     }
 }
 
-pub(crate) fn merge_observations<'a>(
-    obs_iter: impl Iterator<Item = &'a ObserveSpec>,
-) -> Option<ObserveSpec> {
+fn merge_observations<'a>(obs_iter: impl Iterator<Item = &'a ObserveSpec>) -> Option<ObserveSpec> {
     let list: Vec<&ObserveSpec> = obs_iter.collect();
     if list.is_empty() {
         return None;
@@ -653,7 +681,7 @@ fn build_output_formal_spec(
     let tpl = &action_map.formal;
 
     let spec = match &tpl.spec {
-        Some(explicit) if !explicit.trim().is_empty() => normalize_formal_ref(explicit),
+        Some(explicit) if !explicit.trim().is_empty() => display_path(Path::new(explicit)),
         _ => {
             let path = trace.spec_path.as_deref().ok_or_else(|| {
                 anyhow!(
@@ -665,7 +693,7 @@ fn build_output_formal_spec(
     };
 
     let cfg = match &tpl.cfg {
-        Some(explicit) if !explicit.trim().is_empty() => Some(normalize_formal_ref(explicit)),
+        Some(explicit) if !explicit.trim().is_empty() => Some(display_path(Path::new(explicit))),
         _ => trace
             .cfg_path
             .as_deref()
@@ -673,14 +701,6 @@ fn build_output_formal_spec(
     };
 
     Ok(action_map.formal_spec(spec, cfg, silent_run))
-}
-
-fn normalize_formal_ref(raw: &str) -> String {
-    if cfg!(windows) {
-        raw.replace('\\', "/")
-    } else {
-        raw.to_string()
-    }
 }
 
 /// Formats a `.tla`/`.cfg` path for the generated spec's `formal:` block without
@@ -899,14 +919,5 @@ fn normalize_path(path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         out
-    }
-}
-
-pub(crate) fn display_path(path: &Path) -> String {
-    let rendered = path.to_string_lossy();
-    if cfg!(windows) {
-        rendered.replace('\\', "/")
-    } else {
-        rendered.into_owned()
     }
 }

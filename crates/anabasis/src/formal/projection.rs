@@ -638,8 +638,6 @@ fn apply_map_table(
 fn scalar_map_key(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
         other => other.to_string(),
     }
 }
