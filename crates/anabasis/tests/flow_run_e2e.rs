@@ -583,21 +583,21 @@ providers: {{ port_base: {bank} }}
     dir
 }
 
-/// Its defect: it never looks whether the order is already paid. With a limit, that takes one payment
-/// in a second, it does not come to it.
+/// Its defect: it never looks whether the order is already paid. With a limit, one payment in MODE
+/// seconds, it does not come to it.
 const PAID_TWICE: &str = r#"
 import time
 
 paid = []
-last = [-10]
-limited = os.environ.get("MODE") == "limited"
+last = [float("-inf")]
+apart = float(os.environ.get("MODE") or 0)
 
 class Shop(Handler):
     def do_GET(self):
         self.answer(200, {"status": "PAID" if paid else "OPEN"})
     def do_POST(self):
         self.rfile.read(int(self.headers.get("content-length", 0)))
-        if limited and time.monotonic() - last[0] < 1:
+        if time.monotonic() - last[0] < apart:
             return self.answer(429, {})
         last[0] = time.monotonic()
         paid.append(1)
@@ -658,7 +658,7 @@ fn a_429_says_that_it_may_be_a_limit_and_changes_no_result() {
     let too_many = "http_rate_limit: { max: 9, per_ms: 1000 }\n";
 
     // The service has the defect in all of them.
-    for (mode, limit) in [("", ""), ("limited", keeps)] {
+    for (mode, limit) in [("", ""), ("1", keeps)] {
         let (ran, status, warnings) = click(mode, limit, PAID_TWICE_FLOW);
         ran.says(
             1,
@@ -666,7 +666,7 @@ fn a_429_says_that_it_may_be_a_limit_and_changes_no_result() {
         );
         assert_eq!((status, warnings.len()), ("failed".into(), 0));
     }
-    let (ran, status, warnings) = click("limited", "", PAID_TWICE_FLOW);
+    let (ran, status, warnings) = click("60", "", PAID_TWICE_FLOW);
     ran.says(
         0,
         &[
@@ -675,14 +675,14 @@ fn a_429_says_that_it_may_be_a_limit_and_changes_no_result() {
         ],
     );
     assert_eq!((status, warnings.len()), ("passed".into(), 1));
-    let (ran, status, warnings) = click("limited", too_many, PAID_TWICE_FLOW);
+    let (ran, status, warnings) = click("60", too_many, PAID_TWICE_FLOW);
     ran.says(0, &["`max` or `per_ms` may not be what the service takes"]);
     assert!(!ran.log.contains("makes `run` keep"), "{}", ran.log);
     assert_eq!((status, warnings.len()), ("passed".into(), 1));
 
     // The path of the call is in the warning, and a secret of it is not.
     let secret = PAID_TWICE_FLOW.replace("POST('/pay')", "POST('/pay?token=s3cr3t-of-ana')");
-    let (ran, status, warnings) = click("limited", "", &secret);
+    let (ran, status, warnings) = click("60", "", &secret);
     ran.says(0, &["POST /pay?token=<redacted> was answered 429"]);
     assert_eq!((status, warnings.len()), ("passed".into(), 1));
     let warning = warnings[0].as_str().unwrap();
@@ -693,7 +693,7 @@ fn a_429_says_that_it_may_be_a_limit_and_changes_no_result() {
     let takes = PAID_TWICE_FLOW
         .replace("  if (order.status !== 'OPEN') return refused()\n", "")
         .replace("refused, ", "");
-    let (ran, status, warnings) = click("limited", "", &takes);
+    let (ran, status, warnings) = click("60", "", &takes);
     ran.says(
         1,
         &[

@@ -2358,7 +2358,9 @@ rule over it would say nothing.
    or 3xx when it is accepted, 4xx for `refused()`. A 5xx always fails.
    A `429` counts as any 4xx, and has a warning with the call: a rate limit in front of the
    service may have said it, and then the rule of the design never ran. `http_rate_limit`
-   ([3.1](#31-top-level-fields)) makes `run` keep to such a limit.
+   ([3.1](#31-top-level-fields)) makes `run` keep to such a limit. Only the run that is reported is
+   looked at, and only what was answered before its end, so no warning does not prove that there
+   was no `429`.
 4. After each step the service is read, and every `never` is held to it. When something seems
    wrong and it reads more than one place, which are not of the same moment, it is read once more.
 5. `until` reads again until it is true, for the time that it says (`await until(() => ..., { within: '90s' })`,

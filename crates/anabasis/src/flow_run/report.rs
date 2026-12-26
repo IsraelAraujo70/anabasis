@@ -330,7 +330,7 @@ impl Call {
     }
 }
 
-fn calls_of(line: &Value) -> Vec<Call> {
+pub(super) fn calls_of(line: &Value) -> Vec<Call> {
     if line["type"] == "clock" {
         return vec![Call {
             by: "clock".into(),
@@ -534,18 +534,20 @@ impl ScenarioRun {
     }
 
     /// A 429 counts as a refusal of the design, and most often the rule of the design never ran.
-    fn tell_of_limits(&mut self, has_rate_limit: bool) {
+    pub(super) fn tell_of_limits(&mut self, has_rate_limit: bool) {
         let hint = match has_rate_limit {
             false => {
                 "`http_rate_limit: { max, per_ms }` in anabasis.yaml makes `run` keep to the limit"
             }
             true => {
                 "it came with `http_rate_limit` in anabasis.yaml, so its `max` or `per_ms` may not \
-                 be what the service takes, or the limit is another one"
+                 be what the service takes, or the limit is another one, or more calls went at \
+                 once than it takes"
             }
         };
         for step in &self.steps {
-            for call in step.calls.iter().filter(|c| c.status == Some(429)) {
+            let http = step.calls.iter().filter(|c| c.by == "http");
+            for call in http.filter(|c| c.status == Some(429)) {
                 let warning = format!(
                     "line {}: {} {} was answered 429. A rate limit may have said it, and not the \
                      rule that the design has there: {hint}",
