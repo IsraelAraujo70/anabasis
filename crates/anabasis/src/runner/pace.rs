@@ -48,10 +48,38 @@ pub(super) fn paced<T>(
     targets: &[(&str, &str)],
     send: impl FnOnce() -> T,
 ) -> T {
-    let Some(limit) = limit else {
-        return send();
-    };
+    let _on_its_way = wait_for_room(limit, targets);
+    send()
+}
+
+/// Requests that the service may still count: each route has them from when this is dropped, or from
+/// [`OnItsWay::counted_by`].
+pub(super) struct OnItsWay<'a> {
+    limit: Option<&'a HttpRateLimit>,
+    bursts: HashMap<String, usize>,
+    counted_by: Option<Instant>,
+}
+
+impl OnItsWay<'_> {
+    pub(super) fn counted_by(mut self, at: Instant) {
+        self.counted_by = Some(at);
+    }
+}
+
+/// Waits until every route has room for what goes to `targets`. Drop what it gives once each of them
+/// was answered, or is known to have been counted.
+pub(super) fn wait_for_room<'a>(
+    limit: Option<&'a HttpRateLimit>,
+    targets: &[(&str, &str)],
+) -> OnItsWay<'a> {
     let mut bursts: HashMap<String, usize> = HashMap::new();
+    let Some(limit) = limit else {
+        return OnItsWay {
+            limit,
+            bursts,
+            counted_by: None,
+        };
+    };
     for (method, url) in targets {
         *bursts.entry(route(method, url)).or_default() += 1;
     }
@@ -65,17 +93,26 @@ pub(super) fn paced<T>(
             .unwrap_or_default()
     };
     sleep(wait);
-    let out = send();
-    // The service counted each request somewhere before its answer: the latest it can have been.
-    let now = Instant::now();
-    let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
-    for (route, burst) in bursts {
-        let times = answered.entry(route).or_default();
-        times.extend(std::iter::repeat_n(now, burst));
-        let old = times.len().saturating_sub(limit.max as usize);
-        times.drain(..old);
+    OnItsWay {
+        limit: Some(limit),
+        bursts,
+        counted_by: None,
     }
-    out
+}
+
+impl Drop for OnItsWay<'_> {
+    fn drop(&mut self) {
+        let Some(limit) = self.limit else { return };
+        // The service counted each request somewhere before its answer: the latest it can have been.
+        let at = self.counted_by.unwrap_or_else(Instant::now);
+        let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+        for (route, burst) in self.bursts.drain() {
+            let times = answered.entry(route).or_default();
+            times.extend(std::iter::repeat_n(at, burst));
+            let old = times.len().saturating_sub(limit.max as usize);
+            times.drain(..old);
+        }
+    }
 }
 
 #[cfg(test)]

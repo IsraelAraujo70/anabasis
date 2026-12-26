@@ -21,7 +21,7 @@ use super::http::{
     HttpResponse, PreparedRequest, prepare_failure_outcome, prepare_http_request, send_http,
 };
 use super::look::{fetch_all, shown_ask};
-use super::pace::paced;
+use super::pace::wait_for_room;
 use super::template::interpolate_runtime;
 use super::{ExecCtx, StepOutcome};
 
@@ -177,7 +177,6 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         }
     }
     let sent = Value::Array(shown);
-    let before = held_ever(ctx);
     let mut waiting = Vec::new();
     let targets: Vec<(String, String)> = (prepared.iter())
         .filter_map(|p| match p {
@@ -188,27 +187,30 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
     let targets: Vec<(&str, &str)> = (targets.iter())
         .map(|(m, url)| (m.as_str(), url.as_str()))
         .collect();
-    paced(ctx.config.http_rate_limit.as_ref(), &targets, || {
-        let barrier = Arc::new(Barrier::new(prepared.len()));
-        for (request, p) in prepared.into_iter().enumerate() {
-            let (agent, barrier) = (ctx.agent.clone(), barrier.clone());
-            let (tell, response) = channel();
-            let within = s.within;
-            std::thread::spawn(move || {
-                barrier.wait();
-                let _ = tell.send(p.act(&agent, within));
-            });
-            waiting.push(Pending {
-                step: ctx.step,
-                request,
-                response,
-            });
-        }
-    });
+    let on_its_way = wait_for_room(ctx.config.http_rate_limit.as_ref(), &targets);
+    // After the wait, in which a call of a step before may have asked.
+    let before = held_ever(ctx);
+    let barrier = Arc::new(Barrier::new(prepared.len()));
+    for (request, p) in prepared.into_iter().enumerate() {
+        let (agent, barrier) = (ctx.agent.clone(), barrier.clone());
+        let (tell, response) = channel();
+        let within = s.within;
+        std::thread::spawn(move || {
+            barrier.wait();
+            let _ = tell.send(p.act(&agent, within));
+        });
+        waiting.push(Pending {
+            step: ctx.step,
+            request,
+            response,
+        });
+    }
 
     let mut came: BTreeMap<usize, Answer> = BTreeMap::new();
     let started = Instant::now();
     let mut last_news = started;
+    // When the last request was answered, or known to be held.
+    let mut counted = started;
     let mut held = 0;
     let accepted = |came: &BTreeMap<usize, Answer>| {
         let ok = |a: &&Answer| match a {
@@ -222,12 +224,19 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         let known = came.len() + held;
         waiting.retain(|p| match p.poll() {
             Some(answer) => {
+                if matches!(s.acts[p.request], Act::Request(_)) {
+                    counted = Instant::now();
+                }
                 came.insert(p.request, answer);
                 false
             }
             None => true,
         });
-        held = held_ever(ctx) - before;
+        let now_held = held_ever(ctx) - before;
+        if now_held != held {
+            counted = Instant::now();
+        }
+        held = now_held;
         if came.len() + held != known {
             last_news = Instant::now();
         }
@@ -278,6 +287,11 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         sleep(POLL);
     };
 
+    match blocked {
+        0 => on_its_way.counted_by(counted),
+        // Nobody sees how far the others got.
+        _ => drop(on_its_way),
+    }
     let took = accepted(&came);
     ctx.asked = match blocked {
         0 => 0,

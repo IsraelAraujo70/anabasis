@@ -30,6 +30,8 @@ fn check(dir: &Path, args: &[&str]) -> Output {
         .arg("check")
         .args(args)
         .current_dir(dir)
+        // Nothing here may depend on what this machine checked before.
+        .env("CI", "true")
         .output()
         .expect("run anabasis")
 }
@@ -1145,4 +1147,91 @@ never('bad', () => s.bad)
     let steps = &report["checks"][0]["flow"]["story"]["steps"];
     let rows: Vec<_> = (0..3).map(|i| steps[i]["row"].clone()).collect();
     assert_eq!(rows, ["item1", "item1", "item1"], "{steps}");
+}
+
+/// Two counters, so that the search of the design takes long enough to be kept.
+const SLOW: &str = "import { flow, mutant, never, one, POST, scenario } from 'anabasis'
+const w = one('W', { a: 0, b: 0 })
+const tooMuch = mutant('adds too much', 'a is large')
+const addA = flow('add a', { times: 1800 }, async () => {
+  await POST('/a')
+  w.a += tooMuch ? 5000 : 1
+})
+flow('add b', { times: 1800 }, async () => {
+  await POST('/b')
+  w.b += 1
+})
+never('a is large', () => w.a > 1800)
+scenario('one', async () => {
+  await addA()
+})
+";
+
+#[test]
+fn a_model_that_did_not_change_is_not_searched_again() {
+    let dir = project(&[("slow.ts", SLOW)]);
+    let kept = dir.path().join("kept");
+    let run = |args: &[&str], (name, value): (&str, &str)| {
+        let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+            .args(["check", "slow.ts", "--workers", "1"])
+            .args(args)
+            .current_dir(dir.path())
+            .env("ANABASIS_CACHE_DIR", &kept)
+            .env("CI", "")
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        out
+    };
+    let nothing = ("CI", "");
+    let searches = kept.join("searches");
+
+    let first = run(&[], nothing);
+    assert!(json(&first)["reused"].is_null());
+    assert!(!stderr(&first).contains("reuse"), "{}", stderr(&first));
+    let entry = std::fs::read_dir(&searches).unwrap().next().unwrap();
+    let entry = entry.unwrap().path();
+
+    // A comment moves every line, and the scenario is another one.
+    let edited = format!(
+        "// a note\n{}",
+        SLOW.replace("await addA()", "await addA()\n  await addA()")
+    );
+    std::fs::write(dir.path().join("slow.ts"), edited).unwrap();
+    let again = run(&[], nothing);
+    let (report, told) = (json(&again), stderr(&again));
+    assert_eq!(report["checks"][0]["searches"]["made"], 0, "{told}");
+    assert!(report["checks"][0]["searches"]["reused"].as_u64() > Some(0));
+    assert_eq!(report["reused"]["dir"], searches.to_str().unwrap());
+    for line in [
+        "ok      slow: ",
+        "| Reused | ",
+        "`--no-reuse` searches again",
+        "s, reused)",
+    ] {
+        assert!(told.contains(line), "wanted: {line}\n{told}");
+    }
+    let line = |report: &Value| report["checks"][1]["flow"]["mutant"]["line"].clone();
+    assert_eq!((line(&json(&first)), line(&report)), (3.into(), 4.into()));
+
+    // Neither used nor written again.
+    let written = || std::fs::metadata(&entry).unwrap().modified().unwrap();
+    let before = written();
+    for (args, env) in [
+        (&["--no-reuse"][..], nothing),
+        (&[], ("CI", "true")),
+        // Another way to search is not the one that the answer is of.
+        (&[], ("EVERYSTATE_STEP_CACHE_MB", "32")),
+    ] {
+        assert!(
+            json(&run(args, env))["reused"].is_null(),
+            "{args:?} {env:?}"
+        );
+        assert_eq!(written(), before, "{args:?} {env:?}");
+    }
+    // A rule that changed is another question.
+    let other = SLOW.replace("w.a > 1800", "w.a > 1801");
+    std::fs::write(dir.path().join("slow.ts"), other).unwrap();
+    assert!(json(&run(&[], nothing))["checks"][0]["searches"].is_null());
 }

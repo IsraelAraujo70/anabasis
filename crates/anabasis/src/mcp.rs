@@ -597,6 +597,8 @@ struct CheckArgs {
     #[serde(default)]
     deadlock: bool,
     #[serde(default)]
+    no_reuse: bool,
+    #[serde(default)]
     out: Option<PathBuf>,
 }
 
@@ -778,6 +780,9 @@ fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
         deadlock: args.deadlock,
         budget_min: args.budget_min,
         progress: false,
+        reuse: crate::tla_check::Reuse::of_user()
+            .filter(|_| !args.no_reuse)
+            .map(std::sync::Arc::new),
         budget_override: None,
     };
     let mut output = match (&args.spec, &args.manifest) {
@@ -848,6 +853,7 @@ pub fn list_tools() -> Vec<Value> {
                     "max_memory_mb": { "type": "integer", "minimum": 1 },
                     "budget_min": { "type": "integer", "minimum": 1 },
                     "deadlock": { "type": "boolean" },
+                    "no_reuse": { "type": "boolean", "description": "Search again what an earlier check of the same flow file model already answered (see `reused` in the report)." },
                     "out": { "type": "string", "description": "Directory for check.json and check.md." }
                 }
             }
