@@ -423,6 +423,10 @@ and a Linux without `/proc`, do not say where a process listens, so there the ru
 goes on, its `warning` says that nobody looked, and `listen_addrs` in
 `providers.json` is empty.
 
+At the end of a run, on Linux, what a provider started ends with it, as the server
+of `npm run`. What was no longer of it by then stays: a process whose parent ended
+before. On other systems only the process that anabasis started is ended.
+
 ### 3.8 Level 2: `slots`, `lifecycle`, `mutant`, `formal`
 
 #### `slots`
