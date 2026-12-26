@@ -1523,6 +1523,22 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         assert!(tree_of((200, 50), &all, |process| *process != (200, 50)).is_empty());
     }
 
+    /// A `sleep` that `/proc` already shows with its name. Right after `spawn`, the command line of a
+    /// process may still be empty, and a leftover is only taken for a provider by it.
+    #[cfg(target_os = "linux")]
+    fn started_sleep() -> Child {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read_pid_cmdline(child.id()).contains("sleep") {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("/proc did not show the command line of `sleep` in 5 s");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        child
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_leftover_is_neither_a_newer_process_nor_this_one() {
@@ -1536,7 +1552,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
             cleanup_leftovers_with_grace(dir.path(), Duration::from_secs(5)).unwrap();
             std::fs::create_dir_all(dir.path()).unwrap();
         };
-        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let child = started_sleep();
         let pid = child.id();
         let _child = KillOnDrop(Some(child));
         leave(pid, "sleep", Duration::from_secs(3600));
@@ -1545,7 +1561,7 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         assert!(!is_pid_alive(pid));
 
         // With the time when it started, the clock does not matter.
-        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let child = started_sleep();
         let (pid, started) = (child.id(), started_at(child.id()).unwrap());
         let _child = KillOnDrop(Some(child));
         leave(pid, &format!("sleep\n{}", started + 1), Duration::ZERO);
