@@ -222,16 +222,22 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
         assert!(why.contains("loopback"), "{why}");
     }
 
-    // The text of one that was looked at, with another database, may be of another host.
-    for address in [
-        "host=127.0.0.1 user=postgres dbname='postgres hostaddr=10.0.0.7 application_name=x'",
-        "postgres://10.0.0.7:5432/x@127.0.0.1/postgres?user=admin",
-    ] {
+    let mut admin_url = |address: &str| {
         remote.database.as_mut().unwrap().admin_url = Some(address.into());
-        ctx2.database_admin_url(&remote).unwrap();
-        let why = ctx2.database_admin_url_for_db(&remote, "shop").unwrap_err();
-        assert!(format!("{why:#}").contains("loopback"), "{why:#}");
-    }
+        remote.clone()
+    };
+    // The client here reads 127.0.0.1 in this one, and `psql` reads 10.0.0.7.
+    let two_readings = admin_url("postgres://10.0.0.7:5432/x@127.0.0.1/postgres?user=admin");
+    let why = ctx2.database_admin_url(&two_readings).unwrap_err();
+    assert!(format!("{why:#}").contains("%40"), "{why:#}");
+    // The text of one that was looked at, with another database, may be of another host.
+    let quoted = admin_url(
+        "host=127.0.0.1 user=postgres dbname='postgres hostaddr=10.0.0.7 application_name=x'",
+    );
+    ctx2.database_admin_url(&quoted).unwrap();
+    let why = ctx2.database_admin_url_for_db(&quoted, "shop");
+    let why = format!("{:#}", why.unwrap_err());
+    assert!(why.contains("loopback"), "{why}");
 
     // Unknown placeholder fails, Go-template `{{.State}}` passes through untouched.
     let empty = BTreeMap::new();

@@ -1125,14 +1125,6 @@ impl ProjectConfig {
             if url.trim().is_empty() {
                 bail!("database.url cannot be empty");
             }
-            if !self.env_guard.allow_non_loopback_services
-                && !url.contains("{{")
-                && !is_loopback_dsn(url)
-            {
-                bail!(
-                    "database.url must target loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true"
-                );
-            }
         } else if db.port.is_none() || db.database.as_deref().is_none_or(|d| d.trim().is_empty()) {
             bail!("database must specify either url or port + database name");
         }
