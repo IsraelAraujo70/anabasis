@@ -22,6 +22,7 @@ use crate::cause::Cause;
 use crate::explore::ExploreSession;
 use crate::flow::{self, FlowFile, look::Seen};
 use crate::lifecycle::{RunOnceOptions, Workbench, create_unique_dir, utc_timestamp};
+use crate::redact;
 use crate::runner::{Outcome, RunResult};
 use crate::spec::Step;
 use crate::tla_check::{self, Actual, ItemStatus, Limits};
@@ -128,13 +129,13 @@ pub fn run_flow(
                 }
             }
         }
-        eprint!("{}", run.render());
+        eprint!("{}", redact::redact_text(&run.render()));
         scenarios.push(run);
     }
     drop(session);
     let done = FlowRun::new(&file, label, sha, &out, scenarios);
     done.write(&out)?;
-    eprint!("{}", done.render_rules());
+    eprint!("{}", redact::redact_text(&done.render_rules()));
     Ok(done)
 }
 

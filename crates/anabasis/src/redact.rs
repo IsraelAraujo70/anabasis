@@ -151,29 +151,29 @@ pub fn marked(input: &str, max: usize) -> String {
     format!("{OPEN}{encoded}{sanitized}{CLOSE}")
 }
 
-/// Scrubs JWT-shaped tokens (`eyJ…`) in free text.
+/// Scrubs JWT-shaped tokens (`eyJ…`), and the values of secret-named parameters in the query of a
+/// URL (`?token=...`), in free text.
 pub fn redact_text(input: &str) -> String {
-    JWT_RE.replace_all(input, REDACTED_JWT).into_owned()
+    redact_queries(&JWT_RE.replace_all(input, REDACTED_JWT)).into_owned()
 }
 
-/// The path of a request as a spec has it, to be shown: what a secret-named parameter of its query
-/// has is not. A `{{name}}` is no secret, and stays.
-pub(crate) fn request_path(path: &str) -> String {
-    let Some((path, query)) = path.split_once('?') else {
-        return text(path, &[]);
-    };
-    let shown = query.split('&').map(|part| match part.split_once('=') {
-        Some((name, value))
-            if is_secret_field(name)
-                && !value.is_empty()
-                && !crate::env_guard::is_single_var(value) =>
-        {
-            format!("{name}={REDACTED}")
+/// One parameter of a query, or of what comes after `#`. In a JSON or in HTML the `&` may be escaped.
+static QUERY_PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([?&#;]|\\u0026)([^=&?\s"'`<>\\/;]+)=([^&\s"'`<>\\#]+)"#).unwrap()
+});
+
+/// Hides what a secret-named parameter of a query has. The place of a value that is only known
+/// later, `{{name}}` of a YAML or `${name}` of a `.ts`, is no secret, and stays.
+fn redact_queries(input: &str) -> std::borrow::Cow<'_, str> {
+    QUERY_PARAMETER.replace_all(input, |found: &regex::Captures<'_>| {
+        let (before, name, value) = (&found[1], &found[2], &found[3]);
+        let is_place =
+            ["{{", "${"].iter().any(|open| value.starts_with(open)) && value.ends_with('}');
+        match is_secret_field(name) && !is_place {
+            true => format!("{before}{name}={REDACTED}"),
+            false => found[0].to_string(),
         }
-        _ => part.to_string(),
-    });
-    let query = shown.collect::<Vec<_>>().join("&");
-    text(&format!("{path}?{query}"), &[])
+    })
 }
 
 /// Returns a copy of `value` with secret-named keys replaced by `<redacted>`
@@ -436,6 +436,46 @@ mod tests {
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
             }
+        }
+    }
+
+    #[test]
+    fn a_secret_in_a_query_is_hidden_wherever_it_is_shown() {
+        for (shown, hidden) in [
+            ("/a?x=1&token=abc&b=2", "/a?x=1&token=<redacted>&b=2"),
+            (
+                "GET /a?API_KEY=abc as ana",
+                "GET /a?API_KEY=<redacted> as ana",
+            ),
+            (
+                "expect(await GET('/a?token=abc')).toAnswer(200)",
+                "expect(await GET('/a?token=<redacted>')).toAnswer(200)",
+            ),
+            (
+                "http://127.0.0.1:1/cb#access_token=abc&x=1",
+                "http://127.0.0.1:1/cb#access_token=<redacted>&x=1",
+            ),
+            (
+                r#"{"at":"/a?x=1\u0026token=abc\"x"}"#,
+                r#"{"at":"/a?x=1\u0026token=<redacted>\"x"}"#,
+            ),
+            (
+                "<a href=\"/a?x=1&amp;token=abc\">",
+                "<a href=\"/a?x=1&amp;token=<redacted>\">",
+            ),
+        ] {
+            assert_eq!(redact_text(shown), hidden);
+            assert_eq!(redact_text(hidden), hidden);
+        }
+        for same in [
+            "/a?x=1&token={{v_token_1}}",
+            "GET(`/a?token=${a.body.token}`)",
+            "/a?x=1&page=2",
+            "/a?token=&x=1",
+            "is the token=abc right?",
+            "SELECT 1 WHERE token = 'abc'",
+        ] {
+            assert_eq!(redact_text(same), same);
         }
     }
 

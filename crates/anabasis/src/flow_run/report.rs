@@ -921,7 +921,7 @@ impl FlowRun {
 
     /// Writes `flow-run.json` in the folder of the evidence.
     pub(super) fn write(&self, out: &Path) -> Result<()> {
-        let text = serde_json::to_string_pretty(self)?;
+        let text = redact::redact_text(&serde_json::to_string_pretty(self)?);
         crate::tla_check::write_atomic(&out.join("flow-run.json"), &text)
     }
 }

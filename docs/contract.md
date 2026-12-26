@@ -2577,6 +2577,13 @@ lifecycle:
    `replay.md` passes through a single redaction pipeline that:
    - Redacts secret-named JSON keys and credential headers to `<redacted>`.
    - Scrubs JWT-shaped tokens (`eyJ…`) in free text.
+   - Hides the value of a secret-named parameter in the query of a URL, or after its
+     `#`, in any text: `/reset?token=<redacted>`. That is the path of a request, a
+     message, the line of a `.ts`, the log of a service, and a link in an answer.
+     `{{name}}` and `${name}` stay. The service gets the real value. `compare`
+     tells such a value apart as hidden, as any other. A secret in the path itself,
+     `/reset/<secret>`, is not known, and is shown. The YAML that `explore` and
+     `synthesize` write keeps the value, because it has to run again.
    - Masks all runtime secrets (tokens, Redis reads, `compute` outputs/secrets,
      saved secret fields; length ≥ 4, including JSON-escaped forms) across the
      entire `steps.jsonl` via final rewrite.
