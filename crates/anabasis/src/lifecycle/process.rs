@@ -196,6 +196,11 @@ impl Workbench {
                     } else {
                         let left = match provider::terminate_tree(pid, Duration::from_secs(3)) {
                             provider::Ended::Yes => None,
+                            // Nobody can look there, and `stop` is what ends a service.
+                            provider::Ended::No if cfg!(not(unix)) && stopped => None,
+                            provider::Ended::No if cfg!(not(unix)) => {
+                                Some("left alone. On this system only `stop` ends a service")
+                            }
                             provider::Ended::No => Some("did not end"),
                             provider::Ended::LeftAlone => {
                                 Some("left alone. This anabasis runs under it")

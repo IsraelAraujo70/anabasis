@@ -987,7 +987,7 @@ fn e2e_what_a_service_started_ends_with_it_and_not_before() {
             "import http from 'node:http'; import fs from 'node:fs';\n\
              import { spawn } from 'node:child_process';\n\
              fs.appendFileSync('servers.txt', `${process.pid}\\n`);\n\
-             const daemon = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });\n\
+             const daemon = spawn('sleep', ['300'], { detached: true, stdio: 'ignore' });\n\
              daemon.unref(); fs.appendFileSync('daemons.txt', `${daemon.pid}\\n`);\n\
              http.createServer((_q, r) => r.end('ok')).listen(process.env.PORT, '127.0.0.1');\n",
         )
@@ -1030,6 +1030,7 @@ fn e2e_what_a_service_started_ends_with_it_and_not_before() {
             while !is_port_open(port) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            assert!(is_port_open(port));
             let down = Command::new(ANABASIS_BIN)
                 .args(["--config", config.to_str().unwrap(), "down"])
                 .output()

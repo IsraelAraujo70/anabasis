@@ -815,12 +815,15 @@ pub(crate) fn terminate_tree(pid: u32, grace: Duration) -> Ended {
 /// Whether `pid` is this process, or one that has it under it. For `kill`, 0 is its whole group.
 fn is_over_this_one(pid: u32) -> bool {
     let own = std::process::id();
+    if pid == own || pid == 0 {
+        return true;
+    }
     #[cfg(target_os = "linux")]
     if is_own_proc() {
         let parent = |of: &u32| stat_of(*of)?.get(1)?.parse().ok();
         return std::iter::successors(Some(own), parent).any(|above| above == pid);
     }
-    pid == own || pid == 0
+    false
 }
 
 /// By the shell, which has its own `kill`: a small container may not have the program.
