@@ -967,3 +967,119 @@ steps:
         "fake provider port {prov_port} leaked after exit"
     );
 }
+
+/// As `npm run` does: the process that has the port is not the one that `start` began.
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_what_a_service_started_ends_with_it_and_not_before() {
+    // One that ended has no command line, and its number may be of another process.
+    let is_alive = |pid: &str, what: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|line| line.contains(what))
+    };
+    let level2 = "slots: { default: 1, max: 1 }\nlifecycle: { reuse_environment: true }\n";
+    for (level, starts) in [("", 2), (level2, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let port = ports::free_port();
+        std::fs::write(
+            root.join("api.mjs"),
+            "import http from 'node:http'; import fs from 'node:fs';\n\
+             import { spawn } from 'node:child_process';\n\
+             fs.appendFileSync('servers.txt', `${process.pid}\\n`);\n\
+             const daemon = spawn('sleep', ['300'], { detached: true, stdio: 'ignore' });\n\
+             daemon.unref(); fs.appendFileSync('daemons.txt', `${daemon.pid}\\n`);\n\
+             http.createServer((_q, r) => r.end('ok')).listen(process.env.PORT, '127.0.0.1');\n",
+        )
+        .unwrap();
+        let config = root.join("anabasis.yaml");
+        let service = format!("port: {port}, start: 'node api.mjs & wait', pid_file: api.pid");
+        let text = format!("version: 2\nservices: {{ api: {{ {service} }} }}\n{level}");
+        std::fs::write(&config, text).unwrap();
+        let specs = root.join("specs");
+        std::fs::create_dir(&specs).unwrap();
+        for id in ["one", "two"] {
+            let steps = "- { type: http, name: read, service: api, method: GET, path: /, \
+                         role: proof, expect: { status: 200 } }";
+            let text = format!("id: {id}\ntitle: t\nsource: e2e\nsteps:\n  {steps}\n");
+            std::fs::write(specs.join(format!("{id}.yaml")), text).unwrap();
+        }
+        let pids = |file: &str| {
+            let pids = std::fs::read_to_string(root.join(file)).unwrap();
+            pids.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        let servers = || pids("servers.txt");
+
+        let out = root.join("out");
+        let (code, res, stderr) = run_cli(&config, &specs, &["--out", out.to_str().unwrap()]);
+        assert_eq!(code, 0, "{res}\n{stderr}");
+        assert_eq!(servers().len(), starts, "a kept service is started once");
+        assert!(!servers().iter().any(|pid| is_alive(pid, "api.mjs")));
+        assert!(!is_port_open(port));
+
+        // What a run that was cut short left behind. Level 2 stops it with `lifecycle.down`.
+        if level.is_empty() {
+            let mut left = Command::new("sh")
+                .args(["-c", "node api.mjs & wait"])
+                .current_dir(root)
+                .env("PORT", port.to_string())
+                .spawn()
+                .unwrap();
+            std::fs::write(root.join("api.pid"), left.id().to_string()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !is_port_open(port) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(is_port_open(port));
+            let down = Command::new(ANABASIS_BIN)
+                .args(["--config", config.to_str().unwrap(), "down"])
+                .output()
+                .unwrap();
+            left.wait().unwrap();
+            assert!(down.status.success(), "{down:?}");
+            assert!(!is_alive(servers().last().unwrap(), "api.mjs"));
+            assert!(!is_port_open(port));
+        }
+
+        // As the one of a build tool, which other terminals use too.
+        let daemons = pids("daemons.txt");
+        assert!(
+            daemons.iter().all(|pid| is_alive(pid, "sleep")),
+            "it opened a session of its own"
+        );
+        Command::new("kill")
+            .arg("-9")
+            .args(&daemons)
+            .status()
+            .unwrap();
+    }
+}
+
+/// As one of another user: here nothing can be ended, because `down` finds no shell to ask.
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_down_does_not_say_that_it_stopped_what_did_not_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("anabasis.yaml");
+    let service = "url: 'http://127.0.0.1:1', pid_file: api.pid";
+    std::fs::write(&config, format!("services: {{ api: {{ {service} }} }}\n")).unwrap();
+    let pid_file = dir.path().join("api.pid");
+    let mut api = Command::new("sleep").arg("60").spawn().unwrap();
+    std::fs::write(&pid_file, api.id().to_string()).unwrap();
+
+    let down = Command::new(ANABASIS_BIN)
+        .args(["--config", config.to_str().unwrap(), "down"])
+        .env("PATH", dir.path())
+        .output()
+        .unwrap();
+    let is_there = api.try_wait().unwrap().is_none();
+    api.kill().unwrap();
+    api.wait().unwrap();
+
+    let said = String::from_utf8_lossy(&down.stdout) + String::from_utf8_lossy(&down.stderr);
+    assert!(is_there && down.status.success(), "{said}");
+    let expected = format!("process {} did not end", api.id());
+    assert!(said.contains(&expected), "{said}");
+    assert!(!said.contains("stopped"), "{said}");
+    assert!(pid_file.exists());
+}

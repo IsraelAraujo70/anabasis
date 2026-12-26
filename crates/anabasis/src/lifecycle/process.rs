@@ -194,7 +194,23 @@ impl Workbench {
                             pf.display()
                         ));
                     } else {
-                        provider::terminate_pid(pid, Duration::from_secs(3));
+                        let left = match provider::terminate_tree(pid, Duration::from_secs(3)) {
+                            provider::Ended::Yes => None,
+                            // Nobody can look there, and `stop` is what ends a service.
+                            provider::Ended::No if cfg!(not(unix)) && stopped => None,
+                            provider::Ended::No if cfg!(not(unix)) => {
+                                Some("left alone. On this system only `stop` ends a service")
+                            }
+                            provider::Ended::No => Some("did not end"),
+                            provider::Ended::LeftAlone => {
+                                Some("left alone. This anabasis runs under it")
+                            }
+                        };
+                        if let Some(why) = left {
+                            // The file stays: nothing else says which process it is.
+                            lines.push(format!("service '{name}': process {pid} {why}"));
+                            continue;
+                        }
                         stopped = true;
                     }
                     let _ = std::fs::remove_file(&pf);
@@ -253,11 +269,12 @@ pub(super) struct SlotManagedChild {
 
 pub(super) fn stop_managed_children(children: &mut Vec<SlotManagedChild>) {
     for handle in children.iter_mut().rev() {
-        if let Some(stop_cmd) = &handle.stop_cmd {
-            let _ = runner::run_shell_command(stop_cmd, &handle.cwd, &BTreeMap::new());
-        }
-        let _ = handle.child.kill();
-        let _ = handle.child.wait();
+        let (stop_cmd, cwd) = (&handle.stop_cmd, &handle.cwd);
+        provider::end_child(&mut handle.child, || {
+            if let Some(stop_cmd) = stop_cmd {
+                let _ = runner::run_shell_command(stop_cmd, cwd, &BTreeMap::new());
+            }
+        });
         if let Some(pf) = &handle.pid_file {
             let _ = std::fs::remove_file(pf);
         }

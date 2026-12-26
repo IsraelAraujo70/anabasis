@@ -158,7 +158,7 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 |---|---|---|
 | `url` | `Option<String>` | Base URL of an already-running service (e.g. `http://127.0.0.1:3000`). Must target loopback (`127.0.0.1`, `localhost`, `[::1]`) unless `env_guard.allow_non_loopback_services: true`. |
 | `start` | `Option<String>` | Shell command to start the service (Level 1 managed process). Requires `port` (or `url` with explicit port). |
-| `stop` | `Option<String>` | Optional shell command to stop the service; otherwise Anabasis signals the process group. |
+| `stop` | `Option<String>` | Optional shell command to stop the service. It runs first, and then what `start` began is killed, with the processes that it started (on Linux, see [3.7](#37-providers-optional)). |
 | `port` | `Option<u16>` | Base loopback TCP port (`1..=65535`). In Level 2, shifted by `slots.port_offset` per slot. |
 | `healthcheck` | `Option<HealthcheckConfig>` | `{ path: String, status?: u16 (default 200), timeout_s?: u64 (default 30), interval_ms?: u64 (default 500) }`. `path` must start with `/`. |
 | `cwd` | `Option<String>` | Working directory for `start`/`stop`. |
@@ -425,9 +425,12 @@ and a Linux without `/proc`, do not say where a process listens, so there the ru
 goes on, its `warning` says that nobody looked, and `listen_addrs` in
 `providers.json` is empty.
 
-At the end of a run, on Linux, what a provider started ends with it, as the server
-of `npm run`. What was no longer of it by then stays: a process whose parent ended
-before. On other systems only the process that anabasis started is ended.
+At the end of a run, on Linux, what a provider or the `start` of a service started
+ends with it, as the server of `npm run`. With `lifecycle.reuse_environment`, a
+service that is kept ends when its environment does. Two kinds stay: a process that
+opened a session of its own (`setsid`, `detached: true` in Node), as the daemon of a
+build tool that other terminals share, and one whose parent ended before. On other
+systems only the process that anabasis started is ended.
 
 ### 3.8 Level 2: `slots`, `lifecycle`, `mutant`, `formal`
 
@@ -1900,7 +1903,9 @@ the command to run instead, with the arguments they were given.
 - `down`: Stops running services and fake providers and tears down idle slot
   infrastructure (or a single `--slot N`) plus managed Docker containers (`anabasis.managed=true`).
   In Level 1, a process that started after its `pid_file` was written is another one with the same
-  number: it is left alone, the output says so, and the file is removed.
+  number: it is left alone, the output says so, and the file is removed. One that did not end, and
+  one that has anabasis under it, keep their file, and the output says so. On Windows only `stop`
+  ends a service: no process is ended by its `pid_file`, and without `stop` the output says so.
 - `doctor`: Read-only environment health check (config, git repo, Docker daemon/images/compose, loopback ports, services) emitting structured JSON (`0` healthy, `1` unhealthy, `3` invalid config).
 - `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using an action map (Section 5.4). In `suite-uncovered` mode, actions that no spec made from the map could cover, and witnesses with an action that is not in it, are recorded in `skipped` while the others continue synthesizing. A search that stopped at `--max-states` or `--max-depth` has `budget_exceeded: true` and exit code `2`, also when other specs were written: it does not say that there is nothing to find. The limits are looked at every 1,024 states or so, so a search may go a little past them, and a model smaller than that is searched to the end.
 - `explore`: Coverage-guided concurrency fuzzer driven directly by `everystate`
