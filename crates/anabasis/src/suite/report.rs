@@ -117,7 +117,7 @@ pub struct SuiteOutput {
     pub budget_min: Option<u64>,
     pub duration_ms: u64,
     pub total: usize,
-    /// How many tests the file has, when `--name` left some out.
+    /// How many tests the file has, when some were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of: Option<usize>,
     pub passed: usize,
@@ -300,7 +300,7 @@ impl SuiteOutput {
 
         if let Some(all) = self.out_of {
             md.push_str(&format!(
-                "\nOnly {} of the {all} tests of the file were chosen (`--name`).\n",
+                "\nOnly {} of the {all} tests of the file were chosen.\n",
                 self.total
             ));
         }

@@ -88,7 +88,7 @@ pub fn run_mutant_suite(
     let min_score = validate_score_threshold("--min-score", opts.min_score)?;
     let min_formal_score = validate_score_threshold("--min-formal-score", opts.min_formal_score)?;
     let (specs, is_spec_dir) = load_target_specs(spec_target, workbench)?;
-    let (specs, out_of) = crate::suite::choose_by_name(spec_target, specs, opts.names)?;
+    let (specs, out_of) = crate::suite::choose(spec_target, specs, &[], opts.names)?;
     let patches = discover_and_validate_mutants(mutants_dir, &repo, &workbench.config.mutant)?;
     let sha = workbench.resolve_sha(opts.sha.unwrap_or("HEAD"))?;
 

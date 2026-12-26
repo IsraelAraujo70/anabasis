@@ -92,32 +92,39 @@ pub fn filter_specs_by_tags(specs: Vec<LoadedSpec>, tags: &[String]) -> Result<V
     Ok(filtered)
 }
 
-/// The tests of a file that `--name` chose, by their ids, and how many the file has when some
-/// were left out. A name that finds none is an error: a typo must not turn into a green run.
-pub(crate) fn choose_by_name(
+/// The specs with one of the tags and one of the names, which are ids of a file of tests, and how
+/// many tests the file has when some were left out. A name that finds none, also because of the
+/// tags, is an error: it must not turn into a green run.
+pub(crate) fn choose(
     target: &Path,
     specs: Vec<LoadedSpec>,
+    tags: &[String],
     names: &[String],
 ) -> Result<(Vec<LoadedSpec>, Option<usize>)> {
-    if names.is_empty() {
-        return Ok((specs, None));
+    if !names.is_empty() {
+        names_need_tests(target)?;
     }
-    names_need_tests(target)?;
+    let all = specs.len();
+    let specs = filter_specs_by_tags(specs, tags)?;
     let is = |name: &String, spec: &LoadedSpec| glob_match(name, &spec.id);
     for name in names {
         if !specs.iter().any(|s| is(name, s)) {
             bail!(
-                "--name '{name}' matches no test of '{}'. {}",
+                "--name '{name}' matches no test of '{}'{}. {}",
                 target.display(),
+                if tags.is_empty() {
+                    ""
+                } else {
+                    " with these tags"
+                },
                 ids_and_names(&specs)
             );
         }
     }
-    let all = specs.len();
     let chosen: Vec<LoadedSpec> = (specs.into_iter())
-        .filter(|s| names.iter().any(|name| is(name, s)))
+        .filter(|s| names.is_empty() || names.iter().any(|name| is(name, s)))
         .collect();
-    let out_of = (chosen.len() < all).then_some(all);
+    let out_of = (chosen.len() < all && is_file_of_tests(target)).then_some(all);
     Ok((chosen, out_of))
 }
 
@@ -134,7 +141,7 @@ pub(crate) fn load_one(
         return ReproductionSpec::load_for(target, config);
     }
     let names: Vec<String> = name.map(str::to_string).into_iter().collect();
-    let (mut specs, _) = choose_by_name(target, load_tests(target, config)?, &names)?;
+    let (mut specs, _) = choose(target, load_tests(target, config)?, &[], &names)?;
     if specs.len() > 1 {
         let many = match name {
             Some(name) => format!("--name '{name}' matches {} tests of", specs.len()),
@@ -181,8 +188,7 @@ pub fn list_suite_specs(
     names: &[String],
 ) -> Result<SuiteListOutput> {
     let (all_specs, skipped_subdirs) = discover_and_validate_specs(dir, &workbench.config)?;
-    let (all_specs, _) = choose_by_name(dir, all_specs, names)?;
-    let matched = filter_specs_by_tags(all_specs, tags)?;
+    let (matched, _) = choose(dir, all_specs, tags, names)?;
     let specs: Vec<SuiteListEntry> = matched
         .into_iter()
         .map(|item| SuiteListEntry {

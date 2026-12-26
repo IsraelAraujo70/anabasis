@@ -180,6 +180,16 @@ fn pair_with_a_test_ends_as_with_its_yaml() {
     assert_eq!(code, 0, "{says}");
     assert_eq!(outcomes(&ts), outcomes(&yaml));
 
+    // The commit before gets what the `setup` says too: without it, this balance would be 6.
+    let head = TESTS.split("test('a transaction").next().unwrap();
+    let balance = "test('balance', async () => {
+  expect(await open('t1')).toAnswer(200, { available: 5 })
+})
+";
+    std::fs::write(w.path("balance.ts"), format!("{head}{balance}")).unwrap();
+    let (_, pair, says) = w.pair("balance.ts", &[]);
+    assert_eq!(pair["verdict"], "DoesNotFailBefore", "{says}");
+
     // One that does not see the defect.
     let (code, ts, says) = w.pair("wallet.ts", &["--name", "*not-approved"]);
     assert_eq!(code, 1, "{says}");
@@ -295,6 +305,27 @@ fn mutant_with_some_tests_of_a_file_says_that_it_was_some() {
         (&3.into(), &"Pass".into())
     );
     assert!(says.contains("only 1 of the 3 of the file"), "{says}");
+    let suite = report["json_path"].as_str().unwrap();
+    let out = w.root.path().join("proof");
+    let args = ["pr-proof", "--mutant-suite", suite, "--out"];
+    let (code, _, says) = w.run(&[&args[..], &[out.to_str().unwrap()]].concat());
+    assert_eq!(code, 0, "{says}");
+    let proof = std::fs::read_to_string(out.join("pr-proof.md")).unwrap();
+    assert!(
+        proof.contains("2 tests of the file were left out"),
+        "{proof}"
+    );
+
+    // One test and one patch give the scores too.
+    let one = TESTS.split("test('what").next().unwrap();
+    std::fs::write(w.path("one.ts"), one).unwrap();
+    let (code, one, says) = w.run(&["mutant", &w.path("one.ts"), "--mutant", &patch]);
+    assert_eq!(code, 0, "{says}");
+    assert_eq!(
+        (&one["spec_id"], &one["total_mutants"]),
+        (&"one".into(), &1.into())
+    );
+
     let (code, report, says) = mutant("*not-approved");
     assert_eq!(code, 1, "{says}");
     assert_eq!(found(&report)[0].1, "Survived");
@@ -351,7 +382,8 @@ fn run_with_a_name_makes_only_those_tests_and_says_so() {
     let suite = Path::new(report["out_dir"].as_str().unwrap()).join("suite.json");
     let args = ["pr-proof", "--suite", suite.to_str().unwrap(), "--out"];
     let out = w.root.path().join("proof");
-    let (_, _, says) = w.run(&[&args[..], &[out.to_str().unwrap()]].concat());
+    let (code, _, says) = w.run(&[&args[..], &[out.to_str().unwrap()]].concat());
+    assert_eq!(code, 0, "{says}");
     let proof =
         std::fs::read_to_string(out.join("pr-proof.md")).unwrap_or_else(|_| panic!("{says}"));
     assert!(
@@ -375,6 +407,27 @@ fn run_with_a_name_makes_only_those_tests_and_says_so() {
         (&3.into(), &Value::Null)
     );
 
+    // A tag does not hide a name that it leaves without a test, nor that part was left out.
+    let tagged = TESTS.replace("once', async", "once', { tags: ['smoke'] }, async");
+    std::fs::write(w.path("tagged.ts"), tagged).unwrap();
+    let tagged = w.path("tagged.ts");
+    let run = ["run", &tagged, "--tag", "smoke", "--name"];
+    let (code, report, says) = w.run(&[&run[..], &["*"]].concat());
+    assert_eq!(code, 0, "{says}");
+    assert_eq!(
+        (&report["total"], &report["out_of"]),
+        (&1.into(), &3.into())
+    );
+    let (code, _, says) = w.run(&[&run[..], &["*once", "--name", "*photo*"]].concat());
+    assert_eq!(code, 3, "{says}");
+    assert!(says.contains("with these tags"), "{says}");
+
+    let (code, _, says) = w.run(&["run", &w.path("yaml/opens.yaml"), "--name", "opens"]);
+    assert_eq!(code, 3, "{says}");
+    assert!(
+        says.contains("needs a flow file or a file of tests"),
+        "{says}"
+    );
     let (code, _, says) = w.run(&["run", &w.path("yaml"), "--name", "opens"]);
     assert_eq!(code, 3, "{says}");
     assert!(
@@ -391,6 +444,7 @@ fn explore_and_replay_say_that_it_is_a_file_of_tests() {
     for args in [
         vec!["explore", "--spec", &file, "--map", &map],
         vec!["explore", "--spec", &file, "--map", &map, "--dry-run"],
+        vec!["explore", "--spec", "tests/wallet.ts", "--map", &map],
         vec!["replay", &file],
     ] {
         let (code, _, says) = w.run(&args);

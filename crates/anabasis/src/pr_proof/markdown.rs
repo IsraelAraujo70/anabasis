@@ -144,8 +144,15 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
                 pct_two_dec(concrete_killed, total_eval),
             )
         };
+        let left_out: usize = (bundle.mutant_suites.iter())
+            .filter_map(|m| m.tests_left_out)
+            .sum();
+        let left_out = match left_out {
+            0 => String::new(),
+            n => format!("; {n} tests of the file were left out"),
+        };
         md.push_str(&format!(
-            "| Formal Mutation Score | `{}` | {detail} |\n",
+            "| Formal Mutation Score | `{}` | {detail}{left_out} |\n",
             status.as_str()
         ));
     }

@@ -100,7 +100,7 @@ pub enum Command {
     /// A flow file (.ts, experimental) makes each of its `scenario` and `regression` against the
     /// service, and writes flow-run.json.
     Run {
-        /// A reproduction *.yaml, a folder of them, or a flow file (*.ts).
+        /// A reproduction *.yaml, a file of tests (*.ts), a folder of them, or a flow file (*.ts).
         #[arg(value_name = "SPEC|DIR|FLOW")]
         target: PathBuf,
         /// Git commit/ref to test (Level 2).
@@ -124,16 +124,16 @@ pub enum Command {
         /// Skip formal TLA+ conformance checking even if a spec declares `formal:`.
         #[arg(long)]
         no_formal: bool,
-        /// Folder only: specs to run at the same time (1..=slots) [default: 1].
+        /// Folder or file of tests only: specs to run at the same time (1..=slots) [default: 1].
         #[arg(long)]
         parallel: Option<u8>,
-        /// Folder only: time budget in minutes; no new spec starts after it.
+        /// Folder or file of tests only: time budget in minutes; no new spec starts after it.
         #[arg(long)]
         budget_min: Option<u64>,
-        /// Folder only: run the specs with any of these tags (repeatable).
+        /// Folder or file of tests only: run the specs with any of these tags (repeatable).
         #[arg(long = "tag")]
         tags: Vec<String>,
-        /// Folder only: list the specs (ID, title, tags) without running them.
+        /// Folder or file of tests only: list the specs (ID, title, tags) without running them.
         #[arg(long)]
         list: bool,
     },
@@ -179,13 +179,13 @@ pub enum Command {
         /// Output directory for the report and the evidence of each run.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Folder only: minimum formal (TLA+) mutation score, in percent (0.0..=100.0).
+        /// Folder or file of tests only: minimum formal (TLA+) mutation score, in percent (0.0..=100.0).
         #[arg(long, allow_hyphen_values = true)]
         min_formal_score: Option<f64>,
-        /// Folder only: minimum combined mutation score, in percent (0.0..=100.0).
+        /// Folder or file of tests only: minimum combined mutation score, in percent (0.0..=100.0).
         #[arg(long, allow_hyphen_values = true)]
         min_score: Option<f64>,
-        /// Folder only: time budget in minutes; no new mutant starts after it.
+        /// Folder or file of tests only: time budget in minutes; no new mutant starts after it.
         #[arg(long)]
         budget_min: Option<u64>,
     },

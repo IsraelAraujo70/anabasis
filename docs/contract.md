@@ -2491,7 +2491,7 @@ test('ana does not change an order of bob', async () => {
   folder may have files of tests next to its YAML. `explore` and `replay` do not take one. The id is the name of
   the file, and with several tests `<file>.<name of the test>`.
 - **Some tests of a file.** `--name <ID>`, with `*` for any text, chooses them in `run`, `pair` and `mutant`. A name
-  that finds none is exit `3`, with the ids next to the names of the tests. When some were left out, `suite.json`
+  that finds none, also because of a `--tag`, is exit `3`, with the ids next to the names of the tests. When some were left out, `suite.json`
   and `mutant_suite.json` have `out_of`, how many the file has, and the reports say it in words.
 - **`pair <FILE.ts>`** takes one test: the only one of the file, or the one that `--name` finds. **`mutant <FILE.ts>`**
   takes them all, or those of `--name`, and always gives the scores (`mutant_suite.json`), as a folder does. The file and
