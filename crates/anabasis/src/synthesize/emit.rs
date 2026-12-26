@@ -2,12 +2,12 @@
 //! `observe_defaults` compaction, YAML pruning/validation, and file emission.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use crate::formal::display_path;
+use crate::formal::{display_path, normalize_path};
 use crate::spec::{
     BurstAction, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpStep,
     MAX_CONCURRENT_REQUESTS, ObserveDefaults, ObserveSpec, ReproductionSpec, Role, StatusExpect,
@@ -897,26 +897,6 @@ pub(crate) fn slugify(raw: &str) -> String {
     }
     if out.is_empty() {
         "spec".to_string()
-    } else {
-        out
-    }
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        path.to_path_buf()
     } else {
         out
     }

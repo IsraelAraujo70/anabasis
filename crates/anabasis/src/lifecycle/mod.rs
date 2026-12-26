@@ -55,8 +55,10 @@ pub use context::SlotContext;
 pub use database::{TemplateStatus, validate_pg_ident};
 pub(crate) use process::run_command_with_timeout;
 pub use state::{MutantSlotGuard, SlotInstance, SlotReservation};
-pub(crate) use util::attach_run_replay;
 pub use util::{absolutize_path, create_unique_dir, random_hex_32, utc_timestamp};
+pub(crate) use util::{
+    attach_run_replay, hex_encode, sha256_hex, short_prefix, short_sha, utc_date_and_time,
+};
 pub use warm::WarmEnvironment;
 pub use worktree::{git, git_with_stdin, verify_clean_worktree};
 

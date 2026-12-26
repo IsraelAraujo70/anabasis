@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -49,6 +47,19 @@ pub enum FormalStatus {
 }
 
 impl FormalStatus {
+    /// The name that the reports have for it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Conforms => "conforms",
+            Self::Mismatch => "mismatch",
+            Self::Invariant => "invariant",
+            Self::Limit => "limit",
+            Self::TraceError => "trace-error",
+            Self::Assumption => "assumption",
+            Self::Error => "error",
+        }
+    }
+
     fn from_everystate(status: &str) -> Self {
         match status {
             "conforms" => Self::Conforms,
@@ -766,8 +777,7 @@ pub fn check_formal_trace(
     })
 }
 
-/// Redacts `report` with `secrets` and writes `formal.json` atomically
-/// (`<name>.tmp` + `sync_all` + `rename`).
+/// Redacts `report` with `secrets` and writes `formal.json` atomically.
 pub fn write_formal_report(path: &Path, report: &FormalReport, secrets: &[String]) -> Result<()> {
     let redacted = report.redacted(secrets);
     let rendered = serde_json::to_string_pretty(&redacted)
@@ -784,26 +794,7 @@ pub fn write_formal_report(path: &Path, report: &FormalReport, secrets: &[String
         })?;
     }
 
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut tmp = File::create(&tmp_path).with_context(|| {
-        format!(
-            "failed to create temp formal report at {}",
-            display_path(&tmp_path)
-        )
-    })?;
-    writeln!(tmp, "{rendered}")?;
-    tmp.sync_all()?;
-    drop(tmp);
-    std::fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to replace formal report {} from {}",
-            display_path(path),
-            display_path(&tmp_path)
-        )
-    })?;
-    Ok(())
+    crate::tla_check::write_atomic(path, format!("{rendered}\n"))
 }
 
 fn build_formal_report(

@@ -10,7 +10,7 @@ use crate::formal::{FormalReport, FormalStatus};
 use crate::redact;
 use crate::replay;
 
-use super::report::{SuiteItem, formal_status_label};
+use super::report::SuiteItem;
 use super::scheduler::SuiteStatus;
 
 /// Maximum file size copied for `replay.html` or `replay.md` (64 MiB).
@@ -241,7 +241,7 @@ pub fn extract_failed_step(
         && report.status != FormalStatus::Conforms
     {
         let diag = report.diagnostics.as_ref();
-        let status_label = formal_status_label(report.status);
+        let status_label = report.status.as_str();
         let name = diag
             .and_then(|d| d.step_name.clone())
             .or_else(|| diag.and_then(|d| d.invariant_name.clone()))

@@ -59,12 +59,12 @@ pub use coverage::{
     WitnessStatus, WitnessStep, compute_model_coverage, compute_model_coverage_and_risk,
     compute_model_coverage_and_risk_on_model, compute_model_coverage_on_model, risk_of_report,
 };
-pub(crate) use model::display_path;
 pub use model::{
     FormalLoadError, FormalLoadErrorKind, LoadedModel, ModelSummary, ResolvedFormalPaths,
     format_tla_constant, load_model, priority_model_files, priority_model_problems,
     resolve_formal_paths, validate_model, validate_spec_model,
 };
+pub(crate) use model::{display_path, normalize_path};
 pub use projection::{
     ObservedBurstAction, ProjectedObservation, ProjectionContext, project_observation,
     project_observation_with_defaults, serialize_trace_jsonl,

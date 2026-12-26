@@ -1,8 +1,6 @@
 //! Exploration report schema (`ShrunkRepro`, `ExploreReport`), redaction,
 //! JSON/Markdown rendering, bounded dual-track replay copying, and filesystem helpers.
 
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +14,9 @@ pub(super) use crate::lifecycle::create_unique_dir;
 use crate::markdown::{md_cell, md_link};
 use crate::redact;
 use crate::runner::RunResult;
+use crate::suite::format_duration_ms;
 use crate::synthesize::ActionMap;
+use crate::tla_check::write_atomic;
 
 use super::SeenActions;
 use super::compile::FORBIDDEN_STEP_PREFIX;
@@ -890,7 +890,7 @@ pub(super) fn write_explore_outputs(out_dir: &Path, report: &ExploreReport) -> R
     ensure_destination_not_symlink(&json_path)?;
     ensure_destination_not_symlink(&md_path)?;
 
-    write_atomic(&json_path, &format!("{json}\n"))?;
+    write_atomic(&json_path, format!("{json}\n"))?;
     write_atomic(&md_path, &md)?;
     Ok(())
 }
@@ -916,7 +916,7 @@ fn copy_regular_file_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<(
     ensure_destination_not_symlink(dst)?;
     let bytes =
         std::fs::read(src).with_context(|| format!("failed to read '{}'", src.display()))?;
-    write_atomic_bytes(dst, &bytes)
+    write_atomic(dst, &bytes)
 }
 
 pub(super) fn ensure_destination_not_symlink(path: &Path) -> Result<()> {
@@ -931,69 +931,10 @@ pub(super) fn ensure_destination_not_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    write_atomic_bytes(path, content.as_bytes())
-}
-
-fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut tmp = File::create(&tmp_path)
-        .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
-    tmp.write_all(bytes)
-        .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
-    tmp.sync_all()
-        .with_context(|| format!("failed to sync temp file '{}'", tmp_path.display()))?;
-    drop(tmp);
-    std::fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to replace '{}' from '{}'",
-            path.display(),
-            tmp_path.display()
-        )
-    })?;
-    Ok(())
-}
-
 pub(super) fn utc_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     format!("{secs}")
-}
-
-pub(super) fn short_sha(sha: &str) -> &str {
-    let end = sha.len().min(7);
-    if sha.is_char_boundary(end) {
-        &sha[..end]
-    } else {
-        sha
-    }
-}
-
-pub(super) fn formal_status_label(status: FormalStatus) -> &'static str {
-    match status {
-        FormalStatus::Conforms => "conforms",
-        FormalStatus::Mismatch => "mismatch",
-        FormalStatus::Invariant => "invariant",
-        FormalStatus::Limit => "limit",
-        FormalStatus::TraceError => "trace-error",
-        FormalStatus::Assumption => "assumption",
-        FormalStatus::Error => "error",
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    if ms < 1_000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{}.{}s", ms / 1_000, (ms % 1_000) / 100)
-    } else {
-        let total_s = ms / 1_000;
-        let mins = total_s / 60;
-        let secs = total_s % 60;
-        format!("{mins}m {secs}s")
-    }
 }

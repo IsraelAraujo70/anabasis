@@ -552,20 +552,8 @@ fn write_clock_file_atomic(root_dir: &Path, rel_path: &str, payload: &Value) -> 
         bail!("clock.path '{rel_path}' cannot be a symlink");
     }
 
-    let mut tmp_name = target.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = target.with_file_name(tmp_name);
     let content = format!("{}\n", serde_json::to_string_pretty(payload)?);
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp clock file {}", tmp_path.display()))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp_path, &target)
-        .with_context(|| format!("failed to replace clock file {}", target.display()))?;
-    Ok(())
+    crate::tla_check::write_atomic(&target, content)
 }
 
 fn step_clock_http(

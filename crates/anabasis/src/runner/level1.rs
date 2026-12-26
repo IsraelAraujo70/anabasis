@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::aws::ResolvedAwsConfig;
-use crate::cause::{Cause, PhaseTimings, millis};
+use crate::cause::millis;
 use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{
     DatabaseConfig, DatabaseKind, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig,
@@ -26,7 +26,7 @@ use crate::redis::RedisEndpoint;
 use crate::spec::{FormalProbe, ReproductionSpec, Role, Step};
 
 use super::{
-    EvidenceLine, Outcome, ResolvedService, RunResult, RunTarget, append_forged_ip_notice, execute,
+    EvidenceLine, ResolvedService, RunResult, RunTarget, append_forged_ip_notice, execute,
     write_evidence,
 };
 
@@ -469,28 +469,8 @@ pub(crate) fn early_inconclusive_stage(
         );
         let _ = writer.rewrite(&[]);
     }
-    RunResult {
-        spec_id: spec.id.clone(),
-        outcome: Outcome::Inconclusive,
-        summary: append_forged_ip_notice(spec, reason),
-        evidence_dir: evidence_dir.to_path_buf(),
-        steps_dir: evidence_dir.to_path_buf(),
-        steps_file,
-        duration_ms: 0,
-        cause: Some(Cause::Environment),
-        phases: PhaseTimings::default(),
-        warning: None,
-        reused_environment: false,
-        proofs: BTreeMap::new(),
-        forged_ip: spec.requires.forge_origin_ip,
-        formal: None,
-        replay: None,
-        interleave: None,
-        formal_report: None,
-        observations: Vec::new(),
-        secrets: Vec::new(),
-    }
-    .redacted()
+    let summary = append_forged_ip_notice(spec, reason);
+    RunResult::not_started(spec, summary, evidence_dir, steps_file)
 }
 
 pub(crate) fn infer_required_services(

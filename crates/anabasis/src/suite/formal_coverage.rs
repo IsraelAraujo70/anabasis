@@ -31,12 +31,8 @@ pub struct FormalModelCoverage {
     pub risk: Option<ModelRisk>,
     /// The model is in `formal.priority_models`: the scores of its actions count more in
     /// `uncovered_by_risk`.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub priority: bool,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 /// One uncovered action in the order of [`SuiteOutput::uncovered_by_risk`].

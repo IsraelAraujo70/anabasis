@@ -157,8 +157,7 @@ pub(super) fn prepare_http_request(
     }
 
     if let Some(basic) = &req.basic {
-        let (username, password, encoded) = resolve_basic_auth(ctx, basic).map_err(err)?;
-        let _ = username;
+        let (password, encoded) = resolve_basic_auth(ctx, basic).map_err(err)?;
         ctx.record_secret(password);
         ctx.record_secret(encoded.clone());
         let header_val = format!("Basic {encoded}");

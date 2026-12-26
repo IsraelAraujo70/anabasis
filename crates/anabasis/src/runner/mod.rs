@@ -43,6 +43,7 @@ use crate::json_match::{describe_with, interpolate};
 use crate::provider::{self, ProviderRecord};
 use crate::redact::{self, EvidenceWriter, redact_value};
 use crate::redis::RedisEndpoint;
+use crate::replay::step_kind;
 use crate::spec::{
     Actor, Condition, FormalMode, HttpMethod, ObserveSpec, ReproductionSpec, Role, StatusExpect,
     Step, status_list,
@@ -64,7 +65,7 @@ use data::{
 };
 use encoding::step_compute;
 use exec::step_exec;
-use formal_capture::{capture_observation, evaluate_formal_observations, formal_status_label};
+use formal_capture::{capture_observation, evaluate_formal_observations};
 use http::{step_http, step_http_concurrent};
 use look::step_look;
 use send::{step_provider, step_send};
@@ -186,6 +187,37 @@ pub struct RunResult {
 }
 
 impl RunResult {
+    /// The result of a run whose environment did not come up, so no step ran.
+    pub(crate) fn not_started(
+        spec: &ReproductionSpec,
+        summary: String,
+        evidence_dir: &Path,
+        steps_file: PathBuf,
+    ) -> Self {
+        Self {
+            spec_id: spec.id.clone(),
+            outcome: Outcome::Inconclusive,
+            summary,
+            evidence_dir: evidence_dir.to_path_buf(),
+            steps_dir: evidence_dir.to_path_buf(),
+            steps_file,
+            duration_ms: 0,
+            cause: Some(Cause::Environment),
+            phases: PhaseTimings::default(),
+            warning: None,
+            reused_environment: false,
+            proofs: BTreeMap::new(),
+            forged_ip: spec.requires.forge_origin_ip,
+            formal: None,
+            replay: None,
+            interleave: None,
+            formal_report: None,
+            observations: Vec::new(),
+            secrets: Vec::new(),
+        }
+        .redacted()
+    }
+
     fn finalize_redacted(mut self, secrets: &[String]) -> Self {
         self.summary = redact::text(&self.summary, secrets);
         self.warning = self.warning.map(|w| redact::text(&w, secrets));
@@ -483,7 +515,7 @@ pub fn execute(
                         cause = Some(Cause::Product);
                         summary = format!(
                             "formal {}: {}",
-                            formal_status_label(redacted_report.status),
+                            redacted_report.status.as_str(),
                             redacted_report.message
                         );
                     }
@@ -492,7 +524,7 @@ pub fn execute(
                         cause = Some(formal_inconclusive_cause(redacted_report.status));
                         summary = format!(
                             "formal {}: {}",
-                            formal_status_label(redacted_report.status),
+                            redacted_report.status.as_str(),
                             redacted_report.message
                         );
                     }
@@ -1138,29 +1170,6 @@ pub(super) fn execute_step_inner(
         Step::Look(l) => step_look(ctx, l),
         Step::Send(s) => step_send(ctx, s),
         Step::Provider(p) => step_provider(ctx, p),
-    }
-}
-
-pub(super) fn step_kind(step: &Step) -> &'static str {
-    match step {
-        Step::Http(_) => "http",
-        Step::HttpConcurrent(_) => "http_concurrent",
-        Step::Sql(_) => "sql",
-        Step::SqlWrite(_) => "sql_write",
-        Step::Redis(_) => "redis",
-        Step::RedisWrite(_) => "redis_write",
-        Step::Compute(_) => "compute",
-        Step::Log(_) => "log",
-        Step::Sleep(_) => "sleep",
-        Step::WaitUntil(_) => "wait_until",
-        Step::Exec(_) => "exec",
-        Step::Dynamodb(_) => "dynamodb",
-        Step::Sqs(_) => "sqs",
-        Step::Chaos(_) => "chaos",
-        Step::Clock(_) => "clock",
-        Step::Look(_) => "look",
-        Step::Send(_) => "send",
-        Step::Provider(_) => "provider",
     }
 }
 

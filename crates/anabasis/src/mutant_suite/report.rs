@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::formal::FormalStatus;
-use crate::pair::{PairRun, RunSide, formal_status_label, short_sha_display};
+use crate::pair::{PairRun, RunSide, short_sha_display};
 use crate::redact;
 use crate::runner::{FormalSummary, Outcome};
 
@@ -311,12 +311,10 @@ impl MutantSuiteOutput {
                 _ => match item.formal_status {
                     Some(status) => {
                         let base = match &item.formal_invariant {
-                            Some(inv) => format!(
-                                "{} (`{}`)",
-                                formal_status_label(status),
-                                md_code_inner(inv, 48)
-                            ),
-                            None => formal_status_label(status).to_string(),
+                            Some(inv) => {
+                                format!("{} (`{}`)", status.as_str(), md_code_inner(inv, 48))
+                            }
+                            None => status.as_str().to_string(),
                         };
                         if is_advisory {
                             format!("{base} (advisory)")

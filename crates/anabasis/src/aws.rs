@@ -11,11 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Number, Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use crate::config::{AwsConfig, EnvGuardConfig};
 use crate::env_guard;
-use crate::lifecycle::SlotContext;
+use crate::lifecycle::{SlotContext, hex_encode, sha256_hex, utc_date_and_time};
 use crate::redact::{self, MAX_SHOWN, marked};
 use crate::runner::MAX_RESPONSE_BYTES;
 use crate::spec::{DynamodbAction, DynamodbReadAction, SqsAction};
@@ -86,30 +86,10 @@ pub struct SignedHeaders {
     pub authorization: String,
 }
 
-/// Formats `unix_secs` as an AWS SigV4 UTC timestamp (`YYYYMMDDTHHMMSSZ`) using
-/// Howard Hinnant's `civil_from_days` algorithm.
+/// Formats `unix_secs` as an AWS SigV4 UTC timestamp (`YYYYMMDDTHHMMSSZ`).
 pub fn format_amz_date(unix_secs: u64) -> String {
-    let (days, rem) = ((unix_secs / 86_400) as i64, unix_secs % 86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        rem / 3_600,
-        (rem % 3_600) / 60,
-        rem % 60
-    )
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_encode(&digest)
+    let (date, time) = utc_date_and_time(unix_secs);
+    format!("{date}T{time}Z")
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -117,14 +97,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
         .expect("HMAC-SHA256 accepts any key length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 /// Computes an AWS Signature Version 4 `Authorization` header deterministically at

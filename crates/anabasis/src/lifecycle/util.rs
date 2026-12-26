@@ -44,7 +44,11 @@ pub fn random_hex_32() -> String {
     hex_encode(&bytes)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&sha2::Sha256::digest(bytes))
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
@@ -52,22 +56,28 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(super) fn short_sha(sha: &str) -> &str {
-    let end = sha.len().min(7);
-    if sha.is_char_boundary(end) {
-        &sha[..end]
-    } else {
-        sha
-    }
+/// The first `max_bytes` of `s`, or all of it when they would end inside of a character.
+pub(crate) fn short_prefix(s: &str, max_bytes: usize) -> &str {
+    s.get(..s.len().min(max_bytes)).unwrap_or(s)
 }
 
-/// Formats the current UTC instant as `YYYYMMDD-HHMMSS` using Howard Hinnant's
-/// `civil_from_days` algorithm (zero external calendar dependencies).
+pub(crate) fn short_sha(sha: &str) -> &str {
+    short_prefix(sha, 7)
+}
+
+/// Formats the current UTC instant as `YYYYMMDD-HHMMSS`.
 pub fn utc_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let (date, time) = utc_date_and_time(secs);
+    format!("{date}-{time}")
+}
+
+/// `YYYYMMDD` and `HHMMSS` of a Unix time, by Howard Hinnant's `civil_from_days` algorithm (zero
+/// external calendar dependencies).
+pub(crate) fn utc_date_and_time(secs: u64) -> (String, String) {
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -78,11 +88,10 @@ pub fn utc_timestamp() -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
-        rem / 3_600,
-        (rem % 3_600) / 60,
-        rem % 60
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    (
+        format!("{year:04}{month:02}{day:02}"),
+        format!("{hour:02}{minute:02}{second:02}"),
     )
 }
 

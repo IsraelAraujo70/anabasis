@@ -138,7 +138,7 @@ pub struct SynthesizeReport {
     pub violation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invariant: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub budget_exceeded: bool,
     pub states_explored: usize,
     pub message: String,
@@ -158,10 +158,6 @@ impl SynthesizeReport {
             crate::cli::EXIT_OK
         }
     }
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 /// Executes `anabasis synthesize` according to `opts`.

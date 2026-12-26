@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use crate::containers::{self, RunningContainers};
 use crate::lifecycle::{
     RunOnceOptions, SlotContext, SlotReservation, WarmEnvironment, Workbench, create_unique_dir,
-    utc_timestamp,
+    short_sha, utc_timestamp,
 };
 
 pub use self::discovery::{
@@ -32,6 +32,7 @@ pub use self::discovery::{
 };
 pub use self::formal_coverage::{FormalModelCoverage, RankedGap};
 pub use self::replays::{FailedStep, collect_failed_replays, extract_failed_step};
+pub(crate) use self::report::format_duration_ms;
 pub use self::report::{
     MAX_SUITE_MARKDOWN_CHARS, SuiteItem, SuiteOutput, build_suite_output, serialize_redacted_json,
     write_suite_outputs,
@@ -42,7 +43,6 @@ pub use self::scheduler::{
 };
 
 use self::formal_coverage::{check_priority_models, compute_suite_formal_coverage};
-use self::report::short_sha;
 
 /// Options controlling [`run_suite`].
 #[derive(Debug, Clone, Default)]
