@@ -944,8 +944,8 @@ number to reach. With every single switch tried there is no note. A failure has
 none either. `schedules` is at most `500`: for a request with more commands than
 that, `seed` is the way to try others.
 
-**Locks.** When a command waits for a lock (`pg_blocking_pids`, or the status of
-InnoDB, asked on a connection of its own), the request that holds it goes on. `lock_waits` counts
+**Locks.** When a command waits for a lock (asked of the
+database on a connection of its own), the request that holds it goes on. `lock_waits` counts
 those commands. This is why an `order` recorded with a bug still runs once the bug
 is fixed: the database refuses the order, and the run goes on with what is
 possible. Entries for a request that was already answered are skipped, and
@@ -1076,22 +1076,24 @@ schedule.
 **MySQL.** It works in 5.7 and 8.0, with these differences:
 
 - It needs `database.admin_url`, of a user with `PROCESS`, and in 8.0 also with `SELECT` on
-  `performance_schema.data_lock_waits`: the role of the services does not see who waits for whom. What
-  is missing is said before the services start.
+  `data_lock_waits`, `data_locks` and `threads` of `performance_schema`: the role of the services does
+  not see who waits for whom. What is missing is said before the services start.
 - Only waits for a row are followed. When a command waits for a `GET_LOCK`, for `LOCK TABLES` or for the
   definition of a table (`ALTER TABLE`), the order is not controlled, and the result says for which one.
-- `BEGIN` with a transaction open, `SET autocommit = 1`, a `SET` with parentheses and DDL are counted and
-  wait for their turn, because they commit or read. `SELECT @@variable` is not counted.
+- What commits or reads is counted and waits for its turn, also when it does not look so: DDL, `SHOW`
+  (but `SHOW WARNINGS`), a `SET` with parentheses, and with a transaction open also `BEGIN` and
+  `SET autocommit`. `SELECT @@variable` is not counted.
 - 5.7 takes about 0.1 s to say who has a lock each time that a wait begins. When another program reads
   `INNODB_TRX` without pause it never says so, and the order is not controlled.
-- A status of InnoDB longer than 1 MB is cut by the server. The order is not controlled then either.
 - When the server keeps a connection after a `KILL` (Section 3.3.1), the search ends there, and the
   summary says how many schedules it had tried.
 
 **Limits.** Only commands of the database are ordered: what a request does in Redis, in
 a queue or in memory runs when it runs. The proxy offers no TLS to the services. A lease or lock that expires in less than
 1.5 s can expire because of the hold. A connection pooler between the service and
-the database hides which connection waits for which.
+the database hides which connection waits for which. When one service goes through the
+proxy and another one around it, only the commands of the first are ordered, and nothing
+says so: give both the port or the URL.
 
 Whose a command is comes from what is seen. These are not held, and only
 `background` shows them:

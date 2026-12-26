@@ -7,12 +7,13 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ::mysql::prelude::Queryable;
 use ::mysql::{Conn, Row};
 use anyhow::Context;
+use regex::Regex;
 
 use crate::cause::Cause;
 use crate::mysql_db;
@@ -40,8 +41,9 @@ const IN_TRANSACTION: u16 = 0x0001;
 const MORE_RESULTS: u16 = 0x0008;
 const CURSOR_EXISTS: u16 = 0x0040;
 
-/// Compression, TLS, the end of rows as an OK, compression again, and attributes of a query.
-const NOT_OFFERED: u32 = 0x20 | 0x800 | 1 << 24 | 1 << 26 | 1 << 27;
+/// What may be offered to a client: all that was there before 5.7.5, but compression and TLS. What came
+/// after changes how an answer looks, and nobody needs it.
+const OFFERED: u32 = 0x00ff_ffff & !(0x20 | 0x800);
 
 const DEADLOCK: u16 = 1213;
 
@@ -70,6 +72,12 @@ impl Packet {
         self.0[3]
     }
 
+    /// Whether it goes on past what `body` gives.
+    fn is_long(&self) -> bool {
+        self.0.len() > 4 + LONGEST_PACKET
+    }
+
+    /// Its start, when it is a long one.
     fn body(&self) -> &[u8] {
         &self.0[4..self.0.len().min(4 + LONGEST_PACKET)]
     }
@@ -106,9 +114,9 @@ fn tame_greeting(packet: &mut Packet) -> Option<u32> {
     // The id, 8 bytes of the challenge and a zero come before the lower half. One byte of
     // character set and two of status come before the upper one.
     let lower = version_end + 1 + 4 + 8 + 1;
-    for (at, half) in [(lower, NOT_OFFERED), (lower + 5, NOT_OFFERED >> 16)] {
+    for (at, half) in [(lower, OFFERED), (lower + 5, OFFERED >> 16)] {
         let has = le_u16(body.get(at..)?)?;
-        body[at..at + 2].copy_from_slice(&(has & !(half as u16)).to_le_bytes());
+        body[at..at + 2].copy_from_slice(&(has & half as u16).to_le_bytes());
     }
     Some(id)
 }
@@ -229,10 +237,12 @@ fn forward_commands(
             continue;
         }
         let in_transaction = shared.wait_ready(id);
-        let (command, expected) = {
+        let (mut command, expected) = {
             let talk = lock(talk);
             command_of(code, rest, &talk.statements, in_transaction)
         };
+        // What comes after the start was not looked at.
+        command.neutral &= !packet.is_long();
         if first_words(&command.sql).starts_with("KILL") {
             shared.disturb("the service cancelled a command");
         }
@@ -278,49 +288,56 @@ fn command_of(
     }
 }
 
-/// The start of a command in capitals, without the comments before it.
-fn first_words(sql: &str) -> String {
+/// A command without the comments before it.
+fn without_comments(sql: &str) -> &str {
     let mut sql = sql.trim_start();
     while let Some(comment) = sql.strip_prefix("/*").filter(|c| !c.starts_with('!')) {
         sql = comment
             .split_once("*/")
             .map_or("", |(_, after)| after.trim_start());
     }
-    let words = sql.split_whitespace().take(4).collect::<Vec<_>>();
-    words.join(" ").to_ascii_uppercase()
+    sql
 }
 
+/// The start of a command in capitals.
+fn first_words(sql: &str) -> String {
+    let words = without_comments(sql).split_whitespace().take(4);
+    words.collect::<Vec<_>>().join(" ").to_ascii_uppercase()
+}
+
+/// `SELECT @@a, @@session.b AS c`, which drivers ask when they connect.
+static ONLY_VARIABLES: LazyLock<Regex> = LazyLock::new(|| {
+    let one = r"@@[\w.]+(\s+AS\s+\w+)?";
+    Regex::new(&format!(
+        r"(?i)^SELECT\s+{one}(\s*,\s*{one})*(\s+LIMIT\s+1)?$"
+    ))
+    .expect("a valid pattern")
+});
+
 /// Whether a command reads no data, takes no lock and ends no transaction, so that it does not
-/// matter when it runs.
+/// matter when it runs. What is not known to be so is held.
 fn is_neutral(sql: &str, in_transaction: bool) -> bool {
-    if sql.contains(';') {
+    // A subquery and a function read.
+    if sql.contains([';', '(']) {
         return false;
     }
     let words = first_words(sql);
     let is = |start: &str| words.starts_with(start);
+    let all = sql.to_ascii_uppercase();
     if is("BEGIN") || is("START TRANSACTION") {
         // It would commit the one that is open. The snapshot says what later commands read.
-        return !in_transaction && !is("START TRANSACTION WITH");
+        return !in_transaction && !all.contains("SNAPSHOT");
     }
     if is("SET ") {
-        // A subquery or a function reads, and these commit.
-        let commits = ["SET PASSWORD", "SET GLOBAL", "SET PERSIST", "SET DEFAULT"];
-        return !sql.contains('(')
-            && !commits.iter().any(|c| is(c))
+        // Some of these commit, and the others are for everybody.
+        let others = ["PASSWORD", "GLOBAL", "PERSIST", "DEFAULT", "ROLE"];
+        return !others.iter().any(|word| all.contains(word))
             && !(in_transaction && sets_autocommit(sql));
     }
-    // Drivers ask it when they connect.
-    let only_variables = is("SELECT @@") && !sql.contains('(') && !names_a_table(sql);
-    only_variables
+    ONLY_VARIABLES.is_match(without_comments(sql))
         || is("SAVEPOINT ")
         || is("RELEASE SAVEPOINT")
-        || is("SHOW WARNINGS")
-        || is("SHOW VARIABLES")
-}
-
-fn names_a_table(sql: &str) -> bool {
-    sql.split_whitespace()
-        .any(|word| word.eq_ignore_ascii_case("from"))
+        || words == "SHOW WARNINGS"
 }
 
 /// Whether a command ends a transaction, in words that say nothing of whose it is.
@@ -343,6 +360,8 @@ fn sets_autocommit(sql: &str) -> bool {
 struct Answer {
     expected: Expected,
     part: Part,
+    /// What the last result said, when more of them come and one may fail.
+    status: Option<u16>,
 }
 
 #[derive(Default)]
@@ -422,6 +441,7 @@ impl Answer {
     }
 
     fn result_ended(&mut self, status: u16) -> Said {
+        self.status = Some(status);
         if status & MORE_RESULTS == 0 {
             return ended(Some(status));
         }
@@ -431,7 +451,11 @@ impl Answer {
 }
 
 fn ended(status: Option<u16>) -> Said {
-    Said::Ended(status.map(|s| s & IN_TRANSACTION != 0))
+    Said::Ended(status.map(is_in_transaction))
+}
+
+fn is_in_transaction(status: u16) -> bool {
+    status & IN_TRANSACTION != 0
 }
 
 /// The status in an OK, after the rows it changed and the last id.
@@ -456,7 +480,7 @@ fn forward_answers(
         wait_for_delivery(id, shared);
         let current = answer.get_or_insert_with(|| Answer {
             expected: std::mem::take(&mut lock(talk).expected),
-            part: Part::default(),
+            ..Answer::default()
         });
         let logs_in = current.expected == Expected::Login;
         let mut said = current.read(packet.body());
@@ -486,7 +510,10 @@ fn forward_answers(
                     shared.disturb(what);
                 }
                 // Any other error leaves the transaction as it was.
-                Some((code == DEADLOCK).then_some(false))
+                Some(match code {
+                    DEADLOCK => Some(false),
+                    _ => current.status.map(is_in_transaction),
+                })
             }
             _ => None,
         };
@@ -519,24 +546,24 @@ const OLD_ANSWER: Duration = Duration::from_millis(110);
 /// How long to try before saying that somebody else reads them all the time.
 const NEVER_NEW: Duration = Duration::from_secs(1);
 
+type Waits = BTreeMap<i32, Vec<i32>>;
+
 /// A connection of its own, which does not go through the proxy, to ask about locks.
-///
-/// Who waits, and for which lock, comes from the status of InnoDB, which is always of now. It does
-/// not say who has the lock.
 pub(super) struct Locks {
     conn: Conn,
     old: Option<OldServer>,
 }
 
 /// What 5.7 needs. Its tables of locks say the same for as long as anybody reads them again within
-/// 0.1 s: read so, a wait of a whole second does not show at all. So they are only read when a wait
-/// begins, until they say something new.
+/// 0.1 s: read so, a wait of a whole second does not show at all. How many wait is always of now. So
+/// nobody waiting is known at once, and the tables are read when a wait begins, until they say
+/// something new.
 #[derive(Default)]
 struct OldServer {
-    /// Each connection that waits: for which lock, and those that keep it waiting.
-    known: BTreeMap<i32, (String, Vec<i32>)>,
+    /// Who waited for whom, and what the counters said then.
+    known: Option<([u64; 2], Waits)>,
     read_at: Option<Instant>,
-    /// Since when the tables say nothing new.
+    /// Since when the tables say nothing new, although somebody waits.
     old_since: Option<Instant>,
     readings: u64,
 }
@@ -544,16 +571,17 @@ struct OldServer {
 impl Locks {
     pub(super) fn connect(url: &str) -> anyhow::Result<Self> {
         let mut conn = mysql_db::connect(url, Some(Duration::from_secs(5)))?;
-        // Without it the server answers all the same about others, and leaves them out.
-        read_status(&mut conn).context("the user of database.admin_url needs PROCESS")?;
+        // Without it the list of connections leaves out those of others, and says nothing.
+        conn.query_drop("SHOW ENGINE INNODB STATUS")
+            .context("the user of database.admin_url needs PROCESS")?;
         let is_old = conn.server_version() < (8, 0, 0);
         if is_old {
             // Its own transaction, with the words of the question, is what tells a new answer.
             conn.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
             conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
         } else {
-            lock_waits(&mut conn).context(
-                "the user of database.admin_url needs SELECT on performance_schema.data_lock_waits",
+            waits_now(&mut conn).context(
+                "the user of database.admin_url needs SELECT on performance_schema (data_lock_waits, data_locks, threads)",
             )?;
         }
         let old = is_old.then(OldServer::default);
@@ -562,26 +590,14 @@ impl Locks {
 
     /// Every connection that waits for a lock of a row, and those that keep it waiting. `None`
     /// while the server does not say how it is now.
-    pub(super) fn waits(&mut self, asked: &[i32]) -> Result<Option<BTreeMap<i32, Vec<i32>>>, Stop> {
+    pub(super) fn waits(&mut self, asked: &[i32]) -> Result<Option<Waits>, Stop> {
         self.refuse_other_locks(asked)?;
-        let status = read_status(&mut self.conn).map_err(|e| no_locks(&e))?;
-        let status = Status::parse(&status)
-            .ok_or_else(|| no_locks(&"the server did not show the status of InnoDB whole"))?;
-        if status.waiting.is_empty() {
-            return Ok(Some(BTreeMap::new()));
+        match &mut self.old {
+            Some(old) => old.waits(&mut self.conn),
+            None => waits_now(&mut self.conn)
+                .map(Some)
+                .map_err(|e| no_locks(&e)),
         }
-        if let Some(old) = &mut self.old {
-            return old.waits(&mut self.conn, &status.waiting);
-        }
-        // By transaction: the thread that it names may be the one that moved the row.
-        let rows = lock_waits(&mut self.conn).map_err(|e| no_locks(&e))?;
-        let pid = |transaction: u64| status.transactions.get(&transaction).copied();
-        let rows = rows
-            .into_iter()
-            .filter_map(|(waiting, blocking)| Some((pid(waiting)?, pid(blocking)?)));
-        let waits = by_waiting(rows);
-        let all = status.waiting.keys().all(|pid| waits.contains_key(pid));
-        Ok(all.then_some(waits))
     }
 
     /// A row lock is the only one whose owner both versions tell.
@@ -610,46 +626,57 @@ impl Locks {
     }
 }
 
-fn read_status(conn: &mut Conn) -> ::mysql::Result<String> {
-    let status: Option<(String, String, String)> = conn.query_first("SHOW ENGINE INNODB STATUS")?;
-    Ok(status.map(|(_, _, status)| status).unwrap_or_default())
-}
-
-/// The transactions that wait in 8.0, and those that keep them waiting.
-fn lock_waits(conn: &mut Conn) -> ::mysql::Result<Vec<(u64, u64)>> {
-    conn.query(
-        "SELECT REQUESTING_ENGINE_TRANSACTION_ID, BLOCKING_ENGINE_TRANSACTION_ID \
-         FROM performance_schema.data_lock_waits",
-    )
+/// Who waits for whom in 8.0. The lock of a row may be told as of the connection that moved the row,
+/// so the connection of a transaction is that of its lock of the table, which nobody moves.
+fn waits_now(conn: &mut Conn) -> ::mysql::Result<Waits> {
+    let of = |transaction: &str| {
+        format!(
+            "(SELECT MAX(t.PROCESSLIST_ID) FROM performance_schema.data_locks l \
+              JOIN performance_schema.threads t ON t.THREAD_ID = l.THREAD_ID \
+              WHERE l.ENGINE_TRANSACTION_ID = {transaction} AND l.LOCK_TYPE = 'TABLE')"
+        )
+    };
+    let rows: Vec<(Option<u64>, Option<u64>)> = conn.query(format!(
+        "SELECT {}, {} FROM performance_schema.data_lock_waits w",
+        of("w.REQUESTING_ENGINE_TRANSACTION_ID"),
+        of("w.BLOCKING_ENGINE_TRANSACTION_ID"),
+    ))?;
+    // One that ended meanwhile, or that was prepared by a connection that left.
+    let known = |(waiting, blocking): (Option<u64>, Option<u64>)| Some((waiting?, blocking?));
+    Ok(by_waiting(rows.into_iter().filter_map(known)))
 }
 
 impl OldServer {
-    fn waits(
-        &mut self,
-        conn: &mut Conn,
-        waiting: &BTreeMap<i32, String>,
-    ) -> Result<Option<BTreeMap<i32, Vec<i32>>>, Stop> {
-        self.known
-            .retain(|pid, (lock, _)| waiting.get(pid) == Some(lock));
-        if self.known.len() < waiting.len()
-            && let Some(rows) = self.read_tables(conn)?
+    fn waits(&mut self, conn: &mut Conn) -> Result<Option<Waits>, Stop> {
+        let sql = "SHOW GLOBAL STATUS WHERE Variable_name IN \
+                   ('Innodb_row_lock_current_waits', 'Innodb_row_lock_waits')";
+        let counters: BTreeMap<String, u64> = (conn.query(sql).map_err(|e| no_locks(&e))?)
+            .into_iter()
+            .collect();
+        let count = |name: &str| counters.get(name).copied();
+        let now = count("Innodb_row_lock_current_waits").zip(count("Innodb_row_lock_waits"));
+        let (waiting, begun) = now.ok_or_else(|| no_locks(&"the server does not count them"))?;
+        if waiting == 0 {
+            self.known = None;
+            self.old_since = None;
+            return Ok(Some(Waits::new()));
+        }
+        // The same ones wait. Who keeps them waiting may be fewer by now, so it is asked again.
+        let same = [waiting, begun];
+        if let Some(waits) = self.read_tables(conn)? {
+            self.known = Some((same, waits));
+        }
+        let known = self.known.as_ref().filter(|(then, _)| *then == same);
+        if known.is_none() && self.old_since.get_or_insert_with(Instant::now).elapsed() >= NEVER_NEW
         {
-            let rows = rows.into_iter().map(|(w, b)| (w as i32, b as i32));
-            for (pid, blockers) in by_waiting(rows) {
-                if let Some(lock) = waiting.get(&pid) {
-                    self.known.insert(pid, (lock.clone(), blockers));
-                }
-            }
+            let why = "MySQL 5.7 does not say who has a lock now, because another program reads INNODB_TRX all the time";
+            return Err((Cause::Environment, why.to_string()));
         }
-        if self.known.len() < waiting.len() {
-            return Ok(None);
-        }
-        let known = self.known.iter();
-        Ok(Some(known.map(|(pid, (_, b))| (*pid, b.clone())).collect()))
+        Ok(known.map(|(_, waits)| waits.clone()))
     }
 
     /// Who waits for whom. `None` when it may be an answer from before.
-    fn read_tables(&mut self, conn: &mut Conn) -> Result<Option<Vec<(u64, u64)>>, Stop> {
+    fn read_tables(&mut self, conn: &mut Conn) -> Result<Option<Waits>, Stop> {
         if self.read_at.is_some_and(|at| at.elapsed() < OLD_ANSWER) {
             return Ok(None);
         }
@@ -669,58 +696,11 @@ impl OldServer {
         let mut rows: Vec<(u64, u64)> = answered.map_err(|e| no_locks(&e))?;
         let with_mark = rows.len();
         rows.retain(|row| *row != (0, 0));
-        if rows.len() < with_mark {
-            self.old_since = None;
-            return Ok(Some(rows));
-        }
-        if self.old_since.get_or_insert_with(Instant::now).elapsed() < NEVER_NEW {
+        if rows.len() == with_mark {
             return Ok(None);
         }
-        let why = "MySQL 5.7 does not say who has a lock now, because another program reads INNODB_TRX all the time";
-        Err((Cause::Environment, why.to_string()))
-    }
-}
-
-/// The transactions in the status of InnoDB.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Status {
-    /// The connection of each one.
-    transactions: BTreeMap<u64, i32>,
-    /// The connections that wait for a lock, and for which one.
-    waiting: BTreeMap<i32, String>,
-}
-
-impl Status {
-    /// `None` when the server left out a part, which it does past 1 MB, or says a wait in words
-    /// that are not known here.
-    fn parse(status: &str) -> Option<Self> {
-        // What comes before is about the last deadlock, in the same words.
-        let (_, now) = status.split_once("LIST OF TRANSACTIONS FOR EACH SESSION")?;
-        let (now, _) = now.split_once("\nFILE I/O\n")?;
-        if now.contains("... truncated...") {
-            return None;
-        }
-        let mut read = Self::default();
-        for transaction in now.split("\n---TRANSACTION ").skip(1) {
-            let number = transaction.split([',', ' ']).next()?.parse().ok()?;
-            let mut lines = transaction.lines();
-            let pid = |line: &str| -> Option<u32> {
-                let (id, _) = line.strip_prefix("MySQL thread id ")?.split_once(',')?;
-                id.parse().ok()
-            };
-            let pid = lines.by_ref().find_map(pid);
-            if let Some(pid) = pid {
-                read.transactions.insert(number, pid as i32);
-            }
-            if transaction
-                .lines()
-                .any(|line| line.starts_with("LOCK WAIT"))
-            {
-                lines.find(|line| line.contains("FOR THIS LOCK TO BE GRANTED"))?;
-                read.waiting.insert(pid? as i32, lines.next()?.to_string());
-            }
-        }
-        Some(read)
+        self.old_since = None;
+        Ok(Some(by_waiting(rows)))
     }
 }
 
@@ -730,10 +710,13 @@ fn waits_for_other_lock(state: &str) -> bool {
             && ["lock", "flush"].iter().any(|end| state.ends_with(end))
 }
 
-fn by_waiting(rows: impl IntoIterator<Item = (i32, i32)>) -> BTreeMap<i32, Vec<i32>> {
-    let mut waits: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+fn by_waiting(rows: impl IntoIterator<Item = (u64, u64)>) -> Waits {
+    let mut waits = Waits::new();
     for (waiting, blocking) in rows {
-        waits.entry(waiting).or_default().push(blocking);
+        waits
+            .entry(waiting as i32)
+            .or_default()
+            .push(blocking as i32);
     }
     waits
 }
@@ -753,6 +736,7 @@ mod tests {
             "SET autocommit=1",
             "SAVEPOINT a",
             "SELECT @@max_allowed_packet,@@wait_timeout",
+            "/* driver */ SELECT  @@session.auto_increment_increment AS a, @@version LIMIT 1",
         ] {
             assert!(is_neutral(sql, false), "{sql}");
         }
@@ -770,6 +754,11 @@ mod tests {
             "SHOW TABLES",
             "SETTLE",
             "SELECT @@version, n FROM t",
+            "SELECT @@version, n FROM`t` FOR UPDATE",
+            "SELECT @@version, 1 UNION TABLE t",
+            "START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT",
+            "SET @@GLOBAL.max_connections = 10",
+            "SHOW VARIABLES WHERE Value = (SELECT n FROM t)",
         ] {
             assert!(!is_neutral(sql, false), "{sql}");
         }
@@ -810,7 +799,7 @@ mod tests {
     fn the_greeting_only_loses_what_the_proxy_does_not_offer() {
         let mut packet = greeting(u32::MAX);
         assert_eq!(tame_greeting(&mut packet), Some(77));
-        assert_eq!(packet.0, greeting(!NOT_OFFERED).0);
+        assert_eq!(packet.0, greeting(OFFERED).0);
         let mut error = Packet(error_packet("Too many connections"));
         assert_eq!(tame_greeting(&mut error), None);
     }
@@ -819,7 +808,7 @@ mod tests {
     fn read(expected: Expected, packets: &[&[u8]]) -> (Said, usize) {
         let mut answer = Answer {
             expected,
-            part: Part::default(),
+            ..Answer::default()
         };
         let mut last = Said::More;
         for (i, packet) in packets.iter().enumerate() {
@@ -893,6 +882,19 @@ mod tests {
         );
     }
 
+    /// What came before the error says whether a transaction is open.
+    #[test]
+    fn an_error_after_a_result_keeps_what_it_said() {
+        let mut answer = Answer {
+            expected: Expected::Results,
+            ..Answer::default()
+        };
+        let and_more: &[u8] = &[0, 0, 0, 9, 0, 0, 0];
+        assert_eq!(answer.read(and_more), Said::More);
+        assert_eq!(answer.read(&[0xff, 0x1e, 0x04]), Said::Failed(1054));
+        assert_eq!(answer.status.map(is_in_transaction), Some(true));
+    }
+
     #[test]
     fn a_long_packet_is_read_whole() {
         let mut raw = vec![0xff, 0xff, 0xff, 0];
@@ -903,37 +905,6 @@ mod tests {
         let mut from = raw.as_slice();
         assert_eq!(Packet::read(&mut from).unwrap().0.len(), len);
         assert_eq!(Packet::read(&mut from).unwrap().body(), b"c");
-    }
-
-    #[test]
-    fn the_status_says_who_waits_now() {
-        let status = "LATEST DETECTED DEADLOCK\n*** (1) TRANSACTION:\nMySQL thread id 9, OS\n\
-            LIST OF TRANSACTIONS FOR EACH SESSION:\n\
-            ---TRANSACTION 407, not started\n0 lock struct(s)\n\
-            ---TRANSACTION 1805, ACTIVE 0 sec starting index read\nLOCK WAIT 2 lock struct(s)\n\
-            MySQL thread id 6, OS thread handle 12, query id 381 root updating\n\
-            UPDATE a SET n=1\n------- TRX HAS BEEN WAITING 0 SEC FOR THIS LOCK TO BE GRANTED:\n\
-            RECORD LOCKS space id 24 page no 3 waiting\nRecord lock, heap no 2\n\
-            ---TRANSACTION 1804, ACTIVE 0 sec\nMySQL thread id 5, OS\n--------\nFILE I/O\n";
-        let lock = "RECORD LOCKS space id 24 page no 3 waiting".to_string();
-        let read = Status {
-            transactions: BTreeMap::from([(1804, 5), (1805, 6)]),
-            waiting: BTreeMap::from([(6, lock)]),
-        };
-        assert_eq!(Status::parse(status), Some(read));
-        assert_eq!(Status::parse("no list"), None);
-        // Left out, cut in the middle, and in other words.
-        for (words, others) in [
-            ("SESSION:\n", "SESSION:\n... truncated...\n"),
-            ("FILE I/O", ""),
-            ("TO BE GRANTED", ""),
-        ] {
-            assert_eq!(
-                Status::parse(&status.replace(words, others)),
-                None,
-                "{words}"
-            );
-        }
     }
 
     #[test]

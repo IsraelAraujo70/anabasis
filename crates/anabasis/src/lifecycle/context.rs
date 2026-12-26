@@ -9,7 +9,7 @@ use crate::aws::ResolvedAwsConfig;
 use crate::config::{DatabaseKind, ProjectConfig};
 use crate::containers;
 use crate::env_guard;
-use crate::interleave::PgProxy;
+use crate::interleave::{self, PgProxy};
 use crate::mysql_db;
 use crate::redis::RedisEndpoint;
 use crate::runner;
@@ -41,7 +41,8 @@ pub struct SlotContext {
     pub container_ports: BTreeMap<String, u16>,
     pub container_extra_ports: BTreeMap<String, BTreeMap<String, u16>>,
     pub database_port: Option<u16>,
-    /// The port of the proxy of `interleave`, for the services of a run whose order it controls.
+    /// The port of the proxy of `interleave`, for the services of a run whose order it controls, and
+    /// of the database in every other one.
     pub interleave_port: Option<u16>,
     pub redis_port: Option<u16>,
     pub provider_port_base: u16,
@@ -139,7 +140,7 @@ impl SlotContext {
             container_ports,
             container_extra_ports,
             database_port,
-            interleave_port: None,
+            interleave_port: database_port.or_else(|| interleave::port_of(None, config)),
             redis_port,
             provider_port_base,
             aux_ports,
@@ -242,7 +243,7 @@ impl SlotContext {
     /// The same, for services that the proxy of `interleave` stands before.
     pub(super) fn behind(&self, proxy: Option<&Arc<PgProxy>>) -> Self {
         Self {
-            interleave_port: proxy.map(|p| p.port()),
+            interleave_port: proxy.map(|p| p.port()).or(self.interleave_port),
             ..self.clone()
         }
     }
@@ -262,11 +263,8 @@ impl SlotContext {
                 .ok_or_else(|| anyhow!("template '{{{{database.port}}}}' requires database.port")),
             "interleave.port" => self
                 .interleave_port
-                .or(self.database_port)
                 .map(|p| p.to_string())
-                .ok_or_else(|| {
-                    anyhow!("template '{{{{interleave.port}}}}' requires database.port")
-                }),
+                .ok_or_else(|| anyhow!("template '{{{{interleave.port}}}}' requires database")),
             "redis.port" => self
                 .redis_port
                 .map(|p| p.to_string())

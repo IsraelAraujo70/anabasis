@@ -531,7 +531,7 @@ pub(crate) fn start(
 }
 
 /// Whether this user of a MySQL sees who waits for a lock, or what it lacks.
-pub fn check_admin(admin_url: &str) -> Result<()> {
+fn check_admin(admin_url: &str) -> Result<()> {
     mysql::Locks::connect(admin_url).map(drop)
 }
 
@@ -569,7 +569,7 @@ pub(crate) fn port_of(proxy: Option<&Arc<PgProxy>>, config: &ProjectConfig) -> O
         (Some(url), DatabaseKind::Mysql) => Some(mysql_db::parse_url(url).ok()?.get_tcp_port()),
         (Some(url), DatabaseKind::Postgres) => {
             let url: postgres::Config = url.parse().ok()?;
-            url.get_ports().first().copied()
+            Some(url.get_ports().first().copied().unwrap_or(5432))
         }
     };
     proxy.map(|p| p.port()).or(database.port).or_else(in_url)

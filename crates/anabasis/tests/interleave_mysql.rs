@@ -77,6 +77,11 @@ impl Db {
     fn race(&self, plan: Option<Plan>, work: Work) -> (Vec<Result<(), String>>, BurstReport) {
         let reset = format!("UPDATE {}.wallet SET balance = 0", self.name);
         self.direct().query_drop(reset).unwrap();
+        self.race_kept(plan, work)
+    }
+
+    /// The same, with the rows as they are.
+    fn race_kept(&self, plan: Option<Plan>, work: Work) -> (Vec<Result<(), String>>, BurstReport) {
         // As a pool does, before the requests come.
         self.race_on([self.through_proxy(), self.through_proxy()], plan, work)
     }
@@ -295,69 +300,225 @@ fn the_last_deadlock_is_not_a_wait_of_now() {
     assert_eq!(report.order, order);
 }
 
-/// The server leaves out a part of its status past 1 MB, and does not say who it left out.
-#[test]
-fn a_status_that_is_too_long_is_not_nobody_waiting() {
-    let Some(db) = Db::create("cut") else { return };
-    let mut direct = db.direct();
-    let was: Option<u8> = direct
-        .query_first("SELECT @@innodb_status_output_locks")
-        .unwrap();
-    let mut big = db.direct();
-    big.query_drop(format!("USE {}", db.name)).unwrap();
-    big.query_drop(
-        "CREATE TABLE big (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b INT, c INT) ENGINE=InnoDB",
-    )
-    .unwrap();
-    big.query_drop("INSERT INTO big (a, b, c) VALUES (1, 1, 1)")
-        .unwrap();
-    for _ in 0..14 {
-        big.query_drop("INSERT INTO big (a, b, c) SELECT a, b, c FROM big")
+/// Puts the setting of the server back, also when the test fails.
+struct Setting(Conn, String);
+
+impl Setting {
+    fn set(db: &Db, name: &str, value: &str) -> Self {
+        let mut conn = db.direct();
+        let sql = format!("SELECT CAST(@@GLOBAL.{name} AS CHAR)");
+        let was: Option<String> = conn.query_first(sql).unwrap();
+        conn.query_drop(format!("SET GLOBAL {name} = {value}"))
             .unwrap();
+        Self(conn, format!("SET GLOBAL {name} = {}", was.unwrap()))
     }
-    big.query_drop("START TRANSACTION").unwrap();
-    big.query_drop("SELECT COUNT(*) FROM big FOR UPDATE")
-        .unwrap();
-    direct
-        .query_drop("SET GLOBAL innodb_status_output_locks = ON")
-        .unwrap();
-    let raced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        db.race(Some(switch_at(1)), lock_read_and_write)
-    }));
-    let back = format!("SET GLOBAL innodb_status_output_locks = {}", was.unwrap());
-    direct.query_drop(back).unwrap();
-    big.query_drop("ROLLBACK").unwrap();
-    let (answers, report) = raced.unwrap();
-    assert_eq!(answers, [Ok(()), Ok(())]);
-    let why = report.uncontrolled.expect("not controlled");
-    assert!(
-        why.contains("did not show the status of InnoDB whole"),
-        "{why}"
-    );
-    assert_eq!(report.cause, Some(Cause::Environment));
 }
 
-/// It says so before anything runs, and says what is missing.
+impl Drop for Setting {
+    fn drop(&mut self) {
+        let _ = self.0.query_drop(&self.1);
+    }
+}
+
+/// The status of InnoDB is cut past 1 MB, so nothing may depend on it.
 #[test]
-fn an_administrator_that_may_not_see_the_locks_is_told() {
-    let Some(project) = Project::new("limited") else {
+fn a_transaction_with_many_locks_changes_nothing() {
+    let Some(db) = Db::create("many") else { return };
+    let mut big = db.direct();
+    for sql in [
+        format!("USE {}", db.name),
+        "CREATE TABLE big (id INT AUTO_INCREMENT PRIMARY KEY, a INT) ENGINE=InnoDB".into(),
+        "INSERT INTO big (a) VALUES (1)".into(),
+    ] {
+        big.query_drop(sql).unwrap();
+    }
+    for _ in 0..14 {
+        big.query_drop("INSERT INTO big (a) SELECT a FROM big")
+            .unwrap();
+    }
+    big.query_drop("BEGIN").unwrap();
+    big.query_drop("SELECT COUNT(*) FROM big FOR UPDATE")
+        .unwrap();
+    let _whole = Setting::set(&db, "innodb_status_output_locks", "1");
+    let (answers, report) = db.race(Some(switch_at(1)), lock_read_and_write);
+    assert_eq!(answers, [Ok(()), Ok(())]);
+    assert_eq!((report.uncontrolled, report.lock_waits), (None, 1));
+}
+
+/// The server tells less of a transaction that only read, whether it waits or is waited for.
+#[test]
+fn a_reader_that_takes_a_lock_is_followed_too() {
+    let Some(db) = Db::create("reader") else {
         return;
     };
-    let name = &project.db.name;
-    let mut conn = project.db.direct();
+    // The second one reads with a lock while the first one has written.
+    let (answers, report) = db.race(Some(switch_at(2)), |conn| {
+        conn.query_drop("START TRANSACTION")?;
+        let first: Option<i64> = conn.query_first("SELECT GET_LOCK('writer', 0)")?;
+        if first == Some(1) {
+            conn.query_drop("UPDATE wallet SET balance = 7 WHERE id = 1")?;
+        } else {
+            conn.query_drop("SELECT balance FROM wallet WHERE id = 1 LOCK IN SHARE MODE")?;
+        }
+        conn.query_drop("COMMIT")
+    });
+    assert_eq!(answers, [Ok(()), Ok(())]);
+    assert_eq!(
+        (&report.uncontrolled, report.lock_waits),
+        (&None, 1),
+        "{report:?}"
+    );
+    // The first one has read with a lock when the second one writes.
+    let (answers, report) = db.race(Some(switch_at(2)), |conn| {
+        conn.query_drop("START TRANSACTION")?;
+        let first: Option<i64> = conn.query_first("SELECT GET_LOCK('reader', 0)")?;
+        if first == Some(1) {
+            conn.query_drop("SELECT balance FROM wallet WHERE id = 1 LOCK IN SHARE MODE")?;
+        } else {
+            conn.query_drop("UPDATE wallet SET balance = 7 WHERE id = 1")?;
+        }
+        conn.query_drop("COMMIT")
+    });
+    assert_eq!(answers, [Ok(()), Ok(())]);
+    assert_eq!(
+        (&report.uncontrolled, report.lock_waits),
+        (&None, 1),
+        "{report:?}"
+    );
+}
+
+/// The same transaction waits for somebody else, and then for the other request, in the same page.
+#[test]
+fn a_second_wait_is_not_taken_for_the_first_one() {
+    let Some(db) = Db::create("second") else {
+        return;
+    };
+    let mut other = db.direct();
+    let hold = format!("UPDATE {}.wallet SET balance = 3 WHERE id = 2", db.name);
+    let other = std::thread::scope(|scope| {
+        other.query_drop("BEGIN").unwrap();
+        other.query_drop(hold).unwrap();
+        let other = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            other.query_drop("COMMIT").unwrap();
+        });
+        // Request 1 locks row 1. Request 2 waits for row 2, of somebody else, and then for row 1.
+        let raced = db.race_kept(Some(switch_at(2)), |conn| {
+            conn.query_drop("START TRANSACTION")?;
+            let first: Option<i64> = conn.query_first("SELECT GET_LOCK('second', 0)")?;
+            if first != Some(1) {
+                conn.query_drop("UPDATE wallet SET balance = 5 WHERE id = 2")?;
+            }
+            conn.query_drop("UPDATE wallet SET balance = balance + 1 WHERE id = 1")?;
+            conn.query_drop("COMMIT")
+        });
+        other.join().unwrap();
+        raced
+    });
+    let (answers, report) = other;
+    assert_eq!(answers, [Ok(()), Ok(())]);
+    assert_eq!(
+        (&report.uncontrolled, report.lock_waits),
+        (&None, 1),
+        "{report:?}"
+    );
+}
+
+/// Nobody has the connection of a transaction that was prepared and left.
+#[test]
+fn a_lock_of_no_connection_is_waited_for() {
+    let Some(db) = Db::create("xa") else { return };
+    let name = format!("'{}'", db.name);
+    let mut other = db.direct();
+    for sql in [
+        format!("XA START {name}"),
+        format!("UPDATE {}.wallet SET balance = 3 WHERE id = 1", db.name),
+        format!("XA END {name}"),
+        format!("XA PREPARE {name}"),
+    ] {
+        other.query_drop(sql).unwrap();
+    }
+    drop(other);
+    let mut later = db.direct();
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        later.query_drop(format!("XA COMMIT {name}")).unwrap();
+    });
+    let (answers, report) = db.race_kept(Some(Plan::Follow(vec![1, 1, 2, 2])), |conn| {
+        conn.query_drop("START TRANSACTION")?;
+        conn.query_drop("UPDATE wallet SET balance = balance + 1 WHERE id = 1")?;
+        conn.query_drop("COMMIT")
+    });
+    later.join().unwrap();
+    assert_eq!(answers, [Ok(()), Ok(())]);
+    assert_eq!(
+        (&report.uncontrolled, report.lock_waits),
+        (&None, 0),
+        "{report:?}"
+    );
+    assert_eq!(db.balance(), 5);
+}
+
+/// The run says what is missing before a service starts.
+#[test]
+fn an_administrator_that_may_not_see_the_locks_is_told() {
+    let Some(db) = Db::create("limited") else {
+        return;
+    };
+    let mut conn = db.direct();
+    let is_old = conn.server_version() < (8, 0, 0);
+    let name = format!("{}_admin", db.name);
+    let port = Opts::from_url(&db.admin).unwrap().get_tcp_port();
     conn.query_drop(format!(
-        "CREATE USER '{name}_admin'@'%' IDENTIFIED BY 'verify-admin'"
+        "CREATE USER '{name}'@'%' IDENTIFIED BY 'verify-admin'"
     ))
     .unwrap();
-    let url = Opts::from_url(&project.db.admin).unwrap();
-    let admin = format!(
-        "mysql://{name}_admin:verify-admin@127.0.0.1:{}",
-        url.get_tcp_port()
+    let dir = tempfile::tempdir().unwrap();
+    let at = |file: &str| dir.path().join(file);
+    let config = format!(
+        "version: 2
+services:
+  api: {{ start: 'touch started; sleep 9', port: {}, healthcheck: {{ path: /health }} }}
+database:
+  kind: mysql
+  url: '{}/{}'
+  admin_url: 'mysql://{name}:verify-admin@127.0.0.1:{port}'
+",
+        ports::free_port(),
+        db.admin,
+        db.name,
     );
-    let why = anabasis::interleave::check_admin(&admin).unwrap_err();
-    assert!(format!("{why:#}").contains("needs PROCESS"), "{why:#}");
-    conn.query_drop(format!("DROP USER '{name}_admin'@'%'"))
-        .unwrap();
+    std::fs::write(at("anabasis.yaml"), config).unwrap();
+    let spec = "id: race
+title: Two requests at once
+source: interleave corpus
+steps:
+  - type: http_concurrent
+    name: both
+    interleave: { schedules: 2 }
+    requests: [{ service: api, method: POST, path: /a }, { service: api, method: POST, path: /b }]
+    expect: { status: 200 }
+";
+    std::fs::write(at("race.yaml"), spec).unwrap();
+    let run = || {
+        let race = at("race.yaml");
+        cli::run_cli(&at("anabasis.yaml"), &["run", race.to_str().unwrap()])
+    };
+    let mut lacks = vec!["needs PROCESS"];
+    if !is_old {
+        lacks.push("needs SELECT on performance_schema");
+    }
+    for what in lacks {
+        let (exit, _, json, log) = run();
+        assert_eq!(exit, 2, "{json} {log}");
+        assert_eq!(json["cause"], "spec", "{json}");
+        let summary = json["summary"].as_str().unwrap_or_default();
+        assert!(summary.contains(what), "{summary}");
+        assert!(!at("started").exists());
+        conn.query_drop(format!("GRANT PROCESS ON *.* TO '{name}'@'%'"))
+            .unwrap();
+    }
+    conn.query_drop(format!("DROP USER '{name}'@'%'")).unwrap();
 }
 
 /// A lock of somebody else that is over soon is no reason to let the other request go.
@@ -525,6 +686,32 @@ fn the_proxy_carries_the_whole_protocol() {
     conn.reset().unwrap();
     conn.query_drop(format!("USE {}", db.name)).unwrap();
     assert_eq!(db.balance(), 5);
+
+    // Nothing to give and nothing to take, another session, and a file of the client.
+    conn.exec_drop("DO 1", ()).unwrap();
+    conn.change_user(mysql::ChangeUserOpts::default()).unwrap();
+    conn.query_drop(format!("USE {}", db.name)).unwrap();
+    let _allowed = Setting::set(&db, "local_infile", "1");
+    direct.query_drop("CREATE TABLE sent (line TEXT)").unwrap();
+    conn.set_local_infile_handler(Some(mysql::LocalInfileHandler::new(|_, to| {
+        use std::io::Write;
+        (0..200_000).try_for_each(|n| writeln!(to, "line {n}"))
+    })));
+    conn.query_drop("LOAD DATA LOCAL INFILE 'any' INTO TABLE sent")
+        .unwrap();
+    let sent: Option<u64> = conn.query_first("SELECT COUNT(*) FROM sent").unwrap();
+    assert_eq!(sent, Some(200_000));
+
+    // Longer than one packet, both ways.
+    let _longer = Setting::set(&db, "max_allowed_packet", "67108864");
+    let mut long = db.through_proxy();
+    let text = "x".repeat(20_000_000);
+    let back: Option<String> = long.exec_first("SELECT ?", (&text,)).unwrap();
+    assert!(back.as_ref() == Some(&text));
+    let len: Option<usize> = long
+        .query_first(format!("SELECT LENGTH('{text}')"))
+        .unwrap();
+    assert_eq!(len, Some(text.len()));
 
     // The client is told at once when the database closes the connection.
     let mut other = db.through_proxy();
