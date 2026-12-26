@@ -812,6 +812,114 @@ mod tests {
         mysql_db::run_all(&mut conn, &format!("DROP DATABASE {name}")).unwrap();
     }
 
+    /// A database of one table with a row, its clone, and a connection that does not wait long.
+    fn cloned(url: &str, test: &str) -> (Conn, String, String) {
+        let name = format!("t{}_{test}", std::process::id());
+        let clean = format!("{name}_clean");
+        let mut conn = admin(url).unwrap();
+        let sql = format!(
+            "CREATE DATABASE {clean}; CREATE TABLE {clean}.a (id INT) ENGINE=InnoDB; \
+             INSERT INTO {clean}.a VALUES (7); \
+             SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1"
+        );
+        mysql_db::run_all(&mut conn, &sql).unwrap();
+        clone_template(&mut conn, &clean, at(&name)).unwrap();
+        (conn, name, clean)
+    }
+
+    /// With another column the tables are made again, and without it only rows are put back.
+    fn change_the_table(conn: &mut Conn, name: &str) {
+        let sql = format!("ALTER TABLE {name}.a ADD b INT");
+        conn.query_drop(sql).unwrap();
+    }
+
+    fn rows(conn: &mut Conn, name: &str) -> Vec<Option<i64>> {
+        conn.query(format!("SELECT * FROM {name}.a")).unwrap()
+    }
+
+    #[test]
+    fn a_lock_that_someone_still_has_is_an_error() {
+        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+            return;
+        };
+        for (test, all_again) in [("lock_rows", false), ("lock_all", true)] {
+            let (mut conn, name, clean) = cloned(&url, test);
+            if all_again {
+                change_the_table(&mut conn, &name);
+            }
+            // It is in no database, so nothing tells that it uses this one.
+            let mut holder = mysql_db::connect(&url, None).unwrap();
+            let write = format!("START TRANSACTION; UPDATE {name}.a SET id = 8");
+            mysql_db::run_all(&mut holder, &write).unwrap();
+            let why = clone_template(&mut conn, &clean, at(&name)).unwrap_err();
+            assert!(format!("{why:#}").contains("Lock wait timeout"), "{why:#}");
+            holder.query_drop("ROLLBACK").unwrap();
+            // As the next run does.
+            let mut conn = admin(&url).unwrap();
+            clone_template(&mut conn, &clean, at(&name)).unwrap();
+            assert_eq!(rows(&mut conn, &name), [Some(7)]);
+            let drop = format!("DROP DATABASE {name}; DROP DATABASE {clean}");
+            mysql_db::run_all(&mut conn, &drop).unwrap();
+        }
+    }
+
+    /// What it wrote is taken back after the KILL, and its locks last until then, whatever the
+    /// server shows of it meanwhile.
+    #[test]
+    fn a_killed_connection_with_a_lock_never_leaves_a_wrong_database() {
+        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+            return;
+        };
+        for (test, all_again) in [("undo_rows", false), ("undo_all", true)] {
+            let (mut conn, name, clean) = cloned(&url, test);
+            if all_again {
+                change_the_table(&mut conn, &name);
+            }
+            let columns = if all_again { "id, b" } else { "id" };
+            // Enough of them to take longer than the wait for a lock, on any machine.
+            let still_had_it = (18..=21).any(|doubled| {
+                let mut holder = mysql_db::connect(&url, None).unwrap();
+                let id = holder.connection_id();
+                let more = format!("INSERT INTO a ({columns}) SELECT {columns} FROM a;");
+                let write = format!("USE {name}; START TRANSACTION; {}", more.repeat(doubled));
+                mysql_db::run_all(&mut holder, &write).unwrap();
+                conn.query_drop(format!("KILL {id}")).unwrap();
+                std::thread::sleep(Duration::from_millis(250));
+                let shown = conn
+                    .query::<mysql::Row, _>("SHOW FULL PROCESSLIST")
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.get(0) == Some(u64::from(id)))
+                    .map(|row| [4, 6, 7].map(|i| text(&row, i)));
+                let put_back = clone_template(&mut conn, &clean, at(&name));
+                match &put_back {
+                    Ok(()) => assert_eq!(rows(&mut conn, &name), [Some(7)]),
+                    Err(e) => {
+                        let why = format!("{e:#}");
+                        assert!(why.contains("Lock wait timeout"), "{why}");
+                        conn = admin(&url).unwrap();
+                        // Until it has taken everything back.
+                        while clone_template(&mut conn, &clean, at(&name)).is_err() {
+                            conn = admin(&url).unwrap();
+                        }
+                        assert_eq!(rows(&mut conn, &name), [Some(7)]);
+                    }
+                }
+                println!("{test}: 2^{doubled} rows, shown as {shown:?}, {put_back:?}");
+                let wait =
+                    "SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1";
+                conn.query_drop(wait).unwrap();
+                if all_again {
+                    change_the_table(&mut conn, &name);
+                }
+                put_back.is_err()
+            });
+            assert!(still_had_it, "{test}: it never took long enough");
+            let drop = format!("DROP DATABASE {name}; DROP DATABASE {clean}");
+            mysql_db::run_all(&mut conn, &drop).unwrap();
+        }
+    }
+
     /// The role reaches nothing else, so it is closed wherever the server says that it is.
     #[test]
     fn whoever_is_of_the_role_is_closed() {
