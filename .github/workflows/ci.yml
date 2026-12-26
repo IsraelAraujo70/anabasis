@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -18,13 +18,64 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
       - run: node npm/scripts/versions.mjs
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Run unit and non-DB integration tests
+        env:
+          ANABASIS_TEST_REQUIRE_LIVE: python3
+        run: |
+          cat > "$RUNNER_TEMP/nextest.toml" <<'EOF'
+          # `docs` acquires ports::fixed_port(18090), while
+          # `python_wallet_example_validates_and_passes_suite_with_formal_coverage`
+          # starts examples/python-wallet/anabasis.yaml directly on port 18090.
+          # Serialize them so cross-binary parallelism cannot collide on 18090.
+          [test-groups.port-18090]
+          max-threads = 1
+
+          [[profile.default.overrides]]
+          filter = 'binary(docs) | test(=python_wallet_example_validates_and_passes_suite_with_formal_coverage)'
+          test-group = 'port-18090'
+          EOF
+          # `warm_environment_e2e`, `live_pg_redis`, `interleave_pg`, and `live_mysql`
+          # run in full in the live database integration jobs below.
+          cargo nextest run --locked --workspace --lib --bins --tests --examples \
+            --config-file "$RUNNER_TEMP/nextest.toml" \
+            -E 'not (binary(warm_environment_e2e) | binary(live_pg_redis) | binary(interleave_pg) | binary(live_mysql))'
+      - name: Run doc-tests
+        run: cargo test --doc --locked
+
+  formal-tlc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-dev
+      - run: echo "TLC_JAR=$RUNNER_TEMP/tlc/tla2tools-1.7.4.jar" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TLC_JAR }}
+          key: tla2tools-1.7.4
+      - name: Build anabasis and tlc_diff once
+        run: cargo build --locked -p anabasis --bin anabasis --example tlc_diff
       - name: Model-check the python-wallet example (one model holds, one is caught)
         run: |
-          cargo build --locked -p anabasis
           out="$RUNNER_TEMP/python-wallet-check"
           ./target/debug/anabasis check --manifest examples/python-wallet/checks.yaml --out "$out" > "$out.stdout"
           test -f "$out/check.json"
@@ -62,54 +113,9 @@ jobs:
             [ "$code" = "1" ] || { echo "expected exit 1 for $plant, got $code" >&2; exit 1; }
             grep -q "1 equal, 1 different, 0 without an answer" "$fake.out"
           done
-
-  integration:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run live Postgres + Redis integration tests
-        env:
-          ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
-          ANABASIS_TEST_REDIS_PORT: "6379"
-        run: cargo test --locked --test live_pg_redis -- --nocapture
-      - name: Reused environment keeps no state between specs (real Postgres + Redis)
-        env:
-          ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
-          ANABASIS_TEST_REDIS_PORT: "6379"
-        run: cargo test --locked --test warm_environment_e2e -- --nocapture
-      - name: Run the interleaving corpus against Postgres
-        env:
-          ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
-        run: cargo test --locked --test interleave_pg
       - name: Validate, run, pr-proof, and explore python-wallet example
         run: |
           python3 --version
-          cargo build --locked -p anabasis
           ./target/debug/anabasis --config examples/python-wallet/anabasis.yaml validate examples/python-wallet/specs
           ./target/debug/anabasis \
             --config examples/python-wallet/anabasis.yaml \
@@ -146,6 +152,88 @@ jobs:
           test -f "$RUNNER_TEMP/python-wallet-explore/repro-1.yaml"
           test -f "$RUNNER_TEMP/python-wallet-explore/repro-1-replay.html"
 
+  integration-pg-redis:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=1s
+          --health-timeout=5s
+          --health-retries=30
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=1s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-dev
+      # Kept sequential under `cargo test`: both binaries run `FLUSHALL` against the same Redis.
+      - name: Run live Postgres + Redis integration tests
+        env:
+          ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
+          ANABASIS_TEST_REDIS_PORT: "6379"
+          ANABASIS_TEST_REQUIRE_LIVE: postgres,redis
+        run: cargo test --locked --test live_pg_redis -- --nocapture
+      - name: Reused environment keeps no state between specs (real Postgres + Redis)
+        env:
+          ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
+          ANABASIS_TEST_REDIS_PORT: "6379"
+          ANABASIS_TEST_REQUIRE_LIVE: postgres,redis
+        run: cargo test --locked --test warm_environment_e2e -- --nocapture
+
+  integration-interleave:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=1s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Run the interleaving corpus against Postgres (shard ${{ matrix.shard }}/2)
+        env:
+          ANABASIS_TEST_PG_ADMIN_URL: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5
+          ANABASIS_TEST_REQUIRE_LIVE: postgres
+        run: >-
+          cargo nextest run --locked --test interleave_pg
+          --partition "count:${{ matrix.shard }}/2"
+
   mysql:
     runs-on: ubuntu-latest
     strategy:
@@ -156,6 +244,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-dev
       - name: Start MySQL ${{ matrix.version }}
         run: |
           docker run -d --name mysql -e MYSQL_ROOT_PASSWORD=verify-root -p 127.0.0.1:55480:3306 \
@@ -170,9 +260,10 @@ jobs:
       - name: Run the MySQL integration tests
         env:
           ANABASIS_TEST_MYSQL_ADMIN_URL: mysql://root:verify-root@127.0.0.1:55480
+          ANABASIS_TEST_REQUIRE_LIVE: mysql
         run: |
           cargo test --locked -p anabasis --lib mysql
-          cargo test --locked -p anabasis --test live_mysql
+          cargo test --locked -p anabasis --test live_mysql -- --nocapture
       - name: The example passes on both services, and a planted defect does not
         run: |
           cargo build --locked -p anabasis
