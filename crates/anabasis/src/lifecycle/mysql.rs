@@ -11,6 +11,7 @@ use mysql::prelude::Queryable;
 
 use crate::config::DatabaseConfig;
 use crate::mysql_db;
+use crate::redact;
 
 use super::database::{TemplateStatus, validate_pg_ident};
 
@@ -196,7 +197,11 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
                 .filter(|seen| seen.statement == statement)
                 .map_or_else(Instant::now, |seen| seen.since);
             let rested = last.as_ref().is_some_and(|seen| seen.rested);
-            let held = since.elapsed() >= HELD && !reads_definitions(&statement);
+            // The server counts again for each statement, also when its words are the same: one that
+            // reads the triggers over and over, through a view, may seem to be always here.
+            let is_one =
+                matches!(row.get_opt::<i64, _>(5), Some(Ok(s)) if s >= HELD.as_secs() as i64);
+            let held = since.elapsed() >= HELD && is_one && !reads_definitions(&statement);
             let closes = last.is_some() && (is_role || rested || held);
             if closes {
                 match conn.query_drop(format!("KILL {id}")) {
@@ -225,7 +230,7 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
                 "connection {id} of the user '{user}' has been in the database '{}' for {} s and could not be closed, so it is not put back: it runs `{}`. End it, or let the service connect with database.role",
                 place.database,
                 LEAVES.as_secs(),
-                now[id].statement.chars().take(100).collect::<String>()
+                redact::one_line(&now[id].statement)
             );
         }
         before = now;
