@@ -83,6 +83,14 @@ pub struct SkippedForbidden {
     pub never_asked: bool,
 }
 
+/// An action that the model forbids in some state of the walks, and that `explore` never asks for
+/// there. It says what was not looked at, and changes no result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotTried {
+    pub action: String,
+    pub reason: String,
+}
+
 /// Totals of `anabasis explore --interleave`, over the iterations with a concurrent burst.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InterleaveTotals {
@@ -203,6 +211,9 @@ pub struct ExploreReport {
     /// Those not made, for each action and reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forbidden_skipped: Vec<SkippedForbidden>,
+    /// The actions that are no candidate for such a request, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_not_tried: Vec<NotTried>,
     pub duration_ms: u64,
     pub shrunk_repros: Vec<ShrunkRepro>,
     /// What `--interleave` did.
@@ -403,6 +414,12 @@ impl ExploreReport {
                     ..s.clone()
                 })
                 .collect(),
+            forbidden_not_tried: (self.forbidden_not_tried.iter())
+                .map(|n| NotTried {
+                    action: redact::text(&n.action, &[]),
+                    ..n.clone()
+                })
+                .collect(),
             duration_ms: self.duration_ms,
             shrunk_repros: self
                 .shrunk_repros
@@ -578,6 +595,15 @@ impl ExploreReport {
                 ));
             }
             md.push_str("\nAn action that no walk asked for is not green: raise `--iterations`, give an internal action a wait, or say `try_forbidden: false` on the call.\n\n");
+        }
+
+        if !clean.forbidden_not_tried.is_empty() {
+            md.push_str("## Refusals Not Looked At\n\n| Action | Why |\n| --- | --- |\n");
+            for n in &clean.forbidden_not_tried {
+                let (action, reason) = (md_cell(&n.action), md_cell(&n.reason));
+                md.push_str(&format!("| `{action}` | {reason} |\n"));
+            }
+            md.push_str("\nThe model forbids these in some state of the walks, and `explore` does not ask for them there, so it does not say whether the service refuses them. The result does not change.\n\n");
         }
 
         md.push_str("## TLA+ Action Coverage\n\n");
@@ -768,6 +794,7 @@ pub(super) fn build_explore_report(
         read_nothing: 0,
         forbidden_calls,
         forbidden_skipped: Vec::new(),
+        forbidden_not_tried: Vec::new(),
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         shrunk_repros,
         interleave: None,

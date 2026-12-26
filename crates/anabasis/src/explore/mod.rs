@@ -47,7 +47,7 @@ use crate::tla_check::write_atomic;
 
 pub use self::driver::SplitMix64;
 pub use self::report::{
-    ExploreReport, ExploreStatus, InterleaveTotals, ShrunkRepro, SkippedForbidden,
+    ExploreReport, ExploreStatus, InterleaveTotals, NotTried, ShrunkRepro, SkippedForbidden,
     serialize_redacted_json,
 };
 pub use self::unanswered::{AllowUnanswered, RepeatedWalks, UnansweredWalks};
@@ -55,6 +55,7 @@ pub use self::unanswered::{AllowUnanswered, RepeatedWalks, UnansweredWalks};
 use self::compile::FORBIDDEN_STEP_PREFIX;
 pub(crate) use self::compile::compile_candidate_trace;
 pub(crate) use self::driver::{CandidateEvent, ModelDriver};
+use self::forbidden::SkippedCall;
 
 use self::report::{
     build_bug_summary, build_bug_title, build_explore_report, copy_bug_replay, create_unique_dir,
@@ -461,6 +462,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let mut forbidden_calls = 0usize;
     let mut skipped: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
     let mut asked: BTreeSet<String> = BTreeSet::new();
+    let mut not_candidates: BTreeSet<SkippedCall> = BTreeSet::new();
 
     'walks: for iter_idx in 1..=opts.iterations {
         if deadline.is_some_and(|at| Instant::now() >= at) {
@@ -479,6 +481,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             &seen.any(),
             &pending,
         )?;
+        not_candidates.extend(trace.not_candidates.iter().cloned());
         for call in &trace.skipped {
             *skipped
                 .entry((call.action.clone(), call.reason))
@@ -732,6 +735,12 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             action,
             times,
             reason: reason.to_string(),
+        })
+        .collect();
+    report.forbidden_not_tried = (not_candidates.into_iter())
+        .map(|call| NotTried {
+            action: call.action,
+            reason: call.reason.to_string(),
         })
         .collect();
     report.warnings = session.warnings.take().into_iter().collect();

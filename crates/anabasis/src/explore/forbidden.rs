@@ -53,6 +53,8 @@ struct Other {
 pub(super) struct ForbiddenHits {
     by_call: BTreeMap<String, usize>,
     by_state: HashSet<(u64, String)>,
+    /// Actions already told by [`ForbiddenCalls::not_candidates`].
+    told: BTreeSet<String>,
 }
 
 /// A state of the walk, and the variables its earlier steps have saved.
@@ -86,7 +88,7 @@ enum MayAllow {
 }
 
 /// A forbidden call that was not made, though nothing says that the model allows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SkippedCall {
     pub(crate) action: String,
     pub(crate) reason: &'static str,
@@ -204,6 +206,44 @@ impl<'a> ForbiddenCalls<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// The actions that ask the service, that the model forbids at `at`, and that are never made as
+    /// a forbidden call. Each one is told once.
+    pub(super) fn not_candidates(
+        &self,
+        at: &Position<'_>,
+        hits: &mut ForbiddenHits,
+    ) -> Result<Vec<SkippedCall>> {
+        let mut found = Vec::new();
+        for (name, mapped) in &self.map.actions {
+            let Some(reason) = why_not_tried(mapped).filter(|_| !hits.told.contains(name)) else {
+                continue;
+            };
+            let actions = self.model.actions.iter().enumerate();
+            let asked: Vec<usize> = actions
+                .filter_map(|(i, a)| (a.part_name() == name).then_some(i))
+                .collect();
+            let labels = asked.iter().map(|i| call_label(&self.model.actions[*i]));
+            // Those not seen enabled, here or after what the service does by itself.
+            let left = RefCell::new(labels.collect::<HashSet<String>>());
+            let all_enabled = |reached: &Reached| {
+                let mut left = left.borrow_mut();
+                for (_, i) in &reached.successors {
+                    left.remove(&call_label(&self.model.actions[*i]));
+                }
+                left.is_empty()
+            };
+            let none = vec![false; self.model.vars.len()];
+            if self.search(at.state, &asked, none, all_enabled)? == MayAllow::No {
+                hits.told.insert(name.clone());
+                found.push(SkippedCall {
+                    action: name.clone(),
+                    reason,
+                });
+            }
+        }
+        Ok(found)
     }
 
     fn skipped(&self, act_idx: usize, reason: &'static str) -> SkippedCall {
@@ -446,12 +486,7 @@ impl<'a> ForbiddenCalls<'a> {
 
     fn may_try(&self, action: &Action) -> bool {
         let action = self.map.actions.get(action.part_name());
-        action.is_some_and(|action| {
-            action.try_forbidden
-                // With no status for a refusal, no answer would be right.
-                && action.refused.as_ref().is_none_or(|list| !list.is_empty())
-                && action.single_request().is_some()
-        })
+        action.is_some_and(|a| a.how == How::Call && why_not_tried(a).is_none())
     }
 
     /// Every action enabled at `at`, or once the service has done some of its internal actions by
@@ -782,6 +817,21 @@ fn requests_of(map: &ActionMap) -> BTreeMap<String, MappedAction> {
         action.observed = 0;
     }
     requests
+}
+
+/// Why an action that asks the service is never made as a forbidden call.
+fn why_not_tried(action: &MappedAction) -> Option<&'static str> {
+    if action.how != How::Call {
+        None
+    } else if !action.try_forbidden {
+        Some("it has `try_forbidden: false`")
+    } else if action.refused.as_ref().is_some_and(Vec::is_empty) {
+        Some("it has `refused: []`, so no answer would be right")
+    } else if action.single_request().is_none() {
+        Some("it is not a single request")
+    } else {
+        None
+    }
 }
 
 enum Judged {

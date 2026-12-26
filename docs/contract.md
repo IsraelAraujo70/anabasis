@@ -1444,6 +1444,11 @@ calls:
   service refuses the action. `--allow-unanswered` does not accept it, since it is about
   an action and not about a few walks: raise `--iterations`, give an internal action a
   wait, or say `try_forbidden: false`.
+- `forbidden_not_tried` in `explore.json`, and a table in `explore.md`, say which actions of
+  `calls` the model forbids in some state of the walks and are never asked for there, with the
+  reason: it is not a single request, `try_forbidden: false`, or `refused: []`. It only says what
+  was not looked at, and does not change the result. A state where `internal` actions leave too much
+  open to tell does not count.
 - The state is read through the probes of `formal.observe_defaults`,
   `formal.initial` and the action's own `observe`. Values taken from the
   response (`step.*`) and constants are left out, since they describe a success.
