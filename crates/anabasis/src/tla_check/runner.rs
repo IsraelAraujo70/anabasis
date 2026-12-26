@@ -6,8 +6,10 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use everystate::checker::Watch;
 use everystate::host::{Host, HostRef, NativeHost};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -97,6 +99,9 @@ pub struct RunResult {
     pub generated: u64,
     pub depth: u64,
     pub trace: Vec<TraceStep>,
+    /// When set, overrides `trace.len()` (used when an expected violation was
+    /// witnessed via `Watch` without materializing a trace that would be dropped).
+    pub trace_len_override: Option<usize>,
 }
 
 impl RunResult {
@@ -107,7 +112,12 @@ impl RunResult {
             generated: 0,
             depth: 0,
             trace: Vec::new(),
+            trace_len_override: None,
         }
+    }
+
+    pub fn trace_len(&self) -> usize {
+        self.trace_len_override.unwrap_or(self.trace.len())
     }
 }
 
@@ -144,6 +154,7 @@ struct CheckHost {
     deadline: Option<Instant>,
     max_states: Option<u64>,
     memory: Option<MemoryLimit>,
+    watch: Option<Arc<Watch>>,
     tripped: Rc<Cell<Option<BudgetKind>>>,
 }
 
@@ -220,6 +231,9 @@ impl Host for CheckHost {
         self.inner.cwd()
     }
     fn cancelled(&self) -> bool {
+        if self.watch.as_ref().is_some_and(|w| w.should_stop()) {
+            return true;
+        }
         if self.tripped.get().is_some() {
             return true;
         }
@@ -244,7 +258,10 @@ impl Host for CheckHost {
         self.max_states
     }
     fn has_cancel(&self) -> bool {
-        self.deadline.is_some() || self.max_states.is_some() || self.memory.is_some()
+        self.deadline.is_some()
+            || self.max_states.is_some()
+            || self.memory.is_some()
+            || self.watch.is_some()
     }
 }
 
@@ -259,28 +276,50 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
             )));
         }
     }
-    run(spec, cfg, Vec::new(), limits)
+    run(spec, cfg, Vec::new(), limits, None)
 }
 
 /// Checks a model given as text: its modules by file name, the one to run first,
 /// and its configuration.
 pub fn run_text(modules: Vec<(String, String)>, cfg: &str, limits: Limits) -> RunResult {
+    run_text_watched(modules, cfg, limits, None)
+}
+
+/// Checks a model given as text with optional non-stopping latched invariant observers.
+pub(super) fn run_text_watched(
+    modules: Vec<(String, String)>,
+    cfg: &str,
+    limits: Limits,
+    watch: Option<Arc<Watch>>,
+) -> RunResult {
     let Some((main, _)) = modules.first() else {
         return RunResult::of(Actual::Invalid("there is no module".into()));
     };
     let name = main.clone();
     let mut files = modules;
     files.push(("model.cfg".into(), cfg.into()));
-    run(Path::new(&name), Path::new("model.cfg"), files, limits)
+    run(
+        Path::new(&name),
+        Path::new("model.cfg"),
+        files,
+        limits,
+        watch,
+    )
 }
 
-fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
+fn run(
+    spec: &Path,
+    cfg: &Path,
+    files: Files,
+    limits: Limits,
+    watch: Option<Arc<Watch>>,
+) -> RunResult {
     let spec = spec.to_string_lossy().into_owned();
     let cfg = cfg.to_string_lossy().into_owned();
     let handle = std::thread::Builder::new()
         .name("anabasis-check".into())
         .stack_size(CHECK_THREAD_STACK_BYTES)
-        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, files, limits)));
+        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, files, limits, watch)));
     let handle = match handle {
         Ok(h) => h,
         Err(e) => {
@@ -306,7 +345,13 @@ fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
     result
 }
 
-fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResult {
+fn run_in_arena(
+    spec: &str,
+    cfg: &str,
+    files: Files,
+    limits: Limits,
+    watch: Option<Arc<Watch>>,
+) -> RunResult {
     // Without a limit, runaway recursion in a spec overflows the thread and aborts the whole process.
     everystate::eval::set_stack_limit(CHECK_THREAD_STACK_BYTES - STACK_HEADROOM_BYTES);
     let out = Rc::new(RefCell::new(String::new()));
@@ -329,6 +374,7 @@ fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResul
         deadline,
         max_states: limits.max_states,
         memory,
+        watch: watch.clone(),
         tripped: tripped.clone(),
     });
     let mut argv = vec!["-json".to_string(), "-config".to_string(), cfg.to_string()];
@@ -339,9 +385,10 @@ fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResul
         argv.extend(["-workers".to_string(), limits.workers.to_string()]);
     }
     argv.push(spec.to_string());
-    let code = everystate::cli::run_cli(&argv, host, &[]);
+    let code = everystate::cli::run_cli_with_watch(&argv, host, &[], watch.clone());
     let text = out.borrow().clone();
-    interpret(&text, code, tripped.get(), limits.max_states)
+    let watch_stopped = watch.as_ref().is_some_and(|w| w.should_stop());
+    interpret_with_watch(&text, code, tripped.get(), limits.max_states, watch_stopped)
 }
 
 /// The checker's `-json` result line.
@@ -367,11 +414,22 @@ struct RawResult {
 /// violation or a pass. The state limit is also held against the final count,
 /// as the checker only polls it now and then, and how often depends on the
 /// number of workers.
+#[cfg(test)]
 pub(super) fn interpret(
     output: &str,
     exit_code: i32,
     tripped: Option<BudgetKind>,
     max_states: Option<u64>,
+) -> RunResult {
+    interpret_with_watch(output, exit_code, tripped, max_states, false)
+}
+
+fn interpret_with_watch(
+    output: &str,
+    exit_code: i32,
+    tripped: Option<BudgetKind>,
+    max_states: Option<u64>,
+    watch_stopped: bool,
 ) -> RunResult {
     let Some(line) = output
         .lines()
@@ -411,6 +469,7 @@ pub(super) fn interpret(
             name: "Deadlock".into(),
         },
         "setup-error" => Actual::Invalid(message),
+        "cancelled" if watch_stopped => Actual::Pass,
         "cancelled" => Actual::Budget(BudgetKind::Timeout),
         other => Actual::Error(if message.is_empty() {
             format!("the checker stopped with '{other}' (exit {exit_code})")
@@ -428,5 +487,6 @@ pub(super) fn interpret(
         } else {
             raw.trace
         },
+        trace_len_override: None,
     }
 }

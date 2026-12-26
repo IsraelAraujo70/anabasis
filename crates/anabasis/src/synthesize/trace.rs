@@ -340,6 +340,7 @@ fn run_counterexample_check(
                 store: None,
                 continuation: false,
                 coverage: false,
+                watch: None,
             },
         );
         let res = ck.run(&mut Silent);

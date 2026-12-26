@@ -1334,3 +1334,638 @@ LivenessBad == <>(x = 9)
         );
     }
 }
+
+#[test]
+fn multi_rule_mutant_batches_both_rules_partial_survival_and_control_data() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1) Mutant breaks BOTH rules at different depths; both must pass as Ok with exact trace_len > 0.
+    let both_break = r#"
+import { flow, mutant, never, one, POST, refused } from 'anabasis'
+const s = one('S', { a: 0, b: 0 })
+const bug = mutant('drops guard', 'a too high', 'b too high')
+flow('step', { times: 4 }, async () => {
+  await POST('/step')
+  if (s.a >= 1 && !bug) return refused()
+  s.a += 1
+  if (s.a >= 3) s.b += 1
+})
+never('a too high', () => s.a > 1)
+never('b too high', () => s.b > 1)
+"#;
+    let p_both = write(dir.path(), "both.ts", both_break);
+    for workers in [1, 2] {
+        let out = run_single(
+            &p_both,
+            None,
+            &CheckOptions {
+                workers: Some(workers),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.exit_code(), 0, "workers={workers}");
+        assert_eq!(out.checks.len(), 3);
+        assert_eq!(out.checks[1].status, ItemStatus::Ok);
+        assert_eq!(out.checks[2].status, ItemStatus::Ok);
+        assert!(out.checks[1].trace_len > 0 && out.checks[2].trace_len > 0);
+        assert!(
+            out.checks[1].depth < out.checks[2].depth,
+            "rule a breaks earlier than rule b: {} vs {}",
+            out.checks[1].depth,
+            out.checks[2].depth
+        );
+    }
+
+    // 2) Mutant breaks only the first rule and NOT the second -> first Ok, second Unexpected!
+    let one_breaks = both_break.replace(
+        "never('b too high', () => s.b > 1)",
+        "never('b too high', () => s.b > 99)",
+    );
+    let p_one = write(dir.path(), "one.ts", &one_breaks);
+    for workers in [1, 2] {
+        let out = run_single(
+            &p_one,
+            None,
+            &CheckOptions {
+                workers: Some(workers),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.exit_code(), 1, "workers={workers}");
+        assert_eq!(out.checks[1].status, ItemStatus::Ok);
+        assert_eq!(out.checks[2].status, ItemStatus::Unexpected);
+        assert_eq!(out.checks[2].actual.verdict, "pass");
+    }
+
+    // 3) Multi-rule mutant with control data where control passes AND where control breaks one rule.
+    let with_data_ok = r#"
+import { flow, mutant, never, one, POST, refused, swap } from 'anabasis'
+const cap = 1
+const s = one('S', { a: 0, b: 0 })
+const hasRoom = () => s.a < cap
+mutant('drops guard', 'a too high', 'b too high', swap(hasRoom, () => true), swap(cap, 2))
+flow('step', { times: 4 }, async () => {
+  await POST('/step')
+  if (!hasRoom()) return refused()
+  s.a += 1
+  if (s.a >= 3) s.b += 1
+})
+never('a too high', () => s.a > cap)
+never('b too high', () => s.b > 0)
+"#;
+    let p_data_ok = write(dir.path(), "data_ok.ts", with_data_ok);
+    let out = run_single(
+        &p_data_ok,
+        None,
+        &CheckOptions {
+            workers: Some(2),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.exit_code(), 0, "{:?}", out.checks);
+    assert_eq!(out.checks[1].status, ItemStatus::Ok);
+    assert_eq!(out.checks[2].status, ItemStatus::Ok);
+
+    // Control data breaks rule 1 without the defect, while rule 2 still holds on control data:
+    let with_data_bad = with_data_ok.replace(
+        "never('a too high', () => s.a > cap)",
+        "never('a too high', () => s.a > 1)",
+    );
+    let p_data_bad = write(dir.path(), "data_bad.ts", &with_data_bad);
+    let out = run_single(
+        &p_data_bad,
+        None,
+        &CheckOptions {
+            workers: Some(2),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.exit_code(), 1, "{:?}", out.checks);
+    assert_eq!(out.checks[1].status, ItemStatus::Unexpected);
+    assert!(
+        out.checks[1].message.contains("proves nothing"),
+        "{}",
+        out.checks[1].message
+    );
+    assert_eq!(out.checks[2].status, ItemStatus::Ok);
+}
+
+/// Randomized synthetic flow models (recorded seed `0x5EED_1044_CAFE_BABE`) verifying that
+/// multi-rule mutant batching matches individual-rule runs on status, verdict, distinct_states,
+/// trace_len, and idle-guard warnings across 1 and 2 workers.
+#[test]
+fn random_seeded_flows_match_single_rule_verdicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state: u64 = 0x5EED_1044_CAFE_BABE;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+
+    for seed_idx in 0..8 {
+        let cap_a = 1 + (next() % 3) as i64;
+        let cap_b = 1 + (next() % 3) as i64;
+        let times = (cap_a + cap_b + 1).min(5);
+        let idle_thresh = if next() % 2 == 0 { 99 } else { cap_a };
+        let b_limit = if next() % 3 == 0 { 99 } else { cap_b };
+        let src = format!(
+            r#"
+import {{ flow, mutant, never, one, POST, refused }} from 'anabasis'
+const s = one('S', {{ a: 0, b: 0 }})
+const bug = mutant('skip guard', 'rule a', 'rule b')
+flow('step', {{ times: {times} }}, async () => {{
+  await POST('/step')
+  if (s.a > {idle_thresh}) return refused()
+  if (s.a >= {cap_a} && !bug) return refused()
+  s.a += 1
+  if (s.a >= {cap_a}) s.b += 1
+}})
+never('rule a', () => s.a > {cap_a})
+never('rule b', () => s.b > {b_limit})
+"#
+        );
+        let path = write(dir.path(), &format!("rnd_{seed_idx}.ts"), &src);
+        let w1 = run_single(
+            &path,
+            None,
+            &CheckOptions {
+                workers: Some(1),
+                ..options()
+            },
+        )
+        .unwrap();
+        let w2 = run_single(
+            &path,
+            None,
+            &CheckOptions {
+                workers: Some(2),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(w1.exit_code(), w2.exit_code(), "seed={seed_idx}");
+        for (c1, c2) in w1.checks.iter().zip(&w2.checks) {
+            assert_eq!(c1.status, c2.status, "seed={seed_idx} check={}", c1.name);
+            assert_eq!(c1.actual, c2.actual, "seed={seed_idx} check={}", c1.name);
+            assert_eq!(
+                c1.trace_len, c2.trace_len,
+                "seed={seed_idx} check={}",
+                c1.name
+            );
+            let warn1: Vec<&str> = c1.flow.as_ref().map_or(vec![], |f| {
+                f.warnings.iter().map(|w| w.text.as_str()).collect()
+            });
+            let warn2: Vec<&str> = c2.flow.as_ref().map_or(vec![], |f| {
+                f.warnings.iter().map(|w| w.text.as_str()).collect()
+            });
+            assert_eq!(warn1, warn2, "seed={seed_idx} warnings");
+        }
+        // Cross-check against running every check independently from the generated manifest.
+        let manifest_path = dir.path().join(format!(".dist/rnd_{seed_idx}/checks.yaml"));
+        if manifest_path.is_file() {
+            let solo = run_manifest(
+                &manifest_path,
+                &CheckOptions {
+                    workers: Some(1),
+                    ..options()
+                },
+            )
+            .unwrap();
+            assert_eq!(w1.checks.len(), solo.checks.len(), "seed={seed_idx}");
+            for (batched, ind) in w1.checks.iter().zip(&solo.checks) {
+                assert_eq!(
+                    batched.status, ind.status,
+                    "seed={seed_idx} {}",
+                    batched.name
+                );
+                assert_eq!(
+                    batched.actual, ind.actual,
+                    "seed={seed_idx} {}",
+                    batched.name
+                );
+                assert_eq!(
+                    batched.distinct_states, ind.distinct_states,
+                    "seed={seed_idx} {}",
+                    batched.name
+                );
+                assert_eq!(
+                    batched.trace_len, ind.trace_len,
+                    "seed={seed_idx} {}",
+                    batched.name
+                );
+            }
+        }
+    }
+}
+
+/// Regression tests for constant guards, multi-worker determinism (>512 states/level across
+/// 1, 2, 4 workers and `--max-states` boundary), error isolation in multi-rule mutants,
+/// control-error trace reporting, and tight-limit design checks with 10 idle guards.
+#[test]
+fn constant_guards_and_parallel_multi_rule_determinism() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1) Constant FALSE guard (`if (!bug) return refused()` in a flow without `times`):
+    //    must keep the design valid and treat the guard as active (no idle warning).
+    let const_false = r#"
+import { flow, mutant, never, one, POST, refused } from 'anabasis'
+const box = one('Box', { n: 0 })
+const bug = mutant('allows step', 'never happens')
+flow('go', async () => {
+  await POST('/go')
+  if (!bug) return refused()
+  box.n += 1
+})
+never('never happens', () => box.n > 0)
+"#;
+    let p_cf = write(dir.path(), "const_false.ts", const_false);
+    for workers in [1, 2] {
+        let out = run_single(
+            &p_cf,
+            None,
+            &CheckOptions {
+                workers: Some(workers),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out.exit_code(),
+            0,
+            "const_false workers={workers}: {:?}",
+            out.checks
+        );
+        assert!(
+            out.checks[0].flow.as_ref().unwrap().warnings.is_empty(),
+            "const_false should have no idle warnings: {:?}",
+            out.checks[0].flow
+        );
+    }
+
+    // 2) Constant TRUE guard (`if (bug) return refused()` -> Unrefused_1 is constant TRUE, dropped
+    //    by build_model!) followed by an active guard (`if (box.n >= 2) return refused()`):
+    //    must warn ONLY on the constant TRUE guard line, NOT the active guard after it.
+    let const_true = r#"
+import { flow, mutant, never, one, POST, refused } from 'anabasis'
+const box = one('Box', { n: 0 })
+const bug = mutant('always refuses', 'too high')
+flow('inc', { times: 3 }, async () => {
+  await POST('/inc')
+  if (bug) return refused()
+  if (box.n >= 2 && !bug) return refused()
+  box.n += 1
+})
+never('too high', () => box.n > 2)
+"#;
+    let p_ct = write(dir.path(), "const_true.ts", const_true);
+    let out = run_single(
+        &p_ct,
+        None,
+        &CheckOptions {
+            workers: Some(2),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.checks[0].status, ItemStatus::Ok, "{:?}", out.checks[0]);
+    let warnings = &out.checks[0].flow.as_ref().unwrap().warnings;
+    assert_eq!(warnings.len(), 1, "warnings={warnings:?}");
+    assert!(
+        warnings[0].text.contains("if (bug) return refused()"),
+        "expected warning on constant TRUE guard: {:?}",
+        warnings[0]
+    );
+
+    // 3) Parallel multi-rule mutant (>512 states/level so par.rs workers actually run):
+    //    exact distinct_states, generated_states, depth, trace_len, and --max-states verdicts
+    //    must be identical across 1, 2, and 4 workers.
+    let big_multi = r#"
+import { commit, flow, many, mutant, never, one, oneOf, POST, provider, refused } from 'anabasis'
+const items = many('Item', 3, { s: ['A', 'B', 'C', 'D'], v: 0 })
+const tot = one('Tot', { x: 0, y: 0 })
+const p = provider('p', () => oneOf('ok', 'no'))
+const skip = mutant('skip', 'x high', 'y high')
+flow('work', items, { times: 5 }, async (it) => {
+  await POST('/w', { it })
+  if (it.s !== 'A' && !skip) return refused()
+  it.s = 'B'
+  await commit()
+  const a = await p()
+  if (a === 'ok') {
+    it.s = 'C'
+    it.v += 1
+    tot.x += 1
+    if (tot.x >= 4) tot.y += 1
+  } else {
+    it.s = 'D'
+  }
+})
+never('x high', () => tot.x > 3)
+never('y high', () => tot.y > 1)
+"#;
+    let p_big = write(dir.path(), "big_multi.ts", big_multi);
+    let r1 = run_single(
+        &p_big,
+        None,
+        &CheckOptions {
+            workers: Some(1),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.exit_code(), 0, "{:?}", r1.checks);
+    for workers in [2, 4] {
+        let rw = run_single(
+            &p_big,
+            None,
+            &CheckOptions {
+                workers: Some(workers),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.exit_code(), rw.exit_code(), "workers={workers}");
+        for (a, b) in r1.checks.iter().zip(&rw.checks) {
+            assert_eq!(a.status, b.status, "workers={workers} {}", a.name);
+            assert_eq!(a.actual, b.actual, "workers={workers} {}", a.name);
+            assert_eq!(
+                a.distinct_states, b.distinct_states,
+                "workers={workers} {}",
+                a.name
+            );
+            assert_eq!(
+                a.generated_states, b.generated_states,
+                "workers={workers} {}",
+                a.name
+            );
+            assert_eq!(a.depth, b.depth, "workers={workers} {}", a.name);
+            assert_eq!(a.trace_len, b.trace_len, "workers={workers} {}", a.name);
+        }
+    }
+    // Check --max-states right below rule 2's hit count: must be Budget for BOTH 1 and 4 workers!
+    let r2_states = r1.checks[2].distinct_states;
+    assert!(
+        r2_states > 10,
+        "expected non-trivial state count, got {r2_states}"
+    );
+    for workers in [1, 4] {
+        let bounded = run_single(
+            &p_big,
+            None,
+            &CheckOptions {
+                workers: Some(workers),
+                max_states: Some(r2_states - 1),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bounded.checks[2].status,
+            ItemStatus::Budget,
+            "workers={workers} max_states={}",
+            r2_states - 1
+        );
+    }
+
+    // 4) Evaluation error on rule 2 must NOT poison rule 1's real violation verdict:
+    let err_multi = r#"
+import { flow, mutant, never, one, POST, refused } from 'anabasis'
+const s = one('S', { a: 0, b: 1000000 })
+const bug = mutant('skip', 'a high', 'b overflows')
+flow('step', { times: 4 }, async () => {
+  await POST('/s')
+  if (s.a >= 1 && !bug) return refused()
+  s.a += 1
+})
+never('a high', () => s.a > 2)
+never('b overflows', () => s.b * s.b * s.b > 0)
+"#;
+    let p_err = write(dir.path(), "err_multi.ts", err_multi);
+    let out = run_single(
+        &p_err,
+        None,
+        &CheckOptions {
+            workers: Some(2),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        out.checks[1].status,
+        ItemStatus::Ok,
+        "rule 1 should still violate cleanly: {:?}",
+        out.checks[1]
+    );
+    assert_eq!(
+        out.checks[2].status,
+        ItemStatus::Unexpected,
+        "rule 2 should report eval error: {:?}",
+        out.checks[2]
+    );
+    assert_eq!(out.checks[2].actual.verdict, "error");
+
+    // 5) Multi-rule mutant whose control fails with an evaluation error (on control data only):
+    //    report must keep a concrete trace matching `trace_len > 0`.
+    let ctrl_err = r#"
+import { flow, mutant, never, one, POST, refused, swap } from 'anabasis'
+const big = 1
+const s = one('S', { a: 0, b: 0 })
+const hasRoom = () => s.a < 1 && big * big * big > 0
+mutant('drops guard', 'a high', 'b high', swap(hasRoom, () => true), swap(big, 10000000))
+flow('step', { times: 4 }, async () => {
+  await POST('/step')
+  if (!hasRoom()) return refused()
+  s.a += 1
+  if (s.a >= 3) s.b += 1
+})
+never('a high', () => s.a > 1)
+never('b high', () => s.b > 0)
+"#;
+    let p_ce = write(dir.path(), "ctrl_err.ts", ctrl_err);
+    let out = run_single(
+        &p_ce,
+        None,
+        &CheckOptions {
+            workers: Some(2),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.checks[0].status, ItemStatus::Ok, "{:?}", out.checks[0]);
+    for k in [1, 2] {
+        let item = &out.checks[k];
+        assert_eq!(item.status, ItemStatus::Unexpected, "{item:?}");
+        assert!(item.trace_len > 0, "expected trace_len > 0: {item:?}");
+        let trace = item
+            .trace
+            .as_ref()
+            .expect("mutant trace must be materialized when control fails without a trace");
+        assert_eq!(trace.len(), item.trace_len, "{item:?}");
+    }
+
+    // 6) Tight-limit regression: a design with 10 all-idle guards stays on the exact design-only
+    //    BFS path (`guards::idle` runs after, never inflating the design's time/memory/state budget).
+    let ten_idle = r#"
+import { flow, never, one, POST, refused } from 'anabasis'
+const s = one('S', { a: 0, b: 0 })
+flow('step', { times: 5 }, async () => {
+  await POST('/step')
+  if (s.a > 100) return refused()
+  if (s.a > 101) return refused()
+  if (s.a > 102) return refused()
+  if (s.a > 103) return refused()
+  if (s.a > 104) return refused()
+  if (s.a > 105) return refused()
+  if (s.a > 106) return refused()
+  if (s.a > 107) return refused()
+  if (s.a > 108) return refused()
+  if (s.a > 109) return refused()
+  s.a += 1
+  if (s.a >= 3) s.b += 1
+})
+never('impossible', () => s.a > 50)
+"#;
+    let p_idle = write(dir.path(), "ten_idle.ts", ten_idle);
+    let baseline = run_single(&p_idle, None, &options()).unwrap();
+    assert_eq!(baseline.checks[0].status, ItemStatus::Ok);
+    let exact_states = baseline.checks[0].distinct_states;
+    let safe_mem_mb = (everystate::memlimit::used().unwrap_or(0) >> 20)
+        .saturating_add(256)
+        .max(256);
+    let tight = run_single(
+        &p_idle,
+        None,
+        &CheckOptions {
+            workers: Some(2),
+            max_states: Some(exact_states),
+            max_memory_mb: Some(safe_mem_mb),
+            timeout_s: Some(5),
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tight.checks[0].status,
+        ItemStatus::Ok,
+        "{:?}",
+        tight.checks[0]
+    );
+    assert_eq!(
+        tight.checks[0].flow.as_ref().unwrap().warnings.len(),
+        10,
+        "all 10 idle guards still reported"
+    );
+}
+
+/// Interaction between `Watch::multi_rule` and `#326` cancellation (absolute memory ceiling and
+/// timeout): when rule 1 violates early and the shared search hits memory or timeout before rule 2
+/// violates, rule 1 must report `violates` (Ok) and rule 2 must report `budget` (never `pass`),
+/// for both 1 and 4 workers.
+#[test]
+fn multi_rule_early_violation_then_memory_or_timeout_budget_never_reports_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    // Design passes in 1 state (`!bug` refuses every action). In the mutant, rule 1 (`early`)
+    // violates at depth 2 while rule 2 (`never_hit`) never violates across an unbounded state space.
+    let flow = r#"
+import { flow, limits, many, mutant, never, one, POST, refused } from 'anabasis'
+limits({ states: 50_000_000, memoryMb: 4096 })
+const items = many('Item', 6, { n: 0, a: 0, b: 0 })
+const s = one('S', { early: 0 })
+const bug = mutant('unbounded growth', 'early', 'never_hit')
+flow('grow', items, async (it) => {
+  await POST('/grow', { it })
+  if (!bug) return refused()
+  it.n += 1
+  it.a += 1
+  it.b += 1
+  if (it.n >= 2) s.early += 1
+})
+never('early', () => s.early > 0)
+never('never_hit', () => s.early < 0)
+"#;
+    let path = write(dir.path(), "cross_budget.ts", flow);
+
+    // 1) Timeout ceiling: rule 1 violates early, rule 2 hits Budget(Timeout), never Pass.
+    for workers in [1, 4] {
+        let out = run_single(
+            &path,
+            None,
+            &CheckOptions {
+                workers: Some(workers),
+                timeout_s: Some(1),
+                max_states: Some(50_000_000),
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out.checks[0].status,
+            ItemStatus::Ok,
+            "timeout workers={workers} design: {:?}",
+            out.checks[0]
+        );
+        assert_eq!(
+            out.checks[1].status,
+            ItemStatus::Ok,
+            "timeout workers={workers} rule 1: {:?}",
+            out.checks[1]
+        );
+        assert_eq!(out.checks[1].actual.verdict, "violates");
+        assert_eq!(
+            out.checks[2].status,
+            ItemStatus::Budget,
+            "timeout workers={workers} rule 2 must be Budget, never Pass: {:?}",
+            out.checks[2]
+        );
+        assert_eq!(out.checks[2].actual.verdict, "budget");
+        assert_eq!(out.checks[2].actual.budget, Some("timeout"));
+    }
+
+    // 2) Absolute memory ceiling: set just above current process RSS so the design (1 state)
+    //    passes, rule 1 violates early, and unbounded growth trips MaxMemory before rule 2.
+    if everystate::memlimit::used().is_some() {
+        for workers in [1, 4] {
+            everystate::memlimit::reclaim();
+            let base_mb = everystate::memlimit::used().unwrap() >> 20;
+            let ceiling_mb = base_mb.saturating_add(24).max(32);
+            let out = run_single(
+                &path,
+                None,
+                &CheckOptions {
+                    workers: Some(workers),
+                    max_memory_mb: Some(ceiling_mb),
+                    max_states: Some(50_000_000),
+                    timeout_s: Some(30),
+                    ..options()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                out.checks[0].status,
+                ItemStatus::Ok,
+                "memory workers={workers} ceiling={ceiling_mb}MB design: {:?}",
+                out.checks[0]
+            );
+            assert_eq!(
+                out.checks[1].status,
+                ItemStatus::Ok,
+                "memory workers={workers} ceiling={ceiling_mb}MB rule 1: {:?}",
+                out.checks[1]
+            );
+            assert_eq!(out.checks[1].actual.verdict, "violates");
+            assert_eq!(
+                out.checks[2].status,
+                ItemStatus::Budget,
+                "memory workers={workers} ceiling={ceiling_mb}MB rule 2 must be Budget, never Pass: {:?}",
+                out.checks[2]
+            );
+            assert_eq!(out.checks[2].actual.verdict, "budget");
+            assert_eq!(out.checks[2].actual.budget, Some("max_memory"));
+        }
+    }
+}

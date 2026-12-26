@@ -420,6 +420,7 @@ fn run_model_worker(
             store: None,
             continuation: false,
             coverage: false,
+            watch: None,
         },
     );
 

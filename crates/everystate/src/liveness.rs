@@ -3918,7 +3918,7 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
     let need_live = !model.live_props.is_empty();
     let record = opts.record_graph || need_live;
     let lncheck = opts.lncheck;
-    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store, coverage: opts.coverage, continuation: opts.continuation });
+    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store, coverage: opts.coverage, continuation: opts.continuation, watch: opts.watch });
     let real = model.view.is_some() || model.symmetry.is_some();
     let mut branches = 0;
     // The temporal formulas are normalised before the search starts (errors in them are reported first),

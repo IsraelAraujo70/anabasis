@@ -384,12 +384,17 @@ pub fn item_of(
         (flow, message) = (Some(view), said);
     }
     // The steps that the message is about.
-    let trace = match shown {
-        Some(control) if status != ItemStatus::Ok && !control.trace.is_empty() => control.trace,
-        _ => result.trace,
+    let (trace, trace_len) = match shown {
+        Some(control) if status != ItemStatus::Ok && !control.trace.is_empty() => {
+            let len = control.trace.len();
+            (control.trace, len)
+        }
+        _ => {
+            let len = result.trace_len();
+            (result.trace, len)
+        }
     };
     let keep_trace = !trace.is_empty() && (full_trace || status == ItemStatus::Unexpected);
-    let trace_len = trace.len();
     CheckItem {
         name: check.name.clone(),
         spec: check.spec_label.clone(),

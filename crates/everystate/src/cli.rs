@@ -640,11 +640,16 @@ pub fn file_resolver(host: HostRef, dirs: Vec<String>, parsed: Rc<RefCell<Vec<St
 }
 
 pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 {
-    run_tlc(argv, host, library_paths, None)
+    run_tlc(argv, host, library_paths, None, None)
+}
+
+/// anabasis: `run_cli` with optional non-stopping latched invariant observers (`Watch`).
+pub fn run_cli_with_watch(argv: &[String], host: HostRef, library_paths: &[String], watch: Option<Arc<Watch>>) -> i32 {
+    run_tlc(argv, host, library_paths, None, watch)
 }
 
 /// `limit`: the `-Xmx` among the options of the `java` stand-in.
-fn run_tlc(argv: &[String], host: HostRef, library_paths: &[String], mut limit: Option<Limit>) -> i32 {
+fn run_tlc(argv: &[String], host: HostRef, library_paths: &[String], mut limit: Option<Limit>, watch: Option<Arc<Watch>>) -> i32 {
     // -DTLA-Library=DIR[:DIR...], as on the java command line of TLC: more directories to look for
     // modules in, after the spec's own
     if argv.iter().any(|a| a.starts_with("-DTLA-Library=")) {
@@ -656,7 +661,7 @@ fn run_tlc(argv: &[String], host: HostRef, library_paths: &[String], mut limit: 
                 None => rest.push(a.clone()),
             }
         }
-        return run_tlc(&rest, host, &libs, limit);
+        return run_tlc(&rest, host, &libs, limit, watch);
     }
     // `everystate conform ...`: trace conformance (a lone `conform` is still the spec conform.tla)
     if argv.len() > 1 && argv[0] == "conform" {
@@ -1106,7 +1111,7 @@ fn run_tlc(argv: &[String], host: HostRef, library_paths: &[String], mut limit: 
             return finish(151);
         }
     };
-    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par, store, coverage, continuation }, &mut events);
+    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par, store, coverage, continuation, watch }, &mut events);
     if let Some(d) = &dump {
         if let Err(e) = write_dump(&model, &checker, d, &host) {
             rep.msg(1000, 1, &format!("Failed to write the state dump: {}", e));
@@ -1802,7 +1807,7 @@ pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
             limit = Some(l);
         } else if a == "-jar" {
             // (the jar is tla2tools.jar, whose main class is TLC: what follows it are TLC's arguments)
-            return run_tlc(argv.get(i + 2..).unwrap_or(&[]), host, &libs, limit);
+            return run_tlc(argv.get(i + 2..).unwrap_or(&[]), host, &libs, limit, None);
         } else if a == "-cp" || a == "-classpath" {
             i += 1;
         } else if a == "-version" || a == "--version" {
@@ -1822,7 +1827,7 @@ pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
     let main = argv.get(i).map(|s| s.as_str());
     let rest: &[String] = if i + 1 <= argv.len() { &argv[(i + 1).min(argv.len())..] } else { &[] };
     match main {
-        Some("tlc2.TLC") => run_tlc(rest, host, &libs, limit),
+        Some("tlc2.TLC") => run_tlc(rest, host, &libs, limit, None),
         Some("tla2sany.xml.XMLExporter") => run_xml_exporter(rest, host, &libs, false),
         Some("tla2sany.SANY") => run_xml_exporter(rest, host, &libs, true),
         Some("pcal.trans") => crate::pcal::trans::run(rest, host),
