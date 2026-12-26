@@ -173,7 +173,6 @@ struct Seen {
 fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
     const HELD: Duration = Duration::from_secs(2);
     const LEAVES: Duration = Duration::from_secs(8);
-    const CUT_OFF: Duration = Duration::from_millis(200);
     let own = u64::from(conn.connection_id());
     let began = Instant::now();
     let mut before: BTreeMap<u64, Seen> = BTreeMap::new();
@@ -208,12 +207,9 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
             let held = since.elapsed() >= HELD && is_one && !reads_definitions(&statement);
             let is_killed = command == "Killed";
             // In 5.7 a KILL does not always end a connection. When another one comes at that instant
-            // and gets the number of its socket, its thread goes on waiting there. Its client is cut
-            // off and nothing of it runs, so it only matters when it was in a transaction.
-            let is_cut_off = is_killed && statement.is_empty() && since.elapsed() >= CUT_OFF;
-            if is_cut_off && matches!(is_in_transaction(conn, id), Ok(false)) {
-                continue;
-            }
+            // and gets the number of its socket, its thread goes on waiting there. Another KILL does
+            // nothing, and what it had locked is still locked, which cannot be seen from here: a
+            // GET_LOCK would only stop a service of the next run.
             let closes = last.is_some() && !is_killed && (is_role || rested || held);
             if closes {
                 match conn.query_drop(format!("KILL {id}")) {
@@ -247,28 +243,13 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
                     redact::one_line(&now[id].statement)
                 );
             }
-            let is_kept = is_in_transaction(conn, *id).with_context(|| {
-                format!(
-                    "connection {id} of the user '{user}' was closed, and it is not known whether its transaction ended, so the database '{database}' is not put back"
-                )
-            })?;
-            if is_kept {
-                bail!(
-                    "connection {id} of the user '{user}' was closed, and MySQL still has its transaction open, with its locks, so the database '{database}' is not put back. MySQL 5.7 has this defect, when another connection comes at the instant of the KILL, and another KILL does not help: restart MySQL"
-                );
-            }
+            bail!(
+                "connection {id} of the user '{user}' was closed, and MySQL still has it, with whatever it had locked, so the database '{database}' is not put back. MySQL 5.7 has this defect, when another connection comes at the instant of the KILL, and another KILL does not help: restart MySQL"
+            );
         }
         before = now;
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-
-/// Whether the server still has a transaction of a connection, with its locks.
-fn is_in_transaction(conn: &mut Conn, id: u64) -> Result<bool> {
-    // It answers what it answered before, for as long as it is asked again within 0.1 s.
-    std::thread::sleep(Duration::from_millis(150));
-    let sql = "SELECT 1 FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = ?";
-    Ok(conn.exec_first::<u8, _, _>(sql, (id,))?.is_some())
 }
 
 /// Whether a statement reads what the databases have, and not their rows. The server goes through
@@ -944,35 +925,6 @@ mod tests {
             let drop = format!("DROP DATABASE {name}; DROP DATABASE {clean}");
             mysql_db::run_all(&mut conn, &drop).unwrap();
         }
-    }
-
-    #[test]
-    fn the_server_says_whether_a_transaction_ended() {
-        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
-        else {
-            return;
-        };
-        let (mut conn, name, clean) = cloned(&url, "trx");
-        let mut holder = mysql_db::connect(&url, None).unwrap();
-        let id = u64::from(holder.connection_id());
-        let write = format!("START TRANSACTION; UPDATE {name}.a SET id = 8");
-        mysql_db::run_all(&mut holder, &write).unwrap();
-        for _ in 0..3 {
-            assert!(is_in_transaction(&mut conn, id).unwrap());
-        }
-        // Not to know that its locks are gone is not the same as knowing that they are.
-        let user = format!("CREATE USER '{name}'@'%' IDENTIFIED BY 'verify-no'");
-        conn.query_drop(user).unwrap();
-        let (_, server) = url.rsplit_once('@').unwrap();
-        let limited = format!("mysql://{name}:verify-no@{server}");
-        let mut limited = mysql_db::connect(&limited, None).unwrap();
-        let why = is_in_transaction(&mut limited, id).unwrap_err();
-        assert!(why.to_string().contains("PROCESS"), "{why}");
-        assert!(is_in_transaction(&mut conn, id).unwrap());
-        holder.query_drop("ROLLBACK").unwrap();
-        assert!(!is_in_transaction(&mut conn, id).unwrap());
-        let drop = format!("DROP USER '{name}'@'%'; DROP DATABASE {name}; DROP DATABASE {clean}");
-        mysql_db::run_all(&mut conn, &drop).unwrap();
     }
 
     /// The role reaches nothing else, so it is closed wherever the server says that it is.

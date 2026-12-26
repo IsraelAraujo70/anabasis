@@ -172,6 +172,19 @@ database:
         self.bench.clone_from_template(&self.ctx).unwrap();
     }
 
+    /// Whether it was put back. The defect of 5.7 is the one error that it may answer.
+    fn clone_beside_others(&self) -> bool {
+        let Err(why) = self.bench.clone_from_template(&self.ctx) else {
+            return true;
+        };
+        assert!(
+            why.to_string().contains("MySQL 5.7 has this defect"),
+            "{why:#}"
+        );
+        eprintln!("{why:#}");
+        false
+    }
+
     /// Runs the steps, as the role of the configuration.
     fn run(&self, id: &str, fixtures: &[&str], steps: Value) -> RunResult {
         let fixtures: Vec<Value> = (fixtures.iter().enumerate())
@@ -362,7 +375,7 @@ fn each_run_gets_the_database_as_the_template_has_it() {
 }
 
 /// 5.7 keeps one in some tens of the connections that are killed while four clients come and go, with
-/// its transaction. 8.0 wakes it. The error is of the environment: nothing was tested.
+/// what it had locked. 8.0 wakes it. The error is of the environment: nothing was tested.
 #[test]
 fn a_killed_connection_that_the_server_keeps_is_an_error() {
     let Some(server) = server() else { return };
@@ -390,15 +403,21 @@ fn a_killed_connection_that_the_server_keeps_is_an_error() {
         return;
     }
     // Only rows are put back, and then the tables too.
-    for change in ["SELECT 1", "ALTER TABLE customer ADD extra INT"] {
+    for (change, holds) in [
+        ("SELECT 1", "SELECT GET_LOCK('nightly', 0)"),
+        (
+            "ALTER TABLE customer ADD extra INT",
+            "START TRANSACTION; UPDATE customer SET note = 'held'",
+        ),
+    ] {
         all(&mut shop.conn_to(&shop.name), change);
-        let (id, _holder) = kept_connection(&shop, &mut admin);
+        let (id, _holder) = kept_connection(&shop, &mut admin, holds);
         let (code, result, log) = run();
         assert_eq!(code, 2, "{result} {log}");
         assert_eq!(result["outcome"], "inconclusive", "{result}");
         assert_eq!(result["cause"], "environment", "{result}");
         let why = result["summary"].as_str().unwrap();
-        let who = format!("connection {id} of the user 'root' was closed, and MySQL still has");
+        let who = format!("connection {id} of the user 'root' was closed, and MySQL still has it");
         assert!(why.contains(&who), "{why}");
         assert!(why.contains("restart MySQL"), "{why}");
         // Its wait_timeout.
@@ -417,8 +436,8 @@ fn is_listed(admin: &mut Conn, id: u32) -> bool {
     admin.exec_first::<u8, _, _>(sql, (id,)).unwrap().is_some()
 }
 
-/// Kills services in a transaction, while others connect, until the server keeps one.
-fn kept_connection(shop: &Shop, admin: &mut Conn) -> (u32, Conn) {
+/// Kills services that have something locked, while others connect, until the server keeps one.
+fn kept_connection(shop: &Shop, admin: &mut Conn, holds: &str) -> (u32, Conn) {
     let began = Instant::now();
     let done = AtomicBool::new(false);
     let is_done = || done.load(Relaxed) || began.elapsed() > Duration::from_secs(60);
@@ -437,10 +456,8 @@ fn kept_connection(shop: &Shop, admin: &mut Conn) -> (u32, Conn) {
         while !is_done() {
             let mut holder = shop.conn_to(&shop.name);
             let id = holder.connection_id();
-            all(
-                &mut holder,
-                "SET SESSION wait_timeout = 20; START TRANSACTION; UPDATE customer SET note = 'held'",
-            );
+            all(&mut holder, "SET SESSION wait_timeout = 20");
+            all(&mut holder, holds);
             std::thread::sleep(Duration::from_millis(5));
             admin.query_drop(format!("KILL {id}")).unwrap();
             let killed = Instant::now();
@@ -467,12 +484,16 @@ fn two_databases_are_put_back_at_the_same_time() {
         for shop in &shops {
             scope.spawn(|| {
                 shop.make_template().unwrap();
-                shop.clone_it();
+                if !shop.clone_beside_others() {
+                    return;
+                }
                 let clean = dump(shop, &shop.name);
                 for _ in 0..60 {
                     let mut service = shop.conn_to(&shop.name);
                     all(&mut service, "INSERT INTO import_line VALUES ('B', 1)");
-                    shop.clone_it();
+                    if !shop.clone_beside_others() {
+                        return;
+                    }
                     assert!(service.query_drop("SELECT 1").is_err(), "it was closed");
                 }
                 assert_eq!(dump(shop, &shop.name), clean);
