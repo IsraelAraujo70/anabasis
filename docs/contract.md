@@ -1849,6 +1849,8 @@ the command to run instead, with the arguments they were given.
   outside `<EVIDENCE_DIR>`.
 - `down`: Stops running services and fake providers and tears down idle slot
   infrastructure (or a single `--slot N`) plus managed Docker containers (`anabasis.managed=true`).
+  In Level 1, a process that started after its `pid_file` was written is another one with the same
+  number: it is left alone, the output says so, and the file is removed.
 - `doctor`: Read-only environment health check (config, git repo, Docker daemon/images/compose, loopback ports, services) emitting structured JSON (`0` healthy, `1` unhealthy, `3` invalid config).
 - `synthesize`: Synthesizes validated reproduction YAML specs from TLA+ counterexamples, target-action witnesses, or `suite.json` uncovered actions using an action map (Section 5.4). In `suite-uncovered` mode, actions that no spec made from the map could cover, and witnesses with an action that is not in it, are recorded in `skipped` while the others continue synthesizing. A search that stopped at `--max-states` or `--max-depth` has `budget_exceeded: true` and exit code `2`, also when other specs were written: it does not say that there is nothing to find. The limits are looked at every 1,024 states or so, so a search may go a little past them, and a model smaller than that is searched to the end.
 - `explore`: Coverage-guided concurrency fuzzer driven directly by `everystate`

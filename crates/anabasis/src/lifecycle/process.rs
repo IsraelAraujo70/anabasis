@@ -203,9 +203,18 @@ impl Workbench {
             if let Some(raw_pid) = &svc.pid_file {
                 let pf = resolve_under(&self.config_dir, raw_pid);
                 if let Some(pid) = read_pid_file(&pf) {
-                    terminate_pid(pid);
+                    if provider::pid_alive(pid) == Some(true) && !provider::is_process_of(pid, &pf)
+                    {
+                        lines.push(format!(
+                            "service '{name}': process {pid} left alone. It did not start before '{}' \
+                             was written, as far as the system says, so it is not the service",
+                            pf.display()
+                        ));
+                    } else {
+                        terminate_pid(pid);
+                        stopped = true;
+                    }
                     let _ = std::fs::remove_file(&pf);
-                    stopped = true;
                 }
             }
             if stopped {
