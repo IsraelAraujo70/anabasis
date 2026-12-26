@@ -1,28 +1,34 @@
 //! Client side of a service's rate limit (`http_rate_limit`): a request waits only when the route it
 //! goes to already took as many as the service accepts, so a run is as fast as the limit lets it be.
 
-use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-
 use crate::cause::{RateLimitWaits, millis};
 use crate::config::{HttpRateLimit, ProjectConfig};
-use crate::redis::RedisEndpoint;
+use crate::redis::{RedisEndpoint, Resp};
+
+use super::RunTarget;
 
 /// The service counts in whole milliseconds of its own clock.
 const MARGIN: Duration = Duration::from_millis(5);
 
-/// When the requests of each route were answered. It outlives a run, because a service kept for the
-/// next one (`lifecycle.reuse_environment`) still counts them; its port tells it from the others.
-static ANSWERED: LazyLock<Mutex<HashMap<String, Vec<Instant>>>> = LazyLock::new(Mutex::default);
+/// What is known of services that count together. It outlives a run, because a service kept for the
+/// next one (`lifecycle.reuse_environment`) still counts what it answered.
+#[derive(Default)]
+struct Record {
+    /// When the requests of each route were answered. The port of a service tells it from the others.
+    answered: HashMap<String, Vec<Instant>>,
+    /// Some count ended by [`skip`]: these are the keys of the limiter, so when none is left there
+    /// is room.
+    known: bool,
+}
 
-/// The names that had a count of the limit to delete, with the Redis they are in. From then on it is
-/// known that the services count there, so when nothing is left to delete nothing is counted.
-static FOUND: LazyLock<Mutex<HashSet<(SocketAddr, String)>>> = LazyLock::new(Mutex::default);
+/// By the Redis and the keys of `http_rate_limit.clear`, which all go on together, and never with
+/// those of another slot. Without `clear` nothing but time makes them go on, and one is enough.
+static RECORDS: LazyLock<Mutex<HashMap<String, Record>>> = LazyLock::new(Mutex::default);
 
 /// `GET http://127.0.0.1:18080 2` for `/orders/42`. Which part of a path is an id cannot be told from
 /// the path (`/orders/not-a-uuid`), so all the paths with as many segments count as one route: some
@@ -55,41 +61,59 @@ pub(super) struct Pacing<'a> {
     limit: Option<&'a HttpRateLimit>,
     /// The keys of `http_rate_limit.clear` and the Redis they are in.
     clear: Option<(&'a str, &'a RedisEndpoint)>,
+    /// Whose [`Record`] it is, also when this run waits.
+    counted_in: String,
     did: Mutex<Did>,
 }
 
 #[derive(Default)]
 struct Did {
     waits: RateLimitWaits,
-    /// Why the last wait was not cleared.
+    /// Why the last wait was slept, though there was something to clear.
     why_not: Option<String>,
+    /// Nobody knows how much time the services counted.
+    unsure: Option<String>,
 }
 
 impl<'a> Pacing<'a> {
-    /// `redis` is where the services count. Without it every wait is slept, as without `clear`.
-    pub(super) fn new(config: &'a ProjectConfig, redis: Option<&'a RedisEndpoint>) -> Self {
+    /// Without `clears` every wait is slept, as without `clear`.
+    pub(super) fn new(config: &'a ProjectConfig, target: &'a RunTarget, clears: bool) -> Self {
         let limit = config.http_rate_limit.as_ref();
-        let keys = limit.and_then(|l| l.clear.as_ref());
+        let keys = limit.and_then(|l| l.clear.as_ref()).map(|c| &*c.redis);
+        let clear = keys.zip(target.redis.as_ref());
+        let counted_in = clear.map(|(keys, redis)| format!("{} {keys}", redis.addr()));
         Self {
             limit,
-            clear: keys.map(|c| c.redis.as_str()).zip(redis),
+            clear: clear.filter(|_| clears),
+            counted_in: counted_in.unwrap_or_default(),
             did: Mutex::default(),
         }
+    }
+
+    fn with_record<T>(&self, with: impl FnOnce(&mut Record) -> T) -> T {
+        let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        with(records.entry(self.counted_in.clone()).or_default())
     }
 
     pub(super) fn waits(&self) -> RateLimitWaits {
         self.did.lock().unwrap_or_else(|e| e.into_inner()).waits
     }
 
-    /// What to say of a run that waited and never had anything to delete: the pattern may be wrong.
+    /// What to say of a run that waited and never had a count to end: the pattern may be wrong.
     pub(super) fn cleared_nothing(&self) -> Option<String> {
         let (pattern, _) = self.clear?;
         let did = self.did.lock().unwrap_or_else(|e| e.into_inner());
         let why = did.why_not.as_ref().filter(|_| did.waits.cleared == 0)?;
         Some(format!(
-            "http_rate_limit.clear deleted nothing of '{pattern}' in this run, which waited {} time(s) for the limit ({} ms): {why}",
+            "http_rate_limit.clear ended no count of '{pattern}' in this run, which waited {} time(s) for the limit ({} ms): {why}",
             did.waits.waits, did.waits.waited_ms
         ))
+    }
+
+    /// Why no answer of this run says anything.
+    pub(super) fn unsure(&self) -> Option<String> {
+        let did = self.did.lock().unwrap_or_else(|e| e.into_inner());
+        did.unsure.clone()
     }
 
     /// Sends with `send` what goes to `targets` (method and URL) at the same time, once every route
@@ -102,95 +126,133 @@ impl<'a> Pacing<'a> {
         for (method, url) in targets {
             *bursts.entry(route(method, url)).or_default() += 1;
         }
-        let (now, wait) = {
-            let answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
+        let now = Instant::now();
+        let wait = self.with_record(|record| {
             let waits = (bursts.iter()).filter_map(|(route, burst)| {
-                Some(wait_for(answered.get(route)?, *burst, limit, now))
+                Some(wait_for(record.answered.get(route)?, *burst, limit, now))
             });
-            (now, waits.max().unwrap_or_default())
-        };
+            waits.max().unwrap_or_default()
+        });
         if !wait.is_zero() {
-            self.make_room(now, wait);
+            self.make_room(limit, now, wait);
         }
         let out = send();
         // The service counted each request somewhere before its answer: the latest it can have been.
         let now = Instant::now();
-        let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
-        for (route, burst) in bursts {
-            let times = answered.entry(route).or_default();
-            times.extend(std::iter::repeat_n(now, burst));
-            let old = times.len().saturating_sub(limit.max as usize);
-            times.drain(..old);
-        }
+        self.with_record(|record| {
+            for (route, burst) in bursts {
+                let times = record.answered.entry(route).or_default();
+                times.extend(std::iter::repeat_n(now, burst));
+                let old = times.len().saturating_sub(limit.max as usize);
+                times.drain(..old);
+            }
+        });
         out
     }
 
-    /// Brings the services to where they are `wait` after `now`: by deleting the counts that end
-    /// until then, or else by waiting. What is counted here stays as it was, so the next request
-    /// comes here too, and finds that nothing else ends before the same moment.
-    fn make_room(&self, now: Instant, wait: Duration) {
-        let cleared = (self.clear).map(|(pattern, redis)| clear(redis, pattern, wait));
-        let done = matches!(cleared, Some(Ok(())));
-        if !done {
-            sleep((now + wait).saturating_duration_since(Instant::now()));
-        }
+    /// Brings the services to where they are `wait` after `now`: by taking that much from the time
+    /// that each count has left, or else by waiting.
+    fn make_room(&self, limit: &HttpRateLimit, now: Instant, wait: Duration) {
+        // Redis counts whole milliseconds, and both clocks have to go on by the same.
+        let whole = Duration::from_millis(millis(wait + Duration::from_micros(999)));
+        let known = self.with_record(|record| record.known);
+        let skipped =
+            (self.clear).map(|(keys, redis)| skip(redis, keys, whole, limit.per_ms, known));
         let mut did = self.did.lock().unwrap_or_else(|e| e.into_inner());
-        if done {
-            did.waits.cleared += 1;
-        } else {
-            did.waits.waits += 1;
-            did.waits.waited_ms += millis(wait);
-            did.why_not = cleared.and_then(Result::err).map(|e| format!("{e:#}"));
-        }
-    }
-}
-
-/// Deletes the keys that would be gone after `wait`, and no other: what the service counts for longer
-/// (100 in a minute, a block of an hour) stays as the wait would have left it. An error when that
-/// does not make the room that the wait would have made, or it cannot be told.
-///
-/// A count that goes on after `wait` has room: it began after the request that has to leave.
-/// Anything else that goes on, as the list of a sliding window, may not have.
-fn clear(endpoint: &RedisEndpoint, pattern: &str, wait: Duration) -> Result<()> {
-    let wait = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
-    let mut redis = endpoint.connect()?;
-    let found = redis.scan(pattern)?;
-    let mut del: Vec<&[u8]> = vec![b"DEL"];
-    for key in found.iter().map(String::as_bytes) {
-        match redis.command(&[b"PTTL", key])?.as_int()? {
-            // It ended since it was found.
-            -2 => {}
-            ttl if (0..=wait).contains(&ttl) => del.push(key),
-            _ => {
-                let not_a_count = "a key that is not a count goes on after the wait";
-                let value = redis.command(&[b"GET", key]).context(not_a_count)?;
-                if !is_a_count(value.as_text()?.as_deref()) {
-                    bail!(not_a_count);
+        if let Some(Skip::Done { ended }) = skipped {
+            // For the services it is `whole` later, so what they answered is that much longer ago.
+            self.with_record(|record| {
+                record.known |= ended;
+                for at in record.answered.values_mut().flatten() {
+                    *at = at.checked_sub(whole).unwrap_or(*at);
                 }
-            }
+            });
+            did.waits.cleared += 1;
+            return;
+        }
+        sleep((now + wait).saturating_duration_since(Instant::now()));
+        did.waits.waits += 1;
+        did.waits.waited_ms += millis(now.elapsed());
+        match skipped {
+            Some(Skip::Nothing(why)) => did.why_not = Some(why),
+            Some(Skip::Unsure(why)) => did.unsure = Some(why),
+            Some(Skip::Done { .. }) | None => {}
         }
     }
-    let name = (endpoint.addr(), pattern.to_string());
-    let deletes = del.len() > 1;
-    if deletes {
-        redis.command(&del)?;
-    }
-    let mut known = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if deletes {
-        known.insert(name);
-    } else if !known.contains(&name) {
-        match found.len() {
-            0 => bail!("no key of its database 0 has that name"),
-            n => bail!("the {n} key(s) with that name go on after the wait"),
-        }
-    }
-    Ok(())
 }
 
-/// A number of requests, and not the time that some limiters keep in its place. `None` ended since.
-fn is_a_count(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.parse::<u64>().is_ok_and(|n| n < 1_000_000))
+enum Skip {
+    /// The services are where they would be after the wait, and whether some count ended.
+    Done { ended: bool },
+    /// They are where they were, and why.
+    Nothing(String),
+    /// They are at one or the other.
+    Unsure(String),
+}
+
+/// Takes ARGV[1] ms from the time that each key has left, and deletes the ones that end by then. All
+/// or nothing: it looks at every key before it changes one, and nobody else gets in between.
+///
+/// Only a count that ends by itself goes on with its time. A list of a sliding window has the times
+/// in it. And a window that begins with each second of the clock does not begin sooner because its
+/// key ends: such a key is kept for longer than the window, ARGV[2] ms. When no count ends, ARGV[3]
+/// says whether these are known to be the keys of the limiter.
+const SKIP: &str = r"
+local wait, window, counts, ends = tonumber(ARGV[1]), tonumber(ARGV[2]), {}, 0
+for _, key in ipairs(KEYS) do
+  local left = redis.call('PTTL', key)
+  if left ~= -2 then
+    local value = redis.pcall('GET', key)
+    if type(value) ~= 'string' or #value > 6 or not string.match(value, '^%d+$') then
+      return 'there is a key that is not a count'
+    end
+    if left > window and left <= 2 * window then
+      return 'there is a count that may be kept for longer than its window'
+    end
+    if left >= 0 then counts[#counts + 1] = { key, left } end
+    if left >= 0 and left <= wait then ends = ends + 1 end
+  end
+end
+if ends == 0 and ARGV[3] ~= 'known' then
+  return #KEYS == 0 and 'no key of its database 0 has that name' or 'every key with that name goes on after the wait'
+end
+for _, count in ipairs(counts) do
+  if count[2] > wait then
+    redis.call('PEXPIRE', count[1], count[2] - wait)
+  else
+    redis.call('DEL', count[1])
+  end
+end
+return ends
+";
+
+/// Does to the counts of the limiter what `wait` would have done. A longer window (100 in a minute)
+/// and a block go on, as far as they would be by then, so what they refuse is the same.
+fn skip(endpoint: &RedisEndpoint, pattern: &str, wait: Duration, per_ms: u64, known: bool) -> Skip {
+    let found = endpoint
+        .connect()
+        .and_then(|mut redis| Ok((redis.scan(pattern)?, redis)));
+    let (keys, mut redis) = match found {
+        Ok(found) => found,
+        Err(e) => return Skip::Nothing(format!("{e:#}")),
+    };
+    let (many, wait) = (keys.len().to_string(), millis(wait).to_string());
+    let (window, known) = (per_ms.to_string(), if known { "known" } else { "" });
+    let mut eval: Vec<&[u8]> = vec![b"EVAL", SKIP.as_bytes(), many.as_bytes()];
+    eval.extend(keys.iter().map(String::as_bytes));
+    eval.extend([wait.as_bytes(), window.as_bytes(), known.as_bytes()]);
+    match redis.ask(&eval) {
+        Ok(Resp::Integer(ends)) => Skip::Done { ended: ends > 0 },
+        Ok(Resp::Error(why)) => Skip::Nothing(why),
+        Ok(other) => match other.as_text() {
+            Ok(Some(why)) => Skip::Nothing(why),
+            _ => Skip::Unsure(format!("http_rate_limit.clear: Redis replied {other:?}")),
+        },
+        // It may have run, and only its answer did not come.
+        Err(e) => Skip::Unsure(format!(
+            "http_rate_limit.clear: Redis stopped answering, so what the services counted is not known: {e:#}"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -237,12 +299,23 @@ mod tests {
         assert_eq!(wait(&[20], 3, 30), 995);
     }
     #[test]
-    fn a_time_is_not_taken_for_a_count() {
-        for count in [None, Some("0"), Some("3"), Some("120")] {
-            assert!(is_a_count(count), "{count:?}");
-        }
-        for other in ["1766707200", "1766707200123", "313829423.12", "{}", ""] {
-            assert!(!is_a_count(Some(other)), "{other}");
-        }
+    fn a_lost_answer_is_neither_done_nor_nothing() {
+        use std::io::{Read, Write};
+        // Finds no key, and closes when it is asked to change something.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut asked = [0; 4096];
+            let _ = stream.read(&mut asked).unwrap();
+            stream.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n").unwrap();
+            let _ = stream.read(&mut asked).unwrap();
+        });
+        let redis = RedisEndpoint::loopback(port, None);
+        let skipped = skip(&redis, "throttle:*", Duration::from_secs(1), 1000, false);
+        assert!(matches!(skipped, Skip::Unsure(why) if why.contains("stopped answering")));
+        server.join().unwrap();
+        let skipped = skip(&redis, "throttle:*", Duration::from_secs(1), 1000, false);
+        assert!(matches!(skipped, Skip::Nothing(_)), "nobody was asked");
     }
 }

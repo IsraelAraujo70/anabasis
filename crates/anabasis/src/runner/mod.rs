@@ -465,8 +465,9 @@ pub fn execute(
     let mut probes_ms = 0u64;
     let mut bursts = Vec::new();
     let mut unverified = None;
-    let clears = !spec.requires.keep_rate_limit;
-    let pacing = Pacing::new(config, target.redis.as_ref().filter(|_| clears));
+    // A call that `send` leaves on its way may be counted before or after the time went on.
+    let sends = spec.steps.iter().any(|step| matches!(step, Step::Send(_)));
+    let pacing = Pacing::new(config, target, !spec.requires.keep_rate_limit && !sends);
 
     let run_res = run_steps(
         spec,
@@ -499,6 +500,12 @@ pub fn execute(
         {
             outcome = Outcome::Inconclusive;
             cause = Some(Cause::Spec);
+            summary = why;
+        }
+
+        if let Some(why) = pacing.unsure() {
+            outcome = Outcome::Inconclusive;
+            cause = Some(Cause::Environment);
             summary = why;
         }
 

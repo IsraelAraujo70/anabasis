@@ -807,7 +807,7 @@ fn sleep_records_slept_ms_and_redis_write_revalidates_after_interpolation() {
     assert!(recv["slept_ms"].as_u64().unwrap() >= 1000);
 
     // Post-interpolation delete_pattern starting with '*' must fail BEFORE connecting.
-    let pacing = Pacing::new(&cfg, None);
+    let pacing = Pacing::new(&cfg, &target, true);
     let mut ctx = ExecCtx::new(&cfg, &target, &pacing);
     ctx.vars.insert("prefix".into(), String::new());
     let bad_del = RedisWriteStep {

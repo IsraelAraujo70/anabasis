@@ -117,7 +117,7 @@ personas: { ... }             # optional map<persona_name, PersonaConfig>
 env_guard: { ... }            # optional EnvGuardConfig (safe defaults apply when omitted)
 http_delay_ms: 0              # optional delay (ms) before each sequential HTTP request (default 0)
 http_rate_limit: { max: 3, per_ms: 1000 }  # optional rate limit of the services, kept per route (see below)
-#                 , clear: { redis: 'throttle:*' }  deletes what they counted instead of waiting
+#                 , clear: { redis: 'throttle:*' }  moves what they counted on instead of waiting
 providers: { ... }            # optional ProvidersConfig
 chaos_providers: [ ... ]      # optional Vec<ChaosProviderConfig> (built-in loopback HTTP chaos proxy, frozen)
 clock: { ... }                # optional ClockConfig (virtual clock control endpoint/file, frozen)
@@ -152,32 +152,36 @@ other. A spec that proves this very limit sends the requests in one
 it as before.
 
 **`http_rate_limit.clear`.** Where the services count in the `redis` of this
-config, anabasis can delete the counts instead of waiting for them to end:
+config, anabasis can move the counts on instead of waiting:
 
 ```yaml
 http_rate_limit: { max: 3, per_ms: 1000, clear: { redis: 'throttle:*' } }
 ```
 
 - `redis` is a pattern for **all** the keys of the limiter, and for nothing
-  else: what matches it is deleted. It begins with a fixed part and has a `*`.
-  Unlike in the keys of a step, any visible ASCII character may be in it, such as
-  `/`, but not `?`, `[`, `]` or `\`.
-- Before a request that would wait, and only then, the keys that would end
-  during that wait are deleted, and the request goes. Every other key stays: a
-  longer window (100 in a minute) and a block of some minutes count on, so what
-  they refuse is still refused. Nothing is deleted between the requests of one
-  `http_concurrent`.
-- It waits as without `clear` when it cannot tell that there is room: the Redis
-  does not answer, or a key that goes on after the wait is not a plain count, as
-  the list of a sliding window.
-- A run that waited and never found anything to delete has a `warning` with the
-  reason, such as a pattern that no key has. Its verdict is the same.
+  else: what matches it is changed and deleted. It begins with a fixed part and
+  has a `*`. Unlike in the keys of a step, any visible ASCII character may be in
+  it, such as `/`, but not `?`, `[`, `]` or `\`. Every service of the config has
+  to count there, since `http_rate_limit` is one for all.
+- Before a request that would wait, each count gets as much less time to live
+  as the wait is long, and the ones that would have ended are deleted. Then the
+  request goes. A longer window (100 in a minute) and a block of some minutes are
+  where they would be after the wait, so what they refuse is still refused.
+  Nothing changes between the requests of one `http_concurrent`. A key that never
+  ends stays as it is.
+- It waits as without `clear` when that is not what a wait does: a key is not a
+  plain count, as the list of a sliding window, or may be kept for longer than its
+  window (it has between one and two `per_ms` left), as with windows that begin
+  with each second of the clock. It also waits in a flow file, whose calls may
+  still be on their way, and when Redis refuses. All the keys change in one
+  script (`EVAL`), or none does. If its answer is lost, the run is `Inconclusive`
+  (cause `environment`).
+- A run that waited each time, and never had a count to move on, has a `warning`
+  with the reason, such as a pattern that no key has. Its verdict is the same.
 - `requires.keep_rate_limit: true` in a spec, or `keepRateLimit: true` in a
   `test`, turns it off there.
-- The specs take less time, and that can show. A longer window gets more
-  requests, so a spec that sent 30 in more than a minute only because it waited
-  may now find the limit of a minute. And a spec that passed because a wait gave
-  the service time to finish something needs a `wait_until`.
+- Only the limiter goes on. A spec that passed because a wait gave the service
+  time to finish something needs a `wait_until`.
 - Specs that run in parallel need a Redis for each slot, which `redis.port`
   gives. `--parallel` is refused when two slots share one. Two commands at the
   same time on one Redis are not noticed.
@@ -2575,7 +2579,7 @@ another. No request of a `together` can use an answer of the same one.
 
 `suite.json` has `causes` (counts) and `suite.md` opens with `Not passed, by cause: ...`. A `Flaky` result carries the cause of its failing attempt.
 
-**Timing.** `suite.json` has `phases` per item (summed over its attempts) and `phase_totals`, in milliseconds: `teardown_ms` (`down` and stopping services/providers), `database_ms` (template check/clone, Redis flush), `startup_ms` (containers, `build`, `reset`, fake providers, `up`, health verification), `steps_ms`, `probes_ms` (formal observation probes), `formal_ms` (the conformance check). `run` prints the same `phases`. With `http_rate_limit`, and only when a request had to wait, `phases` also has `http_rate_limit`: `waits`, `waited_ms`, and `cleared`, the requests that `clear` let go without a wait. It is part of `steps_ms` and `probes_ms`, not a phase of its own. Specs may run in parallel, so totals can exceed `duration_ms`.
+**Timing.** `suite.json` has `phases` per item (summed over its attempts) and `phase_totals`, in milliseconds: `teardown_ms` (`down` and stopping services/providers), `database_ms` (template check/clone, Redis flush), `startup_ms` (containers, `build`, `reset`, fake providers, `up`, health verification), `steps_ms`, `probes_ms` (formal observation probes), `formal_ms` (the conformance check). `run` prints the same `phases`. With `http_rate_limit`, and only when a request had to wait, `phases` also has `http_rate_limit`: `waits`, `waited_ms`, and `cleared`, how many times `clear` made room without one. It is part of `steps_ms` and `probes_ms`, not a phase of its own. Specs may run in parallel, so totals can exceed `duration_ms`.
 
 **Environment reuse (`lifecycle.reuse_environment: true`, Level 2, off by default).** The services started for one run are kept for the next run that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). It applies between:
 

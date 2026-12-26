@@ -102,7 +102,7 @@ fn default_workdir() -> String {
 pub struct HttpRateLimit {
     pub max: u32,
     pub per_ms: u64,
-    /// Where the services count, to delete there what a wait would have outlived instead of waiting.
+    /// Where the services count, to move the counts on there instead of waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear: Option<ClearRateLimit>,
 }

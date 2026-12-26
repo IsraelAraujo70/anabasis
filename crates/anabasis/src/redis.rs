@@ -245,6 +245,17 @@ impl RedisClient {
     /// string and reads the full response (capped at [`MAX_RESPONSE_BYTES`]).
     /// Redis `-ERR` replies are returned as `Err`.
     pub fn command(&mut self, args: &[&[u8]]) -> Result<Resp> {
+        match self.ask(args)? {
+            Resp::Error(msg) => bail!(
+                "{} replied {msg}",
+                String::from_utf8_lossy(args.first().copied().unwrap_or_default())
+            ),
+            reply => Ok(reply),
+        }
+    }
+
+    /// Like [`Self::command`], with what Redis refused as an answer: an `Err` is only that none came.
+    pub(crate) fn ask(&mut self, args: &[&[u8]]) -> Result<Resp> {
         if args.is_empty() {
             bail!("cannot send empty Redis command");
         }
@@ -255,13 +266,7 @@ impl RedisClient {
             request.extend_from_slice(b"\r\n");
         }
         self.reader.get_mut().write_all(&request)?;
-        match read_resp(&mut self.reader)? {
-            Resp::Error(msg) => bail!(
-                "{} replied {msg}",
-                String::from_utf8_lossy(args.first().copied().unwrap_or_default())
-            ),
-            reply => Ok(reply),
-        }
+        read_resp(&mut self.reader)
     }
 
     /// Reads one key into `{ exists, kind, ttl_ms, value, length }`.

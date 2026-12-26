@@ -316,7 +316,7 @@ impl SuiteOutput {
         let limit = &phases.http_rate_limit;
         if *limit != RateLimitWaits::default() {
             md.push_str(&format!(
-                "\nRate limit of the services: {} waits, {} (part of the steps and probes) · {} requests that `http_rate_limit.clear` let go without one.\n",
+                "\nRate limit of the services: {} waits, {} (part of the steps and probes) · {} times `http_rate_limit.clear` made room without one.\n",
                 limit.waits,
                 format_duration_ms(limit.waited_ms),
                 limit.cleared,
