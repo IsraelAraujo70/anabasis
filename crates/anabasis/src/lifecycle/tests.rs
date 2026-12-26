@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::database::override_pg_dbname;
 use super::*;
 use crate::config::{HookSpec, ProjectConfig};
 
@@ -210,6 +211,33 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
         .unwrap();
     assert!(target_admin.contains("dbname=app_verify"), "{target_admin}");
     assert!(target_admin.contains("port=57632"), "{target_admin}");
+
+    // What a template hides from the validation of the file is looked at once it is filled in.
+    let mut remote = cfg.clone();
+    let db = remote.database.as_mut().unwrap();
+    db.admin_url = Some("host=db.example.com port={{database.port}} user=postgres".into());
+    db.url = Some("postgres://u:p@127.0.0.1:{{database.port}}/shop?host=db.example.com".into());
+    for refused in [ctx2.database_admin_url(&remote), ctx2.database_url(&remote)] {
+        let why = format!("{:#}", refused.unwrap_err());
+        assert!(why.contains("loopback"), "{why}");
+    }
+
+    let mut admin_url = |address: &str| {
+        remote.database.as_mut().unwrap().admin_url = Some(address.into());
+        remote.clone()
+    };
+    // The client here reads 127.0.0.1 in this one, and `psql` reads 10.0.0.7.
+    let two_readings = admin_url("postgres://10.0.0.7:5432/x@127.0.0.1/postgres?user=admin");
+    let why = ctx2.database_admin_url(&two_readings).unwrap_err();
+    assert!(format!("{why:#}").contains("%40"), "{why:#}");
+    // The text of one that was looked at, with another database, may be of another host.
+    let quoted = admin_url(
+        "host=127.0.0.1 user=postgres dbname='postgres hostaddr=10.0.0.7 application_name=x'",
+    );
+    ctx2.database_admin_url(&quoted).unwrap();
+    let why = ctx2.database_admin_url_for_db(&quoted, "shop");
+    let why = format!("{:#}", why.unwrap_err());
+    assert!(why.contains("loopback"), "{why}");
 
     // Unknown placeholder fails, Go-template `{{.State}}` passes through untouched.
     let empty = BTreeMap::new();
@@ -879,4 +907,41 @@ fn down_stops_the_process_of_the_pid_file_and_no_other() {
     assert!(!alive && said.contains("'api' stopped"), "{said}");
     let (alive, said) = down(Duration::from_secs(3600));
     assert!(alive && said.contains("left alone"), "{said}");
+}
+
+/// A name of the configuration is only a name, whatever is in it.
+#[test]
+fn a_name_does_not_add_options_to_the_address_of_the_database() {
+    let config = "services: { api: { url: 'http://127.0.0.1:1' } }\ndatabase:\n  port: 5432\n  \
+                  database: 'shop hostaddr=10.0.0.7'\n  \
+                  role: { name: 'a host=db.example.com', password: \"it's hostaddr=10.0.0.7\" }\n";
+    let config = ProjectConfig::parse_str(config).unwrap();
+    let dsn = postgres_dsn(config.database.as_ref().unwrap(), 5432).unwrap();
+    let read: postgres::Config = dsn.parse().unwrap();
+    assert_eq!(
+        read.get_hosts(),
+        [postgres::config::Host::Tcp("127.0.0.1".into())]
+    );
+    assert!(read.get_hostaddrs().is_empty());
+    assert_eq!(read.get_dbname(), Some("shop hostaddr=10.0.0.7"));
+    assert_eq!(read.get_user(), Some("a host=db.example.com"));
+    assert_eq!(read.get_password(), Some(&b"it's hostaddr=10.0.0.7"[..]));
+}
+
+/// The address with another database is made from one that was already looked at.
+#[test]
+fn another_database_name_never_changes_the_host() {
+    for address in [
+        "postgres://u:p@127.0.0.1:5432/shop",
+        "postgres://u:p@localhost?host=127.0.0.1&hostaddr=127.0.0.1",
+        "host=localhost port=5432 user=u password='a b' dbname=shop",
+        "host=/var/run/postgresql,localhost user=u",
+    ] {
+        let read = |address: &str| address.parse::<postgres::Config>().unwrap();
+        let (before, after) = (read(address), read(&override_pg_dbname(address, "other")));
+        assert_eq!(after.get_dbname(), Some("other"), "{address}");
+        assert_eq!(after.get_hosts(), before.get_hosts(), "{address}");
+        assert_eq!(after.get_hostaddrs(), before.get_hostaddrs(), "{address}");
+        assert_eq!(after.get_ports(), before.get_ports(), "{address}");
+    }
 }

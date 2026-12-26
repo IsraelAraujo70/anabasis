@@ -944,3 +944,21 @@ fn a_transport_error_with_a_healthy_service_stays_environment() {
     assert_eq!(res.cause, Some(Cause::Environment), "{}", res.summary);
     assert!(!res.summary.contains("went down"), "{}", res.summary);
 }
+
+/// Level 1 uses `database.url` as it is written, so a `{{` in it hides nothing.
+#[test]
+fn a_template_in_the_address_of_the_database_does_not_hide_a_remote_host() {
+    let address = |url: &str| {
+        let config = ProjectConfig::parse_str(&format!(
+            "services: {{ api: {{ url: 'http://127.0.0.1:1' }} }}\ndatabase: {{ url: '{url}' }}\n"
+        ))
+        .unwrap();
+        level1::resolve_database_url(config.database.as_ref().unwrap(), &config.env_guard)
+    };
+    let why = address("postgres://u:p@db.example.com/shop?application_name={{run_id}}");
+    let why = format!("{:#}", why.unwrap_err());
+    assert!(why.contains("loopback"), "{why}");
+    address("postgres://u:p@127.0.0.1/shop?application_name={{run_id}}").unwrap();
+    // The form that Prisma writes: for the `reset` of the project, when no step has SQL.
+    address("postgres://u:p@127.0.0.1:5432/shop?schema=public").unwrap();
+}

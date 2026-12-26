@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
+use postgres::config::Host;
 use regex::Regex;
 
 use crate::config::EnvGuardConfig;
@@ -680,6 +681,131 @@ pub fn validate_dsn_url(url: &str, config: &EnvGuardConfig) -> Result<()> {
     Ok(())
 }
 
+/// Validates the address of a Postgres that the client here connects to, against
+/// `config.allow_non_loopback_services`: a URL, or a DSN as `host=... port=...`.
+pub fn validate_postgres_dsn(dsn: &str, config: &EnvGuardConfig) -> Result<()> {
+    if config.allow_non_loopback_services {
+        return Ok(());
+    }
+    let is_url = dsn.starts_with("postgres://") || dsn.starts_with("postgresql://");
+    if is_url {
+        validate_url_with_one_reading(dsn)?;
+    }
+    match dsn.parse::<postgres::Config>() {
+        Ok(parsed) => validate_postgres_hosts(&parsed),
+        // In a URL the client names the option that it does not take. In a DSN, what it takes for
+        // an option may be a piece of a password without quotes.
+        Err(e) if is_url => {
+            let why = std::error::Error::source(&e).map(|why| format!(": {why}"));
+            bail!(
+                "not a connection url that the client of Postgres takes{}",
+                why.unwrap_or_default()
+            );
+        }
+        Err(_) => bail!("not a connection DSN that the client of Postgres takes"),
+    }
+}
+
+/// Validates `database.url` of a Postgres against `config.allow_non_loopback_services`. The programs
+/// of the project get it too (`reset`, as `DATABASE_URL`), so it may have a scheme or options that
+/// the client here does not take: `jdbc:postgresql://`, `postgis://`, the `?schema=` of Prisma.
+pub fn validate_postgres_url(url: &str, config: &EnvGuardConfig) -> Result<()> {
+    if config.allow_non_loopback_services {
+        return Ok(());
+    }
+    validate_url_with_one_reading(url)?;
+    validate_dsn_url(url, config)?;
+    match url.parse::<postgres::Config>() {
+        Ok(parsed) => validate_postgres_hosts(&parsed),
+        Err(_) => Ok(()),
+    }
+}
+
+const REMOTE_POSTGRES: &str = "every host must be loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true";
+
+fn validate_postgres_hosts(parsed: &postgres::Config) -> Result<()> {
+    let is_local = |host: &Host| match host {
+        Host::Tcp(name) => is_loopback_host(name),
+        // One folder here, and a list of hosts for `psql` and others.
+        #[cfg(unix)]
+        Host::Unix(path) => !path.to_string_lossy().contains(','),
+    };
+    // Without a host, `psql` and others take the one of `PGHOST`.
+    if parsed.get_hosts().is_empty() && parsed.get_hostaddrs().is_empty() {
+        bail!("it has to name a host (unless env_guard.allow_non_loopback_services is true)");
+    }
+    if !parsed.get_hosts().iter().all(is_local)
+        || !parsed.get_hostaddrs().iter().all(|addr| addr.is_loopback())
+    {
+        bail!(REMOTE_POSTGRES);
+    }
+    Ok(())
+}
+
+/// Each client of Postgres has its own parser, and they do not agree on where the host is when a
+/// special character is out of its place. So only a URL that all of them read the same way is
+/// taken, and every host in it has to be loopback.
+fn validate_url_with_one_reading(url: &str) -> Result<()> {
+    let one_reading = || -> Option<(&str, &str)> {
+        let (scheme, rest) = url.split_once("://")?;
+        // A `jdbc:` may have more than one name, as `jdbc:otel:postgresql`.
+        let is_jdbc = scheme.starts_with("jdbc:");
+        let of_a_scheme = |c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') || (is_jdbc && c == ':')
+        };
+        let never = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '#' | '\\');
+        if scheme.is_empty() || !scheme.chars().all(of_a_scheme) || rest.contains(never) {
+            return None;
+        }
+        let (address, options) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, path) = address.split_once('/').unwrap_or((address, ""));
+        let hosts = match authority.split_once('@') {
+            // JDBC has no user there, and takes what is before the `@` for a host.
+            Some(_) if is_jdbc => return None,
+            Some((_, hosts)) => hosts,
+            None => authority,
+        };
+        let out_of_place =
+            hosts.contains('@') || path.contains('@') || options.contains(['@', '?', ';']);
+        (!out_of_place).then_some((hosts, options))
+    };
+    let Some((hosts, options)) = one_reading() else {
+        bail!(
+            "a connection url takes one `@`, before the first `/`, and one `?`, with no space, `#` or `\\`, nor `;` in the options (and a `jdbc:` one has its user and password in the options): in a user, a password or an option write `@` as %40, `#` as %23, `/` as %2F, `?` as %3F and `;` as %3B"
+        );
+    };
+    if !hosts.is_empty() && !hosts.split(',').all(is_loopback_authority) {
+        bail!(REMOTE_POSTGRES);
+    }
+    for option in options.split('&') {
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        if !name.chars().all(plain) {
+            bail!(
+                "the name of an option of a connection url has only letters, digits, `_`, `-` and `.`"
+            );
+        }
+        let value = value.replace("%2F", "/").replace("%2f", "/");
+        let is_local = match &*name.to_ascii_lowercase() {
+            // `PGHOST` is of JDBC.
+            "host" | "pghost" => {
+                let is_local = |host: &str| host.starts_with('/') || is_loopback_host(host);
+                !value.contains('%') && value.split(',').all(is_local)
+            }
+            "hostaddr" => value
+                .split(',')
+                .all(|addr| addr.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())),
+            // The last three are a whole address, for `pg` in Node and for `psycopg` 2 and 3.
+            "service" | "servicefile" | "connectionstring" | "dsn" | "conninfo" => false,
+            _ => true,
+        };
+        if !is_local {
+            bail!("option `{name}`: {REMOTE_POSTGRES}");
+        }
+    }
+    Ok(())
+}
+
 /// Validates a DB/Redis host against `config.allow_non_loopback_services`.
 pub fn validate_host(host: &str, config: &EnvGuardConfig) -> Result<()> {
     if !config.allow_non_loopback_services && !is_loopback_host(host) {
@@ -822,6 +948,17 @@ mod tests {
             flag_prefix: Some("VERIFY_".into()),
             ..EnvGuardConfig::default()
         }
+    }
+
+    /// Why the options of the URL are looked at: the client goes to the host in them.
+    #[test]
+    fn the_postgres_client_connects_to_the_host_of_the_options() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let called = std::thread::spawn(move || server.accept().is_ok());
+        let url = format!("postgres://u:p@127.0.0.1:1/db?host=localhost&port={port}");
+        assert!(postgres::Client::connect(&url, postgres::NoTls).is_err());
+        assert!(called.join().unwrap());
     }
 
     #[test]
@@ -1263,6 +1400,83 @@ mod tests {
         validate_dsn_url("postgres://u:p@127.0.0.1:5432/db", &cfg).unwrap();
         validate_dsn_url("redis://:pass@[::1]:6379", &cfg).unwrap();
         assert!(validate_dsn_url("postgres://u:p@prod.db:5432/db", &cfg).is_err());
+        for local in [
+            "postgres://u:p@127.0.0.1:5432/db",
+            "postgres://u:p@[::1]/db",
+            "host=localhost port=5432 user=u password='a b' dbname=db",
+            "host=/var/run/postgresql user=u",
+        ] {
+            validate_postgres_dsn(local, &cfg).unwrap();
+        }
+        for remote in [
+            "postgres://u:secret@prod.db:5432/db",
+            "postgres://u:secret@127.0.0.1/db?hostaddr=10.0.0.7",
+            "host=localhost,prod.db user=u password=secret",
+            "postgres:///db?user=u&password=secret",
+            "dbname=db user=u password=secret",
+            "postgres://u:secret@127.0.0.1/db?host=prod.db",
+            "postgres://u:secret@localhost,prod.db/db",
+            "host=prod.db user=u password=secret",
+            "host=localhost hostaddr=10.0.0.7 user=u password=secret",
+            "host=localhost port=secret",
+        ] {
+            let why = validate_postgres_dsn(remote, &cfg).unwrap_err().to_string();
+            assert!(!why.contains("secret"), "{why}");
+            assert!(
+                why.contains("allow_non_loopback_services") || why.contains("not a connection"),
+                "{why}"
+            );
+        }
+
+        // Options that only the programs of the project take.
+        for local in [
+            "postgres://u:p@127.0.0.1:5432/shop?schema=public",
+            "postgresql://u:p@localhost/shop?connection_limit=5&pgbouncer=true&sslmode=verify-full",
+            "postgres://u:p@localhost/shop?schema=public&host=127.0.0.1&port=5433",
+            "postgres://u:p@localhost/shop?schema=public&host=/var/run/postgresql",
+            "postgresql+psycopg://u:p@localhost:5432/shop",
+            "postgis://u:p@localhost/shop",
+            "jdbc:postgresql://localhost:5432/shop?user=u&password=p%40%23",
+            "jdbc:otel:postgresql://localhost/shop",
+            "postgres://u:p%40%23%2F%3F@[::1]:5432/shop?host=%2Fvar%2Frun%2Fpostgresql",
+        ] {
+            validate_postgres_url(local, &cfg).unwrap();
+        }
+        for remote in [
+            "postgres://u:secret@db.example.com/shop?schema=public",
+            "postgres://u:secret@localhost,db.example.com/shop?schema=public",
+            "postgres://u:secret@db.example.com@localhost/shop?schema=public",
+            "postgres://u:secret@localhost/shop?schema=public&host=db.example.com",
+            "postgres://u:secret@localhost/shop?host=127.0.0.1&schema=public&host=db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public&host=127.0.0.1,db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public&hostaddr=10.0.0.7",
+            "postgres://u:secret@localhost/shop?schema=public&%68ost=db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public&HOST=db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public#&host=db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public;host=db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public&service=production",
+            "postgres://u:secret@localhost/shop?host=/tmp,db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public&host=/tmp%2Cdb.example.com",
+            "postgres://db.example.com/shop?application_name=secret@127.0.0.1",
+            "postgresql+psycopg://u:secret@localhost/shop?host=db.example.com",
+            "postgres://localhost?x=secret@db.example.com/shop?sslmode=verify-full",
+            "postgres://localhost?client_encoding=UTF8@db.example.com/shop?sslmode=verify-full",
+            "jdbc:postgresql://localhost/shop?PGHOST=db.example.com",
+            "postgres://u:secret@localhost/shop?host=/tmp%252Cdb.example.com",
+            "host=db.example.com,x://localhost/shop",
+            "postgis://localhost/shop?host=localhost;x=secret",
+            "postgis://localhost/shop?host=localhost:5432",
+            "jdbc:postgresql://db.example.com:5432,@127.0.0.1:5432/shop?user=u",
+            "postgresql+psycopg2://u:p@localhost/shop?dsn=hostaddr%3D10.0.0.7",
+            "postgresql+psycopg://u:p@localhost/shop?conninfo=hostaddr%3D10.0.0.7",
+            "postgres://u:secret@localhost/shop?connectionString=postgres://db.example.com/shop",
+        ] {
+            let why = validate_postgres_url(remote, &cfg).unwrap_err().to_string();
+            assert!(!why.contains("secret"), "{remote}: {why}");
+        }
+        let admin = "postgres://u:secret@127.0.0.1/postgres?schema=public";
+        let why = validate_postgres_dsn(admin, &cfg).unwrap_err().to_string();
+        assert!(why.contains("`schema`") && !why.contains("secret"), "{why}");
 
         let relaxed = EnvGuardConfig {
             allow_non_loopback_services: true,
@@ -1270,6 +1484,7 @@ mod tests {
         };
         validate_service_url("https://staging.example.com", &relaxed).unwrap();
         validate_dsn_url("postgres://u:p@staging.db:5432/db", &relaxed).unwrap();
+        validate_postgres_dsn("host=staging.db", &relaxed).unwrap();
     }
 
     #[cfg(target_os = "linux")]

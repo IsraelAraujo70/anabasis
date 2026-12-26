@@ -1125,14 +1125,6 @@ impl ProjectConfig {
             if url.trim().is_empty() {
                 bail!("database.url cannot be empty");
             }
-            if !self.env_guard.allow_non_loopback_services
-                && !url.contains("{{")
-                && !is_loopback_dsn(url)
-            {
-                bail!(
-                    "database.url must target loopback (127.0.0.1, localhost, or [::1]) unless env_guard.allow_non_loopback_services is true"
-                );
-            }
         } else if db.port.is_none() || db.database.as_deref().is_none_or(|d| d.trim().is_empty()) {
             bail!("database must specify either url or port + database name");
         }
@@ -1152,7 +1144,15 @@ impl ProjectConfig {
                     bail!("{label} is the address of a MySQL: add `kind: mysql` to `database`")
                 }
                 DatabaseKind::Mysql => self.validate_mysql_url(label, url)?,
-                DatabaseKind::Postgres => {}
+                // One with a template is looked at when it is filled in and used.
+                DatabaseKind::Postgres if url.contains("{{") => {}
+                // `url` may be only for the programs of the project; `admin_url` is used here.
+                DatabaseKind::Postgres if label == "database.url" => {
+                    env_guard::validate_postgres_url(url, &self.env_guard).context(label)?;
+                }
+                DatabaseKind::Postgres => {
+                    env_guard::validate_postgres_dsn(url, &self.env_guard).context(label)?;
+                }
             }
         }
         match db.kind {
@@ -1925,6 +1925,25 @@ database:
                 ProjectConfig::parse_str(&yaml).is_err(),
                 "should reject {bad_url}"
             );
+        }
+        let prisma = "services: { api: { url: 'http://127.0.0.1:1' } }\ndatabase: { url: 'postgres://u:p@127.0.0.1:5432/shop?schema=public' }\n";
+        ProjectConfig::parse_str(prisma).unwrap();
+        for (label, address) in [
+            ("url", "postgres://u:p@127.0.0.1/shop?host=db.example.com"),
+            (
+                "url",
+                "postgres://u:p@127.0.0.1/shop?schema=public&host=db.example.com",
+            ),
+            ("admin_url", "postgres://postgres:p@db.example.com/postgres"),
+            ("admin_url", "host=db.example.com user=postgres"),
+        ] {
+            let yaml = format!(
+                "services: {{ api: {{ url: 'http://127.0.0.1:1' }} }}\ndatabase: {{ port: 5432, database: shop, {label}: '{address}' }}\n"
+            );
+            let error = format!("{:#}", ProjectConfig::parse_str(&yaml).unwrap_err());
+            assert!(error.contains("loopback"), "{address}: {error}");
+            let allowed = format!("{yaml}env_guard: {{ allow_non_loopback_services: true }}\n");
+            ProjectConfig::parse_str(&allowed).unwrap();
         }
     }
 

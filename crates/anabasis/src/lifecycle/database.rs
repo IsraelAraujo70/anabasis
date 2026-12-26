@@ -66,15 +66,36 @@ pub(super) fn escape_pg_literal(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-pub(super) fn quote_libpq_value(s: &str) -> String {
-    if s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
+fn quote_libpq_value(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if !s.is_empty() && s.chars().all(plain) {
         s.to_string()
     } else {
         let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
         format!("'{escaped}'")
     }
+}
+
+/// The DSN of `database.port` and the names beside it. They are quoted: a space in one of them would
+/// begin another option, such as `hostaddr`.
+pub(crate) fn postgres_dsn(db: &DatabaseConfig, port: u16) -> Result<String> {
+    let dbname = db
+        .database
+        .as_deref()
+        .ok_or_else(|| anyhow!("database requires url or database name"))?;
+    let mut dsn = format!(
+        "host={} port={port} dbname={} connect_timeout=5",
+        db.host,
+        quote_libpq_value(dbname)
+    );
+    if let Some(role) = &db.role {
+        dsn.push_str(&format!(
+            " user={} password={}",
+            quote_libpq_value(&role.name),
+            quote_libpq_value(&role.password)
+        ));
+    }
+    Ok(dsn)
 }
 
 pub(super) fn override_pg_dbname(conn: &str, dbname: &str) -> String {
@@ -242,7 +263,7 @@ impl Workbench {
             ensure_unprivileged_role(&mut admin, db)?;
             let db_admin_url = ctx
                 .database_admin_url_for_db(&self.config, dbname)?
-                .unwrap_or_else(|| override_pg_dbname(&admin_url, dbname));
+                .context("no address for the admin of the database")?;
             let mut db_admin = postgres::Client::connect(&db_admin_url, postgres::NoTls)
                 .with_context(|| {
                     format!("failed to connect to database '{dbname}' for role grants")
@@ -348,7 +369,7 @@ impl Workbench {
         if db.role.is_some() {
             let db_admin_url = ctx
                 .database_admin_url_for_db(&self.config, dbname)?
-                .unwrap_or_else(|| override_pg_dbname(&admin_url, dbname));
+                .context("no address for the admin of the database")?;
             let mut db_admin = postgres::Client::connect(&db_admin_url, postgres::NoTls)
                 .with_context(|| {
                     format!("failed to connect to cloned database '{dbname}' for role grants")

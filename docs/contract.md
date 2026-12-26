@@ -216,8 +216,8 @@ Validation rules:
 | Field | Type | Description |
 |---|---|---|
 | `kind` | `DatabaseKind` | `postgres` (default) or `mysql` (5.7 or later, see [3.3.1](#331-mysql)). |
-| `url` | `Option<String>` | Connection URL for Level 1 (supports templates). |
-| `admin_url` | `Option<String>` | Admin connection URL for Level 2 DB drop/create/template operations. |
+| `url` | `Option<String>` | Connection URL for Level 1 (supports templates). In Postgres, one that every client reads the same way: one `@`, before the first `/`, one `?`, no space, `#` or `\`, and no `;` in the options. In a user, a password or an option write `@` as `%40`, `#` as `%23`, `/` as `%2F`, `?` as `%3F` and `;` as `%3B`. This check is against a mistake, such as a `.env` with the address of another database. It is not a barrier against an address made to get around it: an option that only one client knows may still name another host. |
+| `admin_url` | `Option<String>` | Admin connection URL for Level 2 DB drop/create/template operations. Every host in it must be loopback unless `env_guard.allow_non_loopback_services: true`, as in `url`. |
 | `host` | `String` | Default `"127.0.0.1"`. |
 | `port` | `Option<u16>` | Base port (shifted by slot offset in Level 2). |
 | `database` | `Option<String>` | Target database name (e.g. `shop_verify`). |

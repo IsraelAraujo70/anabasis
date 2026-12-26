@@ -12,12 +12,13 @@ use crate::aws::ResolvedAwsConfig;
 use crate::cause::millis;
 use crate::chaos::{self, RunningChaosProviders};
 use crate::config::{
-    DatabaseConfig, DatabaseKind, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig,
+    DatabaseConfig, DatabaseKind, EnvGuardConfig, PersonaAuth, ProjectConfig, RedisConfig,
+    ServiceConfig,
 };
 use crate::containers::RunningContainers;
 use crate::env_guard;
 use crate::interleave::{self, PgProxy};
-use crate::lifecycle::{SlotContext, resolve_under};
+use crate::lifecycle::{SlotContext, postgres_dsn, resolve_under};
 use crate::mysql_db;
 use crate::provider::{self, RunningProviders};
 use crate::redact::{self, EvidenceWriter};
@@ -164,7 +165,7 @@ pub(crate) fn run_level1_full(
     let database_url = config
         .database
         .as_ref()
-        .map(resolve_database_url)
+        .map(|db| resolve_database_url(db, &config.env_guard))
         .transpose()?;
     let redis_endpoint = config
         .redis
@@ -582,8 +583,12 @@ fn resolve_service_url(name: &str, svc: &ServiceConfig) -> Result<String> {
     bail!("service '{name}' has neither url nor port configured")
 }
 
-fn resolve_database_url(db: &DatabaseConfig) -> Result<String> {
+pub(super) fn resolve_database_url(db: &DatabaseConfig, guard: &EnvGuardConfig) -> Result<String> {
     if let Some(url) = &db.url {
+        // Nothing fills in a template here, so what is used is what is written.
+        if db.kind == DatabaseKind::Postgres {
+            env_guard::validate_postgres_url(url, guard).context("database.url")?;
+        }
         return Ok(url.clone());
     }
     let port = db
@@ -592,18 +597,7 @@ fn resolve_database_url(db: &DatabaseConfig) -> Result<String> {
     if db.kind == DatabaseKind::Mysql {
         return mysql_db::url_of(db, port);
     }
-    let dbname = db
-        .database
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("database requires url or database name"))?;
-    let mut dsn = format!(
-        "host={} port={port} dbname={dbname} connect_timeout=5",
-        db.host
-    );
-    if let Some(role) = &db.role {
-        dsn.push_str(&format!(" user={} password={}", role.name, role.password));
-    }
-    Ok(dsn)
+    postgres_dsn(db, port)
 }
 
 /// Resolves a [`RedisConfig`] into a loopback [`RedisEndpoint`].
