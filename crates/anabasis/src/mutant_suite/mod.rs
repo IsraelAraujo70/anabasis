@@ -56,6 +56,8 @@ pub struct MutantSuiteOptions<'a> {
     pub budget_min: Option<u64>,
     /// Test hook: exact budget duration overriding `budget_min`.
     pub budget_override: Option<Duration>,
+    /// File of tests only: the ids to use, or patterns with `*`.
+    pub names: &'a [String],
 }
 
 // -----------------------------------------------------------------------------
@@ -86,6 +88,7 @@ pub fn run_mutant_suite(
     let min_score = validate_score_threshold("--min-score", opts.min_score)?;
     let min_formal_score = validate_score_threshold("--min-formal-score", opts.min_formal_score)?;
     let (specs, is_spec_dir) = load_target_specs(spec_target, workbench)?;
+    let (specs, out_of) = crate::suite::choose(spec_target, specs, &[], opts.names)?;
     let patches = discover_and_validate_mutants(mutants_dir, &repo, &workbench.config.mutant)?;
     let sha = workbench.resolve_sha(opts.sha.unwrap_or("HEAD"))?;
 
@@ -178,6 +181,7 @@ pub fn run_mutant_suite(
     let output = MutantSuiteOutput {
         spec_id,
         spec_ids,
+        out_of,
         title,
         spec_path: spec_target.to_path_buf(),
         mutants_dir: mutants_dir.to_path_buf(),

@@ -133,6 +133,9 @@ impl MutantSuiteItem {
 pub struct MutantSuiteOutput {
     pub spec_id: String,
     pub spec_ids: Vec<String>,
+    /// How many tests the file has, when `--name` left some out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of: Option<usize>,
     pub title: String,
     pub spec_path: PathBuf,
     pub mutants_dir: PathBuf,
@@ -171,6 +174,7 @@ impl MutantSuiteOutput {
         Self {
             spec_id: redact::text(&self.spec_id, &[]),
             spec_ids: self.spec_ids.iter().map(|s| redact::text(s, &[])).collect(),
+            out_of: self.out_of,
             title: redact::text(&self.title, &[]),
             spec_path: self.spec_path.clone(),
             mutants_dir: self.mutants_dir.clone(),
@@ -228,6 +232,12 @@ impl MutantSuiteOutput {
             self.scores.inconclusive,
             self.scores.not_run,
         ));
+        if let Some(all) = self.out_of {
+            md.push_str(&format!(
+                "- **Tests:** only {} of the {all} of the file were chosen (`--name`)\n",
+                self.spec_ids.len()
+            ));
+        }
         md.push_str(&format!(
             "- **Duration:** {}\n",
             format_duration_ms(self.duration_ms)

@@ -1824,18 +1824,20 @@ the model gives waits until the model gives it.
 
 ```text
 anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
-anabasis check <FLOW.ts> [--name <NAME|PATTERN>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
-anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--budget-min <M>] [--deadlock] [--out <DIR>]
+anabasis check <FLOW.ts> [--name <NAME|PATTERN>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--no-reuse] [--out <DIR>]
+anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--budget-min <M>] [--deadlock] [--no-reuse] [--out <DIR>]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--allow-unanswered <N|P%>] [--dry-run] [--out <DIR>]
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
-anabasis run <TESTS.ts> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--tag <TAG>]... [--list]
+anabasis run <TESTS.ts> [--name <NAME|PATTERN>]... [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--tag <TAG>]... [--list]
 anabasis run <FLOW.ts> [--sha <REF>] [--out <DIR>] [--name <NAME|PATTERN>]... [--tries <N>] [--until-s <S>]
 anabasis compare <RUN_A> <RUN_B> [--ignore <FIELD>]... [--out <DIR>]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
+anabasis pair <TESTS.ts> [--name <NAME|PATTERN>] --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>] [--out <DIR>]
 anabasis mutant <SPEC|DIR> --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
+anabasis mutant <TESTS.ts> [--name <NAME|PATTERN>]... --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-score <PCT>] [--budget-min <M>]
 anabasis validate [SPEC|DIR] [--no-formal] [--requests]
 anabasis replay <EVIDENCE_DIR>
 anabasis init [--dir <PATH>] [--agents <auto|agents|claude|both|none>] [--mcp] [--level <1|2>] [--force]
@@ -2295,6 +2297,26 @@ more to get where it is.
 sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.
 
+**Answers of earlier runs.** `check` keeps what a search of a flow file found, and does not make the
+same search again, in any project of the same user. Editing a comment or a scenario leaves the design
+as it was; editing a flow, a `never`, a mutant or the data makes another model, and a new search.
+
+- *Same* is the whole text that the checker gets, its configuration, the limits asked for (time,
+  states, memory) and the bytes of the `anabasis` program. The workers do not count: they change no
+  answer. The report is always made from the file as it is now.
+- Only an answer is kept, that nothing was violated or what was, and only of a search of a second or
+  more. A search that a limit stopped, or that failed, is made again. The search of a mutant that
+  breaks several rules is always made. A `.tla` is always searched, and so is what `run` asks.
+- The report says it: `| Reused |` in the summary, `reused` next to the time of the check, and in
+  `check.json` `reused` (`checks`, `dir`) and the `searches` of each one (`made`, `reused`).
+- `--no-reuse` searches everything again. With `CI` in the environment nothing is reused or kept, nor
+  with a variable of the checker (`EVERYSTATE_...`).
+- The files are in `~/.cache/anabasis/searches` (`$XDG_CACHE_HOME/anabasis/searches`, or
+  `$ANABASIS_CACHE_DIR/searches`; on Windows, `%LOCALAPPDATA%\anabasis\searches`). Delete that folder whenever you want. Past 64 MB what was not
+  used for longest goes. They have the values of your model as they
+  are, also those that `check.json` hides, in a folder that only you can read. One that is damaged, or
+  of another version, is a new search.
+
 **Generated model.** `anabasis/flows/pay.ts` leaves its TLA+, configurations and
 manifest in `anabasis/.dist/pay/` (`.dist/pay/` next to a file that is not in a
 `flows` folder), kept out of git by a `.gitignore` of its own. It is there to be
@@ -2486,8 +2508,16 @@ test('ana does not change an order of bob', async () => {
 ```
 
 - `run <FILE.ts>` runs its tests, `check <FILE.ts>` (with no option) and `validate <FILE.ts>` read them and start nothing, and a
-  folder may have files of tests next to its YAML. `pair`, `mutant <FILE.ts>`, `explore` and `replay` do not take
-  one. The id is the name of the file, and with several tests `<file>.<name of the test>`.
+  folder may have files of tests next to its YAML. `explore` and `replay` do not take one. The id is the name of
+  the file, and with several tests `<file>.<name of the test>`.
+- **Some tests of a file.** `--name <ID>`, with `*` for any text, chooses them in `run`, `pair` and `mutant`. A name
+  that finds none, also because of a `--tag`, is exit `3`, with the ids next to the names of the tests. When some were left out, `suite.json`
+  and `mutant_suite.json` have `out_of`, how many the file has, and the reports say it in words.
+- **`pair <FILE.ts>`** takes one test: the only one of the file, or the one that `--name` finds. **`mutant <FILE.ts>`**
+  takes them all, or those of `--name`, and always gives the scores (`mutant_suite.json`), as a folder does. The file and
+  its `setup('x.yaml')` are read once, from where you are, as a YAML is: a commit without them is no problem, and
+  a patch does not change them. What a request sends with `file('x')` comes from the commit that runs, also as in a
+  YAML: a commit without it is `Inconclusive`.
 - **What proves and what prepares.** `expect` proves: when it is not so, the run is `Fail`. Anything else
   prepares: when it is not so, the run is `Inconclusive`. `given(...)` says how the preparation has to be, and a
   call alone has to answer 2xx. One answer has `given` or `expect`, not both. A test without `expect` is refused.

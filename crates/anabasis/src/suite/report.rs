@@ -117,6 +117,9 @@ pub struct SuiteOutput {
     pub budget_min: Option<u64>,
     pub duration_ms: u64,
     pub total: usize,
+    /// How many tests the file has, when some were left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of: Option<usize>,
     pub passed: usize,
     pub failed: usize,
     pub flaky: usize,
@@ -221,6 +224,7 @@ impl SuiteOutput {
             budget_min: self.budget_min,
             duration_ms: self.duration_ms,
             total: self.total,
+            out_of: self.out_of,
             passed: self.passed,
             failed: self.failed,
             flaky: self.flaky,
@@ -293,6 +297,13 @@ impl SuiteOutput {
             breakdown,
             format_duration_ms(self.duration_ms),
         );
+
+        if let Some(all) = self.out_of {
+            md.push_str(&format!(
+                "\nOnly {} of the {all} tests of the file were chosen.\n",
+                self.total
+            ));
+        }
 
         let causes = self.causes.describe();
         if !causes.is_empty() {
@@ -582,6 +593,7 @@ pub fn build_suite_output(
         budget_min,
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         total: items.len(),
+        out_of: None,
         passed: count(SuiteStatus::Pass),
         failed: count(SuiteStatus::Fail),
         flaky: count(SuiteStatus::Flaky),

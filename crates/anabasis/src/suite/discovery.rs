@@ -11,6 +11,7 @@ use crate::lifecycle::Workbench;
 use crate::markdown::md_prose;
 use crate::redact;
 use crate::spec::ReproductionSpec;
+use crate::tla_check::glob_match;
 
 use super::SuiteOptions;
 
@@ -91,14 +92,103 @@ pub fn filter_specs_by_tags(specs: Vec<LoadedSpec>, tags: &[String]) -> Result<V
     Ok(filtered)
 }
 
-/// Discovers, validates, and optionally tag-filters specs in `dir` without executing anything.
+/// The specs with one of the tags and one of the names, which are ids of a file of tests, and how
+/// many tests the file has when some were left out. A name that finds none, also because of the
+/// tags, is an error: it must not turn into a green run.
+pub(crate) fn choose(
+    target: &Path,
+    specs: Vec<LoadedSpec>,
+    tags: &[String],
+    names: &[String],
+) -> Result<(Vec<LoadedSpec>, Option<usize>)> {
+    if !names.is_empty() {
+        names_need_tests(target)?;
+    }
+    let all = specs.len();
+    let specs = filter_specs_by_tags(specs, tags)?;
+    let is = |name: &String, spec: &LoadedSpec| glob_match(name, &spec.id);
+    for name in names {
+        if !specs.iter().any(|s| is(name, s)) {
+            bail!(
+                "--name '{name}' matches no test of '{}'{}. {}",
+                target.display(),
+                if tags.is_empty() {
+                    ""
+                } else {
+                    " with these tags"
+                },
+                ids_and_names(&specs)
+            );
+        }
+    }
+    let chosen: Vec<LoadedSpec> = (specs.into_iter())
+        .filter(|s| names.is_empty() || names.iter().any(|name| is(name, s)))
+        .collect();
+    let out_of = (chosen.len() < all && is_file_of_tests(target)).then_some(all);
+    Ok((chosen, out_of))
+}
+
+/// The one spec that `pair` takes: a YAML, or a test of a file, which `--name` chooses.
+pub(crate) fn load_one(
+    target: &Path,
+    config: &ProjectConfig,
+    name: Option<&str>,
+) -> Result<ReproductionSpec> {
+    if !is_file_of_tests(target) {
+        if name.is_some() {
+            names_need_tests(target)?;
+        }
+        return ReproductionSpec::load_for(target, config);
+    }
+    let names: Vec<String> = name.map(str::to_string).into_iter().collect();
+    let (mut specs, _) = choose(target, load_tests(target, config)?, &[], &names)?;
+    if specs.len() > 1 {
+        let many = match name {
+            Some(name) => format!("--name '{name}' matches {} tests of", specs.len()),
+            None => format!("there are {} tests in", specs.len()),
+        };
+        bail!(
+            "{many} '{}', and `pair` takes one: choose it with --name. {}",
+            target.display(),
+            ids_and_names(&specs)
+        );
+    }
+    let one = specs.pop().context("the file has no test")?;
+    Ok(one.spec)
+}
+
+pub(crate) fn is_file_of_tests(target: &Path) -> bool {
+    target.is_file() && crate::flow::api_test::is_api_test(target)
+}
+
+fn names_need_tests(target: &Path) -> Result<()> {
+    if !is_file_of_tests(target) {
+        bail!(
+            "'name' needs a file of tests (.ts), and '{}' is not one",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+/// Each id next to the name that its test has in the file, which is what people copy.
+fn ids_and_names(specs: &[LoadedSpec]) -> String {
+    let lines = (specs.iter()).map(|s| format!("\n  {}  ({})", s.id, s.spec.title));
+    format!(
+        "--name takes the id, and `*` matches any text:{}",
+        lines.collect::<String>()
+    )
+}
+
+/// Discovers, validates, and optionally filters specs in `dir` without executing anything.
 pub fn list_suite_specs(
     workbench: &Workbench,
     dir: &Path,
     tags: &[String],
+    names: &[String],
 ) -> Result<SuiteListOutput> {
     let (all_specs, skipped_subdirs) = discover_and_validate_specs(dir, &workbench.config)?;
-    let matched = filter_specs_by_tags(all_specs, tags)?;
+    let (matched, _) = choose(dir, all_specs, tags, names)?;
     let specs: Vec<SuiteListEntry> = matched
         .into_iter()
         .map(|item| SuiteListEntry {
@@ -133,7 +223,7 @@ pub fn discover_and_validate_specs(
     dir: &Path,
     config: &ProjectConfig,
 ) -> Result<(Vec<LoadedSpec>, Vec<PathBuf>)> {
-    if dir.is_file() && crate::flow::api_test::is_api_test(dir) {
+    if is_file_of_tests(dir) {
         return Ok((load_tests(dir, config)?, Vec::new()));
     }
     let dir_meta = std::fs::metadata(dir)
