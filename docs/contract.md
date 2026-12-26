@@ -164,7 +164,7 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 | `cwd` | `Option<String>` | Working directory for `start`/`stop`. |
 | `env` | `BTreeMap<String, String>` | Static or templated env vars passed to `start`. |
 | `log_file` | `Option<String>` | Path template (relative to worktree/cwd) read by `log` steps. |
-| `pid_file` | `Option<String>` | Path template to PID file used for process env / dead-proxy checks. A process whose environment cannot be read makes the run `Inconclusive` (cause `environment`). When there is nothing to look at (no `pid_file` nor `start`, no pid in the file, or not on Linux), step `0` of `steps.jsonl` says what was not verified, and so does the `warning` of the result when the spec asks for variables (`requires.env`, `requires.flags`). |
+| `pid_file` | `Option<String>` | Path template to PID file used for process env / dead-proxy checks. A process that ended, or whose environment cannot be read because it is of another user, makes the run `Inconclusive` (cause `environment`). When there is nothing to look at (no `pid_file` nor `start`, no pid in the file, not on Linux, or a service started by anabasis whose environment the system hides), step `0` of `steps.jsonl` says what was not verified, and so does the `warning` of the result when the spec asks for variables (`requires.env`, `requires.flags`). |
 
 Validation rules:
 - At least one of `services`, `containers`, `compose`, or `chaos_providers` must be declared.
@@ -1884,7 +1884,7 @@ the command to run instead, with the arguments they were given.
   were repeated, how many were `answered` then, and why the first was. After a repeat that
   the environment also cut short, no walk is repeated until one has an answer. A walk that
   begins where the model has nothing to ask of the service is in `empty_walks`, and is not
-  one without an answer. `status` is `pass`, `fail`, `inconclusive` or `not_observed`, as
+  one without an answer. `warnings` has what the runs warned of, once each. `status` is `pass`, `fail`, `inconclusive` or `not_observed`, as
   the exit code.
   `--swarm` makes each walk turn on only a random half of the actions the test does
   (`calls` and `simulated`; an internal action is always on, and so is a `--require`d one that

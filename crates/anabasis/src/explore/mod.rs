@@ -369,6 +369,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         Instant::now().checked_add(std::time::Duration::from_secs(minutes.saturating_mul(60)))
     });
     let mut stopped_by_budget = false;
+    let mut warnings: BTreeSet<String> = BTreeSet::new();
     let finish = |report: ExploreReport, stopped_by_budget: bool| {
         let mut report = ExploreReport {
             swarm: opts.swarm,
@@ -587,6 +588,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             }
         }
         seen.count_answers(&compiled.spec, &result);
+        warnings.extend(result.warning.clone());
 
         if let (Some(totals), Some(summary)) = (&mut interleaved, &result.interleave) {
             totals.add(summary);
@@ -726,6 +728,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             reason: reason.to_string(),
         })
         .collect();
+    report.warnings = warnings.into_iter().collect();
     report.repeated_walks = (repeated.walks > 0).then_some(repeated);
     let report = finish(report, stopped_by_budget);
 

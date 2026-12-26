@@ -725,6 +725,44 @@ fn explore_wallet(cfg: &Path, tmp: &Path, out: &Path, extra: &[&str]) -> (i32, V
     (code, json, stderr)
 }
 
+/// Nobody knows if the service, which was already there, has the variable: a green says so.
+#[test]
+fn explore_passes_on_what_its_runs_warn_of() {
+    let server = WalletServer::start(WalletMode::Clean);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), server.port);
+    let map_path = tmp.path().join("map.yaml");
+    let map =
+        wallet_action_map_yaml().replacen("requires:\n", "requires:\n  env: { TENANT: qa }\n", 1);
+    std::fs::write(&map_path, map).unwrap();
+    let tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+    let out = tmp.path().join("out");
+    let [cfg, map, tla, out_arg] = [&cfg, &map_path, &tla, &out].map(|path| path.to_str().unwrap());
+    let (code, _, json, stderr) = run_bin(&[
+        "--config",
+        cfg,
+        "explore",
+        "--spec",
+        tla,
+        "--map",
+        map,
+        "--out",
+        out_arg,
+        "--iterations",
+        "3",
+        "--max-depth",
+        "2",
+        "--seed",
+        "7",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let warnings = json["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{json}");
+    assert!(warnings[0].as_str().unwrap().contains("TENANT"), "{json}");
+    let md = std::fs::read_to_string(out.join("explore.md")).unwrap();
+    assert!(md.contains("| Warning | nobody looked at"), "{md}");
+}
+
 /// A walk of one step opens a transaction and goes no further: `Refund` is never reached, every
 /// run conforms, and without `--require` that is exit 0 and a line in `gaps` nobody reads.
 #[test]

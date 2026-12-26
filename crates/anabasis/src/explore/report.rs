@@ -187,6 +187,9 @@ pub struct ExploreReport {
     /// Walks made twice because the environment failed under the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_walks: Option<RepeatedWalks>,
+    /// What the runs warned of, once each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Walks from a state in which the model has nothing to ask of the service.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub empty_walks: usize,
@@ -346,6 +349,9 @@ impl ExploreReport {
                 .collect(),
             allow_unanswered: self.allow_unanswered,
             repeated_walks: self.repeated_walks.as_ref().map(RepeatedWalks::redacted),
+            warnings: (self.warnings.iter())
+                .map(|warning| redact::text(warning, &[]))
+                .collect(),
             empty_walks: self.empty_walks,
             forbidden_calls: self.forbidden_calls,
             forbidden_skipped: self
@@ -450,6 +456,9 @@ impl ExploreReport {
                 again.answered,
                 md_cell(&again.reason)
             ));
+        }
+        for warning in &clean.warnings {
+            md.push_str(&format!("| Warning | {} |\n", md_cell(warning)));
         }
         if clean.empty_walks > 0 {
             md.push_str(&format!(
@@ -703,6 +712,7 @@ pub(super) fn build_explore_report(
         unanswered,
         allow_unanswered: AllowUnanswered::default(),
         repeated_walks: None,
+        warnings: Vec::new(),
         empty_walks: 0,
         forbidden_calls,
         forbidden_skipped: Vec::new(),
