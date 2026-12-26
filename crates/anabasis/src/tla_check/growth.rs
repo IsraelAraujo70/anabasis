@@ -22,10 +22,14 @@ pub fn find(file: &FlowFile, check: usize, workers: usize) -> Option<Growth> {
     let mut limit = FIRST_LIMIT;
     while limit <= i64::from(i32::MAX) / 2 {
         let (tla, cfg) = file.numbers_within(check, limit)?;
+        // Diagnostic search runs after a limit (often MaxMemory itself), so give it
+        // bounded headroom above current process usage rather than re-applying the
+        // already-exceeded ceiling.
+        let max_memory = everystate::memlimit::used().map(|u| u.saturating_add(MAX_MEMORY));
         let limits = Limits {
             timeout: Some(IN_ALL.checked_sub(started.elapsed())?),
             max_states: Some(MAX_STATES),
-            max_memory: Some(MAX_MEMORY),
+            max_memory,
             check_deadlock: false,
             workers,
         };

@@ -173,3 +173,54 @@ fn the_mcp_tool_runs_a_manifest() {
         "{text}"
     );
 }
+
+#[test]
+fn mid_search_memory_limit_in_subprocess_is_inconclusive_with_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Big.tla"),
+        "---- MODULE Big ----\nEXTENDS Naturals\nVARIABLES a, b, c, d\n\
+         Init == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0\n\
+         Next == (a < 80 /\\ a' = a + 1 /\\ UNCHANGED <<b, c, d>>)\n\
+              \\/ (b < 80 /\\ b' = b + 1 /\\ UNCHANGED <<a, c, d>>)\n\
+              \\/ (c < 80 /\\ c' = c + 1 /\\ UNCHANGED <<a, b, d>>)\n\
+              \\/ (d < 80 /\\ d' = d + 1 /\\ UNCHANGED <<a, b, c>>)\n\
+         Spec == Init /\\ [][Next]_<<a, b, c, d>>\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Big.cfg"), "SPECIFICATION Spec\n").unwrap();
+
+    for workers in ["1", "4"] {
+        let out = Command::new(ANABASIS_BIN)
+            .args([
+                "check",
+                dir.path().join("Big.tla").to_str().unwrap(),
+                "--workers",
+                workers,
+                "--max-memory-mb",
+                "80",
+                "--timeout-s",
+                "30",
+            ])
+            .output()
+            .expect("run anabasis check");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "workers={workers}: expected exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse check json");
+        let item = &report["checks"][0];
+        assert_eq!(item["status"], "budget", "workers={workers}: {item}");
+        assert_eq!(
+            item["actual"]["budget"], "max_memory",
+            "workers={workers}: {item}"
+        );
+        assert!(
+            item["distinct_states"].as_u64().unwrap_or(0) > 0,
+            "workers={workers}: expected mid-search progress before hitting ceiling: {item}"
+        );
+    }
+}
