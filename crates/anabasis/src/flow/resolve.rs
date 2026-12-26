@@ -65,6 +65,7 @@ pub const WORDS: &[&str] = &[
     "trigger",
     "sql",
     "command",
+    "as",
     "Each",
 ];
 
@@ -91,6 +92,8 @@ const SCENE: &str = "a step is `await pay('t1')`, with a flow of this file, `awa
 const EXPECT: &str = "write `expect(order.status).toBe('PAID')`, or `.toBeOneOf(['PAID', 'REVIEW'])`, \
                       without `await`. To wait for it, `await until(() => order.status === 'PAID')`";
 
+const ONLY_FIRST: &str = "a request only starts a flow, in its first line";
+
 const CIRCLE: &str = "this uses what it takes the place of, so it would never end. Write the \
                       whole of what it does";
 
@@ -106,6 +109,8 @@ enum Named {
     Flow(usize),
     Defect(MutantId),
     Type(TypeExpr),
+    /// `as('admin')`, read where it is written: a flow may have the same names for other things.
+    Caller(Who, usize),
     Local(LocalId),
 }
 
@@ -177,6 +182,8 @@ struct Resolver {
     files: Vec<(At, String)>,
     /// Where `readFrom` says `fake(name)`.
     fakes: Vec<(At, String)>,
+    /// Where each `const` with an `as(...)` is, and whether it asks for something.
+    callers: Vec<(At, bool)>,
     returns: Vec<(At, Option<Type>)>,
     aliases: Vec<TypeExpr>,
     /// Each alias is read once: one made of two others doubles them.
@@ -391,15 +398,27 @@ impl Resolver {
         self.names.get(name).cloned()
     }
 
-    /// The word that a call uses, when it is one of anabasis.
+    /// The word that a call uses, when it is one of anabasis. `admin.POST(...)` uses `POST`.
     fn word_called(&self, call: &Expr) -> Option<&'static str> {
         let (callee, _) = called(call)?;
         match &callee.kind {
+            ExprKind::Field(who, word) if self.is_caller(who) => {
+                let mut words = REQUESTS.iter().chain(&["GET"]);
+                words.find(|w| *w == word).copied()
+            }
             ExprKind::Name(n) => match self.lookup(n) {
                 Some(Named::Word(w)) => Some(w),
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Whether this is an `as(...)`, or the name of one.
+    fn is_caller(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Name(n) => matches!(self.lookup(n), Some(Named::Caller(..))),
+            _ => self.word_called(e) == Some("as"),
         }
     }
 
@@ -592,6 +611,7 @@ impl Resolver {
         let constants = (0..self.constants.len()).filter(|c| !used.constants.contains(c));
         let mut places: Vec<_> = functions.map(|f| self.sources[f].at).collect();
         places.extend(constants.map(|c| self.constant_places[c]));
+        places.extend(self.callers.iter().filter(|c| !c.1).map(|c| c.0));
         places.sort();
         let say = |at| (at, "nothing uses this".to_string());
         let mut all: Vec<_> = places.into_iter().map(say).collect();
@@ -675,6 +695,10 @@ impl Resolver {
             Some("provider") => self.provider(&value)?,
             Some("topic") => Named::Topic(self.topic(&name, &value)?),
             Some("finding") => Named::Defect(self.mutant(&value, true)?),
+            Some("as") => {
+                self.callers.push((at, false));
+                Named::Caller(self.who_is(&value)?, self.callers.len() - 1)
+            }
             Some(word) => return refuse(value.at, format!("`{word}` gives no value to keep")),
             None => {
                 let (v, ty) = self.start(&value)?;
@@ -1842,7 +1866,7 @@ impl Resolver {
         let from = match (word, parts) {
             (Some("GET"), Some([path, rest @ ..])) if rest.len() < 2 => Origin::Route {
                 path: self.text(Some(path), source, "the path")?,
-                who: self.who(source, rest.first())?,
+                who: self.who_asks(source, rest.first())?,
             },
             (Some("table"), Some([name, condition])) => Origin::Table {
                 name: self.text(Some(name), source, "the table")?,
@@ -2399,7 +2423,7 @@ impl Resolver {
             Some(body) => Some(self.sent(body)?),
             None => None,
         };
-        let who = self.who(call, args.get(2))?;
+        let who = self.who_asks(call, args.get(2))?;
         no_more(args, 3)?;
         Ok(Request {
             method,
@@ -2473,6 +2497,63 @@ impl Resolver {
         }
         flows[f].trigger = Some(trigger);
         Ok(())
+    }
+
+    /// Who is in front of the request, `admin.POST(...)`, or in its options.
+    fn who_asks(&mut self, call: &Expr, options: Option<&Expr>) -> Read<Who> {
+        let front = match called(call).map(|c| &c.0.kind) {
+            Some(ExprKind::Field(who, _)) => who,
+            _ => return self.who(call, options),
+        };
+        if let Some(extra) = options {
+            return refuse(
+                extra.at,
+                "who asks is already in front: `as('admin', { headers: { ... } }).POST(...)`",
+            );
+        }
+        match &front.kind {
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(Named::Caller(who, c)) => {
+                    self.callers[c].1 = true;
+                    Ok(who)
+                }
+                _ => self.unknown(front.at, n),
+            },
+            _ => self.who_is(front),
+        }
+    }
+
+    /// `as('admin')`, `as('admin', { headers: { ... } })` or `as({ headers: { ... } })`
+    fn who_is(&mut self, call: &Expr) -> Read<Who> {
+        let how = "write `as('admin')`, or `as('admin', { headers: { ... } })`";
+        let (_, args) = called(call).expect("a call");
+        let (persona, options) = match args {
+            [
+                options @ Expr {
+                    kind: ExprKind::Object(props),
+                    ..
+                },
+            ] if !props.is_empty() => (None, Some(options)),
+            [
+                Expr {
+                    kind: ExprKind::Object(_),
+                    ..
+                },
+            ] => return refuse(call.at, how),
+            [persona] => (Some(persona), None),
+            [persona, options] => (Some(persona), Some(options)),
+            _ => return refuse(call.at, how),
+        };
+        if let Some(ExprKind::Object(props)) = options.map(|o| &o.kind)
+            && let Some(p) = props.iter().find(|p| p.name == "as")
+        {
+            return refuse(p.at, how);
+        }
+        let mut who = self.who(call, options)?;
+        if let Some(persona) = persona {
+            who.persona = Some(self.text(Some(persona), call, "who asks")?);
+        }
+        Ok(who)
     }
 
     /// `{ as: 'admin', headers: { ... } }`
@@ -2844,6 +2925,9 @@ impl Resolver {
             }
             Some((Named::Word(w), _, args)) if waits => self.wait_for(w, e, call, args).map(Some),
             None if waits => {
+                if self.word_called(call).is_some() {
+                    return refuse(call.at, ONLY_FIRST);
+                }
                 if let Some((callee, _)) = called(call)
                     && let ExprKind::Name(n) = &callee.kind
                 {
@@ -2959,9 +3043,7 @@ impl Resolver {
                 let what = self.event(call)?;
                 Ok((wait(WaitKind::Turn, what, call.at), None))
             }
-            w if REQUESTS.contains(&w) => {
-                refuse(call.at, "a request only starts a flow, in its first line")
-            }
+            w if REQUESTS.contains(&w) => refuse(call.at, ONLY_FIRST),
             w => refuse(e.at, format!("`{w}` does not wait: leave the `await` out")),
         }
     }
@@ -3211,9 +3293,7 @@ impl Resolver {
                 Some(Named::Word("refused")) => {
                     refuse(e.at, "`refused()` goes alone: `return refused()`")
                 }
-                Some(Named::Word(w)) if REQUESTS.contains(&w) => {
-                    refuse(e.at, "a request only starts a flow, in its first line")
-                }
+                Some(Named::Word(w)) if REQUESTS.contains(&w) => refuse(e.at, ONLY_FIRST),
                 Some(Named::Word("expect")) => {
                     refuse(e.at, "`expect` goes in a `scenario` or a `regression`")
                 }
@@ -3256,6 +3336,7 @@ impl Resolver {
             ExprKind::Field(on, _) if self.word_called(on) == Some("expect") => {
                 refuse(e.at, "`expect` goes in a `scenario` or a `regression`")
             }
+            ExprKind::Field(who, _) if self.is_caller(who) => refuse(e.at, ONLY_FIRST),
             ExprKind::Field(on, method) => match method.as_str() {
                 "some" => Ok((self.over(Over::Some, e, on, args)?, Type::Bool)),
                 "every" => Ok((self.over(Over::Every, e, on, args)?, Type::Bool)),

@@ -363,6 +363,17 @@ fn what_the_file_cannot_read_is_said() {
     let dir = shop("private", who);
     let ran = run(dir.path(), &["shop.ts", "--name", "*there"]);
     ran.says(0, &[]);
+
+    let in_front = |f: String| {
+        f.replace(
+            "GET('/orders/{id}')",
+            "as({ headers: { 'x-who': 'test' } }).GET('/orders/{id}')",
+        )
+        .replacen("import { ", "import { as, ", 1)
+    };
+    let dir = shop("private", in_front);
+    let ran = run(dir.path(), &["shop.ts", "--name", "*there"]);
+    ran.says(0, &[]);
 }
 
 #[test]

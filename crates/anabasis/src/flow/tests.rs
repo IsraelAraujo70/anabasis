@@ -1,6 +1,6 @@
 use super::*;
 
-const HEAD: &str = "import { command, sql, trigger, combined, consumer, defer, finding, lastTry, limits, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, readFrom, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
+const HEAD: &str = "import { as, command, sql, trigger, combined, consumer, defer, finding, lastTry, limits, topic, answers, expect, fake, setup, clock, commit, crashes, maybe, oneOf, provider, quiet, running, someone, until, webhook, DELETE, type Each, flow, GET, readFrom, many, mutant, never, one, PATCH, POST, PUT, refused, regression, scenario, service, swap, table, together } from 'anabasis'
 const w = one('W', { n: 0, on: false, s: ['A', 'B', 'C'] })
 const rows = many('Row', 2, { k: 0, s: ['X', 'Y'] })
 const more = (by: number) => w.n + by
@@ -1351,4 +1351,122 @@ const each = flow('each', rows, async (row) => { await someone('x'); row.k = 1 }
         let why = top(&format!("{flows}{bad}")).unwrap_err();
         assert!(why.contains(says), "{bad}: {why}");
     }
+}
+
+/// `admin.POST(...)` and `POST(..., { as: 'admin' })` are the same request.
+#[test]
+fn who_asks_may_be_in_front() {
+    let requests = |text: &str| {
+        let source = Text {
+            label: "x.ts".into(),
+            text: format!("{HEAD}{text}"),
+        };
+        let (program, model, _) = compile(&source, "X".into()).unwrap();
+        let triggers: Vec<_> = program.flows.iter().map(|f| &f.trigger).collect();
+        (format!("{triggers:?} {:?}", program.readings), model.tla)
+    };
+    let file = |head: &str, ask: &str, night: &str, read: &str, each: &str| {
+        requests(&format!(
+            "{head}\nflow('asks', rows, async (row) => {{ await {ask}; row.k = 1 }})\n\
+             const night = flow('night', async () => {{ await clock('night'); w.n += 1 }})\n\
+             trigger(night, {night})\nreadFrom(w, {read})\nreadFrom(rows, {each})",
+        ))
+    };
+    // What only tells the place in the file: the bytes, and the lines that the model quotes.
+    let unplaced = |(said, tla): (String, String)| {
+        let at = regex::Regex::new(r"At\(\d+\)").unwrap();
+        let quotes = |l: &&str| !l.starts_with("\\* ");
+        let tla: Vec<_> = tla.lines().filter(quotes).map(str::to_string).collect();
+        (at.replace_all(&said, "At").into_owned(), tla)
+    };
+    let before = file(
+        "// who",
+        "POST('/a', { row }, { as: 'admin', headers: { 'x-row': row } })",
+        "PUT('/n', {}, { as: 'admin' })",
+        "GET('/w', { as: 'admin' })",
+        "GET('/r/{id}', { headers: { 'x-who': 'test' } })",
+    );
+    let after = file(
+        "const admin = as('admin')",
+        "as('admin', { headers: { 'x-row': row } }).POST('/a', { row })",
+        "admin.PUT('/n', {})",
+        "admin.GET('/w')",
+        "as({ headers: { 'x-who': 'test' } }).GET('/r/{id}')",
+    );
+    assert!(before.0.contains("persona: Some(\"admin\")"));
+    assert_eq!(unplaced(before), unplaced(after));
+}
+
+#[test]
+fn who_asks_is_said_once_and_well() {
+    for (bad, says) in [
+        ("const a = as()", "write `as('admin')`"),
+        ("const a = as({})", "write `as('admin')`"),
+        ("const a = as('x', { as: 'y' })", "write `as('admin')`"),
+        ("const a = as('x', { to: 'bank' })", "no option `to`"),
+        ("const a = as(w.n)", "who asks"),
+        (
+            "const a = as('x')\nreadFrom(w, a.GET('/w', { as: 'y' }))",
+            "already in front",
+        ),
+        (
+            "flow('g', async () => { await as('x').POST('/a', {}, { as: 'y' }); w.n = 1 })",
+            "already in front",
+        ),
+        (
+            "const a = as('x')\nreadFrom(w, a.POST('/w'))",
+            "write `GET(",
+        ),
+        (
+            "const a = as('x')\nflow('g', async () => { await POST('/a'); await a.POST('/b'); w.n = 1 })",
+            "in its first line",
+        ),
+        (
+            "const a = as('x')\nflow('g', async () => { await POST('/a'); w.n = a.POST('/b') })",
+            "in its first line",
+        ),
+        (
+            "const a = as('x')\nflow('g', async () => { await a.LIST('/b'); w.n = 1 })",
+            "a flow begins with",
+        ),
+    ] {
+        let why = top(bad).unwrap_err();
+        assert!(why.contains(says), "{bad}: {why}");
+    }
+}
+
+/// The names in `as(...)` are the ones where it is written, and not where it calls.
+#[test]
+fn a_local_name_does_not_change_who_asks() {
+    let sent = |row: &str| {
+        let text = format!(
+            "{HEAD}const who = 'boss'\nconst admin = as('admin', {{ headers: {{ 'x-who': who }} }})\n\
+             flow('pay', rows, async ({row}) => {{ await admin.POST('/pay', {{}}); {row}.k = 1 }})"
+        );
+        let label = "x.ts".into();
+        let (program, ..) = compile(&Text { label, text }, "X".into()).unwrap();
+        format!("{:?}", program.flows[0].trigger)
+    };
+    assert!(sent("who").contains("Text(\"boss\")"), "{}", sent("who"));
+    assert_eq!(sent("who"), sent("row"));
+}
+
+#[test]
+fn who_never_asks_is_told() {
+    let warned = |uses: &str| {
+        let text = format!(
+            "{HEAD}const admin = as('admin')\nconst night = flow('night', async () => {{ await clock('n'); w.n += 1 }})\n{uses}"
+        );
+        let label = "x.ts".into();
+        let (program, ..) = compile(&Text { label, text }, "X".into()).unwrap();
+        let first = HEAD.len()..HEAD.len() + "const admin = as('admin')".len();
+        let mut places = program.warnings.iter().map(|(at, _)| at.0 as usize);
+        places.any(|at| first.contains(&at))
+    };
+    assert!(warned(""));
+    assert!(!warned("trigger(night, admin.POST('/night'))"));
+    assert!(!warned("readFrom(w, admin.GET('/w'))"));
+    assert!(!warned(
+        "flow('pay', async () => { await admin.POST('/pay'); w.n = 1 })"
+    ));
 }

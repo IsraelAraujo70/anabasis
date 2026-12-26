@@ -8,6 +8,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+**Added**
+
+- **`as('admin')` in flow files.** Who asks goes in front of the request: `const admin = as('admin')`, and then `admin.POST('/pay', { tx })` or `admin.GET('/state')`. It is the same as `{ as: 'admin' }` after the body, which goes on. Section 6.4.1.
+
 **Fixed**
 
 - **On Linux, what a provider started ends with it.** Of a provider that a shell or `npm run` starts, only that first process was ended, so the server stayed and kept the port, also after a run that failed. The next run said that the port was in use. Two kinds stay: a process that opened a session of its own (`setsid`, `detached: true` in Node), as the daemon of a build tool, and one whose parent ended before.

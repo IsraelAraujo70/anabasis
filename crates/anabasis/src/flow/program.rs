@@ -258,14 +258,14 @@ pub struct Request {
 }
 
 /// Who asks, and what goes in the headers.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Who {
     pub persona: Option<String>,
     pub headers: Vec<(String, Sent)>,
 }
 
 /// What a request sends.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Sent {
     Fixed(Lit),
     /// The id of the row that the flow is about.
