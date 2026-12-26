@@ -21,7 +21,7 @@ use super::http::{
     HttpResponse, PreparedRequest, prepare_failure_outcome, prepare_http_request, send_http,
 };
 use super::look::{fetch_all, shown_ask};
-use super::pace::paced;
+use super::pace::wait_for_room;
 use super::template::interpolate_runtime;
 use super::{ExecCtx, StepOutcome};
 
@@ -188,23 +188,22 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
     let targets: Vec<(&str, &str)> = (targets.iter())
         .map(|(m, url)| (m.as_str(), url.as_str()))
         .collect();
-    paced(ctx.config.http_rate_limit.as_ref(), &targets, || {
-        let barrier = Arc::new(Barrier::new(prepared.len()));
-        for (request, p) in prepared.into_iter().enumerate() {
-            let (agent, barrier) = (ctx.agent.clone(), barrier.clone());
-            let (tell, response) = channel();
-            let within = s.within;
-            std::thread::spawn(move || {
-                barrier.wait();
-                let _ = tell.send(p.act(&agent, within));
-            });
-            waiting.push(Pending {
-                step: ctx.step,
-                request,
-                response,
-            });
-        }
-    });
+    let on_its_way = wait_for_room(ctx.config.http_rate_limit.as_ref(), &targets);
+    let barrier = Arc::new(Barrier::new(prepared.len()));
+    for (request, p) in prepared.into_iter().enumerate() {
+        let (agent, barrier) = (ctx.agent.clone(), barrier.clone());
+        let (tell, response) = channel();
+        let within = s.within;
+        std::thread::spawn(move || {
+            barrier.wait();
+            let _ = tell.send(p.act(&agent, within));
+        });
+        waiting.push(Pending {
+            step: ctx.step,
+            request,
+            response,
+        });
+    }
 
     let mut came: BTreeMap<usize, Answer> = BTreeMap::new();
     let started = Instant::now();
@@ -278,6 +277,8 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
         sleep(POLL);
     };
 
+    // Each call was answered, or got as far as it goes without another one.
+    drop(on_its_way);
     let took = accepted(&came);
     ctx.asked = match blocked {
         0 => 0,

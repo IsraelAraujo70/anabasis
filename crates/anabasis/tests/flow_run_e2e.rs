@@ -583,6 +583,70 @@ providers: {{ port_base: {bank} }}
     dir
 }
 
+/// Takes one payment in a second, and is slow to count the first one, as a service that just came up.
+const LIMITED_TILL: &str = r#"
+import threading, time, urllib.request
+
+lock = threading.Lock()
+until = 0
+delay = [0.3]
+
+class Till(Handler):
+    def do_GET(self):
+        self.answer(200, {})
+    def do_POST(self):
+        global until
+        time.sleep(delay.pop() if delay else 0)
+        with lock:
+            over = time.monotonic() < until
+            if not over:
+                until = time.monotonic() + 1
+        if over:
+            return self.answer(429, {})
+        ask = urllib.request.Request(os.environ["BANK_URL"] + "/charges/o1", b"{}", method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener.open(ask, timeout=20).read()
+        self.answer(200, {})
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Till).serve_forever()
+"#;
+
+const LIMITED_TILL_FLOW: &str = "import { answers, expect, fake, flow, never, one, POST, provider, readFrom, scenario, service } from 'anabasis'
+
+const money = one('Money', { charged: 0 })
+const charge = provider('bank', () => {
+  money.charged += 1
+  return 'paid'
+})
+const pay = flow('pay', async () => {
+  await POST('/pay')
+  await charge()
+})
+never('charged too often', () => money.charged > 2)
+scenario('one pays while the other is held', async () => {
+  await pay()
+  await pay()
+  await charge.answers('paid')
+  await charge.answers('paid')
+  expect(money.charged).toBe(2)
+})
+service('till')
+answers(charge, 'bank')
+readFrom(money, fake('bank'), { charged: 'paid' })
+";
+
+#[test]
+fn a_held_call_counts_for_the_rate_limit_from_when_it_was_held() {
+    let dir = till("");
+    let file = |name: &str| dir.path().join(name);
+    std::fs::write(file("till.py"), format!("{HTTP_BASE}{LIMITED_TILL}")).unwrap();
+    std::fs::write(file("till.ts"), LIMITED_TILL_FLOW).unwrap();
+    let config = std::fs::read_to_string(file("anabasis.yaml")).unwrap();
+    let limit = "http_rate_limit: { max: 1, per_ms: 1000 }\n";
+    std::fs::write(file("anabasis.yaml"), config + limit).unwrap();
+    run(dir.path(), &["till.ts"]).says(0, &[]);
+}
+
 #[test]
 fn a_scenario_answers_for_the_provider() {
     let dir = till("");
