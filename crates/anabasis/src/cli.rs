@@ -395,7 +395,8 @@ pub enum Command {
         /// Distinct states one check may reach (a manifest entry may ask for less).
         #[arg(long)]
         max_states: Option<u64>,
-        /// Memory one check may take, in MB (default: no limit for a .tla, 4096 for a flow file).
+        /// Memory that the checks running at the same time may take in all, in MB (default: no limit for
+        /// a .tla, 4096 for a flow file).
         #[arg(long)]
         max_memory_mb: Option<u64>,
         /// Time budget in minutes in all; no new check starts after this deadline.

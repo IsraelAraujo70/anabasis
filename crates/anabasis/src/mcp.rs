@@ -797,7 +797,7 @@ fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
             }
             crate::tla_check::run_manifest(manifest, &options)?
         }
-        _ => bail!("give either a .tla spec or a manifest"),
+        _ => bail!("give either a spec (.tla, or a .ts flow file) or a manifest"),
     };
     if let Some(dir) = &args.out {
         output.out_dir = Some(dir.clone());
