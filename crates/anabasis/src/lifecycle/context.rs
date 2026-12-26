@@ -30,6 +30,8 @@ pub struct SlotContext {
     pub sha: String,
     pub run_id: String,
     pub random_uuid: String,
+    /// `{{random_hex_32}}`: the hooks and the services of a run get the same one.
+    random_hex: String,
     pub workdir: PathBuf,
     pub worktree: PathBuf,
     pub offset: u16,
@@ -125,6 +127,7 @@ impl SlotContext {
             sha,
             run_id,
             random_uuid,
+            random_hex: random_hex_32(),
             workdir,
             worktree,
             offset,
@@ -154,11 +157,12 @@ impl SlotContext {
         Ok(ctx)
     }
 
-    /// Returns a clone of this [`SlotContext`] with a fresh `run_id` and `random_uuid`
-    /// while preserving the slot number, SHA, workdir, worktree, and shifted ports.
+    /// Returns a clone of this [`SlotContext`] with a fresh `run_id`, `random_uuid` and
+    /// `random_hex_32`, while preserving the slot number, SHA, workdir, worktree, and shifted ports.
     pub fn fresh_run(&self) -> Self {
         let mut next = self.clone();
         next.random_uuid = containers::random_uuid_v4();
+        next.random_hex = random_hex_32();
         next.run_id = containers::generate_run_id();
         next
     }
@@ -250,7 +254,7 @@ impl SlotContext {
                 .ok_or_else(|| anyhow!("template '{{{{redis.port}}}}' requires redis.port")),
             "random_hex_32" => {
                 if random_hex.is_empty() {
-                    Ok(random_hex_32())
+                    Ok(self.random_hex.clone())
                 } else {
                     Ok(random_hex.to_string())
                 }
@@ -373,17 +377,16 @@ impl SlotContext {
     }
 
     /// Renders `config.slots.env` for this slot. A single `{{random_hex_32}}` value is
-    /// shared across all entries rendered in one call so sibling services share keys.
+    /// shared by the whole run, so that sibling services share keys.
     pub fn render_slot_env(&self, config: &ProjectConfig) -> Result<BTreeMap<String, String>> {
         let Some(slots_cfg) = &config.slots else {
             return Ok(BTreeMap::new());
         };
-        let random_hex = random_hex_32();
         let empty = BTreeMap::new();
         let mut out = BTreeMap::new();
         for (k, v) in &slots_cfg.env {
             let rendered = self
-                .render_template(v, &random_hex, &empty)
+                .render_template(v, "", &empty)
                 .with_context(|| format!("slots.env.{k}"))?;
             out.insert(k.clone(), rendered);
         }

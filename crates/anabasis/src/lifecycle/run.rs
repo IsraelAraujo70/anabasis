@@ -26,9 +26,7 @@ use super::process::{
 };
 use super::retry::{self, DEFAULT_TRANSIENT_RETRY, retry_default};
 use super::state::SlotReservation;
-use super::util::{
-    attach_run_replay, create_unique_dir, random_hex_32, resolve_under, utc_timestamp,
-};
+use super::util::{attach_run_replay, create_unique_dir, resolve_under, utc_timestamp};
 use super::warm::{WarmEnvironment, WarmParts, environment_key_for};
 use super::{DEFAULT_PORT_WAIT_TIMEOUT, HOOK_OUTPUT_CAP, RunOnceOptions, Workbench};
 
@@ -162,9 +160,8 @@ impl Workbench {
             env_guard::validate_env(EnvOrigin::Env, k, v, &self.config.env_guard)?;
         }
 
-        let random_hex = random_hex_32();
         let command_str = ctx
-            .render_template(hook.command(), &random_hex, template_extra)
+            .render_template(hook.command(), "", template_extra)
             .with_context(|| format!("lifecycle.{hook_name} command template"))?;
 
         let (cwd, timeout, hook_env) = match hook {
@@ -173,7 +170,7 @@ impl Workbench {
                 let cwd = match &d.cwd {
                     Some(raw) => {
                         let rendered = ctx
-                            .render_template(raw, &random_hex, template_extra)
+                            .render_template(raw, "", template_extra)
                             .with_context(|| format!("lifecycle.{hook_name}.cwd template"))?;
                         resolve_under(&ctx.worktree, &rendered)
                     }
@@ -182,7 +179,7 @@ impl Workbench {
                 let mut rendered_env = BTreeMap::new();
                 for (k, v) in &d.env {
                     let val = ctx
-                        .render_template(v, &random_hex, template_extra)
+                        .render_template(v, "", template_extra)
                         .with_context(|| format!("lifecycle.{hook_name}.env.{k} template"))?;
                     rendered_env.insert(k.clone(), val);
                 }
@@ -190,7 +187,7 @@ impl Workbench {
             }
         };
 
-        let slot_env = self.render_slot_env_with_key(ctx, &random_hex)?;
+        let slot_env = ctx.render_slot_env(&self.config)?;
         // `lifecycle.prepare` installs dependencies (e.g. cold cache) so it does not receive
         // `dead_proxy` by default; all other hooks (`build`, `up`, `reset`, etc.) enforce it.
         let apply_dead_proxy = hook_name != "prepare";
@@ -268,25 +265,6 @@ impl Workbench {
             );
         }
         Ok(redacted)
-    }
-
-    fn render_slot_env_with_key(
-        &self,
-        ctx: &SlotContext,
-        random_hex: &str,
-    ) -> Result<BTreeMap<String, String>> {
-        let Some(slots_cfg) = &self.config.slots else {
-            return Ok(BTreeMap::new());
-        };
-        let empty = BTreeMap::new();
-        let mut out = BTreeMap::new();
-        for (k, v) in &slots_cfg.env {
-            let rendered = ctx
-                .render_template(v, random_hex, &empty)
-                .with_context(|| format!("slots.env.{k}"))?;
-            out.insert(k.clone(), rendered);
-        }
-        Ok(out)
     }
 
     // -------------------------------------------------------------------------

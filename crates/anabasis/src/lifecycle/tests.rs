@@ -197,6 +197,10 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
         env["ENC_KEY_A"], env["ENC_KEY_B"],
         "same random_hex_32 must be shared within one render_slot_env call"
     );
+    // Without `lifecycle.up`, each service has its environment made apart.
+    assert_eq!(ctx2.render_slot_env(&cfg).unwrap(), env);
+    let next = ctx2.fresh_run().render_slot_env(&cfg).unwrap();
+    assert_ne!(next["ENC_KEY_A"], env["ENC_KEY_A"]);
 
     let admin = ctx2.database_admin_url(&cfg).unwrap().unwrap();
     assert!(admin.contains("port=57632"), "{admin}");
