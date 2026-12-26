@@ -207,10 +207,11 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
                 matches!(row.get_opt::<i64, _>(5), Some(Ok(s)) if s >= HELD.as_secs() as i64);
             let held = since.elapsed() >= HELD && is_one && !reads_definitions(&statement);
             let is_killed = command == "Killed";
-            // 5.7 may leave one in the list for good, mostly when it is killed twice. Its client is
-            // cut off, and nothing of it runs. A lock that it still had would make what comes next
-            // wait, and then fail.
-            if is_killed && statement.is_empty() && since.elapsed() >= CUT_OFF {
+            // In 5.7 a KILL does not always end a connection. When another one comes at that instant
+            // and gets the number of its socket, its thread goes on waiting there. Its client is cut
+            // off and nothing of it runs, so it only matters when it was in a transaction.
+            let is_cut_off = is_killed && statement.is_empty() && since.elapsed() >= CUT_OFF;
+            if is_cut_off && matches!(is_in_transaction(conn, id), Ok(false)) {
                 continue;
             }
             let closes = last.is_some() && !is_killed && (is_role || rested || held);
@@ -238,16 +239,34 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
         if began.elapsed() >= LEAVES {
             let row = all.iter().find(|row| row.get(0) == Some(*id));
             let user = row.and_then(|row| text(row, 1)).unwrap_or_default();
-            bail!(
-                "connection {id} of the user '{user}' has been in the database '{}' for {} s and could not be closed, so it is not put back: it runs `{}`. End it, or let the service connect with database.role",
-                place.database,
-                LEAVES.as_secs(),
-                redact::one_line(&now[id].statement)
-            );
+            let database = place.database;
+            if now[id].command != "Killed" || !now[id].statement.is_empty() {
+                bail!(
+                    "connection {id} of the user '{user}' has been in the database '{database}' for {} s and could not be closed, so it is not put back: it runs `{}`. End it, or let the service connect with database.role",
+                    LEAVES.as_secs(),
+                    redact::one_line(&now[id].statement)
+                );
+            }
+            let is_kept = is_in_transaction(conn, *id).with_context(|| {
+                format!(
+                    "connection {id} of the user '{user}' was closed, and it is not known whether its transaction ended, so the database '{database}' is not put back"
+                )
+            })?;
+            if is_kept {
+                bail!(
+                    "connection {id} of the user '{user}' was closed, and MySQL still has its transaction open, with its locks, so the database '{database}' is not put back. MySQL 5.7 has this defect, when another connection comes at the instant of the KILL, and another KILL does not help: restart MySQL"
+                );
+            }
         }
         before = now;
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Whether the server still has a transaction of a connection, with its locks.
+fn is_in_transaction(conn: &mut Conn, id: u64) -> Result<bool> {
+    let sql = "SELECT 1 FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = ?";
+    Ok(conn.exec_first::<u8, _, _>(sql, (id,))?.is_some())
 }
 
 /// Whether a statement reads what the databases have, and not their rows. The server goes through
@@ -649,7 +668,8 @@ mod tests {
     /// What a service that is kept between runs can see while the next one is prepared.
     #[test]
     fn a_kept_service_finds_no_row_until_the_next_run() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         let name = format!("t{}_kept", std::process::id());
@@ -695,7 +715,8 @@ mod tests {
     /// connection is in each one meanwhile. A view, a procedure or a function hides what it reads.
     #[test]
     fn only_who_is_in_the_database_is_closed() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         let name = format!("t{}_closed", std::process::id());
@@ -786,7 +807,8 @@ mod tests {
 
     #[test]
     fn a_database_is_not_put_back_with_someone_at_work_in_it() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         let name = format!("t{}_work", std::process::id());
@@ -839,7 +861,8 @@ mod tests {
 
     #[test]
     fn a_lock_that_someone_still_has_is_an_error() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         for (test, all_again) in [("lock_rows", false), ("lock_all", true)] {
@@ -867,7 +890,8 @@ mod tests {
     /// server shows of it meanwhile.
     #[test]
     fn a_killed_connection_with_a_lock_never_leaves_a_wrong_database() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         for (test, all_again) in [("undo_rows", false), ("undo_all", true)] {
@@ -920,10 +944,32 @@ mod tests {
         }
     }
 
+    /// Not to know whether its locks are gone is not the same as knowing that they are.
+    #[test]
+    fn who_may_not_read_the_transactions_does_not_take_one_for_ended() {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
+            return;
+        };
+        let name = format!("t{}_no", std::process::id());
+        let mut conn = admin(&url).unwrap();
+        let id = u64::from(conn.connection_id());
+        assert!(!is_in_transaction(&mut conn, id).unwrap());
+        let user = format!("CREATE USER '{name}'@'%' IDENTIFIED BY 'verify-no'");
+        conn.query_drop(user).unwrap();
+        let (_, server) = url.rsplit_once('@').unwrap();
+        let limited = format!("mysql://{name}:verify-no@{server}");
+        let mut limited = mysql_db::connect(&limited, None).unwrap();
+        let why = is_in_transaction(&mut limited, id).unwrap_err();
+        assert!(why.to_string().contains("PROCESS"), "{why}");
+        conn.query_drop(format!("DROP USER '{name}'@'%'")).unwrap();
+    }
+
     /// The role reaches nothing else, so it is closed wherever the server says that it is.
     #[test]
     fn whoever_is_of_the_role_is_closed() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         let name = format!("t{}_roles", std::process::id());
@@ -964,7 +1010,8 @@ mod tests {
 
     #[test]
     fn the_role_does_not_reach_a_database_with_almost_the_same_name() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         let pid = std::process::id();

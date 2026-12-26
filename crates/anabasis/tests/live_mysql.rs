@@ -1,10 +1,15 @@
 //! MySQL against a real server, 5.7 or 8: the clean database of each run, and what an old one has.
 //! `ANABASIS_TEST_MYSQL_ADMIN_URL=mysql://root:password@127.0.0.1:3306` turns these on.
 
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/live_env.rs"]
 mod live_env;
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use anabasis::cause::Cause;
 use anabasis::config::ProjectConfig;
@@ -65,12 +70,17 @@ ALTER TABLE sale AUTO_INCREMENT = 50;
 struct Server {
     admin: String,
     port: u16,
+    _alone: std::sync::MutexGuard<'static, ()>,
 }
 
 fn server() -> Option<Server> {
-    let admin = live_env::require_mysql_admin_url("live_mysql")?;
+    let (admin, alone) = live_env::require_mysql_admin_url("live_mysql")?;
     let port = Opts::from_url(&admin).unwrap().get_tcp_port();
-    Some(Server { admin, port })
+    Some(Server {
+        admin,
+        port,
+        _alone: alone,
+    })
 }
 
 /// A database of one test, its template and its role. All of it goes when the test ends.
@@ -99,7 +109,7 @@ impl Drop for Shop {
 impl Shop {
     fn new(server: &Server, test: &str, sql: &[&str]) -> Self {
         let name = format!("t{}_{test}", std::process::id());
-        let config = ProjectConfig::parse_str(&format!(
+        let yaml = format!(
             r#"
 services: {{ api: {{ url: "http://127.0.0.1:19090" }} }}
 lifecycle: {{ up: "true" }}
@@ -112,9 +122,10 @@ database:
   role: {{ name: {name}_qa, password: "verify-p@ss'w\\rd" }}
 "#,
             server.port, server.admin
-        ))
-        .unwrap();
+        );
+        let config = ProjectConfig::parse_str(&yaml).unwrap();
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("anabasis.yaml"), yaml).unwrap();
         let root = dir.path().to_path_buf();
         let ctx = SlotContext::new(&config, 0, SHA, root.join("work"), root.clone()).unwrap();
         let bench = Workbench::from_config(config, root, None, None, None).unwrap();
@@ -348,6 +359,97 @@ fn each_run_gets_the_database_as_the_template_has_it() {
         assert_eq!(dump(&shop, &shop.name), clean, "{change}");
     }
     assert_eq!(made(&mut shop.conn_to(&shop.name)), before);
+}
+
+/// 5.7 keeps one in some tens of the connections that are killed while four clients come and go, with
+/// its transaction. 8.0 wakes it. The error is of the environment: nothing was tested.
+#[test]
+fn a_killed_connection_that_the_server_keeps_is_an_error() {
+    let Some(server) = server() else { return };
+    let shop = old_shop(&server, "kept");
+    let mut admin = shop.conn();
+    let version: Option<String> = admin.query_first("SELECT VERSION()").unwrap();
+    if !version.unwrap().starts_with("5.7") {
+        return;
+    }
+    let spec = json!({ "id": "kept", "title": "kept", "source": "test",
+        "steps": [{ "type": "sql", "name": "read", "query": "SELECT COUNT(*) AS n FROM customer",
+                    "expect": { "rows": 1 } }] });
+    let file = shop.dir.path().join("kept.yaml");
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let run = || {
+        let config = shop.dir.path().join("anabasis.yaml");
+        let (code, _, result, log) = cli::run_cli(&config, &["run", file.to_str().unwrap()]);
+        (code, result, log)
+    };
+    let (code, result, log) = run();
+    assert_eq!(code, 0, "{result} {log}");
+    // Only rows are put back, and then the tables too.
+    for change in ["SELECT 1", "ALTER TABLE customer ADD extra INT"] {
+        all(&mut shop.conn_to(&shop.name), change);
+        let (id, _holder) = kept_connection(&shop, &mut admin);
+        let (code, result, log) = run();
+        assert_eq!(code, 2, "{result} {log}");
+        assert_eq!(result["outcome"], "inconclusive", "{result}");
+        assert_eq!(result["cause"], "environment", "{result}");
+        let why = result["summary"].as_str().unwrap();
+        let who = format!("connection {id} of the user 'root' was closed, and MySQL still has");
+        assert!(why.contains(&who), "{why}");
+        assert!(why.contains("restart MySQL"), "{why}");
+        // Its wait_timeout.
+        let since = Instant::now();
+        while is_listed(&mut admin, id) {
+            assert!(since.elapsed() < Duration::from_secs(60), "it never ended");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (code, result, log) = run();
+        assert_eq!(code, 0, "{result} {log}");
+    }
+}
+
+fn is_listed(admin: &mut Conn, id: u32) -> bool {
+    let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ?";
+    admin.exec_first::<u8, _, _>(sql, (id,)).unwrap().is_some()
+}
+
+/// Kills services in a transaction, while others connect, until the server keeps one.
+fn kept_connection(shop: &Shop, admin: &mut Conn) -> (u32, Conn) {
+    let began = Instant::now();
+    let done = AtomicBool::new(false);
+    let is_done = || done.load(Relaxed) || began.elapsed() > Duration::from_secs(60);
+    let kept = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut open = VecDeque::new();
+                while !is_done() {
+                    open.push_back(shop.conn());
+                    if open.len() > 8 {
+                        open.pop_front();
+                    }
+                }
+            });
+        }
+        while !is_done() {
+            let mut holder = shop.conn_to(&shop.name);
+            let id = holder.connection_id();
+            all(
+                &mut holder,
+                "SET SESSION wait_timeout = 20; START TRANSACTION; UPDATE customer SET note = 'held'",
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            admin.query_drop(format!("KILL {id}")).unwrap();
+            let killed = Instant::now();
+            while is_listed(admin, id) {
+                if killed.elapsed() > Duration::from_millis(300) {
+                    done.store(true, Relaxed);
+                    return Some((id, holder));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        None
+    });
+    kept.expect("the server ended every one")
 }
 
 /// As two projects do on one server. Each one reads the triggers of the server, and closes who is in

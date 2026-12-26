@@ -308,7 +308,12 @@ project, and 5.7 says that whoever reads its triggers is in each database in tur
 is only passing by is left alone, and so is one whose statement reads definitions (`SHOW`,
 `information_schema`), however long it takes. When one is still there after 8 s, the database is not put
 back, and the error names the connection, its user and what it runs. Let the services connect with
-`role`, and that does not happen.
+`role`, and all of theirs are closed.
+
+MySQL 5.7 has a defect that anabasis cannot go around: when a connection is killed at the instant that
+another one comes, the server may keep its transaction open, with its locks. Another KILL does not end
+it, so the database is not put back, the run is inconclusive, and the error says to restart MySQL. 8.0 did not
+do it once in 6,000. So do not share a 5.7 server between projects that run at the same time.
 
 - Every row is copied, so keep the template small: the rows that the specs need.
 - Give the data a memory disk. The time goes in writing tables: `docker run --tmpfs /var/lib/mysql
