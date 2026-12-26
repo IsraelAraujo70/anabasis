@@ -37,7 +37,7 @@ inputs:
   upload-replays:
     description: >-
       Upload generated `replay.html` / `replays/`, `pr-proof.{json,md}`,
-      `explore.{json,md}` / `repro-*`, `mutant.json`, `mutant_suite.{json,md}`, and `check.{json,md}` outputs as a
+      `explore.{json,md}` / `repro-*`, `mutant.json`, `mutant_suite.{json,md}`, `check.{json,md}`, and `flow-run.json` (with the evidence, replay and service logs of each scenario) outputs as a
       GitHub Actions artifact (`true` or `false`).
     default: 'true'
   artifact-name:
@@ -53,7 +53,7 @@ outputs:
       Human-readable outcome (`pass` / `valid` / `verified` / `healthy`, `fail`, `inconclusive`, `not_observed` (an `explore --require` action was never seen done), or `invalid`).
     value: ${{ steps.run.outputs.outcome || steps.plan.outputs.outcome }}
   report:
-    description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant.json`, `mutant_suite.json`, `check.json`, or stdout JSON).
+    description: Path to the JSON report written by the command (`suite.json`, `pr-proof.json`, `explore.json`, `mutant.json`, `mutant_suite.json`, `check.json`, `flow-run.json`, or stdout JSON).
     value: ${{ steps.run.outputs.report }}
   out-dir:
     description: Path to the output directory containing evidence, reports, and replays.
@@ -189,6 +189,8 @@ runs:
         report="$stdout_file"
         if [ "$COMMAND" = run ] && [ -f "$OUT_DIR/suite.json" ]; then
           report="$OUT_DIR/suite.json"
+        elif [ "$COMMAND" = run ] && [ -f "$OUT_DIR/flow-run.json" ]; then
+          report="$OUT_DIR/flow-run.json"
         elif [ "$COMMAND" = pr-proof ] && [ -f "$OUT_DIR/pr-proof.json" ]; then
           report="$OUT_DIR/pr-proof.json"
         elif [ "$COMMAND" = explore ] && [ -f "$OUT_DIR/explore.json" ]; then
@@ -232,6 +234,14 @@ runs:
           has_replays=true
         elif [ -d "$OUT_DIR/replays" ] && [ -n "$(ls -A "$OUT_DIR/replays" 2>/dev/null)" ]; then
           has_replays=true
+        elif [ -f "$OUT_DIR/flow-run.json" ]; then
+          has_replays=true
+          # Only here: the logs that any other command leaves in its folders are not redacted.
+          {
+            echo "flow-files<<EOF"
+            printf '%s\n' "$OUT_DIR/flow-run.json" "$OUT_DIR/**/"{steps.jsonl,replay.html,replay.md,'service-*.log'}
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
         fi
 
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
@@ -289,6 +299,7 @@ runs:
           ${{ steps.run.outputs.out-dir }}/mutant_suite.md
           ${{ steps.run.outputs.out-dir }}/check.json
           ${{ steps.run.outputs.out-dir }}/check.md
+          ${{ steps.run.outputs.flow-files }}
         if-no-files-found: ignore
 
     - id: finalize
