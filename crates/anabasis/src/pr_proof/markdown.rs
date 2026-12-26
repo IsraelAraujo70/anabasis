@@ -156,8 +156,12 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
         } else {
             format!("; by cause: {}", suite.causes.describe())
         };
+        let only = match suite.out_of {
+            Some(all) => format!("; only {} of the {all} tests of the file", suite.total),
+            None => String::new(),
+        };
         md.push_str(&format!(
-            "| Suite | `{}` | {}/{} passed ({} failed, {} flaky, {} inconclusive, {} not run){by_cause} |\n",
+            "| Suite | `{}` | {}/{} passed ({} failed, {} flaky, {} inconclusive, {} not run){by_cause}{only} |\n",
             suite.status.as_str(),
             suite.passed,
             suite.total,

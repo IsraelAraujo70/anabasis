@@ -30,6 +30,7 @@ pub use self::discovery::{
     LoadedSpec, SuiteListEntry, SuiteListOutput, discover_and_validate_specs, filter_specs_by_tags,
     list_suite_specs, validate_suite_params,
 };
+pub(crate) use self::discovery::{choose_by_name, is_file_of_tests, load_one};
 pub use self::formal_coverage::{FormalModelCoverage, RankedGap};
 pub use self::replays::{FailedStep, collect_failed_replays, extract_failed_step};
 pub(crate) use self::report::format_duration_ms;
@@ -56,6 +57,8 @@ pub struct SuiteOptions<'a> {
     pub skip_formal: bool,
     /// Optional tag filter: specs must contain at least one of these tags.
     pub tags: &'a [String],
+    /// File of tests only: the ids to run, or patterns with `*`.
+    pub names: &'a [String],
 }
 
 // -----------------------------------------------------------------------------
@@ -74,6 +77,7 @@ pub struct SuiteOptions<'a> {
 pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> Result<SuiteOutput> {
     validate_suite_params(workbench, &opts)?;
     let (all_specs, skipped_subdirs) = discover_and_validate_specs(dir, &workbench.config)?;
+    let (all_specs, out_of) = choose_by_name(dir, all_specs, opts.names)?;
     let specs = filter_specs_by_tags(all_specs, opts.tags)?;
 
     let resolved_sha: Option<String> = match opts.sha {
@@ -258,7 +262,7 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
         compute_suite_formal_coverage(workbench, dir, sha_ref, &specs, &items)
     };
 
-    let output = build_suite_output(
+    let mut output = build_suite_output(
         resolved_sha,
         dir.to_path_buf(),
         out_dir.clone(),
@@ -271,6 +275,7 @@ pub fn run_suite(workbench: &Workbench, dir: &Path, opts: SuiteOptions<'_>) -> R
         formal_coverage_warnings,
     )
     .redacted();
+    output.out_of = out_of;
 
     write_suite_outputs(&out_dir, &output)?;
     Ok(output)

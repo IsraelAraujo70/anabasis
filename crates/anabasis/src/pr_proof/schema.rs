@@ -202,6 +202,9 @@ pub struct SuiteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
     pub total: usize,
+    /// How many tests the file has, when `--name` left some out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of: Option<usize>,
     pub passed: usize,
     pub failed: usize,
     pub flaky: usize,

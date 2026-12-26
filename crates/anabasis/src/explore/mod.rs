@@ -268,6 +268,7 @@ fn open_model(
     workbench: &Workbench,
     opts: &ExploreOptions<'_>,
 ) -> Result<(ActionMap, ModelDriver, Vec<String>)> {
+    crate::flow::not_here(opts.spec)?;
     validate_explore_options(workbench, opts)?;
 
     let action_map = ActionMap::load(opts.map)?;

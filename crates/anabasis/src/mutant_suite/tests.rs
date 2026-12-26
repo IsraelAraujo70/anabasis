@@ -543,6 +543,7 @@ fn json_and_markdown_redact_jwts_and_format_table() {
     let output = MutantSuiteOutput {
         spec_id: "wallet-spec".into(),
         spec_ids: vec!["wallet-spec".into()],
+        out_of: None,
         title: "Wallet".into(),
         spec_path: PathBuf::from("wallet.yaml"),
         mutants_dir: PathBuf::from("mutants"),

@@ -121,6 +121,7 @@ fn make_suite_output(
         budget_min: None,
         duration_ms: 420,
         total: items.len(),
+        out_of: None,
         passed: count(SuiteStatus::Pass),
         failed: count(SuiteStatus::Fail),
         flaky: count(SuiteStatus::Flaky),
@@ -149,6 +150,7 @@ fn make_mutant_suite_output(
     MutantSuiteOutput {
         spec_id: spec_id.to_string(),
         spec_ids: vec![spec_id.to_string()],
+        out_of: None,
         title: format!("Mutation suite for {spec_id}"),
         spec_path: dir.join(format!("{spec_id}.yaml")),
         mutants_dir: dir.join("mutants"),
