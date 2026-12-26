@@ -398,6 +398,11 @@ impl<'a> Asker<'a> {
         self.counts.set(counts);
     }
 
+    /// The searches since the last time.
+    fn take_counts(&self) -> report::Searches {
+        self.counts.take()
+    }
+
     /// Asks for `cfg` when `spent` of the time of the check is gone. The question that is kept
     /// has all the time, as what is left is never the same.
     fn ask(&self, modules: Vec<(String, String)>, cfg: &str, spent: Duration) -> RunResult {
@@ -449,6 +454,8 @@ fn run_multi_mutant(
     // What each rule finds in it is not in its result, so it is always made.
     let shared = run_closed(file.modules(c0), &combined_cfg, limits, Some(watch.clone()));
     asker.count(false);
+    // Those that each rule is told of: the one of them all, and its own.
+    let mut searches = vec![asker.take_counts(); indices.len()];
     let search_elapsed = started.elapsed();
     let shared_failed = matches!(shared.actual, Actual::Error(_) | Actual::Invalid(_));
 
@@ -475,6 +482,7 @@ fn run_multi_mutant(
                 unreachable!();
             };
             results.push(asker.ask(file.modules(ck), file.cfg(ck), Duration::ZERO));
+            searches[slot].add(asker.take_counts());
         } else {
             results.push(shared.clone());
         }
@@ -496,6 +504,10 @@ fn run_multi_mutant(
         let violated_rules: Vec<&str> = violated.iter().map(|&k| rule_names[k]).collect();
         if let Some(combined_control) = file.control_with_rules(c0, &violated_rules) {
             let ctrl = run_control(&combined_control);
+            let of_all = asker.take_counts();
+            for &k in &violated {
+                searches[k].add(of_all);
+            }
             if ctrl.actual == Actual::Pass {
                 for &k in &violated {
                     extras[k].control = Some(ctrl.clone());
@@ -520,6 +532,7 @@ fn run_multi_mutant(
                         }
                     }
                     extras[k].control = ctrl;
+                    searches[k].add(asker.take_counts());
                 }
             }
         }
@@ -546,9 +559,10 @@ fn run_multi_mutant(
         .iter()
         .zip(results)
         .zip(extras)
-        .map(|((&idx, result), extra)| {
+        .zip(searches)
+        .map(|(((&idx, result), extra), searches)| {
             let item = report::item_of(&checks[idx], result, extra, workers, elapsed, full_trace);
-            item.with_searches(asker.counts.get())
+            item.with_searches(searches)
         })
         .collect()
 }
@@ -624,5 +638,5 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         _ => None,
     };
     report::item_of(check, result, extra, workers, elapsed, full_trace)
-        .with_searches(asker.counts.get())
+        .with_searches(asker.take_counts())
 }

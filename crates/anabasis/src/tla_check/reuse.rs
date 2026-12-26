@@ -290,11 +290,15 @@ fn sha256(bytes: &[u8]) -> String {
 /// What the file of the program was when it started: an update may put another one in its place.
 static STARTED_AS: OnceLock<Option<Stamp>> = OnceLock::new();
 
-type Stamp = (u64, SystemTime);
+type Stamp = (u64, SystemTime, u64);
 
 fn stamp(file: &File) -> Option<Stamp> {
     let about = file.metadata().ok()?;
-    Some((about.len(), about.modified().ok()?))
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&about);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((about.len(), about.modified().ok()?, inode))
 }
 
 fn program_file() -> Option<File> {

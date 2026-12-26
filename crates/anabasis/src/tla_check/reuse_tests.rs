@@ -276,10 +276,7 @@ fn what_was_not_used_for_longest_goes_first() {
         .len();
     reuse.shrink(size * 4, size * 2);
     assert!(!old.exists() && new.exists() && mine.exists());
-    assert!(
-        (0..4).all(|n| is_kept(&reuse, &asked(n)) || n == 9),
-        "it all fits"
-    );
+    assert!((0..4).all(|n| is_kept(&reuse, &asked(n))), "it all fits");
     age(&reuse.path(&key(&q.0, &q.1, q.2)), 1);
     for n in 1..4 {
         let q = asked(n);
@@ -396,6 +393,38 @@ fn the_second_time_the_answers_are_the_same_and_nobody_searches() {
             assert_eq!(together == 1, siblings.count() > 1, "{name} {}", c.name);
         }
     }
+}
+
+/// Two rules of one mutant are searched together, and only the one that breaks asks for more.
+#[test]
+fn a_rule_is_not_told_of_what_another_one_reused() {
+    let text = "import { flow, mutant, never, one, POST } from 'anabasis'
+const extra = mutant('starts with more', 'too many', 'below zero')
+const w = one('W', { n: extra ? 1 : 0 })
+flow('add', { times: 2 }, async () => {
+  await POST('/add')
+  w.n += extra ? 3 : 1
+})
+never('too many', () => w.n > 3)
+never('below zero', () => w.n < 0)
+";
+    let desk = Desk::new();
+    let counts = |output: CheckOutput| {
+        let all = output.checks.iter();
+        all.map(|c| (c.searches.made, c.searches.reused))
+            .collect::<Vec<_>>()
+    };
+    let first = counts(desk.check(text, true, 1));
+    assert_eq!(
+        first[1..],
+        [(2, 0), (1, 0)],
+        "with its data and without its defect"
+    );
+    let second = desk.check(text, true, 1);
+    assert_eq!(second.reused.as_ref().unwrap().checks, 2);
+    let second = counts(second);
+    assert_eq!(second[1..], [(1, 1), (1, 0)]);
+    assert_eq!(second[0].0, 0);
 }
 
 /// Numbers of the seed below, the same in every run.

@@ -91,6 +91,11 @@ pub struct Searches {
 }
 
 impl Searches {
+    pub(super) fn add(&mut self, more: Searches) {
+        self.made += more.made;
+        self.reused += more.reused;
+    }
+
     fn all_made(&self) -> bool {
         self.reused == 0
     }
