@@ -1,0 +1,39 @@
+id: old-tools
+title: The rows that were there before are shown as they always were
+source: examples/mysql-rental
+requires:
+  fixtures:
+    - name: a tool with a name in latin1
+      sql: |
+        INSERT INTO tool (id, name, daily_rate) VALUES (9, 'Maçarico', 1234567.89);
+        UPDATE tool SET active = 0 WHERE id = 2;
+steps:
+  - type: http
+    name: a tool that was never retired
+    service: shop
+    method: GET
+    path: /tools/9
+    expect:
+      status: 200
+      body:
+        - { path: name, equals: "Maçarico" }
+        - { path: daily_rate, equals: "1234567.89" }
+        - { path: active, equals: true }
+        - { path: retired_on, equals: null }
+  - type: http
+    name: a retired one
+    service: shop
+    method: GET
+    path: /tools/3
+    expect: { status: 200, body: [{ path: active, equals: false }, { path: retired_on, equals: "2019-03-31" }] }
+  - type: http
+    name: which is not for rent
+    service: shop
+    method: POST
+    path: /rentals
+    body: { tool_id: 2, customer: "Ana", days: 1 }
+    expect: { status: 409 }
+  # No `expect`: the rows stay in the evidence, to hold one service to the other.
+  - type: sql
+    name: what was written down
+    query: "SELECT page, tool_id FROM visit ORDER BY page, tool_id"

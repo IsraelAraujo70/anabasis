@@ -29,6 +29,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 
 use crate::cause::Cause;
+use crate::config::DatabaseKind;
 use crate::containers::{self, RunningContainers};
 use crate::formal::FormalStatus;
 use crate::interleave;
@@ -764,6 +765,11 @@ pub(super) fn validate_explore_options(
     }
     if opts.interleave > 0 && workbench.config.database.is_none() {
         bail!("--interleave needs 'database' in anabasis.yaml");
+    }
+    if opts.interleave > 0 && workbench.config.database_kind() == DatabaseKind::Mysql {
+        bail!(
+            "--interleave orders commands only in Postgres, and the database is MySQL: without it, bursts go in whatever order they arrive"
+        );
     }
     if let Some(sha_ref) = opts.sha
         && workbench.repo.is_none()

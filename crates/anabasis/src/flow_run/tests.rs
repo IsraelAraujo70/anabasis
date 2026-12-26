@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use crate::config::DatabaseKind;
 use crate::flow::look::{Ask, Asks, Came, Look, Verdict};
 
 const FLOW: &str = "import { flow, GET, many, never, one, POST, quiet, readFrom, refused, scenario, service, table, together } from 'anabasis'
@@ -61,7 +62,7 @@ fn look(body: serde_json::Value, rows: serde_json::Value) -> Result<Vec<Verdict>
         scenario: 0,
         asks: Asks::Start,
     };
-    let came = look.asks().into_iter().map(|ask| {
+    let came = look.asks(DatabaseKind::Postgres).into_iter().map(|ask| {
         let body = match &ask {
             Ask::Route { .. } => &body,
             _ => &rows,
@@ -111,7 +112,7 @@ fn the_tables_are_read_in_one_statement() {
         scenario: 0,
         asks: Asks::Start,
     };
-    let asks = look.asks();
+    let asks = look.asks(DatabaseKind::Postgres);
     let queries: Vec<_> = (asks.iter())
         .filter_map(|a| match a {
             Ask::Tables { query, ids } => {
@@ -151,7 +152,7 @@ service('api')
         scenario: 0,
         asks: Asks::Start,
     };
-    let came = look.asks().into_iter().map(|ask| {
+    let came = look.asks(DatabaseKind::Postgres).into_iter().map(|ask| {
         let Ask::Route { path, .. } = &ask else {
             panic!("only routes")
         };
@@ -246,7 +247,7 @@ readFrom(txs, GET('/tx/{{id}}'))
         asks: Asks::Rules,
     };
     let picture = |body: &serde_json::Value| {
-        let came = look.asks().into_iter().map(|ask| {
+        let came = look.asks(DatabaseKind::Postgres).into_iter().map(|ask| {
             let Ask::Route { path, .. } = &ask else {
                 panic!("only routes")
             };
@@ -380,4 +381,46 @@ fn a_rule_is_tried_when_one_side_alone_keeps_it_from_happening() {
     let unread = "txs.some((t) => t.status === 'REFUNDED' && x.unread > 0)";
     assert_eq!(tried(unread, paid), [false]);
     assert_eq!(tried(unread, refunded), [false]);
+}
+
+#[test]
+fn in_mysql_each_row_has_its_statement_and_true_is_one() {
+    let (_dir, file) = file();
+    let look = Look {
+        file,
+        scenario: 0,
+        asks: Asks::Start,
+    };
+    let asks = look.asks(DatabaseKind::Mysql);
+    let selects = asks.iter().find_map(|a| match a {
+        Ask::Selects(all) => Some(all),
+        _ => None,
+    });
+    let selects = selects.unwrap();
+    assert_eq!(selects.len(), 2);
+    assert_eq!(
+        (
+            selects[1].name.as_str(),
+            selects[1].query.as_str(),
+            &selects[1].ids[..]
+        ),
+        (
+            "r1_1",
+            "SELECT upper(state) AS f0, paid_at IS NOT NULL AS f1 FROM `tx` WHERE id = ?",
+            &["b".to_string()][..],
+        )
+    );
+    let picture = |paid: i64| {
+        let came = asks.iter().map(|ask| {
+            let body = match ask {
+                Ask::Route { .. } => serde_json::json!({ "data": { "available": 3 } }),
+                _ => serde_json::json!([{ "r1_0": { "f0": "PAID", "f1": paid }, "r1_1": null }]),
+            };
+            (ask.clone(), Came::Body(body))
+        });
+        look.picture(&came.collect()).map_err(|why| why.0)
+    };
+    assert!(picture(1).unwrap() != picture(0).unwrap());
+    let why = picture(2).err().unwrap();
+    assert!(why.contains("true or false"), "{why}");
 }

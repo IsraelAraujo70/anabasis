@@ -17,6 +17,7 @@ use super::program::{
     Code, EntityId, Lit, LocalId, Origin, Over, Places, Program, Reading, SceneKind, Sent, Type,
     Value, Who, Words,
 };
+use crate::config::DatabaseKind;
 use crate::redact::{REDACTED, is_secret_field};
 
 /// A look at the service in a run of a scenario.
@@ -71,8 +72,19 @@ pub enum Ask {
     /// One statement, so that all of it is of the same moment, and the ids that it takes as
     /// `$1`, `$2`...
     Tables { query: String, ids: Vec<String> },
+    /// The same in MySQL, which has no row as a value: a statement for each row, in one snapshot.
+    Selects(Vec<Select>),
     /// What a stand-in counted.
     StandIn(String),
+}
+
+/// A statement that finds at most one row, the name of that row in the answer, and the ids it
+/// takes as `?`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Select {
+    pub name: String,
+    pub query: String,
+    pub ids: Vec<String>,
 }
 
 /// What came back.
@@ -221,19 +233,31 @@ pub fn terms(text: &str) -> Vec<(i64, String)> {
 }
 
 /// `{id}` in SQL is a parameter, so what is in an id never changes the statement.
-pub(super) fn bound(sql: &str, id: Option<&str>, ids: &mut Vec<String>) -> String {
+pub(super) fn bound(
+    kind: DatabaseKind,
+    sql: &str,
+    id: Option<&str>,
+    ids: &mut Vec<String>,
+) -> String {
     let Some(id) = id else { return sql.to_string() };
     let mut parts = sql.split("{id}");
     let mut out = parts.next().unwrap_or_default().to_string();
     for part in parts {
         // One for each place: Postgres gives each parameter one type.
         ids.push(id.to_string());
-        out.push_str(&format!("${}{part}", ids.len()));
+        match kind {
+            DatabaseKind::Postgres => out.push_str(&format!("${}{part}", ids.len())),
+            DatabaseKind::Mysql => out.push_str(&format!("?{part}")),
+        }
     }
     out
 }
 
-fn quoted(name: &str) -> String {
+fn quoted(kind: DatabaseKind, name: &str) -> String {
+    let quote = match kind {
+        DatabaseKind::Postgres => '"',
+        DatabaseKind::Mysql => '`',
+    };
     let plain = |part: &str| {
         !part.is_empty()
             && !part.starts_with(|c: char| c.is_ascii_digit())
@@ -241,7 +265,7 @@ fn quoted(name: &str) -> String {
     };
     match name.split('.').all(plain) {
         true => (name.split('.'))
-            .map(|part| format!("\"{part}\""))
+            .map(|part| format!("{quote}{part}{quote}"))
             .collect::<Vec<_>>()
             .join("."),
         false => name.to_string(),
@@ -336,9 +360,10 @@ impl Look {
     }
 
     /// Everything to ask for one picture of the service.
-    pub fn asks(&self) -> Vec<Ask> {
+    pub fn asks(&self, kind: DatabaseKind) -> Vec<Ask> {
         let mut routes = BTreeSet::new();
         let (mut tables, mut ids) = (Vec::new(), Vec::new());
+        let mut selects = Vec::new();
         for (i, r) in self.program().readings.iter().enumerate() {
             let Some(e) = r.of else { continue };
             match &r.from {
@@ -351,18 +376,28 @@ impl Look {
                         let columns = match &r.fields {
                             Places::Named(all) => (all.iter())
                                 .map(|(f, place)| {
-                                    format!("{} AS f{f}", bound(&quoted(place), id, &mut ids))
+                                    let place = quoted(kind, place);
+                                    format!("{} AS f{f}", bound(kind, &place, id, &mut ids))
                                 })
                                 .collect::<Vec<_>>()
                                 .join(", "),
                             _ => "*".into(),
                         };
-                        tables.push(format!(
-                            "(SELECT to_jsonb(r) FROM (SELECT {columns} FROM {} WHERE {}) r) AS {}",
-                            quoted(name),
-                            bound(condition, id, &mut ids),
-                            Self::column(i, row)
-                        ));
+                        let select = format!(
+                            "SELECT {columns} FROM {} WHERE {}",
+                            quoted(kind, name),
+                            bound(kind, condition, id, &mut ids),
+                        );
+                        let name = Self::column(i, row);
+                        match kind {
+                            DatabaseKind::Postgres => tables
+                                .push(format!("(SELECT to_jsonb(r) FROM ({select}) r) AS {name}")),
+                            DatabaseKind::Mysql => selects.push(Select {
+                                name,
+                                query: select,
+                                ids: std::mem::take(&mut ids),
+                            }),
+                        }
                     }
                 }
                 Origin::Fake(name) => {
@@ -374,7 +409,8 @@ impl Look {
             query: format!("SELECT\n  {}", tables.join(",\n  ")),
             ids,
         });
-        routes.into_iter().chain(tables).collect()
+        let selects = (!selects.is_empty()).then_some(Ask::Selects(selects));
+        routes.into_iter().chain(tables).chain(selects).collect()
     }
 
     /// The fields in what came back.
@@ -385,9 +421,13 @@ impl Look {
         };
         let nothing = Json::Null;
         let tables = came.iter().find_map(|(ask, came)| match (ask, came) {
-            (Ask::Tables { .. }, Came::Body(all)) => Some(all.get(0).unwrap_or(&nothing)),
+            (Ask::Tables { .. } | Ask::Selects(_), Came::Body(all)) => {
+                Some(all.get(0).unwrap_or(&nothing))
+            }
             _ => None,
         });
+        // MySQL has no type for true and false: they are 1 and 0.
+        let bits = came.keys().any(|ask| matches!(ask, Ask::Selects(_)));
         for (e, entity) in self.program().entities.iter().enumerate() {
             for (row, id) in self.rows(e) {
                 let mut missing: Vec<(Cell, String)> = Vec::new();
@@ -400,6 +440,7 @@ impl Look {
                         continue;
                     };
                     let sum;
+                    let truth;
                     let (value, from) = match &reading.from {
                         Origin::Fake(name) => {
                             let from = format!("stand-in {name} → {place}");
@@ -449,6 +490,14 @@ impl Look {
                             if value.is_none() && row_is_there {
                                 found.insert(i);
                             }
+                            let is_bit = bits && field.ty == Type::Bool;
+                            let value = match value.and_then(Json::as_u64).filter(|_| is_bit) {
+                                Some(bit @ (0 | 1)) => {
+                                    truth = Json::Bool(bit == 1);
+                                    Some(&truth)
+                                }
+                                _ => value,
+                            };
                             (value, format!("table {name} → {place}"))
                         }
                     };

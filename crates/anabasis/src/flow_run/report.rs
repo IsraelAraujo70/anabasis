@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::cause::Cause;
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_OK};
+use crate::config::DatabaseKind;
 use crate::flow::FlowFile;
 use crate::flow::look::{NotRead, Read, Said, Seen, Verdict};
 use crate::interleave::InterleaveSummary;
@@ -365,7 +366,7 @@ impl ScenarioRun {
             file: file.label().to_string(),
             line,
         };
-        let steps = file.scenes(i);
+        let steps = file.scenes(i, DatabaseKind::default());
         ScenarioRun {
             name: format!("{stem}.{}", file.scenario_name(i)),
             place: place((text, line)),

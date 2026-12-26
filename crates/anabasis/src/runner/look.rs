@@ -11,7 +11,7 @@ use crate::cause::Cause;
 use crate::flow::look::{Ask, Asks, Came, Look, Seen, Verdict};
 use crate::spec::{HttpMethod, HttpRequest, LookStep};
 
-use super::data::query_sql_json_with;
+use super::data::{query_sql_each, query_sql_json_with};
 use super::http::{prepare_failure_outcome, prepare_http_request, send_http};
 use super::pace::paced;
 use super::{ExecCtx, StepOutcome};
@@ -24,7 +24,7 @@ pub(super) fn step_look(
     step: &LookStep,
 ) -> (StepOutcome, Value, Value, Value) {
     let look = &step.look;
-    let asks = look.asks();
+    let asks = look.asks(ctx.config.database_kind());
     let started = Instant::now();
     let mut looks = 0u32;
     let mut still_held = Vec::new();
@@ -99,6 +99,13 @@ pub(super) fn shown_ask(ask: &Ask) -> String {
         Ask::StandIn(name) => format!("the counts of the stand-in '{name}'"),
         Ask::Tables { query, ids } if ids.is_empty() => query.clone(),
         Ask::Tables { query, ids } => format!("{query}\n-- with {ids:?}"),
+        Ask::Selects(all) => (all.iter())
+            .map(|s| match s.ids.is_empty() {
+                true => s.query.clone(),
+                false => format!("{} -- with {:?}", s.query, s.ids),
+            })
+            .collect::<Vec<_>>()
+            .join(";\n"),
     }
 }
 
@@ -140,6 +147,16 @@ pub(super) fn fetch_all(
         .collect()
 }
 
+fn of_tables(came: anyhow::Result<Value>) -> std::result::Result<Came, StepOutcome> {
+    came.map(Came::Body).map_err(|e| {
+        let detail = format!("reading the tables: {e:#}");
+        match Cause::of_error(&e) {
+            Cause::Spec => StepOutcome::SpecError(detail),
+            _ => StepOutcome::Error(detail),
+        }
+    })
+}
+
 fn fetch(ctx: &mut ExecCtx<'_>, look: &Look, ask: &Ask) -> std::result::Result<Came, StepOutcome> {
     match ask {
         Ask::StandIn(name) => match ctx.target.stand_ins.get(name) {
@@ -148,17 +165,12 @@ fn fetch(ctx: &mut ExecCtx<'_>, look: &Look, ask: &Ask) -> std::result::Result<C
                 "'{name}' is a program of your own, and `run` cannot ask what it counted"
             ))),
         },
-        Ask::Tables { query, ids } => {
-            query_sql_json_with(ctx.target.database_url.as_deref(), query, ids)
-                .map(Came::Body)
-                .map_err(|e| {
-                    let detail = format!("reading the tables: {e:#}");
-                    match Cause::of_error(&e) {
-                        Cause::Spec => StepOutcome::SpecError(detail),
-                        _ => StepOutcome::Error(detail),
-                    }
-                })
-        }
+        Ask::Tables { query, ids } => of_tables(query_sql_json_with(
+            ctx.target.database_url.as_deref(),
+            query,
+            ids,
+        )),
+        Ask::Selects(all) => of_tables(query_sql_each(ctx.target.database_url.as_deref(), all)),
         Ask::Route {
             path,
             persona,

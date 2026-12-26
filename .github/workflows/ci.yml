@@ -145,3 +145,48 @@ jobs:
           test -f "$RUNNER_TEMP/python-wallet-explore/explore.md"
           test -f "$RUNNER_TEMP/python-wallet-explore/repro-1.yaml"
           test -f "$RUNNER_TEMP/python-wallet-explore/repro-1-replay.html"
+
+  mysql:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["5.7", "8.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start MySQL ${{ matrix.version }}
+        run: |
+          docker run -d --name mysql -e MYSQL_ROOT_PASSWORD=verify-root -p 127.0.0.1:55480:3306 \
+            --tmpfs /var/lib/mysql "mysql:${{ matrix.version }}" --skip-log-bin --innodb-flush-log-at-trx-commit=0
+          # Over TCP: while it is being set up it only listens on its socket.
+          for _ in $(seq 60); do
+            docker exec mysql mysql -h127.0.0.1 -uroot -pverify-root -e 'SELECT 1' > /dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          docker logs mysql
+          exit 1
+      - name: Run the MySQL integration tests
+        env:
+          ANABASIS_TEST_MYSQL_ADMIN_URL: mysql://root:verify-root@127.0.0.1:55480
+        run: |
+          cargo test --locked -p anabasis --lib mysql
+          cargo test --locked -p anabasis --test live_mysql
+      - name: The example passes on both services, and a planted defect does not
+        run: |
+          cargo build --locked -p anabasis
+          export PATH="$PWD/target/debug:$PATH"
+          cd examples/mysql-rental
+          npm install --no-audit --no-fund
+          anabasis --config legacy.yaml run specs --out report/legacy > /dev/null
+          anabasis --config rewrite.yaml run specs --out report/rewrite > /dev/null
+          anabasis check flows/rental.ts > /dev/null
+          anabasis --config rewrite.yaml run flows/rental.ts --tries 5 > /dev/null
+          set +e
+          DEFECT=cents anabasis --config rewrite.yaml run specs --out report/cents > /dev/null 2> cents.txt
+          code=$?
+          set -e
+          cat cents.txt
+          [ "$code" = "1" ] || { echo "expected exit 1 for the lost cent, got $code" >&2; exit 1; }
+          grep -q '3.42' cents.txt

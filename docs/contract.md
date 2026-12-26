@@ -30,7 +30,7 @@ Two configuration levels are supported by the same binary:
 
 - **Level 1 (Plug-and-Play):** Target already-running local services (`url`) or
   auto-started processes (`start` + `port` + `healthcheck`), optional Postgres
-  and Redis, optional `reset` command, configurable `personas`, and `env_guard`.
+  or MySQL and Redis, optional `reset` command, configurable `personas`, and `env_guard`.
   Supports `check`, `explore`, `run`, `replay`, and `down`.
 - **Level 2 (Full Isolation):** Adds a git `repo` clone, worktree management,
   concurrent `slots` with `flock` locking and deterministic port offsets,
@@ -65,11 +65,12 @@ sequential implementation slices:
 | `redact.rs` | Single-exit redaction (`<redacted>`), JWT scrubbing, runtime secret masking, truncation | Slice 1 |
 | `json_match.rs` | Dotted JSON path lookup, condition matcher, `{{var}}` interpolation, `save` extraction | Slice 1 |
 | `env_guard.rs` | Env/flag/header/forged-IP/Redis-value validation, dead-proxy checks | Slice 1 |
+| `mysql_db.rs` | MySQL (Section 3.3.1): its address, the session anabasis opens, and how a row becomes JSON | v4 |
 | `redis.rs` | Minimal RESP client (string/hash/list/set/zset, `KEYS`, `SET`, `HSET`, `DEL`, `FLUSHALL`, BullMQ queues) | Slice 2 |
 | `provider.rs` | Fake provider process spawn (loopback-only), port readiness, teardown, leftover cleanup | Slice 2 |
 | `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup | Slice 11 / 16A |
 | `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture | Slice 2–16A |
-| `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, Postgres template DB + unprivileged role, hook runner | Slice 3 / 16A |
+| `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `mysql.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, template DB + unprivileged role, hook runner | Slice 3 / 16A |
 | `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) | v3 |
 | `stand_in.rs` | Serves the files of `providers/` of a flow file (Section 6.4.2) | v3 |
 | `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) | v3 |
@@ -214,7 +215,7 @@ Validation rules:
 
 | Field | Type | Description |
 |---|---|---|
-| `kind` | `DatabaseKind` | Currently `postgres` (default). |
+| `kind` | `DatabaseKind` | `postgres` (default) or `mysql` (5.7 or later, see [3.3.1](#331-mysql)). |
 | `url` | `Option<String>` | Connection URL for Level 1 (supports templates). |
 | `admin_url` | `Option<String>` | Admin connection URL for Level 2 DB drop/create/template operations. |
 | `host` | `String` | Default `"127.0.0.1"`. |
@@ -222,9 +223,92 @@ Validation rules:
 | `database` | `Option<String>` | Target database name (e.g. `shop_verify`). |
 | `template` | `Option<String>` | Clean template database name (Level 2, e.g. `shop_qa_clean`). |
 | `role` | `Option<DatabaseRole>` | Unprivileged SQL role `{ name, password }` used for reproduction `fixtures`, `sql`, and `sql_write` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`). |
-| `schema` | `String` | Schema granted to `role` (default `"public"`). |
+| `schema` | `String` | Schema granted to `role` (default `"public"`). Only for Postgres. |
 
 Validation: must provide either `url` or (`port` + `database`).
+
+A template is made again for each commit of `repo`. Without a `repo` nothing says when it is
+old, so each command makes it once.
+
+#### 3.3.1 MySQL
+
+```yaml
+database:
+  kind: mysql
+  port: 3306
+  database: shop_verify
+  template: shop_clean                  # optional: every run starts with a copy of it
+  admin_url: mysql://root:verify-root@127.0.0.1:{{database.port}}
+  role: { name: shop_qa, password: verify-shop }
+lifecycle:
+  template: ./load-schema.sh shop_clean # makes that database: a dump, or the migrations
+```
+
+MySQL 5.7 and 8.0 are tested. Later versions are accepted, MariaDB is refused.
+
+**What works, and what does not.** Nothing in this table is ignored without a word: "refused"
+is an error that says what to write in its place, before any service starts when the
+configuration or the spec shows it.
+
+| | In MySQL |
+|---|---|
+| `url`, `admin_url` | `mysql://user:password@127.0.0.1:3306/shop`, without parameters after `?` (refused: one of them can name another host). There is no TLS, as in Postgres |
+| `port` + `database` | Needs a `role`, because MySQL has no default user, and `template` needs `admin_url` (refused without) |
+| `schema` | Refused: a schema of MySQL is a database |
+| `template`, one database for each run | Works, see *Back to the start* below. Only with `lifecycle`, `slots` or `repo` (refused in Level 1, which has `reset`) |
+| `role` | Made as `'name'@'%'`, with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `EXECUTE` and `CREATE TEMPORARY TABLES` on the database. Every other privilege that this user had is taken away, so give each database a role of its own. It cannot be the user of `admin_url` (refused) |
+| `requires.fixtures` | Works, with any number of statements in one transaction. DDL commits it, as always in MySQL. `DELIMITER` is of the `mysql` program and not of the server: leave it out, the body of a trigger or procedure needs none |
+| `sql`, `formal.probes` | Works: `SELECT`, `WITH`, `SHOW`, `EXPLAIN`. The session is read only, also for tables without transactions. What begins with another word is refused, also `CALL`, because a procedure may write. So are two columns with the same name, of which only one could be read |
+| `sql_write` | Works. `rows` counts the rows that were found, as in Postgres, also when they already had the value |
+| `table(...)` and `sql(...)` of a flow file | Work. There is one statement for each row, all in one snapshot. `1` and `0` are read as true and false |
+| `together` of a flow file | The requests go at the same moment, in whatever order they arrive (`order.by` is `chance`) |
+| `interleave`, `explore --interleave` | Refused: only Postgres is ordered |
+| `lifecycle.reuse_environment`, `pair`, `mutant`, `explore`, suites | Work |
+| `requires.env` | `MYSQL_*` is protected, as `POSTGRES*` and `PG*` are. `env_guard.allow` lets one through |
+| `cause` | A statement that the server rejects is `spec`. A lock that does not come (50 s), a deadlock or a full server is `environment` |
+
+**Values.** Each one is read as it is, and nothing is rounded:
+
+| Column | In `expect`, `save` and probes |
+|---|---|
+| whole numbers, `YEAR`, `BIT` | a number. `TINYINT(1)` and `INT(1)` too, so `equals: 1` and not `true`: the column may also have a 2 |
+| `DECIMAL(p,s)` | the exact text, with all its decimals: `equals: "10.50"`. Without decimals (`s` = 0, `sum` of whole numbers) it is a number, when it fits in 64 bits |
+| `FLOAT`, `DOUBLE` | a number |
+| `DATE`, `DATETIME`, `TIME` | a text as MySQL shows it: `"2024-02-29 01:02:03"`, `"0000-00-00"`, with the fraction that the column has. No time zone is applied |
+| `TIMESTAMP` | the same, in the time zone of the server |
+| text, `ENUM`, `SET` | a text, whatever the character set of the column (`latin1`, `utf8mb3`, `utf8mb4`) |
+| `BINARY`, `VARBINARY`, `BLOB`, `GEOMETRY` | `"0x00FF"` |
+| `JSON` | its value |
+
+**The session.** anabasis reads and writes in `utf8mb4`, with the `sql_mode` of the server and two
+changes. `0000-00-00` can always be read, compared and written. A value that does not fit is an
+error (`STRICT_ALL_TABLES`): a server that is not strict cuts a text, or writes `?` for a letter that
+`latin1` does not have, and the spec would go on with another value. A fixture that needs that says
+`SET SESSION sql_mode = ''` itself.
+
+**An old database.**
+
+- *A table without transactions (MyISAM).* What a fixture or a `sql_write` wrote there before it
+  failed stays, and the error says so. The next copy of the template takes it away.
+- *A table without a primary key.* It works. Two equal rows are two rows, and only an `ORDER BY` over
+  all the columns gives an order that does not change.
+- *Text written with the wrong character set.* When an old program wrote UTF-8 through a `latin1`
+  connection, the database has `JosÃ©`, and that is what is read. To see what the program sees:
+  `CONVERT(CAST(CONVERT(name USING latin1) AS BINARY) USING utf8mb4)`.
+
+**Back to the start.** MySQL has no `CREATE DATABASE ... TEMPLATE`, so the server copies the template:
+tables with their rows and next `AUTO_INCREMENT`, foreign keys, generated columns, views, triggers,
+procedures and functions. From the second run on, when the definitions are still those of the
+template, only the rows are put back, in one transaction. The connections of the services are closed
+first, so a pool has to reconnect, as with Postgres.
+
+- Every row is copied, so keep the template small: the rows that the specs need.
+- Give the data a memory disk. The time goes in writing tables: `docker run --tmpfs /var/lib/mysql
+  mysql:8.0 --skip-log-bin --innodb-flush-log-at-trx-commit=0`.
+- Refused, because the run would leave its own database: a scheduled event (end `lifecycle.template`
+  with `DROP EVENT`), a `FEDERATED` table, and a definition that names the template. One that names a
+  third database is copied as it is, and still goes there.
+- The table `anabasis_template` of the template says of which commit it is, and is not copied.
 
 ### 3.4 `redis` (Optional)
 
@@ -707,6 +791,7 @@ all evidence (including prior lines via final rewrite).
      unprivileged role (multiple commands must be split into separate `sql_write` steps; use
      `requires.fixtures[].sql` for multi-statement setup scripts).
    - `rows`: `Option<u64>` (exact expected affected row count).
+   - What `sql` and `sql_write` do in MySQL is in [3.3.1](#331-mysql).
    - `observe`: `Option<ObserveSpec>`.
 
 5. **`redis`**:
@@ -973,7 +1058,8 @@ fails for good. A second attempt in a suite starts new services for every
 schedule.
 
 **Limits.** Only Postgres commands are ordered: what a request does in Redis, in
-a queue or in memory runs when it runs. A lease or lock that expires in less than
+a queue or in memory runs when it runs. With `database.kind: mysql` an `interleave`
+is refused (exit `3`). A lease or lock that expires in less than
 1.5 s can expire because of the hold. A connection pooler between the service and
 Postgres hides which connection waits for which.
 
@@ -2096,12 +2182,12 @@ readFrom(order, table('orders', 'id = {id}'), { paid: 'paid_at IS NOT NULL', sta
 | Place | How it is read |
 |---|---|
 | `GET(path, { as, headers })` | JSON of the first service. A place is a dotted path (`data.items.0.status`). A 404 of a path with `{id}` says that the row does not exist |
-| `table(name, condition)` | The Postgres of `database`. `{id}` is a parameter, without quotes. A place is a column or any SQL (`count(*)`, `upper(state)`). With places, only the fields that have one are read there. All the tables are read in one statement, so they are of the same moment. A `NULL` is refused: say what it means |
+| `table(name, condition)` | The Postgres or MySQL of `database`. `{id}` is a parameter, without quotes. A place is a column or any SQL (`count(*)`, `upper(state)`). With places, only the fields that have one are read there. All the tables are read in one statement, so they are of the same moment. A `NULL` is refused: say what it means |
 | `fake(name)` | What a file of `providers/` counted, only for a `one`: `calls`, an answer (`paid`: how many times it was given), a route (`POST /charges`: how many times it was called), or a sum of them, `calls - refused` |
 
 A `one` or `many` may be in several places. A field with a place of its own goes there, and
 the others go to the `readFrom` without places. A field that is `null` in a JSON is not read. A row that does not exist counts as the file
-starts it, and is shown as such. Numbers are whole, a boolean is true or false, and a status
+starts it, and is shown as such. Numbers are whole, a boolean is true or false (in a table of MySQL, 1 or 0), and a status
 has to be one of the words of the file: anything else stops the scenario (exit `2`), because a
 rule over it would say nothing.
 
@@ -2273,7 +2359,7 @@ lifecycle:
 ```
 
 - When there is no `reset_reused`, `reset` runs before every run, also with kept services.
-- With `database.template`, the database is dropped before `reset_reused` and made again after it. While the hook runs, the services can neither publish what the last run left in an outbox nor write to the database of the next run. A hook for a queue should wait until the consumers finished what they already took, and then delete the messages.
+- With `database.template`, the database is dropped (in MySQL, emptied) before `reset_reused` and made again after it. While the hook runs, the services can neither publish what the last run left in an outbox nor write to the database of the next run. A hook for a queue should wait until the consumers finished what they already took, and then delete the messages.
 - When `reset_reused` fails or times out, the kept environment is thrown away, a new one is started, and the run has a `warning`. So a hook that cannot tell that everything is empty should fail.
 
 **Verdicts.**

@@ -1,0 +1,41 @@
+id: rent-and-return
+title: A tool is rented, paid to the cent, and returned
+source: examples/mysql-rental
+steps:
+  - type: http
+    name: rent for three days
+    service: shop
+    method: POST
+    path: /rentals
+    body: { tool_id: 1, customer: "Zoë 🎉", days: 3 }
+    expect:
+      status: 201
+      body:
+        # 1.15 * 3 is 3.4499999999999997 for a floating point number.
+        - { path: total, equals: "3.45" }
+    save: { rental: id }
+  - type: sql
+    name: the rental is in the database
+    query: "SELECT * FROM rental ORDER BY id"
+    expect:
+      - { path: "", length: 1 }
+      - { path: 0.total, equals: "3.45" }
+      - { path: 0.customer, equals: "Zoë 🎉" }
+      - { path: 0.returned_at, equals: "0000-00-00 00:00:00" }
+  - type: http
+    name: nobody else gets it
+    service: shop
+    method: POST
+    path: /rentals
+    body: { tool_id: 1, customer: "Ana", days: 1 }
+    expect: { status: 409, body: [{ path: error, equals: already_out }] }
+  - type: http
+    name: return it
+    service: shop
+    method: POST
+    path: "/rentals/{{rental}}/return"
+    expect: { status: 200 }
+  - type: sql
+    name: it is back
+    query: "SELECT id, returned_at > rented_at - INTERVAL 1 DAY AS returned FROM rental ORDER BY id"
+    expect: [{ path: 0.returned, equals: 1 }]

@@ -50,7 +50,8 @@ pub use formal::{
 pub(crate) use formal::{
     deep_merge_state_value, is_projection_descriptor, refusal_statuses, validate_refused,
 };
-pub use sql::count_sql_statements;
+pub(crate) use sql::first_mysql_word;
+pub use sql::{count_mysql_statements, count_sql_statements};
 pub(crate) use steps::status_list;
 pub use steps::{
     Act, BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,

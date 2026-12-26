@@ -12,11 +12,14 @@ use serde_json::Value;
 use crate::aws::ResolvedAwsConfig;
 use crate::cause::{Cause, PhaseTimings, millis};
 use crate::chaos::{self, RunningChaosProviders};
-use crate::config::{DatabaseConfig, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig};
+use crate::config::{
+    DatabaseConfig, DatabaseKind, PersonaAuth, ProjectConfig, RedisConfig, ServiceConfig,
+};
 use crate::containers::RunningContainers;
 use crate::env_guard;
 use crate::interleave::{self, PgProxy};
 use crate::lifecycle::SlotContext;
+use crate::mysql_db;
 use crate::provider::{self, RunningProviders};
 use crate::redact::{self, EvidenceWriter};
 use crate::redis::RedisEndpoint;
@@ -616,6 +619,9 @@ fn resolve_database_url(db: &DatabaseConfig) -> Result<String> {
     let port = db
         .port
         .ok_or_else(|| anyhow::anyhow!("database requires url or port"))?;
+    if db.kind == DatabaseKind::Mysql {
+        return mysql_db::url_of(db, port);
+    }
     let dbname = db
         .database
         .as_deref()

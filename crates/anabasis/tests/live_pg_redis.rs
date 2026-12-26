@@ -608,6 +608,14 @@ database:
         ddl_res.outcome,
         ddl_res.summary
     );
+
+    // 9. Without a repository there is no commit, and the template is made once by each process.
+    let ctx_no_repo = SlotContext::new(&config, 0, "", workdir.clone(), worktree.clone()).unwrap();
+    let made = workbench.ensure_template(&ctx_no_repo, &[], true).unwrap();
+    assert!(made.is_some());
+    workbench.clone_from_template(&ctx_no_repo).unwrap();
+    let again = workbench.ensure_template(&ctx_no_repo, &[], false).unwrap();
+    assert!(again.is_none());
 }
 
 #[test]

@@ -2450,7 +2450,10 @@ impl Resolver {
                 if id_in_quotes(&sql) {
                     return refuse(text.at, OUT_OF_QUOTES);
                 }
-                if crate::spec::count_sql_statements(&sql) != 1 {
+                // Which of the two databases it is for is in the configuration.
+                if crate::spec::count_sql_statements(&sql) != 1
+                    && crate::spec::count_mysql_statements(&sql) != 1
+                {
                     return refuse(text.at, "write one statement");
                 }
                 Trigger::Sql(sql)

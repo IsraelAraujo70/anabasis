@@ -35,7 +35,7 @@ You need:
 - Python 3 to run the [`examples/python-wallet`](examples/python-wallet)
   example suite.
 - Optional: Java 11+ to [compare with TLC](#comparing-with-tlc).
-- Optional: local Postgres and Redis instances for the live integration suite
+- Optional: local Postgres, MySQL and Redis instances for the live integration suites
   (`crates/anabasis/tests/live_pg_redis.rs`), and Docker for container/compose
   tests.
 
@@ -62,6 +62,17 @@ To run the live Postgres + Redis integration suite against local services:
 ANABASIS_TEST_PG_ADMIN_URL="host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres connect_timeout=5" \
 ANABASIS_TEST_REDIS_PORT=6379 \
 cargo test --locked --test live_pg_redis -- --nocapture
+```
+
+The MySQL tests need a server of their own, 5.7 or 8.0, where they may create databases and users.
+CI runs them on both:
+
+```sh
+docker run -d --name anabasis-mysql -e MYSQL_ROOT_PASSWORD=verify-root -p 127.0.0.1:55480:3306 \
+  --tmpfs /var/lib/mysql mysql:8.0 --skip-log-bin --innodb-flush-log-at-trx-commit=0
+export ANABASIS_TEST_MYSQL_ADMIN_URL=mysql://root:verify-root@127.0.0.1:55480
+cargo test --locked -p anabasis --lib mysql
+cargo test --locked -p anabasis --test live_mysql
 ```
 
 ## Comparing with TLC

@@ -160,7 +160,7 @@ export function fake(name: string): Source
 export function readFrom(thing: unknown, source: Source, fields?: string | Record<string, string>): void
 
 type Trigger = { readonly trigger: unique symbol }
-/** One statement in the Postgres of the service, where `{id}` is a parameter: `sql('UPDATE sales SET lost = true WHERE id = {id}')`. */
+/** One statement in the Postgres or MySQL of the service, where `{id}` is a parameter: `sql('UPDATE sales SET lost = true WHERE id = {id}')`. */
 export function sql(statement: string): Trigger
 /** A program and its arguments, without a shell: `command('node', 'scripts/release.mjs', '{id}')`. */
 export function command(program: string, ...args: string[]): Trigger

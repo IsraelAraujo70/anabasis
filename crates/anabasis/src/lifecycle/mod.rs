@@ -21,6 +21,7 @@
 
 mod context;
 mod database;
+mod mysql;
 mod process;
 mod retry;
 mod run;

@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use serde_json::{Value, json};
+
 use super::*;
 use crate::config::ProjectConfig;
 
@@ -1290,4 +1292,77 @@ fn a_spec_has_to_read_something_after_its_steps() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn counts_mysql_statements_by_its_own_rules() {
+    let count = count_mysql_statements;
+    for (sql, statements) in [
+        ("", 0),
+        ("-- a ; b\n# c ; d\n/* e ; f */ ;", 0),
+        ("SELECT 1; -- done", 1),
+        ("SELECT 1; SELECT 2", 2),
+        (r"SELECT 'it\'s; one'", 1),
+        ("SELECT 'it''s; one'", 1),
+        (r#"SELECT "a\"; b""#, 1),
+        (r"SELECT 'a\\'; SELECT 2", 2),
+        ("SELECT `a;b` FROM `c``;d`", 1),
+        ("SELECT 1 # ; SELECT 2", 1),
+        // Without a space after it, `--` is two signs: 1 - (-2).
+        ("SELECT 1--2; SELECT 3", 2),
+        ("SELECT 1 --\n; SELECT 2", 2),
+        // Comments do not nest, and what is in this one runs.
+        ("/* a /* b */ SELECT 1; SELECT 2", 2),
+        ("/*!40101 SET NAMES utf8 */; SELECT 1", 2),
+        ("SELECT $$a;b$$", 2),
+        ("SELECT 'açã;o' AS ação", 1),
+        ("SELECT 'open ; ", 1),
+        ("SELECT 1 /* open ; ", 1),
+    ] {
+        assert_eq!(count(sql), statements, "{sql}");
+    }
+    assert_eq!(first_mysql_word(" /* x */ -- y\n call it()"), "call");
+    assert_ne!(first_mysql_word("/*! SELECT 1 */"), "SELECT");
+}
+
+#[test]
+fn each_database_takes_its_own_sql() {
+    let config = |database: &str| {
+        ProjectConfig::parse_str(&format!(
+            "services: {{ api: {{ url: 'http://127.0.0.1:1' }} }}\ndatabase: {database}"
+        ))
+        .unwrap()
+    };
+    let mysql = config("{ kind: mysql, url: 'mysql://a:b@127.0.0.1/shop' }");
+    let postgres = config("{ url: 'postgres://a:b@127.0.0.1/shop' }");
+    let spec = |step: Value| {
+        let spec = json!({ "id": "s", "title": "s", "source": "s", "steps": [step] });
+        ReproductionSpec::parse_str(&spec.to_string())
+    };
+    let query = |sql: &str| spec(json!({ "type": "sql", "name": "q", "query": sql }));
+
+    let of_mysql = query(r"SELECT 'it\'s; one'").unwrap();
+    of_mysql.validate_against_config(&mysql).unwrap();
+    let why = of_mysql.validate_against_config(&postgres).unwrap_err();
+    assert!(
+        format!("{why:#}").contains("accepts only 1 SQL query"),
+        "{why:#}"
+    );
+    let of_postgres = query("SELECT $$a;b$$").unwrap();
+    of_postgres.validate_against_config(&postgres).unwrap();
+    assert!(of_postgres.validate_against_config(&mysql).is_err());
+    assert!(query("SELECT 1; SELECT 2").is_err());
+
+    let request = json!({ "service": "api", "method": "POST", "path": "/" });
+    let race = json!({
+        "type": "http_concurrent", "name": "race", "interleave": { "schedules": 2 },
+        "requests": [request, request], "expect": { "status": 200 },
+    });
+    let race = spec(race).unwrap();
+    race.validate_against_config(&postgres).unwrap();
+    let why = race
+        .validate_against_config(&mysql)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("only in Postgres"), "{why}");
 }

@@ -1,0 +1,26 @@
+version: 2
+workdir: .anabasis/legacy
+
+services:
+  shop:
+    start: node legacy/server.mjs
+    port: 18120
+    healthcheck: { path: /health, interval_ms: 50 }
+    env:
+      DATABASE_URL: mysql://rental_legacy_qa:verify-rental@127.0.0.1:55480/rental_legacy
+
+database:
+  kind: mysql
+  port: 55480
+  database: rental_legacy
+  # Every run gets a copy of this one, with the rows and the next id that it has.
+  template: rental_legacy_clean
+  admin_url: mysql://root:verify-root@127.0.0.1:{{database.port}}
+  role: { name: rental_legacy_qa, password: verify-rental }
+
+slots:
+  env:
+    ADMIN_URL: mysql://root:verify-root@127.0.0.1:{{database.port}}
+
+lifecycle:
+  template: node schema.mjs rental_legacy_clean
