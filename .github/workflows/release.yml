@@ -284,7 +284,7 @@ jobs:
           cd "$RUNNER_TEMP/clean"
           help=$(npx anabasis --help)
           echo "$help"
-          for cmd in check explore synthesize run pair mutant validate replay init doctor down mcp pr-proof; do
+          for cmd in check explore synthesize run compare pair mutant validate replay init doctor down mcp pr-proof; do
             echo "$help" | grep -E "^[[:space:]]+${cmd}([[:space:]]|\$)" >/dev/null || { echo "missing subcommand $cmd" >&2; exit 1; }
           done
           set +e

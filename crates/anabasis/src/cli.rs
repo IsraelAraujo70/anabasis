@@ -176,6 +176,26 @@ pub enum Command {
         budget_min: Option<u64>,
     },
 
+    /// Compare what two targets answered to the same specs, and what each left in its database.
+    ///
+    /// Takes the --out of two `run`s, one for each target (an anabasis.yaml for each), and starts
+    /// nothing. Exits 1 when something is different, also where no `expect` looks, and 2 when not
+    /// all of it could be compared.
+    Compare {
+        /// The --out of `run` on one target.
+        #[arg(value_name = "RUN_A")]
+        a: PathBuf,
+        /// The --out of `run` on the other.
+        #[arg(value_name = "RUN_B")]
+        b: PathBuf,
+        /// A field that may be different, such as `created_at` or `meta.id` (repeatable).
+        #[arg(long, value_name = "FIELD")]
+        ignore: Vec<String>,
+        /// Directory for compare.json and compare.md.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
     /// Write replay.html and replay.md again from an evidence directory.
     Replay {
         /// Path to an evidence directory containing replay.json.
@@ -737,6 +757,15 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 .context("failed to serialize mutant result JSON")?;
             println!("{rendered}");
             Ok(output.verdict.exit_code())
+        }
+        Command::Compare { a, b, ignore, out } => {
+            let output = crate::compare::compare(&a, &b, &ignore)?;
+            if let Some(dir) = &out {
+                output.write(dir)?;
+            }
+            eprint!("{}", output.render_markdown());
+            println!("{}", output.json()?);
+            Ok(output.exit_code())
         }
         Command::Replay { evidence_dir } => {
             let outputs = crate::replay::regenerate_replay(&evidence_dir)?;

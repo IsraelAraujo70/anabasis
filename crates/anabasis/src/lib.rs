@@ -8,6 +8,7 @@ pub mod aws;
 pub mod cause;
 pub mod chaos;
 pub mod cli;
+pub mod compare;
 pub mod config;
 pub mod containers;
 pub mod env_guard;
