@@ -372,8 +372,14 @@ fn a_killed_connection_that_the_server_keeps_is_an_error() {
     let spec = json!({ "id": "kept", "title": "kept", "source": "test", "steps": steps });
     let file = shop.dir.path().join("kept.yaml");
     std::fs::write(&file, spec.to_string()).unwrap();
+    // Without a repository the template is made of the database again, which waits for the lock.
+    shop.make_template().unwrap();
+    let config = shop.dir.path().join("anabasis.yaml");
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let up = r#"up: "true""#;
+    let yaml = yaml.replace(up, &format!(r#"{up}, template: "true""#));
+    std::fs::write(&config, yaml).unwrap();
     let run = || {
-        let config = shop.dir.path().join("anabasis.yaml");
         let (code, _, result, log) = cli::run_cli(&config, &["run", file.to_str().unwrap()]);
         (code, result, log)
     };

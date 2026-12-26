@@ -265,6 +265,8 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
 
 /// Whether the server still has a transaction of a connection, with its locks.
 fn is_in_transaction(conn: &mut Conn, id: u64) -> Result<bool> {
+    // It answers what it answered before, for as long as it is asked again within 0.1 s.
+    std::thread::sleep(Duration::from_millis(150));
     let sql = "SELECT 1 FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = ?";
     Ok(conn.exec_first::<u8, _, _>(sql, (id,))?.is_some())
 }
@@ -944,17 +946,21 @@ mod tests {
         }
     }
 
-    /// Not to know whether its locks are gone is not the same as knowing that they are.
     #[test]
-    fn who_may_not_read_the_transactions_does_not_take_one_for_ended() {
+    fn the_server_says_whether_a_transaction_ended() {
         let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
         else {
             return;
         };
-        let name = format!("t{}_no", std::process::id());
-        let mut conn = admin(&url).unwrap();
-        let id = u64::from(conn.connection_id());
-        assert!(!is_in_transaction(&mut conn, id).unwrap());
+        let (mut conn, name, clean) = cloned(&url, "trx");
+        let mut holder = mysql_db::connect(&url, None).unwrap();
+        let id = u64::from(holder.connection_id());
+        let write = format!("START TRANSACTION; UPDATE {name}.a SET id = 8");
+        mysql_db::run_all(&mut holder, &write).unwrap();
+        for _ in 0..3 {
+            assert!(is_in_transaction(&mut conn, id).unwrap());
+        }
+        // Not to know that its locks are gone is not the same as knowing that they are.
         let user = format!("CREATE USER '{name}'@'%' IDENTIFIED BY 'verify-no'");
         conn.query_drop(user).unwrap();
         let (_, server) = url.rsplit_once('@').unwrap();
@@ -962,7 +968,11 @@ mod tests {
         let mut limited = mysql_db::connect(&limited, None).unwrap();
         let why = is_in_transaction(&mut limited, id).unwrap_err();
         assert!(why.to_string().contains("PROCESS"), "{why}");
-        conn.query_drop(format!("DROP USER '{name}'@'%'")).unwrap();
+        assert!(is_in_transaction(&mut conn, id).unwrap());
+        holder.query_drop("ROLLBACK").unwrap();
+        assert!(!is_in_transaction(&mut conn, id).unwrap());
+        let drop = format!("DROP USER '{name}'@'%'; DROP DATABASE {name}; DROP DATABASE {clean}");
+        mysql_db::run_all(&mut conn, &drop).unwrap();
     }
 
     /// The role reaches nothing else, so it is closed wherever the server says that it is.
