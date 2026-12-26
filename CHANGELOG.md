@@ -6,9 +6,14 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
-## Unreleased
+## 6.0.0 - 2026-12-26
 
-**What may turn red when you update.** `explore` was green over probes that it never read, and the first four now stop. The last is of services:
+Plain tests of an API can now be written in **TypeScript**, without a model: `test`, which is
+**experimental**. `check` can run one check of a flow file, and small checks take about half the time.
+This is a major version because `explore` could pass without having read anything of the service, and now it says so.
+
+**What may turn red when you update.** No command, flag or format was taken out. `explore` was green over
+probes that it never read, and the first four now stop. The last is of services:
 
 | When | Before | What to do |
 |---|---|---|
@@ -34,6 +39,7 @@ A probe of type `exec`, `dynamodb` or `sqs` with `{{run_id}}` was left out too. 
 
 - **The generated model of a flow file names a wait by its order in the flow, and not by its line.** `Book_bank_22_paid` is now `Book_bank_3_paid`, in `anabasis/.dist` and in the `trace` of `check.json`. A line that moves is no longer another model. The `story` of a counterexample and the comments of the model still have the lines of the file. No verdict changes.
 - **A service that comes up is found sooner.** While nobody answers its `healthcheck`, anabasis looks every 50 ms instead of every `interval_ms` (500 by default). From the first answer on it is `interval_ms`, so a service that says it is not ready is not asked more often. Section 3.2.
+- **`check` spawns parallel worker threads only when a search grows large or long enough to use them.** Before, every check with `--workers` above `1` spawned all worker threads before `Init`, and each one parsed and compiled the model, even for small mutants and scenarios that finished in a few dozen states without a single parallel level. On 8 workers, small checks in public flow examples and synthetic 30-check flows drop 2.0x–3.4x (and roughly in half across eight real-world flows, from 26.5 s to 13.9 s), with identical verdicts, state counts, depths and counterexamples across 1, 2, 4 and 8 workers and no slowdown on large 1M–2M state designs.
 
 **Fixed**
 
@@ -45,10 +51,6 @@ A probe of type `exec`, `dynamodb` or `sqs` with `{{run_id}}` was left out too. 
 - **A provider whose port is of another program has a `warning`.** When the server of a shell died because another program took its port, and the shell went on, that program was taken for the provider without a word.
 - **On Linux, what the `start` of a service started ends with it too.** With `start: npm run api`, only `npm` was ended, and the server stayed and kept the port, so the next run said that the port was in use. `down` does the same with the process of a `pid_file`, and leaves alone one that has anabasis under it. When a process does not end, as one of another user, `down` says so and keeps the `pid_file`; before, it said that the service had stopped. The same two kinds stay as for a provider. A service that `lifecycle.reuse_environment` keeps ends when its environment does, as before. If you counted on something that `start` left behind for the next run, start it in `reset` or outside of anabasis.
 - **What a run that was cut short left behind is found after the clock changed.** The number of a provider is kept with the time when it started, so a machine that slept does not leave it with the port.
-
-**Changed**
-
-- **`check` spawns parallel worker threads only when a search grows large or long enough to use them.** Before, every check with `--workers` above `1` spawned all worker threads before `Init`, and each one parsed and compiled the model, even for small mutants and scenarios that finished in a few dozen states without a single parallel level. On 8 workers, small checks in public flow examples and synthetic 30-check flows drop 2.0x–3.4x (and roughly in half across eight real-world flows, from 26.5 s to 13.9 s), with identical verdicts, state counts, depths and counterexamples across 1, 2, 4 and 8 workers and no slowdown on large 1M–2M state designs.
 
 ## 5.0.0 - 2026-12-26
 
