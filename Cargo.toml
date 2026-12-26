@@ -39,6 +39,10 @@ debug = "line-tables-only"
 debug = 0
 
 # The model checker runs specs and traces: optimized even in a debug build.
+# `check` hashes its own program, which is large without optimization.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.dev.package.anabasis-everystate]
 opt-level = 3
 debug = 0

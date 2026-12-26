@@ -18,12 +18,14 @@ mod growth;
 mod guards;
 mod manifest;
 mod report;
+mod reuse;
 mod runner;
 mod workers;
 
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,7 +41,8 @@ pub(crate) use self::report::write_atomic;
 pub use self::report::{
     ActualView, CheckItem, CheckOutput, ItemStatus, serialize_redacted_json, write_outputs,
 };
-use self::runner::run_text_watched;
+pub use self::reuse::{Reuse, remember_program};
+use self::runner::run_closed;
 pub use self::runner::{Actual, BudgetKind, Limits, RunResult, TraceStep, run_model, run_text};
 
 /// Where the model of a check comes from.
@@ -76,6 +79,8 @@ pub struct CheckOptions {
     pub budget_min: Option<u64>,
     /// Print one line per finished check on stderr.
     pub progress: bool,
+    /// Where answers of earlier searches of flow files are kept (default: every search is made).
+    pub reuse: Option<Arc<Reuse>>,
     /// Replaces `budget_min` with an exact duration (tests only need less than a minute).
     pub budget_override: Option<Duration>,
 }
@@ -274,6 +279,9 @@ fn execute(
         }
     });
 
+    if let Some(reuse) = &options.reuse {
+        reuse.tidy();
+    }
     let items = slots
         .into_iter()
         .map(|s| s.into_inner().expect("slot lock").expect("every check ran"))
@@ -367,6 +375,52 @@ fn flow_limits(
     }
 }
 
+/// Makes the searches of a check of a flow file, or finds their answers.
+struct Asker<'a> {
+    reuse: Option<&'a Reuse>,
+    limits: Limits,
+    counts: Cell<report::Searches>,
+}
+
+impl<'a> Asker<'a> {
+    fn new(options: &'a CheckOptions, limits: Limits) -> Asker<'a> {
+        Asker {
+            reuse: options.reuse.as_deref(),
+            limits,
+            counts: Cell::default(),
+        }
+    }
+
+    fn count(&self, reused: bool) {
+        let mut counts = self.counts.get();
+        counts.made += usize::from(!reused);
+        counts.reused += usize::from(reused);
+        self.counts.set(counts);
+    }
+
+    /// Asks for `cfg` when `spent` of the time of the check is gone. The question that is kept
+    /// has all the time, as what is left is never the same.
+    fn ask(&self, modules: Vec<(String, String)>, cfg: &str, spent: Duration) -> RunResult {
+        let mut limits = self.limits;
+        if let Some(all) = limits.timeout {
+            limits.timeout = all.checked_sub(spent);
+            if limits.timeout.is_none() {
+                return RunResult::of(Actual::Budget(BudgetKind::Timeout));
+            }
+        }
+        let search = |modules| run_closed(modules, cfg, limits, None);
+        let (result, reused) = match self.reuse {
+            None => (search(modules), false),
+            Some(reuse) => {
+                let given = modules.clone();
+                reuse.answer(&modules, cfg, self.limits, || search(given))
+            }
+        };
+        self.count(reused);
+        result
+    }
+}
+
 fn run_multi_mutant(
     checks: &[Check],
     indices: &[usize],
@@ -391,7 +445,10 @@ fn run_multi_mutant(
         rule_names.iter().map(|s| (*s).to_string()).collect(),
     ));
     let started = Instant::now();
-    let shared = run_text_watched(file.modules(c0), &combined_cfg, limits, Some(watch.clone()));
+    let asker = Asker::new(options, limits);
+    // What each rule finds in it is not in its result, so it is always made.
+    let shared = run_closed(file.modules(c0), &combined_cfg, limits, Some(watch.clone()));
+    asker.count(false);
     let search_elapsed = started.elapsed();
     let shared_failed = matches!(shared.actual, Actual::Error(_) | Actual::Invalid(_));
 
@@ -417,7 +474,7 @@ fn run_multi_mutant(
             let Model::Flow(_, ck) = checks[indices[slot]].model else {
                 unreachable!();
             };
-            results.push(run_text(file.modules(ck), file.cfg(ck), limits));
+            results.push(asker.ask(file.modules(ck), file.cfg(ck), Duration::ZERO));
         } else {
             results.push(shared.clone());
         }
@@ -426,16 +483,7 @@ fn run_multi_mutant(
     let mut extras: Vec<report::Extra> = (0..indices.len())
         .map(|_| report::Extra::default())
         .collect();
-    let run_control = |cfg: &str| {
-        let mut lim = limits;
-        if let Some(all) = lim.timeout {
-            lim.timeout = all.checked_sub(search_elapsed);
-            if lim.timeout.is_none() {
-                return RunResult::of(Actual::Budget(BudgetKind::Timeout));
-            }
-        }
-        run_text(file.modules(c0), cfg, lim)
-    };
+    let run_control = |cfg: &str| asker.ask(file.modules(c0), cfg, search_elapsed);
 
     // Control check for mutant data: check all violated rules together in 1 pass; fall back
     // per-rule (each with its own remaining budget from `search_elapsed`) if any rule fails.
@@ -466,7 +514,7 @@ fn run_multi_mutant(
                         .is_some_and(|c| matches!(c.actual, Actual::Error(_)) && c.trace.is_empty())
                         && results[k].trace.is_empty()
                     {
-                        let single = run_text(file.modules(ck), file.cfg(ck), limits);
+                        let single = asker.ask(file.modules(ck), file.cfg(ck), Duration::ZERO);
                         if matches!(single.actual, Actual::Violates { .. }) {
                             results[k] = single;
                         }
@@ -499,13 +547,14 @@ fn run_multi_mutant(
         .zip(results)
         .zip(extras)
         .map(|((&idx, result), extra)| {
-            report::item_of(&checks[idx], result, extra, workers, elapsed, full_trace)
+            let item = report::item_of(&checks[idx], result, extra, workers, elapsed, full_trace);
+            item.with_searches(asker.counts.get())
         })
         .collect()
 }
 
 fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: bool) -> CheckItem {
-    let mut limits = Limits {
+    let limits = Limits {
         timeout: tighter(check.timeout.map(|t| t.as_secs()), options.timeout_s)
             .map(Duration::from_secs),
         max_states: tighter(check.max_states, options.max_states),
@@ -513,28 +562,21 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         check_deadlock: check.deadlock || options.deadlock,
         workers,
     };
+    let limits = match &check.model {
+        Model::Flow(file, _) => flow_limits(check, file, options, workers),
+        _ => limits,
+    };
+    let asker = Asker::new(options, limits);
     let started = Instant::now();
     let result = match &check.model {
         Model::Files => run_model(&check.spec, &check.cfg, limits),
         Model::Unreadable(why) => RunResult::of(Actual::Invalid(why.clone())),
-        Model::Flow(file, c) => {
-            limits = flow_limits(check, file, options, workers);
-            run_text(file.modules(*c), file.cfg(*c), limits)
-        }
+        Model::Flow(file, c) => asker.ask(file.modules(*c), file.cfg(*c), Duration::ZERO),
     };
     let mut extra = report::Extra::default();
     if let Model::Flow(file, c) = &check.model {
         // The time of a check is for all that it asks.
-        let run = |cfg: &str| {
-            let mut limits = limits;
-            if let Some(all) = limits.timeout {
-                limits.timeout = all.checked_sub(started.elapsed());
-                if limits.timeout.is_none() {
-                    return RunResult::of(Actual::Budget(BudgetKind::Timeout));
-                }
-            }
-            run_text(file.modules(*c), cfg, limits)
-        };
+        let run = |cfg: &str| asker.ask(file.modules(*c), cfg, started.elapsed());
         if matches!(result.actual, Actual::Pass | Actual::Violates { .. }) {
             extra.expects = file.expects(*c).map(run);
         }
@@ -582,4 +624,5 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         _ => None,
     };
     report::item_of(check, result, extra, workers, elapsed, full_trace)
+        .with_searches(asker.counts.get())
 }

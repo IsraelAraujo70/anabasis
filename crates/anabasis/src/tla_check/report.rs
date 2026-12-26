@@ -78,6 +78,40 @@ pub struct CheckItem {
     /// The check in the words of its flow file, when it comes from one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow: Option<FlowView>,
+    /// How many of its searches were made, when an earlier run answered some.
+    #[serde(skip_serializing_if = "Searches::all_made")]
+    pub searches: Searches,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Searches {
+    pub made: usize,
+    /// Those with the answer that an earlier run kept.
+    pub reused: usize,
+}
+
+impl Searches {
+    fn all_made(&self) -> bool {
+        self.reused == 0
+    }
+}
+
+impl CheckItem {
+    pub(super) fn with_searches(self, searches: Searches) -> CheckItem {
+        CheckItem { searches, ..self }
+    }
+
+    /// How long it took, and whether that is because nobody searched.
+    fn took(&self) -> String {
+        let time = format_duration_ms(self.duration_ms);
+        match self.searches {
+            Searches { reused: 0, .. } => time,
+            Searches { made: 0, .. } => format!("{time}, reused"),
+            Searches { made, reused } => {
+                format!("{time}, {reused} of {} searches reused", made + reused)
+            }
+        }
+    }
 }
 
 /// What a check of a flow file says, with the lines of that file.
@@ -156,10 +190,19 @@ pub struct CheckOutput {
     pub budget: usize,
     pub invalid: usize,
     pub not_run: usize,
+    /// The checks with an answer that an earlier run kept, and where it is, when there are some.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused: Option<Reused>,
     pub checks: Vec<CheckItem>,
     /// Directory `check.json` and `check.md` were written to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub out_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Reused {
+    pub checks: usize,
+    pub dir: PathBuf,
 }
 
 impl CheckOutput {
@@ -415,6 +458,7 @@ pub fn item_of(
         trace_len,
         trace: keep_trace.then_some(trace),
         flow,
+        searches: Searches::default(),
     }
 }
 
@@ -441,6 +485,7 @@ pub fn not_run(check: &Check) -> CheckItem {
         trace_len: 0,
         trace: None,
         flow: None,
+        searches: Searches::default(),
     }
 }
 
@@ -453,6 +498,8 @@ pub fn build_output(
     elapsed: Duration,
 ) -> CheckOutput {
     let count = |s: ItemStatus| checks.iter().filter(|c| c.status == s).count();
+    let reused = checks.iter().filter(|c| c.searches.reused > 0).count();
+    let kept = options.reuse.as_ref().filter(|_| reused > 0);
     CheckOutput {
         mode,
         manifest,
@@ -468,6 +515,10 @@ pub fn build_output(
         budget: count(ItemStatus::Budget),
         invalid: count(ItemStatus::Invalid),
         not_run: count(ItemStatus::NotRun),
+        reused: kept.map(|kept| Reused {
+            checks: reused,
+            dir: kept.dir().to_path_buf(),
+        }),
         checks,
         out_dir: None,
     }
@@ -491,7 +542,7 @@ pub fn progress_line(item: &CheckItem) -> String {
         item.name,
         item.message,
         item.distinct_states,
-        format_duration_ms(item.duration_ms)
+        item.took()
     ))
 }
 
@@ -586,6 +637,14 @@ impl CheckOutput {
         let _ = writeln!(md, "| Stopped by a limit | {} |", self.budget);
         let _ = writeln!(md, "| Invalid input | {} |", self.invalid);
         let _ = writeln!(md, "| Not run | {} |", self.not_run);
+        if let Some(Reused { checks, dir }) = &self.reused {
+            let _ = writeln!(
+                md,
+                "| Reused | {checks} of the checks have answers of an earlier run, kept in `{}`. \
+                 `--no-reuse` searches again |",
+                md_cell(&dir.to_string_lossy())
+            );
+        }
         let _ = writeln!(
             md,
             "| Duration | {} |\n",
@@ -644,7 +703,7 @@ impl CheckOutput {
                     md_cell(&item.name),
                     expected(item),
                     item.distinct_states,
-                    format_duration_ms(item.duration_ms)
+                    item.took()
                 );
             }
             md.push('\n');

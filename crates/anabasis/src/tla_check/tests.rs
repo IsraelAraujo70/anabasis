@@ -909,7 +909,7 @@ fn the_result_does_not_depend_on_the_number_of_workers() {
             (r.actual, r.distinct, r.generated, r.depth, r.trace)
         };
         let one = result(1);
-        for workers in [2, 4] {
+        for workers in [2, 4, 8] {
             assert_eq!(one, result(workers), "{invariants}, {workers} workers");
         }
     }
