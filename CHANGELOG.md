@@ -11,6 +11,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 **Added**
 
 - **MySQL, 5.7 and 8.0: `database: { kind: mysql }`.** Each run gets a clean copy of a template database, with an unprivileged role, and fixtures, `sql`, `sql_write`, probes and the tables of a flow file work as in Postgres. When a run changed only rows, only rows are put back. `DECIMAL` is read as its exact text, `0000-00-00` as it is, and text in `utf8mb4` whatever the column has. A value that does not fit is an error, also on a server that would cut it. `interleave` is only for Postgres, and is refused. Section 3.3.1 of the contract has the whole list. New example `examples/mysql-rental`.
+- **`anabasis compare <RUN_A> <RUN_B>`** holds what two targets answered to the same specs to each other, and what each left in its database, also where no `expect` looks. It reads the evidence of two runs, with an `anabasis.yaml` for each target. Section 6.2.1.
 - **`database.template` works without a `repo`**, for both databases: each command makes the template once. Before, the clone was always refused.
 
 **Fixed**
