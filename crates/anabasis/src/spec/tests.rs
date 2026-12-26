@@ -1322,6 +1322,7 @@ fn counts_mysql_statements_by_its_own_rules() {
         assert_eq!(count(sql), statements, "{sql}");
     }
     assert_eq!(first_mysql_word(" /* x */ -- y\n call it()"), "call");
+    assert_ne!(first_mysql_word("/*! SELECT 1 */"), "SELECT");
 }
 
 #[test]

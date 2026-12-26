@@ -422,6 +422,9 @@ pub struct EnvGuardConfig {
     pub deny: Vec<String>,
     #[serde(default)]
     pub allow_non_loopback_services: bool,
+    /// Whether `MYSQL_*` is of the infrastructure, because the database is a MySQL.
+    #[serde(skip)]
+    pub protects_mysql: bool,
 }
 
 impl Default for EnvGuardConfig {
@@ -434,6 +437,7 @@ impl Default for EnvGuardConfig {
             allow: Vec::new(),
             deny: Vec::new(),
             allow_non_loopback_services: false,
+            protects_mysql: false,
         }
     }
 }
@@ -787,12 +791,8 @@ impl ProjectConfig {
     /// Parses and validates an `anabasis.yaml` document from a string.
     pub fn parse_str(yaml: &str) -> Result<Self> {
         let mut cfg: Self = serde_yaml::from_str(yaml).context("failed to parse anabasis.yaml")?;
-        if cfg.database_kind() == DatabaseKind::Mysql
-            && !cfg.env_guard.allow.iter().any(|a| a.starts_with("MYSQL"))
-        {
-            // As `POSTGRES*` and `PG*`, which are always protected.
-            cfg.env_guard.deny.push("MYSQL_".into());
-        }
+        // As `POSTGRES*` and `PG*`, which always are.
+        cfg.env_guard.protects_mysql = cfg.database_kind() == DatabaseKind::Mysql;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1156,8 +1156,8 @@ impl ProjectConfig {
     }
 
     fn validate_mysql_url(&self, label: &str, url: &str) -> Result<()> {
-        // What a template leaves is held to the same when it is rendered.
-        if url.contains("{{") && mysql_db::is_mysql(url) {
+        // Level 2 fills it in, and holds the address to the same then. Level 1 takes it as it is.
+        if url.contains("{{") && self.is_level2() && mysql_db::is_mysql(url) {
             return Ok(());
         }
         let opts = mysql_db::parse_url(url).map_err(|why| anyhow::anyhow!("{label} {why}"))?;
@@ -1851,7 +1851,11 @@ database:
         };
         assert!(guard(&config).is_err());
         let allowed = format!("{level2}\nenv_guard: {{ allow: [MYSQL_DATABASE] }}");
-        guard(&parse(&good, &allowed).unwrap()).unwrap();
+        let one = parse(&good, &allowed).unwrap();
+        guard(&one).unwrap();
+        // The others are still protected.
+        let of = env_guard::EnvOrigin::Env;
+        assert!(env_guard::validate_env(of, "MYSQL_HOST", "127.0.0.1", &one.env_guard).is_err());
 
         for (database, more, why) in [
             ("url: 'mysql://a:b@127.0.0.1/shop'", "", "add `kind: mysql`"),
@@ -1874,6 +1878,11 @@ database:
                 "kind: mysql, url: 'mysql://a:b@127.0.0.1/shop?host=db.example.com'",
                 "",
                 "no parameters",
+            ),
+            (
+                "kind: mysql, url: 'mysql://a:b@db.example.com/shop{{x}}'",
+                "",
+                "loopback",
             ),
             (
                 "kind: mysql, port: 3306, database: shop",

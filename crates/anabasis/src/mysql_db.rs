@@ -37,9 +37,10 @@ pub(crate) fn is_mysql(url: &str) -> bool {
 pub(crate) fn url_of(db: &DatabaseConfig, port: u16) -> Result<String> {
     let name = (db.database.as_deref()).context("database requires url or database name")?;
     let role = db.role.as_ref().context(NO_USER)?;
-    let host = match db.host.contains(':') {
-        true => format!("[{}]", db.host),
-        false => db.host.clone(),
+    let host = db.host.trim_matches(['[', ']']);
+    let host = match host.contains(':') {
+        true => format!("[{host}]"),
+        false => host.to_string(),
     };
     Ok(format!(
         "{SCHEME}{}:{}@{host}:{port}/{}",
@@ -177,9 +178,11 @@ pub(crate) fn write(
         {
             // The server goes on with a statement whose client went away.
             let id = conn.connection_id();
-            connect(url, None)?
-                .query_drop(format!("KILL {id}"))
-                .context("the statement took too long, and could not be stopped")?;
+            match connect(url, None)?.query_drop(format!("KILL {id}")) {
+                // It ended meanwhile, and was taken back with its connection.
+                Err(mysql::Error::MySqlError(e)) if e.code == 1094 => {}
+                done => done.context("the statement took too long, and could not be stopped")?,
+            }
             bail!(
                 "the statement did not end in {} s, and was stopped",
                 within.unwrap_or_default().as_secs_f32()
@@ -241,12 +244,20 @@ impl std::fmt::Display for NotAReading {
 
 impl std::error::Error for NotAReading {}
 
+/// What a query begins with.
+const QUERIES: [&str; 9] = [
+    "SELECT", "WITH", "(", "SHOW", "TABLE", "VALUES", "EXPLAIN", "DESCRIBE", "DESC",
+];
+
 fn read(conn: &mut Conn, sql: &str, given: &[String]) -> Result<Vec<Value>> {
-    let word = crate::spec::first_mysql_word(sql);
-    if word.eq_ignore_ascii_case("CALL") {
-        bail!(NotAReading(
-            "CALL is not a query, because a procedure may write: use `sql_write`".into()
-        ));
+    // The session only reads, but a procedure may begin a transaction that writes, and `SET GLOBAL`
+    // or `KILL` need none.
+    let word = crate::spec::first_mysql_word(sql).to_uppercase();
+    if !QUERIES.contains(&word.as_str()) {
+        bail!(NotAReading(format!(
+            "it begins with `{word}`, and only a query can be read ({}): what writes goes in `sql_write`",
+            QUERIES.join(", ")
+        )));
     }
     let mut result = conn.exec_iter(sql, params(given))?;
     let Some(rows) = result.iter() else {

@@ -30,6 +30,9 @@ pub(super) fn admin(url: &str) -> Result<Conn> {
     // Nobody replicates it, and the log costs a write to the disk for each table. It takes a
     // privilege that the user may not have.
     let _ = conn.query_drop("SET SESSION sql_log_bin = 0");
+    // 8.0 answers the next AUTO_INCREMENT of a table as it was up to a day ago. 5.7 has no such
+    // variable, and always answers the one of now.
+    let _ = conn.query_drop("SET SESSION information_schema_stats_expiry = 0");
     Ok(conn)
 }
 
@@ -96,6 +99,8 @@ pub(super) fn clone_template(conn: &mut Conn, template: &str, database: &str) ->
     let clean = Shape::of(conn, template)?
         .ok_or_else(|| anyhow!("there is no database '{template}' to copy"))?;
     clean.check_leaves_its_name_out()?;
+    // What they still hold would keep even the definitions from being read.
+    close_connections(conn, database)?;
     match Shape::of(conn, database)? {
         Some(now) if now.is_like(&clean) => refill(conn, &now, Some(&clean)),
         _ => create_copy(conn, &clean, database),
@@ -106,6 +111,7 @@ pub(super) fn clone_template(conn: &mut Conn, template: &str, database: &str) ->
 /// its tables are not those of the template.
 pub(super) fn empty_clone(conn: &mut Conn, template: &str, database: &str) -> Result<()> {
     let clean = Shape::of(conn, template)?;
+    close_connections(conn, database)?;
     match (Shape::of(conn, database)?, clean) {
         (Some(now), Some(clean)) if now.is_like(&clean) => refill(conn, &now, None),
         _ => drop_database(conn, database),
@@ -435,13 +441,22 @@ fn refill(conn: &mut Conn, now: &Shape, clean: Option<&Shape>) -> Result<()> {
         clean.copy_rows(conn, &clean.database, to)?;
     }
     conn.query_drop("COMMIT")?;
-    let tables = clean.iter().flat_map(|c| c.tables.iter().zip(&now.tables));
-    for (clean, _) in tables.filter(|(clean, now)| clean.next != now.next) {
-        conn.query_drop(format!(
-            "ALTER TABLE `{to}`.{} AUTO_INCREMENT = {}",
-            quoted(&clean.name),
-            clean.next
-        ))?;
+    if let Some(clean) = clean {
+        // Asked now, because a service may have come back and taken some.
+        let all: Vec<(String, Option<u64>)> = conn.exec(
+            "SELECT TABLE_NAME, AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+            (to,),
+        )?;
+        let next: BTreeMap<String, Option<u64>> = all.into_iter().collect();
+        for table in &clean.tables {
+            if next.get(&table.name).copied().flatten().unwrap_or(1) != table.next {
+                conn.query_drop(format!(
+                    "ALTER TABLE `{to}`.{} AUTO_INCREMENT = {}",
+                    quoted(&table.name),
+                    table.next
+                ))?;
+            }
+        }
     }
     for (_, trigger) in &now.triggers {
         trigger.create(conn, to)?;
@@ -481,6 +496,13 @@ pub(super) fn grant_role(conn: &mut Conn, db: &DatabaseConfig, database: &str) -
         return Ok(());
     };
     validate_pg_ident(&role.name, "database.role.name")?;
+    let own: Option<String> = conn.query_first("SELECT CURRENT_USER()")?;
+    if own.is_some_and(|own| {
+        own.rsplit_once('@')
+            .is_some_and(|(name, _)| name == role.name)
+    }) {
+        bail!("database.role is the user of database.admin_url: give the role a user of its own");
+    }
     let user = format!("'{}'@'%'", role.name);
     // In a GRANT, the `_` of a name is any character, so `shop_1` would be `shopA1` too. With
     // `partial_revokes` (8.0) it is only itself, and a `\\` would be of the name.
@@ -494,8 +516,8 @@ pub(super) fn grant_role(conn: &mut Conn, db: &DatabaseConfig, database: &str) -
     for sql in [
         format!("CREATE USER IF NOT EXISTS {user} IDENTIFIED BY '{password}'"),
         format!("ALTER USER {user} IDENTIFIED BY '{password}'"),
-        format!("REVOKE ALL PRIVILEGES ON *.* FROM {user}"),
-        format!("REVOKE GRANT OPTION ON *.* FROM {user}"),
+        // Also what it had in other databases, such as that of another project.
+        format!("REVOKE ALL PRIVILEGES, GRANT OPTION FROM {user}"),
         format!(
             "GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE, CREATE TEMPORARY TABLES ON `{only}`.* TO {user}"
         ),

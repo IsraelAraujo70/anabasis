@@ -7,7 +7,7 @@ services:
     port: 18121
     healthcheck: { path: /health, interval_ms: 50 }
     env:
-      DATABASE_URL: mysql://rental_qa:verify-rental@127.0.0.1:55480/rental_rewrite
+      DATABASE_URL: mysql://rental_rewrite_qa:verify-rental@127.0.0.1:55480/rental_rewrite
 
 database:
   kind: mysql
@@ -16,7 +16,7 @@ database:
   # Every run gets a copy of this one, with the rows and the next id that it has.
   template: rental_rewrite_clean
   admin_url: mysql://root:verify-root@127.0.0.1:{{database.port}}
-  role: { name: rental_qa, password: verify-rental }
+  role: { name: rental_rewrite_qa, password: verify-rental }
 
 slots:
   env:

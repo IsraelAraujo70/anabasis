@@ -256,9 +256,9 @@ configuration or the spec shows it.
 | `port` + `database` | Needs a `role`, because MySQL has no default user, and `template` needs `admin_url` (refused without) |
 | `schema` | Refused: a schema of MySQL is a database |
 | `template`, one database for each run | Works, see *Back to the start* below. Only with `lifecycle`, `slots` or `repo` (refused in Level 1, which has `reset`) |
-| `role` | Made as `'name'@'%'`, with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `EXECUTE` and `CREATE TEMPORARY TABLES` on the database, and nothing in the rest of the server. It cannot be the user of `admin_url` (refused) |
+| `role` | Made as `'name'@'%'`, with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `EXECUTE` and `CREATE TEMPORARY TABLES` on the database. Every other privilege that this user had is taken away, so give each database a role of its own. It cannot be the user of `admin_url` (refused) |
 | `requires.fixtures` | Works, with any number of statements in one transaction. DDL commits it, as always in MySQL. `DELIMITER` is of the `mysql` program and not of the server: leave it out, the body of a trigger or procedure needs none |
-| `sql`, `formal.probes` | Works: `SELECT`, `WITH`, `SHOW`. The session is read only, also for tables without transactions. `CALL` is refused, because a procedure may write. So are two columns with the same name, of which only one could be read |
+| `sql`, `formal.probes` | Works: `SELECT`, `WITH`, `SHOW`, `EXPLAIN`. The session is read only, also for tables without transactions. What begins with another word is refused, also `CALL`, because a procedure may write. So are two columns with the same name, of which only one could be read |
 | `sql_write` | Works. `rows` counts the rows that were found, as in Postgres, also when they already had the value |
 | `table(...)` and `sql(...)` of a flow file | Work. There is one statement for each row, all in one snapshot. `1` and `0` are read as true and false |
 | `together` of a flow file | The requests go at the same moment, in whatever order they arrive (`order.by` is `chance`) |

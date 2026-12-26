@@ -281,7 +281,10 @@ pub fn validate_env(
 
     let explicitly_allowed = config.allow.iter().any(|rule| matches_rule(name, rule));
 
-    if (is_builtin_protected(name) || is_builtin_protected(stripped)) && !explicitly_allowed {
+    let is_protected = |name: &str| {
+        is_builtin_protected(name) || (config.protects_mysql && name.starts_with("MYSQL_"))
+    };
+    if (is_protected(name) || is_protected(stripped)) && !explicitly_allowed {
         bail!(
             "{name}: protected environment variable (infrastructure, proxy, or key) cannot be overridden"
         );

@@ -42,10 +42,11 @@ CREATE VIEW a_total AS SELECT customer_id, total FROM sale;
 ";
 
 /// The views are made in an order that the names do not follow.
-const PROGRAMS: [&str; 4] = [
+const PROGRAMS: [&str; 5] = [
     "CREATE FUNCTION with_tax(n DECIMAL(16,2)) RETURNS DECIMAL(16,2) DETERMINISTIC RETURN n * 1.1",
     "CREATE PROCEDURE note_it(IN t VARCHAR(40)) BEGIN INSERT INTO audit VALUES (t); INSERT INTO audit VALUES (CONCAT(t, ';')); END",
     "CREATE TRIGGER sale_made AFTER INSERT ON sale FOR EACH ROW BEGIN INSERT INTO audit VALUES (CONCAT('sale ', NEW.id)); END",
+    "CREATE FUNCTION noted() RETURNS INT BEGIN INSERT INTO audit VALUES ('noted'); RETURN 1; END",
     "CREATE TRIGGER sale_gone AFTER DELETE ON sale FOR EACH ROW INSERT INTO audit VALUES ('gone')",
 ];
 
@@ -429,19 +430,20 @@ fn a_query_only_reads_and_what_is_not_one_says_so() {
     shop.make_template().unwrap();
     shop.clone_it();
     let before = dump(&shop, &shop.name);
+    // The session only reads, and a table without transactions would keep what this writes.
+    let why = shop.refused("SELECT noted()");
+    assert!(why.contains("READ ONLY"), "{why}");
     for write in [
         "UPDATE customer SET active = 9",
-        // A table without transactions would keep it.
         "INSERT INTO audit VALUES ('x')",
-        "DELETE FROM audit",
+        "CALL note_it('x')",
+        "/*! CALL note_it('x') */",
+        "/*!50000*/ CALL note_it('x')",
+        "SET @a = 1",
     ] {
         let why = shop.refused(write);
-        assert!(why.contains("READ ONLY"), "{why}");
+        assert!(why.contains("`sql_write`"), "{why}");
     }
-    let why = shop.refused("CALL note_it('x')");
-    assert!(why.contains("sql_write"), "{why}");
-    let why = shop.refused("SET @a = 1");
-    assert!(why.contains("not a query"), "{why}");
     let why = shop.refused("SELECT c.id, s.id FROM customer c JOIN sale s ON s.customer_id = c.id");
     assert!(why.contains("two columns are called 'id'"), "{why}");
     let why = shop.refused("SELECT * FROM nothing_here");
@@ -580,6 +582,7 @@ fn the_role_has_only_its_database() {
         &mut conn,
         &format!("GRANT ALL ON *.* TO {user} WITH GRANT OPTION"),
     );
+    all(&mut conn, &format!("GRANT ALL ON some_other.* TO {user}"));
     shop.make_template().unwrap();
     let grants: Vec<String> = conn.query(format!("SHOW GRANTS FOR {user}")).unwrap();
     assert_eq!(grants.len(), 2, "{grants:?}");
