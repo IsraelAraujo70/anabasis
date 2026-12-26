@@ -568,8 +568,17 @@ fn a_burst_of_three_commutes_only_when_every_order_works() {
 fn a_burst_of_three_commutes_only_when_every_order_ends_the_same() {
     let dir = tempfile::tempdir().unwrap();
     let tla = dir.path().join("Three.tla");
-    let map = "id_prefix: three\ncalls:\n  A: { POST: svc/a, expect: 200 }\n  \
-               B: { POST: svc/b, expect: 200 }\n  C: { POST: svc/c, expect: 200 }\n";
+    let map = r#"
+id_prefix: three
+requires: { services: [svc] }
+formal:
+  probes: { state: { type: http, service: svc, method: GET, path: /state } }
+  initial: { probes: [state], state: { x: { from: probe.state.x, as: int } } }
+calls:
+  A: { POST: svc/a, expect: 200 }
+  B: { POST: svc/b, expect: 200 }
+  C: { POST: svc/c, expect: 200 }
+"#;
     let map = ActionMap::parse_str(map).unwrap();
     // Every order works. `late` is what A writes when it comes after B and before C.
     let with = |late: u32| {
