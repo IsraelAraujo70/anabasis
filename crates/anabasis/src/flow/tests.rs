@@ -1401,6 +1401,7 @@ fn who_asks_may_be_in_front() {
 fn who_asks_is_said_once_and_well() {
     for (bad, says) in [
         ("const a = as()", "write `as('admin')`"),
+        ("const a = as({})", "write `as('admin')`"),
         ("const a = as('x', { as: 'y' })", "write `as('admin')`"),
         ("const a = as('x', { to: 'bank' })", "no option `to`"),
         ("const a = as(w.n)", "who asks"),
@@ -1448,4 +1449,24 @@ fn a_local_name_does_not_change_who_asks() {
     };
     assert!(sent("who").contains("Text(\"boss\")"), "{}", sent("who"));
     assert_eq!(sent("who"), sent("row"));
+}
+
+#[test]
+fn who_never_asks_is_told() {
+    let warned = |uses: &str| {
+        let text = format!(
+            "{HEAD}const admin = as('admin')\nconst night = flow('night', async () => {{ await clock('n'); w.n += 1 }})\n{uses}"
+        );
+        let label = "x.ts".into();
+        let (program, ..) = compile(&Text { label, text }, "X".into()).unwrap();
+        let first = HEAD.len()..HEAD.len() + "const admin = as('admin')".len();
+        let mut places = program.warnings.iter().map(|(at, _)| at.0 as usize);
+        places.any(|at| first.contains(&at))
+    };
+    assert!(warned(""));
+    assert!(!warned("trigger(night, admin.POST('/night'))"));
+    assert!(!warned("readFrom(w, admin.GET('/w'))"));
+    assert!(!warned(
+        "flow('pay', async () => { await admin.POST('/pay'); w.n = 1 })"
+    ));
 }

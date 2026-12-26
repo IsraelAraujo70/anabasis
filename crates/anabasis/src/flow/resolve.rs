@@ -110,7 +110,7 @@ enum Named {
     Defect(MutantId),
     Type(TypeExpr),
     /// `as('admin')`, read where it is written: a flow may have the same names for other things.
-    Caller(Who),
+    Caller(Who, usize),
     Local(LocalId),
 }
 
@@ -182,6 +182,8 @@ struct Resolver {
     files: Vec<(At, String)>,
     /// Where `readFrom` says `fake(name)`.
     fakes: Vec<(At, String)>,
+    /// Where each `const` with an `as(...)` is, and whether it asks for something.
+    callers: Vec<(At, bool)>,
     returns: Vec<(At, Option<Type>)>,
     aliases: Vec<TypeExpr>,
     /// Each alias is read once: one made of two others doubles them.
@@ -415,7 +417,7 @@ impl Resolver {
     /// Whether this is an `as(...)`, or the name of one.
     fn is_caller(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Name(n) => matches!(self.lookup(n), Some(Named::Caller(_))),
+            ExprKind::Name(n) => matches!(self.lookup(n), Some(Named::Caller(..))),
             _ => self.word_called(e) == Some("as"),
         }
     }
@@ -609,6 +611,7 @@ impl Resolver {
         let constants = (0..self.constants.len()).filter(|c| !used.constants.contains(c));
         let mut places: Vec<_> = functions.map(|f| self.sources[f].at).collect();
         places.extend(constants.map(|c| self.constant_places[c]));
+        places.extend(self.callers.iter().filter(|c| !c.1).map(|c| c.0));
         places.sort();
         let say = |at| (at, "nothing uses this".to_string());
         let mut all: Vec<_> = places.into_iter().map(say).collect();
@@ -692,7 +695,10 @@ impl Resolver {
             Some("provider") => self.provider(&value)?,
             Some("topic") => Named::Topic(self.topic(&name, &value)?),
             Some("finding") => Named::Defect(self.mutant(&value, true)?),
-            Some("as") => Named::Caller(self.who_is(&value)?),
+            Some("as") => {
+                self.callers.push((at, false));
+                Named::Caller(self.who_is(&value)?, self.callers.len() - 1)
+            }
             Some(word) => return refuse(value.at, format!("`{word}` gives no value to keep")),
             None => {
                 let (v, ty) = self.start(&value)?;
@@ -2507,7 +2513,10 @@ impl Resolver {
         }
         match &front.kind {
             ExprKind::Name(n) => match self.lookup(n) {
-                Some(Named::Caller(who)) => Ok(who),
+                Some(Named::Caller(who, c)) => {
+                    self.callers[c].1 = true;
+                    Ok(who)
+                }
                 _ => self.unknown(front.at, n),
             },
             _ => self.who_is(front),
@@ -2521,10 +2530,16 @@ impl Resolver {
         let (persona, options) = match args {
             [
                 options @ Expr {
+                    kind: ExprKind::Object(props),
+                    ..
+                },
+            ] if !props.is_empty() => (None, Some(options)),
+            [
+                Expr {
                     kind: ExprKind::Object(_),
                     ..
                 },
-            ] => (None, Some(options)),
+            ] => return refuse(call.at, how),
             [persona] => (Some(persona), None),
             [persona, options] => (Some(persona), Some(options)),
             _ => return refuse(call.at, how),
