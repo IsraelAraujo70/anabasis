@@ -733,7 +733,7 @@ fn explore_passes_on_what_its_runs_warn_of() {
     let cfg = write_wallet_config(tmp.path(), server.port);
     let map_path = tmp.path().join("map.yaml");
     let map =
-        wallet_action_map_yaml().replacen("requires:\n", "requires:\n  env: { TENANT: qa }\n", 1);
+        WALLET_ACTION_MAP_YAML.replacen("requires:\n", "requires:\n  env: { TENANT: qa }\n", 1);
     std::fs::write(&map_path, map).unwrap();
     let tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
     let out = tmp.path().join("out");

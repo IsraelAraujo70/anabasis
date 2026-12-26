@@ -336,7 +336,7 @@ steps:
 #[cfg(target_os = "linux")]
 #[test]
 fn e2e_an_environment_that_nobody_saw_is_never_called_ready() {
-    let app = HttpTestServer::start(|_, _, _, _| (200, vec![], "{}".to_string()));
+    let app = HttpTestServer::start(|_, _, _, _| (200, "{}".to_string()));
     let run = |pid_file: Option<&str>, requires: &str| {
         let dir = tempfile::tempdir().unwrap();
         let mut service = format!("url: 'http://127.0.0.1:{}'", app.port);
