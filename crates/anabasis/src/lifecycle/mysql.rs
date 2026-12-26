@@ -148,22 +148,25 @@ fn drop_database(conn: &mut Conn, place: Place<'_>) -> Result<()> {
         .with_context(|| format!("failed to drop the database '{name}'"))
 }
 
-/// A connection in two looks at who is in a database.
+/// A connection that was in a database in every look since the first of these.
 struct Seen {
-    /// What it runs. `None` when it is at rest.
-    statement: Option<String>,
-    /// Since when it is there with this statement, in every look.
+    /// What it runs, which is nothing when it is at rest.
+    statement: String,
+    /// Since when it runs that.
     since: Instant,
+    /// It was at rest there in some look.
+    rested: bool,
 }
 
 /// Closes what the services have open in a database.
 ///
 /// Where the server says that a connection is cannot be trusted while it runs something: 5.7 says
 /// that whoever reads the triggers of the server is in each database in turn, and that may be
-/// another project. So a connection is closed when there is no doubt: at rest, or of the role,
-/// which can be nowhere else. In two looks, because the place and the statement that the server
-/// tells may be of two instants. Any other has to stay there with one statement for `HELD`. What is
-/// still there after `LEAVES` is an error, and not something to go on with.
+/// another project. So a connection is closed when there is no doubt: it is of the role, which can
+/// be nowhere else, or it was seen there at rest and has not left. In two looks, because the place
+/// and the statement that the server tells may be of two instants. Any other has to stay there with
+/// one statement for `HELD`. What is still there after `LEAVES` is an error, and not something to go
+/// on with.
 fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
     const HELD: Duration = Duration::from_secs(2);
     const LEAVES: Duration = Duration::from_secs(8);
@@ -180,21 +183,21 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
             let Some(id) = row.get::<u64, _>(0).filter(|id| *id != own) else {
                 continue;
             };
-            if !text(row, 3).is_some_and(|db| db.eq_ignore_ascii_case(place.database)) {
+            // It may name the database in its statements, and be in none.
+            let is_role = place.role.is_some() && text(row, 1).as_deref() == place.role;
+            let is_there = text(row, 3).is_some_and(|db| db.eq_ignore_ascii_case(place.database));
+            if !is_role && !is_there {
                 continue;
             }
-            let is_role = place.role.is_some() && text(row, 1).as_deref() == place.role;
             let at_rest = text(row, 4).as_deref() == Some("Sleep");
-            let statement = (!at_rest).then(|| text(row, 7).unwrap_or_default());
+            let statement = text(row, 7).filter(|_| !at_rest).unwrap_or_default();
             let last = before.remove(&id);
-            let is_known = last.is_some();
-            let held = last.filter(|seen| seen.statement == statement);
-            let closes = match (&held, &statement) {
-                _ if is_role => is_known,
-                (Some(_), None) => true,
-                (Some(seen), Some(sql)) => seen.since.elapsed() >= HELD && !reads_definitions(sql),
-                (None, _) => false,
-            };
+            let since = (last.as_ref())
+                .filter(|seen| seen.statement == statement)
+                .map_or_else(Instant::now, |seen| seen.since);
+            let rested = last.as_ref().is_some_and(|seen| seen.rested);
+            let held = since.elapsed() >= HELD && !reads_definitions(&statement);
+            let closes = last.is_some() && (is_role || rested || held);
             if closes {
                 match conn.query_drop(format!("KILL {id}")) {
                     // It ended by itself.
@@ -202,8 +205,13 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
                     done => done.context("failed to close the connections of the services")?,
                 }
             }
-            let since = held.map_or_else(Instant::now, |seen| seen.since);
-            now.insert(id, Seen { statement, since });
+            let rested = rested || at_rest;
+            let seen = Seen {
+                statement,
+                since,
+                rested,
+            };
+            now.insert(id, seen);
         }
         let first = first.get_or_insert_with(|| now.keys().copied().collect());
         first.retain(|id| now.contains_key(id));
@@ -213,12 +221,11 @@ fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
         if began.elapsed() >= LEAVES {
             let row = all.iter().find(|row| row.get(0) == Some(*id));
             let user = row.and_then(|row| text(row, 1)).unwrap_or_default();
-            let doing = now[id].statement.as_deref().unwrap_or("nothing");
             bail!(
                 "connection {id} of the user '{user}' has been in the database '{}' for {} s and could not be closed, so it is not put back: it runs `{}`. End it, or let the service connect with database.role",
                 place.database,
                 LEAVES.as_secs(),
-                doing.chars().take(100).collect::<String>()
+                now[id].statement.chars().take(100).collect::<String>()
             );
         }
         before = now;
@@ -671,7 +678,7 @@ mod tests {
     /// connection is in each one meanwhile. A view, a procedure or a function hides what it reads.
     #[test]
     fn only_who_is_in_the_database_is_closed() {
-        let Ok(url) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
             return;
         };
         let name = format!("t{}_closed", std::process::id());
@@ -728,6 +735,17 @@ mod tests {
                     assert!(service.query_drop("INSERT INTO a0 VALUES (1)").is_err());
                 }
             }
+            // One that never stops, with another statement each time.
+            let mut stream = service();
+            let stream = scope.spawn(move || {
+                for i in 0.. {
+                    stream.query_drop(format!("DO SLEEP(0.01), {i}"))?;
+                }
+                Ok::<_, mysql::Error>(())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            close_connections(&mut conn, at(&name)).unwrap();
+            assert!(stream.join().unwrap().is_err());
             // In the middle of a statement, once it is sure that it stays.
             let mut slow = service();
             let slow = scope.spawn(move || slow.query_drop("DO SLEEP(30)"));
@@ -751,7 +769,7 @@ mod tests {
 
     #[test]
     fn a_database_is_not_put_back_with_someone_at_work_in_it() {
-        let Ok(url) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
             return;
         };
         let name = format!("t{}_work", std::process::id());
@@ -772,11 +790,51 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("SELECT SLEEP(20)"), "{why}");
-        // With the role there is no doubt.
-        let (database, role) = (&*name, Some("root"));
-        close_connections(&mut conn, Place { database, role }).unwrap();
+        conn.query_drop(format!("KILL {id}")).unwrap();
         assert!(busy.join().unwrap().is_err());
         mysql_db::run_all(&mut conn, &format!("DROP DATABASE {name}")).unwrap();
+    }
+
+    /// The role reaches nothing else, so it is closed wherever the server says that it is.
+    #[test]
+    fn whoever_is_of_the_role_is_closed() {
+        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+            return;
+        };
+        let name = format!("t{}_roles", std::process::id());
+        let port = mysql_db::parse_url(&url).unwrap().get_tcp_port();
+        let db: DatabaseConfig = serde_yaml::from_str(&format!(
+            "{{ kind: mysql, port: {port}, database: {name}, role: {{ name: {name}, password: verify-r }} }}"
+        ))
+        .unwrap();
+        let mut conn = admin(&url).unwrap();
+        let sql = format!("CREATE DATABASE {name}; CREATE TABLE {name}.a (id INT)");
+        mysql_db::run_all(&mut conn, &sql).unwrap();
+        grant_role(&mut conn, &db, &name).unwrap();
+        let role_url = mysql_db::url_of(&db, port).unwrap();
+        let (nowhere, _) = role_url.rsplit_once('/').unwrap();
+        let started = Instant::now();
+        let services = [
+            "SELECT 1",
+            "DO SLEEP(30)",
+            "SELECT SLEEP(30) FROM information_schema.SCHEMATA LIMIT 1",
+        ]
+        .map(|sql| {
+            let mut service = mysql_db::connect(nowhere, None).unwrap();
+            std::thread::spawn(move || {
+                let _ = service.query_drop(sql);
+                std::thread::sleep(Duration::from_secs(2));
+                service.query_drop("SELECT 1").is_err()
+            })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        close_connections(&mut conn, Place::of(&db, &name)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        for service in services {
+            assert!(service.join().unwrap());
+        }
+        let drop = format!("DROP DATABASE {name}; DROP USER '{name}'@'%'");
+        mysql_db::run_all(&mut conn, &drop).unwrap();
     }
 
     #[test]
