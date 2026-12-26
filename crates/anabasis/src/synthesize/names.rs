@@ -52,7 +52,7 @@ pub(super) fn name_problems(map: &ActionMap) -> Vec<String> {
     let mut used = BTreeSet::new();
     for (place, observe) in &observed {
         if place == DEFAULTS {
-            problems.extend(of_the_model(observe).map(|p| format!("{place}: {p}")));
+            problems.extend(of_the_model(observe, &saved).map(|p| format!("{place}: {p}")));
         }
         let (mut named, mut probes) = (Vec::new(), BTreeSet::new());
         names_in(&observe["state"], &mut named, &mut probes);
@@ -78,7 +78,9 @@ pub(super) fn name_problems(map: &ActionMap) -> Vec<String> {
     for (name, probe) in map.formal.probes.iter().filter(|(n, _)| used.contains(*n)) {
         let mut named = Vec::new();
         let probe_json = serde_json::to_value(probe).unwrap_or_default();
-        problems.extend(of_the_model(&probe_json).map(|p| format!("formal.probes.{name}: {p}")));
+        problems.extend(
+            of_the_model(&probe_json, &saved).map(|p| format!("formal.probes.{name}: {p}")),
+        );
         names_in(&probe_json, &mut named, &mut BTreeSet::new());
         for name_in in named.iter().filter(|n| !is_known(n, &saved)) {
             let place = format!("formal.probes.{name}");
@@ -96,7 +98,9 @@ pub(super) fn name_problems(map: &ActionMap) -> Vec<String> {
             }
         }
     }
-    problems.into_iter().collect()
+    // What the model gives has no name of its own to show.
+    let shown = problems.into_iter().map(|p| p.replace(STAND_IN_NAME, "*"));
+    shown.collect()
 }
 
 const DEFAULTS: &str = "formal.observe_defaults";
@@ -196,13 +200,13 @@ fn of_the_step(text: &str) -> String {
 }
 
 /// Refuses what only a step has: the probes and the defaults are the same for all of them.
-fn of_the_model(value: &Value) -> impl Iterator<Item = String> {
+fn of_the_model(value: &Value, saved: &[String]) -> impl Iterator<Item = String> {
     static MODEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z_][^{}]*?)\s*\}\}").unwrap());
     let text = value.to_string();
     let names: BTreeSet<String> = (MODEL.captures_iter(&text))
         .map(|c| c[1].to_string())
-        .filter(|name| is_from_model(name))
+        .filter(|name| is_from_model(name) && !saved.contains(name))
         .collect();
     names.into_iter().map(|name| {
         format!(

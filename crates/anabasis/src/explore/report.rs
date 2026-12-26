@@ -276,7 +276,7 @@ impl ExploreReport {
         if self.read_nothing > 0 {
             own.push(format!(
                 "{} of {} walks that passed read nothing of the service, so any service would pass \
-                 them: what they would read needs a name that no step of theirs had saved",
+                 them: a name that no step of theirs had saved, or a value that `omit_if_null` left out",
                 self.read_nothing, self.passed_runs
             ));
         }

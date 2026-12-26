@@ -1431,6 +1431,7 @@ calls:
             read,
         ),
         ("{ run_id: id }", sql("{{run_id}}"), read),
+        ("{ action: id }", sql("{{action}}"), read),
     ] {
         let ok = map(save, &probe, state);
         assert!(ok.is_ok(), "{save} {probe} {state}: {}", ok.unwrap_err());
@@ -1522,7 +1523,7 @@ calls:
     let why = map("{{maed}}", "var.typo_{{param.0}}").unwrap_err();
     assert!(why.contains("nothing saves '{{maed}}'"), "{why}");
     assert!(
-        why.contains("calls.Pay: observe: nothing saves '{{typo_"),
+        why.contains("calls.Pay: observe: nothing saves '{{typo_*}}'"),
         "{why}"
     );
 }
