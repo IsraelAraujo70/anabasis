@@ -179,6 +179,24 @@ pub enum FormalProbe {
     },
 }
 
+impl FormalProbe {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            FormalProbe::Sql { .. } => "sql",
+            FormalProbe::Http { .. } => "http",
+            FormalProbe::Redis { .. } => "redis",
+            FormalProbe::Exec { .. } => "exec",
+            FormalProbe::Dynamodb { .. } => "dynamodb",
+            FormalProbe::Sqs { .. } => "sqs",
+        }
+    }
+
+    /// Whether it may name `{{run_id}}` and the others of the run, as the steps of the same type.
+    pub(crate) fn takes_run_names(&self) -> bool {
+        matches!(self.kind(), "exec" | "dynamodb" | "sqs")
+    }
+}
+
 fn default_get_method() -> HttpMethod {
     HttpMethod::Get
 }

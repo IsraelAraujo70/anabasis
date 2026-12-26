@@ -8,9 +8,10 @@ use everystate::conform::REST_KEY;
 use serde_json::{Map, Value};
 
 use crate::json_match::placeholders;
+use crate::lifecycle::is_run_name;
 use crate::spec::{
     Actor, BurstAction, HttpStep, ObserveDefaults, ObserveSpec, ReproductionSpec, Step,
-    is_projection_descriptor, reads_something,
+    is_projection_descriptor, takes_a_value,
 };
 
 use super::action_map::{ActionMap, How};
@@ -241,7 +242,9 @@ impl<'a> Observer<'a> {
     fn readable(&self, obs: &ObserveSpec, sources: Sources) -> Result<ObserveSpec> {
         let mut usable: BTreeSet<&str> = BTreeSet::new();
         for (name, probe) in &self.map.formal.probes {
-            if self.is_saved(&serde_json::to_string(probe)?) {
+            let mut names = placeholders(&serde_json::to_string(probe)?);
+            names.retain(|n| !(probe.takes_run_names() && is_run_name(n)));
+            if names.is_subset(&self.saved) {
                 usable.insert(name);
             }
         }
@@ -268,7 +271,7 @@ impl<'a> Observer<'a> {
         sources: Sources,
     ) -> Option<Value> {
         if let Value::Array(items) = expr
-            && items.iter().any(reads_something)
+            && items.iter().any(takes_a_value)
         {
             let whole = Sources {
                 literals: true,
@@ -278,7 +281,9 @@ impl<'a> Observer<'a> {
             return items.collect::<Option<Vec<_>>>().map(Value::Array);
         }
         let Value::Object(map) = expr else {
-            return (sources.literals && self.is_saved(&expr.to_string())).then(|| expr.clone());
+            // A `{{var}}` is what some step saved, and not a constant.
+            let is_read = sources.literals || takes_a_value(expr);
+            return (is_read && self.is_saved(&expr.to_string())).then(|| expr.clone());
         };
         if map.is_empty() {
             return sources.literals.then(|| expr.clone());
@@ -289,7 +294,8 @@ impl<'a> Observer<'a> {
             let name = rest.split('.').next().unwrap_or_default();
             let known = match kind {
                 "probe" => usable.contains(name),
-                "var" => self.saved.contains(name),
+                // `var.{{which}}`: which one it is, the run tells.
+                "var" => name.contains("{{") || self.saved.contains(name),
                 _ => sources.step,
             };
             return (known && self.is_saved(&expr.to_string())).then(|| expr.clone());
@@ -325,7 +331,7 @@ fn may_show(observe: &ObserveSpec, [last, before, after]: [&State; 3]) -> bool {
         match read {
             Value::Object(map) if !is_projection_descriptor(map) => {
                 let whole = !map.contains_key(REST_KEY);
-                (whole && changed && reads_something(read))
+                (whole && changed && takes_a_value(read))
                     || map.iter().any(|(key, read)| {
                         // The model does not know the value of a variable of the test.
                         let known = placeholders(key).is_empty();
@@ -340,7 +346,7 @@ fn may_show(observe: &ObserveSpec, [last, before, after]: [&State; 3]) -> bool {
                         !known || differs(read, [last.as_ref(), before.as_ref(), after.as_ref()])
                     })
             }
-            _ => changed && reads_something(read),
+            _ => changed && takes_a_value(read),
         }
     }
     let mut vars = observe.state.iter();
@@ -349,24 +355,26 @@ fn may_show(observe: &ObserveSpec, [last, before, after]: [&State; 3]) -> bool {
 
 /// Adds the names under every `save` of `steps`.
 pub(crate) fn saved_vars(steps: &[Step], out: &mut BTreeSet<String>) {
-    fn walk(value: &Value, out: &mut BTreeSet<String>) {
-        match value {
-            Value::Object(map) => {
-                for (key, inner) in map {
-                    match inner {
-                        Value::Object(names) if key == "save" => out.extend(names.keys().cloned()),
-                        Value::String(name) if key == "save" => {
-                            out.insert(name.clone());
-                        }
-                        _ => walk(inner, out),
+    for step in steps {
+        saved_in(&serde_json::to_value(step).unwrap_or_default(), out);
+    }
+}
+
+/// Adds the names under every `save` in `value`.
+pub(super) fn saved_in(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                match inner {
+                    Value::Object(names) if key == "save" => out.extend(names.keys().cloned()),
+                    Value::String(name) if key == "save" => {
+                        out.insert(name.clone());
                     }
+                    _ => saved_in(inner, out),
                 }
             }
-            Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
-            _ => {}
         }
-    }
-    for step in steps {
-        walk(&serde_json::to_value(step).unwrap_or_default(), out);
+        Value::Array(items) => items.iter().for_each(|item| saved_in(item, out)),
+        _ => {}
     }
 }

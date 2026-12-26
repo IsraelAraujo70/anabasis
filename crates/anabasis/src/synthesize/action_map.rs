@@ -14,6 +14,7 @@ use crate::spec::{
     Requires, StatusExpect, nothing_read, reads_something, validate_refused,
 };
 
+use super::names::name_problems;
 use super::short_form::{full_step, wait_step};
 use super::step_check::step_problems;
 
@@ -201,7 +202,14 @@ impl ActionMap {
             problems.extend(added.err().map(|e| format!("{e:#}")));
         }
         match map.check_hidden() {
-            Ok(()) => problems.extend(step_problems(&map, None)),
+            Ok(()) => {
+                // What an action that could not be read saves is not known.
+                let all_read = problems.is_empty();
+                problems.extend(step_problems(&map, None));
+                if all_read {
+                    problems.extend(name_problems(&map));
+                }
+            }
             Err(e) => problems.push(e.to_string()),
         }
         refuse(&problems)?;

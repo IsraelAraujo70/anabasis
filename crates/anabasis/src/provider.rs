@@ -226,9 +226,11 @@ pub fn start_providers_waiting(
         running.logs.push(RawLog(log_path.clone()));
         running.logs.push(RawLog(out_path.clone()));
 
+        // It runs in the folder of the evidence, where a path from ours is of nothing.
+        let whole_log = crate::lifecycle::absolutize_path(&log_path)?;
         let substitute = |val: &str| match val {
             "{port}" => port.to_string(),
-            "{log}" => log_path.display().to_string(),
+            "{log}" => whole_log.display().to_string(),
             other => other.to_string(),
         };
 

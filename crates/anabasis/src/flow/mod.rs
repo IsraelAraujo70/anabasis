@@ -343,12 +343,14 @@ impl FlowFile {
         Some(&self.model.rules[rule])
     }
 
-    /// The modules of a check by file name, the one to run first.
+    /// The modules of a check by file name, the one to run first. They are those that
+    /// [`FlowFile::write_model`] writes, without the comments, which have lines of the file: an
+    /// edit that changes no more than those gives the same text.
     pub fn modules(&self, check: usize) -> Vec<(String, String)> {
         let model = &self.model;
-        let mut all = vec![(format!("{}.tla", model.module), model.tla.clone())];
+        let mut all = vec![(format!("{}.tla", model.module), no_comments(&model.tla))];
         if let (Some(_), Some(s)) = (model.checks[check].scenario, &model.scenarios) {
-            all.insert(0, (format!("{}.tla", s.module), s.tla.clone()));
+            all.insert(0, (format!("{}.tla", s.module), no_comments(&s.tla)));
         }
         all
     }
@@ -608,6 +610,12 @@ pub struct About {
     pub mutant: Option<(String, usize)>,
     /// The sentence that the mutant must break.
     pub breaks: Option<String>,
+}
+
+/// A model that was generated, where a comment is always a line of its own.
+fn no_comments(tla: &str) -> String {
+    let lines = tla.split_inclusive('\n');
+    lines.filter(|l| !l.starts_with("\\* ")).collect()
 }
 
 fn cfg_with_rules(cfg: &str, rules: &[&str]) -> String {

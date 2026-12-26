@@ -196,7 +196,7 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 | `start` | `Option<String>` | Shell command to start the service (Level 1 managed process). Requires `port` (or `url` with explicit port). |
 | `stop` | `Option<String>` | Optional shell command to stop the service. It runs first, and then what `start` began is killed, with the processes that it started (on Linux, see [3.7](#37-providers-optional)). |
 | `port` | `Option<u16>` | Base loopback TCP port (`1..=65535`). In Level 2, shifted by `slots.port_offset` per slot. |
-| `healthcheck` | `Option<HealthcheckConfig>` | `{ path: String, status?: u16 (default 200), timeout_s?: u64 (default 30), interval_ms?: u64 (default 500) }`. `path` must start with `/`. |
+| `healthcheck` | `Option<HealthcheckConfig>` | `{ path: String, status?: u16 (default 200), timeout_s?: u64 (default 30), interval_ms?: u64 (default 500) }`. `path` must start with `/`. `interval_ms` is between two answers that are not the expected one. While nobody answers, it looks every 50 ms, or every `interval_ms` when that is less. |
 | `cwd` | `Option<String>` | Working directory for `start`/`stop`. |
 | `env` | `BTreeMap<String, String>` | Static or templated env vars passed to `start`. |
 | `log_file` | `Option<String>` | Path template (relative to worktree/cwd) read by `log` steps. |
@@ -1485,7 +1485,8 @@ calls:
   `formal.initial` and the action's own `observe`. Values taken from the
   response (`step.*`) and constants are left out, since they describe a success.
 - What needs a variable that no earlier step saved is not read. When nothing can
-  be read, the call is judged by its status alone.
+  be read, the call is judged by its status alone. A name that no step of the map
+  saves is an error (Section 5.4).
 - The calls do not count toward `--max-depth` or action coverage.
   `forbidden_calls` in `explore.json` says how many were made.
 
@@ -1827,6 +1828,17 @@ lists in `not_driven` the internal actions of a trace that no step shows, in `sk
 stops when the trace needs an action that is not in the map. A name that the model
 does not have is refused (exit `3`).
 
+**A name in a probe or in `state` has to come from somewhere.** `{{order_id}}` is what a step
+saved. Until a walk gets to that step, what needs it is not read. A name that no step of the
+map saves is refused (exit `3`), with its place, by `explore` and by `synthesize`: in a probe that
+the map uses, in the `state` and the keys of `formal.observe_defaults`, `formal.initial` and an `observe`, and in
+`from: var.<name>`. `{{run_id}}` and the other names of the run (`slot`, `random_uuid`, `workdir`, `worktree`, `sha`,
+`sha7` with a `repo`, `containers.<name>.port`, `.url` and `.ports.<name>`, `services.<name>.port` and `.url`, `ports.<name>`,
+`database.port`, `redis.port`, `aws.endpoint`, `aws.region`, `aws.table_prefix`) are known in a probe of type `exec`,
+`dynamodb` or `sqs`, and nowhere else: there they are refused too, unless a step saves them. A probe and
+`formal.observe_defaults` are the same for every step, so `{{param.0}}`, `{{state.x}}` and `{{action}}` are refused in
+them, and so is a probe that `formal.probes` does not have.
+
 **Errors in a map** are all reported at once, each with its action, before a
 service starts (exit `3`): every step is read when the map is loaded, and
 `explore` checks it against `anabasis.yaml`. An error that may be about a value
@@ -1979,6 +1991,11 @@ the command to run instead, with the arguments they were given.
   `explore.md` has the same table. `--allow-unanswered <N|P%>` (default `0`) accepts up to
   `N` of them, or `P%` of `iterations`, and the reports still say how many there were. It
   never accepts one with cause `product`, nor makes a pass of a run in which nothing passed.
+  A walk that passed and took no value from the service, by the rule of Section 5.1 (a constant and what
+  `formal.initial` reads do not count, nor does a value that came as nothing and `omit_if_null` left out), would pass with any service. `read_nothing` counts them and a
+  warning says how many. When they are all that passed, the exit code is `2`. When no
+  action was seen done by the service, as when the test did them all (`simulated`), a warning
+  says so, and the exit code does not change.
   A walk that the environment cut short (cause `environment`) is made once more, on a new
   environment, and the second run is the one that counts; `repeated_walks` says how many
   were repeated, how many were `answered` then, and why the first was. After a repeat that
