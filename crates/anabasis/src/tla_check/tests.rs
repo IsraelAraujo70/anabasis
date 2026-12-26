@@ -1834,16 +1834,12 @@ never('impossible', () => s.a > 50)
     let baseline = run_single(&p_idle, None, &options()).unwrap();
     assert_eq!(baseline.checks[0].status, ItemStatus::Ok);
     let exact_states = baseline.checks[0].distinct_states;
-    let safe_mem_mb = (everystate::memlimit::used().unwrap_or(0) >> 20)
-        .saturating_add(256)
-        .max(256);
     let tight = run_single(
         &p_idle,
         None,
         &CheckOptions {
             workers: Some(2),
             max_states: Some(exact_states),
-            max_memory_mb: Some(safe_mem_mb),
             timeout_s: Some(5),
             ..options()
         },
@@ -1862,12 +1858,13 @@ never('impossible', () => s.a > 50)
     );
 }
 
-/// Interaction between `Watch::multi_rule` and `#326` cancellation (absolute memory ceiling and
-/// timeout): when rule 1 violates early and the shared search hits memory or timeout before rule 2
-/// violates, rule 1 must report `violates` (Ok) and rule 2 must report `budget` (never `pass`),
-/// for both 1 and 4 workers.
+/// Interaction between `Watch::multi_rule` and `#326` timeout cancellation: when rule 1 violates
+/// early and the shared search hits timeout before rule 2 violates, rule 1 must report `violates`
+/// (Ok) and rule 2 must report `budget` (never `pass`), for both 1 and 4 workers.
+/// (The absolute memory-ceiling counterpart runs in its own subprocess in `tests/check_e2e.rs` so
+/// concurrent `--lib` tests in the same process cannot consume its memory headroom.)
 #[test]
-fn multi_rule_early_violation_then_memory_or_timeout_budget_never_reports_pass() {
+fn multi_rule_early_violation_then_timeout_budget_never_reports_pass() {
     let dir = tempfile::tempdir().unwrap();
     // Design passes in 1 state (`!bug` refuses every action). In the mutant, rule 1 (`early`)
     // violates at depth 2 while rule 2 (`never_hit`) never violates across an unbounded state space.
@@ -1890,7 +1887,6 @@ never('never_hit', () => s.early < 0)
 "#;
     let path = write(dir.path(), "cross_budget.ts", flow);
 
-    // 1) Timeout ceiling: rule 1 violates early, rule 2 hits Budget(Timeout), never Pass.
     for workers in [1, 4] {
         let out = run_single(
             &path,
@@ -1924,48 +1920,5 @@ never('never_hit', () => s.early < 0)
         );
         assert_eq!(out.checks[2].actual.verdict, "budget");
         assert_eq!(out.checks[2].actual.budget, Some("timeout"));
-    }
-
-    // 2) Absolute memory ceiling: set just above current process RSS so the design (1 state)
-    //    passes, rule 1 violates early, and unbounded growth trips MaxMemory before rule 2.
-    if everystate::memlimit::used().is_some() {
-        for workers in [1, 4] {
-            everystate::memlimit::reclaim();
-            let base_mb = everystate::memlimit::used().unwrap() >> 20;
-            let ceiling_mb = base_mb.saturating_add(24).max(32);
-            let out = run_single(
-                &path,
-                None,
-                &CheckOptions {
-                    workers: Some(workers),
-                    max_memory_mb: Some(ceiling_mb),
-                    max_states: Some(50_000_000),
-                    timeout_s: Some(30),
-                    ..options()
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                out.checks[0].status,
-                ItemStatus::Ok,
-                "memory workers={workers} ceiling={ceiling_mb}MB design: {:?}",
-                out.checks[0]
-            );
-            assert_eq!(
-                out.checks[1].status,
-                ItemStatus::Ok,
-                "memory workers={workers} ceiling={ceiling_mb}MB rule 1: {:?}",
-                out.checks[1]
-            );
-            assert_eq!(out.checks[1].actual.verdict, "violates");
-            assert_eq!(
-                out.checks[2].status,
-                ItemStatus::Budget,
-                "memory workers={workers} ceiling={ceiling_mb}MB rule 2 must be Budget, never Pass: {:?}",
-                out.checks[2]
-            );
-            assert_eq!(out.checks[2].actual.verdict, "budget");
-            assert_eq!(out.checks[2].actual.budget, Some("max_memory"));
-        }
     }
 }

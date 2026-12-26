@@ -305,3 +305,80 @@ fn small_checks_still_pass_after_a_large_check_hits_memory_limit() {
         assert_eq!(checks[idx]["distinct_states"], 11);
     }
 }
+
+#[test]
+fn multi_rule_early_violation_then_memory_limit_in_subprocess_never_reports_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let flow = r#"
+import { flow, limits, many, mutant, never, one, POST, refused } from 'anabasis'
+limits({ states: 50_000_000, memoryMb: 4096 })
+const items = many('Item', 6, { n: 0, a: 0, b: 0 })
+const s = one('S', { early: 0 })
+const bug = mutant('unbounded growth', 'early', 'never_hit')
+flow('grow', items, async (it) => {
+  await POST('/grow', { it })
+  if (!bug) return refused()
+  it.n += 1
+  it.a += 1
+  it.b += 1
+  if (it.n >= 2) s.early += 1
+})
+never('early', () => s.early > 0)
+never('never_hit', () => s.early < 0)
+"#;
+    let flow_path = dir.path().join("cross_budget.ts");
+    std::fs::write(&flow_path, flow).unwrap();
+
+    for workers in ["1", "4"] {
+        let out = Command::new(ANABASIS_BIN)
+            .args([
+                "check",
+                flow_path.to_str().unwrap(),
+                "--workers",
+                workers,
+                "--max-memory-mb",
+                "80",
+                "--max-states",
+                "50000000",
+                "--timeout-s",
+                "30",
+            ])
+            .output()
+            .expect("run anabasis check");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "workers={workers}: expected exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse check json");
+        let checks = report["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 3, "workers={workers}: {report}");
+        assert_eq!(
+            checks[0]["status"], "ok",
+            "workers={workers}: {}",
+            checks[0]
+        );
+        assert_eq!(checks[0]["actual"]["verdict"], "pass");
+        assert_eq!(
+            checks[1]["status"], "ok",
+            "workers={workers}: {}",
+            checks[1]
+        );
+        assert_eq!(checks[1]["actual"]["verdict"], "violates");
+        assert_eq!(checks[1]["actual"]["invariant"], "Never_early");
+        assert_eq!(
+            checks[2]["status"], "budget",
+            "workers={workers}: rule 2 must be Budget, never Pass: {}",
+            checks[2]
+        );
+        assert_eq!(checks[2]["actual"]["verdict"], "budget");
+        assert_eq!(checks[2]["actual"]["budget"], "max_memory");
+        assert!(
+            checks[2]["distinct_states"].as_u64().unwrap_or(0) > 0,
+            "workers={workers}: expected mid-search progress before hitting ceiling: {}",
+            checks[2]
+        );
+    }
+}
