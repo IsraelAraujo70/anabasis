@@ -15,12 +15,18 @@ concurrency:
 jobs:
   action:
     runs-on: ubuntu-24.04
+    env:
+      # Debug symbols inflate the dev binary to ~260 MB, slowing `cargo build`,
+      # `npm pack`, and all 8 local `npm install` steps in this workflow.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: action-linux-debug0
       - run: node npm/scripts/versions.mjs
       - run: cargo build --locked -p anabasis
       # Pack the locally built binary into npm tarballs so `uses: ./` installs
@@ -31,6 +37,7 @@ jobs:
           version=$(node npm/scripts/versions.mjs)
           mkdir -p bins/x86_64-unknown-linux-musl
           cp target/debug/anabasis bins/x86_64-unknown-linux-musl/
+          strip --strip-unneeded bins/x86_64-unknown-linux-musl/anabasis
           (cd bins/x86_64-unknown-linux-musl && sha256sum anabasis > anabasis.sha256)
           node npm/scripts/pack.mjs --binaries bins --out npm-dist --only linux-x64
           pkg="$GITHUB_WORKSPACE/npm-dist/anabasis-$version.tgz $GITHUB_WORKSPACE/npm-dist/israelaraujo70-anabasis-linux-x64-$version.tgz"
