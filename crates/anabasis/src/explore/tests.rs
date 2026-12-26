@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -499,6 +499,70 @@ fn reground_trace_recalculates_states_and_rejects_invalid_deletions() {
     assert!(FailureKind::FormalMismatch.matches_for_shrink(&inv_a));
     assert!(!FailureKind::FormalMismatch.matches_for_shrink(&FailureKind::ConcreteProof));
     assert!(FailureKind::ConcreteProof.matches_for_shrink(&FailureKind::ConcreteProof));
+}
+
+/// Three requests are sent together: the service may take them in any of six orders.
+#[test]
+fn a_burst_of_three_commutes_only_when_every_order_works() {
+    let tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
+    let dir = tempfile::tempdir().unwrap();
+    let action_map = wallet_action_map();
+    let commutes = |balance: u32| {
+        let cfg = dir.path().join(format!("{balance}.cfg"));
+        let constants = "Txs = {t1, t2, t3} Amount = 3 Fee = 1 InitialBalance =";
+        std::fs::write(
+            &cfg,
+            format!("SPECIFICATION Spec\nCONSTANTS {constants} {balance}\n"),
+        )
+        .unwrap();
+        let driver = ModelDriver::spawn(
+            build_probe_formal_spec(&tla, Some(&cfg), &action_map).unwrap(),
+            FormalDefaults::default(),
+            vec![tla.parent().unwrap().to_path_buf()],
+            &action_map,
+            7,
+        )
+        .unwrap();
+        let mut found = BTreeMap::new();
+        for _ in 0..100 {
+            let trace = driver.generate_trace(6, 0.0, &BTreeSet::new()).unwrap();
+            for event in trace.events {
+                if let CandidateEvent::Sequential {
+                    act_idx,
+                    transition,
+                    ..
+                } = event
+                {
+                    found.insert(transition.action_label.unwrap(), act_idx);
+                }
+            }
+        }
+        let burst = ["OpenAndDebit(t1)", "FailAndReverse(t2)", "OpenAndDebit(t3)"];
+        let plan = vec![
+            EventPlan::Sequential {
+                act_idx: found["OpenAndDebit(t2)"],
+            },
+            EventPlan::ConcurrentBurst {
+                act_indices: burst.iter().map(|label| found[*label]).collect(),
+                commuting: true,
+            },
+        ];
+        let trace = driver
+            .reground_trace(0, plan)
+            .unwrap()
+            .expect("each action is enabled");
+        matches!(
+            trace.events[1],
+            CandidateEvent::ConcurrentBurst {
+                commuting: true,
+                ..
+            }
+        )
+    };
+    // After t2 opens there is money for t1 and t3, or for one of them until t2 is reversed: then
+    // it works in the order of the burst and in the opposite one, and not in "t1, t3, t2".
+    assert!(commutes(12));
+    assert!(!commutes(8));
 }
 
 #[test]
