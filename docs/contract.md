@@ -847,7 +847,7 @@ all evidence (including prior lines via final rewrite).
 
 13. **`chaos`** (frozen):
     - Controls a declared `chaos_providers` server (`provider: <name>`) with `action`:
-      - `set_fault`: installs a `ChaosFault` (`normal`, `status`, `delay` `1..=30000ms` with optional nested `inner`, `timeout_after_accept` with `hold_ms` and optional `callback`, `drop`, `duplicate` `2..=5` times with `callback`, or `reorder` `2..=10` buffer with optional `order` permutation and `callback`), optionally scoped by `route_path`, `skip_calls`, and `for_calls`.
+      - `set_fault`: installs a `ChaosFault` (`normal`, `status`, `delay` `1..=30000ms` with optional nested `inner`, `timeout_after_accept` with `hold_ms` and optional `callback`, `drop`, `duplicate` `2..=5` times with `callback`, or `reorder` `2..=10` buffer with optional `order` permutation and `callback`), optionally scoped by `route_path`, `skip_calls`, and `for_calls`. When the callback of a fault takes from the request something that it does not have (`{{request.body.<path>}}`), it is not sent, and the run is `Inconclusive` (cause `spec`) at that step.
       - `reset`: restores normal routing (optional `clear_calls: true`).
       - `deliver`: immediately dispatches `callback` or `callbacks` (with optional `duplicate`, `delay_between_ms`, `reorder`, `order`) to a declared loopback service using `{{request.body.<path>}}` and `{{call_index}}` templates.
       - `flush`: flushes buffered reordered callbacks.

@@ -236,6 +236,61 @@ fn timeout_after_accept_fires_callback_and_closes_without_response() {
     assert_eq!(cbs[0]["headers"]["x-call"], "1");
 }
 
+/// A provider whose fault sends `path` and `body`, made from a request, twice.
+fn gateway_that_calls_back(path: &str, body: Option<Value>) -> RunningChaosProviders {
+    let cfg = ChaosProviderConfig {
+        name: "gw".into(),
+        env_var: None,
+        port: None,
+        routes: vec![],
+    };
+    let running = start_chaos_providers(&[cfg], &EnvGuardConfig::default(), Ok, None).unwrap();
+    let fault = ChaosFault::Duplicate {
+        times: 2,
+        delay_between_ms: None,
+        callback: ChaosCallback {
+            service: "app".into(),
+            method: HttpMethod::Post,
+            path: path.into(),
+            headers: BTreeMap::new(),
+            body,
+            body_text: None,
+        },
+    };
+    running.handles()["gw"]
+        .set_fault(fault, None, 0, None)
+        .unwrap();
+    running
+}
+
+#[test]
+fn the_reason_of_a_callback_not_sent_has_nothing_of_the_request() {
+    let running = gateway_that_calls_back("/hook/{{request.body.key}}", None);
+    let gw = &running.handles()["gw"];
+    let _ = ureq::post(&format!("{}/pay", gw.url())).send_json(json!({ "key": "hunter2\n" }));
+    let why = gw.callback_error().unwrap();
+    assert!(
+        why.contains("control chars") && !why.contains("hunter2"),
+        "{why}"
+    );
+}
+
+#[test]
+fn whoever_sees_the_call_sees_that_its_callback_was_not_sent() {
+    // It takes a while to find that the last one is missing.
+    let mut body = vec![json!("x"); 50_000];
+    body.push(json!("{{request.body.id}}"));
+    let running = gateway_that_calls_back("/hook", Some(Value::Array(body)));
+    let gw = running.handles()["gw"].clone();
+    let url = format!("{}/pay", gw.url());
+    let service = std::thread::spawn(move || ureq::post(&url).send_json(json!({})).is_ok());
+    while gw.calls().is_empty() {
+        std::thread::yield_now();
+    }
+    assert!(gw.callback_error().is_some());
+    let _ = service.join();
+}
+
 #[test]
 fn drop_closes_immediately_with_accepted_false() {
     let cfg = ChaosProviderConfig {

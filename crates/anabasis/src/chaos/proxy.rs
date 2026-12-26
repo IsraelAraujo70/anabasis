@@ -11,7 +11,7 @@ use crate::runner::method_name;
 
 use super::callback::{apply_reorder, deliver_rendered_callback, now_epoch_ms, render_callback};
 use super::controller::{ActiveFaultRule, ChaosServerInner, RenderedCallback};
-use super::rules::{ChaosCallRecord, ChaosFault, ChaosRoute};
+use super::rules::{ChaosCallRecord, ChaosCallback, ChaosFault, ChaosRoute};
 use super::{MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES};
 
 // -----------------------------------------------------------------------------
@@ -100,6 +100,12 @@ fn execute_fault_for_request(
 ) {
     let fault_label = fault.kind_name();
     let timestamp_ms = now_epoch_ms();
+    // Before any delay and before the call is recorded, so that a step that saw the call, or got
+    // tired of waiting for its answer, finds the error.
+    let mut callbacks = Vec::new();
+    fault.collect_callbacks(&mut callbacks);
+    let callback =
+        (callbacks.first()).and_then(|cb| render_fault_callback(inner, cb, &req.body, call_index));
 
     // Unwrap nested Delay faults deterministically while staying interruptible on Drop.
     let mut active = fault;
@@ -162,8 +168,7 @@ fn execute_fault_for_request(
             );
             let _ = stream.shutdown(Shutdown::Both);
         }
-        ChaosFault::TimeoutAfterAccept { hold_ms, callback } => {
-            let req_body = req.body.clone();
+        ChaosFault::TimeoutAfterAccept { hold_ms, .. } => {
             // Record accepted: true immediately (simulating provider persisted the operation).
             record_call(
                 inner,
@@ -175,9 +180,7 @@ fn execute_fault_for_request(
                 timestamp_ms,
             );
 
-            if let Some(cb) = callback
-                && let Ok(rendered) = render_callback(&cb, &req_body, call_index)
-            {
+            if let Some(rendered) = callback {
                 spawn_background_callback(inner, vec![rendered], 0);
             }
 
@@ -190,9 +193,8 @@ fn execute_fault_for_request(
         ChaosFault::Duplicate {
             times,
             delay_between_ms,
-            callback,
+            ..
         } => {
-            let req_body = req.body.clone();
             let (status, headers, body_bytes) = build_route_response(route, &req.path);
             record_call(
                 inner,
@@ -205,17 +207,14 @@ fn execute_fault_for_request(
             );
             let _ = write_http_response(stream, status, &headers, &body_bytes);
 
-            if let Ok(rendered) = render_callback(&callback, &req_body, call_index) {
+            if let Some(rendered) = callback {
                 let batch = vec![rendered; times];
                 spawn_background_callback(inner, batch, delay_between_ms.unwrap_or(0));
             }
         }
         ChaosFault::Reorder {
-            buffer_size,
-            order,
-            callback,
+            buffer_size, order, ..
         } => {
-            let req_body = req.body.clone();
             let (status, headers, body_bytes) = build_route_response(route, &req.path);
             record_call(
                 inner,
@@ -228,9 +227,7 @@ fn execute_fault_for_request(
             );
             let _ = write_http_response(stream, status, &headers, &body_bytes);
 
-            if let Some(cb) = callback
-                && let Ok(rendered) = render_callback(&cb, &req_body, call_index)
-            {
+            if let Some(rendered) = callback {
                 let flush_batch = {
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.reorder_config = Some((buffer_size, order.clone()));
@@ -248,6 +245,25 @@ fn execute_fault_for_request(
             }
         }
         ChaosFault::Delay { .. } => unreachable!("all Delay layers unwrapped above"),
+    }
+}
+
+/// The callback of a fault for this request. When it cannot be made, keeps the reason for the
+/// runner, which does not let the scenario pass.
+fn render_fault_callback(
+    inner: &ChaosServerInner,
+    cb: &ChaosCallback,
+    request_body: &Value,
+    call_index: usize,
+) -> Option<RenderedCallback> {
+    match render_callback(cb, request_body, call_index) {
+        Ok(rendered) => Some(rendered),
+        Err(e) => {
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.callback_error
+                .get_or_insert_with(|| format!("call {call_index}: {e:#}"));
+            None
+        }
     }
 }
 
