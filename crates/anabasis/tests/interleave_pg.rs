@@ -3,6 +3,9 @@
 //!
 //! Activated by `ANABASIS_TEST_PG_ADMIN_URL`, like `live_pg_redis.rs`.
 
+#[path = "support/live_env.rs"]
+mod live_env;
+
 #[path = "support/ports.rs"]
 mod ports;
 
@@ -36,7 +39,10 @@ impl Db {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let admin = std::env::var("ANABASIS_TEST_PG_ADMIN_URL").unwrap_or_default();
         if admin.trim().is_empty() {
-            eprintln!("skipping: set ANABASIS_TEST_PG_ADMIN_URL to run it");
+            live_env::skip_or_fail(
+                &["postgres"],
+                "set ANABASIS_TEST_PG_ADMIN_URL to run interleave_pg",
+            );
             return None;
         }
         let n = NEXT.fetch_add(1, Ordering::Relaxed);

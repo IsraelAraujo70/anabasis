@@ -75,6 +75,10 @@ cargo test --locked -p anabasis --lib mysql
 cargo test --locked -p anabasis --test live_mysql
 ```
 
+Set `ANABASIS_TEST_REQUIRE_LIVE=1` (or a comma-separated subset of `postgres`,
+`mysql`, `redis`, `python3`) to fail tests instead of skipping when those live
+dependencies are missing.
+
 ## Comparing with TLC
 
 The verdicts of `anabasis check` are meant to be those of

@@ -10,6 +10,8 @@
 //! 4. Concurrent grouping via `--concurrent` CLI flag producing a valid `http_concurrent` step.
 //! 5. Invalid CLI inputs returning exit `3`.
 
+#[path = "support/live_env.rs"]
+mod live_env;
 #[path = "support/ports.rs"]
 mod ports;
 
@@ -40,13 +42,6 @@ fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
     (code, stdout, parsed, stderr)
-}
-
-fn has_python3() -> bool {
-    Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 fn display_path_str(p: &Path) -> String {
@@ -198,8 +193,7 @@ fn synthesize_refund_and_execute_against_real_python_wallet_server() {
     assert_eq!(parsed.steps.len(), 3);
     assert!(parsed.formal.is_some(), "formal: block must be populated");
 
-    if !has_python3() {
-        eprintln!("skipping live python-wallet run: python3 not found on PATH");
+    if !live_env::require_python3("live python-wallet run") {
         return;
     }
 
@@ -508,7 +502,7 @@ fn cli_suite_uncovered_mode_synthesizes_and_runs_from_suite_json() {
         ReproductionSpec::parse_str(&std::fs::read_to_string(&generated_file).unwrap()).unwrap();
     assert_eq!(parsed.steps.len(), 3);
 
-    if !has_python3() {
+    if !live_env::require_python3("live suite-uncovered python-wallet run") {
         return;
     }
 

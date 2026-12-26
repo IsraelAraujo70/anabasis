@@ -539,7 +539,7 @@ mod tests {
     /// What a service that is kept between runs can see while the next one is prepared.
     #[test]
     fn a_kept_service_finds_no_row_until_the_next_run() {
-        let Ok(url) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
             return;
         };
         let name = format!("t{}_kept", std::process::id());
@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn the_role_does_not_reach_a_database_with_almost_the_same_name() {
-        let Ok(url) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
             return;
         };
         let pid = std::process::id();

@@ -98,6 +98,7 @@ fn invalid_input_exits_three() {
         vec!["check", model, "--tag", "smoke"],
         vec!["check", model, "--jobs", "0"],
         vec!["check", model, "--bogus"],
+        vec!["--bogus"],
     ] {
         let out = run(&args);
         assert_eq!(
@@ -107,6 +108,17 @@ fn invalid_input_exits_three() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn version_flag_prints_package_name_and_exits_zero() {
+    let out = run(&["--version"]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("anabasis "),
+        "unexpected --version output: {stdout:?}"
+    );
 }
 
 #[test]

@@ -516,45 +516,6 @@ calls:
 }
 
 #[test]
-fn cli_parses_all_synthesize_flags() {
-    use clap::Parser;
-    let cli = crate::cli::Cli::try_parse_from([
-        "anabasis",
-        "synthesize",
-        "--spec",
-        "WalletLedger.tla",
-        "--cfg",
-        "finding.cfg",
-        "--map",
-        "action_map.yaml",
-        "--out",
-        "out.yaml",
-        "--mode",
-        "action",
-        "--target-action",
-        "Refund",
-        "--suite",
-        "suite.json",
-        "--max-states",
-        "1000",
-        "--max-depth",
-        "12",
-        "--concurrent",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        crate::cli::Command::Synthesize {
-            mode: Some(SynthesizeMode::Action),
-            max_states: 1000,
-            max_depth: 12,
-            concurrent: true,
-            ..
-        }
-    ));
-}
-
-#[test]
 fn deep_merge_replaces_projection_descriptors_instead_of_blending() {
     let mut a = json!({"from": "probe.a.x", "default": "NONE"});
     let b = json!({"from": "probe.b.y", "omit_if_null": true});

@@ -39,5 +39,8 @@ pub mod synthesize;
 pub mod tla_check;
 
 #[cfg(test)]
+#[path = "../tests/support/live_env.rs"]
+pub(crate) mod live_env;
+#[cfg(test)]
 #[path = "../tests/support/ports.rs"]
 mod test_ports;

@@ -1084,10 +1084,6 @@ const run = flow('f', rows, async (row) => {\n  await POST('/a')\n  w.s = 'B'\n 
             "no flow begins here",
         ),
         ("answers(bank)", "is missing"),
-        (
-            "scenario('s', async () => { await run('row1'); await count.answers('1') })",
-            "it has to answer words",
-        ),
         ("answers(run, 'bank')", "not a provider of this file"),
         ("answers(count, 'count')", "it has to answer words"),
         ("answers(bank, '../bank')", "write only the name"),

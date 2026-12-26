@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_statement_that_takes_too_long_is_stopped_in_the_server_too() {
-        let Ok(admin) = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL") else {
+        let Some(admin) = crate::live_env::require_mysql_admin_url("mysql_db") else {
             return;
         };
         let url = format!("{}/mysql", admin.trim_end_matches('/'));

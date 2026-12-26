@@ -543,6 +543,10 @@ pub fn listen_addrs_for_pid(pid: u32) -> Option<Vec<String>> {
 /// Terminates leftover fake providers recorded in `pids_dir` from a previous
 /// crashed run. Only removes a PID file once the process has exited.
 pub fn cleanup_leftovers(pids_dir: &Path) -> Result<()> {
+    cleanup_leftovers_with_grace(pids_dir, Duration::from_secs(5))
+}
+
+fn cleanup_leftovers_with_grace(pids_dir: &Path, grace: Duration) -> Result<()> {
     let Ok(entries) = std::fs::read_dir(pids_dir) else {
         return Ok(());
     };
@@ -552,7 +556,7 @@ pub fn cleanup_leftovers(pids_dir: &Path) -> Result<()> {
             let mut lines = text.lines();
             if let Some(pid) = lines.next().and_then(|l| l.trim().parse::<u32>().ok()) {
                 let marker = lines.next().map(str::trim).filter(|s| !s.is_empty());
-                cleanup_pid_if_provider(pid, marker)?;
+                cleanup_pid_if_provider(pid, marker, grace)?;
             }
         }
         let _ = std::fs::remove_file(&path);
@@ -562,7 +566,7 @@ pub fn cleanup_leftovers(pids_dir: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>) -> Result<()> {
+fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>, grace: Duration) -> Result<()> {
     if !is_pid_alive(pid) {
         return Ok(());
     }
@@ -578,7 +582,7 @@ fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + grace;
         while is_pid_alive(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -590,7 +594,7 @@ fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn cleanup_pid_if_provider(_pid: u32, _marker: Option<&str>) -> Result<()> {
+fn cleanup_pid_if_provider(_pid: u32, _marker: Option<&str>, _grace: Duration) -> Result<()> {
     Ok(())
 }
 
@@ -946,30 +950,74 @@ srv.listen(Number(e.PORT), '127.0.0.1');
     #[cfg(target_os = "linux")]
     #[test]
     fn cleanup_leftovers_terminates_stale_provider_process() {
-        let dir = tempfile::tempdir().unwrap();
-        let pids_dir = dir.path().join("pids");
-        std::fs::create_dir_all(&pids_dir).unwrap();
+        use std::os::unix::process::ExitStatusExt;
 
-        let mut child = Command::new("bash")
-            .args(["-c", "trap '' TERM; exec -a anabasis-provider sleep 60"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !read_pid_cmdline(pid).contains("anabasis-provider") {
-            assert!(Instant::now() < deadline, "child did not reach exec");
-            std::thread::sleep(Duration::from_millis(20));
+        struct KillOnDrop(Option<Child>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
 
-        std::fs::write(
-            pids_dir.join("stale"),
-            format!("{pid}\nanabasis-provider\n"),
-        )
-        .unwrap();
-        cleanup_leftovers(&pids_dir).unwrap();
-        let _ = child.wait();
-        assert!(!is_pid_alive(pid), "leftover process survived cleanup");
-        assert!(!pids_dir.join("stale").exists());
+        let spawn_stale = |script: &str| -> KillOnDrop {
+            let child = Command::new("bash").args(["-c", script]).spawn().unwrap();
+            let pid = child.id();
+            let guard = KillOnDrop(Some(child));
+            // Wait until `exec -a anabasis-provider ...` has actually replaced bash.
+            // Checking `.contains("anabasis-provider")` would match bash's own `-c`
+            // argument before `trap`/`exec` run, racing with `execve` where
+            // `/proc/<pid>/cmdline` briefly reads empty.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !read_pid_cmdline(pid).starts_with("anabasis-provider ") {
+                assert!(Instant::now() < deadline, "child did not reach exec");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            guard
+        };
+
+        // 1. Public entry point terminates a normal stale provider on SIGTERM promptly.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let pids_dir = dir.path().join("pids");
+            std::fs::create_dir_all(&pids_dir).unwrap();
+
+            let mut child = spawn_stale("exec -a anabasis-provider sleep 60");
+            let pid = child.0.as_ref().unwrap().id();
+            std::fs::write(
+                pids_dir.join("stale"),
+                format!("{pid}\nanabasis-provider\n"),
+            )
+            .unwrap();
+
+            cleanup_leftovers(&pids_dir).unwrap();
+            assert!(!is_pid_alive(pid), "leftover process survived SIGTERM");
+            let status = child.0.take().unwrap().wait().unwrap();
+            assert_eq!(status.signal(), Some(15), "expected SIGTERM, got {status}");
+            assert!(!pids_dir.join("stale").exists());
+        }
+
+        // 2. A stale provider that ignores SIGTERM is escalated to SIGKILL after the grace window.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let pids_dir = dir.path().join("pids");
+            std::fs::create_dir_all(&pids_dir).unwrap();
+
+            let mut child = spawn_stale("trap '' TERM; exec -a anabasis-provider sleep 60");
+            let pid = child.0.as_ref().unwrap().id();
+            std::fs::write(
+                pids_dir.join("stale"),
+                format!("{pid}\nanabasis-provider\n"),
+            )
+            .unwrap();
+
+            cleanup_leftovers_with_grace(&pids_dir, Duration::from_millis(200)).unwrap();
+            assert!(!is_pid_alive(pid), "leftover process survived SIGKILL");
+            let status = child.0.take().unwrap().wait().unwrap();
+            assert_eq!(status.signal(), Some(9), "expected SIGKILL, got {status}");
+            assert!(!pids_dir.join("stale").exists());
+        }
     }
 }

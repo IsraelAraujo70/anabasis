@@ -199,7 +199,11 @@ fn validate_options_rejects_empty_sources_and_orphan_baseline() {
         out_dir: tmp.path().to_path_buf(),
         ..PrProofOptions::default()
     };
-    assert!(build_pr_proof(&empty).is_err());
+    let empty_err = format!("{:#}", build_pr_proof(&empty).unwrap_err());
+    assert!(
+        empty_err.contains("at least one evidence source"),
+        "unexpected error for empty sources: {empty_err}"
+    );
 
     let orphan_base = PrProofOptions {
         baseline_suite: Some(tmp.path().join("base.json")),
@@ -207,7 +211,11 @@ fn validate_options_rejects_empty_sources_and_orphan_baseline() {
         out_dir: tmp.path().to_path_buf(),
         ..PrProofOptions::default()
     };
-    assert!(build_pr_proof(&orphan_base).is_err());
+    let orphan_err = format!("{:#}", build_pr_proof(&orphan_base).unwrap_err());
+    assert!(
+        orphan_err.contains("--baseline-suite requires --suite"),
+        "unexpected error for orphan baseline: {orphan_err}"
+    );
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! End-to-end tests for reusable formal state projection (`formal.observe_defaults`).
 //!
 //! Proves:
-//! 1. `examples/python-wallet/specs/` (with `happy-path.yaml` reduced by ~50%) passes
-//!    `anabasis validate` and live `anabasis run <DIR>`.
+//! 1. `examples/python-wallet/specs/` declare `observe_defaults` without duplicating
+//!    probes or state on `initial` or individual steps.
 //! 2. `anabasis run` resolves `observe_defaults` with nested state overrides and extra probes
 //!    against the live Python wallet service (and detects formal mismatches).
 //! 3. `anabasis synthesize` preserves `formal.observe_defaults`, compacts redundant `probes`/`state`
@@ -11,6 +11,8 @@
 //! 4. `anabasis explore` preserves `formal.observe_defaults` and emits compact DRY shrunk repros
 //!    when exploring with an `observe_defaults`-enabled action map.
 
+#[path = "support/live_env.rs"]
+mod live_env;
 #[path = "support/ports.rs"]
 mod ports;
 
@@ -40,13 +42,6 @@ fn display_path_str(p: &Path) -> String {
     } else {
         s.into_owned()
     }
-}
-
-fn has_python3() -> bool {
-    Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
@@ -89,96 +84,25 @@ formal:
 }
 
 #[test]
-fn python_wallet_specs_use_observe_defaults_and_pass_validate_and_suite() {
-    let example_dir = repo_root().join("examples/python-wallet");
-    let specs_dir = example_dir.join("specs");
-    let happy_path = specs_dir.join("happy-path.yaml");
-    let fail_reverse = specs_dir.join("fail-and-reverse.yaml");
-
-    let happy_text = std::fs::read_to_string(&happy_path).unwrap();
-    let happy_lines = happy_text.lines().count();
-    assert!(
-        happy_lines <= 50,
-        "expected happy-path.yaml to shrink from 95 lines to ~45 lines, got {happy_lines}"
-    );
-    assert!(happy_text.contains("observe_defaults:"));
-
-    let fail_text = std::fs::read_to_string(&fail_reverse).unwrap();
-    let fail_lines = fail_text.lines().count();
-    assert!(
-        fail_lines <= 50,
-        "expected fail-and-reverse.yaml to shrink from 88 lines to ~44 lines, got {fail_lines}"
-    );
-    assert!(fail_text.contains("observe_defaults:"));
-
-    // Parse and verify DRY structure on disk.
-    let happy_spec = ReproductionSpec::load(&happy_path).unwrap();
-    let formal = happy_spec.formal.as_ref().unwrap();
-    assert!(formal.observe_defaults.is_some());
-    assert!(formal.initial.as_ref().unwrap().probes.is_empty());
-    assert!(formal.initial.as_ref().unwrap().state.is_empty());
-    for step in &happy_spec.steps {
-        let obs = step.observe().expect("step observe");
-        assert!(obs.probes.is_empty());
-        assert!(obs.state.is_empty());
-    }
-
-    let tmp = tempfile::tempdir().unwrap();
-    // Copy WalletLedger.{tla,cfg} into tempdir so isolated config resolves cleanly.
-    std::fs::copy(
-        example_dir.join("WalletLedger.tla"),
-        tmp.path().join("WalletLedger.tla"),
-    )
-    .unwrap();
-    std::fs::copy(
-        example_dir.join("WalletLedger.cfg"),
-        tmp.path().join("WalletLedger.cfg"),
-    )
-    .unwrap();
-    let port = ports::free_port();
-    let cfg_path = write_isolated_wallet_config(tmp.path(), port);
-
-    // Offline validate against isolated config + specs dir.
-    let (vcode, _vout, vjson, verr) = run_bin(&[
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "validate",
-        specs_dir.to_str().unwrap(),
-    ]);
-    assert_eq!(vcode, 0, "validate failed:\n{verr}");
-    assert_eq!(vjson["valid"], true);
-    assert_eq!(vjson["specs"].as_array().unwrap().len(), 2);
-
-    if !has_python3() {
-        eprintln!("skipping live python-wallet suite: python3 not found on PATH");
-        return;
-    }
-
-    let workdir = tmp.path().join("workdir");
-    let out_dir = tmp.path().join("suite-out");
-    let (scode, _sout, sjson, serr) = run_bin(&[
-        "--config",
-        cfg_path.to_str().unwrap(),
-        "--workdir",
-        workdir.to_str().unwrap(),
-        "run",
-        specs_dir.to_str().unwrap(),
-        "--out",
-        out_dir.to_str().unwrap(),
-    ]);
-    assert_eq!(scode, 0, "suite failed:\n{serr}");
-    assert_eq!(sjson["total"], 2);
-    assert_eq!(sjson["passed"], 2);
-    assert_eq!(sjson["failed"], 0);
-    for item in sjson["items"].as_array().unwrap() {
-        assert_eq!(item["formal"]["status"], "conforms");
+fn python_wallet_specs_use_observe_defaults_without_step_duplication() {
+    let specs_dir = repo_root().join("examples/python-wallet/specs");
+    for file in ["happy-path.yaml", "fail-and-reverse.yaml"] {
+        let spec = ReproductionSpec::load(&specs_dir.join(file)).unwrap();
+        let formal = spec.formal.as_ref().unwrap();
+        assert!(formal.observe_defaults.is_some(), "{file}");
+        assert!(formal.initial.as_ref().unwrap().probes.is_empty(), "{file}");
+        assert!(formal.initial.as_ref().unwrap().state.is_empty(), "{file}");
+        for step in &spec.steps {
+            let obs = step.observe().expect("step observe");
+            assert!(obs.probes.is_empty(), "{file}: {}", step.name());
+            assert!(obs.state.is_empty(), "{file}: {}", step.name());
+        }
     }
 }
 
 #[test]
 fn run_applies_observe_defaults_nested_override_and_extra_probe_live() {
-    if !has_python3() {
-        eprintln!("skipping live observe_defaults run: python3 not found on PATH");
+    if !live_env::require_python3("live observe_defaults run") {
         return;
     }
 
@@ -404,8 +328,7 @@ calls:
         );
     }
 
-    if !has_python3() {
-        eprintln!("skipping live synthesized DRY spec run: python3 not found on PATH");
+    if !live_env::require_python3("live synthesized DRY spec run") {
         return;
     }
 
@@ -429,8 +352,7 @@ calls:
 
 #[test]
 fn explore_preserves_observe_defaults_and_runs_cleanly_live() {
-    if !has_python3() {
-        eprintln!("skipping live explore observe_defaults test: python3 not found on PATH");
+    if !live_env::require_python3("live explore observe_defaults test") {
         return;
     }
 

@@ -3,7 +3,12 @@
 //! Activated when both `ANABASIS_TEST_PG_ADMIN_URL` and `ANABASIS_TEST_REDIS_PORT`
 //! (and optional `ANABASIS_TEST_REDIS_PASSWORD`) are set in the environment.
 //! When absent (e.g. local runs without containers), live tests print a skip
-//! notice and exit cleanly, while schema validation of the embedded specs still runs.
+//! notice and exit cleanly unless `ANABASIS_TEST_REQUIRE_LIVE` is set (which turns
+//! missing dependencies into a hard test failure); schema validation of the embedded
+//! specs always runs.
+
+#[path = "support/live_env.rs"]
+mod live_env;
 
 use std::collections::BTreeMap;
 
@@ -254,9 +259,17 @@ fn load_live_env() -> Option<LiveEnv> {
                 redis_password,
             })
         }
-        _ => {
-            eprintln!(
-                "skipping live_pg_redis integration test: set ANABASIS_TEST_PG_ADMIN_URL and ANABASIS_TEST_REDIS_PORT to enable"
+        (pg, redis) => {
+            let mut missing = Vec::new();
+            if pg.is_none() {
+                missing.push("postgres");
+            }
+            if redis.is_none() {
+                missing.push("redis");
+            }
+            live_env::skip_or_fail(
+                &missing,
+                "live_pg_redis integration test: set ANABASIS_TEST_PG_ADMIN_URL and ANABASIS_TEST_REDIS_PORT to enable",
             );
             None
         }
@@ -689,4 +702,55 @@ fn live_redis_seed_read_write_bullmq_queue_and_flushall() {
     endpoint.flushall().expect("final FLUSHALL");
     let remaining = endpoint.read_keys("bull:payouts:*").unwrap();
     assert_eq!(remaining["count"], 0);
+}
+
+#[test]
+fn live_env_gate_parses_values_and_rejects_unknown_tokens() {
+    for off in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("0"),
+        Some("false"),
+        Some("FALSE"),
+    ] {
+        assert!(!live_env::require_live_from(off, "postgres"), "{off:?}");
+        assert!(!live_env::require_live_from(off, "mysql"), "{off:?}");
+        assert!(!live_env::require_live_from(off, "redis"), "{off:?}");
+        assert!(!live_env::require_live_from(off, "python3"), "{off:?}");
+    }
+    for all in [
+        Some("1"),
+        Some("true"),
+        Some("TRUE"),
+        Some("all"),
+        Some(" ALL "),
+    ] {
+        assert!(live_env::require_live_from(all, "postgres"), "{all:?}");
+        assert!(live_env::require_live_from(all, "mysql"), "{all:?}");
+        assert!(live_env::require_live_from(all, "redis"), "{all:?}");
+        assert!(live_env::require_live_from(all, "python3"), "{all:?}");
+    }
+    assert!(live_env::require_live_from(Some("python3"), "python3"));
+    assert!(!live_env::require_live_from(Some("python3"), "postgres"));
+    assert!(live_env::require_live_from(Some("mysql"), "mysql"));
+    assert!(!live_env::require_live_from(Some("mysql"), "redis"));
+    assert!(live_env::require_live_from(
+        Some("postgres, redis"),
+        "postgres"
+    ));
+    assert!(live_env::require_live_from(
+        Some("postgres, redis"),
+        "redis"
+    ));
+    assert!(!live_env::require_live_from(
+        Some("postgres, redis"),
+        "python3"
+    ));
+
+    assert!(
+        std::panic::catch_unwind(|| live_env::require_live_from(Some("postgress"), "postgres"))
+            .is_err(),
+        "unknown token must panic instead of silently skipping"
+    );
 }
