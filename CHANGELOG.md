@@ -14,6 +14,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`--name <ID|PATTERN>` chooses tests of a file** in `run`, `pair` and `mutant`, and `name` in the MCP tool `anabasis_pair`. A name that finds none is exit `3`, with the ids next to the names. When some tests were left out, also by `--tag`, the reports say it, and `suite.json` and `mutant_suite.json` have `out_of`.
 - Library: `SuiteOptions.names`, `MutantSuiteOptions.names`, `SuiteOutput.out_of`, `MutantSuiteOutput.out_of`, `SuiteSummary.out_of` and `MutantSuiteSummary.tests_left_out`. `list_suite_specs` also takes the names.
 
+**Fixed**
+
+- **The confirmation of a secret is hidden too.** `transactionPin` was `<redacted>` in the evidence, and `transactionPinConfirmation` or `transaction_pin_confirmation`, which has the same value, was not. A secret name followed by `confirmation` or `confirm` is now hidden, and names such as `pinned` or `orderConfirmation` still show. Section 7.
+
 ## 6.0.0 - 2026-12-26
 
 Plain tests of an API can now be written in **TypeScript**, without a model: `test`, which is
