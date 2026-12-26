@@ -8,6 +8,15 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+**What may turn red when you update.** Four things that went on without a word now stop a command or a run:
+
+| When | Before | What to do |
+|---|---|---|
+| `database.admin_url`, or an option of `database.url` such as `?host=`, names a Postgres that is not loopback. Also by a name, such as `postgres` in CI | It was used | Use `127.0.0.1` or `localhost`. If a remote database is what you want, set `env_guard: { allow_non_loopback_services: true }` |
+| The address of a Postgres has a space, `#` or `\`, an `@` or `?` out of its place, or a `;` in its options, as in a password that is written as it is | It was used, and another program could read another host in it | Write them in `%`: `@` as `%40`, `#` as `%23`, `/` as `%2F`, `?` as `%3F`, `;` as `%3B` |
+| The `pid_file` of a service has the number of a process that ended, or of another user | Its environment was not looked at, and the run went on | Fix the `pid_file`, or take it out of `anabasis.yaml`. The run is `Inconclusive`, cause `environment` |
+| The callback of a `chaos` fault takes a field that the request does not have | Nothing was sent, and the run went on as if it had been | Fix the field. If only one of the calls has it, give the fault its `route_path`. The run is `Inconclusive`, cause `spec` |
+
 **Added**
 
 - **MySQL, 5.7 and 8.0: `database: { kind: mysql }`.** Each run gets a clean copy of a template database, with an unprivileged role, and fixtures, `sql`, `sql_write`, probes and the tables of a flow file work as in Postgres. When a run changed only rows, only rows are put back. `DECIMAL` is read as its exact text, `0000-00-00` as it is, and text in `utf8mb4` whatever the column has. A value that does not fit is an error, also on a server that would cut it. `interleave` is only for Postgres, and is refused. Section 3.3.1 of the contract has the whole list. New example `examples/mysql-rental`.
@@ -18,6 +27,17 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - **`explore` does not take the right refusal of a burst of three requests for a bug.** It expects every request of a burst to work when the model allows them in any order, and it only looked at two of the six orders. With money for one debit, "debit t1, reverse t2, debit t3" works in that order and in the opposite one, and the service has to refuse a debit when both come before the reversal. Every order is looked at now, and such a burst accepts a refusal.
 - **The Action uploads what a flow file leaves behind.** `run` of a `.ts` wrote `flow-run.json` and, for each scenario, its evidence, its replay and the logs of its services, and the Action uploaded none of it: a scenario that failed in CI could not be looked at. They are in the artifact now, and `report` is the path of `flow-run.json`.
+- **A Postgres of another machine is refused wherever its address is written.** `database.admin_url`, the connection that drops and creates databases, was never checked, nor was a `database.url` of Level 1 with `{{` in it, nor the hosts in the options of a URL. Now every host has to be loopback, before anything connects, and so has the one that `psql` and other clients would read in the same text. The check is against a mistake, not against an address made to get around it. With `port` and `database`, a name or a password may have spaces and quotes.
+- **A service whose environment cannot be read is not taken for a verified one.** With a `pid_file`, a run checks that the process has the variables of the spec and the dead proxy. When the process had ended or was of another user, the check was skipped, and the step still said that the environment was ready. When there is no process to look at, step `0` of `steps.jsonl` says what was not verified, and so does the `warning` of the result if the spec asks for variables. `explore` has the warnings of its runs in `warnings`; it threw them away.
+- **A chaos fault that could not send its callback is not a pass.** The callback of `timeout_after_accept`, `duplicate` or `reorder` may take a field from the request (`{{request.body.id}}`). When the request did not have it, nothing was sent and nobody was told. The run now stops at the step in which it happened, and names the field. A fault without `route_path` is applied to every call that the provider gets.
+- **The services of a run share `{{random_hex_32}}`.** When anabasis starts them itself (`start`, without `lifecycle.up`), each got a key of its own from the same line of `slots.env`, and one could not read what another had encrypted or signed. Now there is one key for each run, for its services and its hooks.
+- **`down` does not kill a process that only has the number of the service.** With a `pid_file` left behind by a run that was cut short, or from before the machine restarted, the number could be of another process by then. One that started after the file was written is left alone, and the output says so. On Linux, `down` does not wait any more for a service that has already ended.
+- **`doctor` finds the compose file where `run` does:** at the root of `repo` first, and then beside `anabasis.yaml`. It called a project unhealthy when the file was only at the root.
+
+**Changed**
+
+- **`replay.*` and `formal.json` are not written over a symbolic link.** The other reports already refused it. Before, the link was replaced by the file. If a command says so, delete the link.
+- Library: new module `compare`, `DatabaseKind::Mysql` and `ExploreReport.warnings`.
 
 ## 4.0.0 - 2026-12-25
 
