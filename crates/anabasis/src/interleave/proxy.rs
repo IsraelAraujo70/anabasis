@@ -1,11 +1,8 @@
-//! The Postgres proxy: one loopback listener, two threads per connection, and the state they share
-//! with the burst that schedules them.
-//!
-//! Outside a burst every byte passes at once. Nothing in a message is ever changed, so
-//! authentication, prepared statements, `COPY` and notifications work as without the proxy.
+//! The proxy: one loopback listener, two threads per connection, and the state they share with the
+//! burst that schedules them. What goes through it is for `pg.rs` to understand.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -14,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::wire::{self, Message};
+use super::pg;
 
 /// How long a request stays silent before a command that the service also sends by itself is taken
 /// as its own, when the command came right after the request moved, on a connection of requests.
@@ -44,7 +41,7 @@ impl std::fmt::Debug for PgProxy {
 }
 
 pub(super) struct Shared {
-    upstream: (String, u16),
+    pub(super) upstream: (String, u16),
     state: Mutex<State>,
     pub(super) changed: Condvar,
 }
@@ -128,7 +125,7 @@ pub(super) struct Conn {
     began_at: Instant,
     pub(super) whose: Whose,
     /// `ReadyForQuery` messages still to come.
-    pending: usize,
+    pub(super) pending: usize,
     /// The database has said how the command in `Running` ended.
     answered: bool,
     /// The command in `Running` is one of the burst.
@@ -350,19 +347,137 @@ impl Shared {
     }
 
     /// Changes the state and wakes whoever waits for it.
-    fn update(&self, change: impl FnOnce(&mut State)) {
+    pub(super) fn update(&self, change: impl FnOnce(&mut State)) {
         change(&mut self.lock());
         self.changed.notify_all();
     }
 
     /// Changes one connection. What a connection of the burst does counts as activity.
-    fn update_conn(&self, id: u64, change: impl FnOnce(&mut Conn)) {
+    pub(super) fn update_conn(&self, id: u64, change: impl FnOnce(&mut Conn)) {
         self.update(|state| {
             if let Some(conn) = state.conns.get_mut(&id) {
                 change(conn);
                 if !conn.is_background() {
                     state.last_activity = Some(Instant::now());
                 }
+            }
+        });
+    }
+
+    /// A connection was made on both sides.
+    fn opened(&self, sockets: [TcpStream; 2]) -> u64 {
+        let mut id = 0;
+        self.update(|state| {
+            id = state.next_id;
+            state.next_id += 1;
+            // The request that asked for a connection is the one that will use it.
+            let sender = state.burst.as_ref().and_then(|b| b.sender(&state.conns));
+            let owner = sender.map(|(k, _)| k);
+            // Opening it may take longer than all the rest.
+            if let Some(k) = owner {
+                state.moved(k);
+            }
+            let conn = Conn {
+                sockets,
+                phase: Phase::Startup,
+                pid: None,
+                owner,
+                fresh: true,
+                // Requests are running, so one of them asked for it.
+                serves: owner.is_some(),
+                own: BTreeSet::new(),
+                of_worker: false,
+                in_transaction: false,
+                suspect: owner,
+                left_behind: false,
+                near: false,
+                began_at: Instant::now(),
+                whose: Whose::Unknown,
+                pending: 0,
+                answered: false,
+                scheduled: false,
+                hold_answer: false,
+                arrival: 0,
+                presumed: None,
+                refutable: false,
+                aside: false,
+                running_since: Instant::now(),
+                parked_at: Instant::now(),
+            };
+            if state.shutdown {
+                close(&conn.sockets);
+            }
+            state.conns.insert(id, conn);
+            state.last_activity = Some(Instant::now());
+        });
+        id
+    }
+
+    fn closed(&self, id: u64) {
+        self.update(|state| {
+            if let (Some(conn), Some(burst)) = (state.conns.remove(&id), &mut state.burst)
+            && conn.owner.is_some()
+            && !matches!(conn.phase, Phase::Startup | Phase::Idle)
+            // Some pools close a connection as soon as they read an error.
+            && !conn.answered
+            {
+                burst.disturb("a connection closed in the middle of a command");
+            }
+        });
+    }
+
+    /// Something happened that the hold itself may have caused.
+    pub(super) fn disturb(&self, what: &str) {
+        self.update(|state| {
+            if let Some(burst) = &mut state.burst {
+                burst.disturb(what);
+            }
+        });
+    }
+
+    /// The database is about to get a command. `ends`: it will say when it is ready for the next one.
+    /// `runs`: it does something.
+    pub(super) fn sent(&self, id: u64, ends: bool, runs: bool) {
+        self.update_conn(id, |conn| {
+            conn.pending += usize::from(ends);
+            conn.answered = false;
+            if runs && conn.phase == Phase::Idle {
+                conn.phase = Phase::Running;
+                conn.running_since = Instant::now();
+            }
+        });
+    }
+
+    /// The database said how the command ended.
+    pub(super) fn answered(&self, id: u64) {
+        self.update_conn(id, |conn| {
+            conn.answered = true;
+            // It was sent with a `Flush`, so this is all that comes.
+            if conn.pending == 0 && conn.phase == Phase::Running {
+                conn.phase = Phase::Idle;
+            }
+        });
+    }
+
+    /// The database is ready for the next command. The client may not know before this.
+    pub(super) fn ready(&self, id: u64, in_transaction: bool) {
+        self.update_conn(id, |conn| {
+            conn.pending = conn.pending.saturating_sub(1);
+            conn.in_transaction = in_transaction;
+            if conn.pending == 0 && conn.phase != Phase::Parked {
+                conn.phase = Phase::Idle;
+                conn.scheduled = false;
+                conn.hold_answer = false;
+            }
+        });
+        self.update(|state| {
+            let conn = state.conns.get(&id);
+            // After a `BEGIN` or the ping of a pool it is not known whose the connection is.
+            let owner = conn
+                .filter(|c| c.whose != Whose::Unknown)
+                .and_then(|c| c.owner);
+            if let Some(k) = owner {
+                state.moved(k);
             }
         });
     }
@@ -488,7 +603,7 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         let spawned = std::thread::Builder::new()
             .name("anabasis-pg-conn".to_string())
             .spawn(move || {
-                let _ = serve(client, &conn_shared);
+                let _ = pg::serve(client, &conn_shared);
             });
         workers.extend(spawned);
     }
@@ -497,99 +612,15 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
     }
 }
 
-fn serve(mut client: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
-    client.set_nodelay(true)?;
-    // A client that never speaks would keep the proxy from closing.
-    client.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut refused_tls = false;
-    let startup = loop {
-        match wire::read_startup(&mut client) {
-            Ok((wire::SSL_REQUEST, _)) => {
-                refused_tls = true;
-                client.write_all(b"N")?;
-            }
-            Ok((wire::GSSENC_REQUEST, _)) => client.write_all(b"N")?,
-            Ok((wire::CANCEL_REQUEST, packet)) => {
-                shared.update(|state| {
-                    if let Some(burst) = &mut state.burst {
-                        burst.disturb("the service cancelled a command");
-                    }
-                });
-                // The database closes the connection once it has read the request.
-                let mut database = connect(&shared.upstream)?;
-                database.write_all(&packet)?;
-                let _ = database.read(&mut [0; 1]);
-                return Ok(());
-            }
-            Ok((_, packet)) => break packet,
-            Err(e) => {
-                // It left after hearing there is no TLS, or it started with a TLS handshake.
-                if refused_tls || e.kind() == io::ErrorKind::Other {
-                    shared.update(|state| state.tls_refused = true);
-                }
-                return Err(e);
-            }
-        }
-    };
-    let database = match connect(&shared.upstream) {
-        Ok(database) => database,
-        Err(e) => {
-            let (host, port) = &shared.upstream;
-            let message =
-                format!("anabasis proxy: cannot connect to Postgres at {host}:{port}: {e}");
-            client.write_all(&wire::fatal_error(&message))?;
-            return Err(e);
-        }
-    };
-    client.set_read_timeout(None)?;
-    (&database).write_all(&startup)?;
-
-    let mut id = 0;
-    let sockets = [client.try_clone()?, database.try_clone()?];
-    shared.update(|state| {
-        id = state.next_id;
-        state.next_id += 1;
-        // The request that asked for a connection is the one that will use it.
-        let sender = state.burst.as_ref().and_then(|b| b.sender(&state.conns));
-        let owner = sender.map(|(k, _)| k);
-        // Opening it may take longer than all the rest.
-        if let Some(k) = owner {
-            state.moved(k);
-        }
-        let conn = Conn {
-            sockets,
-            phase: Phase::Startup,
-            pid: None,
-            owner,
-            fresh: true,
-            // Requests are running, so one of them asked for it.
-            serves: owner.is_some(),
-            own: BTreeSet::new(),
-            of_worker: false,
-            in_transaction: false,
-            suspect: owner,
-            left_behind: false,
-            near: false,
-            began_at: Instant::now(),
-            whose: Whose::Unknown,
-            pending: 0,
-            answered: false,
-            scheduled: false,
-            hold_answer: false,
-            arrival: 0,
-            presumed: None,
-            refutable: false,
-            aside: false,
-            running_since: Instant::now(),
-            parked_at: Instant::now(),
-        };
-        if state.shutdown {
-            close(&conn.sockets);
-        }
-        state.conns.insert(id, conn);
-        state.last_activity = Some(Instant::now());
-    });
-
+/// Carries both directions of a connection until one of them ends.
+pub(super) fn relay(
+    client: TcpStream,
+    database: TcpStream,
+    shared: &Arc<Shared>,
+    commands: fn(u64, &TcpStream, &TcpStream, &Shared) -> io::Result<()>,
+    answers: fn(u64, &TcpStream, &TcpStream, &Shared) -> io::Result<()>,
+) -> io::Result<()> {
+    let id = shared.opened([client.try_clone()?, database.try_clone()?]);
     let answers = {
         let (shared, client, database) = (
             Arc::clone(shared),
@@ -599,24 +630,15 @@ fn serve(mut client: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
         std::thread::Builder::new()
             .name("anabasis-pg-answers".to_string())
             .spawn(move || {
-                let _ = forward_answers(id, &database, &client, &shared);
+                let _ = answers(id, &database, &client, &shared);
                 close(&[client, database]);
             })?
     };
-    let _ = forward_commands(id, &client, &database, shared);
+    let _ = commands(id, &client, &database, shared);
     // Closing the database side at once lets a `DROP DATABASE` that follows go through.
     close(&[client, database]);
     let _ = answers.join();
-    shared.update(|state| {
-        if let (Some(conn), Some(burst)) = (state.conns.remove(&id), &mut state.burst)
-            && conn.owner.is_some()
-            && !matches!(conn.phase, Phase::Startup | Phase::Idle)
-            // Some pools close a connection as soon as they read an error.
-            && !conn.answered
-        {
-            burst.disturb("a connection closed in the middle of a command");
-        }
-    });
+    shared.closed(id);
     Ok(())
 }
 
@@ -633,7 +655,7 @@ impl BurstState {
     }
 }
 
-fn connect((host, port): &(String, u16)) -> io::Result<TcpStream> {
+pub(super) fn connect((host, port): &(String, u16)) -> io::Result<TcpStream> {
     let mut last = io::Error::other("the host has no address");
     let addresses: Vec<SocketAddr> = (host.as_str(), *port).to_socket_addrs()?.collect();
     for address in addresses {
@@ -648,84 +670,23 @@ fn connect((host, port): &(String, u16)) -> io::Result<TcpStream> {
     Err(last)
 }
 
-/// Client to database. The unit that is held is everything up to the message that makes the
-/// database answer: one simple query, or one extended batch with its `Sync` or `Flush`.
-fn forward_commands(
-    id: u64,
-    client: &TcpStream,
-    database: &TcpStream,
-    shared: &Shared,
-) -> io::Result<()> {
-    let mut from = BufReader::with_capacity(64 * 1024, client);
-    let mut to = BufWriter::with_capacity(64 * 1024, database);
-    let mut statements: BTreeMap<String, String> = BTreeMap::new();
-    let mut batch: Vec<Message> = Vec::new();
-    loop {
-        let message = wire::read_message(&mut from)?;
-        match message.kind {
-            // Password and SASL answers, `COPY` data, and the goodbye.
-            b'p' | b'd' | b'c' | b'f' | b'X' => {
-                let goodbye = message.kind == b'X';
-                to.write_all(&message.raw)?;
-                if message.kind != b'd' || from.buffer().is_empty() {
-                    to.flush()?;
-                }
-                if goodbye {
-                    return Ok(());
-                }
-                continue;
-            }
-            _ => batch.push(message),
-        }
-        let last = batch.last().map_or(0, |m| m.kind);
-        if !matches!(last, b'Q' | b'F' | b'S' | b'H') {
-            continue;
-        }
-        let sql = batch_sql(&batch, &mut statements);
-        hold(id, &sql, shared);
-        // After a `Flush` there is no `ReadyForQuery`. Drivers use it to describe a statement
-        // before they run it.
-        let ends = last != b'H';
-        let runs = ends || !wire::is_neutral(&sql);
-        shared.update_conn(id, |conn| {
-            conn.pending += usize::from(ends);
-            conn.answered = false;
-            if runs && conn.phase == Phase::Idle {
-                conn.phase = Phase::Running;
-                conn.running_since = Instant::now();
-            }
-        });
-        for message in batch.drain(..) {
-            to.write_all(&message.raw)?;
-        }
-        to.flush()?;
-    }
-}
-
-/// The SQL a batch runs, looking up the statements that were prepared before.
-fn batch_sql(batch: &[Message], statements: &mut BTreeMap<String, String>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for message in batch {
-        match message.kind {
-            b'Q' => parts.push(wire::query_text(message.body())),
-            b'F' => parts.push("function call".to_string()),
-            b'P' => {
-                let (name, sql) = wire::parse_text(message.body());
-                statements.insert(name, sql);
-            }
-            b'B' => {
-                let name = wire::bind_statement(message.body());
-                parts.push(statements.get(&name).cloned().unwrap_or_default());
-            }
-            _ => {}
-        }
-    }
-    let parts: Vec<String> = parts.iter().map(|p| wire::normalize_sql(p)).collect();
-    parts.join("; ")
+/// What is held: everything up to what makes the database answer.
+pub(super) struct Command {
+    /// Its words, in one line.
+    pub(super) sql: String,
+    /// It reads no data and takes no lock, so it does not matter when it runs.
+    pub(super) neutral: bool,
+    pub(super) ends_transaction: bool,
 }
 
 /// Decides whose command this is and, in a burst, waits until it is released.
-fn hold(id: u64, sql: &str, shared: &Shared) {
+pub(super) fn hold(id: u64, command: &Command, shared: &Shared) {
+    let Command {
+        sql,
+        neutral,
+        ends_transaction,
+    } = command;
+    let (neutral, ends_transaction) = (*neutral, *ends_transaction);
     let mut state = shared.lock();
     // The commands of a pipeline go one at a time.
     while state.burst.as_ref().is_some_and(|b| !b.open)
@@ -734,7 +695,6 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
     {
         state = shared.wait(state, Duration::from_millis(50));
     }
-    let neutral = wire::is_neutral(sql);
     let State {
         conns,
         burst,
@@ -745,7 +705,7 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
     } = &mut *state;
     let Some(burst) = burst.as_mut().filter(|b| !b.open) else {
         // Every transaction ends with the same words, so they do not tell whose it is.
-        let tells = !neutral && !wire::ends_transaction(sql);
+        let tells = !neutral && !ends_transaction;
         if let Some(conn) = conns.get_mut(&id) {
             conn.fresh = false;
             conn.serves |= tells && *requested && !background_sql.contains(sql);
@@ -760,7 +720,7 @@ fn hold(id: u64, sql: &str, shared: &Shared) {
         return;
     };
     // Every transaction ends with the same words.
-    let by_itself = background_sql.contains(sql) || wire::ends_transaction(sql);
+    let by_itself = background_sql.contains(sql) || ends_transaction;
     let sender = burst.sender(conns);
     let near = burst.moved_at.elapsed() <= NEXT_COMMAND;
     // The request that asked for this connection, unless it is busy on another one: a pool may
@@ -943,80 +903,9 @@ fn tell_whose<'a>(
     }
 }
 
-/// Database to client.
-fn forward_answers(
-    id: u64,
-    database: &TcpStream,
-    client: &TcpStream,
-    shared: &Shared,
-) -> io::Result<()> {
-    let mut from = BufReader::with_capacity(64 * 1024, database);
-    let mut to = BufWriter::with_capacity(64 * 1024, client);
-    loop {
-        let message = wire::read_message(&mut from)?;
-        // Notices, notifications and parameter changes come at any time.
-        let answers = !matches!(message.kind, b'N' | b'A' | b'S');
-        if answers {
-            wait_for_delivery(id, shared);
-        }
-        match message.kind {
-            b'K' => shared.update_conn(id, |c| c.pid = wire::backend_pid(message.body())),
-            b'E' => {
-                let (code, routine) = wire::error_fields(message.body());
-                if let Some(what) = timeout_error(&code, &routine) {
-                    shared.update(|state| {
-                        if let Some(burst) = &mut state.burst {
-                            burst.disturb(what);
-                        }
-                    });
-                }
-            }
-            // While `COPY` reads from the client, the database ignores the `Sync` of the batch.
-            b'G' => shared.update_conn(id, |c| c.pending = 0),
-            _ => {}
-        }
-        if matches!(message.kind, b'C' | b'E' | b's') {
-            shared.update_conn(id, |conn| {
-                conn.answered = true;
-                // It was sent with a `Flush`, so this is all that comes.
-                if conn.pending == 0 && conn.phase == Phase::Running {
-                    conn.phase = Phase::Idle;
-                }
-            });
-        }
-        to.write_all(&message.raw)?;
-        if message.kind == b'Z' {
-            let in_transaction = message.body() != b"I";
-            // The client must not answer before the state says the command ended.
-            shared.update_conn(id, |conn| {
-                conn.pending = conn.pending.saturating_sub(1);
-                conn.in_transaction = in_transaction;
-                if conn.pending == 0 && conn.phase != Phase::Parked {
-                    conn.phase = Phase::Idle;
-                    conn.scheduled = false;
-                    conn.hold_answer = false;
-                }
-            });
-            shared.update(|state| {
-                let conn = state.conns.get(&id);
-                // After a `BEGIN` or the ping of a pool it is not known whose the connection is.
-                let owner = conn
-                    .filter(|c| c.whose != Whose::Unknown)
-                    .and_then(|c| c.owner);
-                if let Some(k) = owner {
-                    state.moved(k);
-                }
-            });
-        }
-        if from.buffer().is_empty() || message.kind == b'Z' {
-            to.flush()?;
-        }
-    }
-}
-
 /// The answer of a command that was blocked waits for its turn, so that only one request runs in
 /// the service at a time.
-fn wait_for_delivery(id: u64, shared: &Shared) {
+pub(super) fn wait_for_delivery(id: u64, shared: &Shared) {
     let mut state = shared.lock();
     if !state.conns.get(&id).is_some_and(|c| c.hold_answer) {
         return;
@@ -1044,21 +933,10 @@ fn wait_for_delivery(id: u64, shared: &Shared) {
     }
 }
 
-/// Errors that a long wait can cause by itself. `NOWAIT` also answers 55P03, but not from there.
-fn timeout_error(code: &str, routine: &str) -> Option<&'static str> {
-    match (code, routine) {
-        ("57014", _) => Some("the database cancelled a command (57014, a statement timeout?)"),
-        ("55P03", "ProcessInterrupts") => Some("a lock timeout ended a command (55P03)"),
-        ("25P03" | "25P04" | "57P05", _) => {
-            Some("the database closed a connection for being idle too long")
-        }
-        ("57P01", _) => Some("the database closed a connection (57P01)"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use super::*;
 
     const READY: &[u8] = b"Z\0\0\0\x05I";
