@@ -90,13 +90,25 @@ fn tighter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 /// Runs every check of a manifest.
 pub fn run_manifest(manifest: &Path, options: &CheckOptions) -> Result<CheckOutput> {
     let (_, checks) = Manifest::load(manifest)?;
-    let selected = select(checks, &options.selection)?;
     let label = manifest.to_string_lossy().into_owned();
-    execute(selected, "manifest", Some(label), options)
+    execute_selected(checks, "manifest", Some(label), options)
+}
+
+/// Runs what the selection keeps, and says so when it left something out.
+fn execute_selected(
+    checks: Vec<Check>,
+    mode: &'static str,
+    manifest: Option<String>,
+    options: &CheckOptions,
+) -> Result<CheckOutput> {
+    let all = checks.len();
+    let mut output = execute(select(checks, &options.selection)?, mode, manifest, options)?;
+    output.out_of = (output.total < all).then_some(all);
+    Ok(output)
 }
 
 /// Checks one model, which must hold, or every check of a flow file. `cfg`
-/// defaults to `<spec>.cfg`.
+/// defaults to `<spec>.cfg`. A flow file takes the names and the shard of the selection.
 pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Result<CheckOutput> {
     let is_flow = flow::is_flow(spec);
     if !is_flow && spec.extension().and_then(|e| e.to_str()) != Some("tla") {
@@ -108,10 +120,22 @@ pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Re
     if is_flow && (cfg.is_some() || options.deadlock) {
         bail!("--cfg and --deadlock are for a .tla model, not for a flow file");
     }
+    let chosen = &options.selection;
+    if !(chosen.tags.is_empty() && chosen.exclude_tags.is_empty() && chosen.dirs.is_empty()) {
+        bail!("--tag, --exclude-tag and --dir need --manifest");
+    }
+    if !is_flow && !(chosen.names.is_empty() && chosen.shard.is_none()) {
+        bail!("--name and --shard need --manifest or a flow file (.ts): a .tla model is one check");
+    }
     let cfg = cfg
         .map(Path::to_path_buf)
         .unwrap_or_else(|| spec.with_extension("cfg"));
-    execute(checks_of(spec, cfg, is_flow), "single", None, options)
+    let checks = checks_of(spec, cfg, is_flow);
+    // Nobody knows the names in a file that cannot be read, and why it cannot comes first.
+    if matches!(checks[0].model, Model::Unreadable(_)) {
+        return execute(checks, "single", None, options);
+    }
+    execute_selected(checks, "single", None, options)
 }
 
 /// The check of a model, or those of a flow file.

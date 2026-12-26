@@ -330,6 +330,55 @@ checks:
     }
 }
 
+#[test]
+fn some_checks_of_a_flow_file_run_and_the_report_says_that_the_others_did_not() {
+    let path = root().join("examples/python-wallet/anabasis/flows/wallet.ts");
+    let wallet = std::fs::read_to_string(path).unwrap();
+    let dir = project(&[
+        ("wallet.ts", &wallet),
+        WALLET_SETUP,
+        ("bad.ts", "const x = 1"),
+    ]);
+    let names = |out: &Output| -> Vec<String> {
+        let report = json(out);
+        let checks = report["checks"].as_array().unwrap().iter();
+        checks.map(|c| c["name"].as_str().unwrap().into()).collect()
+    };
+    let all = check(dir.path(), &["wallet.ts"]);
+    assert_eq!(names(&all).len(), 6);
+    assert!(json(&all)["out_of"].is_null());
+    assert!(stderr(&all).contains("PASS (every check as expected)"));
+
+    let one = check(dir.path(), &["wallet.ts", "--name", "*looking_at*"]);
+    assert_eq!(code(&one), 0, "{}", stderr(&one));
+    assert_eq!(names(&one), ["wallet.debit_without_looking_at_the_balance"]);
+    assert_eq!(
+        (&json(&one)["total"], &json(&one)["out_of"]),
+        (&1.into(), &6.into())
+    );
+    assert!(stderr(&one).contains("PASS (only 1 of 6 checks ran)"));
+    assert!(stderr(&one).contains("| Checks | 1 of 6 |"));
+
+    let mut both = names(&check(dir.path(), &["wallet.ts", "--shard", "1/2"]));
+    assert_eq!(both.len(), 3);
+    both.extend(names(&check(dir.path(), &["wallet.ts", "--shard", "2/2"])));
+    both.sort();
+    let mut every = names(&all);
+    every.sort();
+    assert_eq!(both, every);
+
+    for (args, says) in [
+        (["wallet.ts", "--name", "nobody"], "matches no check"),
+        (["wallet.ts", "--tag", "a"], "need --manifest"),
+        // Why the file cannot be read, and not that it has no such name.
+        (["bad.ts", "--name", "nobody"], "there is no `never`"),
+    ] {
+        let out = check(dir.path(), &args);
+        assert_eq!(code(&out), 3, "{args:?}");
+        assert!(stderr(&out).contains(says), "{args:?}: {}", stderr(&out));
+    }
+}
+
 /// Someone takes a guard out, and everything has to stop being green.
 #[test]
 fn a_guard_that_is_taken_out_is_missed() {
