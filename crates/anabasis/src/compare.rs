@@ -8,15 +8,19 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
-use crate::redact::{self, REDACTED};
+use crate::markdown::md_prose;
+use crate::redact::{self, REDACTED, REDACTED_JWT};
 use crate::replay::ReplayIndex;
 use crate::suite::SuiteOutput;
 
 /// Differences of one spec that are listed; the others are only counted.
 const MAX_LISTED: usize = 20;
+
+/// Characters of a line of the report.
+const MAX_LINE: usize = redact::MAX_ONE_LINE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,6 +233,13 @@ fn compare_spec(
         step: String::new(),
         ignored,
     };
+    // A run that passed made every step that its spec has.
+    let (in_a, in_b) = (a.steps.len(), b.steps.len());
+    if (a.passed && in_b > in_a) || (b.passed && in_a > in_b) {
+        bail!(
+            "the runs are of different versions of it: {in_a} steps in one and {in_b} in the other"
+        );
+    }
     for (a, b) in a.steps.iter().zip(&b.steps) {
         if (&a.name, &a.kind) != (&b.name, &b.kind) {
             bail!(
@@ -238,9 +249,18 @@ fn compare_spec(
             );
         }
         walk.step.clone_from(&a.name);
-        let (Some(a), Some(b)) = (comparable(a), comparable(b)) else {
+        let is_race = a.kind == "http_concurrent";
+        let (Some(mut a), Some(mut b)) = (comparable(a), comparable(b)) else {
             continue;
         };
+        if is_race {
+            // Who arrives first is luck, and what is left out says nothing of who is who.
+            for all in [&mut a, &mut b].into_iter().filter_map(Value::as_array_mut) {
+                all.sort_by_cached_key(|one| {
+                    walk.without_ignored(&mut Vec::new(), one).to_string()
+                });
+            }
+        }
         walk.spec.compared += 1;
         walk.values(&mut Vec::new(), Some(&a), Some(&b));
     }
@@ -270,12 +290,7 @@ fn comparable(line: &Line) -> Option<Value> {
     let received = &line.received;
     match line.kind.as_str() {
         "http" => Some(answer(received)),
-        // Who arrives first is luck.
-        "http_concurrent" => {
-            let mut all: Vec<Value> = received.as_array()?.iter().map(answer).collect();
-            all.sort_by_key(Value::to_string);
-            Some(Value::Array(all))
-        }
+        "http_concurrent" => Some(received.as_array()?.iter().map(answer).collect()),
         "sql" | "sql_write" => Some(json!({ "rows": received["rows"] })),
         "wait_until" if received.get("rows").is_some() => Some(json!({ "rows": received["rows"] })),
         "wait_until" if received.get("status").is_some() => Some(answer(received)),
@@ -317,12 +332,36 @@ impl Walk<'_> {
                     path.pop();
                 }
             }
-            (Some(Value::String(a)), Some(Value::String(b))) if a == b && a.contains(REDACTED) => {
+            (Some(Value::String(a)), Some(Value::String(b)))
+                if a == b && [REDACTED, REDACTED_JWT].iter().any(|r| a.contains(r)) =>
+            {
                 let at = format!("'{}': {}", self.step, path.join("."));
                 self.spec.hidden.insert(at);
             }
             (Some(a), Some(b)) if equal(a, b) => {}
             (a, b) => self.differ(path, a, b),
+        }
+    }
+
+    /// What is held to the other side, with each number written in one way.
+    fn without_ignored(&self, path: &mut Vec<String>, value: &Value) -> Value {
+        match value {
+            Value::Object(all) => {
+                let mut out = Map::new();
+                for (key, value) in all {
+                    path.push(key.clone());
+                    if self.rule_for(path).is_none() {
+                        out.insert(key.clone(), self.without_ignored(path, value));
+                    }
+                    path.pop();
+                }
+                Value::Object(out)
+            }
+            Value::Array(all) => (all.iter())
+                .map(|value| self.without_ignored(path, value))
+                .collect(),
+            Value::Number(n) => whole(n).map_or_else(|| value.clone(), |n| n.to_string().into()),
+            _ => value.clone(),
         }
     }
 
@@ -333,7 +372,7 @@ impl Walk<'_> {
             body.contains_key("bytes")
                 && preview.is_some_and(|p| p.ends_with('…') || p.starts_with("hex:"))
         };
-        if path.last().is_some_and(|p| p == "body") && a == b && is_cut(a) {
+        if path.last().is_some_and(|p| p == "body") && (is_cut(a) || is_cut(b)) {
             self.spec.not_compared.push(format!(
                 "'{}' did not answer JSON, and only the size and the beginning of the answer were compared",
                 self.step
@@ -379,10 +418,18 @@ impl Walk<'_> {
 fn equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) if x.is_f64() != y.is_f64() => {
-            x.as_f64() == y.as_f64()
+            whole(x).is_some() && whole(x) == whole(y)
         }
         _ => a == b,
     }
+}
+
+/// The value of a whole number, to its last digit.
+fn whole(n: &Number) -> Option<i128> {
+    let float = || n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e30);
+    (n.as_i64().map(i128::from))
+        .or_else(|| n.as_u64().map(i128::from))
+        .or_else(|| float().map(|f| f as i128))
 }
 
 impl Comparison {
@@ -433,14 +480,14 @@ impl Comparison {
             let _ = writeln!(
                 out,
                 "\n## {}: {verdict} ({} steps compared)\n",
-                redact::one_line(&spec.id),
+                md_prose(&spec.id, MAX_LINE),
                 spec.compared
             );
             if !spec.differences.is_empty() {
                 out.push_str("| Step | Where | A | B |\n|---|---|---|---|\n");
             }
             for d in &spec.differences {
-                let step = redact::one_line(&d.step).replace('|', "\\|");
+                let step = md_prose(&d.step, MAX_LINE);
                 let _ = writeln!(
                     out,
                     "| {step} | `{}` | `{}` | `{}` |",
@@ -453,10 +500,10 @@ impl Comparison {
                 let _ = writeln!(out, "\n{} more differences.", spec.more_differences);
             }
             for why in &spec.not_compared {
-                let _ = writeln!(out, "- {}", redact::one_line(why));
+                let _ = writeln!(out, "- {}", md_prose(why, MAX_LINE));
             }
             for at in &spec.hidden {
-                let _ = writeln!(out, "- a secret, not compared: {}", redact::one_line(at));
+                let _ = writeln!(out, "- a secret, not compared: {}", md_prose(at, MAX_LINE));
             }
         }
         out
@@ -567,6 +614,32 @@ mod tests {
         )]);
         let all = of(&a, &b, &[]);
         assert_eq!((all.verdict, all.exit_code()), (Verdict::Same, 0));
+
+        // What is ignored does not say which one is which.
+        let shot = |at: u8, id: Value| json!({ "status": 201, "body": { "at": at, "id": id } });
+        let of_ids = |shots: Value| passed(&[("race", "http_concurrent", shots)]);
+        let a = of_ids(json!([shot(1, json!(2)), shot(2, json!(1))]));
+        let b = of_ids(json!([shot(1, json!(1)), shot(2, json!(2.0))]));
+        let all = of(&a, &b, &["at"]);
+        assert_eq!((all.verdict, all.ignored["at"]), (Verdict::Same, 2));
+        assert_eq!(of(&a, &b, &[]).verdict, Verdict::Different);
+    }
+
+    #[test]
+    fn a_number_is_compared_to_its_last_digit() {
+        let of = |a: Value, b: Value| equal(&a, &b);
+        assert!(of(json!(10), json!(10.0)));
+        assert!(!of(json!(10), json!("10")));
+        assert!(!of(
+            json!(9_007_199_254_740_993_u64),
+            json!(9_007_199_254_740_992.0)
+        ));
+        assert!(of(
+            json!(9_007_199_254_740_992_u64),
+            json!(9_007_199_254_740_992.0)
+        ));
+        assert!(!of(json!(1), json!(1.5)));
+        assert!(of(json!(0.1), json!(0.1)));
     }
 
     #[test]
@@ -596,6 +669,14 @@ mod tests {
         };
         inconclusive(&html("…"), &html("…"), "did not answer JSON");
         assert_eq!(of(&html(""), &html(""), &[]).verdict, Verdict::Same);
+        // The same beginning, and something else that may be different.
+        let typed = |kind: &str| {
+            passed(&body(
+                json!({ "bytes": 900, "content_type": kind, "preview": "<html>…" }),
+            ))
+        };
+        let all = of(&typed("text/html"), &typed("text/plain"), &["content_type"]);
+        assert_eq!(all.verdict, Verdict::Inconclusive);
     }
 
     #[test]
@@ -629,6 +710,15 @@ mod tests {
         let b = passed(&[("two", "sql", json!({ "rows": [] }))]);
         let why = compare(a.path(), b.path(), &[]).unwrap_err();
         assert!(format!("{why:#}").contains("different versions"), "{why:#}");
+        // One more step at the end of it, also when that is where the other run stopped.
+        let rows = |name| (name, "sql", json!({ "rows": [] }));
+        let longer = [rows("one"), rows("last")];
+        for longer in [passed(&longer), run("Fail", &longer)] {
+            for (a, b) in [(&a, &longer), (&longer, &a)] {
+                let why = format!("{:#}", compare(a.path(), b.path(), &[]).unwrap_err());
+                assert!(why.contains("different versions"), "{why}");
+            }
+        }
         let nothing = tempfile::tempdir().unwrap();
         assert!(compare(a.path(), nothing.path(), &[]).is_err());
     }
