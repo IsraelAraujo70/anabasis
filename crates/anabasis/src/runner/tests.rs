@@ -843,6 +843,27 @@ fn sleep_records_slept_ms_and_redis_write_revalidates_after_interpolation() {
     assert!(matches!(outcome, StepOutcome::Error(ref m) if m.contains("URL")));
 }
 
+#[test]
+fn a_service_that_does_not_answer_yet_is_looked_at_more_often() {
+    // Nothing for the first six looks, then not ready, then ready.
+    let mut answers = vec![String::new(); 6];
+    answers.push(json_http_resp("503 Service Unavailable", "{}"));
+    answers.push(json_http_resp("200 OK", "{}"));
+    let (port, looks) = start_http_sequence(answers);
+    let healthcheck = crate::config::HealthcheckConfig {
+        path: "/health".into(),
+        status: 200,
+        timeout_s: 30,
+        interval_ms: 1000,
+    };
+    let started = Instant::now();
+    wait_for_healthcheck(&format!("http://127.0.0.1:{port}"), &healthcheck, None).unwrap();
+    let took = started.elapsed();
+    assert_eq!(looks.load(Ordering::SeqCst), 8);
+    // One interval, after the 503. With one after each look it would be seven.
+    assert!((1.3..4.0).contains(&took.as_secs_f64()), "{took:?}");
+}
+
 fn run_setup_get(port: u16, healthcheck: bool) -> RunResult {
     let dir = tempfile::tempdir().unwrap();
     let hc = if healthcheck {
