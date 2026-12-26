@@ -13,18 +13,17 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::Digest;
 
 use crate::config::{ComposeConfig, ContainerConfig, ContainerScope, HookSpec, ProjectConfig};
 use crate::env_guard;
-use crate::lifecycle::{SlotContext, run_command_with_timeout};
+use crate::lifecycle::{SlotContext, resolve_under, run_command_with_timeout};
 use crate::provider;
 use crate::redact;
 use crate::runner;
@@ -522,7 +521,7 @@ fn wait_container_ready(
     } else if ccfg.tcp_ready
         && let Some(port) = primary_port
     {
-        wait_for_loopback_tcp(port, DEFAULT_CONTAINER_TCP_TIMEOUT)
+        provider::wait_port_open("container", port, DEFAULT_CONTAINER_TCP_TIMEOUT, None)
             .with_context(|| format!("container '{name}' TCP readiness"))?;
     }
     Ok(())
@@ -653,12 +652,7 @@ fn run_container_setup(
                     let rendered = ctx
                         .render_template(raw, "", &empty)
                         .with_context(|| format!("containers.{name}.setup.cwd template"))?;
-                    let p = Path::new(&rendered);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        base_dir.join(p)
-                    }
+                    resolve_under(base_dir, &rendered)
                 }
                 None => base_dir.to_path_buf(),
             };
@@ -808,23 +802,6 @@ pub(crate) fn resolve_file(primary: &Path, fallback: &Path, raw: &str) -> PathBu
         candidate
     } else {
         fallback.join(p)
-    }
-}
-
-fn wait_for_loopback_tcp(port: u16, timeout: Duration) -> Result<()> {
-    let start = Instant::now();
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            return Ok(());
-        }
-        if start.elapsed() >= timeout {
-            bail!(
-                "container did not listen on 127.0.0.1:{port} within {}s",
-                timeout.as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

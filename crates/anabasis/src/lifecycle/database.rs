@@ -187,15 +187,7 @@ impl Workbench {
             .as_ref()
             .and_then(|l| l.teardown.as_ref())
         {
-            self.run_hook(
-                "teardown",
-                teardown,
-                ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )?;
+            self.run_plain_hook("teardown", teardown, ctx)?;
         }
 
         let custom_template_hook = self
@@ -205,15 +197,7 @@ impl Workbench {
             .and_then(|l| l.template.as_ref());
 
         if let Some(tpl_hook) = custom_template_hook {
-            self.run_hook(
-                "template",
-                tpl_hook,
-                ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )?;
+            self.run_plain_hook("template", tpl_hook, ctx)?;
         } else {
             let empty_env_file =
                 self.write_slot_env_file(ctx.slot, &BTreeMap::new(), &BTreeMap::new())?;
@@ -233,15 +217,7 @@ impl Workbench {
                 )?;
             }
             if let Some(down_hook) = self.config.lifecycle.as_ref().and_then(|l| l.down.as_ref()) {
-                self.run_hook(
-                    "down",
-                    down_hook,
-                    ctx,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &[],
-                )?;
+                self.run_plain_hook("down", down_hook, ctx)?;
             }
         }
 

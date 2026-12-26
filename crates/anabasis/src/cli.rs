@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::config::{ProjectConfig, PullPolicy};
 use crate::containers;
 use crate::formal::{self, ModelSummary};
-use crate::lifecycle::{RunOnceOptions, Workbench, git};
+use crate::lifecycle::{RunOnceOptions, Workbench, absolutize_path, git, resolve_under};
 use crate::provider;
 use crate::removed;
 use crate::runner::RunResult;
@@ -1042,22 +1042,14 @@ pub(crate) fn resolve_synthesize_context(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let config_dir = crate::lifecycle::absolutize_path(raw_config_dir)?;
+        let config_dir = absolutize_path(raw_config_dir)?;
         let mut roots = Vec::new();
         let repo_opt = match repo {
-            Some(r) => Some(crate::lifecycle::absolutize_path(&r)?),
+            Some(r) => Some(absolutize_path(&r)?),
             None => project_cfg
                 .repo
                 .as_deref()
-                .map(|r| {
-                    let p = Path::new(r);
-                    let joined = if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        config_dir.join(p)
-                    };
-                    crate::lifecycle::absolutize_path(&joined)
-                })
+                .map(|r| absolutize_path(&resolve_under(&config_dir, r)))
                 .transpose()?,
         };
         if let Some(repo_dir) = repo_opt
@@ -1070,7 +1062,7 @@ pub(crate) fn resolve_synthesize_context(
     } else {
         let mut roots = Vec::new();
         if let Some(repo_path) = repo {
-            let abs_repo = crate::lifecycle::absolutize_path(&repo_path)?;
+            let abs_repo = absolutize_path(&repo_path)?;
             if abs_repo.is_dir() {
                 roots.push(abs_repo);
             }
@@ -1091,13 +1083,9 @@ pub(crate) fn load_workbench(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let config_dir = crate::lifecycle::absolutize_path(raw_config_dir)?;
-    let workdir = workdir
-        .map(|w| crate::lifecycle::absolutize_path(&w))
-        .transpose()?;
-    let repo = repo
-        .map(|r| crate::lifecycle::absolutize_path(&r))
-        .transpose()?;
+    let config_dir = absolutize_path(raw_config_dir)?;
+    let workdir = workdir.map(|w| absolutize_path(&w)).transpose()?;
+    let repo = repo.map(|r| absolutize_path(&r)).transpose()?;
 
     Workbench::from_config(config, config_dir, workdir, repo, slots)
 }

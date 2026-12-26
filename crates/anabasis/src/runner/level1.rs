@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use crate::config::{
 use crate::containers::RunningContainers;
 use crate::env_guard;
 use crate::interleave::{self, PgProxy};
-use crate::lifecycle::SlotContext;
+use crate::lifecycle::{SlotContext, resolve_under};
 use crate::mysql_db;
 use crate::provider::{self, RunningProviders};
 use crate::redact::{self, EvidenceWriter};
@@ -573,15 +572,6 @@ pub(crate) fn infer_required_services(
     }
 }
 
-pub(super) fn resolve_under(base: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
-    }
-}
-
 fn resolve_service_url(name: &str, svc: &ServiceConfig) -> Result<String> {
     if let Some(url) = &svc.url {
         return Ok(url.trim_end_matches('/').to_string());
@@ -759,7 +749,7 @@ fn start_managed_service(
     let ready = if let Some(hc) = &svc.healthcheck {
         wait_for_healthcheck(base_url, hc, Some(&mut child))
     } else if let Some(port) = svc.port.or_else(|| parse_url_port(base_url)) {
-        wait_for_tcp_port(port, Duration::from_secs(30), &mut child)
+        provider::wait_port_open("service", port, Duration::from_secs(30), Some(&mut child))
     } else {
         Ok(())
     };
@@ -819,26 +809,6 @@ pub(crate) fn wait_for_healthcheck(
             );
         }
         sleep(interval.min(timeout - start.elapsed()));
-    }
-}
-
-fn wait_for_tcp_port(port: u16, timeout: Duration, child: &mut Child) -> Result<()> {
-    let start = Instant::now();
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    loop {
-        if let Some(status) = child.try_wait()? {
-            bail!("service exited with {status} before listening on 127.0.0.1:{port}");
-        }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            return Ok(());
-        }
-        if start.elapsed() >= timeout {
-            bail!(
-                "service did not listen on 127.0.0.1:{port} within {}s",
-                timeout.as_secs()
-            );
-        }
-        sleep(Duration::from_millis(100));
     }
 }
 

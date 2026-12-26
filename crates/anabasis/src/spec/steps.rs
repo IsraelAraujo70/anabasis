@@ -492,6 +492,13 @@ impl<'de> Deserialize<'de> for StatusCodeKey {
     where
         D: serde::Deserializer<'de>,
     {
+        fn status_code<E: serde::de::Error>(v: i128) -> std::result::Result<StatusCodeKey, E> {
+            match u16::try_from(v) {
+                Ok(code @ 100..=599) => Ok(StatusCodeKey(code)),
+                _ => Err(E::custom(format!("status code {v} must be in 100..=599"))),
+            }
+        }
+
         struct StatusCodeVisitor;
 
         impl serde::de::Visitor<'_> for StatusCodeVisitor {
@@ -502,25 +509,11 @@ impl<'de> Deserialize<'de> for StatusCodeKey {
             }
 
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                let code = u16::try_from(v)
-                    .map_err(|_| E::custom(format!("status code {v} must be in 100..=599")))?;
-                if !(100..=599).contains(&code) {
-                    return Err(E::custom(format!(
-                        "status code {code} must be in 100..=599"
-                    )));
-                }
-                Ok(StatusCodeKey(code))
+                status_code(v.into())
             }
 
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                let code = u16::try_from(v)
-                    .map_err(|_| E::custom(format!("status code {v} must be in 100..=599")))?;
-                if !(100..=599).contains(&code) {
-                    return Err(E::custom(format!(
-                        "status code {code} must be in 100..=599"
-                    )));
-                }
-                Ok(StatusCodeKey(code))
+                status_code(v.into())
             }
 
             fn visit_str<E: serde::de::Error>(
@@ -532,15 +525,12 @@ impl<'de> Deserialize<'de> for StatusCodeKey {
                         "status code key '{s}' must be an integer or numeric string in 100..=599"
                     )));
                 }
-                let code = s.parse::<u16>().map_err(|_| {
-                    E::custom(format!("status code key '{s}' must be in 100..=599"))
-                })?;
-                if !(100..=599).contains(&code) {
-                    return Err(E::custom(format!(
+                match s.parse() {
+                    Ok(code @ 100..=599) => Ok(StatusCodeKey(code)),
+                    _ => Err(E::custom(format!(
                         "status code key '{s}' must be in 100..=599"
-                    )));
+                    ))),
                 }
-                Ok(StatusCodeKey(code))
             }
         }
 

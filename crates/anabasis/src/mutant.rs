@@ -21,7 +21,6 @@
 //! - U5: `index <a>..<b> <mode>` lines only accept no mode, `100644`, or `100755`
 //!   (rejecting symlinks `120000`, submodules `160000`, trees `040000`, etc.).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -32,7 +31,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::MutantPolicy;
 use crate::lifecycle::{
-    SlotContext, Workbench, create_unique_dir, git_with_stdin, utc_timestamp, verify_clean_worktree,
+    SlotContext, SlotReservation, Workbench, create_unique_dir, git_with_stdin, utc_timestamp,
+    verify_clean_worktree,
 };
 use crate::pair::{
     self, PairRun, RUNS_PER_SIDE, RunSide, forged_ip_card_line, format_formal_tag, outcome_label,
@@ -593,42 +593,7 @@ pub fn run_mutant(
     let clean_res = reservations[0].as_ref();
 
     let t_prep = Instant::now();
-    let prepared_mutant = workbench
-        .prepare_mutant_worktree(&sha, &patch.hash, &patch.bytes, &patch.files)
-        .and_then(|mutant_wt| {
-            copy_from_clean_worktree(
-                &clean_res.instance.worktree,
-                &mutant_wt,
-                &workbench.config.mutant.copy_from_clean,
-                &patch.files,
-            )?;
-            let pids_dir = workbench.provider_pids_dir(clean_res.instance.slot, &mutant_wt)?;
-            provider::cleanup_leftovers(&pids_dir)?;
-            if let Some(down_hook) = workbench
-                .config
-                .lifecycle
-                .as_ref()
-                .and_then(|l| l.down.as_ref())
-            {
-                let mutant_ctx = SlotContext::new(
-                    &workbench.config,
-                    clean_res.instance.slot,
-                    &sha,
-                    workbench.workdir.clone(),
-                    mutant_wt.clone(),
-                )?;
-                workbench.run_hook(
-                    "down",
-                    down_hook,
-                    &mutant_ctx,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &[],
-                )?;
-            }
-            Ok(mutant_wt)
-        });
+    let prepared_mutant = prepare_mutant(workbench, clean_res, &sha, &patch);
     let prepare_mutant_ms = t_prep.elapsed().as_millis();
 
     let mut runs = Vec::with_capacity(RUNS_PER_SIDE * 2);
@@ -639,13 +604,7 @@ pub fn run_mutant(
         Err(err) => Some(format!("mutant not prepared: {err:#}")),
         Ok(mutant_wt) => {
             mutant_worktree = Some(mutant_wt.clone());
-            let clean_check_before = if verify_clean {
-                verify_clean_worktree(&clean_res.instance.worktree)
-                    .err()
-                    .map(|e| format!("{e:#}"))
-            } else {
-                None
-            };
+            let clean_check_before = dirty_reason(verify_clean, clean_res);
             match clean_check_before {
                 Some(dirty_msg) => Some(dirty_msg),
                 None => {
@@ -694,13 +653,7 @@ pub fn run_mutant(
                         }
                     }
 
-                    let clean_check_after = if verify_clean {
-                        verify_clean_worktree(&clean_res.instance.worktree)
-                            .err()
-                            .map(|e| format!("{e:#}"))
-                    } else {
-                        None
-                    };
+                    let clean_check_after = dirty_reason(verify_clean, clean_res);
                     teardown_err.or(clean_check_after)
                 }
             }
@@ -770,6 +723,42 @@ pub fn run_mutant(
         .with_context(|| format!("failed to write {}", json_path.display()))?;
 
     Ok(output)
+}
+
+/// Creates the worktree of the mutant next to the clean one, and stops what an earlier run of the
+/// same mutant left in it.
+pub(crate) fn prepare_mutant(
+    workbench: &Workbench,
+    clean: &SlotReservation,
+    sha: &str,
+    patch: &ValidatedPatch,
+) -> Result<PathBuf> {
+    let config = &workbench.config;
+    let mutant_wt =
+        workbench.prepare_mutant_worktree(sha, &patch.hash, &patch.bytes, &patch.files)?;
+    copy_from_clean_worktree(
+        &clean.instance.worktree,
+        &mutant_wt,
+        &config.mutant.copy_from_clean,
+        &patch.files,
+    )?;
+    let slot = clean.instance.slot;
+    provider::cleanup_leftovers(&workbench.provider_pids_dir(slot, &mutant_wt)?)?;
+    if let Some(down) = config.lifecycle.as_ref().and_then(|l| l.down.as_ref()) {
+        let workdir = workbench.workdir.clone();
+        let ctx = SlotContext::new(config, slot, sha, workdir, mutant_wt.clone())?;
+        workbench.run_plain_hook("down", down, &ctx)?;
+    }
+    Ok(mutant_wt)
+}
+
+/// Why the clean worktree is not clean any more, when `verify_clean` asks for it.
+pub(crate) fn dirty_reason(verify_clean: bool, clean: &SlotReservation) -> Option<String> {
+    if !verify_clean {
+        return None;
+    }
+    let checked = verify_clean_worktree(&clean.instance.worktree);
+    checked.err().map(|e| format!("{e:#}"))
 }
 
 /// Copies configured `mutant.copy_from_clean` entries (e.g. `node_modules`, `dist`)

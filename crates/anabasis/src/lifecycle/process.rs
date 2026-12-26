@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -146,15 +145,7 @@ impl Workbench {
         )?;
 
         if let Some(down_hook) = self.config.lifecycle.as_ref().and_then(|l| l.down.as_ref()) {
-            self.run_hook(
-                "down",
-                down_hook,
-                &ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )?;
+            self.run_plain_hook("down", down_hook, &ctx)?;
         }
         if let Some(teardown_hook) = self
             .config
@@ -162,15 +153,7 @@ impl Workbench {
             .as_ref()
             .and_then(|l| l.teardown.as_ref())
         {
-            self.run_hook(
-                "teardown",
-                teardown_hook,
-                &ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )?;
+            self.run_plain_hook("teardown", teardown_hook, &ctx)?;
         }
         self.remove_slot_instance(inst.slot)?;
         Ok(())
@@ -211,7 +194,7 @@ impl Workbench {
                             pf.display()
                         ));
                     } else {
-                        terminate_pid(pid);
+                        provider::terminate_pid(pid, Duration::from_secs(3));
                         stopped = true;
                     }
                     let _ = std::fs::remove_file(&pf);
@@ -249,15 +232,7 @@ impl Drop for Level2ServicesGuard {
             .lifecycle
             .as_ref()
             .and_then(|l| l.down.as_ref())
-            && let Err(e) = self.workbench.run_hook(
-                "down",
-                down_hook,
-                &self.ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )
+            && let Err(e) = self.workbench.run_plain_hook("down", down_hook, &self.ctx)
         {
             eprintln!(
                 "anabasis: failed to run lifecycle.down on slot {} ({e:#})",
@@ -340,23 +315,6 @@ pub(crate) fn run_command_with_timeout(
     })
 }
 
-pub(super) fn wait_for_port_open(port: u16, timeout: Duration) -> Result<()> {
-    let start = Instant::now();
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            return Ok(());
-        }
-        if start.elapsed() >= timeout {
-            bail!(
-                "service did not listen on 127.0.0.1:{port} within {}s",
-                timeout.as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 pub(super) fn read_pid_file(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path)
         .ok()?
@@ -364,34 +322,3 @@ pub(super) fn read_pid_file(path: &Path) -> Option<u32> {
         .parse::<u32>()
         .ok()
 }
-
-#[cfg(unix)]
-pub(super) fn terminate_pid(pid: u32) {
-    for sig in ["-TERM", "-KILL"] {
-        let _ = Command::new("kill")
-            .args([sig, &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while is_pid_alive_unix(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if !is_pid_alive_unix(pid) {
-            return;
-        }
-    }
-}
-
-#[cfg(unix)]
-fn is_pid_alive_unix(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(not(unix))]
-pub(super) fn terminate_pid(_pid: u32) {}

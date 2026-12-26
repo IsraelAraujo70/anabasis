@@ -9,14 +9,13 @@ use crate::aws;
 use crate::config::ProjectConfig;
 use crate::formal::{self, FormalReport, FormalStatus, ProjectionContext};
 use crate::json_match::interpolate;
-use crate::lifecycle::run_command_with_timeout;
+use crate::lifecycle::{resolve_under, run_command_with_timeout};
 use crate::redact::{self, MAX_SHOWN, marked};
 use crate::spec::{FormalProbe, HttpRequest, ObserveSpec, SqsAction, default_exec_inherit_env};
 
 use super::data::query_sql_json;
 use super::exec::build_isolated_exec_command;
 use super::http::{prepare_http_request, send_http};
-use super::level1::resolve_under;
 use super::pace::paced;
 use super::template::{interpolate_runtime, interpolate_runtime_json};
 use super::{CapturedObservation, ExecCtx, RunTarget};

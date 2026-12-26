@@ -57,12 +57,11 @@ pub(crate) use process::run_command_with_timeout;
 pub use state::{MutantSlotGuard, SlotInstance, SlotReservation};
 pub use util::{absolutize_path, create_unique_dir, random_hex_32, utc_timestamp};
 pub(crate) use util::{
-    attach_run_replay, hex_encode, sha256_hex, short_prefix, short_sha, utc_date_and_time,
+    attach_run_replay, hex_encode, resolve_under, sha256_hex, short_prefix, short_sha,
+    utc_date_and_time,
 };
 pub use warm::WarmEnvironment;
 pub use worktree::{git, git_with_stdin, verify_clean_worktree};
-
-use util::resolve_under;
 
 // -----------------------------------------------------------------------------
 // Clean-run options & Workbench

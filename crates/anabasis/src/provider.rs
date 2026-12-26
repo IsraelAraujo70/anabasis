@@ -45,6 +45,33 @@ pub fn wait_port_free(port: u16, timeout: Duration) -> bool {
     }
 }
 
+/// Waits until `what` accepts connections on `127.0.0.1:port`, or its process `child` ends.
+pub(crate) fn wait_port_open(
+    what: &str,
+    port: u16,
+    timeout: Duration,
+    mut child: Option<&mut Child>,
+) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if let Some(child) = child.as_deref_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            bail!("{what} exited with {status} before listening on 127.0.0.1:{port}");
+        }
+        if is_port_busy(port) {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            bail!(
+                "{what} did not listen on 127.0.0.1:{port} within {}s",
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Metadata for one running fake provider, persisted to `providers.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderRecord {
@@ -576,6 +603,15 @@ fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>, grace: Duration) -> R
     if !matches_provider {
         return Ok(());
     }
+    if !terminate_pid(pid, grace) {
+        bail!("leftover fake provider pid {pid} did not exit after SIGKILL");
+    }
+    Ok(())
+}
+
+/// Asks the process to end, and kills it after `grace`. Returns whether it is gone.
+#[cfg(unix)]
+pub(crate) fn terminate_pid(pid: u32, grace: Duration) -> bool {
     for sig in ["-TERM", "-KILL"] {
         let _ = Command::new("kill")
             .args([sig, &pid.to_string()])
@@ -587,10 +623,15 @@ fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>, grace: Duration) -> R
             std::thread::sleep(Duration::from_millis(50));
         }
         if !is_pid_alive(pid) {
-            return Ok(());
+            return true;
         }
     }
-    bail!("leftover fake provider pid {pid} did not exit after SIGKILL")
+    false
+}
+
+#[cfg(not(unix))]
+pub(crate) fn terminate_pid(_pid: u32, _grace: Duration) -> bool {
+    false
 }
 
 #[cfg(not(unix))]
