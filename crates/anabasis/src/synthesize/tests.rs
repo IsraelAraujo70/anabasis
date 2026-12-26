@@ -1391,3 +1391,80 @@ personas:
         assert!(found.contains(part), "{wrong}\n{found}");
     }
 }
+
+/// A name that some step may save is never refused, also when the model gives a part of it.
+#[test]
+fn only_a_name_that_nothing_saves_is_refused() {
+    let map = |save: &str, probe: &str, state: &str| {
+        ActionMap::parse_str(&format!(
+            r#"
+requires: {{ services: [shop] }}
+formal:
+  probes:
+    order: {probe}
+    spare: {{ type: sql, query: "SELECT '{{{{gone}}}}'" }}
+  observe_defaults: {{ probes: [order], state: {{ paid: {state} }} }}
+calls:
+  Pay:
+    POST: shop/pay
+    expect: 200
+    save: {save}
+"#
+        ))
+        .map_err(|e| format!("{e:#}"))
+    };
+    let read = "{ from: probe.order.paid }";
+    let sql = |name: &str| format!("{{ type: sql, query: \"SELECT '{name}'\" }}");
+    for (save, probe, state) in [
+        ("{ id: id }", sql("{{id}}"), read),
+        ("{ \"id_{{param.0}}\": id }", sql("{{id_t1}}"), read),
+        ("{ id_t1: id }", sql("{{id_{{param.0}}}}"), read),
+        ("{ id: id }", sql("{{param.0}}"), "{ from: var.id }"),
+        (
+            "{ id: id }",
+            sql("x"),
+            "{ \"{{id}}\": { from: probe.order.paid } }",
+        ),
+        (
+            "{ id: id }",
+            "{ type: dynamodb, action: scan, table: \"t-{{run_id}}-{{containers.db.port}}\" }"
+                .into(),
+            read,
+        ),
+        ("{ run_id: id }", sql("{{run_id}}"), read),
+    ] {
+        let ok = map(save, &probe, state);
+        assert!(ok.is_ok(), "{save} {probe} {state}: {}", ok.unwrap_err());
+    }
+    for (probe, state, says) in [
+        (
+            sql("{{di}}"),
+            read,
+            "formal.probes.order: nothing saves '{{di}}'",
+        ),
+        (
+            sql("{{run_id}}"),
+            read,
+            "a probe of type sql does not know '{{run_id}}'",
+        ),
+        (
+            sql("{{slot}}"),
+            read,
+            "Only probes of type exec, dynamodb and sqs",
+        ),
+        (
+            sql("x"),
+            "{ from: var.di }",
+            "formal.observe_defaults: nothing saves '{{di}}'",
+        ),
+        (
+            "{ type: dynamodb, action: scan, table: \"t-{{run_di}}\" }".into(),
+            read,
+            "nothing saves '{{run_di}}'",
+        ),
+    ] {
+        let why = map("{ id: id }", &probe, state).unwrap_err();
+        assert!(why.contains(says), "wanted {says}: {why}");
+        assert!(!why.contains("gone"), "{why}");
+    }
+}

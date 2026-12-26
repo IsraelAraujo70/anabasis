@@ -1226,3 +1226,172 @@ fn a_run_over_the_limit_passes_only_with_a_behavior_that_explains_it() {
         assert!(formal.contains(says), "{name}: {formal}");
     }
 }
+
+/// A till that takes the money of an order twice, and answers as if it was once.
+const TILL: &str = r#"
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+port, times = int(sys.argv[1]), int(sys.argv[2])
+taken = {'t1': 0, 't2': 0}
+class S(BaseHTTPRequestHandler):
+    def answer(self, status, body):
+        body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header('content-length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self): self.answer(200, taken)
+    def do_POST(self):
+        tx = json.loads(self.rfile.read(int(self.headers['content-length'])))['tx']
+        if taken[tx]: return self.answer(409, {})
+        taken[tx] += times
+        self.answer(200, {'id': 'made-' + tx})
+    def log_message(self, *a): pass
+HTTPServer(('127.0.0.1', port), S).serve_forever()
+"#;
+
+const TILL_TLA: &str = r#"---- MODULE Till ----
+EXTENDS Integers
+CONSTANTS Txs
+VARIABLES taken
+Init == taken = [t \in Txs |-> 0]
+Take(t) == taken[t] = 0 /\ taken' = [taken EXCEPT ![t] = 1]
+Never == FALSE /\ UNCHANGED taken
+Next == (\E t \in Txs : Take(t)) \/ Never
+Spec == Init /\ [][Next]_taken
+====
+"#;
+
+/// The probe is a program that is told a name, such as the one of a table of this run.
+const TILL_MAP: &str = r#"
+requires: { services: [till] }
+formal:
+  probes:
+    taken: { type: exec, command: python3, args: [read.py, "NAME"] }
+  observe_defaults:
+    probes: [taken]
+    state:
+      taken: { t1: { from: probe.taken.t1, as: int }, t2: { from: probe.taken.t2, as: int } }
+  initial: {}
+calls:
+  Take:
+    POST: till/take
+    body: { tx: "{{param.0}}" }
+    expect: 200
+    save: { made: id }
+"#;
+
+/// `explore` of a till that takes the money `times`, with this map.
+fn explore_till(times: u8, map: &str) -> (i32, Value, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("till.py", TILL);
+    write(
+        "read.py",
+        &format!(
+            "import sys, urllib.request\nassert '{{' not in sys.argv[1]\n\
+             print(urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open('http://127.0.0.1:{port}/').read().decode())"
+        ),
+    );
+    write("Till.tla", TILL_TLA);
+    write(
+        "Till.cfg",
+        "SPECIFICATION Spec\nCONSTANTS\n  Txs = {t1, t2}\n",
+    );
+    write("map.yaml", map);
+    write(
+        "anabasis.yaml",
+        &format!(
+            "version: 2\nservices:\n  till: {{ start: 'python3 till.py {port} {times}', port: {port}, healthcheck: {{ path: / }} }}\n"
+        ),
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .args(["explore", "--spec", "Till.tla", "--map", "map.yaml"])
+        .args(["--iterations", "4", "--concurrency", "0", "--out", "out"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let says = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code().unwrap(), json, says)
+}
+
+#[test]
+fn explore_reads_with_a_probe_that_names_the_run() {
+    for name in ["orders", "orders-{{run_id}}"] {
+        let map = TILL_MAP.replace("NAME", name);
+        let (code, json, says) = explore_till(2, &map);
+        assert_eq!(code, 1, "{name}: {json}\n{says}");
+        let (code, json, says) = explore_till(1, &map);
+        assert_eq!(code, 0, "{name}: {json}\n{says}");
+    }
+}
+
+/// What could never be read is told before a service starts, and not left out without a word.
+#[test]
+fn a_probe_with_a_name_that_nothing_saves_is_refused() {
+    let refused = |map: &str, says: &[&str]| {
+        let (code, json, stderr) = explore_till(1, map);
+        assert_eq!(code, 3, "{json}\n{stderr}");
+        for part in says {
+            assert!(stderr.contains(part), "wanted {part}: {stderr}");
+        }
+    };
+    let fixed = TILL_MAP.replace("NAME", "orders");
+    refused(
+        &TILL_MAP.replace("NAME", "{{maed}}"),
+        &["formal.probes.taken", "nothing saves '{{maed}}'"],
+    );
+    let web = fixed.replace(
+        "{ type: exec, command: python3, args: [read.py, \"orders\"] }",
+        "{ type: http, service: till, method: GET, path: \"/?run={{run_id}}\" }",
+    );
+    refused(
+        &web,
+        &[
+            "type http does not know '{{run_id}}'",
+            "a fixed name",
+            "`save`",
+        ],
+    );
+    for (from, to) in [
+        (
+            "t1: { from: probe.taken.t1",
+            "\"{{maed}}\": { from: probe.taken.t1",
+        ),
+        ("t1: { from: probe.taken.t1", "t1: { from: var.maed"),
+    ] {
+        let map = fixed.replace(from, to);
+        assert_ne!(map, fixed);
+        refused(&map, &["formal.observe_defaults", "'{{maed}}'"]);
+    }
+    refused(
+        &fixed.replace(
+            "initial: {}",
+            "initial: { state: { taken: \"{{run_id}}\" } }",
+        ),
+        &["formal.initial", "'{{run_id}}' is not known here"],
+    );
+}
+
+/// The name is saved by an action that the model never lets happen, so no walk reads.
+#[test]
+fn explore_that_read_nothing_is_not_green() {
+    let map = TILL_MAP
+        .replace("NAME", "{{made}}")
+        .replace("    save: { made: id }\n", "")
+        + "  Never:\n    POST: till/take\n    body: { tx: t1 }\n    expect: 200\n    save: { made: id }\n    try_forbidden: false\n";
+    let (code, json, says) = explore_till(2, &map);
+    assert_eq!(code, 2, "{json}\n{says}");
+    assert_eq!(json["status"], "inconclusive");
+    assert_eq!(json["read_nothing"], 4);
+    let warning = json["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.starts_with("4 of 4 walks that passed read nothing"),
+        "{warning}"
+    );
+    assert!(says.contains("no walk that passed read anything"), "{says}");
+}

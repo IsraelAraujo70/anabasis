@@ -164,6 +164,24 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
     let sha = fake_sha('a');
 
     let ctx0 = SlotContext::new(&cfg, 0, &sha, workdir.clone(), worktree.clone()).unwrap();
+    // What a run knows, and what the readers of a map take for known, are the same names.
+    let known = ctx0.runtime_templates(None);
+    for name in [
+        "slot",
+        "run_id",
+        "random_uuid",
+        "workdir",
+        "worktree",
+        "sha",
+        "sha7",
+    ] {
+        assert!(known.contains_key(name), "{name}");
+    }
+    assert!(
+        known.keys().all(|name| super::is_run_name(name)),
+        "{known:?}"
+    );
+    assert!(!super::is_run_name("run_di") && !super::is_run_name("order.id"));
     assert_eq!(ctx0.offset, 0);
     assert_eq!(ctx0.service_ports["shop-api"], 18080);
     assert_eq!(ctx0.service_ports["admin-api"], 18081);
