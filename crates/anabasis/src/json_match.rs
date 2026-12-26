@@ -33,6 +33,68 @@ pub struct ExtractedSaves {
     pub secrets: Vec<String>,
 }
 
+/// How a value saved by [`SaveSpec::Whole`] is kept and asked for: as `=name`, which no `{{name}}`
+/// of a YAML reaches, and in JSON.
+pub(crate) fn whole_placeholder(name: &str) -> String {
+    format!("{{{{={name}}}}}")
+}
+
+/// The name that a saved value is kept under.
+pub(crate) fn kept_as(name: &str, save: &SaveSpec) -> String {
+    match save {
+        SaveSpec::Whole(_) => format!("={name}"),
+        _ => name.to_string(),
+    }
+}
+
+/// The value whole, when `text` is nothing but the placeholder of one that was saved.
+fn whole_value(text: &str, vars: &BTreeMap<String, String>) -> Option<Value> {
+    let name = text.strip_prefix("{{")?.strip_suffix("}}")?;
+    let kept = name.starts_with('=').then(|| vars.get(name))??;
+    serde_json::from_str(kept).ok()
+}
+
+/// Whether they are the same: `10.0` is `10`, as in TypeScript. Two whole numbers are compared digit
+/// by digit, and one past 2^53 is not the same as anything with a decimal, which may have lost some.
+fn same(a: &Value, b: &Value) -> bool {
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => {
+            let whole = !a.is_f64() && !b.is_f64();
+            let exact = |n: &serde_json::Number| n.as_f64().is_some_and(|n| n.abs() < EXACT);
+            (whole || (exact(a) && exact(b)))
+                && compare_json_numbers(a, b) == Some(std::cmp::Ordering::Equal)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let has = |(k, a): (&String, &Value)| b.get(k).is_some_and(|b| same(a, b));
+            a.len() == b.len() && a.iter().all(has)
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// Every text, number and boolean in `value`, as it is without quotes, and whether its path or
+/// `secret` says that it is one.
+fn leaves(value: &Value, secret: bool, out: &mut ExtractedSaves) {
+    let text = match value {
+        Value::Array(items) => return items.iter().for_each(|v| leaves(v, secret, out)),
+        Value::Object(map) => {
+            let each = |(k, v): (&String, &Value)| leaves(v, secret || is_secret_field(k), out);
+            return map.iter().for_each(each);
+        }
+        Value::Null => return,
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    if secret {
+        out.secrets.push(text.clone());
+    }
+    out.all.push(text);
+}
+
 /// Looks up a dotted path with 0-based array indices (`a.b.0.c`).
 /// An empty path `""` targets the whole value.
 pub fn lookup<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
@@ -81,6 +143,15 @@ pub fn check_with(value: &Value, conditions: &[Condition], opaque: bool) -> Resu
                 (!found.is_some_and(|a| accepted.contains(a))).then(|| {
                     let list: Vec<String> = accepted.iter().map(|v| show(Some(v))).collect();
                     format!("expected one of [{}]", list.join(", "))
+                })
+            }
+            Operator::Same(accepted) => {
+                (!found.is_some_and(|a| accepted.iter().any(|v| same(a, v)))).then(|| {
+                    let list: Vec<String> = accepted.iter().map(|v| show(Some(v))).collect();
+                    match list.as_slice() {
+                        [one] => format!("expected {one}"),
+                        all => format!("expected one of [{}]", all.join(", ")),
+                    }
                 })
             }
             Operator::Contains(needle) => (!found.is_some_and(|a| value_text(a).contains(needle)))
@@ -227,7 +298,8 @@ pub fn describe_with(cond: &Condition, opaque: bool) -> String {
     let lbl = label(&cond.path);
     match cond.operator() {
         Ok(Operator::Equals(e)) => format!("{lbl} = {}", show(e)),
-        Ok(Operator::OneOf(list)) => format!(
+        Ok(Operator::Same([one])) => format!("{lbl} = {}", show(one)),
+        Ok(Operator::OneOf(list) | Operator::Same(list)) => format!(
             "{lbl} in [{}]",
             list.iter().map(show).collect::<Vec<_>>().join(", ")
         ),
@@ -297,7 +369,14 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> Result<Strin
 
 /// Recursively applies [`interpolate`] to every string inside a JSON value.
 pub fn interpolate_json(value: &Value, vars: &BTreeMap<String, String>) -> Result<Value> {
-    map_strings(value, &mut |s| interpolate(s, vars))
+    map_values(value, &mut |s| interpolate_value(s, vars))
+}
+
+fn interpolate_value(text: &str, vars: &BTreeMap<String, String>) -> Result<Value> {
+    match whole_value(text, vars) {
+        Some(whole) => Ok(whole),
+        None => interpolate(text, vars).map(Value::String),
+    }
 }
 
 /// Interpolates `{{var}}` in `equals`, `one_of`, `contains`, `not_contains`,
@@ -307,7 +386,11 @@ pub fn interpolate_conditions(
     conditions: &[Condition],
     vars: &BTreeMap<String, String>,
 ) -> Result<Vec<Condition>> {
-    map_condition_strings(conditions, &mut |s| interpolate(s, vars))
+    let mut mapped = map_condition_strings(conditions, &mut |s| interpolate(s, vars))?;
+    for value in mapped.iter_mut().flat_map(|c| c.same.iter_mut().flatten()) {
+        *value = interpolate_json(value, vars)?;
+    }
+    Ok(mapped)
 }
 
 /// `value` with each string, except the keys, replaced by what `f` gives for it.
@@ -315,17 +398,21 @@ pub(crate) fn map_strings(
     value: &Value,
     f: &mut dyn FnMut(&str) -> Result<String>,
 ) -> Result<Value> {
+    map_values(value, &mut |s| f(s).map(Value::String))
+}
+
+fn map_values(value: &Value, f: &mut dyn FnMut(&str) -> Result<Value>) -> Result<Value> {
     Ok(match value {
-        Value::String(s) => Value::String(f(s)?),
+        Value::String(s) => f(s)?,
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|v| map_strings(v, f))
+                .map(|v| map_values(v, f))
                 .collect::<Result<_>>()?,
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| Ok((k.clone(), map_strings(v, f)?)))
+                .map(|(k, v)| Ok((k.clone(), map_values(v, f)?)))
                 .collect::<Result<_>>()?,
         ),
         other => other.clone(),
@@ -368,6 +455,16 @@ pub fn extract_saves(
             SaveSpec::Integrity(_) => {
                 bail!("save '{name}': integrity can only be computed from raw HTTP response bytes");
             }
+            SaveSpec::Whole(w) => {
+                // A `null` is a value here, and a field that is not there is not.
+                let Some(found) = lookup(value, &w.whole) else {
+                    bail!("nothing found at '{}'", label(&w.whole));
+                };
+                let secret = is_secret_field(name) || w.whole.split('.').any(is_secret_field);
+                leaves(found, secret, &mut extracted);
+                vars.insert(kept_as(name, spec), found.to_string());
+                continue;
+            }
         };
         let raw = match lookup(value, path) {
             Some(Value::String(s)) => s.clone(),
@@ -386,7 +483,7 @@ pub fn extract_saves(
                     _ => bail!("save '{name}': regex did not match non-empty group at '{path}'"),
                 }
             }
-            SaveSpec::Integrity(_) => unreachable!(),
+            SaveSpec::Integrity(_) | SaveSpec::Whole(_) => unreachable!(),
         };
         if is_secret_field(name) || path.split('.').any(is_secret_field) {
             extracted.secrets.push(val.clone());
@@ -861,5 +958,119 @@ mod tests {
         assert_eq!(describe_out(&c), "passed >= 1");
         let replaced = interpolate_conditions(&[c], &BTreeMap::new()).unwrap();
         assert_eq!(replaced[0].gte, Some(serde_json::Number::from(1)));
+    }
+
+    /// What a YAML saves is a text, whatever it was, and this stays so.
+    #[test]
+    fn a_save_of_a_yaml_is_a_text() {
+        let answer = json!({
+            "n": 10, "f": 10.0, "yes": true, "nil": null, "zeros": "007", "big": 9007199254740993_i64
+        });
+        let save = |name: &str| BTreeMap::from([("v".to_string(), SaveSpec::Path(name.into()))]);
+        for (field, text) in [
+            ("n", "10"),
+            ("f", "10.0"),
+            ("yes", "true"),
+            ("zeros", "007"),
+            ("big", "9007199254740993"),
+        ] {
+            let mut vars = BTreeMap::new();
+            extract_saves(&answer, &save(field), &mut vars).unwrap();
+            assert_eq!(vars, BTreeMap::from([("v".to_string(), text.to_string())]));
+            let conds = interpolate_conditions(&[eq_cond(field, json!("{{v}}"))], &vars).unwrap();
+            assert_eq!(conds[0].equals, Some(json!(text)), "{field}");
+            // So a saved number is not equal to the number it came from.
+            let equal = eval(&answer, &conds).unwrap().is_none();
+            assert_eq!(equal, field == "zeros", "{field}");
+            let sent = interpolate_json(&json!({ "x": "{{v}}" }), &vars).unwrap();
+            assert_eq!(sent, json!({ "x": text }));
+        }
+        assert!(extract_saves(&answer, &save("nil"), &mut BTreeMap::new()).is_err());
+        assert!(extract_saves(&answer, &save("none"), &mut BTreeMap::new()).is_err());
+        let same = |a: Value, b: Value| eval(&json!({ "x": a }), &[eq_cond("x", b)]).unwrap();
+        assert!(same(json!(10), json!(10.0)).is_some());
+        assert!(interpolate("{{=v}}", &BTreeMap::new()).is_err());
+    }
+
+    fn whole(path: &str) -> BTreeMap<String, SaveSpec> {
+        let whole = crate::spec::WholeSave { whole: path.into() };
+        BTreeMap::from([("v".to_string(), SaveSpec::Whole(whole))])
+    }
+
+    #[test]
+    fn a_whole_value_keeps_its_type() {
+        let answer = json!({
+            "n": 10, "f": 10.0, "yes": true, "nil": null, "zeros": "007",
+            "big": 9007199254740993_i64, "deep": { "a": [1, "{{v}}"] }
+        });
+        for field in ["n", "f", "yes", "nil", "zeros", "big", "deep"] {
+            let mut vars = BTreeMap::new();
+            extract_saves(&answer, &whole(field), &mut vars).unwrap();
+            let asked = vec![json!(whole_placeholder("v"))];
+            let cond = Condition {
+                path: field.into(),
+                same: Some(asked.clone()),
+                ..Default::default()
+            };
+            let conds = interpolate_conditions(&[cond], &vars).unwrap();
+            assert_eq!(eval(&answer, &conds).unwrap(), None, "{field}");
+            assert_eq!(conds[0].same, Some(vec![answer[field].clone()]));
+            // A `{{v}}` does not see it.
+            assert!(interpolate("{{v}}", &vars).is_err());
+        }
+        let missing = extract_saves(&answer, &whole("none"), &mut BTreeMap::new());
+        assert!(missing.unwrap_err().to_string().contains("nothing found"));
+    }
+
+    #[test]
+    fn the_same_is_as_in_typescript() {
+        let is = |a: Value, b: Value| {
+            let cond = Condition {
+                same: Some(vec![b]),
+                ..Default::default()
+            };
+            eval(&a, &[cond]).unwrap().is_none()
+        };
+        assert!(is(json!({ "a": [10.0] }), json!({ "a": [10] })));
+        assert!(!is(
+            json!(9007199254740993_i64),
+            json!(9007199254740992_i64)
+        ));
+        assert!(is(json!(u64::MAX), json!(u64::MAX)));
+        assert!(!is(json!(9007199254740993_i64), json!(9007199254740992.0)));
+        // Past 64 bits JSON is read with a loss, so nothing tells these two apart.
+        let huge = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        assert!(!is(
+            huge("18446744073709551617"),
+            huge("18446744073709551618")
+        ));
+        let deep = |n: i64| json!({ "a": [{ "id": n }] });
+        assert!(!is(deep(9007199254740993), deep(9007199254740992)));
+        assert!(!is(json!("10"), json!(10)));
+        assert!(!is(json!(null), json!(false)));
+        assert!(!is(json!({ "a": 1, "b": 2 }), json!({ "a": 1 })));
+        assert!(!is(json!([1]), json!([1, 2])));
+    }
+
+    #[test]
+    fn the_secrets_inside_a_whole_value_are_told_without_quotes() {
+        let answer = json!({ "id": 7, "session": { "token": "a\"b", "user": "ana" } });
+        let of = |path: &str| {
+            let got = extract_saves(&answer, &whole(path), &mut BTreeMap::new()).unwrap();
+            (got.secrets, got.all)
+        };
+        let token = || "a\"b".to_string();
+        assert_eq!(
+            of(""),
+            (vec![token()], vec!["7".into(), token(), "ana".into()])
+        );
+        assert_eq!(of("session.token"), (vec![token()], vec![token()]));
+        assert_eq!(of("session.user").0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_yaml_cannot_say_what_only_a_test_does() {
+        assert!(serde_yaml::from_str::<SaveSpec>("{ whole: id }").is_err());
+        assert!(serde_yaml::from_str::<Condition>("{ path: id, same: [1] }").is_err());
     }
 }

@@ -12,6 +12,7 @@ the TLA+ checker is inside the binary: there is no Java to install.
 
 A flow can also be written in TypeScript instead of TLA+ (experimental): `anabasis check` and
 `anabasis run` take `anabasis/flows/<flow>.ts`, and `import ... from 'anabasis'` gives its types to the editor.
+A plain test of an API, without a model, goes in `anabasis/tests/<name>.ts` (experimental): it imports `test`.
 
 ```sh
 npm install -D anabasis

@@ -37,6 +37,10 @@ pub struct Condition {
     pub lt: Option<serde_json::Number>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lte: Option<serde_json::Number>,
+    /// One of these, compared as TypeScript does: `10` and `10.0` are the same number. Only a file of
+    /// `test(...)` gives it, and no YAML has it.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub same: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,6 +72,7 @@ pub enum Operator<'a> {
     Gte(&'a serde_json::Number),
     Lt(&'a serde_json::Number),
     Lte(&'a serde_json::Number),
+    Same(&'a [serde_json::Value]),
 }
 
 impl Condition {
@@ -109,6 +114,9 @@ impl Condition {
         if let Some(n) = &self.lte {
             ops.push(Operator::Lte(n));
         }
+        if let Some(list) = &self.same {
+            ops.push(Operator::Same(list));
+        }
         if matches!(
             ops.as_slice(),
             [Operator::Contains("") | Operator::NotContains("") | Operator::Occurrences("", _)]
@@ -138,6 +146,14 @@ pub enum SaveSpec {
     Path(String),
     Extract(ExtractSave),
     Integrity(IntegritySave),
+    /// The value whole, with its type. Only a file of `test(...)` gives it, and no YAML has it.
+    #[serde(skip_deserializing)]
+    Whole(WholeSave),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WholeSave {
+    pub whole: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -17,6 +17,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,7 @@ pub use crate::env_guard::ORIGIN_IP_HEADERS;
 
 pub use actor::Actor;
 pub use conditions::{
-    Condition, ExtractSave, IntegritySave, Occurrences, Operator, SaveSpec, SriAlgorithm,
+    Condition, ExtractSave, IntegritySave, Occurrences, Operator, SaveSpec, SriAlgorithm, WholeSave,
 };
 pub use formal::{
     BurstAction, DynamodbReadAction, FormalMode, FormalProbe, FormalSpec, ObserveDefaults,
@@ -122,6 +123,32 @@ pub struct Requires {
     /// What stands for the providers of a flow file. No YAML has it.
     #[serde(skip)]
     pub stand_ins: Vec<crate::stand_in::StandIn>,
+}
+
+impl Requires {
+    /// Adds what the file of a `setup('...')` has, a YAML with only a `requires`.
+    pub(crate) fn add_setup(&mut self, from: &std::path::Path) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Setup {
+            requires: Requires,
+        }
+        let text = std::fs::read_to_string(from)
+            .with_context(|| format!("failed to read '{}'", from.display()))?;
+        let setup: Setup = serde_yaml::from_str(&text)
+            .with_context(|| format!("'{}' is not a setup", from.display()))?;
+        let more = setup.requires;
+        self.services.extend(more.services);
+        self.flags.extend(more.flags);
+        self.env.extend(more.env);
+        self.providers.extend(more.providers);
+        self.chaos_providers.extend(more.chaos_providers);
+        self.redis.extend(more.redis);
+        self.fixtures.extend(more.fixtures);
+        self.forge_origin_ip |= more.forge_origin_ip;
+        self.fresh_environment |= more.fresh_environment;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

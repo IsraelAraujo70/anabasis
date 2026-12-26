@@ -540,14 +540,20 @@ fn the_values_that_the_checker_prints() {
 #[test]
 fn the_types_for_the_editor_have_the_same_words() {
     let types = include_str!("../../../../npm/anabasis.d.ts");
-    let exported = regex::Regex::new(r"(?m)^export (?:function|type) (\w+)").unwrap();
+    let exported = regex::Regex::new(r"(?m)^export (?:function|type|const) (\w+)").unwrap();
     let mut words: Vec<_> = exported
         .captures_iter(types)
         .map(|c| c.get(1).unwrap().as_str())
         .collect();
     words.sort_unstable();
     words.dedup();
-    let mut ours = [resolve::WORDS, resolve::OF_PROVIDERS].concat();
+    let mut ours = [
+        resolve::WORDS,
+        resolve::OF_PROVIDERS,
+        api_test::WORDS,
+        api_test::TYPES,
+    ]
+    .concat();
     ours.sort_unstable();
     assert_eq!(words, ours);
 }

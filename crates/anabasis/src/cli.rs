@@ -507,14 +507,15 @@ pub(crate) enum RunReport {
 
 /// Runs a spec file once, or every spec of a folder.
 pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<RunReport> {
-    let is_flow = req.target.is_file() && crate::flow::is_flow(req.target);
+    let is_tests = req.target.is_file() && crate::flow::api_test::is_api_test(req.target);
+    let is_flow = !is_tests && req.target.is_file() && crate::flow::is_flow(req.target);
     if !is_flow && (!req.names.is_empty() || req.tries.is_some() || req.until_s.is_some()) {
         bail!(
             "'name', 'tries' and 'until-s' need a flow file (.ts), and '{}' is not one",
             req.target.display()
         );
     }
-    if req.target.is_dir() {
+    if req.target.is_dir() || is_tests {
         if req.list {
             return crate::suite::list_suite_specs(workbench, req.target, req.tags)
                 .map(RunReport::List);
@@ -996,6 +997,15 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 progress: true,
                 budget_override: None,
             };
+            if let (Some(tests), None) = (&spec, &manifest)
+                && crate::flow::api_test::is_api_test(tests)
+            {
+                let config = (cli.config.clone()).unwrap_or_else(|| "anabasis.yaml".into());
+                let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
+                let summary = validate_target(&workbench, &config, Some(tests), true)?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                return Ok(EXIT_OK);
+            }
             let mut output = match (&spec, &manifest) {
                 (Some(spec), None) => {
                     let selecting = !options.selection.names.is_empty()
@@ -1226,7 +1236,7 @@ fn load_validate_target(
 ) -> Result<(LoadedSpecs, Vec<PathBuf>)> {
     let meta = std::fs::metadata(target)
         .with_context(|| format!("validate target '{}' is not accessible", target.display()))?;
-    if meta.is_dir() {
+    if meta.is_dir() || crate::flow::api_test::is_api_test(target) {
         let (specs, skipped) =
             crate::suite::discover_and_validate_specs(target, &workbench.config)?;
         let specs = specs.into_iter().map(|item| (item.file, item.spec));

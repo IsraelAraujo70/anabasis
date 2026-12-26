@@ -578,10 +578,10 @@ fn prevalidate_concurrent<'a>(
     for (idx, group) in s.expect.responses.iter().enumerate() {
         interpolate_conditions(&group.body, &simulated_vars)
             .with_context(|| format!("expect.responses[{idx}].body"))?;
-        for var_name in group.save.keys() {
+        for (name, save) in &group.save {
             simulated_vars
-                .entry(var_name.clone())
-                .or_insert_with(|| "placeholder-not-yet-extracted".to_string());
+                .entry(json_match::kept_as(name, save))
+                .or_insert_with(|| json!("placeholder-not-yet-extracted").to_string());
         }
     }
     Ok(PrevalidatedConcurrent {

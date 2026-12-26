@@ -70,7 +70,7 @@ Workspace members:
 | `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup |
 | `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture |
 | `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `mysql.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, template DB + unprivileged role, hook runner |
-| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) |
+| `flow/` | Files of tests, experimental (`api_test.rs`, Section 6.4.3). Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) |
 | `stand_in.rs` | Serves the files of `providers/` of a flow file (Section 6.4.2) |
 | `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) |
 | `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction |
@@ -1818,6 +1818,7 @@ anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
+anabasis run <TESTS.ts> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--tag <TAG>]... [--list]
 anabasis run <FLOW.ts> [--sha <REF>] [--out <DIR>] [--name <NAME|PATTERN>]... [--tries <N>] [--until-s <S>]
 anabasis compare <RUN_A> <RUN_B> [--ignore <FIELD>]... [--out <DIR>]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
@@ -2426,6 +2427,76 @@ debits.t1`) and `no_row`. `evidence` is the line of `steps.jsonl` that shows it:
 [section 7](#7-evidence-redaction--replay-guarantees).
 
 ---
+
+#### 6.4.3 Files of Tests (`test`, experimental)
+
+> Experimental: the format may change in any version.
+
+A plain test of an API, without a model: calls, and what is expected of them. A file is one of tests when it
+imports `test`. It goes in `anabasis/tests/<name>.ts`, is read and never run, and each `test` becomes the same
+steps as a YAML of [section 4](#4-reproduction-yaml-schema), run by the same engine: clean state, evidence,
+verdicts and exit codes are those of a spec. A form that does not fit is an error with its line (exit `3`).
+[`examples/python-wallet/anabasis/tests/open.ts`](../examples/python-wallet/anabasis/tests/open.ts) is a whole one.
+
+```ts
+import { as, expect, given, service, sql, test } from 'anabasis'
+
+service('api')
+const ana = as('ana')
+const bob = as('bob')
+
+test('ana does not change an order of bob', async () => {
+  const made = given(await bob.POST('/orders', { item: 'book' })).toAnswer(201)
+  // the order is not hers
+  expect(await ana.PATCH(`/orders/${made.body.id}`, { item: 'pen' })).toAnswer(404)
+  expect(await sql(`SELECT item FROM orders WHERE id = '${made.body.id}'`)).toEqual([{ item: 'book' }])
+})
+```
+
+- `run <FILE.ts>` runs its tests, `check <FILE.ts>` and `validate <FILE.ts>` read them and start nothing, and a
+  folder may have files of tests next to its YAML. `pair`, `mutant <FILE.ts>`, `explore` and `replay` do not take
+  one. The id is the name of the file, and with several tests `<file>.<name of the test>`.
+- **What proves and what prepares.** `expect` proves: when it is not so, the run is `Fail`. Anything else
+  prepares: when it is not so, the run is `Inconclusive`. `given(...)` says how the preparation has to be, and a
+  call alone has to answer 2xx. One answer has `given` or `expect`, not both. A test without `expect` is refused.
+- **Nothing is left out in silence.** Refused: a call without its `await`, also one kept in a `const`; an
+  `expect` that says nothing; a `sql`, `redis` or `log` that nobody looks at; a persona that `anabasis.yaml` does
+  not have; an argument too many; an `if`.
+- **Functions, `const`, `let` and loops** over what is in the file are followed. How many things an answer has is
+  only known when the test runs, so there is no loop over it.
+- **The comment right above a line** is the name of its step. Without one, it is the line.
+
+| Word | Meaning |
+|---|---|
+| `test(name, [{ tags, fresh }], async () => ...)` | One spec. `fresh` is `requires.fresh_environment` |
+| `service(...names)` | Who answers, first, and others that have to be up |
+| `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` | `POST(path, body)`, without a persona. The body is an object, a list, a text sent as it is, or a `form` |
+| `as(persona, { headers, to, basic })`, `as({ ... })` | Who calls, in front: `const ana = as('ana')`, `ana.GET('/me')`. `to` is another service, or a provider. `basic` is `[user, password]`. Nothing about who calls goes after the body |
+| `expect(answer).toAnswer(409, { code: 'IN_USE' })` | The status, and fields that the body has among others. It gives the answer back |
+| `answer.status`, `.body`, `.headers`, `.size` | Used in a later call, or compared. `.size` is the bytes of the body, with `toBeGreaterThanOrEqual` |
+| `toBe`, `toEqual`, `toBeOneOf`, `toContain`, `not.toContain`, `toHaveLength`, `toBeDefined`, `toBeUndefined`, `toBeGreaterThan`, `toBeLessThan` and their `OrEqual` | `toEqual` compares the whole list or object. `toContain(text, { times: 2 })` counts. `toStartWith` is only of a whole body that is not JSON |
+| `sql(text, { rows })` | A `SELECT` gives its rows. What writes prepares, and `rows` is how many it has to change |
+| `redis.get`, `.keys`, `.set`, `.hset`, `.delete` | `get` gives `exists`, `value`, `kind`, `ttl_ms` and `length`. `delete(pattern, { keys: 2 })` says how many it has to delete |
+| `queue(name, { data: { to } })` | The jobs of a BullMQ queue with these fields, the newest first |
+| `log(service)` | What it wrote in its `log_file`: `toContain` or `not.toContain`, one for each look |
+| `until(() => ..., { within: '30s' })` | Asks again each second. `await until(...).toEqual(...)` prepares, and `await expect(until(...)).toEqual(...)` proves |
+| `together(a, b)` | Requests at the same moment. `toAnswer([201, 409])` has one status for each, in any order, and does not say which request got which. `find((r) => r.status === 201)` takes the only one with it |
+| `sleep('12s')` | The test stands still |
+| `text.match(/token=(.+)/)[1]` | A piece of a text, for a later call. The pattern has one group and no flags |
+| `form({ ... })`, `file(path, { name, type })`, `file({ name, type, text })` | A form with files. `base64` may take the place of `text` |
+| `hmac('sha256', secret, message, 'hex')`, `totp(secret)` | A signature (`hex`, `base64` or `base64url`), and the code of an authenticator now |
+| `setup(file)`, `setup(sql(...))`, `setup(redis.set(...))`, `env({ ... })`, `provider(name, command(...), { standsFor, env })` | What is there before each test: `requires` |
+
+**Values of an answer.** Used as a whole (`toBe(a.body.total)`, `{ total: a.body.total }`), a value keeps its
+type. In a text, a path or a header it is its text. A field that is not there is never equal to anything, also when
+neither answer has it: the step that should have given it does not match. A `null` that is there is a value.
+
+**Numbers.** `10` and `10.0` are the same, as in TypeScript; in the `equals` of a YAML they are not. Whole numbers are
+compared digit by digit, also inside a list or an object, which is stricter than JavaScript. Past 2^53, a number with
+a decimal is the same as no other, and one written in the file is refused.
+
+**A value of a `together`.** Its answers are looked at when all of them came, one after the other, so one may be compared with
+another. No request of a `together` can use an answer of the same one.
 
 ### 6.5 Cause, Timing, and Environment Reuse
 

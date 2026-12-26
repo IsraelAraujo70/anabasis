@@ -7,6 +7,7 @@
 //! and `story.rs` tells a violation with the lines of the file. A form that is
 //! not supported is an error with its line, never ignored.
 
+pub(crate) mod api_test;
 mod ast;
 pub(crate) mod look;
 mod names;
