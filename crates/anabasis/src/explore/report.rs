@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::formal::FormalStatus;
 use crate::interleave::InterleaveSummary;
+pub(super) use crate::lifecycle::create_unique_dir;
+use crate::markdown::{md_cell, md_link};
 use crate::redact;
 use crate::runner::RunResult;
 use crate::synthesize::ActionMap;
@@ -570,11 +572,11 @@ impl ExploreReport {
                     (None, Some(inv)) => format!("`{}`", md_cell(inv)),
                     (None, None) => "—".to_string(),
                 };
-                let yaml_link = format_md_link(&repro.yaml_path);
+                let yaml_link = md_link(&repro.yaml_path);
                 let replay_link = repro
                     .replay_path
                     .as_deref()
-                    .map(format_md_link)
+                    .map(md_link)
                     .unwrap_or_else(|| "—".to_string());
                 md.push_str(&format!(
                     "| `{}` | `{}` | {} → {} | {} | {} | {} | {} |\n",
@@ -944,25 +946,6 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn create_unique_dir(parent: &Path, base_name: &str) -> Result<PathBuf> {
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
-    let mut candidate = parent.join(base_name);
-    if !candidate.exists() && std::fs::create_dir(&candidate).is_ok() {
-        return Ok(candidate);
-    }
-    for n in 2..10_000u32 {
-        candidate = parent.join(format!("{base_name}-{n}"));
-        if !candidate.exists() && std::fs::create_dir(&candidate).is_ok() {
-            return Ok(candidate);
-        }
-    }
-    bail!(
-        "failed to create unique directory under '{}' with prefix '{base_name}'",
-        parent.display()
-    )
-}
-
 pub(super) fn utc_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1003,14 +986,4 @@ fn format_duration_ms(ms: u64) -> String {
         let secs = total_s % 60;
         format!("{mins}m {secs}s")
     }
-}
-
-fn format_md_link(rel: &str) -> String {
-    let clean = redact::text(rel, &[]).replace(['\r', '\n', ')', '(', ']', '[', '`', '|'], "");
-    format!("[`{clean}`]({clean})")
-}
-
-fn md_cell(text: &str) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    redact::text(&single_line, &[]).replace('|', "\\|")
 }

@@ -19,6 +19,7 @@ pub mod init;
 pub mod interleave;
 pub mod json_match;
 pub mod lifecycle;
+mod markdown;
 pub mod mcp;
 pub mod mutant;
 pub mod mutant_suite;

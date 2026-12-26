@@ -11,7 +11,6 @@ use crate::formal::WitnessStatus;
 use crate::mutant::MutantVerdict;
 use crate::mutant_suite::{CleanStatus, MutantSuiteScores, MutantSuiteVerdict};
 use crate::pair::PairVerdict;
-use crate::runner::{FormalSummary, Outcome};
 
 use super::markdown::render_bundle_markdown;
 
@@ -432,16 +431,6 @@ impl PrProofVerification {
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct PairRunInput {
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub(super) outcome: Option<Outcome>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub(super) formal: Option<FormalSummary>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub(super) struct PairEvidenceInput {
     pub(super) spec_id: String,
     #[serde(default)]
@@ -453,9 +442,6 @@ pub(super) struct PairEvidenceInput {
     pub(super) verdict: PairVerdict,
     #[serde(default)]
     pub(super) replay: Option<PathBuf>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub(super) runs: Vec<PairRunInput>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -478,9 +464,6 @@ pub(super) struct MutantEvidenceInput {
     pub(super) reason: Option<String>,
     #[serde(default)]
     pub(super) replay: Option<PathBuf>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub(super) runs: Vec<PairRunInput>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
