@@ -6,9 +6,15 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
-## Unreleased
+## 5.0.0 - 2026-12-26
 
-**What may turn red when you update.** Six things that went on without a word now stop a command or a run:
+The database of a service can now be **MySQL**, 5.7 or 8.0, with a clean copy for each run, fixtures,
+probes, flow files and `interleave`. `compare` holds two targets to each other, such as an old system and the one that
+takes its place. And `check` is faster on models with many variables. This is a major version because some
+runs that went on over something wrong or not verified now stop.
+
+**What may turn red when you update.** No command, flag or format was taken out. Six things that went on
+without a word now stop a command or a run:
 
 | When | Before | What to do |
 |---|---|---|
