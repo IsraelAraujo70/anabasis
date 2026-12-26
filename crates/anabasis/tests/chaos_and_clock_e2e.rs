@@ -17,138 +17,21 @@
 //! 6. Ephemeral chaos provider port (`port: None`) injected via `env_var` into
 //!    a managed service started by `ServiceConfig.start`.
 
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/http_server.rs"]
+mod http_server;
 #[path = "support/ports.rs"]
 mod ports;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cli::ANABASIS_BIN;
+use http_server::{HttpTestServer, is_port_open};
 use serde_json::{Value, json};
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn is_port_open(port: u16) -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
-}
-
-// -----------------------------------------------------------------------------
-// Minimal multi-threaded loopback HTTP test server
-// -----------------------------------------------------------------------------
-
-struct HttpTestServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl HttpTestServer {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&str, &str, &[(String, String)], &[u8]) -> (u16, Vec<(&'static str, String)>, String)
-            + Send
-            + Sync
-            + 'static,
-    {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&shutdown);
-        let handler = Arc::new(handler);
-
-        let handle = std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        if stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let h = Arc::clone(&handler);
-                        std::thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let Ok(reader_stream) = stream.try_clone() else {
-                                return;
-                            };
-                            let mut reader = BufReader::new(reader_stream);
-                            let mut req_line = String::new();
-                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let mut parts = req_line.split_whitespace();
-                            let method = parts.next().unwrap_or("GET").to_string();
-                            let path = parts.next().unwrap_or("/").to_string();
-
-                            let mut headers = Vec::new();
-                            let mut content_len = 0usize;
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                    break;
-                                }
-                                if let Some((k, v)) = line.split_once(':') {
-                                    let kl = k.trim().to_ascii_lowercase();
-                                    let vt = v.trim().to_string();
-                                    if kl == "content-length" {
-                                        content_len = vt.parse().unwrap_or(0);
-                                    }
-                                    headers.push((kl, vt));
-                                }
-                            }
-                            let mut body = vec![0u8; content_len];
-                            if content_len > 0 {
-                                let _ = reader.read_exact(&mut body);
-                            }
-
-                            let (status, extra_headers, resp_body) =
-                                h(&method, &path, &headers, &body);
-                            let reason = match status {
-                                200 => "OK",
-                                201 => "Created",
-                                400 => "Bad Request",
-                                404 => "Not Found",
-                                504 => "Gateway Timeout",
-                                _ => "Status",
-                            };
-                            let mut raw = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                                resp_body.len()
-                            );
-                            for (hk, hv) in extra_headers {
-                                raw.push_str(&format!("{hk}: {hv}\r\n"));
-                            }
-                            raw.push_str("\r\n");
-                            raw.push_str(&resp_body);
-                            let _ = stream.write_all(raw.as_bytes());
-                            let _ = stream.flush();
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            port,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for HttpTestServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
 
 fn run_anabasis_cli(config_path: &Path, spec_path: &Path, out_dir: &Path) -> (i32, Value, String) {
     let output = Command::new(ANABASIS_BIN)
@@ -171,19 +54,15 @@ fn run_anabasis_cli(config_path: &Path, spec_path: &Path, out_dir: &Path) -> (i3
     (code, parsed, stderr)
 }
 
-// -----------------------------------------------------------------------------
-// 1. Normal mode: route returns JSON, chaos inspect checks count == 1 & saves field
-// -----------------------------------------------------------------------------
-
 #[test]
 fn e2e_chaos_normal_route_inspect_and_save() {
     let dir = tempfile::tempdir().unwrap();
     let app = HttpTestServer::start(|method, path, _, body| {
         if method == "POST" && path == "/echo" {
             let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-            return (200, vec![], json!({ "echoed": parsed }).to_string());
+            return (200, json!({ "echoed": parsed }).to_string());
         }
-        (404, vec![], json!({ "error": "not_found" }).to_string())
+        (404, json!({ "error": "not_found" }).to_string())
     });
 
     let cfg_path = dir.path().join("anabasis.yaml");
@@ -278,11 +157,6 @@ steps:
     assert!(out_dir.join("chaos-providers.json").exists());
 }
 
-// -----------------------------------------------------------------------------
-// 2. TimeoutAfterAccept (SendAmbiguous): service gets timeout, provider
-//    recorded accepted: true and delivered callback to service
-// -----------------------------------------------------------------------------
-
 #[test]
 fn e2e_chaos_timeout_after_accept_send_ambiguous() {
     let dir = tempfile::tempdir().unwrap();
@@ -304,17 +178,14 @@ fn e2e_chaos_timeout_after_accept_send_ambiguous() {
             return match call_res {
                 Ok(resp) => (
                     200,
-                    vec![],
                     json!({ "outcome": "confirmed", "upstreamStatus": resp.status() }).to_string(),
                 ),
                 Err(ureq::Error::Status(code, _)) => (
                     502,
-                    vec![],
                     json!({ "outcome": "rejected", "upstreamStatus": code }).to_string(),
                 ),
                 Err(ureq::Error::Transport(_)) => (
                     504,
-                    vec![],
                     json!({ "outcome": "ambiguous", "txId": tx_id }).to_string(),
                 ),
             };
@@ -322,17 +193,16 @@ fn e2e_chaos_timeout_after_accept_send_ambiguous() {
         if method == "POST" && path == "/webhooks/payout" {
             let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             wh_clone.lock().unwrap().push(parsed);
-            return (200, vec![], json!({ "ack": true }).to_string());
+            return (200, json!({ "ack": true }).to_string());
         }
         if method == "GET" && path == "/webhooks" {
             let events = wh_clone.lock().unwrap().clone();
             return (
                 200,
-                vec![],
                 json!({ "count": events.len(), "events": events }).to_string(),
             );
         }
-        (404, vec![], json!({ "error": "not_found" }).to_string())
+        (404, json!({ "error": "not_found" }).to_string())
     });
 
     let cfg_path = dir.path().join("anabasis.yaml");
@@ -434,10 +304,6 @@ steps:
     );
 }
 
-// -----------------------------------------------------------------------------
-// 3. Duplicate (2x) and Reorder ([2, 1]) webhooks via deliver & flush
-// -----------------------------------------------------------------------------
-
 #[test]
 fn e2e_chaos_duplicate_and_reorder_webhooks() {
     let dir = tempfile::tempdir().unwrap();
@@ -448,17 +314,16 @@ fn e2e_chaos_duplicate_and_reorder_webhooks() {
         if method == "POST" && path == "/webhooks" {
             let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             ev_clone.lock().unwrap().push(parsed);
-            return (200, vec![], json!({ "ok": true }).to_string());
+            return (200, json!({ "ok": true }).to_string());
         }
         if method == "GET" && path == "/webhooks" {
             let events = ev_clone.lock().unwrap().clone();
             return (
                 200,
-                vec![],
                 json!({ "count": events.len(), "events": events }).to_string(),
             );
         }
-        (404, vec![], json!({ "error": "not_found" }).to_string())
+        (404, json!({ "error": "not_found" }).to_string())
     });
 
     let cfg_path = dir.path().join("anabasis.yaml");
@@ -592,7 +457,7 @@ fn e2e_chaos_callback_that_cannot_be_made_is_never_a_pass() {
             let _ = ureq::post(&format!("http://127.0.0.1:{gw_port}/v1/send"))
                 .timeout(Duration::from_millis(150))
                 .send_json(json!({ "amount": 4200 }));
-            (200, vec![], json!({ "ok": true }).to_string())
+            (200, json!({ "ok": true }).to_string())
         });
         let cfg_path = dir.path().join("anabasis.yaml");
         std::fs::write(
@@ -669,7 +534,7 @@ fn run_with_a_gateway_that_only_the_probe_calls(x: i64) -> (i32, Value) {
         if path == "/state" {
             let _ = ureq::post(&format!("http://127.0.0.1:{gw_port}/v1/send")).send_json(json!({}));
         }
-        (200, vec![], json!({ "x": x }).to_string())
+        (200, json!({ "x": x }).to_string())
     });
     let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
     write(
@@ -735,10 +600,6 @@ steps:
     );
     (code, res)
 }
-
-// -----------------------------------------------------------------------------
-// 4. Status (429 rate-limit) with for_calls: 1 -> 1st call 429, 2nd call 200
-// -----------------------------------------------------------------------------
 
 #[test]
 fn e2e_chaos_status_429_for_calls_1_recovers_automatically() {
@@ -826,10 +687,6 @@ steps:
     assert_eq!(res["outcome"], "pass");
 }
 
-// -----------------------------------------------------------------------------
-// 5. type: clock in both file and http (/dev/clock) modes + replay.html generation
-// -----------------------------------------------------------------------------
-
 #[test]
 fn e2e_clock_file_and_http_modes_with_replay_html() {
     // 5a: file clock mode
@@ -842,9 +699,9 @@ fn e2e_clock_file_and_http_modes_with_replay_html() {
             if method == "GET" && path == "/now" {
                 let raw = std::fs::read_to_string(&clock_file_for_srv)
                     .unwrap_or_else(|_| r#"{"now_ms":0,"offset_s":0}"#.to_string());
-                return (200, vec![], raw);
+                return (200, raw);
             }
-            (404, vec![], json!({ "error": "not_found" }).to_string())
+            (404, json!({ "error": "not_found" }).to_string())
         });
 
         let cfg_path = dir.path().join("anabasis.yaml");
@@ -959,7 +816,7 @@ steps:
                     .iter()
                     .any(|(k, v)| k == "x-clock-token" && v == "qa-clock");
                 if !auth_ok {
-                    return (401, vec![], json!({ "error": "unauthorized" }).to_string());
+                    return (401, json!({ "error": "unauthorized" }).to_string());
                 }
                 let mut st = state_clone.lock().unwrap();
                 if method == "POST" {
@@ -969,31 +826,19 @@ steps:
                     if action == "advance" {
                         st.0 += parsed["seconds"].as_i64().unwrap_or(0);
                     }
-                    return (
-                        200,
-                        vec![],
-                        json!({ "ok": true, "offset_s": st.0 }).to_string(),
-                    );
+                    return (200, json!({ "ok": true, "offset_s": st.0 }).to_string());
                 }
                 if method == "DELETE" {
                     st.0 = 0;
                     st.1.push("reset".to_string());
-                    return (
-                        200,
-                        vec![],
-                        json!({ "ok": true, "offset_s": 0 }).to_string(),
-                    );
+                    return (200, json!({ "ok": true, "offset_s": 0 }).to_string());
                 }
             }
             if method == "GET" && path == "/clock-state" {
                 let st = state_clone.lock().unwrap();
-                return (
-                    200,
-                    vec![],
-                    json!({ "offset_s": st.0, "ops": st.1 }).to_string(),
-                );
+                return (200, json!({ "offset_s": st.0, "ops": st.1 }).to_string());
             }
-            (404, vec![], json!({ "error": "not_found" }).to_string())
+            (404, json!({ "error": "not_found" }).to_string())
         });
 
         let cfg_path = dir.path().join("anabasis.yaml");
@@ -1072,10 +917,6 @@ steps:
         assert!(html.contains("\"type\":\"clock\""));
     }
 }
-
-// -----------------------------------------------------------------------------
-// 6. Ephemeral chaos_provider env_var injected into a managed service process
-// -----------------------------------------------------------------------------
 
 #[test]
 fn e2e_chaos_provider_env_var_injected_into_managed_service() {

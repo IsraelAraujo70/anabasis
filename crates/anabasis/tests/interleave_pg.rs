@@ -1284,14 +1284,9 @@ fn a_wrong_interleave_is_refused() {
 fn validate(dir: &Path, config: &str, spec: &str, message: &str) {
     std::fs::write(dir.join("anabasis.yaml"), config).unwrap();
     std::fs::write(dir.join("race.yaml"), spec).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
-        .current_dir(dir)
-        .args(["run", "race.yaml"])
-        .output()
-        .unwrap();
-    let log = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "{message}: {log}");
-    assert!(log.contains(message), "{message}: {log}");
+    let out = anabasis(dir, &["run", "race.yaml"]);
+    out.expect(3, message);
+    assert!(out.log.contains(message), "{message}: {}", out.log);
 }
 
 /// `/charge` as a flow file, read from the tables.

@@ -9,10 +9,25 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::TempDir;
 
+/// Shared JSON HTTP handler base for inline Python test servers.
+const HTTP_BASE: &str = r#"
+import json, os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def answer(self, status, body):
+        text = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text)
+"#;
+
 /// Orders that are paid by a worker, some time after the answer.
 const SHOP: &str = r#"
-import json, os, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading, time
 
 orders = {}
 MODE = os.environ.get("MODE", "")
@@ -25,15 +40,7 @@ def work(order):
     if MODE != "stuck":
         orders[order] = {"status": "paid" if MODE == "strange" else "PAID", "charges": 2 if MODE == "twice" else 1}
 
-class Shop(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-    def answer(self, status, body):
-        text = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("content-length", str(len(text)))
-        self.end_headers()
-        self.wfile.write(text)
+class Shop(Handler):
     def do_GET(self):
         who = self.headers.get("x-who")
         name = self.path.split("/")[-1]
@@ -170,7 +177,7 @@ services:
 "
     );
     std::fs::write(dir.path().join("anabasis.yaml"), config).unwrap();
-    std::fs::write(dir.path().join("shop.py"), SHOP).unwrap();
+    std::fs::write(dir.path().join("shop.py"), format!("{HTTP_BASE}{SHOP}")).unwrap();
     std::fs::write(dir.path().join("shop.ts"), change(SHOP_FLOW.into())).unwrap();
     dir
 }
@@ -411,8 +418,7 @@ fn what_cannot_run_is_refused_or_not_run() {
 
 /// An order that a bank charges.
 const TILL: &str = r#"
-import json, os, threading, time, urllib.error, urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading, time, urllib.error, urllib.request
 
 order = {"status": "OPEN"}
 lock = threading.Lock()
@@ -462,15 +468,7 @@ def pay():
         charge()
     return 200
 
-class Till(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-    def answer(self, status, body):
-        text = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("content-length", str(len(text)))
-        self.end_headers()
-        self.wfile.write(text)
+class Till(Handler):
     def do_GET(self):
         self.answer(200, order)
     def do_POST(self):
@@ -561,10 +559,11 @@ services:
 providers: {{ port_base: {bank} }}
 "
     );
+    let till_py = format!("{HTTP_BASE}{TILL}");
     std::fs::create_dir(dir.path().join("providers")).unwrap();
     for (name, text) in [
         ("anabasis.yaml", config.as_str()),
-        ("till.py", TILL),
+        ("till.py", till_py.as_str()),
         ("till.ts", TILL_FLOW),
         ("providers/bank.ts", BANK),
     ] {
@@ -674,29 +673,26 @@ fn a_scenario_that_answers_is_held_to_the_same_rules() {
 #[test]
 fn an_answer_does_not_wait_for_a_call_that_is_still_held() {
     let dir = till("");
-    let both = "import http.server, json, os, threading, urllib.request
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-state = {'a': 'NEW', 'b': 'NEW'}
+    let both = format!(
+        "{HTTP_BASE}import threading, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+state = {{'a': 'NEW', 'b': 'NEW'}}
 def ask(name):
-    request = urllib.request.Request(os.environ['BANK_URL'] + '/charges/' + name, b'{}', method='POST')
+    request = urllib.request.Request(os.environ['BANK_URL'] + '/charges/' + name, b'{{}}', method='POST')
     opener.open(request, timeout=20).read()
     state[name] = 'PAID'
-class S(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def reply(self, code, body):
-        text = json.dumps(body).encode()
-        self.send_response(code); self.send_header('content-length', str(len(text))); self.end_headers()
-        self.wfile.write(text)
-    def do_GET(self): self.reply(200, state)
+class S(Handler):
+    def do_GET(self): self.answer(200, state)
     def do_POST(self):
         name = self.path[-1]
         if name == 'a':
             threading.Thread(target=ask, args=(name,)).start()
-            return self.reply(202, {})
+            return self.answer(202, {{}})
         ask(name)
-        self.reply(200, {})
-http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), S).serve_forever()
-";
+        self.answer(200, {{}})
+ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), S).serve_forever()
+"
+    );
     let flow = "import { answers, expect, flow, GET, never, one, oneOf, POST, provider, readFrom, scenario, service } from 'anabasis'
 const s = one('S', { a: ['NEW', 'PAID'], b: ['NEW', 'PAID'] })
 const bank = provider('bank', () => oneOf('paid'))
@@ -725,30 +721,27 @@ readFrom(s, GET('/s'))
 #[test]
 fn an_until_that_gives_up_tells_of_the_call_that_is_still_held() {
     let dir = till("");
-    let one_worker = "import http.server, json, os, queue, threading, urllib.request
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-state = {'a': 'NEW', 'b': 'NEW'}
+    let one_worker = format!(
+        "{HTTP_BASE}import queue, threading, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+state = {{'a': 'NEW', 'b': 'NEW'}}
 todo = queue.Queue()
 def work():
     while True:
         name = todo.get()
         if name == 'a':
-            request = urllib.request.Request(os.environ['BANK_URL'] + '/charges/a', b'{}', method='POST')
+            request = urllib.request.Request(os.environ['BANK_URL'] + '/charges/a', b'{{}}', method='POST')
             opener.open(request, timeout=20).read()
         state[name] = 'DONE'
-class S(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def reply(self, code, body):
-        text = json.dumps(body).encode()
-        self.send_response(code); self.send_header('content-length', str(len(text))); self.end_headers()
-        self.wfile.write(text)
-    def do_GET(self): self.reply(200, state)
+class S(Handler):
+    def do_GET(self): self.answer(200, state)
     def do_POST(self):
         todo.put(self.path[-1])
-        self.reply(202, {})
+        self.answer(202, {{}})
 threading.Thread(target=work, daemon=True).start()
-http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), S).serve_forever()
-";
+ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), S).serve_forever()
+"
+    );
     let flow = "import { answers, consumer, flow, GET, never, one, oneOf, POST, provider, readFrom, scenario, service, topic, until } from 'anabasis'
 const s = one('S', { a: ['NEW', 'DONE'], b: ['NEW', 'DONE'] })
 const bank = provider('bank', () => oneOf('paid'))
@@ -783,20 +776,9 @@ readFrom(s, GET('/s'))
 
 /// Bookings that a webhook, a script and the time change.
 const DESK: &str = r#"
-import json, os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
 bookings = {"b1": "HELD", "b2": "HELD"}
 
-class Desk(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-    def answer(self, status, body):
-        text = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("content-length", str(len(text)))
-        self.end_headers()
-        self.wfile.write(text)
+class Desk(Handler):
     def do_GET(self):
         self.answer(200, bookings)
     def do_POST(self):
@@ -894,9 +876,10 @@ services:
     env: {{ PORT: \"{port}\" }}
 {clock}"
         );
+        let desk_py = format!("{HTTP_BASE}{DESK}");
         for (name, text) in [
             ("anabasis.yaml", config.as_str()),
-            ("desk.py", DESK),
+            ("desk.py", desk_py.as_str()),
             ("job.py", JOB),
             ("desk.ts", DESK_FLOW),
         ] {
@@ -1007,7 +990,11 @@ print('{"msg": "up", "password": "hunter22"}', flush=True)
 #[test]
 fn a_scenario_that_fails_keeps_what_its_services_wrote() {
     let talks = |dir: &TempDir, config: &str| {
-        std::fs::write(dir.path().join("shop.py"), format!("{TALKS}{SHOP}")).unwrap();
+        std::fs::write(
+            dir.path().join("shop.py"),
+            format!("{TALKS}{HTTP_BASE}{SHOP}"),
+        )
+        .unwrap();
         let path = dir.path().join("anabasis.yaml");
         let old = std::fs::read_to_string(&path).unwrap();
         let env =

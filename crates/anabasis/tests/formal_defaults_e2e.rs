@@ -11,77 +11,15 @@
 //! 4. `anabasis explore` preserves `formal.observe_defaults` and emits compact DRY shrunk repros
 //!    when exploring with an `observe_defaults`-enabled action map.
 
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/live_env.rs"]
 mod live_env;
 #[path = "support/ports.rs"]
 mod ports;
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
 use anabasis::spec::ReproductionSpec;
-use serde_json::Value;
-
-fn anabasis_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_anabasis"))
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn display_path_str(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if cfg!(windows) {
-        s.replace('\\', "/")
-    } else {
-        s.into_owned()
-    }
-}
-
-fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
-    let out = Command::new(anabasis_bin())
-        .args(args)
-        .output()
-        .expect("failed to execute anabasis binary");
-    let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let json = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, json, stderr)
-}
-
-fn write_isolated_wallet_config(dir: &Path, port: u16) -> PathBuf {
-    let example_dir = repo_root().join("examples/python-wallet");
-    let example_dir_str = display_path_str(&example_dir);
-    let cfg_path = dir.join("anabasis.yaml");
-    let cfg = format!(
-        r#"version: 2
-
-services:
-  wallet:
-    start: "python3 server.py"
-    cwd: "{example_dir_str}"
-    port: {port}
-    healthcheck:
-      path: /health
-      status: 200
-      timeout_s: 15
-
-formal:
-  default_hidden: 0
-  default_stutter: true
-  default_limit: 50000
-"#
-    );
-    std::fs::write(&cfg_path, cfg).unwrap();
-    cfg_path
-}
+use cli::{repo_root, run_bin, write_isolated_wallet_config};
 
 #[test]
 fn python_wallet_specs_use_observe_defaults_without_step_duplication() {

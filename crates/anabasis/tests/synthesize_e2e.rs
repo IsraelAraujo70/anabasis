@@ -10,159 +10,25 @@
 //! 4. Concurrent grouping via `--concurrent` CLI flag producing a valid `http_concurrent` step.
 //! 5. Invalid CLI inputs returning exit `3`.
 
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/live_env.rs"]
 mod live_env;
 #[path = "support/ports.rs"]
 mod ports;
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
 use anabasis::spec::{ReproductionSpec, StatusExpect, Step};
+use cli::{
+    WALLET_ACTION_MAP_YAML, display_path_str, repo_root, run_bin, write_isolated_wallet_config,
+};
 use serde_json::Value;
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn run_bin(args: &[&str]) -> (i32, String, Value, String) {
-    let out = Command::new(ANABASIS_BIN)
-        .args(args)
-        .output()
-        .expect("spawn anabasis CLI");
-    let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, parsed, stderr)
-}
-
-fn display_path_str(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if cfg!(windows) {
-        s.replace('\\', "/")
-    } else {
-        s.into_owned()
-    }
-}
-
-/// Writes an isolated Level 1 `anabasis.yaml` targeting the real
-/// `examples/python-wallet/server.py` on an ephemeral port so parallel test
-/// binaries never collide on port 18090.
-fn write_isolated_wallet_config(dir: &Path, port: u16) -> PathBuf {
-    let example_dir = repo_root().join("examples/python-wallet");
-    let example_dir_str = display_path_str(&example_dir);
-    let cfg_path = dir.join("anabasis.yaml");
-    let cfg = format!(
-        r#"version: 2
-
-services:
-  wallet:
-    start: "python3 server.py"
-    cwd: "{example_dir_str}"
-    port: {port}
-    healthcheck:
-      path: /health
-      status: 200
-      timeout_s: 15
-
-formal:
-  default_hidden: 0
-  default_stutter: true
-  default_limit: 50000
-"#
-    );
-    std::fs::write(&cfg_path, cfg).unwrap();
-    cfg_path
-}
-
-fn wallet_action_map_without_explicit_spec() -> &'static str {
-    r#"id_prefix: wallet-synth
-source: examples/python-wallet/WalletLedger.tla
-requires:
-  services: [wallet]
-formal:
-  probes:
-    wallet_state:
-      type: http
-      service: wallet
-      method: GET
-      path: /state
-  initial:
-    probes: [wallet_state]
-    state:
-      available:
-        from: probe.wallet_state.available
-        as: int
-      status:
-        t1:
-          from: probe.wallet_state.status.t1
-        t2:
-          from: probe.wallet_state.status.t2
-      debits:
-        t1:
-          from: probe.wallet_state.debits.t1
-          as: int
-        t2:
-          from: probe.wallet_state.debits.t2
-          as: int
-      refunds:
-        t1:
-          from: probe.wallet_state.refunds.t1
-          as: int
-        t2:
-          from: probe.wallet_state.refunds.t2
-          as: int
-calls:
-  OpenAndDebit:
-    POST: wallet/tx/open
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-  Approve:
-    POST: wallet/tx/approve
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-  FailAndReverse:
-    POST: wallet/tx/fail
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-  Refund:
-    POST: wallet/tx/refund
-    body: { tx: "{{param.0}}" }
-    expect:
-      status: 200
-      body:
-        - { path: available, equals: "{{state.available}}" }
-        - { path: "status.{{param.0}}", equals: "{{state.status.{{param.0}}}}" }
-        - { path: "refunds.{{param.0}}", equals: "{{state.refunds.{{param.0}}}}" }
-"#
-}
 
 #[test]
 fn synthesize_refund_and_execute_against_real_python_wallet_server() {
     let tmp = tempfile::tempdir().unwrap();
     let map_path = tmp.path().join("action_map.yaml");
     let synth_yaml_path = tmp.path().join("synth-refund.yaml");
-    std::fs::write(&map_path, wallet_action_map_without_explicit_spec()).unwrap();
+    std::fs::write(&map_path, WALLET_ACTION_MAP_YAML).unwrap();
 
     let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
 
@@ -414,7 +280,7 @@ fn cli_suite_uncovered_mode_synthesizes_and_runs_from_suite_json() {
     let map_path = tmp.path().join("action_map.yaml");
     let suite_path = tmp.path().join("suite.json");
     let out_dir = tmp.path().join("uncovered-specs");
-    std::fs::write(&map_path, wallet_action_map_without_explicit_spec()).unwrap();
+    std::fs::write(&map_path, WALLET_ACTION_MAP_YAML).unwrap();
 
     let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
     let wallet_cfg = repo_root().join("examples/python-wallet/WalletLedger.cfg");
@@ -531,7 +397,7 @@ fn cli_suite_uncovered_mode_synthesizes_and_runs_from_suite_json() {
 fn cli_synthesize_rejects_invalid_inputs_with_exit_3() {
     let tmp = tempfile::tempdir().unwrap();
     let map_path = tmp.path().join("map.yaml");
-    std::fs::write(&map_path, wallet_action_map_without_explicit_spec()).unwrap();
+    std::fs::write(&map_path, WALLET_ACTION_MAP_YAML).unwrap();
     let wallet_tla = repo_root().join("examples/python-wallet/WalletLedger.tla");
 
     // Missing --target-action in action mode

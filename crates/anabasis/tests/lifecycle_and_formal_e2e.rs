@@ -13,161 +13,21 @@
 //!      without masking the concrete failure.
 //!    - Formal model load error in `strict` mode -> `Inconclusive` (exit 2).
 
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/http_server.rs"]
+mod http_server;
 #[path = "support/ports.rs"]
 mod ports;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cli::{fixtures_formal_dir, git_commit_all, git_ok, run_cli};
+use http_server::{HttpTestServer, is_port_open};
 use serde_json::{Value, json};
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn is_port_open(port: u16) -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
-}
-
-fn fixtures_formal_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("formal")
-}
-
-fn git_ok(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn run_cli(config: &Path, args: &[&str]) -> (i32, String, Value, String) {
-    let output = Command::new(ANABASIS_BIN)
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .expect("spawn anabasis CLI");
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (code, stdout, parsed, stderr)
-}
-
-// -----------------------------------------------------------------------------
-// Minimal loopback HTTP server for formal E2E tests
-// -----------------------------------------------------------------------------
-
-struct HttpTestServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl HttpTestServer {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&str, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = shutdown.clone();
-        let handler = Arc::new(handler);
-
-        let handle = std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let h = handler.clone();
-                        std::thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let mut reader = BufReader::new(stream.try_clone().unwrap());
-                            let mut req_line = String::new();
-                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let mut parts = req_line.split_whitespace();
-                            let method = parts.next().unwrap_or("GET").to_string();
-                            let path = parts.next().unwrap_or("/").to_string();
-
-                            let mut content_len = 0usize;
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                    break;
-                                }
-                                if let Some((k, v)) = line.split_once(':')
-                                    && k.trim().eq_ignore_ascii_case("content-length")
-                                {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                            let mut body = vec![0u8; content_len];
-                            if content_len > 0 {
-                                let _ = reader.read_exact(&mut body);
-                            }
-
-                            let (status, resp_body) = h(&method, &path, &body);
-                            let reason = match status {
-                                200 => "OK",
-                                400 => "Bad Request",
-                                404 => "Not Found",
-                                500 => "Internal Server Error",
-                                _ => "Status",
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = stream.write_all(raw.as_bytes());
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            port,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for HttpTestServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
 
 // -----------------------------------------------------------------------------
 // 1. Level 2 E2E: real 2-commit git repo + hooks + `run --sha` + `down`
@@ -226,38 +86,10 @@ srv.listen(port, '127.0.0.1');
     };
 
     std::fs::write(repo_dir.join("server.mjs"), make_server_js("v1")).unwrap();
-    git_ok(&repo_dir, &["add", "."]);
-    git_ok(
-        &repo_dir,
-        &[
-            "-c",
-            "user.email=ci@example.test",
-            "-c",
-            "user.name=ci",
-            "commit",
-            "-q",
-            "-m",
-            "v1 server",
-        ],
-    );
-    let sha_v1 = git_ok(&repo_dir, &["rev-parse", "HEAD"]);
+    let sha_v1 = git_commit_all(&repo_dir, "v1 server");
 
     std::fs::write(repo_dir.join("server.mjs"), make_server_js("v2")).unwrap();
-    git_ok(&repo_dir, &["add", "."]);
-    git_ok(
-        &repo_dir,
-        &[
-            "-c",
-            "user.email=ci@example.test",
-            "-c",
-            "user.name=ci",
-            "commit",
-            "-q",
-            "-m",
-            "v2 server",
-        ],
-    );
-    let sha_v2 = git_ok(&repo_dir, &["rev-parse", "HEAD"]);
+    let sha_v2 = git_commit_all(&repo_dir, "v2 server");
 
     // Cross-platform Node lifecycle hooks (prepare, up, down, teardown).
     std::fs::write(
@@ -522,7 +354,7 @@ impl WalletState {
 
 fn start_wallet_server(initial_cents: i64, buggy_skip_debit: bool) -> HttpTestServer {
     let state = Arc::new(Mutex::new(WalletState::new(initial_cents)));
-    HttpTestServer::start(move |method, path, _body| {
+    HttpTestServer::start(move |method, path, _, _body| {
         let mut st = state.lock().unwrap();
         match (method, path) {
             ("GET", "/wallet") => (

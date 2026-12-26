@@ -561,8 +561,7 @@ steps:
     }
 }
 
-#[test]
-fn captures_formal_observations_and_probes_when_formal_block_present() {
+fn formal_capture_fixture() -> (tempfile::TempDir, ProjectConfig, RunTarget) {
     let (port, _) = start_http_sequence(vec![
         json_http_resp("200 OK", r#"{"available": 5}"#),
         json_http_resp("201 Created", r#"{"id": "tx-1", "status": "OPEN"}"#),
@@ -586,6 +585,12 @@ fn captures_formal_observations_and_probes_when_formal_block_present() {
     std::fs::write(dir.path().join("Spec.cfg"), "SPECIFICATION Spec\n").unwrap();
     let cfg = minimal_config(port);
     let target = minimal_target(port, dir.path());
+    (dir, cfg, target)
+}
+
+#[test]
+fn captures_formal_observations_and_probes_when_formal_block_present() {
+    let (dir, cfg, target) = formal_capture_fixture();
 
     let spec = ReproductionSpec::parse_str(
         r#"
@@ -636,29 +641,7 @@ steps:
 
 #[test]
 fn captures_formal_observations_using_observe_defaults() {
-    let (port, _) = start_http_sequence(vec![
-        json_http_resp("200 OK", r#"{"available": 5}"#),
-        json_http_resp("201 Created", r#"{"id": "tx-1", "status": "OPEN"}"#),
-        json_http_resp("200 OK", r#"{"available": 4}"#),
-    ]);
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("Spec.tla"),
-        concat!(
-            "---- MODULE Spec ----\n",
-            "EXTENDS Integers\n",
-            "VARIABLE available\n",
-            "Init == available = 5\n",
-            "Open(t) == t = \"t1\" /\\ available = 5 /\\ available' = 4\n",
-            "Next == Open(\"t1\")\n",
-            "Spec == Init /\\ [][Next]_available\n",
-            "====\n",
-        ),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("Spec.cfg"), "SPECIFICATION Spec\n").unwrap();
-    let cfg = minimal_config(port);
-    let target = minimal_target(port, dir.path());
+    let (dir, cfg, target) = formal_capture_fixture();
 
     let spec = ReproductionSpec::parse_str(
         r#"
@@ -860,31 +843,6 @@ fn sleep_records_slept_ms_and_redis_write_revalidates_after_interpolation() {
     assert!(matches!(outcome, StepOutcome::Error(ref m) if m.contains("URL")));
 }
 
-// -----------------------------------------------------------------------------
-// Cause of a setup failure or transport error (product vs spec vs environment)
-// -----------------------------------------------------------------------------
-
-/// Answers every request with `status` and an empty JSON object.
-fn serve_status(status: u16) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
-                line.clear();
-            }
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-            );
-        }
-    });
-    port
-}
-
 fn run_setup_get(port: u16, healthcheck: bool) -> RunResult {
     let dir = tempfile::tempdir().unwrap();
     let hc = if healthcheck {
@@ -928,7 +886,8 @@ steps:
 
 #[test]
 fn a_setup_step_answered_with_a_5xx_blames_the_product() {
-    let res = run_setup_get(serve_status(503), false);
+    let (port, _) = start_http_sequence(vec![json_http_resp("503 X", "{}")]);
+    let res = run_setup_get(port, false);
     assert_eq!(res.outcome, Outcome::Inconclusive, "verdict does not move");
     assert_eq!(res.cause, Some(Cause::Product), "{}", res.summary);
     assert!(res.summary.contains("server error"), "{}", res.summary);
@@ -936,7 +895,8 @@ fn a_setup_step_answered_with_a_5xx_blames_the_product() {
 
 #[test]
 fn a_setup_step_with_an_unexpected_4xx_still_blames_the_spec() {
-    let res = run_setup_get(serve_status(404), false);
+    let (port, _) = start_http_sequence(vec![json_http_resp("404 X", "{}")]);
+    let res = run_setup_get(port, false);
     assert_eq!(res.outcome, Outcome::Inconclusive);
     assert_eq!(res.cause, Some(Cause::Spec), "{}", res.summary);
 }

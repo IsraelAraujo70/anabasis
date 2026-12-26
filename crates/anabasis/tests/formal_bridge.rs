@@ -1,20 +1,6 @@
-//! Integration tests for `anabasis::formal` (`everystate::conform` bridge).
-//!
-//! Covers:
-//! 1. Self-contained TLA+ fixtures in `tests/fixtures/formal/` (always run in CI):
-//!    - Valid trace with `REST_KEY`, hidden steps, stuttering, `library_paths`,
-//!      inline config overrides, and full projection features (`map`, `default`,
-//!      `omit_if_null`, `divide_by`, `as`, `{{var}}`).
-//!    - Illegal transition (`mismatch`) with `before`/`nearest`/`enabled` diagnostics
-//!      and `strict` vs `advisory` verdict effects.
-//!    - Invariant violation (`invariant`) with `invariant_name` and counterexample.
-//!    - Suite model coverage (`compute_model_coverage`) with shortest-path witnesses
-//!      verified back through `check_formal_trace`, unreachable actions, and
-//!      budget-bounded `unreachable_within_budget` reporting.
-//!    - Redacted atomic `formal.json` output (`write_formal_report`).
-//!    - Structured load/compile errors (`FormalLoadError`).
-//! 2. Two larger models of the same folder, `Shipment.tla` and `UploadLink.tla`: a flow with
-//!    a third party that answers later, and requests that read and write in separate steps.
+//! Integration tests for `anabasis::formal` (`everystate::conform` bridge),
+//! covering self-contained TLA+ fixtures as well as the larger `Shipment.tla`
+//! and `UploadLink.tla` models in `tests/fixtures/formal/`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,6 +85,22 @@ fn project(
         read: None,
         ..observed
     }
+}
+
+fn observe(yaml: &str, step_index: Option<usize>, step_name: Option<&str>) -> ProjectedObservation {
+    let (probes, vars) = (BTreeMap::new(), BTreeMap::new());
+    project(yaml, None, &probes, &vars, step_index, step_name)
+}
+
+fn observe_by<S: AsRef<str>>(observations: &[(Actor, S)]) -> Vec<ProjectedObservation> {
+    observations
+        .iter()
+        .enumerate()
+        .map(|(i, (actor, yaml))| ProjectedObservation {
+            actors: vec![*actor],
+            ..observe(yaml.as_ref(), Some(i + 1), None)
+        })
+        .collect()
 }
 
 #[test]
@@ -258,16 +260,7 @@ fn check_wallet(hidden: u32, actions: &[&str], observations: &[&str]) -> FormalR
     let observations: Vec<_> = observations
         .iter()
         .enumerate()
-        .map(|(i, yaml)| {
-            project(
-                yaml,
-                None,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                Some(i + 1),
-                None,
-            )
-        })
+        .map(|(i, yaml)| observe(yaml, Some(i + 1), None))
         .collect();
     check_formal_trace(
         &formal,
@@ -286,15 +279,7 @@ fn check_wallet_by(hidden: u32, actions: &[&str], observations: &[(Actor, &str)]
     let mut formal = wallet_formal_spec(FormalMode::Strict);
     formal.hidden = Some(hidden);
     formal.hidden_actions = actions.iter().map(|a| a.to_string()).collect();
-    let (none, vars) = (BTreeMap::new(), BTreeMap::new());
-    let trace: Vec<_> = observations
-        .iter()
-        .enumerate()
-        .map(|(i, (actor, yaml))| ProjectedObservation {
-            actors: vec![*actor],
-            ..project(yaml, None, &none, &vars, Some(i + 1), None)
-        })
-        .collect();
+    let trace = observe_by(observations);
     check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).expect("check runs")
 }
 
@@ -354,23 +339,16 @@ fn a_read_may_find_an_internal_action_already_done() {
         "burst: [{ action: Approve, params: [t1] }],",
     );
     assert_ne!(burst, APPROVED);
-    let mut read = project(
-        &burst,
-        None,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        Some(3),
-        None,
-    );
+    let mut read = observe(&burst, Some(3), None);
     read.burst[0].as_mut().unwrap().happened = Some(true);
     read.actors = vec![Reader];
-    let observe = |yaml, actor| ProjectedObservation {
+    let with_actor = |yaml, actor| ProjectedObservation {
         actors: vec![actor],
-        ..project(yaml, None, &BTreeMap::new(), &BTreeMap::new(), None, None)
+        ..observe(yaml, None, None)
     };
     let trace = [
-        observe(WALLET_INIT, Reader),
-        observe(OPENED_AND_APPROVED, Service),
+        with_actor(WALLET_INIT, Reader),
+        with_actor(OPENED_AND_APPROVED, Service),
         read,
     ];
     let mut formal = wallet_formal_spec(FormalMode::Strict);
@@ -419,15 +397,7 @@ fn check_small(
 ) -> FormalReport {
     let mut formal = wallet_formal_spec(FormalMode::Strict);
     let dir = small_model(model, &mut formal, hidden);
-    let (none, vars) = (BTreeMap::new(), BTreeMap::new());
-    let trace: Vec<_> = trace
-        .iter()
-        .enumerate()
-        .map(|(i, (actor, yaml))| ProjectedObservation {
-            actors: vec![*actor],
-            ..project(yaml, None, &none, &vars, Some(i + 1), None)
-        })
-        .collect();
+    let trace = observe_by(trace);
     check_formal_trace(
         &formal,
         &wallet_defaults(),
@@ -561,8 +531,7 @@ fn an_observation_without_an_action_is_no_step() {
     formal.stutter = Some(false);
     (formal.hidden, formal.hidden_actions) = (Some(1), vec!["Approve".to_string()]);
     let status = |last: &str| {
-        let (none, vars) = (BTreeMap::new(), BTreeMap::new());
-        let read = |yaml| project(yaml, None, &none, &vars, None, None);
+        let read = |yaml| observe(yaml, None, None);
         let trace = [read(WALLET_INIT), read(opened), read(last)];
         let roots = [fixtures_root()];
         check_formal_trace(&formal, &wallet_defaults(), &roots, &trace)
@@ -621,18 +590,13 @@ fn an_answer_that_does_not_tell_covers_only_what_is_seen() {
     assert_eq!(report.inferred_actions, ["Approve"]);
 
     // Next to it, one that was refused says nothing for it, whatever the parameters.
-    let observe = |yaml: &str| project(yaml, None, &BTreeMap::new(), &BTreeMap::new(), None, None);
+    let plain = |yaml: &str| observe(yaml, None, None);
     for refused in ["t1", "t2"] {
-        let mut both = observe(&format!(
+        let mut both = plain(&format!(
             "{{ burst: [{{ action: Approve, params: [{refused}] }}, {{ action: Approve, params: [t1] }}], state: {{ available: 3 }} }}"
         ));
         both.burst[0].as_mut().unwrap().happened = Some(false);
-        let trace = [
-            observe(trace[0]),
-            observe(trace[1]),
-            both,
-            observe(trace[3]),
-        ];
+        let trace = [plain(trace[0]), plain(trace[1]), both, plain(trace[3])];
         let formal = wallet_formal_spec(FormalMode::Strict);
         let report =
             check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap();
@@ -919,14 +883,7 @@ fn a_longer_list_never_makes_a_trace_fail() {
         let mut formal = wallet_formal_spec(FormalMode::Strict);
         let dir = small_model(&model, &mut formal, &[]);
         let roots = [dir.path().to_path_buf()];
-        let (none, vars) = (BTreeMap::new(), BTreeMap::new());
-        let steps = trace.iter().enumerate();
-        let observed: Vec<_> = steps
-            .map(|(i, (actor, yaml))| ProjectedObservation {
-                actors: vec![*actor],
-                ..project(yaml, None, &none, &vars, Some(i + 1), None)
-            })
-            .collect();
+        let observed = observe_by(&trace);
         let mut conforms: Vec<(u32, usize, bool)> = Vec::new();
         for hidden in 0..4 {
             for list in 1..8 {
@@ -969,16 +926,8 @@ Next == Pay \/ Expire \/ Renew \/ Close"#;
         let burst = "burst: [{ action: Pay, refused_when_disabled: true }]";
         let spec: ObserveSpec =
             serde_yaml::from_str(&format!("{{ {burst}, state: {{ v: {after} }} }}")).unwrap();
-        let (none, vars) = (BTreeMap::new(), BTreeMap::new());
-        let start = project("state: { v: open }", None, &none, &vars, Some(1), None);
-        let mut pay = project(
-            &serde_yaml::to_string(&spec).unwrap(),
-            None,
-            &none,
-            &vars,
-            Some(2),
-            None,
-        );
+        let start = observe("state: { v: open }", Some(1), None);
+        let mut pay = observe(&serde_yaml::to_string(&spec).unwrap(), Some(2), None);
         let entry = pay.burst[0].as_mut().unwrap();
         (entry.happened, entry.answer) = (Some(false), Some((1, 409)));
         check_formal_trace(
@@ -1027,10 +976,9 @@ StopB == v = "open" /\ v' = "b"
 Next == A \/ B \/ StopA \/ StopB"#;
     let mut formal = wallet_formal_spec(FormalMode::Strict);
     let dir = small_model(model, &mut formal, &["StopA", "StopB"]);
-    let (none, vars) = (BTreeMap::new(), BTreeMap::new());
-    let start = project("state: { v: open }", None, &none, &vars, Some(1), None);
+    let start = observe("state: { v: open }", Some(1), None);
     let both = "burst: [{ action: A, refused_when_disabled: true }, { action: B, refused_when_disabled: true }]";
-    let mut burst = project(both, None, &none, &vars, Some(2), None);
+    let mut burst = observe(both, Some(2), None);
     for (i, entry) in burst.burst.iter_mut().flatten().enumerate() {
         (entry.happened, entry.answer) = (Some(false), Some((i + 1, 409)));
     }
@@ -1269,22 +1217,8 @@ fn a_burst_needs_no_state_or_initial_observation() {
     // not, whatever `stutter` says.
     let mut formal = wallet_formal_spec(FormalMode::Strict);
     formal.stutter = Some(false);
-    let mut no_effect = project(
-        &format!("{{ {open_t1}, {WALLET_INIT} }}"),
-        None,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        Some(1),
-        None,
-    );
-    let init = project(
-        WALLET_INIT,
-        None,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        None,
-        None,
-    );
+    let mut no_effect = observe(&format!("{{ {open_t1}, {WALLET_INIT} }}"), Some(1), None);
+    let init = observe(WALLET_INIT, None, None);
     for (happened, status) in [
         (true, FormalStatus::Mismatch),
         (false, FormalStatus::Conforms),
@@ -1311,13 +1245,13 @@ fn a_burst_needs_no_state_or_initial_observation() {
 /// `WALLET_INIT`, then `OpenAndDebit(t1)` and `OpenAndDebit(t2)` at once with these answers.
 /// `None` for an answer that does not tell whether the action happened.
 fn open_both(answers: [Option<bool>; 2], hidden: &[&str], state: &str) -> FormalReport {
-    let observe = |yaml: &str| {
-        let none = (&BTreeMap::new(), &BTreeMap::new());
-        project(yaml, None, none.0, none.1, None, None)
-    };
-    let mut burst = observe(&format!(
-        "{{ burst: [{{ action: OpenAndDebit, params: [t1] }}, {{ action: OpenAndDebit, params: [t2] }}], state: {state} }}"
-    ));
+    let mut burst = observe(
+        &format!(
+            "{{ burst: [{{ action: OpenAndDebit, params: [t1] }}, {{ action: OpenAndDebit, params: [t2] }}], state: {state} }}"
+        ),
+        None,
+        None,
+    );
     for (i, happened) in answers.into_iter().enumerate() {
         let entry = burst.burst[i].as_mut().unwrap();
         entry.happened = happened;
@@ -1326,7 +1260,7 @@ fn open_both(answers: [Option<bool>; 2], hidden: &[&str], state: &str) -> Formal
     let mut formal = wallet_formal_spec(FormalMode::Strict);
     formal.hidden = Some(hidden.len() as u32);
     formal.hidden_actions = hidden.iter().map(|a| a.to_string()).collect();
-    let trace = [observe(WALLET_INIT), burst];
+    let trace = [observe(WALLET_INIT, None, None), burst];
     check_formal_trace(&formal, &wallet_defaults(), &[fixtures_root()], &trace).unwrap()
 }
 
@@ -1706,9 +1640,7 @@ fn illegal_transition_yields_mismatch_with_diagnostics_and_respects_mode() {
     strict.hidden = Some(0);
     strict.stutter = Some(false);
 
-    let empty = BTreeMap::new();
-    let vars = BTreeMap::new();
-    let obs1 = project(
+    let obs1 = observe(
         r#"
 state:
   available: 5
@@ -1717,13 +1649,10 @@ state:
     "...": 0
 "#,
         None,
-        &empty,
-        &vars,
-        None,
         Some("initial"),
     );
     // Illegal: Approve directly from NONE without OpenAndDebit.
-    let obs2 = project(
+    let obs2 = observe(
         r#"
 action: Approve
 params: ["t1"]
@@ -1733,9 +1662,6 @@ state:
     t1: "APPROVED"
     "...": 0
 "#,
-        None,
-        &empty,
-        &vars,
         Some(1),
         Some("illegal direct approve"),
     );
@@ -1787,9 +1713,7 @@ fn invariant_violation_reports_invariant_name_and_fails_in_strict_mode() {
     formal.constants.insert("Amount".into(), json!(2));
     formal.constants.insert("Fee".into(), json!(0));
 
-    let empty = BTreeMap::new();
-    let vars = BTreeMap::new();
-    let obs1 = project(
+    let obs1 = observe(
         r#"
 state:
   available: 1
@@ -1798,12 +1722,9 @@ state:
     "...": 0
 "#,
         None,
-        &empty,
-        &vars,
-        None,
         Some("initial"),
     );
-    let obs2 = project(
+    let obs2 = observe(
         r#"
 action: OpenAndDebit
 params: ["t1"]
@@ -1813,9 +1734,6 @@ state:
     t1: "PROCESSING"
     "...": 0
 "#,
-        None,
-        &empty,
-        &vars,
         Some(1),
         Some("overdraft debit"),
     );
@@ -1856,40 +1774,28 @@ fn compute_model_coverage_aggregates_actions_and_synthesizes_valid_minimal_witne
     formal.hidden = Some(0);
     formal.stutter = Some(false);
 
-    let empty = BTreeMap::new();
-    let vars = BTreeMap::new();
-
     // Trace 1: covers OpenAndDebit + Approve.
     let run_approve = check_formal_trace(
         &formal,
         &defaults,
         std::slice::from_ref(&root),
         &[
-            project(
+            observe(
                 r#"state: { available: 5, status: { t1: "NONE", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 None,
                 None,
             ),
-            project(
+            observe(
                 r#"action: OpenAndDebit
 params: ["t1"]
 state: { available: 3, status: { t1: "PROCESSING", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 Some(1),
                 Some("open"),
             ),
-            project(
+            observe(
                 r#"action: Approve
 params: ["t1"]
 state: { available: 3, status: { t1: "APPROVED", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 Some(2),
                 Some("approve"),
             ),
@@ -1904,31 +1810,22 @@ state: { available: 3, status: { t1: "APPROVED", "...": 0 } }"#,
         &defaults,
         std::slice::from_ref(&root),
         &[
-            project(
+            observe(
                 r#"state: { available: 5, status: { t1: "NONE", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 None,
                 None,
             ),
-            project(
+            observe(
                 r#"action: OpenAndDebit
 params: ["t1"]
 state: { available: 3, status: { t1: "PROCESSING", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 Some(1),
                 Some("open"),
             ),
-            project(
+            observe(
                 r#"action: FailAndReverse
 params: ["t1"]
 state: { available: 5, status: { t1: "FAILED", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 Some(2),
                 Some("fail"),
             ),
@@ -1943,31 +1840,22 @@ state: { available: 5, status: { t1: "FAILED", "...": 0 } }"#,
         &defaults,
         std::slice::from_ref(&root),
         &[
-            project(
+            observe(
                 r#"state: { available: 5, status: { t1: "NONE", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 None,
                 None,
             ),
-            project(
+            observe(
                 r#"action: Cancel
 params: ["t1"]
 state: { available: 5, status: { t1: "CANCELLED", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 Some(1),
                 Some("cancel"),
             ),
-            project(
+            observe(
                 r#"action: Approve
 params: ["t1"]
 state: { available: 5, status: { t1: "APPROVED", "...": 0 } }"#,
-                None,
-                &empty,
-                &vars,
                 Some(2),
                 Some("illegal after cancel"),
             ),
@@ -2119,14 +2007,9 @@ fn write_formal_report_redacts_secrets_and_jwts_atomically() {
 
     let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signature_part_xyz";
     let runtime_secret = "qa-secret-998877";
-    let empty = BTreeMap::new();
-    let vars = BTreeMap::new();
 
-    let obs = project(
+    let obs = observe(
         r#"state: { available: 5, status: { t1: "NONE", "...": 0 } }"#,
-        None,
-        &empty,
-        &vars,
         Some(1),
         Some(&format!("call with {jwt} and {runtime_secret}")),
     );
@@ -2157,19 +2040,16 @@ fn load_errors_return_structured_kinds_for_inconclusive_mapping() {
     let tmp = tempfile::tempdir().unwrap();
     let defaults = FormalDefaults::default();
 
-    // 1. Missing .tla
     let mut missing = wallet_formal_spec(FormalMode::Strict);
     missing.spec = "DoesNotExist.tla".to_string();
     let err = validate_model(&missing, &defaults, &[tmp.path().to_path_buf()]).unwrap_err();
     assert_eq!(err.kind, FormalLoadErrorKind::SpecNotFound);
 
-    // 2. Explicit missing .cfg
     let mut missing_cfg = wallet_formal_spec(FormalMode::Strict);
     missing_cfg.cfg = Some("missing.cfg".to_string());
     let err = validate_model(&missing_cfg, &wallet_defaults(), &[fixtures_root()]).unwrap_err();
     assert_eq!(err.kind, FormalLoadErrorKind::CfgNotFound);
 
-    // 3. Broken TLA+ syntax
     std::fs::write(
         tmp.path().join("Broken.tla"),
         "---- MODULE Broken ----\nInit == x = \n====\n",
@@ -2182,21 +2062,16 @@ fn load_errors_return_structured_kinds_for_inconclusive_mapping() {
     let err = validate_model(&broken, &defaults, &[tmp.path().to_path_buf()]).unwrap_err();
     assert_eq!(err.kind, FormalLoadErrorKind::TlaParseError);
 
-    // 4. Invalid constant (null)
     let mut bad_const = wallet_formal_spec(FormalMode::Strict);
     bad_const.constants.insert("Amount".into(), Value::Null);
     let err = validate_model(&bad_const, &wallet_defaults(), &[fixtures_root()]).unwrap_err();
     assert_eq!(err.kind, FormalLoadErrorKind::InvalidConstant);
 
-    // 5. FormalReport::from_load_error maps to Error -> Inconclusive (strict) / Advisory.
+    // FormalReport::from_load_error maps to Error -> Inconclusive (strict) / Advisory.
     let inc = FormalReport::from_load_error("Broken.tla", FormalMode::Strict, &err);
     assert_eq!(inc.status, FormalStatus::Error);
     assert_eq!(inc.verdict_effect(), VerdictEffect::Inconclusive);
 }
-
-// -----------------------------------------------------------------------------
-// Larger models: `Shipment.tla` and `UploadLink.tla`.
-// -----------------------------------------------------------------------------
 
 #[test]
 fn shipment_conforms_mismatch_and_invariant() {
@@ -2391,51 +2266,36 @@ state:
         .insert("Orders".into(), json!(["o1", "o2"]));
 
     let inv_trace = vec![
-        project(
+        observe(
             r#"state: { available: 2, status: { o1: "NONE", o2: "NONE" } }"#,
-            None,
-            &empty,
-            &vars,
             None,
             Some("initial"),
         ),
-        project(
+        observe(
             r#"action: PlaceWithoutTaking
 params: ["o1"]
 state: { available: 2, status: { o1: "PROCESSING", o2: "NONE" } }"#,
-            None,
-            &empty,
-            &vars,
             Some(1),
             Some("place o1 without taking"),
         ),
-        project(
+        observe(
             r#"action: PlaceWithoutTaking
 params: ["o2"]
 state: { available: 2, status: { o1: "PROCESSING", o2: "PROCESSING" } }"#,
-            None,
-            &empty,
-            &vars,
             Some(2),
             Some("place o2 without taking"),
         ),
-        project(
+        observe(
             r#"action: TakeAfterCommit
 params: ["o1"]
 state: { available: 0 }"#,
-            None,
-            &empty,
-            &vars,
             Some(3),
             Some("take for o1"),
         ),
-        project(
+        observe(
             r#"action: TakeAfterCommit
 params: ["o2"]
 state: { available: -2 }"#,
-            None,
-            &empty,
-            &vars,
             Some(4),
             Some("take for o2, below zero"),
         ),
@@ -2482,7 +2342,7 @@ fn upload_link_conforms_mismatch_and_invariant() {
     let vars = BTreeMap::new();
 
     // 1. Conforming lifecycle: Init -> Issue -> (hidden BindRead) BindWrite -> (hidden UploadRead) UploadWrite -> Cancel.
-    let obs_init = project(
+    let obs_init = observe(
         r#"
 state:
   status: "NONE"
@@ -2490,9 +2350,6 @@ state:
   required: []
   emitted: 0
 "#,
-        None,
-        &empty,
-        &vars,
         None,
         Some("initial"),
     );
@@ -2566,16 +2423,13 @@ state:
         Some("upload the cover"),
     );
 
-    let obs_cancel = project(
+    let obs_cancel = observe(
         r#"
 action: Cancel
 state:
   status: "CANCELLED"
   emitted: 0
 "#,
-        None,
-        &empty,
-        &vars,
         Some(4),
         Some("cancel open link"),
     );
@@ -2627,14 +2481,11 @@ state:
     );
 
     // 2. Illegal transition: attempting to reopen a CANCELLED link back to IN_PROGRESS.
-    let obs_reopen = project(
+    let obs_reopen = observe(
         r#"
 state:
   status: "IN_PROGRESS"
 "#,
-        None,
-        &empty,
-        &vars,
         Some(5),
         Some("illegal reopen after cancel"),
     );
@@ -2711,10 +2562,7 @@ fn a_trace_that_only_a_forbidden_step_explains_violates_the_property() {
         let observations: Vec<_> = observations
             .iter()
             .enumerate()
-            .map(|(i, yaml)| {
-                let none = (BTreeMap::new(), BTreeMap::new());
-                project(yaml, None, &none.0, &none.1, Some(i + 1), None)
-            })
+            .map(|(i, yaml)| observe(yaml, Some(i + 1), None))
             .collect();
         let roots = [dir.path().to_path_buf()];
         check_formal_trace(&formal, &wallet_defaults(), &roots, &observations).expect("check runs")
@@ -2798,17 +2646,20 @@ Next == Approve \/ Tick \/ Reopen"#;
     );
 
     // Next to a request, a read shows an action only by what the action left.
-    let observe = |yaml: &str, actors: &[Actor]| ProjectedObservation {
+    let with_actors = |yaml: &str, actors: &[Actor]| ProjectedObservation {
         actors: actors.to_vec(),
-        ..project(yaml, None, &BTreeMap::new(), &BTreeMap::new(), None, None)
+        ..observe(yaml, None, None)
     };
     let burst = "burst: [{ action: Approve, params: [t1] }, { action: Refund, params: [t1] }]";
     let refunded = r#"state: { status: { t1: "REFUNDED", "...": 0 } }"#;
-    let mut both = observe(&format!("{{ {burst}, {refunded} }}"), &[Reader, Service]);
+    let mut both = with_actors(&format!("{{ {burst}, {refunded} }}"), &[Reader, Service]);
     for entry in both.burst.iter_mut().flatten() {
         entry.happened = Some(true);
     }
-    let start = [observe(WALLET_INIT, &[Reader]), observe(OPENED, &[Service])];
+    let start = [
+        with_actors(WALLET_INIT, &[Reader]),
+        with_actors(OPENED, &[Service]),
+    ];
     let trace = [&start[..], &[both]].concat();
     let formal = wallet_formal_spec(FormalMode::Strict);
     let report =

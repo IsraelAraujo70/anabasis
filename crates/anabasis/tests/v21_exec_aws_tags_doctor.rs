@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Slice 8B (v2.1):
+//! End-to-end integration tests for `exec`, native AWS steps, suite tags, and `doctor`:
 //! 1. `anabasis run` with `type: exec` (JSON stdout & file parsing, numeric `gte`/`equals`
 //!    conditions, `env_clear()` blocking parent process secrets, `dead_proxy` injection,
 //!    JWT/secret evidence redaction, `FormalProbe::Exec`, and `replay.html` generation).
@@ -9,28 +9,21 @@
 //! 4. `anabasis doctor` returning structured JSON + exit 0 (healthy), exit 1 (unhealthy),
 //!    and exit 3 (invalid config).
 
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/http_server.rs"]
+mod http_server;
 #[path = "support/ports.rs"]
 mod ports;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+use cli::{ANABASIS_BIN, fixtures_formal_dir};
+use http_server::HttpTestServer as LoopbackHttpServer;
 use serde_json::{Value, json};
-
-const ANABASIS_BIN: &str = env!("CARGO_BIN_EXE_anabasis");
-
-fn fixtures_formal_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("formal")
-}
 
 fn run_cli(
     config: &Path,
@@ -49,108 +42,6 @@ fn run_cli(
     let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
     (code, stdout, parsed, stderr)
 }
-
-struct LoopbackHttpServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl LoopbackHttpServer {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&str, &str, &[(String, String)], &[u8]) -> (u16, String) + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = shutdown.clone();
-        let handler = Arc::new(handler);
-
-        let handle = std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let h = handler.clone();
-                        std::thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let mut reader = BufReader::new(stream.try_clone().unwrap());
-                            let mut req_line = String::new();
-                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let mut parts = req_line.split_whitespace();
-                            let method = parts.next().unwrap_or("GET").to_string();
-                            let path = parts.next().unwrap_or("/").to_string();
-
-                            let mut headers = Vec::new();
-                            let mut content_len = 0usize;
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                    break;
-                                }
-                                if let Some((k, v)) = line.split_once(':') {
-                                    let kl = k.trim().to_ascii_lowercase();
-                                    let vt = v.trim().to_string();
-                                    if kl == "content-length" {
-                                        content_len = vt.parse().unwrap_or(0);
-                                    }
-                                    headers.push((kl, vt));
-                                }
-                            }
-                            let mut body = vec![0u8; content_len];
-                            if content_len > 0 {
-                                let _ = reader.read_exact(&mut body);
-                            }
-
-                            let (status, resp_body) = h(&method, &path, &headers, &body);
-                            let reason = match status {
-                                200 => "OK",
-                                400 => "Bad Request",
-                                404 => "Not Found",
-                                500 => "Internal Server Error",
-                                _ => "Status",
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = stream.write_all(raw.as_bytes());
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            port,
-            shutdown,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for LoopbackHttpServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 1. E2E: `type: exec` (JSON parsing, gte/equals, env_clear, dead_proxy, replay)
-// -----------------------------------------------------------------------------
 
 #[test]
 fn e2e_exec_step_env_isolation_dead_proxy_json_and_replay() {
@@ -295,10 +186,6 @@ steps:
         run_cli(&config_path, &["replay", out_dir.to_str().unwrap()], &[]);
     assert_eq!(replay_code, 0, "anabasis replay failed: {replay_err}");
 }
-
-// -----------------------------------------------------------------------------
-// 2. E2E: DynamoDB + SQS + FormalProbe::Dynamodb wired to WalletLedger.tla
-// -----------------------------------------------------------------------------
 
 #[derive(Default)]
 struct FakeAwsState {
@@ -615,10 +502,6 @@ steps:
     assert_eq!(parsed_bad["formal"]["status"], "mismatch");
 }
 
-// -----------------------------------------------------------------------------
-// 3. E2E: `anabasis run <DIR> --list` and `anabasis run <DIR> --tag auctions`
-// -----------------------------------------------------------------------------
-
 #[test]
 fn e2e_suite_list_and_tag_filtering() {
     let dir = tempfile::tempdir().unwrap();
@@ -720,10 +603,6 @@ steps:
     );
     assert!(stderr_miss.contains("no reproduction specs matched"));
 }
-
-// -----------------------------------------------------------------------------
-// 4. E2E: `anabasis doctor` (healthy exit 0, unhealthy exit 1, invalid exit 3)
-// -----------------------------------------------------------------------------
 
 #[test]
 fn e2e_doctor_healthy_unhealthy_and_invalid_config() {
