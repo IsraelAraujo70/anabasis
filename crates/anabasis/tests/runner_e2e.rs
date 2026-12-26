@@ -1083,3 +1083,56 @@ fn e2e_down_does_not_say_that_it_stopped_what_did_not_end() {
     assert!(!said.contains("stopped"), "{said}");
     assert!(pid_file.exists());
 }
+
+/// A provider runs in the folder of the evidence, and `--out` is from the folder of the command.
+#[test]
+fn a_provider_gets_the_whole_path_of_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "bank.py",
+        r#"
+import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class S(BaseHTTPRequestHandler):
+    def do_GET(self):
+        for place in [sys.argv[2], os.environ['CALLS']]:
+            with open(place, 'a') as log: log.write('{"path":"' + self.path + '"}\n')
+        self.send_response(204)
+        self.end_headers()
+    def log_message(self, *a): pass
+HTTPServer(('127.0.0.1', int(sys.argv[1])), S).serve_forever()
+"#,
+    );
+    write(
+        "anabasis.yaml",
+        "version: 2\nservices:\n  api: { url: 'http://127.0.0.1:9' }\nproviders: { runtime: python3, search_paths: [.] }\n",
+    );
+    write(
+        "asks.yaml",
+        r#"
+id: asks
+title: asks
+source: here
+requires: { providers: [{ name: bank, script: bank.py, args: ["{port}", "{log}"], env: { CALLS: "{log}" } }] }
+steps:
+  - { type: http, name: bank, provider: bank, method: GET, path: /x, expect: { status: 204 } }
+"#,
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .args(["run", "asks.yaml", "--out", "out/one"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let says = [out.stdout, out.stderr].concat();
+    let says = String::from_utf8_lossy(&says);
+    assert_eq!(out.status.code(), Some(0), "{says}");
+    let read = |name: &str| std::fs::read_to_string(dir.path().join("out/one").join(name)).unwrap();
+    assert_eq!(
+        read("provider-bank.log.jsonl"),
+        "{\"path\":\"/x\"}\n".repeat(2)
+    );
+    // What is told of it is as before.
+    let told: serde_json::Value = serde_json::from_str(&read("providers.json")).unwrap();
+    assert_eq!(told[0]["log"], "out/one/provider-bank.log.jsonl");
+}

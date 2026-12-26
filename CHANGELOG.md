@@ -19,6 +19,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 **Fixed**
 
+- **`{log}` of a provider is a whole path.** With a relative `--out`, a fake provider got a path from the folder of the command, and it runs in the folder of the evidence. One that writes its calls there failed, and the request to it had no answer.
 - **A secret in the query of a URL is no longer in the output.** `path: "/reset?token=..."` was written as it is in `steps.jsonl`, in the replays, in the reports, in messages and in the log of the service. It is now `token=<redacted>`, for each parameter with a secret name. The logs of services and providers in the evidence, which were kept as they came, go through the redaction once their process ends, so secret-named fields and JWTs in them are hidden too. The service still gets the value. If such an output of yours was published, change the secret. Section 7.
 - **On Linux, what a provider started ends with it.** Of a provider that a shell or `npm run` starts, only that first process was ended, so the server stayed and kept the port, also after a run that failed. The next run said that the port was in use. Two kinds stay: a process that opened a session of its own (`setsid`, `detached: true` in Node), as the daemon of a build tool, and one whose parent ended before.
 - **A provider whose port is of another program has a `warning`.** When the server of a shell died because another program took its port, and the shell went on, that program was taken for the provider without a word.
