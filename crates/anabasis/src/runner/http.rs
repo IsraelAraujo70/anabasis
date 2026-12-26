@@ -17,7 +17,6 @@ use crate::spec::{
 };
 
 use super::encoding::{build_multipart, parse_sri, resolve_basic_auth, sri_digest};
-use super::pace::paced;
 use super::template::{LoginFailure, LoginKind, resolve_persona_headers};
 use super::{
     ExecCtx, MAX_RESPONSE_BYTES, StepOutcome, describe_ok, describe_status_expect, method_name,
@@ -36,7 +35,7 @@ pub(super) struct PreparedRequest {
 }
 
 impl PreparedRequest {
-    /// Where it goes, for [`paced`].
+    /// Where it goes, for [`Pacing::paced`](super::pace::Pacing::paced).
     pub(super) fn target(&self) -> (&str, &str) {
         (self.method, &self.url)
     }
@@ -343,11 +342,7 @@ pub(super) fn step_http(ctx: &mut ExecCtx<'_>, h: &HttpStep) -> (StepOutcome, Va
     if ctx.config.http_delay_ms > 0 {
         sleep(Duration::from_millis(ctx.config.http_delay_ms));
     }
-    let sent = paced(
-        ctx.config.http_rate_limit.as_ref(),
-        &[prepared.target()],
-        || send_http(&ctx.agent, &prepared),
-    );
+    let sent = (ctx.pacing).paced(&[prepared.target()], || send_http(&ctx.agent, &prepared));
     let response = match sent {
         Ok(r) => r,
         Err(e) => {
@@ -627,14 +622,13 @@ pub(super) fn step_http_concurrent(
         sleep(Duration::from_millis(ctx.config.http_delay_ms));
     }
 
-    let limit = ctx.config.http_rate_limit.as_ref();
     let targets: Vec<_> = prepared.iter().map(PreparedRequest::target).collect();
     if let Some(interleave) = &s.interleave {
         let Some(proxy) = &ctx.target.pg_proxy else {
             let why = "interleave: no proxy of the database was started".to_string();
             return (StepOutcome::Error(why), sent, Value::Null, Value::Null);
         };
-        let (shots, report) = paced(limit, &targets, || {
+        let (shots, report) = ctx.pacing.paced(&targets, || {
             send_interleaved(ctx, &prepared, proxy, interleave)
         });
         let answers = check_shots(ctx, s, &prevalidated, sent, shots);
@@ -651,7 +645,7 @@ pub(super) fn step_http_concurrent(
     }
 
     let barrier = std::sync::Barrier::new(prepared.len());
-    let shots: Vec<ConcurrentShot> = paced(limit, &targets, || {
+    let shots: Vec<ConcurrentShot> = ctx.pacing.paced(&targets, || {
         let launch = Instant::now();
         std::thread::scope(|scope| {
             let handles: Vec<_> = prepared

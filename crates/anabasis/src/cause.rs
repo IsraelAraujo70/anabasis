@@ -136,6 +136,25 @@ pub struct PhaseTimings {
     pub probes_ms: u64,
     #[serde(default)]
     pub formal_ms: u64,
+    /// What `http_rate_limit` took of `steps_ms` and `probes_ms`. Not a phase of its own.
+    #[serde(default, skip_serializing_if = "RateLimitWaits::is_none")]
+    pub http_rate_limit: RateLimitWaits,
+}
+
+/// What was done, before a request, for the route to have room for it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RateLimitWaits {
+    /// Times it waited.
+    pub waits: u64,
+    pub waited_ms: u64,
+    /// Times it went on without the wait, because of `http_rate_limit.clear`.
+    pub cleared: u64,
+}
+
+impl RateLimitWaits {
+    fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl PhaseTimings {
@@ -146,6 +165,9 @@ impl PhaseTimings {
         self.steps_ms += other.steps_ms;
         self.probes_ms += other.probes_ms;
         self.formal_ms += other.formal_ms;
+        self.http_rate_limit.waits += other.http_rate_limit.waits;
+        self.http_rate_limit.waited_ms += other.http_rate_limit.waited_ms;
+        self.http_rate_limit.cleared += other.http_rate_limit.cleared;
     }
 
     pub fn total_ms(&self) -> u64 {
@@ -192,12 +214,20 @@ mod tests {
             steps_ms: 5,
             ..Default::default()
         };
+        let json = |phases: &PhaseTimings| serde_json::to_value(phases).unwrap();
+        assert!(json(&a).get("http_rate_limit").is_none());
         a.add(&PhaseTimings {
             startup_ms: 1,
             formal_ms: 2,
+            http_rate_limit: RateLimitWaits {
+                waits: 1,
+                waited_ms: 900,
+                cleared: 4,
+            },
             ..Default::default()
         });
+        assert_eq!(json(&a)["http_rate_limit"]["cleared"], 4);
         assert_eq!((a.startup_ms, a.steps_ms, a.formal_ms), (11, 5, 2));
-        assert_eq!(a.total_ms(), 18);
+        assert_eq!(a.total_ms(), 18, "a wait is part of the steps");
     }
 }

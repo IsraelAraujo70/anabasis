@@ -102,6 +102,30 @@ fn default_workdir() -> String {
 pub struct HttpRateLimit {
     pub max: u32,
     pub per_ms: u64,
+    /// Where the services count, to delete there what a wait would have outlived instead of waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear: Option<ClearRateLimit>,
+}
+
+/// The keys of the limiter of the services, and of nothing else.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClearRateLimit {
+    /// A pattern of the Redis of the config, e.g. `throttle:*`.
+    pub redis: String,
+}
+
+impl ClearRateLimit {
+    /// A limiter names its keys after a route or an address, so more is taken here than in the keys
+    /// that a spec writes. What Redis reads as more than a letter is only `*`.
+    fn is_valid(&self) -> bool {
+        let pattern = &self.redis;
+        pattern.len() <= 200
+            && pattern.find('*').is_some_and(|at| at > 0)
+            && pattern
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !br"?[]\".contains(&b))
+    }
 }
 
 /// Configuration for one backend service target.
@@ -851,6 +875,19 @@ impl ProjectConfig {
             && (limit.max == 0 || !(1..=60_000).contains(&limit.per_ms))
         {
             bail!("http_rate_limit: 'max' must be at least 1 and 'per_ms' in 1..=60000");
+        }
+        if let Some(clear) = self.http_rate_limit.as_ref().and_then(|l| l.clear.as_ref()) {
+            if !clear.is_valid() {
+                bail!(
+                    "http_rate_limit.clear.redis '{}' must begin with the fixed part of the keys of the limiter and have a `*`, e.g. 'throttle:*': up to 200 visible ASCII characters, without `?`, `[`, `]` or `\\`",
+                    clear.redis
+                );
+            }
+            if self.redis.is_none() {
+                bail!(
+                    "http_rate_limit.clear.redis needs `redis`, which says where the services count"
+                );
+            }
         }
 
         self.validate_env_guard()?;
@@ -1979,6 +2016,35 @@ database:
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_keys_of_a_limiter_have_a_fixed_part_and_a_redis() {
+        let parse = |pattern: &str, redis: &str| {
+            ProjectConfig::parse_str(&format!(
+                "version: 2\nservices: {{ api: {{ url: 'http://127.0.0.1:1' }} }}\n{redis}http_rate_limit: {{ max: 3, per_ms: 1000, clear: {{ redis: '{pattern}' }} }}\n"
+            ))
+        };
+        let redis = "redis: { port: 6379 }\n";
+        for good in ["throttle:*", "{GET/orders:127.0.0.1}*", "rl/api:*:hits"] {
+            parse(good, redis).unwrap();
+        }
+        let long = format!("{}*", "a".repeat(200));
+        for bad in [
+            "*",
+            "*throttle",
+            "throttle:",
+            "a b*",
+            "a[bc]*",
+            "a?*",
+            "a\\*",
+            &long,
+        ] {
+            let err = parse(bad, redis).unwrap_err().to_string();
+            assert!(err.contains("http_rate_limit.clear"), "{bad}: {err}");
+        }
+        let err = parse("throttle:*", "").unwrap_err().to_string();
+        assert!(err.contains("needs `redis`"), "{err}");
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //! a skip notice and exit cleanly unless `ANABASIS_TEST_REQUIRE_LIVE` is set;
 //! schema validation of the embedded specs always runs.
 
+#[path = "support/http_server.rs"]
+mod http_server;
 #[path = "support/live_env.rs"]
 mod live_env;
 #[path = "support/ports.rs"]
@@ -15,6 +17,8 @@ mod ports;
 mod redis_server;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anabasis::config::ProjectConfig;
 use anabasis::lifecycle::{SlotContext, Workbench};
@@ -627,8 +631,12 @@ database:
     assert!(again.is_none());
 }
 
+/// Two tests empty the Redis, which is one for all where `redis-server` is not installed.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 #[test]
 fn live_redis_seed_read_write_bullmq_queue_and_flushall() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Some(redis) = load_live_redis() else {
         return;
     };
@@ -698,6 +706,151 @@ fn live_redis_seed_read_write_bullmq_queue_and_flushall() {
     endpoint.flushall().expect("final FLUSHALL");
     let remaining = endpoint.read_keys("bull:payouts:*").unwrap();
     assert_eq!(remaining["count"], 0);
+}
+
+/// A service that counts in Redis, as many do: 3 requests in a second to each route, and more to some.
+struct LimitedService {
+    server: http_server::HttpTestServer,
+    answered: Arc<Mutex<Vec<(String, u16)>>>,
+}
+
+impl LimitedService {
+    fn start(redis: RedisEndpoint) -> Self {
+        let answered: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
+        let log = answered.clone();
+        let server = http_server::HttpTestServer::start(move |method, path, _headers, _body| {
+            let mut redis = redis.connect().unwrap();
+            let mut int = |args: &[&str]| {
+                let args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+                redis.command(&args).unwrap().as_int().unwrap()
+            };
+            let mut count = |window: &str, ms: &str| {
+                let key = format!("throttle:{{{method}{path}:127.0.0.1}}:{window}");
+                let n = int(&["INCR", &key]);
+                if n == 1 {
+                    int(&["PEXPIRE", &key, ms]);
+                }
+                n
+            };
+            let refused = match path.split('/').nth(1).unwrap() {
+                // The last second, whenever it began.
+                "sliding" => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    let (now, key) = (now.as_micros() as u64, format!("throttle:{path}"));
+                    let old = (now - 1_000_000).to_string();
+                    int(&["ZREMRANGEBYSCORE", &key, "0", &old]);
+                    let refused = int(&["ZCARD", &key]) >= 3;
+                    if !refused {
+                        let now = now.to_string();
+                        int(&["ZADD", &key, &now, &now]);
+                        int(&["PEXPIRE", &key, "1000"]);
+                    }
+                    refused
+                }
+                // Also 5 in 3 seconds.
+                "long" => count("short", "1000") > 3 || count("long", "3000") > 5,
+                _ => count("short", "1000") > 3,
+            };
+            let status = if refused { 429 } else { 200 };
+            log.lock().unwrap().push((path.to_string(), status));
+            (status, "{}".to_string())
+        });
+        Self { server, answered }
+    }
+
+    /// The statuses in the order they were given, those of requests sent at once in order of size.
+    fn statuses(&self) -> Vec<(String, u16)> {
+        let mut all = std::mem::take(&mut *self.answered.lock().unwrap());
+        all.chunk_by_mut(|a, b| a.0 == b.0 && a.0.ends_with("burst"))
+            .for_each(<[_]>::sort);
+        all
+    }
+}
+
+fn gets(path: &str, statuses: &[u16]) -> String {
+    let get = |status| {
+        format!(
+            "  - {{ type: http, name: get {path}, service: api, method: GET, path: {path}, expect: {{ status: {status} }} }}\n"
+        )
+    };
+    statuses.iter().map(get).collect()
+}
+
+#[test]
+fn clearing_the_rate_limit_changes_no_answer() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(redis) = load_live_redis() else {
+        return;
+    };
+    let endpoint = RedisEndpoint::loopback(redis.port, redis.password.clone());
+    let service = LimitedService::start(endpoint.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let password = (redis.password.as_ref()).map_or(String::new(), |p| format!(", password: {p}"));
+    let run = |steps: &str, limit: &str, requires: &str| {
+        let config = format!(
+            "version: 2\nhttp_rate_limit: {{ max: 3, per_ms: 1000{limit} }}\nservices: {{ api: {{ url: 'http://127.0.0.1:{}' }} }}\nredis: {{ port: {}{password} }}\n",
+            service.server.port, redis.port
+        );
+        let spec = format!("id: limited\ntitle: t\nsource: s\n{requires}steps:\n{steps}");
+        let config = ProjectConfig::parse_str(&config).unwrap();
+        let spec = ReproductionSpec::parse_str(&spec).unwrap();
+        let ran = runner::run_level1(&spec, &config, dir.path(), None, true).unwrap();
+        assert_eq!(ran.outcome, Outcome::Pass, "{limit}: {}", ran.summary);
+        let did = ran.phases.http_rate_limit;
+        assert_eq!(did.waits == 0, did.waited_ms == 0, "{did:?}");
+        (service.statuses(), did, ran.warning)
+    };
+    const CLEAR: &str = ", clear: { redis: 'throttle:*' }";
+
+    let burst = "  - type: http_concurrent\n    name: five at once\n    requests:\n".to_string()
+        + &"      - { service: api, method: GET, path: /burst }\n".repeat(5)
+        + "    expect: { status: { one_of: [200, 429] }, counts: { 200: 3, 429: 2 } }\n";
+    // What a second long limit refuses, and what it takes again once its time went by.
+    let long = gets("/long", &[200, 200, 200, 200, 200, 429])
+        + "  - { type: sleep, name: until it takes more, seconds: 3 }\n"
+        + &gets("/long", &[200]);
+    for (name, steps) in [
+        (
+            "one after a full window",
+            gets("/burst", &[200, 200]) + &burst + &gets("/burst", &[200]),
+        ),
+        ("many in a row", gets("/a", &[200; 10])),
+        ("a longer window", long),
+    ] {
+        let (slept, did, warning) = run(&steps, "", "");
+        assert!(did.waits > 0 && did.cleared == 0, "{name}: {did:?}");
+        assert_eq!(warning, None, "{name}");
+        // Twice: what the run before left counted here, its `flush_on_reset` took from the service.
+        for _ in 0..2 {
+            let (cleared, did, warning) = run(&steps, CLEAR, "");
+            assert_eq!(cleared, slept, "{name}");
+            assert!(did.waits == 0 && did.cleared > 0, "{name}: {did:?}");
+            assert_eq!(warning, None, "{name}");
+        }
+        let (kept, did, warning) = run(&steps, CLEAR, "requires: { keep_rate_limit: true }\n");
+        assert_eq!(kept, slept, "{name}");
+        assert!(did.waits > 0 && did.cleared == 0, "{name}: {did:?}");
+        assert_eq!(warning, None, "{name}");
+    }
+
+    // Nothing says how much room is left in the list of a sliding window: it waits, also when the
+    // count of another route ends and could be deleted.
+    let steps = gets("/a", &[200]) + &gets("/sliding", &[200; 7]);
+    let (_, did, warning) = run(&steps, CLEAR, "");
+    assert!(did.waits > 0, "{did:?}");
+    assert_eq!(did.cleared == 0, warning.is_some(), "{did:?}");
+    assert!(warning.is_none_or(|w| w.contains("not a count")));
+
+    // A name that no key has.
+    let other = ", clear: { redis: 'limiter:*' }";
+    let (_, did, warning) = run(&gets("/b", &[200; 5]), other, "");
+    assert!(did.waits > 0 && did.cleared == 0, "{did:?}");
+    let warning = warning.unwrap();
+    assert!(
+        warning.contains("no key") && warning.contains("limiter:*"),
+        "{warning}"
+    );
+    endpoint.flushall().unwrap();
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cause::{Cause, CauseCounts, PhaseTimings};
+use crate::cause::{Cause, CauseCounts, PhaseTimings, RateLimitWaits};
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::{FormalReport, WitnessStatus};
 use crate::lifecycle::short_sha;
@@ -311,6 +311,15 @@ impl SuiteOutput {
                 format_duration_ms(phases.steps_ms),
                 format_duration_ms(phases.probes_ms),
                 format_duration_ms(phases.formal_ms),
+            ));
+        }
+        let limit = &phases.http_rate_limit;
+        if *limit != RateLimitWaits::default() {
+            md.push_str(&format!(
+                "\nRate limit of the services: {} waits, {} (part of the steps and probes) · {} requests that `http_rate_limit.clear` let go without one.\n",
+                limit.waits,
+                format_duration_ms(limit.waited_ms),
+                limit.cleared,
             ));
         }
 

@@ -68,6 +68,7 @@ use exec::step_exec;
 use formal_capture::{capture_observation, evaluate_formal_observations};
 use http::{step_http, step_http_concurrent};
 use look::step_look;
+use pace::Pacing;
 use send::{step_provider, step_send};
 
 /// Maximum HTTP response payload accepted (20 MiB).
@@ -364,6 +365,7 @@ pub(super) struct EvidenceLine<'a> {
 pub(super) struct ExecCtx<'a> {
     pub(super) config: &'a ProjectConfig,
     pub(super) target: &'a RunTarget,
+    pacing: &'a Pacing<'a>,
     pub(super) vars: BTreeMap<String, String>,
     pub(super) persona_headers: BTreeMap<String, Vec<(String, String)>>,
     pub(super) agent: ureq::Agent,
@@ -388,10 +390,11 @@ pub(super) struct ExecCtx<'a> {
 }
 
 impl<'a> ExecCtx<'a> {
-    fn new(config: &'a ProjectConfig, target: &'a RunTarget) -> Self {
+    fn new(config: &'a ProjectConfig, target: &'a RunTarget, pacing: &'a Pacing<'a>) -> Self {
         Self {
             config,
             target,
+            pacing,
             vars: BTreeMap::new(),
             persona_headers: BTreeMap::new(),
             agent: build_http_agent(),
@@ -462,11 +465,14 @@ pub fn execute(
     let mut probes_ms = 0u64;
     let mut bursts = Vec::new();
     let mut unverified = None;
+    let clears = !spec.requires.keep_rate_limit;
+    let pacing = Pacing::new(config, target.redis.as_ref().filter(|_| clears));
 
     let run_res = run_steps(
         spec,
         config,
         target,
+        &pacing,
         &mut writer,
         &mut proofs,
         &mut observations,
@@ -481,6 +487,7 @@ pub fn execute(
         let mut phases = PhaseTimings {
             steps_ms: millis(started.elapsed()).saturating_sub(probes_ms),
             probes_ms,
+            http_rate_limit: pacing.waits(),
             ..PhaseTimings::default()
         };
         let formal_started = Instant::now();
@@ -572,6 +579,7 @@ pub fn execute(
         let warning = (warning.into_iter())
             .chain(unverified)
             .chain(complaints)
+            .chain(pacing.cleared_nothing())
             .reduce(|a, b| format!("{a}; {b}"));
 
         Ok(RunResult {
@@ -609,6 +617,7 @@ fn run_steps(
     spec: &ReproductionSpec,
     config: &ProjectConfig,
     target: &RunTarget,
+    pacing: &Pacing<'_>,
     writer: &mut EvidenceWriter,
     proofs: &mut BTreeMap<String, String>,
     observations: &mut Vec<CapturedObservation>,
@@ -668,7 +677,7 @@ fn run_steps(
         ));
     }
 
-    let mut ctx = ExecCtx::new(config, target);
+    let mut ctx = ExecCtx::new(config, target, pacing);
 
     // Step 0b: requires.redis seeds (SET [EX]).
     for seed in &spec.requires.redis {

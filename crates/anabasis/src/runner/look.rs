@@ -13,7 +13,6 @@ use crate::spec::{HttpMethod, HttpRequest, LookStep};
 
 use super::data::{query_sql_each, query_sql_json_with};
 use super::http::{prepare_failure_outcome, prepare_http_request, send_http};
-use super::pace::paced;
 use super::{ExecCtx, StepOutcome};
 
 /// Between two looks of an `until`.
@@ -193,11 +192,9 @@ fn fetch(ctx: &mut ExecCtx<'_>, look: &Look, ask: &Ask) -> std::result::Result<C
                 Err((why, _)) => return Err(prepare_failure_outcome(ctx, why)),
             };
             ctx.target.request_sent();
-            let limit = ctx.config.http_rate_limit.as_ref();
-            let came = paced(limit, &[prepared.target()], || {
-                send_http(&ctx.agent, &prepared)
-            })
-            .map_err(StepOutcome::Error)?;
+            let came = (ctx.pacing)
+                .paced(&[prepared.target()], || send_http(&ctx.agent, &prepared))
+                .map_err(StepOutcome::Error)?;
             match came.status {
                 200..300 if came.is_json => Ok(Came::Body(came.body)),
                 200..300 => Err(StepOutcome::SpecError(format!(

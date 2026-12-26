@@ -207,7 +207,7 @@ fn what_is_prepared_before_goes_in_requires() {
     let spec = specs(
         "env({ BANK_ON: 'true' })\nprovider('bank', command('bank.mjs', '{port}'), { standsFor: 'BANK_URL' })\n\
          setup(sql(`INSERT INTO a VALUES (1);\nINSERT INTO b VALUES (2);`))\n\
-         test('it', { tags: ['money'], fresh: true }, async () => {\n\
+         test('it', { tags: ['money'], fresh: true, keepRateLimit: true }, async () => {\n\
          expect(await as({ to: 'bank' }).GET('/calls')).toAnswer(200, { count: 0 })\n})",
     );
     let spec = spec.unwrap().remove(0);
@@ -215,6 +215,12 @@ fn what_is_prepared_before_goes_in_requires() {
     assert_eq!(
         (spec.tags.as_slice(), requires.fresh_environment),
         (&["money".to_string()][..], true)
+    );
+    assert!(requires.keep_rate_limit);
+    assert!(
+        !specs("test('it', async () => {\nexpect(await GET('/a')).toAnswer(200)\n})").unwrap()[0]
+            .requires
+            .keep_rate_limit
     );
     assert_eq!(requires.env["BANK_ON"], "true");
     assert_eq!(requires.providers[0].env_var.as_deref(), Some("BANK_URL"));

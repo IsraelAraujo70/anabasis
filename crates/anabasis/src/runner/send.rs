@@ -21,7 +21,6 @@ use super::http::{
     HttpResponse, PreparedRequest, prepare_failure_outcome, prepare_http_request, send_http,
 };
 use super::look::{fetch_all, shown_ask};
-use super::pace::paced;
 use super::template::interpolate_runtime;
 use super::{ExecCtx, StepOutcome};
 
@@ -188,7 +187,7 @@ pub(super) fn step_send(ctx: &mut ExecCtx<'_>, s: &SendStep) -> (StepOutcome, Va
     let targets: Vec<(&str, &str)> = (targets.iter())
         .map(|(m, url)| (m.as_str(), url.as_str()))
         .collect();
-    paced(ctx.config.http_rate_limit.as_ref(), &targets, || {
+    ctx.pacing.paced(&targets, || {
         let barrier = Arc::new(Barrier::new(prepared.len()));
         for (request, p) in prepared.into_iter().enumerate() {
             let (agent, barrier) = (ctx.agent.clone(), barrier.clone());

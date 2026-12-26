@@ -121,6 +121,9 @@ pub struct Requires {
     /// the spec never runs on a reused one and nothing reuses its environment afterwards.
     #[serde(default)]
     pub fresh_environment: bool,
+    /// `http_rate_limit.clear` does nothing in this spec, which waits for the limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_rate_limit: bool,
     /// What stands for the providers of a flow file. No YAML has it.
     #[serde(skip)]
     pub stand_ins: Vec<crate::stand_in::StandIn>,
@@ -148,6 +151,7 @@ impl Requires {
         self.fixtures.extend(more.fixtures);
         self.forge_origin_ip |= more.forge_origin_ip;
         self.fresh_environment |= more.fresh_environment;
+        self.keep_rate_limit |= more.keep_rate_limit;
         Ok(())
     }
 }

@@ -275,7 +275,8 @@ export function trigger(flow: (...args: never[]) => Promise<void>, how: Promise<
 // What is only in a file of tests, `anabasis/tests/<name>.ts`.
 /** A list of calls and what is expected of them, from a clean state. */
 export function test(name: string, body: () => Promise<void>): void
-export function test(name: string, options: { tags?: readonly string[]; fresh?: boolean }, body: () => Promise<void>): void
+/** `fresh`: an environment of its own. `keepRateLimit`: it waits for the limit of the service, also with `http_rate_limit.clear`. */
+export function test(name: string, options: { tags?: readonly string[]; fresh?: boolean; keepRateLimit?: boolean }, body: () => Promise<void>): void
 /** What has to be so before the test proves anything. When it is not, the test says nothing (inconclusive) and does not fail. */
 export function given(json: Json): JsonMatchers
 export function given(answers: Answers): AnswersMatchers

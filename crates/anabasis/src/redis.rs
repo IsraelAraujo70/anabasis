@@ -444,6 +444,30 @@ impl RedisClient {
         Ok((matched, deleted))
     }
 
+    /// The keys matching `pattern`, a page at a time: `KEYS` holds everybody until it is done. The
+    /// pattern is one the config checked, with letters a key of a spec may not have.
+    pub(crate) fn scan(&mut self, pattern: &str) -> Result<Vec<String>> {
+        let (mut cursor, mut found) = ("0".to_string(), Vec::new());
+        loop {
+            let args: [&[u8]; 6] = [
+                b"SCAN",
+                cursor.as_bytes(),
+                b"MATCH",
+                pattern.as_bytes(),
+                b"COUNT",
+                b"1000",
+            ];
+            let page = <[Resp; 2]>::try_from(self.command(&args)?.into_array()?)
+                .map_err(|other| anyhow::anyhow!("SCAN replied {other:?}"))?;
+            let [next, keys] = page;
+            found.extend(keys.into_texts()?.into_iter().flatten());
+            cursor = next.as_text()?.unwrap_or_default();
+            if cursor == "0" || cursor.is_empty() {
+                return Ok(found);
+            }
+        }
+    }
+
     /// Executes `FLUSHALL`.
     pub fn flushall(&mut self) -> Result<()> {
         let reply = self.command(&[b"FLUSHALL"])?.as_text()?;
