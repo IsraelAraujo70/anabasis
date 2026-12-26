@@ -7,7 +7,7 @@
 //! `127.0.0.1:<port>`, and tears down every child on [`Drop`].
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -82,7 +82,8 @@ pub struct ProviderRecord {
     /// Optional env var injected into services as `http://127.0.0.1:<port>`.
     pub env_var: Option<String>,
     pub url: String,
-    /// Listening socket addresses observed when the provider came up.
+    /// Listening socket addresses observed when the provider came up. Empty when the system does
+    /// not say them.
     pub listen_addrs: Vec<String>,
     pub log: PathBuf,
 }
@@ -480,37 +481,62 @@ pub fn is_port_busy(port: u16) -> bool {
     }
 }
 
-/// Verifies that every recorded provider is still listening on loopback.
+/// Verifies that every recorded provider is still listening, and only on loopback. The addresses
+/// of one are empty when the system does not say them.
 pub fn verify_providers_alive(records: &[ProviderRecord]) -> Result<BTreeMap<String, Vec<String>>> {
-    let mut out = BTreeMap::new();
+    Ok(look_at_providers(records)?.0)
+}
+
+/// [`verify_providers_alive`], and what could not be looked at.
+#[allow(clippy::type_complexity)]
+pub(crate) fn look_at_providers(
+    records: &[ProviderRecord],
+) -> Result<(BTreeMap<String, Vec<String>>, Vec<String>)> {
+    let (mut out, mut unseen) = (BTreeMap::new(), Vec::new());
     for rec in records {
-        if let Some(addrs) = listen_addrs_for_pid(rec.pid) {
-            if addrs.is_empty() {
+        let name = &rec.name;
+        // Whoever has its port now is another program.
+        if pid_alive(rec.pid) == Some(false) {
+            bail!("fake provider '{name}' (pid {}) has ended", rec.pid);
+        }
+        let addrs = match listening(rec.pid, Some(rec.port)) {
+            Some((addrs, _)) if addrs.is_empty() => {
                 bail!(
-                    "fake provider '{}' (pid {}) is no longer listening",
-                    rec.name,
+                    "fake provider '{name}' (pid {}) is no longer listening",
                     rec.pid
                 );
             }
-            ensure_loopback_addrs(&rec.name, &addrs)?;
-            out.insert(rec.name.clone(), addrs);
-        } else {
-            if !port_answers(rec.port) {
+            Some((addrs, whole)) => {
+                ensure_loopback_addrs(name, &addrs)?;
+                if !whole {
+                    unseen.push(format!(
+                        "the port of provider '{name}' is only on loopback, but the system hides \
+                         whether its process listens anywhere else"
+                    ));
+                }
+                addrs.iter().map(SocketAddr::to_string).collect()
+            }
+            None if !port_answers(rec.port) => {
                 bail!(
-                    "fake provider '{}' is no longer accepting connections on 127.0.0.1:{}",
-                    rec.name,
+                    "fake provider '{name}' is no longer accepting connections on 127.0.0.1:{}",
                     rec.port
                 );
             }
-            out.insert(rec.name.clone(), vec![format!("127.0.0.1:{}", rec.port)]);
-        }
+            None => {
+                unseen.push(format!(
+                    "nobody looked at whether provider '{name}' listens only on loopback: this \
+                     system does not say where a process listens"
+                ));
+                Vec::new()
+            }
+        };
+        out.insert(name.clone(), addrs);
     }
-    Ok(out)
+    Ok((out, unseen))
 }
 
 fn wait_for_ready(child: &mut Child, pid: u32, port: u16, out_path: &Path) -> Result<Vec<String>> {
     let start = Instant::now();
-    let suffix = format!(":{port}");
     loop {
         if let Some(status) = child.try_wait()? {
             let output = std::fs::read_to_string(out_path).unwrap_or_default();
@@ -523,13 +549,13 @@ fn wait_for_ready(child: &mut Child, pid: u32, port: u16, out_path: &Path) -> Re
             );
         }
 
-        if let Some(addrs) = listen_addrs_for_pid(pid) {
-            if addrs.iter().any(|a| a.ends_with(&suffix)) {
+        match listening(pid, Some(port)) {
+            Some((addrs, _)) if addrs.iter().any(|a| a.port() == port) => {
                 ensure_loopback_addrs("provider", &addrs)?;
-                return Ok(addrs);
+                return Ok(addrs.iter().map(SocketAddr::to_string).collect());
             }
-        } else if port_answers(port) {
-            return Ok(vec![format!("127.0.0.1:{port}")]);
+            None if port_answers(port) => return Ok(Vec::new()),
+            _ => {}
         }
 
         if start.elapsed() > STARTUP_TIMEOUT {
@@ -542,42 +568,119 @@ fn wait_for_ready(child: &mut Child, pid: u32, port: u16, out_path: &Path) -> Re
     }
 }
 
-fn ensure_loopback_addrs(label: &str, addrs: &[String]) -> Result<()> {
-    if let Some(non_loopback) = addrs
-        .iter()
-        .find(|a| !a.starts_with("127.0.0.1:") && !a.starts_with("[::1]:"))
-    {
+fn ensure_loopback_addrs(label: &str, addrs: &[SocketAddr]) -> Result<()> {
+    let is_local = |addr: &SocketAddr| match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => ip == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(ip) => ip == Ipv6Addr::LOCALHOST,
+    };
+    if let Some(non_loopback) = addrs.iter().find(|addr| !is_local(addr)) {
         bail!("{label} listens on {non_loopback}, outside loopback (127.0.0.1 / [::1])");
     }
     Ok(())
 }
 
-/// Queries listening TCP/UDP socket addresses for `pid` using `ss` on Linux.
-/// Returns `None` on non-Linux platforms or when `ss` is unavailable / does not
-/// report process PIDs (e.g. restricted containers).
+/// The TCP and UDP addresses where `pid` listens. `None` when the system does not say them: only
+/// Linux does, and not for a process that it hides.
 pub fn listen_addrs_for_pid(pid: u32) -> Option<Vec<String>> {
-    #[cfg(target_os = "linux")]
-    {
-        let output = Command::new("ss").args(["-lntupH"]).output().ok()?;
-        if !output.status.success() {
-            return None;
+    let (addrs, whole) = listening(pid, None)?;
+    whole.then(|| addrs.iter().map(SocketAddr::to_string).collect())
+}
+
+/// Where `pid` listens. When it does not listen on the TCP `port`, also who does: it may be a process
+/// that `pid` started. With it, whether the sockets of `pid` were all seen, or only that one. `None`
+/// when the system says nothing.
+#[cfg(target_os = "linux")]
+fn listening(pid: u32, port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
+    use std::io::ErrorKind::NotFound;
+
+    let answers = port.is_some_and(port_answers);
+    // Before the files of the process: a socket that it opens in between is only not seen yet.
+    let mut sockets = Vec::new();
+    for (table, listens) in [("tcp", "0A"), ("tcp6", "0A"), ("udp", "07"), ("udp6", "07")] {
+        match std::fs::read_to_string(format!("/proc/net/{table}")) {
+            Ok(rows) => sockets.extend(
+                rows.lines()
+                    .filter_map(|row| Socket::of_row(row, listens, table.starts_with("tcp"))),
+            ),
+            // The ones of IPv6 are not there when the system has none.
+            Err(e) if table.ends_with('6') && e.kind() == NotFound => {}
+            Err(_) => return None,
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let needle = format!("pid={pid},");
-        let addrs: Vec<String> = stdout
-            .lines()
-            .filter(|line| line.contains(&needle))
-            .filter_map(|line| line.split_whitespace().nth(4).map(str::to_string))
-            .collect();
-        if addrs.is_empty() && !stdout.contains("pid=") {
-            return None;
-        }
-        Some(addrs)
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
+    let of_port = |socket: &Socket| socket.is_tcp && Some(socket.addr.port()) == port;
+    // Something answers there, and the table does not have it: it is one that is always empty, as
+    // in WSL 1. It is asked before, as the provider may have come up in between.
+    if answers && !sockets.iter().any(of_port) {
+        return None;
+    }
+    let own = sockets_of(pid);
+    let is_own = |inode: &String| own.as_ref().is_some_and(|own| own.contains(inode));
+    let has_port = sockets.iter().any(|s| of_port(s) && is_own(&s.inode));
+    let addrs = sockets
+        .iter()
+        .filter(|s| is_own(&s.inode) || (!has_port && of_port(s)))
+        .map(|s| s.addr)
+        .collect();
+    Some((addrs, own.is_some()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listening(_pid: u32, _port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
+    None
+}
+
+/// The inodes of the sockets of `pid`. `None` when the system hides them.
+#[cfg(target_os = "linux")]
+fn sockets_of(pid: u32) -> Option<Vec<String>> {
+    let mut inodes = Vec::new();
+    for file in std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten() {
+        match std::fs::read_link(file.path()) {
+            Ok(link) => inodes.extend(link.to_str().and_then(|link| {
+                let inode = link.strip_prefix("socket:[")?.strip_suffix(']')?;
+                Some(inode.to_string())
+            })),
+            // It was closed in between.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(inodes)
+}
+
+/// A row of `/proc/net/{tcp,udp}{,6}`.
+#[cfg(target_os = "linux")]
+struct Socket {
+    is_tcp: bool,
+    addr: SocketAddr,
+    inode: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Socket {
+    /// The one of `row`, if its state is `listens`.
+    fn of_row(row: &str, listens: &str, is_tcp: bool) -> Option<Self> {
+        let columns: Vec<&str> = row.split_whitespace().collect();
+        if *columns.get(3)? != listens {
+            return None;
+        }
+        let (ip, port) = columns[1].split_once(':')?;
+        // Each group of eight digits is four bytes of the address, as a number of this machine.
+        let bytes: Vec<u8> = (0..ip.len() / 8)
+            .map(|n| u32::from_str_radix(ip.get(n * 8..n * 8 + 8)?, 16).ok())
+            .collect::<Option<Vec<u32>>>()?
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let ip = match *bytes {
+            [a, b, c, d] => IpAddr::from([a, b, c, d]),
+            _ => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+        };
+        let addr = SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?);
+        Some(Self {
+            is_tcp,
+            addr,
+            inode: columns.get(9)?.to_string(),
+        })
     }
 }
 
@@ -700,7 +803,14 @@ pub(crate) fn is_process_of(pid: u32, pid_file: &Path) -> bool {
 
 /// Whether `pid` is a live (non-zombie) process. `None` where this cannot be checked.
 pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
-    #[cfg(unix)]
+    // Without `/proc`, nobody is seen, alive or not.
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc/self/stat")
+            .exists()
+            .then(|| is_pid_alive(pid))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         Some(is_pid_alive(pid))
     }
@@ -1040,10 +1150,67 @@ srv.listen(Number(e.PORT), '127.0.0.1');
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn refuses_provider_listening_on_non_loopback() {
-        if listen_addrs_for_pid(std::process::id()).is_none() {
-            return;
+    fn sees_the_port_whoever_has_it_and_the_other_sockets_of_the_process() {
+        let mapped = Ipv6Addr::from([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]);
+        for (ip, is_local) in [
+            (IpAddr::from(Ipv4Addr::LOCALHOST), true),
+            (IpAddr::from(mapped), true),
+            (IpAddr::from([127, 0, 0, 2]), false),
+        ] {
+            let server = match std::net::TcpListener::bind((ip, 0)) {
+                Err(_) if ip.is_ipv6() => continue, // A system without IPv6.
+                server => server.unwrap(),
+            };
+            let addr = server.local_addr().unwrap();
+            let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let udp = udp.local_addr().unwrap();
+
+            let (own, whole) = listening(std::process::id(), None).unwrap();
+            assert!(
+                whole && own.contains(&addr) && own.contains(&udp),
+                "{own:?}"
+            );
+
+            // Of a process that does not have it, as the shell that started a server.
+            let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+            let seen = listening(other.id(), Some(addr.port())).unwrap();
+            other.kill().unwrap();
+            other.wait().unwrap();
+            // Another program may have the same port in another address.
+            let of_port = seen.0.iter().all(|a| a.port() == addr.port());
+            assert!(seen.1 && of_port && seen.0.contains(&addr), "{seen:?}");
+            assert_eq!(ensure_loopback_addrs("it", &[addr]).is_ok(), is_local);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_that_ended_is_not_whoever_has_its_port() {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut provider = Command::new("sleep").arg("60").spawn().unwrap();
+        let port = server.local_addr().unwrap().port();
+        let record = ProviderRecord {
+            name: "bank".into(),
+            script: "bank.mjs".into(),
+            port,
+            pid: provider.id(),
+            env_var: None,
+            url: format!("http://127.0.0.1:{port}"),
+            listen_addrs: Vec::new(),
+            log: PathBuf::new(),
+        };
+        let record = std::slice::from_ref(&record);
+        let alive = verify_providers_alive(record);
+        provider.kill().unwrap();
+        provider.wait().unwrap();
+        alive.unwrap();
+        let why = verify_providers_alive(record).unwrap_err().to_string();
+        assert!(why.contains("has ended"), "{why}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refuses_provider_listening_on_non_loopback() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("providers")).unwrap();

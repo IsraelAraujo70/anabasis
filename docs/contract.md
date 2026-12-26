@@ -413,6 +413,16 @@ explicitly relaxed:
 | `max_per_run` | `usize` | `6` | Maximum fake providers allowed in one reproduction (`1..=16`). |
 | `runtime` | `String` | `"node"` | Default interpreter for fake provider scripts (e.g. `node`, `bun`, `python3`). |
 
+A provider has to listen only on loopback (`127.0.0.1` or `::1`), and a run whose
+provider listens anywhere else is `Inconclusive` (cause `environment`). On Linux
+this is read from `/proc`: every TCP and UDP socket of the process and, when it is
+another process that has the port, as one that a shell started, the socket of that
+port and no other. When Linux hides the sockets of the process, the port is still
+looked at, and the `warning` of the run says that the rest was not. Other systems,
+and a Linux without `/proc`, do not say where a process listens, so there the run
+goes on, its `warning` says that nobody looked, and `listen_addrs` in
+`providers.json` is empty.
+
 ### 3.8 Level 2: `slots`, `lifecycle`, `mutant`, `formal`
 
 #### `slots`
