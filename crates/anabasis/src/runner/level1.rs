@@ -21,7 +21,7 @@ use crate::interleave::{self, PgProxy};
 use crate::lifecycle::{SlotContext, postgres_dsn, resolve_under};
 use crate::mysql_db;
 use crate::provider::{self, RunningProviders};
-use crate::redact::{self, EvidenceWriter};
+use crate::redact::{self, EvidenceWriter, RawLog};
 use crate::redis::RedisEndpoint;
 use crate::spec::{FormalProbe, ReproductionSpec, Role, Step};
 
@@ -39,6 +39,8 @@ struct ManagedServiceHandle {
     stop_cmd: Option<String>,
     cwd: PathBuf,
     pid_file: Option<PathBuf>,
+    /// Its log, when it is in the evidence, redacted once it ended.
+    _log: Option<RawLog>,
 }
 
 struct ManagedServices {
@@ -704,6 +706,7 @@ fn start_managed_service(
     let log_out = std::fs::File::create(&effective_log)
         .with_context(|| format!("failed to create service log {}", effective_log.display()))?;
     let log_err = log_out.try_clone()?;
+    let own_log = log_file.is_none().then(|| RawLog(effective_log.clone()));
 
     let mut env = env_guard::dead_proxy_env(&config.env_guard);
     if let Some(port) = svc.port {
@@ -776,6 +779,7 @@ fn start_managed_service(
         stop_cmd: svc.stop.clone(),
         cwd,
         pid_file: pid_file.map(Path::to_path_buf),
+        _log: own_log,
     })
 }
 

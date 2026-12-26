@@ -479,7 +479,10 @@ pub fn run_from_env() -> u8 {
     match dispatch(cli) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("anabasis: {err:#}");
+            eprintln!(
+                "anabasis: {}",
+                crate::redact::redact_text(&format!("{err:#}"))
+            );
             EXIT_INVALID_INPUT
         }
     }
@@ -666,7 +669,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     Ok(output.exit_code())
                 }
                 RunReport::Flow(output) => {
-                    println!("{}", serde_json::to_string_pretty(&output)?);
+                    let text = serde_json::to_string_pretty(&output)?;
+                    println!("{}", crate::redact::redact_text(&text));
                     Ok(output.exit_code)
                 }
                 RunReport::List(listed) => {
@@ -816,7 +820,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             let report = run_doctor(&workbench, &config_path);
             let rendered = serde_json::to_string_pretty(&report)
                 .context("failed to serialize doctor report JSON")?;
-            println!("{rendered}");
+            println!("{}", crate::redact::redact_text(&rendered));
             Ok(if report.healthy { EXIT_OK } else { EXIT_FAIL })
         }
         Command::Synthesize {
@@ -901,7 +905,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 let plan = crate::explore::plan_explore(&workbench, opts)?;
                 let rendered = serde_json::to_string_pretty(&plan)
                     .context("failed to serialize explore plan JSON")?;
-                println!("{rendered}");
+                println!("{}", crate::redact::redact_text(&rendered));
                 return Ok(EXIT_OK);
             }
             let report = crate::explore::run_explore(&workbench, opts)?;
@@ -1160,7 +1164,7 @@ impl PlannedRequest {
             service: r.service.clone(),
             provider: r.provider.clone(),
             method: r.method,
-            path: crate::redact::request_path(&r.path),
+            path: crate::redact::text(&r.path, &[]),
         }
     }
 }

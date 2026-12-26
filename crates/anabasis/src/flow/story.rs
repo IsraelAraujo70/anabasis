@@ -403,7 +403,7 @@ impl FlowFile {
                 flow: flow.label.clone(),
                 row,
                 line: place.line,
-                text: place.text.to_string(),
+                text: place.text,
                 changes,
             });
         }

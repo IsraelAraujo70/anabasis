@@ -221,9 +221,10 @@ impl RunResult {
     fn finalize_redacted(mut self, secrets: &[String]) -> Self {
         self.summary = redact::text(&self.summary, secrets);
         self.warning = self.warning.map(|w| redact::text(&w, secrets));
-        for detail in self.proofs.values_mut() {
-            *detail = redact::text(detail, secrets);
-        }
+        let proofs = std::mem::take(&mut self.proofs).into_iter();
+        self.proofs = proofs
+            .map(|(name, detail)| (redact::text(&name, secrets), redact::text(&detail, secrets)))
+            .collect();
         if let Some(interleave) = &mut self.interleave {
             interleave.redact(secrets);
         }

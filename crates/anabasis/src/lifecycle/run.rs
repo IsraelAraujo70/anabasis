@@ -15,7 +15,7 @@ use crate::containers::RunningContainers;
 use crate::env_guard::{self, EnvOrigin};
 use crate::interleave::{self, PgProxy};
 use crate::provider::{self, RunningProviders};
-use crate::redact;
+use crate::redact::{self, RawLog};
 use crate::runner::{self, Outcome, ResolvedService, RunResult, RunTarget};
 use crate::spec::{ReproductionSpec, Step};
 
@@ -1298,6 +1298,7 @@ impl Workbench {
         // Created empty, then reopened in append mode so the service keeps writing at the end
         // of the file even after a later spec's `truncate_service_logs` empties it.
         File::create(&log_file)?;
+        let own_log = svc.log_file.is_none().then(|| RawLog(log_file.clone()));
         let log_out = std::fs::OpenOptions::new().append(true).open(&log_file)?;
         let log_err = log_out.try_clone()?;
 
@@ -1361,6 +1362,7 @@ impl Workbench {
             stop_cmd,
             cwd,
             pid_file,
+            _log: own_log,
         })
     }
 }

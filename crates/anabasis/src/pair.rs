@@ -250,7 +250,7 @@ pub fn run_pair(
     let card_path = evidence_dir.join("card.md");
     let output = PairOutput {
         spec_id: spec.id.clone(),
-        title: spec.title.clone(),
+        title: redact::text(&spec.title, &[]),
         source: redact::text(&effective_source, &[]),
         before_sha,
         after_sha,
