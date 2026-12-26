@@ -19,6 +19,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 **Changed**
 
+- **The generated model of a flow file names a wait by its order in the flow, and not by its line.** `Book_bank_22_paid` is now `Book_bank_3_paid`, in `anabasis/.dist` and in the `trace` of `check.json`. A line that moves is no longer another model. The `story` of a counterexample and the comments of the model still have the lines of the file. No verdict changes.
 - **A service that comes up is found sooner.** While nobody answers its `healthcheck`, anabasis looks every 50 ms instead of every `interval_ms` (500 by default). From the first answer on it is `interval_ms`, so a service that says it is not ready is not asked more often. Section 3.2.
 
 **Fixed**
