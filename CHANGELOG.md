@@ -6,6 +6,12 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Fixed**
+
+- **On Linux, what a provider started ends with it.** Of a provider that a shell or `npm run` starts, only that first process was ended, so the server stayed and kept the port, also after a run that failed. The next run said that the port was in use.
+
 ## 5.0.0 - 2026-12-26
 
 The database of a service can now be **MySQL**, 5.7 or 8.0, with a clean copy for each run, fixtures,
