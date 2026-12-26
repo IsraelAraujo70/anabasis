@@ -31,6 +31,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **On Linux, what the `start` of a service started ends with it too.** With `start: npm run api`, only `npm` was ended, and the server stayed and kept the port, so the next run said that the port was in use. `down` does the same with the process of a `pid_file`, and leaves alone one that has anabasis under it. When a process does not end, as one of another user, `down` says so and keeps the `pid_file`; before, it said that the service had stopped. The same two kinds stay as for a provider. A service that `lifecycle.reuse_environment` keeps ends when its environment does, as before. If you counted on something that `start` left behind for the next run, start it in `reset` or outside of anabasis.
 - **What a run that was cut short left behind is found after the clock changed.** The number of a provider is kept with the time when it started, so a machine that slept does not leave it with the port.
 
+**Changed**
+
+- **`check` spawns parallel worker threads only when a search grows large or long enough to use them.** Before, every check with `--workers` above `1` spawned all worker threads before `Init`, and each one parsed and compiled the model, even for small mutants and scenarios that finished in a few dozen states without a single parallel level. On 8 workers, small checks in public flow examples and synthetic 30-check flows drop 2.0x–3.4x (and roughly in half across eight real-world flows, from 26.5 s to 13.9 s), with identical verdicts, state counts, depths and counterexamples across 1, 2, 4 and 8 workers and no slowdown on large 1M–2M state designs.
+
 ## 5.0.0 - 2026-12-26
 
 The database of a service can now be **MySQL**, 5.7 or 8.0, with a clean copy for each run, fixtures,

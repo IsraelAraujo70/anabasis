@@ -776,16 +776,29 @@ fn worker_main(me: usize, factory: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Sen
     set_stack_limit(STACK - (64 << 20));
     set_worker(true);
     prefer_fast_cores();
-    let model = match factory(stop) {
+    // anabasis: bail out before loading/compiling if the run was already cancelled
+    if stop.load(Ordering::Relaxed) {
+        let _ = tx.send(FromWorker::Ready(Err(crate::host::CANCELLED.into())));
+        return;
+    }
+    let model = match factory(stop.clone()) {
         Ok(m) => m,
         Err(_) => {
             let _ = tx.send(FromWorker::Ready(Err("a worker could not load the specification".into())));
             return;
         }
     };
+    if stop.load(Ordering::Relaxed) {
+        let _ = tx.send(FromWorker::Ready(Err(crate::host::CANCELLED.into())));
+        return;
+    }
     let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: flags.continuation, watch: flags.watch.clone() });
     let mut scratch = Scratch::default();
     if flags.bits {
+        if stop.load(Ordering::Relaxed) {
+            let _ = tx.send(FromWorker::Ready(Err(crate::host::CANCELLED.into())));
+            return;
+        }
         // this thread's copy of what the main thread has (`liveness::model_check`): the same
         // formulas, normalised in the same way
         scratch.live = crate::liveness::PreparedLiveness::new(&model, &ck).ok().flatten().and_then(|p| p.plan(&model, &ck));
@@ -1772,8 +1785,15 @@ impl Engine {
         for _ in 0..self.txs.len() {
             match self.recv() {
                 FromWorker::Ready(Ok(())) => {}
-                FromWorker::Ready(Err(why)) => failure = Some(why),
-                _ => failure = Some("a worker thread stopped unexpectedly".to_string()),
+                FromWorker::Ready(Err(why)) => {
+                    // anabasis: tell sibling workers still loading/compiling to bail out too; keep the first reason
+                    self.stop.store(true, Ordering::Relaxed);
+                    failure.get_or_insert(why);
+                }
+                _ => {
+                    self.stop.store(true, Ordering::Relaxed);
+                    failure.get_or_insert_with(|| "a worker thread stopped unexpectedly".to_string());
+                }
             }
         }
         match failure {
@@ -1997,8 +2017,6 @@ fn merge_chunk_seq(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize
 pub struct Par {
     cfg: ParConfig,
     engine: Option<Engine>,
-    /// workers started at the beginning of the search, not yet known to be ready
-    starting: Option<Engine>,
     /// the states found by parallel levels, by ascending first id
     store: Vec<Arc<Batch>>,
     /// the states the last parallel level found: the next level, already serialized
@@ -2085,10 +2103,10 @@ pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
         if cfg.workers > 1 {
             let t0 = ck.t_start;
-            // (the workers load the specification while the first levels are searched sequentially)
+            // anabasis: workers are spawned lazily in `Par::ready` only when a level reaches the
+            // parallel threshold, avoiding W redundant model builds and thread joins on small checks.
             let busy: Vec<Arc<Busy>> = (0..cfg.workers).map(|_| Arc::default()).collect();
-            let starting = Engine::spawn(&cfg, flags_of(ck), &busy).ok();
-            ck.par = Some(Box::new(Par { cfg, engine: None, starting, store: vec![], next: None, paused: None, de: RefCell::new(De::default()), rows: RowMemo::default(), dict: Arc::new(Dict::new()), t0, off: false, timed: false, timed_off: false, strikes: [0, 0], stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
+            ck.par = Some(Box::new(Par { cfg, engine: None, store: vec![], next: None, paused: None, de: RefCell::new(De::default()), rows: RowMemo::default(), dict: Arc::new(Dict::new()), t0, off: false, timed: false, timed_off: false, strikes: [0, 0], stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
             ck.level_end = ck.head;
         }
     }
@@ -2166,7 +2184,6 @@ pub fn finish(ck: &mut Checker, cancelled: bool) {
             }
         }
         par.engine = None;
-        par.starting = None;
         if !cancelled && ck.opts.record_graph && ck.bits.is_none() {
             par.hand_over(ck);
         }
@@ -2305,7 +2322,6 @@ impl Par {
     fn give_up(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
         self.off = true;
         self.engine = None;
-        self.starting = None;
         self.next = None;
         self.hand_over(ck);
         self.stats.2 = Some(why.to_string());
@@ -2323,7 +2339,6 @@ impl Par {
         self.timed_off = true;
         self.stats.2 = Some(format!("{} (said at a level of {} states or more, if one comes)", why, BIG_LEVEL));
         self.engine = None;
-        self.starting = None;
         self.next = None;
         self.hand_over(ck);
     }
@@ -2349,6 +2364,10 @@ impl Par {
     /// takes a few milliseconds; a level of `BIG_LEVEL` states takes longer than that on one thread.)
     /// A smaller level goes to them once the search has run for 50 ms (`timed`).
     fn ready(&mut self, ck: &mut Checker, events: &mut dyn Events, n: usize) -> bool {
+        // anabasis: do not start workers or hand them another level once cancelled.
+        if ck.ev.host.borrow().cancelled() {
+            return false;
+        }
         if !self.off && crate::intern::workers() < 2 {
             self.give_up(ck, events, "the specification reads TLCGet(\"config\")");
         }
@@ -2363,13 +2382,14 @@ impl Par {
         }
         if self.engine.is_none() {
             let ts = ck.ev.host.borrow().now_ms();
-            let started = match self.starting.take() {
-                Some(e) => Ok(e),
-                None => Engine::spawn(&self.cfg, flags_of(ck), &self.busy),
-            }
-            .and_then(Engine::wait_ready);
+            let started = Engine::spawn(&self.cfg, flags_of(ck), &self.busy).and_then(Engine::wait_ready);
             if std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some() {
                 eprintln!("par: workers started in {:.1} ms, {:.1} ms after the search began", ck.ev.host.borrow().now_ms() - ts, ts - self.t0);
+            }
+            // anabasis: if a time/memory/state limit tripped while workers were starting, drop them
+            // cleanly without logging a fallback note or calling `hand_over`.
+            if ck.ev.host.borrow().cancelled() {
+                return false;
             }
             match started {
                 Ok(e) => self.engine = Some(e),
@@ -2423,7 +2443,7 @@ impl Par {
         // (unless the workers start at once, the enumeration comes to them because it took 50 ms: as a
         // level that is not large)
         if !self.ready(ck, events, if self.cfg.eager { usize::MAX } else { self.cfg.min_frontier }) {
-            return false;
+            return ck.ev.host.borrow().cancelled();
         }
         let t1 = ck.ev.host.borrow().now_ms();
         if self.stats.0 == 0 && self.times.0 == 0.0 {
@@ -2654,7 +2674,9 @@ impl Par {
         let nvars = ck.model.vars.len();
         if !self.ready(ck, events, n) {
             self.next = None;
-            self.hand_over(ck);
+            if !ck.ev.host.borrow().cancelled() {
+                self.hand_over(ck);
+            }
             return None;
         }
         let frontier = match self.next.take() {
@@ -2836,5 +2858,377 @@ impl Par {
         }
         events.progress(ck.depth, ck.generated, ck.states.len() as u64, (ck.states.len() - ck.head) as u64);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checker::{CheckOptions, LnCheck};
+    use crate::host::HostRef;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct NoteEvents {
+        notes: Vec<String>,
+    }
+    impl Events for NoteEvents {
+        fn note(&mut self, text: &str) {
+            self.notes.push(text.to_string());
+        }
+    }
+
+    struct CancelHost {
+        cancelled: Arc<AtomicBool>,
+        t0: Instant,
+    }
+    impl Host for CancelHost {
+        fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+            Err(path.to_string())
+        }
+        fn write_file(&self, path: &str, _: &[u8]) -> Result<(), String> {
+            Err(path.to_string())
+        }
+        fn append_file(&self, path: &str, _: &[u8]) -> Result<(), String> {
+            Err(path.to_string())
+        }
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+        fn env(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        fn exec(&self, _: &[String], _: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+            Err("not available".into())
+        }
+        fn print(&self, _: &str) {}
+        fn now_ms(&self) -> f64 {
+            self.t0.elapsed().as_secs_f64() * 1000.0
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::Relaxed)
+        }
+        fn has_cancel(&self) -> bool {
+            true
+        }
+    }
+
+    struct RunOut {
+        status: &'static str,
+        distinct: u64,
+        generated: u64,
+        depth: u32,
+        notes: Vec<String>,
+        trace: Vec<Vec<String>>,
+    }
+
+    fn run_spec(
+        spec: &str,
+        cfg_text: &str,
+        workers: usize,
+        make_host: impl FnOnce() -> HostRef + Send + 'static,
+        factory: Option<Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync>>,
+    ) -> RunOut {
+        // Run inside `arena::run` on its own thread (required by `arena::run`).
+        let spec = spec.to_string();
+        let cfg_text = cfg_text.to_string();
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                crate::arena::run(|| {
+                    crate::intern::set_workers(workers);
+                    let host = make_host();
+                    let cfg = crate::cfg::parse_config(&cfg_text).expect("parse cfg");
+                    let spec_clone = spec.clone();
+                    let resolve: crate::modules::SourceResolver =
+                        Box::new(move |name: &str| (name == "Test").then(|| spec_clone.clone()));
+                    let model = build_model("Test", resolve, &cfg, host).expect("build model");
+                    let par = (workers > 1).then(|| ParConfig {
+                        workers,
+                        factory: factory.unwrap_or_else(|| {
+                            model_factory("Test".into(), cfg_text.clone(), vec![("Test".into(), spec.clone())])
+                        }),
+                        min_frontier: 64,
+                        eager: false,
+                        chunk: 0,
+                    });
+                    let mut events = NoteEvents::default();
+                    let (res, _ck) = crate::liveness::model_check(
+                        &model,
+                        CheckOptions {
+                            check_deadlock: false,
+                            record_graph: false,
+                            lncheck: LnCheck::Final,
+                            par,
+                            store: None,
+                            coverage: false,
+                            continuation: false,
+                            watch: None,
+                        },
+                        &mut events,
+                    );
+                    let trace = res
+                        .trace
+                        .as_ref()
+                        .map(|steps| {
+                            steps
+                                .iter()
+                                .map(|st| st.state.with(|vals| vals.iter().map(crate::pprint::pfmt).collect::<Vec<_>>()))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    RunOut {
+                        status: res.status,
+                        distinct: res.distinct,
+                        generated: res.generated,
+                        depth: res.depth,
+                        notes: events.notes,
+                        trace,
+                    }
+                })
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread")
+    }
+
+    const SMALL_SPEC: &str = "\
+---- MODULE Test ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 30 /\\ x' = x + 1
+Inv == x <= 30
+====
+";
+    const SMALL_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    // Level 1: 1 state (x=0,y=0,z=0)
+    // Level 2: 32 states (x=1, y \\in 0..31, z=0) — stays below BIG_LEVEL (512)
+    // Level 3: 1024 states (x=2, y \\in 0..31, z \\in 0..31) — crosses BIG_LEVEL mid-search
+    // Level 4: 1024 states (x=3, y \\in 0..31, z \\in 0..31) — expanded by workers
+    const CROSSING_SPEC: &str = "\
+---- MODULE Test ----
+EXTENDS Naturals
+VARIABLES x, y, z
+Init == x = 0 /\\ y = 0 /\\ z = 0
+Next ==
+    \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..31 /\\ z' = 0)
+    \\/ (x = 1 /\\ x' = 2 /\\ y' = y /\\ z' \\in 0..31)
+    \\/ (x = 2 /\\ x' = 3 /\\ y' = y /\\ z' = z)
+Ok == x <= 3
+Bad == ~(x = 3 /\\ y = 17 /\\ z = 23)
+====
+";
+
+    fn null_host() -> HostRef {
+        Rc::new(crate::host::NullHost)
+    }
+
+    #[test]
+    fn lazy_workers_skip_spawn_on_small_search() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let base = model_factory("Test".into(), SMALL_CFG.into(), vec![("Test".into(), SMALL_SPEC.into())]);
+        let calls_f = calls.clone();
+        let counted: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> = Arc::new(move |stop| {
+            calls_f.fetch_add(1, Ordering::SeqCst);
+            base(stop)
+        });
+
+        let r1 = run_spec(SMALL_SPEC, SMALL_CFG, 1, null_host, None);
+        let r4 = run_spec(SMALL_SPEC, SMALL_CFG, 4, null_host, Some(counted));
+
+        assert_eq!(r1.status, "ok");
+        assert_eq!(r4.status, r1.status);
+        assert_eq!(r4.distinct, r1.distinct);
+        assert_eq!(r4.generated, r1.generated);
+        assert_eq!(r4.depth, r1.depth);
+        assert!(r4.notes.is_empty(), "unexpected fallback notes: {:?}", r4.notes);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "small search below BIG_LEVEL must not spawn worker threads"
+        );
+    }
+
+    #[test]
+    fn lazy_workers_spawn_mid_search_and_match_single_worker() {
+        let ok_cfg = "INIT Init\nNEXT Next\nINVARIANT Ok\n";
+        let ok1 = run_spec(CROSSING_SPEC, ok_cfg, 1, null_host, None);
+        assert_eq!(ok1.status, "ok");
+        assert_eq!(ok1.distinct, 1 + 32 + 1024 + 1024);
+
+        for workers in [2, 4, 8] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let base = model_factory("Test".into(), ok_cfg.into(), vec![("Test".into(), CROSSING_SPEC.into())]);
+            let calls_f = calls.clone();
+            let counted: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> = Arc::new(move |stop| {
+                calls_f.fetch_add(1, Ordering::SeqCst);
+                base(stop)
+            });
+            let rw = run_spec(CROSSING_SPEC, ok_cfg, workers, null_host, Some(counted));
+            assert_eq!(rw.status, ok1.status);
+            assert_eq!(rw.distinct, ok1.distinct);
+            assert_eq!(rw.generated, ok1.generated);
+            assert_eq!(rw.depth, ok1.depth);
+            assert!(rw.notes.is_empty(), "unexpected notes for {}w: {:?}", workers, rw.notes);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                workers,
+                "workers must spawn once a level crosses BIG_LEVEL"
+            );
+        }
+
+        // Also check invariant violation after crossing BIG_LEVEL: status, counts, depth and trace must match.
+        let bad_cfg = "INIT Init\nNEXT Next\nINVARIANT Bad\n";
+        let bad1 = run_spec(CROSSING_SPEC, bad_cfg, 1, null_host, None);
+        assert_eq!(bad1.status, "invariant");
+        assert_eq!(bad1.trace.len(), 4);
+        for workers in [2, 4, 8] {
+            let badw = run_spec(CROSSING_SPEC, bad_cfg, workers, null_host, None);
+            assert_eq!(badw.status, bad1.status);
+            assert_eq!(badw.distinct, bad1.distinct);
+            assert_eq!(badw.generated, bad1.generated);
+            assert_eq!(badw.depth, bad1.depth);
+            assert_eq!(badw.trace, bad1.trace, "counterexample trace mismatch for {} workers", workers);
+            assert!(badw.notes.is_empty(), "unexpected notes for {}w violation: {:?}", workers, badw.notes);
+        }
+    }
+
+    #[test]
+    fn lazy_workers_cancel_during_startup_returns_cancelled_without_note() {
+        let ok_cfg = "INIT Init\nNEXT Next\nINVARIANT Ok\n";
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let saw_stop = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+
+        let cancelled_f = cancelled.clone();
+        let saw_stop_f = saw_stop.clone();
+        let entered_f = entered.clone();
+        let stalling_factory: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> = Arc::new(move |stop| {
+            entered_f.fetch_add(1, Ordering::SeqCst);
+            // Trip the host's cancellation flag while workers are starting up.
+            cancelled_f.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if stop.load(Ordering::Relaxed) {
+                saw_stop_f.store(true, Ordering::SeqCst);
+            }
+            err("cancelled", crate::host::CANCELLED.into())
+        });
+
+        let cancelled_h = cancelled.clone();
+        let res = run_spec(
+            CROSSING_SPEC,
+            ok_cfg,
+            4,
+            move || Rc::new(CancelHost { cancelled: cancelled_h, t0: Instant::now() }),
+            Some(stalling_factory),
+        );
+
+        assert_eq!(res.status, "cancelled", "cancel during worker startup must end cancelled");
+        assert!(entered.load(Ordering::SeqCst) >= 1, "at least one worker must have entered startup");
+        assert!(saw_stop.load(Ordering::SeqCst), "Engine::recv must propagate cancellation to worker stop flag");
+        assert!(
+            res.notes.is_empty(),
+            "cancel during worker startup must not emit a 1-worker fallback note: {:?}",
+            res.notes
+        );
+
+        // Also when cancellation flips right as a worker finishes `factory` (returning `Ok(model)`).
+        let cancelled2 = Arc::new(AtomicBool::new(false));
+        let cancelled2_f = cancelled2.clone();
+        let base = model_factory("Test".into(), ok_cfg.into(), vec![("Test".into(), CROSSING_SPEC.into())]);
+        let ok_then_cancel: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> = Arc::new(move |stop| {
+            let m = base(stop)?;
+            cancelled2_f.store(true, Ordering::SeqCst);
+            Ok(m)
+        });
+        let cancelled2_h = cancelled2.clone();
+        let res2 = run_spec(
+            CROSSING_SPEC,
+            ok_cfg,
+            4,
+            move || Rc::new(CancelHost { cancelled: cancelled2_h, t0: Instant::now() }),
+            Some(ok_then_cancel),
+        );
+        assert_eq!(res2.status, "cancelled", "cancel right as workers finish startup must end cancelled");
+        assert!(res2.notes.is_empty(), "unexpected fallback notes on late startup cancel: {:?}", res2.notes);
+    }
+
+    #[test]
+    fn lazy_workers_factory_error_mid_search_falls_back_cleanly() {
+        let ok_cfg = "INIT Init\nNEXT Next\nINVARIANT Ok\n";
+        let ok1 = run_spec(CROSSING_SPEC, ok_cfg, 1, null_host, None);
+
+        let failing_factory: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> =
+            Arc::new(|_stop| err("error", "simulated worker load error".into()));
+        let res = run_spec(CROSSING_SPEC, ok_cfg, 4, null_host, Some(failing_factory));
+
+        assert_eq!(res.status, ok1.status);
+        assert_eq!(res.distinct, ok1.distinct);
+        assert_eq!(res.generated, ok1.generated);
+        assert_eq!(res.depth, ok1.depth);
+        assert!(
+            res.notes.iter().any(|n| n.contains("The search continues with 1 worker instead of 4: a worker could not load the specification.")),
+            "expected 1-worker fallback note with original load error, got: {:?}",
+            res.notes
+        );
+    }
+
+    #[test]
+    fn lazy_workers_liveness_crossing_big_level_matches_single_worker() {
+        const LIVE_SPEC: &str = "\
+---- MODULE Test ----
+EXTENDS Naturals
+VARIABLES x, y, z
+Init == x = 0 /\\ y = 0 /\\ z = 0
+Next ==
+    \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..31 /\\ z' = 0)
+    \\/ (x = 1 /\\ x' = 2 /\\ y' = y /\\ z' \\in 0..31)
+    \\/ (x = 2 /\\ x' = 3 /\\ y' = y /\\ z' = z)
+    \\/ (x = 3 /\\ x' = 3 /\\ y' = y /\\ z' = z)
+Spec == Init /\\ [][Next]_<<x, y, z>> /\\ WF_<<x, y, z>>(Next)
+ReachesThree == <>(x = 3)
+ReachesFour == <>(x = 4)
+====
+";
+        let ok_cfg = "SPECIFICATION Spec\nPROPERTY ReachesThree\n";
+        let ok1 = run_spec(LIVE_SPEC, ok_cfg, 1, null_host, None);
+        assert_eq!(ok1.status, "ok");
+        assert_eq!(ok1.distinct, 1 + 32 + 1024 + 1024);
+
+        for workers in [2, 4] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let base = model_factory("Test".into(), ok_cfg.into(), vec![("Test".into(), LIVE_SPEC.into())]);
+            let calls_f = calls.clone();
+            let counted: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Send + Sync> = Arc::new(move |stop| {
+                calls_f.fetch_add(1, Ordering::SeqCst);
+                base(stop)
+            });
+            let rw = run_spec(LIVE_SPEC, ok_cfg, workers, null_host, Some(counted));
+            assert_eq!(rw.status, ok1.status);
+            assert_eq!(rw.distinct, ok1.distinct);
+            assert_eq!(rw.generated, ok1.generated);
+            assert_eq!(rw.depth, ok1.depth);
+            assert!(rw.notes.is_empty(), "unexpected notes for {}w liveness ok: {:?}", workers, rw.notes);
+            assert_eq!(calls.load(Ordering::SeqCst), workers, "liveness crossing BIG_LEVEL must spawn workers");
+        }
+
+        let bad_cfg = "SPECIFICATION Spec\nPROPERTY ReachesFour\n";
+        let bad1 = run_spec(LIVE_SPEC, bad_cfg, 1, null_host, None);
+        assert_eq!(bad1.status, "liveness");
+        assert!(!bad1.trace.is_empty());
+        for workers in [2, 4] {
+            let badw = run_spec(LIVE_SPEC, bad_cfg, workers, null_host, None);
+            assert_eq!(badw.status, bad1.status);
+            assert_eq!(badw.distinct, bad1.distinct);
+            assert_eq!(badw.generated, bad1.generated);
+            assert_eq!(badw.depth, bad1.depth);
+            assert_eq!(badw.trace, bad1.trace, "liveness counterexample trace mismatch for {} workers", workers);
+            assert!(badw.notes.is_empty(), "unexpected notes for {}w liveness bad: {:?}", workers, badw.notes);
+        }
     }
 }
