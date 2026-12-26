@@ -202,6 +202,9 @@ pub struct SuiteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
     pub total: usize,
+    /// How many tests the file has, when some were left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of: Option<usize>,
     pub passed: usize,
     pub failed: usize,
     pub flaky: usize,
@@ -298,6 +301,9 @@ pub struct MutantSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MutantSuiteSummary {
     pub spec_id: String,
+    /// Tests of the file that `--name` left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_left_out: Option<usize>,
     pub title: String,
     pub sha: String,
     pub has_formal: bool,

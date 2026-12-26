@@ -107,8 +107,14 @@ pub fn is_flow(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "ts")
 }
 
-/// Refuses a flow file where only a spec will do.
+/// Refuses a flow file, or one of tests, where only a spec will do.
 pub(crate) fn not_here(path: &Path) -> Result<()> {
+    if api_test::is_api_test(path) {
+        bail!(
+            "'{}' is a file of tests, and only `run`, `check`, `validate`, `pair` and `mutant` take one",
+            path.display()
+        );
+    }
     if is_flow(path) {
         bail!(
             "'{}' is a flow file, and only `check` and `run` take one. To see a scenario fail with a \

@@ -76,6 +76,7 @@ pub(super) fn summarize_suite(suite: &SuiteOutput) -> SuiteSummary {
         status,
         sha: suite.sha.as_deref().map(|s| redact::text(s, &[])),
         total,
+        out_of: suite.out_of,
         passed: suite.passed,
         failed,
         flaky,

@@ -100,14 +100,14 @@ pub enum Command {
     /// A flow file (.ts, experimental) makes each of its `scenario` and `regression` against the
     /// service, and writes flow-run.json.
     Run {
-        /// A reproduction *.yaml, a folder of them, or a flow file (*.ts).
+        /// A reproduction *.yaml, a file of tests (*.ts), a folder of them, or a flow file (*.ts).
         #[arg(value_name = "SPEC|DIR|FLOW")]
         target: PathBuf,
         /// Git commit/ref to test (Level 2).
         #[arg(long)]
         sha: Option<String>,
-        /// Flow file only: run the scenarios with this name; `*` matches any run of characters
-        /// (repeatable).
+        /// Flow file or file of tests only: run the scenarios or tests with this name, as the report
+        /// has it; `*` matches any run of characters (repeatable).
         #[arg(long = "name")]
         names: Vec<String>,
         /// Flow file only: how many clean runs to give a scenario with a `together`. With a database
@@ -124,24 +124,28 @@ pub enum Command {
         /// Skip formal TLA+ conformance checking even if a spec declares `formal:`.
         #[arg(long)]
         no_formal: bool,
-        /// Folder only: specs to run at the same time (1..=slots) [default: 1].
+        /// Folder or file of tests only: specs to run at the same time (1..=slots) [default: 1].
         #[arg(long)]
         parallel: Option<u8>,
-        /// Folder only: time budget in minutes; no new spec starts after it.
+        /// Folder or file of tests only: time budget in minutes; no new spec starts after it.
         #[arg(long)]
         budget_min: Option<u64>,
-        /// Folder only: run the specs with any of these tags (repeatable).
+        /// Folder or file of tests only: run the specs with any of these tags (repeatable).
         #[arg(long = "tag")]
         tags: Vec<String>,
-        /// Folder only: list the specs (ID, title, tags) without running them.
+        /// Folder or file of tests only: list the specs (ID, title, tags) without running them.
         #[arg(long)]
         list: bool,
     },
 
     /// Show that a spec fails on the commit with the bug and passes on the fix (2x each).
     Pair {
-        /// Path to the reproduction YAML file.
+        /// A reproduction *.yaml, or a file of tests (*.ts).
         spec: PathBuf,
+        /// File of tests only: the one test to use, by its id; `*` matches any run of characters.
+        /// Not needed when the file has one test.
+        #[arg(long)]
+        name: Option<String>,
         /// Commit containing the bug.
         #[arg(long)]
         before: String,
@@ -156,11 +160,16 @@ pub enum Command {
     /// Show that a spec, or a folder of them, notices a planted bug: one patch or a folder of them.
     ///
     /// One spec and one patch give a verdict (mutant.json). A folder on either side gives the
-    /// mutation scores (mutant_suite.json). Both exit 1 when a mutant survives.
+    /// mutation scores (mutant_suite.json), and so does a file of tests. Both exit 1 when a mutant
+    /// survives.
     Mutant {
-        /// A reproduction *.yaml, or a folder of them.
+        /// A reproduction *.yaml, a file of tests (*.ts), or a folder of them.
         #[arg(value_name = "SPEC|DIR")]
         spec: PathBuf,
+        /// File of tests only: use the tests with this id; `*` matches any run of characters
+        /// (repeatable).
+        #[arg(long = "name")]
+        names: Vec<String>,
         /// A git patch that breaks the behavior, or a folder of *.diff (not recursive).
         #[arg(long, value_name = "PATCH|DIR")]
         mutant: PathBuf,
@@ -170,13 +179,13 @@ pub enum Command {
         /// Output directory for the report and the evidence of each run.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Folder only: minimum formal (TLA+) mutation score, in percent (0.0..=100.0).
+        /// Folder or file of tests only: minimum formal (TLA+) mutation score, in percent (0.0..=100.0).
         #[arg(long, allow_hyphen_values = true)]
         min_formal_score: Option<f64>,
-        /// Folder only: minimum combined mutation score, in percent (0.0..=100.0).
+        /// Folder or file of tests only: minimum combined mutation score, in percent (0.0..=100.0).
         #[arg(long, allow_hyphen_values = true)]
         min_score: Option<f64>,
-        /// Folder only: time budget in minutes; no new mutant starts after it.
+        /// Folder or file of tests only: time budget in minutes; no new mutant starts after it.
         #[arg(long)]
         budget_min: Option<u64>,
     },
@@ -520,17 +529,23 @@ pub(crate) enum RunReport {
 
 /// Runs a spec file once, or every spec of a folder.
 pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<RunReport> {
-    let is_tests = req.target.is_file() && crate::flow::api_test::is_api_test(req.target);
+    let is_tests = crate::suite::is_file_of_tests(req.target);
     let is_flow = !is_tests && req.target.is_file() && crate::flow::is_flow(req.target);
-    if !is_flow && (!req.names.is_empty() || req.tries.is_some() || req.until_s.is_some()) {
+    if !is_flow && (req.tries.is_some() || req.until_s.is_some()) {
         bail!(
-            "'name', 'tries' and 'until-s' need a flow file (.ts), and '{}' is not one",
+            "'tries' and 'until-s' need a flow file (.ts), and '{}' is not one",
+            req.target.display()
+        );
+    }
+    if !is_flow && !is_tests && !req.names.is_empty() {
+        bail!(
+            "'name' needs a flow file or a file of tests (.ts), and '{}' is not one",
             req.target.display()
         );
     }
     if req.target.is_dir() || is_tests {
         if req.list {
-            return crate::suite::list_suite_specs(workbench, req.target, req.tags)
+            return crate::suite::list_suite_specs(workbench, req.target, req.tags, req.names)
                 .map(RunReport::List);
         }
         let output = crate::suite::run_suite(
@@ -544,6 +559,7 @@ pub(crate) fn run_target(workbench: &Workbench, req: &RunRequest<'_>) -> Result<
                 out_dir: req.out,
                 skip_formal: req.no_formal,
                 tags: req.tags,
+                names: req.names,
             },
         )?;
         return Ok(RunReport::Folder(Box::new(output)));
@@ -691,6 +707,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         }
         Command::Pair {
             spec: spec_path,
+            name,
             before,
             after,
             source,
@@ -700,7 +717,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 bail!("'anabasis pair' requires Level 2 configuration with 'repo' (or --repo)");
             }
 
-            let spec = ReproductionSpec::load_for(&spec_path, &workbench.config)?;
+            let spec = crate::suite::load_one(&spec_path, &workbench.config, name.as_deref())?;
             let spec_dir = spec_parent_dir(&spec_path);
 
             let output = crate::pair::run_pair(
@@ -720,6 +737,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         }
         Command::Mutant {
             spec: spec_path,
+            names,
             mutant: mutant_path,
             sha,
             out,
@@ -728,7 +746,14 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             budget_min,
         } => {
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
-            if spec_path.is_dir() || mutant_path.is_dir() {
+            let is_tests = crate::suite::is_file_of_tests(&spec_path);
+            if !is_tests && !names.is_empty() {
+                bail!(
+                    "'name' needs a file of tests (.ts), and '{}' is not one",
+                    spec_path.display()
+                );
+            }
+            if spec_path.is_dir() || mutant_path.is_dir() || is_tests {
                 let output = crate::mutant_suite::run_mutant_suite(
                     &workbench,
                     &spec_path,
@@ -740,6 +765,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                         min_formal_score,
                         budget_min,
                         budget_override: None,
+                        names: &names,
                     },
                 )?;
                 eprint!("{}", output.render_markdown());

@@ -1830,12 +1830,14 @@ anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
 anabasis run <DIR> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--no-formal] [--tag <TAG>]... [--list]
-anabasis run <TESTS.ts> [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--tag <TAG>]... [--list]
+anabasis run <TESTS.ts> [--name <NAME|PATTERN>]... [--sha <REF>] [--parallel <N>] [--budget-min <M>] [--out <DIR>] [--tag <TAG>]... [--list]
 anabasis run <FLOW.ts> [--sha <REF>] [--out <DIR>] [--name <NAME|PATTERN>]... [--tries <N>] [--until-s <S>]
 anabasis compare <RUN_A> <RUN_B> [--ignore <FIELD>]... [--out <DIR>]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
+anabasis pair <TESTS.ts> [--name <NAME|PATTERN>] --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>] [--out <DIR>]
 anabasis mutant <SPEC|DIR> --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
+anabasis mutant <TESTS.ts> [--name <NAME|PATTERN>]... --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-score <PCT>] [--budget-min <M>]
 anabasis validate [SPEC|DIR] [--no-formal] [--requests]
 anabasis replay <EVIDENCE_DIR>
 anabasis init [--dir <PATH>] [--agents <auto|agents|claude|both|none>] [--mcp] [--level <1|2>] [--force]
@@ -2506,8 +2508,16 @@ test('ana does not change an order of bob', async () => {
 ```
 
 - `run <FILE.ts>` runs its tests, `check <FILE.ts>` (with no option) and `validate <FILE.ts>` read them and start nothing, and a
-  folder may have files of tests next to its YAML. `pair`, `mutant <FILE.ts>`, `explore` and `replay` do not take
-  one. The id is the name of the file, and with several tests `<file>.<name of the test>`.
+  folder may have files of tests next to its YAML. `explore` and `replay` do not take one. The id is the name of
+  the file, and with several tests `<file>.<name of the test>`.
+- **Some tests of a file.** `--name <ID>`, with `*` for any text, chooses them in `run`, `pair` and `mutant`. A name
+  that finds none, also because of a `--tag`, is exit `3`, with the ids next to the names of the tests. When some were left out, `suite.json`
+  and `mutant_suite.json` have `out_of`, how many the file has, and the reports say it in words.
+- **`pair <FILE.ts>`** takes one test: the only one of the file, or the one that `--name` finds. **`mutant <FILE.ts>`**
+  takes them all, or those of `--name`, and always gives the scores (`mutant_suite.json`), as a folder does. The file and
+  its `setup('x.yaml')` are read once, from where you are, as a YAML is: a commit without them is no problem, and
+  a patch does not change them. What a request sends with `file('x')` comes from the commit that runs, also as in a
+  YAML: a commit without it is `Inconclusive`.
 - **What proves and what prepares.** `expect` proves: when it is not so, the run is `Fail`. Anything else
   prepares: when it is not so, the run is `Inconclusive`. `given(...)` says how the preparation has to be, and a
   call alone has to answer 2xx. One answer has `given` or `expect`, not both. A test without `expect` is refused.
