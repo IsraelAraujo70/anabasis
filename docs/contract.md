@@ -1021,7 +1021,7 @@ answers were all as expected is `Inconclusive` (exit `2`), never `Pass`:
   inside the process or in Redis), or no two requests were there together;
 - the `order` asks for a request that is not at the database, not waiting for a
   lock and not answered;
-- the service asks for TLS: the proxy has none, use `sslmode=disable`;
+- the service asks for TLS: the proxy has none, so turn it off for this database (`sslmode=disable` in Postgres);
 - the hold may have changed an answer (`disturbed: true`): a request was held for
   1.5 s, also one that was already answered, the database ended a command or a
   connection by a timeout, the service cancelled a command, or a connection

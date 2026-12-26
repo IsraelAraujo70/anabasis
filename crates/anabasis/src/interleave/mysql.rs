@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ::mysql::prelude::Queryable;
 use ::mysql::{Conn, Row};
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use regex::Regex;
 
 use crate::cause::Cause;
@@ -75,6 +75,11 @@ impl Packet {
     /// Whether it goes on past what `body` gives.
     fn is_long(&self) -> bool {
         self.0.len() > 4 + LONGEST_PACKET
+    }
+
+    /// Its last piece has nothing, which is how a file ends.
+    fn ends_empty(&self) -> bool {
+        self.0.len() % (4 + LONGEST_PACKET) == 4
     }
 
     /// Its start, when it is a long one.
@@ -216,7 +221,7 @@ fn forward_commands(
         let sends_file = {
             let mut talk = lock(talk);
             let sends = talk.sends_file;
-            talk.sends_file &= !packet.body().is_empty();
+            talk.sends_file &= !packet.ends_empty();
             sends
         };
         let code = packet.body().first().copied();
@@ -237,12 +242,17 @@ fn forward_commands(
             continue;
         }
         let in_transaction = shared.wait_ready(id);
-        let (mut command, expected) = {
+        let (mut command, mut expected) = {
             let talk = lock(talk);
             command_of(code, rest, &talk.statements, in_transaction)
         };
-        // What comes after the start was not looked at.
-        command.neutral &= !packet.is_long();
+        if packet.is_long() {
+            // What comes after the start was not looked at.
+            command.neutral = false;
+            if let Expected::Prepared(sql) = &mut expected {
+                *sql = "a statement too long to look at".to_string();
+            }
+        }
         if first_words(&command.sql).starts_with("KILL") {
             shared.disturb("the service cancelled a command");
         }
@@ -563,7 +573,7 @@ struct OldServer {
     /// Who waited for whom, and what the counters said then.
     known: Option<([u64; 2], Waits)>,
     read_at: Option<Instant>,
-    /// Since when the tables say nothing new, although somebody waits.
+    /// Since when the tables do not say who, although somebody waits.
     old_since: Option<Instant>,
     readings: u64,
 }
@@ -580,6 +590,11 @@ impl Locks {
             conn.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
             conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
         } else {
+            let watches: Option<bool> = conn.query_first("SELECT @@performance_schema")?;
+            ensure!(
+                watches == Some(true),
+                "MySQL runs with performance_schema off, and nothing else says who waits for a lock"
+            );
             waits_now(&mut conn).context(
                 "the user of database.admin_url needs SELECT on performance_schema (data_lock_waits, data_locks, threads)",
             )?;
@@ -661,46 +676,47 @@ impl OldServer {
             self.old_since = None;
             return Ok(Some(Waits::new()));
         }
-        // The same ones wait. Who keeps them waiting may be fewer by now, so it is asked again.
+        // While the same ones wait, those that keep them waiting may be fewer, so it is asked again.
         let same = [waiting, begun];
-        if let Some(waits) = self.read_tables(conn)? {
-            self.known = Some((same, waits));
+        if self.read_at.is_none_or(|at| at.elapsed() >= OLD_ANSWER) {
+            match self.read_tables(conn)? {
+                Some(waits) if !waits.is_empty() => {
+                    self.known = Some((same, waits));
+                    self.old_since = None;
+                }
+                _ => {
+                    self.old_since.get_or_insert_with(Instant::now);
+                }
+            }
         }
-        let known = self.known.as_ref().filter(|(then, _)| *then == same);
-        if known.is_none() && self.old_since.get_or_insert_with(Instant::now).elapsed() >= NEVER_NEW
-        {
-            let why = "MySQL 5.7 does not say who has a lock now, because another program reads INNODB_TRX all the time";
+        if self.old_since.is_some_and(|at| at.elapsed() >= NEVER_NEW) {
+            let why = "MySQL 5.7 says that somebody waits for a lock, and not who has it, as when another program reads INNODB_TRX all the time";
             return Err((Cause::Environment, why.to_string()));
         }
+        let known = self.known.as_ref().filter(|(then, _)| *then == same);
         Ok(known.map(|(_, waits)| waits.clone()))
     }
 
     /// Who waits for whom. `None` when it may be an answer from before.
     fn read_tables(&mut self, conn: &mut Conn) -> Result<Option<Waits>, Stop> {
-        if self.read_at.is_some_and(|at| at.elapsed() < OLD_ANSWER) {
-            return Ok(None);
-        }
         self.readings += 1;
         let mark = format!("reading-{}-", self.readings);
-        // The mark comes first, because the server only keeps the start of a long statement.
+        // The mark is looked for first. When it is there the server has just read everything again,
+        // and what follows is of the same moment.
         let sql = format!(
-            "SELECT /* {mark} */ r.trx_mysql_thread_id, b.trx_mysql_thread_id \
+            "SELECT /* {mark} */ 0, 0 FROM information_schema.INNODB_TRX \
+             WHERE trx_mysql_thread_id = CONNECTION_ID() AND trx_query LIKE '%{mark}%' \
+             UNION ALL SELECT r.trx_mysql_thread_id, b.trx_mysql_thread_id \
              FROM information_schema.INNODB_LOCK_WAITS w \
              JOIN information_schema.INNODB_TRX r ON r.trx_id = w.requesting_trx_id \
-             JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id \
-             UNION ALL SELECT 0, 0 FROM information_schema.INNODB_TRX \
-             WHERE trx_mysql_thread_id = CONNECTION_ID() AND trx_query LIKE '%{mark}%'"
+             JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id"
         );
         let answered = conn.query(sql);
         self.read_at = Some(Instant::now());
         let mut rows: Vec<(u64, u64)> = answered.map_err(|e| no_locks(&e))?;
         let with_mark = rows.len();
         rows.retain(|row| *row != (0, 0));
-        if rows.len() == with_mark {
-            return Ok(None);
-        }
-        self.old_since = None;
-        Ok(Some(by_waiting(rows)))
+        Ok((rows.len() < with_mark).then(|| by_waiting(rows)))
     }
 }
 
@@ -903,8 +919,21 @@ mod tests {
         let len = raw.len();
         raw.extend_from_slice(&[1, 0, 0, 0, b'c']);
         let mut from = raw.as_slice();
-        assert_eq!(Packet::read(&mut from).unwrap().0.len(), len);
+        let long = Packet::read(&mut from).unwrap();
+        assert_eq!(
+            (long.0.len(), long.is_long(), long.ends_empty()),
+            (len, true, false)
+        );
         assert_eq!(Packet::read(&mut from).unwrap().body(), b"c");
+        // The end of a file, by itself and right after a piece that is full.
+        raw.truncate(4 + LONGEST_PACKET);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(Packet::read(&mut raw.as_slice()).unwrap().ends_empty());
+        assert!(
+            Packet::read(&mut [0, 0, 0, 5].as_slice())
+                .unwrap()
+                .ends_empty()
+        );
     }
 
     #[test]
