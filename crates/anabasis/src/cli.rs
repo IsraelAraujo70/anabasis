@@ -24,7 +24,7 @@ use crate::lifecycle::{
 use crate::provider;
 use crate::removed;
 use crate::runner::RunResult;
-use crate::spec::ReproductionSpec;
+use crate::spec::{HttpMethod, HttpRequest, ReproductionSpec, Step};
 use crate::suite::{SuiteListOutput, SuiteOutput};
 
 pub const EXIT_OK: u8 = 0;
@@ -87,6 +87,9 @@ pub enum Command {
         /// Skip compiling/validating referenced TLA+ models (.tla/.cfg).
         #[arg(long)]
         no_formal: bool,
+        /// Add the requests of each spec, with service, method and path, in the order of its steps.
+        #[arg(long, requires = "target")]
+        requests: bool,
     },
 
     /// Run a reproduction spec, or every spec in a folder, from a clean state.
@@ -603,13 +606,18 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             println!("{rendered}");
             Ok(EXIT_OK)
         }
-        Command::Validate { target, no_formal } => {
+        Command::Validate {
+            target,
+            no_formal,
+            requests,
+        } => {
             let config_path = cli
                 .config
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
             let workbench = load_workbench(cli.config, cli.workdir, cli.repo, cli.slots)?;
-            let summary = validate_target(&workbench, &config_path, target.as_deref(), no_formal)?;
+            let target = target.as_deref();
+            let summary = validate_with(&workbench, &config_path, target, no_formal, requests)?;
             let rendered = serde_json::to_string_pretty(&summary)
                 .context("failed to serialize validate summary JSON")?;
             println!("{rendered}");
@@ -1129,6 +1137,57 @@ pub struct ValidatedSpecSummary {
     pub file: PathBuf,
     pub steps: usize,
     pub has_formal: bool,
+    /// What its steps ask, with `validate --requests`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests: Option<Vec<PlannedRequest>>,
+}
+
+/// One request of a spec, to a service or to a provider.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PlannedRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub method: HttpMethod,
+    /// As the spec has it, with `{{name}}` for what is only known when it runs.
+    pub path: String,
+}
+
+impl PlannedRequest {
+    fn of(r: &HttpRequest) -> Self {
+        PlannedRequest {
+            service: r.service.clone(),
+            provider: r.provider.clone(),
+            method: r.method,
+            path: crate::redact::request_path(&r.path),
+        }
+    }
+}
+
+/// The requests of a step, in the order that it has them.
+fn requests_of(step: &Step) -> Vec<PlannedRequest> {
+    match step {
+        Step::Http(s) => vec![PlannedRequest::of(&s.as_request())],
+        Step::HttpConcurrent(s) => s.requests.iter().map(PlannedRequest::of).collect(),
+        Step::WaitUntil(w) => requests_of(&w.step),
+        Step::Send(s) => s.requests().map(PlannedRequest::of).collect(),
+        // Without a `_`, so that a new type of step has to say what it asks.
+        Step::Sql(_)
+        | Step::SqlWrite(_)
+        | Step::Redis(_)
+        | Step::RedisWrite(_)
+        | Step::Compute(_)
+        | Step::Log(_)
+        | Step::Sleep(_)
+        | Step::Exec(_)
+        | Step::Dynamodb(_)
+        | Step::Sqs(_)
+        | Step::Chaos(_)
+        | Step::Clock(_)
+        | Step::Look(_)
+        | Step::Provider(_) => Vec::new(),
+    }
 }
 
 /// One diagnostic check emitted by `anabasis doctor`.
@@ -1180,6 +1239,17 @@ pub fn validate_target(
     target: Option<&Path>,
     no_formal: bool,
 ) -> Result<ValidateSummary> {
+    validate_with(workbench, config_path, target, no_formal, false)
+}
+
+/// [`validate_target`], and with `requests` also what each spec asks.
+fn validate_with(
+    workbench: &Workbench,
+    config_path: &Path,
+    target: Option<&Path>,
+    no_formal: bool,
+    requests: bool,
+) -> Result<ValidateSummary> {
     let (loaded_specs, skipped_subdirs) = match target.map(|t| load_validate_target(workbench, t)) {
         None => (Vec::new(), Vec::new()),
         Some(Ok(loaded)) => loaded,
@@ -1225,6 +1295,7 @@ pub fn validate_target(
     let specs = loaded_specs
         .into_iter()
         .map(|(file, spec)| ValidatedSpecSummary {
+            requests: requests.then(|| spec.steps.iter().flat_map(requests_of).collect()),
             id: spec.id,
             tags: spec.tags,
             file,
@@ -1684,6 +1755,7 @@ mod tests {
             Command::Validate {
                 target: Some(_),
                 no_formal: true,
+                requests: false,
             }
         ));
 
@@ -1693,6 +1765,7 @@ mod tests {
             Command::Validate {
                 target: None,
                 no_formal: false,
+                requests: false,
             }
         ));
 

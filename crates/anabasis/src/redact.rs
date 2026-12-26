@@ -156,6 +156,26 @@ pub fn redact_text(input: &str) -> String {
     JWT_RE.replace_all(input, REDACTED_JWT).into_owned()
 }
 
+/// The path of a request as a spec has it, to be shown: what a secret-named parameter of its query
+/// has is not. A `{{name}}` is no secret, and stays.
+pub(crate) fn request_path(path: &str) -> String {
+    let Some((path, query)) = path.split_once('?') else {
+        return text(path, &[]);
+    };
+    let shown = query.split('&').map(|part| match part.split_once('=') {
+        Some((name, value))
+            if is_secret_field(name)
+                && !value.is_empty()
+                && !crate::env_guard::is_single_var(value) =>
+        {
+            format!("{name}={REDACTED}")
+        }
+        _ => part.to_string(),
+    });
+    let query = shown.collect::<Vec<_>>().join("&");
+    text(&format!("{path}?{query}"), &[])
+}
+
 /// Returns a copy of `value` with secret-named keys replaced by `<redacted>`
 /// (preserving `null`) and JWT-shaped strings scrubbed.
 pub fn redact_value(value: &Value) -> Value {

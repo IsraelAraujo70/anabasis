@@ -1824,7 +1824,7 @@ anabasis compare <RUN_A> <RUN_B> [--ignore <FIELD>]... [--out <DIR>]
 anabasis pair <SPEC> --before <REF> --after <REF> [--source <TEXT>]
 anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>] [--out <DIR>]
 anabasis mutant <SPEC|DIR> --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
-anabasis validate [SPEC|DIR] [--no-formal]
+anabasis validate [SPEC|DIR] [--no-formal] [--requests]
 anabasis replay <EVIDENCE_DIR>
 anabasis init [--dir <PATH>] [--agents <auto|agents|claude|both|none>] [--mcp] [--level <1|2>] [--force]
 anabasis doctor
@@ -1849,7 +1849,18 @@ the command to run instead, with the arguments they were given.
   `*.yaml` spec file, or a directory validated with the full rules of
   `run <DIR>`), and (unless `--no-formal` is set) compiles/validates every referenced
   `.tla`/`.cfg` model via `everystate` without starting any service. Prints a
-  JSON summary to stdout; exits `0` when valid or `3` when invalid.
+  JSON summary to stdout; exits `0` when valid or `3` when invalid. With
+  `--requests` each entry of `specs` also has `requests`: what the steps ask, in
+  their order and with what repeats, as `{ service, method, path }`, or `provider`
+  in the place of `service`. It has the requests of `http`, `http_concurrent` and
+  what `wait_until` wraps, also in a file of tests, and is `[]` for a spec without
+  any. `path` is as the spec has it, with `{{name}}` for what is only known when it
+  runs. The name in the braces is not stable, least of all in a `.ts`. In a query,
+  the value of a secret-named parameter is `<redacted>`. This is the plan, and does
+  not prove that a request was made, nor that anything looked at its answer. The
+  login of a persona, the probes of `observe`, `exec` commands, `chaos` callbacks
+  and what the service calls by itself are not in it. Only the CLI has it, and not
+  the tool of the MCP server.
 - `run <SPEC>`: Executes one clean run of a spec file. Prints JSON result (including
   `replay` path and `formal` summary) to stdout. `--parallel`, `--budget-min`,
   `--tag` and `--list` need a folder and are refused (exit `3`).

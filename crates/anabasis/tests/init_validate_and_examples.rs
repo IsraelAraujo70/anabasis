@@ -460,3 +460,139 @@ fn cli_validate_refuses_hidden_steps_without_their_actions_exit_3() {
         assert!(stderr.contains("hidden_actions"), "{stderr}");
     }
 }
+
+const SHOP: &str = r#"
+version: 2
+services:
+  shop: { start: "true", port: 18300, healthcheck: { path: /health } }
+personas:
+  ana: { service: shop, auth: { type: http_login, path: /login, token_path: token } }
+"#;
+
+const ASKS: &str = r#"
+id: asks
+title: asks
+source: here
+requires: { providers: [{ name: bank, script: bank.mjs }] }
+steps:
+  - { type: http, name: one, service: shop, persona: ana, method: POST, path: /orders, body: { password: verify-x },
+      headers: { x-a: verify-h }, expect: { status: 201 }, save: { id: id } }
+  - { type: sql, name: rows, query: SELECT 1, expect: [{ path: "", length: 1 }] }
+  - type: http_concurrent
+    name: both
+    requests:
+      - { service: shop, method: PUT, path: "/orders/{{id}}" }
+      - { service: shop, method: PUT, path: "/orders/{{id}}" }
+    expect: { status: 200 }
+  - type: wait_until
+    name: waits
+    timeout_s: 5
+    interval_s: 1
+    step: { type: http, name: inside, provider: bank, method: GET, path: /__calls, expect: { status: 200 } }
+  - { type: http, name: secret, service: shop, method: GET,
+      path: "/reset?a=1&token=verify-abc&access_token={{id}}&b=2", expect: { status: 200 } }
+"#;
+
+/// `validate` in a folder with these files, and what it says.
+fn validated(files: &[(&str, &str)], args: &[&str]) -> (i32, String, serde_json::Value, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("anabasis.yaml"), SHOP).unwrap();
+    std::fs::create_dir(dir.path().join("specs")).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.path().join("specs").join(name), text).unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .arg("validate")
+        .args(args)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let json = serde_json::from_str(&text).unwrap_or_default();
+    let says = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code().unwrap(), text, json, says)
+}
+
+#[test]
+fn validate_says_the_requests_of_each_spec() {
+    let quiet = "id: quiet\ntitle: quiet\nsource: here\nsteps:\n  - { type: sql, name: a, query: SELECT 1, expect: [{ path: '', length: 1 }] }\n";
+    let files = [("asks.yaml", ASKS), ("quiet.yaml", quiet)];
+    let (code, text, json, says) = validated(&files, &["specs", "--requests"]);
+    assert_eq!(code, 0, "{says}");
+    let put = serde_json::json!({ "service": "shop", "method": "PUT", "path": "/orders/{{id}}" });
+    assert_eq!(
+        json["specs"][0]["requests"],
+        serde_json::json!([
+            { "service": "shop", "method": "POST", "path": "/orders" },
+            put,
+            put,
+            { "provider": "bank", "method": "GET", "path": "/__calls" },
+            { "service": "shop", "method": "GET", "path": "/reset?a=1&token=<redacted>&access_token={{id}}&b=2" },
+        ])
+    );
+    assert_eq!(json["specs"][1]["requests"], serde_json::json!([]));
+    assert!(
+        !text.contains("verify-") && !text.contains("login"),
+        "{text}"
+    );
+
+    let (code, _, _, says) = validated(&files, &["--requests"]);
+    assert_eq!(code, 3, "{says}");
+}
+
+/// Whoever reads the output of today reads the same one.
+#[test]
+fn validate_without_requests_says_what_it_said() {
+    let (code, text, _, says) = validated(&[("asks.yaml", ASKS)], &["specs/asks.yaml"]);
+    assert_eq!(code, 0, "{says}");
+    let before = r#"{
+  "valid": true,
+  "config": "anabasis.yaml",
+  "level": 1,
+  "services": [
+    "shop"
+  ],
+  "target": "specs/asks.yaml",
+  "specs": [
+    {
+      "id": "asks",
+      "file": "specs/asks.yaml",
+      "steps": 5,
+      "has_formal": false
+    }
+  ],
+  "formal_checked": true,
+  "formal_models": []
+}
+"#;
+    assert_eq!(text, before);
+}
+
+#[test]
+fn validate_says_the_requests_of_a_file_of_tests() {
+    let example = repo_root().join("examples/python-wallet");
+    let (code, _, json, says) = run_bin(&[
+        "--config",
+        example.join("anabasis.yaml").to_str().unwrap(),
+        "validate",
+        example.join("anabasis/tests/open.ts").to_str().unwrap(),
+        "--requests",
+    ]);
+    assert_eq!(code, 0, "{says}");
+    let asked = |i: usize| -> Vec<String> {
+        let all = json["specs"][i]["requests"].as_array().unwrap().iter();
+        let text = |r: &serde_json::Value| {
+            assert_eq!(r["service"], "wallet");
+            format!(
+                "{} {}",
+                r["method"].as_str().unwrap(),
+                r["path"].as_str().unwrap()
+            )
+        };
+        all.map(text).collect()
+    };
+    let (open, approve, state) = ("POST /tx/open", "POST /tx/approve", "GET /state");
+    assert_eq!(asked(0), [open, open, state]);
+    assert_eq!(asked(1), [open, open]);
+    assert_eq!(asked(2), [state, approve, approve]);
+}
