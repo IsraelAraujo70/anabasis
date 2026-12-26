@@ -469,6 +469,11 @@ impl FlowFile {
         self.model.checks[check].control.as_deref()
     }
 
+    /// Which mutant check `check` belongs to, if any.
+    pub fn mutant_of(&self, check: usize) -> Option<usize> {
+        self.model.checks[check].mutant.map(|(m, _)| m)
+    }
+
     /// The `return refused()`s of the flows: the rule that says that each one
     /// never happens, or `None` when no path leads to it.
     pub fn guards(&self) -> Vec<Option<&str>> {
@@ -478,9 +483,17 @@ impl FlowFile {
 
     /// The design with these rules instead of its own.
     pub fn design_with(&self, rules: &[&str]) -> String {
-        let cfg = self.cfg(0);
-        let end = cfg.find("\nINVARIANTS\n").map_or(cfg.len(), |i| i + 1);
-        format!("{}INVARIANTS\n  {}\n", &cfg[..end], rules.join("\n  "))
+        cfg_with_rules(self.cfg(0), rules)
+    }
+
+    /// Configuration for `check` with its `INVARIANTS` replaced by `rules`.
+    pub fn cfg_with_rules(&self, check: usize, rules: &[&str]) -> String {
+        cfg_with_rules(self.cfg(check), rules)
+    }
+
+    /// Control configuration for `check` with its `INVARIANTS` replaced by `rules`.
+    pub fn control_with_rules(&self, check: usize, rules: &[&str]) -> Option<String> {
+        self.control(check).map(|cfg| cfg_with_rules(cfg, rules))
     }
 
     /// What is probably a mistake: what nothing uses, and the guards in `idle`.
@@ -593,6 +606,11 @@ pub struct About {
     pub mutant: Option<(String, usize)>,
     /// The sentence that the mutant must break.
     pub breaks: Option<String>,
+}
+
+fn cfg_with_rules(cfg: &str, rules: &[&str]) -> String {
+    let end = cfg.find("\nINVARIANTS\n").map_or(cfg.len(), |i| i + 1);
+    format!("{}INVARIANTS\n  {}\n", &cfg[..end], rules.join("\n  "))
 }
 
 /// `anabasis` for `anabasis/flows/pay.ts`, and its own folder for any other file.

@@ -107,6 +107,86 @@ impl Default for LnCheck {
     }
 }
 
+/// anabasis: what was recorded when a watched invariant first evaluated to false.
+#[derive(Debug, Clone, Copy)]
+pub struct WatchHit {
+    pub depth: u64,
+    pub distinct: u64,
+    pub generated: u64,
+}
+
+/// anabasis: non-stopping latched observers for named target invariants of a multi-rule mutant.
+///
+/// Watched invariants are matched by name after `build_model` (so dropped constant `TRUE`
+/// invariants never shift indices): once a watched invariant evaluates to `false` on any
+/// reachable state, its slot latches to `true` and it is never evaluated again. The search stops
+/// as soon as every watched invariant has been seen `false`.
+///
+/// Soundness with `StepMemo::known_after`: because `seen` is strictly monotonic (`false -> true`)
+/// and every state of level `L` is checked before level `L + 1` begins, any still-unlatched
+/// watched invariant held on the parent state `cur` of any transition `cur -> row`.
+pub struct Watch {
+    /// Names of watched invariants, in slot order (`0..names.len()`).
+    names: Vec<String>,
+    seen: Vec<std::sync::atomic::AtomicBool>,
+    any_seen: std::sync::atomic::AtomicBool,
+    remaining: std::sync::atomic::AtomicUsize,
+    hits: Vec<std::sync::Mutex<Option<WatchHit>>>,
+}
+
+impl Watch {
+    /// Watches named target invariants of a multi-rule mutant, stopping once all have violated.
+    pub fn multi_rule(names: Vec<String>) -> Watch {
+        let count = names.len();
+        Watch {
+            names,
+            seen: (0..count).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            any_seen: std::sync::atomic::AtomicBool::new(false),
+            remaining: std::sync::atomic::AtomicUsize::new(count),
+            hits: (0..count).map(|_| std::sync::Mutex::new(None)).collect(),
+        }
+    }
+
+    pub fn slot_of_name(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name)
+    }
+
+    #[inline]
+    pub fn is_slot_skipped(&self, slot: usize) -> bool {
+        self.seen[slot].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn any_seen(&self) -> bool {
+        self.any_seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn hit(&self, slot: usize) -> Option<WatchHit> {
+        *self.hits[slot].lock().expect("watch hit lock")
+    }
+
+    #[inline]
+    pub fn should_stop(&self) -> bool {
+        self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    pub fn note_false(&self, slot: usize, depth: u64, distinct: u64, generated: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        // Publish `any_seen` and the hit BEFORE flipping `seen[slot]` so no thread can skip `slot`
+        // while still believing `any_seen` is false, and any reader after `should_stop()` sees the hit.
+        self.any_seen.store(true, Release);
+        {
+            let mut h = self.hits[slot].lock().expect("watch hit lock");
+            if h.is_none() {
+                *h = Some(WatchHit { depth, distinct, generated });
+            }
+        }
+        if !self.seen[slot].swap(true, AcqRel) {
+            self.remaining.fetch_sub(1, AcqRel);
+        }
+    }
+}
+
 pub struct CheckOptions {
     pub check_deadlock: bool,
     pub record_graph: bool,
@@ -120,6 +200,8 @@ pub struct CheckOptions {
     pub coverage: bool,
     /// go on after a violation of an invariant or an action property (`-continue`; continuation.rs)
     pub continuation: bool,
+    /// anabasis: non-stopping latched invariant observers (`Watch`).
+    pub watch: Option<std::sync::Arc<Watch>>,
 }
 
 /// What `-coverage` counts during a search (`Checker::cover`). The states an action found are not
@@ -1034,6 +1116,8 @@ pub struct Checker<'a> {
     /// one worker, on values: `Trace` may be asked for in any state, and its value is the order of
     /// the search.
     tlog: Option<Rc<TraceLog>>,
+    /// anabasis: maps `Model::invariants[i]` by name to its slot in `opts.watch`, if watched.
+    watch_slots: Vec<Option<usize>>,
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
@@ -1093,6 +1177,10 @@ impl<'a> Checker<'a> {
             }));
         }
         let empty = StateData::blank(0);
+        let watch_slots = match &opts.watch {
+            Some(w) => model.invariants.iter().map(|p| w.slot_of_name(&p.name)).collect(),
+            None => Vec::new(),
+        };
         Checker {
             model,
             ev,
@@ -1149,7 +1237,26 @@ impl<'a> Checker<'a> {
             live_ended: None,
             #[cfg(not(target_arch = "wasm32"))]
             par: None,
+            watch_slots,
         }
+    }
+
+    #[inline]
+    fn watch_slot(&self, i: usize) -> Option<usize> {
+        self.watch_slots.get(i).copied().flatten()
+    }
+
+    #[inline]
+    fn watch_skips(&self, i: usize) -> bool {
+        match (self.opts.watch.as_deref(), self.watch_slot(i)) {
+            (Some(w), Some(slot)) => w.is_slot_skipped(slot),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_watched(&self, i: usize) -> bool {
+        self.watch_slot(i).is_some()
     }
 
     /// State `i`. The states found by the parallel search are kept serialized and rebuilt on demand.
@@ -2467,6 +2574,10 @@ impl<'a> Checker<'a> {
                 // counts on the invariants before its own.)
                 broken = (ii + 1..m.invariants.len()).map(|i| (i, self.eval_pred(&m.invariants[i], &s, None))).find(|(_, res)| !matches!(res, Ok(true)));
             }
+            if self.opts.watch.as_ref().is_some_and(|w| w.should_stop()) {
+                self.sync_stats();
+                return Some(self.result("cancelled"));
+            }
             for p in &m.implied_inits {
                 match self.eval_pred(p, &s, None) {
                     Err(e) => return Some(self.init_failed(&e, one(-1))),
@@ -2765,7 +2876,11 @@ impl<'a> Checker<'a> {
             self.known_held(&mut memo, &mut need, cur, row, held);
             return !need.contains(&true);
         }
-        for parts in memo.iter_mut() {
+        for (i, parts) in memo.iter_mut().enumerate() {
+            if self.watch_skips(i) {
+                need.push(false);
+                continue;
+            }
             // (every conjunct is asked, so that each one that is not known can be noted)
             let mut all = true;
             for m in parts.iter_mut() {
@@ -2779,7 +2894,11 @@ impl<'a> Checker<'a> {
     #[inline(never)]
     fn known_held(&self, memo: &mut [Vec<Option<crate::stepmemo::StepMemo>>], need: &mut Vec<bool>, cur: Option<&[crate::hashcons::Id]>, row: &[crate::hashcons::Id], held: &[usize]) {
         let nodes = self.inv_nodes.borrow();
-        for (parts, nodes) in memo.iter_mut().zip(nodes.iter()) {
+        for (i, (parts, nodes)) in memo.iter_mut().zip(nodes.iter()).enumerate() {
+            if self.watch_skips(i) {
+                need.push(false);
+                continue;
+            }
             let mut all = true;
             for (m, &n) in parts.iter_mut().zip(nodes) {
                 all &= m.as_mut().is_some_and(|m| {
@@ -2926,18 +3045,43 @@ impl<'a> Checker<'a> {
     /// was asked about it: an invariant known to hold is not evaluated then, and one found to hold is
     /// noted.
     pub(crate) fn broken_invariant(&self, s: &StateRef, ids: Option<&[crate::hashcons::Id]>) -> Option<(usize, R<bool>)> {
+        let watch = self.opts.watch.as_deref();
         for i in 0..self.model.invariants.len() {
+            let slot = self.watch_slot(i);
+            if let (Some(w), Some(slot)) = (watch, slot) {
+                if w.is_slot_skipped(slot) {
+                    continue;
+                }
+            }
             let known = ids.is_some() && !self.invariant_needed(i);
             // (with debug assertions an invariant known to hold is evaluated all the same)
             if known && !cfg!(debug_assertions) {
                 continue;
             }
-            let res = self.eval_invariant(i, s);
+            // Compiled plans for invariant `i` may assume invariants `0..i` held; once any watched
+            // invariant has been seen false, evaluate later watched invariants via the tree-walker.
+            let res = if slot.is_some() && watch.is_some_and(Watch::any_seen) {
+                self.eval_pred(&self.model.invariants[i], s, None)
+            } else {
+                self.eval_invariant(i, s)
+            };
             // (a run stopped from outside fails to evaluate anything)
             assert!(!known || matches!(res, Ok(true)) || self.ev.host.borrow().cancelled(), "invariant {}: a state known to satisfy it does not", self.model.invariants[i].name);
             match (res, ids) {
                 (Ok(true), Some(row)) if !known => self.invariant_holds(i, row),
                 (Ok(true), _) => {}
+                (Ok(false), _) if slot.is_some() => {
+                    let w = watch.expect("watched");
+                    let slot = slot.expect("watched");
+                    // Workers do not latch hits because they do not know the exact sequential
+                    // distinct/generated counts; hand back to the sequential loop via
+                    // Event::WatchHit so counts and --max-states verdicts are identical for any --workers.
+                    if crate::intern::is_worker() {
+                        return Some((i, Ok(false)));
+                    }
+                    let depth = self.ev.stats.level.get().max(1) as u64;
+                    w.note_false(slot, depth, self.states.len() as u64, self.generated);
+                }
                 (res, _) => return Some((i, res)),
             }
         }
@@ -3691,6 +3835,10 @@ impl<'a> Checker<'a> {
                                 }
                             }
                         }
+                    }
+                    if self.opts.watch.as_ref().is_some_and(|w| w.should_stop()) {
+                        self.sync_stats();
+                        return self.result("cancelled");
                     }
                 }
                 self.set_level(lvl);

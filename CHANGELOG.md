@@ -39,6 +39,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 **Changed**
 
 - **`check` is faster on models with more than 32 variables** (#333). `UNCHANGED` lists above 32 variables (or variable indices above 63) no longer fall back to the interpreter, constant boolean branches are folded, and integer order guards (`<`, `<=`, `>`, `>=`) run in the fast path. On synthetic 40- and 70-variable models (`--workers 4`), CPU time dropped 3.8x (8.3 s to 2.2 s) and 4.6x (6.7 s to 1.5 s) with the same explored states; small models under 32 variables do not change.
+- **Multi-rule mutants in a flow file share one search** (#324). A `mutant` that targets several `never` rules now checks all of them in a single breadth-first search (and their `swap` control data in one pass too), stopping as soon as every rule has been broken, with the same verdicts and counts as checking each rule on its own. On synthetic 4-rule mutants (`--workers 4`), wall time dropped 3.8x–3.9x (63.3 s to 16.1 s at 15.6M states; 24.4 s to 5.6 s at 5.55M states) with lower peak RAM.
 - **`replay.*` and `formal.json` are not written over a symbolic link.** The other reports already refused it. Before, the link was replaced by the file. If a command says so, delete the link.
 - Library: new module `compare`, `DatabaseKind::Mysql` and `ExploreReport.warnings`.
 

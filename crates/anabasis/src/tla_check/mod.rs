@@ -39,6 +39,7 @@ pub(crate) use self::report::write_atomic;
 pub use self::report::{
     ActualView, CheckItem, CheckOutput, ItemStatus, serialize_redacted_json, write_outputs,
 };
+use self::runner::run_text_watched;
 pub use self::runner::{Actual, BudgetKind, Limits, RunResult, TraceStep, run_model, run_text};
 
 /// Where the model of a check comes from.
@@ -193,28 +194,57 @@ fn execute(
             .map(|m| Duration::from_secs(m.saturating_mul(60))))
         .and_then(|d| started.checked_add(d));
     let full_trace = mode == "single" && checks.iter().all(|c| matches!(c.model, Model::Files));
+    let tasks = batch_tasks(&checks);
     let slots: Vec<Mutex<Option<CheckItem>>> = checks.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
-    let jobs = options.jobs.min(checks.len()).max(1);
+    let jobs = options.jobs.min(tasks.len()).max(1);
     let total = options.workers.unwrap_or_else(workers::cores);
-    let pool = workers::Pool::new(total, jobs, checks.len());
+    let pool = workers::Pool::new(total, jobs, tasks.len());
 
     std::thread::scope(|scope| {
         for _ in 0..jobs {
             scope.spawn(|| {
                 loop {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(check) = checks.get(i) else { break };
-                    let item = if deadline.is_some_and(|d| Instant::now() >= d) {
-                        report::not_run(check)
-                    } else {
-                        let mine = pool.take(check.workers);
-                        run_check(check, options, mine.count(), full_trace)
-                    };
-                    if options.progress {
-                        eprintln!("{}", report::progress_line(&item));
+                    let t = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(task) = tasks.get(t) else { break };
+                    match task {
+                        Task::One(i) => {
+                            let check = &checks[*i];
+                            let item = if deadline.is_some_and(|d| Instant::now() >= d) {
+                                report::not_run(check)
+                            } else {
+                                let mine = pool.take(check.workers);
+                                run_check(check, options, mine.count(), full_trace)
+                            };
+                            if options.progress {
+                                eprintln!("{}", report::progress_line(&item));
+                            }
+                            *slots[*i].lock().expect("slot lock") = Some(item);
+                        }
+                        Task::MultiMutant(indices) => {
+                            let items = if deadline.is_some_and(|d| Instant::now() >= d) {
+                                indices
+                                    .iter()
+                                    .map(|i| report::not_run(&checks[*i]))
+                                    .collect()
+                            } else {
+                                let mine = pool.take(checks[indices[0]].workers);
+                                run_multi_mutant(
+                                    &checks,
+                                    indices,
+                                    options,
+                                    mine.count(),
+                                    full_trace,
+                                )
+                            };
+                            for (&i, item) in indices.iter().zip(items) {
+                                if options.progress {
+                                    eprintln!("{}", report::progress_line(&item));
+                                }
+                                *slots[i].lock().expect("slot lock") = Some(item);
+                            }
+                        }
                     }
-                    *slots[i].lock().expect("slot lock") = Some(item);
                 }
             });
         }
@@ -234,6 +264,222 @@ fn execute(
     ))
 }
 
+enum Task {
+    One(usize),
+    /// Two or more selected checks of the same flow file & mutant differing only in target rule.
+    MultiMutant(Vec<usize>),
+}
+
+fn batch_tasks(checks: &[Check]) -> Vec<Task> {
+    let mut assigned = vec![false; checks.len()];
+    let mut tasks = Vec::new();
+    for i in 0..checks.len() {
+        if assigned[i] {
+            continue;
+        }
+        let Model::Flow(ref file, c) = checks[i].model else {
+            assigned[i] = true;
+            tasks.push(Task::One(i));
+            continue;
+        };
+        let Some(mutant_id) = file.mutant_of(c) else {
+            assigned[i] = true;
+            tasks.push(Task::One(i));
+            continue;
+        };
+        if !matches!(checks[i].expect, Expect::Violates(_)) {
+            assigned[i] = true;
+            tasks.push(Task::One(i));
+            continue;
+        }
+        let mut group = vec![i];
+        assigned[i] = true;
+        for j in (i + 1)..checks.len() {
+            if assigned[j] {
+                continue;
+            }
+            let Model::Flow(ref other, cj) = checks[j].model else {
+                continue;
+            };
+            if Arc::ptr_eq(file, other)
+                && other.mutant_of(cj) == Some(mutant_id)
+                && matches!(checks[j].expect, Expect::Violates(_))
+                && checks[j].timeout == checks[i].timeout
+                && checks[j].max_states == checks[i].max_states
+                && checks[j].workers == checks[i].workers
+            {
+                assigned[j] = true;
+                group.push(j);
+            }
+        }
+        if group.len() >= 2 {
+            tasks.push(Task::MultiMutant(group));
+        } else {
+            tasks.push(Task::One(i));
+        }
+    }
+    tasks
+}
+
+fn flow_limits(
+    check: &Check,
+    file: &flow::FlowFile,
+    options: &CheckOptions,
+    workers: usize,
+) -> Limits {
+    let timeout = tighter(check.timeout.map(|t| t.as_secs()), options.timeout_s)
+        .map(Duration::from_secs)
+        .or(Some(Duration::from_secs(flow::TIMEOUT_S)));
+    let max_states = tighter(check.max_states, options.max_states).or(Some(flow::MAX_STATES));
+    let memory_mb =
+        tighter(file.limits().memory_mb, options.max_memory_mb).unwrap_or(flow::MAX_MEMORY_MB);
+    Limits {
+        timeout,
+        max_states,
+        max_memory: Some(memory_mb.saturating_mul(1 << 20)),
+        // A flow that ends is not a deadlock.
+        check_deadlock: false,
+        workers,
+    }
+}
+
+fn run_multi_mutant(
+    checks: &[Check],
+    indices: &[usize],
+    options: &CheckOptions,
+    workers: usize,
+    full_trace: bool,
+) -> Vec<CheckItem> {
+    let first = &checks[indices[0]];
+    let Model::Flow(ref file, c0) = first.model else {
+        unreachable!("MultiMutant always holds Model::Flow checks");
+    };
+    let limits = flow_limits(first, file, options, workers);
+    let rule_names: Vec<&str> = indices
+        .iter()
+        .map(|&idx| match &checks[idx].expect {
+            Expect::Violates(name) => name.as_str(),
+            Expect::Pass => unreachable!("MultiMutant only batches Expect::Violates"),
+        })
+        .collect();
+    let combined_cfg = file.cfg_with_rules(c0, &rule_names);
+    let watch = Arc::new(everystate::checker::Watch::multi_rule(
+        rule_names.iter().map(|s| (*s).to_string()).collect(),
+    ));
+    let started = Instant::now();
+    let shared = run_text_watched(file.modules(c0), &combined_cfg, limits, Some(watch.clone()));
+    let search_elapsed = started.elapsed();
+    let shared_failed = matches!(shared.actual, Actual::Error(_) | Actual::Invalid(_));
+
+    let mut results: Vec<RunResult> = Vec::with_capacity(indices.len());
+    for (slot, &rule) in rule_names.iter().enumerate() {
+        let hit = watch
+            .hit(slot)
+            .filter(|h| limits.max_states.is_none_or(|max| h.distinct <= max));
+        if let Some(hit) = hit {
+            results.push(RunResult {
+                actual: Actual::Violates {
+                    kind: "invariant".into(),
+                    name: rule.to_string(),
+                },
+                distinct: hit.distinct,
+                generated: hit.generated,
+                depth: hit.depth,
+                trace: Vec::new(),
+                trace_len_override: Some(hit.depth as usize),
+            });
+        } else if shared_failed {
+            // An evaluation error on one rule must never hide another rule's real verdict.
+            let Model::Flow(_, ck) = checks[indices[slot]].model else {
+                unreachable!();
+            };
+            results.push(run_text(file.modules(ck), file.cfg(ck), limits));
+        } else {
+            results.push(shared.clone());
+        }
+    }
+
+    let mut extras: Vec<report::Extra> = (0..indices.len())
+        .map(|_| report::Extra::default())
+        .collect();
+    let run_control = |cfg: &str| {
+        let mut lim = limits;
+        if let Some(all) = lim.timeout {
+            lim.timeout = all.checked_sub(search_elapsed);
+            if lim.timeout.is_none() {
+                return RunResult::of(Actual::Budget(BudgetKind::Timeout));
+            }
+        }
+        run_text(file.modules(c0), cfg, lim)
+    };
+
+    // Control check for mutant data: check all violated rules together in 1 pass; fall back
+    // per-rule (each with its own remaining budget from `search_elapsed`) if any rule fails.
+    let violated: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(k, r)| matches!(r.actual, Actual::Violates { .. }).then_some(k))
+        .collect();
+    if !violated.is_empty() && file.control(c0).is_some() {
+        let violated_rules: Vec<&str> = violated.iter().map(|&k| rule_names[k]).collect();
+        if let Some(combined_control) = file.control_with_rules(c0, &violated_rules) {
+            let ctrl = run_control(&combined_control);
+            if ctrl.actual == Actual::Pass {
+                for &k in &violated {
+                    extras[k].control = Some(ctrl.clone());
+                }
+            } else {
+                for &k in &violated {
+                    let Model::Flow(_, ck) = checks[indices[k]].model else {
+                        unreachable!();
+                    };
+                    let ctrl = file.control(ck).map(run_control);
+                    // When control returns an Error without a trace of its own, `item_of` sets
+                    // `Unexpected` and falls back to the mutant's trace; materialize it for this
+                    // rare case so the user never gets `trace: None` with `trace_len > 0`.
+                    if ctrl
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.actual, Actual::Error(_)) && c.trace.is_empty())
+                        && results[k].trace.is_empty()
+                    {
+                        let single = run_text(file.modules(ck), file.cfg(ck), limits);
+                        if matches!(single.actual, Actual::Violates { .. }) {
+                            results[k] = single;
+                        }
+                    }
+                    extras[k].control = ctrl;
+                }
+            }
+        }
+    }
+
+    let any_budget = results
+        .iter()
+        .any(|r| matches!(r.actual, Actual::Budget(_)));
+    let shared_growth = if any_budget {
+        growth::find(file, c0, workers)
+    } else {
+        None
+    };
+    if shared_growth.is_some() {
+        for (r, extra) in results.iter().zip(&mut extras) {
+            if matches!(r.actual, Actual::Budget(_)) {
+                extra.growth = shared_growth.clone();
+            }
+        }
+    }
+
+    let elapsed = started.elapsed();
+    indices
+        .iter()
+        .zip(results)
+        .zip(extras)
+        .map(|((&idx, result), extra)| {
+            report::item_of(&checks[idx], result, extra, workers, elapsed, full_trace)
+        })
+        .collect()
+}
+
 fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: bool) -> CheckItem {
     let mut limits = Limits {
         timeout: tighter(check.timeout.map(|t| t.as_secs()), options.timeout_s)
@@ -248,15 +494,7 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         Model::Files => run_model(&check.spec, &check.cfg, limits),
         Model::Unreadable(why) => RunResult::of(Actual::Invalid(why.clone())),
         Model::Flow(file, c) => {
-            limits.timeout = limits
-                .timeout
-                .or(Some(Duration::from_secs(flow::TIMEOUT_S)));
-            limits.max_states = limits.max_states.or(Some(flow::MAX_STATES));
-            let memory_mb = tighter(file.limits().memory_mb, options.max_memory_mb);
-            let memory_mb = memory_mb.unwrap_or(flow::MAX_MEMORY_MB);
-            limits.max_memory = Some(memory_mb.saturating_mul(1 << 20));
-            // A flow that ends is not a deadlock.
-            limits.check_deadlock = false;
+            limits = flow_limits(check, file, options, workers);
             run_text(file.modules(*c), file.cfg(*c), limits)
         }
     };
@@ -280,7 +518,10 @@ fn run_check(check: &Check, options: &CheckOptions, workers: usize, full_trace: 
         match &result.actual {
             // What an `expect` finds says more than where the scenario stops.
             _ if matches!(wrong, Some(Actual::Violates { .. })) => {}
-            Actual::Violates { .. } => extra.control = file.control(*c).map(run),
+            Actual::Violates { name, .. } if matches!(&check.expect, Expect::Violates(want) if want == name) =>
+            {
+                extra.control = file.control(*c).map(run);
+            }
             // The scenario does not end: the first step that it never gets past.
             Actual::Pass if check.expect != Expect::Pass => {
                 let stops = file.stops(*c);

@@ -393,6 +393,9 @@ struct Ent {
 enum Event {
     /// a violation, an error or a deadlock: the sequential search reports it
     Check,
+    /// anabasis: a worker met a multi-rule watched invariant violation; hand back to sequential
+    /// search for deterministic distinct/generated counts without turning off workers for later levels.
+    WatchHit,
     /// the state cannot be expanded by a worker; the reason
     Fallback(String),
 }
@@ -669,7 +672,7 @@ enum FromWorker {
     /// anabasis: the worker panicked (upstream's binary ends with the process then)
     Died,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Flags {
     check_deadlock: bool,
     /// the merge needs every edge of the state graph (`-dump`, liveness)
@@ -684,6 +687,8 @@ struct Flags {
     cover: bool,
     /// `-continue`
     continuation: bool,
+    /// anabasis: non-stopping latched invariant observers.
+    watch: Option<Arc<crate::checker::Watch>>,
 }
 
 /// The host of a worker's evaluator: nothing may be read from or written to the outside by a worker.
@@ -778,7 +783,7 @@ fn worker_main(me: usize, factory: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Sen
             return;
         }
     };
-    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: flags.continuation });
+    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: flags.continuation, watch: flags.watch.clone() });
     let mut scratch = Scratch::default();
     if flags.bits {
         // this thread's copy of what the main thread has (`liveness::model_check`): the same
@@ -886,7 +891,7 @@ fn worker_main(me: usize, factory: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Sen
                     let live_mark = (out.live.len(), out.aux.len(), out.slive.len());
                     let firsts = job.firsts.as_ref().map(|f| (f, i as u64));
                     let numbers = job.dict.as_deref().map(|d| (d, if lazy { xs } else { None }));
-                    let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, fps, &mut local, firsts, numbers, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
+                    let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, fps, &mut local, firsts, numbers, &mut out, &mut succs, &mut acts, &flags, &mut scratch) };
                     if let (Some(dict), None) = (&job.dict, &event) {
                         // (candidates found as values: their encodings to numbers)
                         number_encodings(dict, &mut out, mark, nvars);
@@ -943,7 +948,7 @@ fn worker_main(me: usize, factory: Arc<dyn Fn(Arc<AtomicBool>) -> R<Model> + Sen
 /// Expands one state as the sequential loop does (same evaluations in the same order, same TLCGet("level")),
 /// without its bookkeeping. Some(..) when the state has to go to the sequential search instead.
 #[allow(clippy::too_many_arguments)]
-fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, out: &mut ChunkOut, succs: &mut Vec<StateRef>, acts: &mut Vec<u32>, flags: Flags, scratch: &mut Scratch) -> Option<Event> {
+fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, out: &mut ChunkOut, succs: &mut Vec<StateRef>, acts: &mut Vec<u32>, flags: &Flags, scratch: &mut Scratch) -> Option<Event> {
     let m = ck.model;
     let ev = ck.ev;
     let level = &ev.stats.level;
@@ -985,8 +990,10 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 match in_model(ck, &u) {
                     Some(true) => t = Some(u),
                     Some(false) => {
-                        if !m.invariants.is_empty() && state_stops(ck, &u, None) {
-                            return Some(Event::Check);
+                        if !m.invariants.is_empty() {
+                            if let Some(ev) = state_stops(ck, &u, None) {
+                                return Some(ev);
+                            }
                         }
                         candidate = false;
                     }
@@ -1007,8 +1014,8 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 }
                 out.ent.push(Ent { fp, act: acts[i], kind: CAND, len: (out.bytes.len() - mark) as u32 });
                 if let Some(t) = t.as_ref().filter(|_| !m.invariants.is_empty()) {
-                    if state_stops(ck, t, None) {
-                        return Some(Event::Check);
+                    if let Some(ev) = state_stops(ck, t, None) {
+                        return Some(ev);
                     }
                 }
             }
@@ -1097,8 +1104,10 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 }
             }
         }
-        if unseen && state_stops(ck, t, None) {
-            return Some(Event::Check);
+        if unseen {
+            if let Some(ev) = state_stops(ck, t, None) {
+                return Some(ev);
+            }
         }
         level.set(lvl as i64);
         if m.implied_actions.iter().find_map(|p| step_stops(ck, p, s, t)) == Some(true) {
@@ -1125,7 +1134,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
 /// rows of ids, and a candidate is encoded from the parent's encoding and the values of the ids that
 /// differ.
 #[allow(clippy::too_many_arguments)]
-fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, out: &mut ChunkOut, flags: Flags, scratch: &mut Scratch) -> Option<Event> {
+fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &mut FpSet, firsts: Option<(&Firsts, u64)>, numbers: Option<(&Dict, Option<&[u32]>)>, out: &mut ChunkOut, flags: &Flags, scratch: &mut Scratch) -> Option<Event> {
     use crate::hashcons::NOT_INTERNED;
     let m = ck.model;
     let ev = ck.ev;
@@ -1243,8 +1252,8 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
             if !inside {
                 if !m.invariants.is_empty() && (!ck.invariants_known(Some(cur), row, &[]) || cfg!(debug_assertions)) {
                     let t = t.unwrap_or_else(|| StateData::new(row.iter().map(|&x| rows.value(x)).collect()));
-                    if state_stops(ck, &t, Some(row)) {
-                        return Some(Event::Check);
+                    if let Some(ev) = state_stops(ck, &t, Some(row)) {
+                        return Some(ev);
                     }
                 }
                 continue;
@@ -1307,8 +1316,8 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         }
         if !known || cfg!(debug_assertions) && !m.invariants.is_empty() {
             let t = built.unwrap_or_else(|| StateData::new(row.iter().map(|&x| rows.value(x)).collect()));
-            if state_stops(ck, &t, Some(ids)) {
-                return Some(Event::Check);
+            if let Some(ev) = state_stops(ck, &t, Some(ids)) {
+                return Some(ev);
             }
         }
     }
@@ -1338,8 +1347,12 @@ fn stops(ck: &Checker, res: R<bool>) -> bool {
     false
 }
 /// `stops` for the invariants in the successor `t` (`ids`: as for `Checker::broken_invariant`).
-fn state_stops(ck: &Checker, t: &StateRef, ids: Option<&[crate::hashcons::Id]>) -> bool {
-    ck.broken_invariant(t, ids).is_some_and(|(_, res)| stops(ck, res))
+fn state_stops(ck: &Checker, t: &StateRef, ids: Option<&[crate::hashcons::Id]>) -> Option<Event> {
+    let (i, res) = ck.broken_invariant(t, ids)?;
+    if matches!(res, Ok(false)) && ck.is_watched(i) {
+        return Some(Event::WatchHit);
+    }
+    stops(ck, res).then_some(Event::Check)
 }
 /// `stops` for the action property `p` on the step from `s` to `t`; None when it holds.
 fn step_stops(ck: &Checker, p: &Pred, s: &StateRef, t: &StateRef) -> Option<bool> {
@@ -1401,8 +1414,12 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
         }
     }
     if unseen {
-        if ck.broken_invariant(s, None).is_some() {
-            return Some(Event::Check);
+        if let Some((i, res)) = ck.broken_invariant(s, None) {
+            return Some(if matches!(res, Ok(false)) && ck.is_watched(i) {
+                Event::WatchHit
+            } else {
+                Event::Check
+            });
         }
         for p in &m.implied_inits {
             if !matches!(ck.eval_pred(p, s, None), Ok(true)) {
@@ -1705,7 +1722,7 @@ impl Engine {
             // anabasis: the worker shares its main thread's strings (see `intern`), frees what it
             // allocated when it ends (see `arena`), and says so when it panics
             let strs = crate::intern::string_table();
-            let (died, stopped) = (tx.clone(), stop.clone());
+            let (died, stopped, flags) = (tx.clone(), stop.clone(), flags.clone());
             let spawned = std::thread::Builder::new().name(format!("worker-{}", i + 1)).stack_size(STACK).spawn(move || {
                 crate::intern::use_string_table(strs);
                 let run = || crate::arena::run(|| worker_main(i, factory, stopped, flags, wrx, tx, busy));
@@ -2062,7 +2079,7 @@ impl RowMemo {
 
 /// Called once before the search loop.
 fn flags_of(ck: &Checker) -> Flags {
-    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real), cover: ck.cover.is_some(), continuation: ck.opts.continuation }
+    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real), cover: ck.cover.is_some(), continuation: ck.opts.continuation, watch: ck.opts.watch.clone() }
 }
 pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
@@ -2495,6 +2512,11 @@ impl Par {
         if p < n {
             match event {
                 Some(Event::Fallback(why)) => self.strike(ck, events, &why),
+                Some(Event::WatchHit) => {
+                    self.engine = None;
+                    self.next = None;
+                    self.hand_over(ck);
+                }
                 _ => {
                     // (`-continue`: the workers have the levels after the initial states again)
                     self.off = !ck.opts.continuation;
@@ -2793,10 +2815,10 @@ impl Par {
         if !complete {
             match event {
                 Some(Event::Fallback(why)) => self.strike(ck, events, &why),
-                // anabasis: the workers stopped for the limit of states (`Overrun`). The sequential search
-                // passes it, or finishes the level, and new workers have the next one (as in `strike`: one
-                // of these may have given up an evaluation behind the stop).
-                None => {
+                // anabasis: the workers stopped for the limit of states (`Overrun`) or a multi-rule
+                // watched violation (`WatchHit`). The sequential search handles it in exact order,
+                // and new workers have the next level.
+                None | Some(Event::WatchHit) => {
                     self.engine = None;
                     self.next = None;
                     self.hand_over(ck);

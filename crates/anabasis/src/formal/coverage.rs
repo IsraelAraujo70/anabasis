@@ -391,6 +391,7 @@ pub(crate) fn steps_checker(model: &Model) -> Checker<'_> {
             store: None,
             continuation: false,
             coverage: false,
+            watch: None,
         },
     )
 }
