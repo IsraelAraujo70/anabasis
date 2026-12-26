@@ -583,6 +583,127 @@ providers: {{ port_base: {bank} }}
     dir
 }
 
+/// Its defect: it never looks whether the order is already paid. With a limit, one payment in MODE
+/// seconds, it does not come to it.
+const PAID_TWICE: &str = r#"
+import time
+
+paid = []
+last = [float("-inf")]
+apart = float(os.environ.get("MODE") or 0)
+
+class Shop(Handler):
+    def do_GET(self):
+        self.answer(200, {"status": "PAID" if paid else "OPEN"})
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        if time.monotonic() - last[0] < apart:
+            return self.answer(429, {})
+        last[0] = time.monotonic()
+        paid.append(1)
+        self.answer(200, {})
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Shop).serve_forever()
+"#;
+
+const PAID_TWICE_FLOW: &str = "import { expect, flow, GET, never, one, POST, readFrom, refused, scenario, service } from 'anabasis'
+
+const order = one('Order', { status: ['OPEN', 'PAID'], lost: false })
+const pay = flow('pay', async () => {
+  await POST('/pay')
+  if (order.status !== 'OPEN') return refused()
+  order.status = 'PAID'
+})
+never('lost', () => order.lost)
+scenario('the second click is refused', async () => {
+  await pay()
+  await pay()
+  expect(order.status).toBe('PAID')
+})
+service('shop')
+readFrom(order, GET('/order'))
+";
+
+#[test]
+fn a_429_says_that_it_may_be_a_limit_and_changes_no_result() {
+    let click = |mode: &str, limit: &str, flow: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let port = ports::free_port();
+        let config = format!(
+            "version: 2
+{limit}services:
+  shop:
+    start: python3 shop.py
+    port: {port}
+    healthcheck: {{ path: /health, interval_ms: 50 }}
+    env: {{ PORT: \"{port}\", MODE: \"{mode}\" }}
+"
+        );
+        for (name, text) in [
+            ("anabasis.yaml", config),
+            ("shop.py", format!("{HTTP_BASE}{PAID_TWICE}")),
+            ("shop.ts", flow.to_string()),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let ran = run(dir.path(), &["shop.ts"]);
+        let scenario = ran.scenario("shop.the_second_click_is_refused").clone();
+        let warnings = scenario["warnings"].as_array().unwrap().clone();
+        for warning in &warnings {
+            assert!(ran.log.contains(warning.as_str().unwrap()), "{}", ran.log);
+        }
+        (ran, scenario["status"].clone(), warnings)
+    };
+    let keeps = "http_rate_limit: { max: 1, per_ms: 1000 }\n";
+    let too_many = "http_rate_limit: { max: 9, per_ms: 1000 }\n";
+
+    // The service has the defect in all of them.
+    for (mode, limit) in [("", ""), ("1", keeps)] {
+        let (ran, status, warnings) = click(mode, limit, PAID_TWICE_FLOW);
+        ran.says(
+            1,
+            &["the design refuses this call, and the service answered 200"],
+        );
+        assert_eq!((status, warnings.len()), ("failed".into(), 0));
+    }
+    let (ran, status, warnings) = click("60", "", PAID_TWICE_FLOW);
+    ran.says(
+        0,
+        &[
+            "line 12: POST /pay was answered 429",
+            "makes `run` keep to the limit",
+        ],
+    );
+    assert_eq!((status, warnings.len()), ("passed".into(), 1));
+    let (ran, status, warnings) = click("60", too_many, PAID_TWICE_FLOW);
+    ran.says(0, &["`max` or `per_ms` may not be what the service takes"]);
+    assert!(!ran.log.contains("makes `run` keep"), "{}", ran.log);
+    assert_eq!((status, warnings.len()), ("passed".into(), 1));
+
+    // The path of the call is in the warning, and a secret of it is not.
+    let secret = PAID_TWICE_FLOW.replace("POST('/pay')", "POST('/pay?token=s3cr3t-of-ana')");
+    let (ran, status, warnings) = click("60", "", &secret);
+    ran.says(0, &["POST /pay?token=<redacted> was answered 429"]);
+    assert_eq!((status, warnings.len()), ("passed".into(), 1));
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("/pay?token=<redacted> was"), "{warning}");
+    assert!(!format!("{}{}", ran.log, ran.json["scenarios"]).contains("s3cr3t"));
+
+    // A design that takes both.
+    let takes = PAID_TWICE_FLOW
+        .replace("  if (order.status !== 'OPEN') return refused()\n", "")
+        .replace("refused, ", "");
+    let (ran, status, warnings) = click("60", "", &takes);
+    ran.says(
+        1,
+        &[
+            "the design accepts this call, and the service answered 429: a rate limit may",
+            "makes `run` keep to the limit",
+        ],
+    );
+    assert_eq!((status, warnings.len()), ("failed".into(), 1));
+}
+
 /// Takes one payment in a second, and is slow to count the first one, as a service that just came up.
 const LIMITED_TILL: &str = r#"
 import threading, time, urllib.request

@@ -27,6 +27,8 @@ pub(super) struct Plan {
     requires: Requires,
     has_clock: bool,
     database: DatabaseKind,
+    /// `run` keeps to the rate limit that anabasis.yaml says.
+    pub has_rate_limit: bool,
 }
 
 impl Plan {
@@ -71,6 +73,7 @@ impl Plan {
             requires,
             has_clock: workbench.config.clock.is_some(),
             database: workbench.config.database_kind(),
+            has_rate_limit: workbench.config.http_rate_limit.is_some(),
         })
     }
 

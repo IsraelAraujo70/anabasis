@@ -55,6 +55,32 @@ fn the_design_says_which_calls_it_accepts() {
     assert_eq!(known, BTreeMap::from([(0, ways)]));
 }
 
+#[test]
+fn a_429_of_the_clock_is_not_of_the_design() {
+    let (_dir, file) = file();
+    let warnings = |line: serde_json::Value| {
+        let mut run = ScenarioRun::new(&file, "pay", 0);
+        run.steps[0].calls = report::calls_of(&line);
+        assert_eq!(run.steps[0].calls[0].status, Some(429));
+        run.tell_of_limits(false);
+        run.warnings
+    };
+    let received = serde_json::json!({ "status": 429, "body": {} });
+    let of_the_clock = serde_json::json!({
+        "type": "clock",
+        "sent": { "action": { "advance": { "seconds": 60 } } },
+        "received": received,
+    });
+    assert!(warnings(of_the_clock).is_empty());
+    let of_the_flow = serde_json::json!({
+        "type": "http",
+        "sent": { "method": "POST", "path": "/pay" },
+        "received": received,
+    });
+    let said = warnings(of_the_flow);
+    assert!(said.len() == 1 && said[0].contains("POST /pay was answered 429"));
+}
+
 fn look(body: serde_json::Value, rows: serde_json::Value) -> Result<Vec<Verdict>, String> {
     let (_dir, file) = file();
     let look = Look {

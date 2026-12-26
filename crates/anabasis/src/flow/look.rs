@@ -814,6 +814,7 @@ fn answered(
                 let hint = match status {
                     401 | 403 => ": check who asks, `{ as: '...' }`",
                     404 | 405 => ": check the path, or whether what it is about exists",
+                    429 => ": a rate limit may have said it, see `http_rate_limit`",
                     _ => "",
                 };
                 format!(
