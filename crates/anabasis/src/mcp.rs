@@ -789,6 +789,12 @@ fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
             if selecting {
                 bail!("names, tags, exclude_tags, dirs and shard need a manifest");
             }
+            if crate::flow::api_test::is_api_test(spec) {
+                bail!(
+                    "'{}' is a file of tests, with no model to search: use anabasis_validate",
+                    spec.display()
+                );
+            }
             crate::tla_check::run_single(spec, args.cfg.as_deref(), &options)?
         }
         (None, Some(manifest)) => {
@@ -979,6 +985,16 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["inputSchema"]["properties"].is_object());
         }
+    }
+
+    #[test]
+    fn check_says_which_tool_reads_a_file_of_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.ts");
+        std::fs::write(&file, "import { test } from 'anabasis'").unwrap();
+        let args = serde_json::from_value(json!({ "spec": file })).unwrap();
+        let why = exec_check(args).unwrap_err().to_string();
+        assert!(why.contains("use anabasis_validate"), "{why}");
     }
 
     #[test]

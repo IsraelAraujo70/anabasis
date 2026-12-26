@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 
 use crate::cause::Cause;
 use crate::config::DatabaseKind;
@@ -21,13 +20,6 @@ use crate::spec::{
 };
 
 use super::report::{ScenarioRun, Status};
-
-/// The file of `setup('...')`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Setup {
-    requires: Requires,
-}
 
 pub(super) struct Plan {
     pub file: Arc<FlowFile>,
@@ -66,21 +58,7 @@ impl Plan {
         }
         let mut requires = Requires::default();
         for name in file.setups() {
-            let from = path.parent().unwrap_or(Path::new("")).join(name);
-            let text = std::fs::read_to_string(&from)
-                .with_context(|| format!("failed to read '{}'", from.display()))?;
-            let setup: Setup = serde_yaml::from_str(&text)
-                .with_context(|| format!("'{}' is not a setup", from.display()))?;
-            let more = setup.requires;
-            requires.services.extend(more.services);
-            requires.flags.extend(more.flags);
-            requires.env.extend(more.env);
-            requires.providers.extend(more.providers);
-            requires.chaos_providers.extend(more.chaos_providers);
-            requires.redis.extend(more.redis);
-            requires.fixtures.extend(more.fixtures);
-            requires.forge_origin_ip |= more.forge_origin_ip;
-            requires.fresh_environment |= more.fresh_environment;
+            requires.add_setup(&path.parent().unwrap_or(Path::new("")).join(name))?;
         }
         for name in services {
             if !requires.services.contains(name) {

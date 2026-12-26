@@ -1,4 +1,4 @@
-// The words of a flow file (experimental), for the editor. Nothing here runs:
+// The words of a flow file and of a file of tests (experimental), for the editor. Nothing here runs:
 // `anabasis check flows/pay.ts` and `anabasis run flows/pay.ts` read the file, without Node.
 
 type Start = number | boolean | string | readonly string[]
@@ -56,22 +56,51 @@ export function defer(why: string): Error
 export function lastTry(): boolean
 
 type RequestOptions = { as?: string; headers?: Record<string, unknown> }
-/** The request that starts a flow, in its first line. */
-export function POST(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
-export function PUT(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
-export function PATCH(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
-export function DELETE(path: string, body?: Record<string, unknown>, options?: RequestOptions): Promise<void>
+type Given = { readonly [field: string]: Found; readonly [index: number]: Found }
+/** In a `test`: something that the service gave. Its fields are known only when the test runs. */
+export type Found = Given & {
+  [Symbol.iterator](): Iterator<Found>
+  /** A piece of a text, by a pattern with one group: `mail.link.match(/token=(.+)$/)[1]`. */
+  match(pattern: RegExp): { readonly 1: Found }
+}
+/** In a `test`: what goes in a request, or is compared with an answer. */
+export type Value = string | number | boolean | null | Found | readonly Value[] | { readonly [field: string]: Value }
+type Fields = { readonly [field: string]: Value }
+/** In a `test`: what the service answered. `size` is how many bytes the body has. */
+export type Answer = { readonly status: number; readonly body: Found; readonly headers: Given; readonly size: Size }
+type Size = { readonly size: unique symbol }
+/** In a `test`: the answers of a `together`. `find` takes the one with this status. */
+export type Answers = { find(is: (answer: Answer) => boolean): Answer }
+type Form = { readonly form: unique symbol }
+type FilePart = { readonly file: unique symbol }
+type Body = Record<string, unknown> | readonly Value[] | string | Found | Form
+/** The request that starts a flow, in its first line, or a call of a `test`. A flow may say who asks in `options`. */
+export function POST(path: string, body?: Body, options?: RequestOptions): Promise<Answer>
+export function PUT(path: string, body?: Body, options?: RequestOptions): Promise<Answer>
+export function PATCH(path: string, body?: Body, options?: RequestOptions): Promise<Answer>
+export function DELETE(path: string, body?: Body, options?: RequestOptions): Promise<Answer>
+/** Only in a `test`. */
+export function OPTIONS(path: string): Promise<Answer>
 type Source = { readonly source: unique symbol }
 type Person = {
-  GET(path: string): Source
-  POST(path: string, body?: Record<string, unknown>): Promise<void>
-  PUT(path: string, body?: Record<string, unknown>): Promise<void>
-  PATCH(path: string, body?: Record<string, unknown>): Promise<void>
-  DELETE(path: string, body?: Record<string, unknown>): Promise<void>
+  GET(path: string): Source & Promise<Answer>
+  POST(path: string, body?: Body): Promise<Answer>
+  PUT(path: string, body?: Body): Promise<Answer>
+  PATCH(path: string, body?: Body): Promise<Answer>
+  DELETE(path: string, body?: Body): Promise<Answer>
+  OPTIONS(path: string): Promise<Answer>
+}
+type Calling = {
+  headers?: Record<string, unknown>
+  /** Only in a `test`: another service of `service(...)`, or a `provider(...)`. */
+  to?: string
+  /** Only in a `test`: a user and a password, instead of a persona. */
+  basic?: readonly [user: string | Found, password: string | Found]
 }
 /** Who asks, a persona of `anabasis.yaml`: `const admin = as('admin')`, and then `admin.POST('/orders', { item })`. */
-export function as(persona: string, options?: { headers?: Record<string, unknown> }): Person
-export function as(options: { headers: Record<string, unknown> }): Person
+export function as(persona: string, options?: Calling): Person
+/** The same without a persona: `as({ to: 'bank' }).GET('/calls')`. */
+export function as(options: Calling): Person
 /** The API says no (4xx) and nothing changes: `return refused()`. */
 export function refused(): void
 
@@ -88,6 +117,12 @@ export function commit(): Promise<void>
  * pass meanwhile: a flow of `clock` may begin during any `until`, and what comes after has to be right with it.
  */
 export function until(is: () => boolean, options?: { within: `${number}s` | `${number}m` }): Promise<void>
+/**
+ * In a `test`: asks again until it is so, for 30 seconds or `within`, and gives what it saw at last. Alone it
+ * prepares, and `await expect(until(() => ...)).toBe(...)` is what the test proves.
+ */
+export function until(ask: () => Promise<Answer>, options?: { within: `${number}s` | `${number}m` }): UntilAnswer
+export function until(ask: () => Promise<Found>, options?: { within: `${number}s` | `${number}m` }): UntilFound
 
 type Provider<A> = {
   (): Promise<A>
@@ -100,6 +135,8 @@ type Provider<A> = {
 export function provider<const A extends string>(...answers: [A, ...A[]]): Promise<A>
 /** A provider that also does something on its side, such as moving money. */
 export function provider<A>(name: string, does: () => A): Provider<A>
+/** In a file of tests: a program of yours that stands for a provider. `standsFor` is the variable of the service with its address. */
+export function provider(name: string, program: Trigger, options?: { standsFor?: string; env?: Record<string, string> }): void
 /** One of these, any of them. */
 export function oneOf<const A extends string>(...values: [A, ...A[]]): A
 /** Something that may go wrong: it happens or not. In a `scenario` it does not. */
@@ -140,6 +177,57 @@ export function scenario(name: string, body: () => Promise<void>): void
 export function regression(name: string, body: () => Promise<void>): void
 /** Flows that begin at the same time, in any order. */
 export function together(...calls: Promise<void>[]): Promise<void>
+/** In a `test`: requests at the same moment. */
+export function together(...calls: Promise<Answer>[]): Promise<Answers>
+type Matchers<After> = {
+  /** Exactly this text, number, boolean or `null`. */
+  toBe(value: string | number | boolean | null | Found): After
+  toBeOneOf(values: readonly (string | number | boolean | null | Found)[]): After
+  /** Exactly this list or object, whole. */
+  toEqual(value: readonly Value[] | Fields): After
+  /** A text with this piece, or a list with an item equal to this. Of an object, look at a field, or use `JSON.stringify`. */
+  toContain(item: string | number | boolean | Found, options?: { times: number }): After
+  toHaveLength(length: number): After
+  toBeGreaterThan(value: number): After
+  toBeGreaterThanOrEqual(value: number): After
+  toBeLessThan(value: number): After
+  toBeLessThanOrEqual(value: number): After
+  /** Of the whole body, for one that is not JSON: `expect(answer.body).toStartWith('%PDF')`. */
+  toStartWith(text: string): After
+  /** The field is there, even if it is `null`. */
+  toBeDefined(): After
+  toBeUndefined(): After
+  readonly not: { toContain(item: string | number | boolean | Found): After }
+}
+type AnswerMatchers<After> = {
+  /** The status, and fields that the body has among others: `toAnswer(409, { code: 'IN_USE' })`. It gives the answer back. */
+  toAnswer(status: number, having?: Fields): After
+}
+type AnswersMatchers = {
+  /** One of each, in any order: `toAnswer([201, 409])`. */
+  toAnswer(statuses: readonly number[]): void
+}
+type UntilAnswer = AnswerMatchers<Promise<Answer>> & { readonly until: 'answer' }
+type UntilFound = Matchers<Promise<Found>> & { readonly until: 'found' }
+type Json = string & { readonly json: unique symbol }
+type JsonMatchers = {
+  toContain(text: string | Found, options?: { times: number }): void
+  readonly not: { toContain(text: string | Found): void }
+}
+declare global {
+  interface JSON {
+    /** In a `test`, all that an answer gave as one text, only to look for a piece: `expect(JSON.stringify(answer.body)).toContain('...')`. */
+    stringify(value: Found): Json
+  }
+}
+/** What a `test` proves. When it is not so, the test fails. */
+export function expect(json: Json): JsonMatchers
+export function expect(waiting: UntilAnswer): AnswerMatchers<Promise<Answer>>
+export function expect(waiting: UntilFound): Matchers<Promise<Found>>
+export function expect(answers: Answers): AnswersMatchers
+export function expect(answer: Answer): AnswerMatchers<Answer>
+export function expect(value: Found): Matchers<void>
+export function expect(size: Size): { toBeGreaterThanOrEqual(bytes: number): void }
 /**
  * In a `scenario`: at this line the value is this, in every order of events that gets here.
  * To wait for it, `await until(() => ...)`.
@@ -151,10 +239,12 @@ export function expect<const T>(value: T): { toBe(other: NoInfer<T>): void; toBe
 export function service(...names: [string, ...string[]]): void
 /** A YAML file with the `requires` of a spec: the rows that exist before the test. */
 export function setup(file: string): void
+/** In a file of tests: rows, or a key of Redis, that exist before each one. */
+export function setup(what: Promise<Found> | Promise<void>): void
 /** What stands for a provider in a test: `providers/<name>.ts`, or a program of your own with a mode for each answer. */
 export function answers<A extends string>(provider: Provider<A>, name: string, modes?: Record<A, string>): void
 /** A route that answers JSON. `{id}` is the id of the row, and a 404 there says that the row does not exist. */
-export function GET(path: string, options?: RequestOptions): Source
+export function GET(path: string, options?: RequestOptions): Source & Promise<Answer>
 /** A table, and the condition of its row, where `{id}` is a parameter: `table('orders', 'id = {id}')`. */
 export function table(name: string, where: string): Source
 /**
@@ -171,14 +261,56 @@ export function readFrom(thing: unknown, source: Source, fields?: string | Recor
 
 type Trigger = { readonly trigger: unique symbol }
 /** One statement in the Postgres or MySQL of the service, where `{id}` is a parameter: `sql('UPDATE sales SET lost = true WHERE id = {id}')`. */
-export function sql(statement: string): Trigger
+export function sql(statement: string): Trigger & Promise<Found>
+/** In a `test`: a `SELECT` gives its rows. One that writes is preparation, and may say how many rows it has to change. */
+export function sql(statement: string, options: { rows: number }): Promise<void>
 /** A program and its arguments, without a shell: `command('node', 'scripts/release.mjs', '{id}')`. */
 export function command(program: string, ...args: string[]): Trigger
 /**
  * How `run` makes a flow begin that starts with `webhook`, `someone` or `clock`: a request, a statement or a command, with
  * `{id}` for the row. `clock('10 minutes')` needs none when `anabasis.yaml` has a `clock`.
  */
-export function trigger(flow: (...args: never[]) => Promise<void>, how: Promise<void> | Trigger): void
+export function trigger(flow: (...args: never[]) => Promise<void>, how: Promise<unknown> | Trigger): void
+
+// What is only in a file of tests, `anabasis/tests/<name>.ts`.
+/** A list of calls and what is expected of them, from a clean state. */
+export function test(name: string, body: () => Promise<void>): void
+export function test(name: string, options: { tags?: readonly string[]; fresh?: boolean }, body: () => Promise<void>): void
+/** What has to be so before the test proves anything. When it is not, the test says nothing (inconclusive) and does not fail. */
+export function given(json: Json): JsonMatchers
+export function given(answers: Answers): AnswersMatchers
+export function given(answer: Answer): AnswerMatchers<Answer>
+export function given(status: number): { toBe(status: number): void; toBeOneOf(statuses: readonly number[]): void }
+export function given(value: Found): Matchers<void>
+export function given(size: Size): { toBeGreaterThanOrEqual(bytes: number): void }
+/** The jobs of a BullMQ queue that have these fields, the newest first. */
+export function queue(name: string, having?: Fields): Promise<Found>
+/** The Redis of the service. What writes is preparation. */
+export const redis: {
+  /** `exists`, `value`, `kind`, `ttl_ms` and `length` of a key. */
+  get(key: string): Promise<Found>
+  /** The names of the keys, in order: `redis.keys('cart:*')`. */
+  keys(pattern: string): Promise<Found>
+  set(key: string, value: Value, options?: { ttlMs: number }): Promise<void>
+  hset(key: string, field: string, value: Value): Promise<void>
+  /** A key, some keys, or a pattern with `*`. `keys` is how many it has to delete. */
+  delete(key: string | readonly string[], options?: { keys: number }): Promise<void>
+}
+/** What a service wrote in its log: `expect(await log('api')).not.toContain('secret')`. */
+export function log(service: string): Promise<Found>
+/** The body of a request with files: `form({ kind: 'photo', file: file('photo.png') })`. */
+export function form(fields: { readonly [field: string]: string | number | boolean | Found | FilePart }): Form
+/** A file of the repository, or one written here. */
+export function file(path: string, options?: { name?: string; type?: string }): FilePart
+export function file(made: { name: string; type?: string; text: string } | { name: string; type?: string; base64: string }): FilePart
+/** A signature, in hexadecimal when nothing else is said. */
+export function hmac(algorithm: 'sha1' | 'sha256' | 'sha512', secret: string | Found, message: string | Found, format?: 'hex' | 'base64' | 'base64url'): string
+/** The code of an authenticator now, from the secret that the service gave. */
+export function totp(secret: Found): string
+/** Variables of the services in these tests. */
+export function env(variables: Record<string, string>): void
+/** The test stands still: `sleep('12s')`. To wait for something, use `until`. */
+export function sleep(time: `${number}s` | `${number}m`): Promise<void>
 
 // What goes in `providers/<name>.ts`: only data, which nothing runs. `{id}` comes from the path, `{body.x}` from the request.
 type Reply = { readonly reply: unique symbol }

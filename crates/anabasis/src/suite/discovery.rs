@@ -133,6 +133,9 @@ pub fn discover_and_validate_specs(
     dir: &Path,
     config: &ProjectConfig,
 ) -> Result<(Vec<LoadedSpec>, Vec<PathBuf>)> {
+    if dir.is_file() && crate::flow::api_test::is_api_test(dir) {
+        return Ok((load_tests(dir, config)?, Vec::new()));
+    }
     let dir_meta = std::fs::metadata(dir)
         .with_context(|| format!("suite directory '{}' is not accessible", dir.display()))?;
     if !dir_meta.is_dir() {
@@ -186,7 +189,7 @@ pub fn discover_and_validate_specs(
             continue;
         }
 
-        if ext == Some("yaml") {
+        if ext == Some("yaml") || crate::flow::api_test::is_api_test(&path) {
             let meta = match std::fs::metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -231,21 +234,29 @@ pub fn discover_and_validate_specs(
     let mut by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut loaded = Vec::with_capacity(yaml_files.len());
     for file in yaml_files {
-        match ReproductionSpec::load_for(&file, config) {
-            Ok(spec) => {
-                if let Some(prev) = by_id.insert(spec.id.clone(), file.clone()) {
-                    errors.push(format!(
-                        "duplicate spec id '{}' in {} and {}",
-                        spec.id,
-                        prev.display(),
-                        file.display()
-                    ));
-                } else {
-                    loaded.push(LoadedSpec {
-                        id: spec.id.clone(),
-                        file,
-                        spec,
-                    });
+        let specs = match crate::flow::is_flow(&file) {
+            true => load_tests(&file, config),
+            false => ReproductionSpec::load_for(&file, config).map(|spec| {
+                vec![LoadedSpec {
+                    id: spec.id.clone(),
+                    file: file.clone(),
+                    spec,
+                }]
+            }),
+        };
+        match specs {
+            Ok(specs) => {
+                for spec in specs {
+                    if let Some(prev) = by_id.insert(spec.id.clone(), file.clone()) {
+                        errors.push(format!(
+                            "duplicate spec id '{}' in {} and {}",
+                            spec.id,
+                            prev.display(),
+                            file.display()
+                        ));
+                    } else {
+                        loaded.push(spec);
+                    }
                 }
             }
             Err(err) => {
@@ -261,6 +272,17 @@ pub fn discover_and_validate_specs(
     Ok((loaded, skipped_subdirs))
 }
 
+/// Each `test(...)` of a file is a spec of its own.
+fn load_tests(file: &Path, config: &ProjectConfig) -> Result<Vec<LoadedSpec>> {
+    let specs = crate::flow::api_test::load(file, config)?.into_iter();
+    let specs = specs.map(|spec| LoadedSpec {
+        id: spec.id.clone(),
+        file: file.to_path_buf(),
+        spec,
+    });
+    Ok(specs.collect())
+}
+
 fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
     let ctx = || format!("failed to read directory '{}'", dir.display());
     let mut paths = Vec::new();
@@ -273,7 +295,8 @@ fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
 
 fn subdir_has_yaml(subdir: &Path) -> Result<bool> {
     for entry in sorted_dir_entries(subdir)? {
-        if entry.extension().is_some_and(|e| e == "yaml") {
+        let is_yaml = entry.extension().is_some_and(|e| e == "yaml");
+        if is_yaml || crate::flow::api_test::is_api_test(&entry) {
             return Ok(true);
         }
     }

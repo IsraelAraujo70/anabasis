@@ -674,7 +674,7 @@ pub(super) fn validate_saves(
             bail!("save '{k}': invalid variable name (use [A-Za-z_][A-Za-z0-9_]*)");
         }
         match spec {
-            SaveSpec::Path(_) => {}
+            SaveSpec::Path(_) | SaveSpec::Whole(_) => {}
             SaveSpec::Integrity(_) if !allow_integrity => {
                 bail!("save '{k}': integrity is only supported on http steps");
             }
