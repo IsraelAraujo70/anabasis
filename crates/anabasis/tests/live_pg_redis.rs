@@ -1,14 +1,18 @@
 //! Live integration tests against real Postgres and Redis instances.
 //!
-//! Activated when both `ANABASIS_TEST_PG_ADMIN_URL` and `ANABASIS_TEST_REDIS_PORT`
-//! (and optional `ANABASIS_TEST_REDIS_PASSWORD`) are set in the environment.
-//! When absent (e.g. local runs without containers), live tests print a skip
-//! notice and exit cleanly unless `ANABASIS_TEST_REQUIRE_LIVE` is set (which turns
-//! missing dependencies into a hard test failure); schema validation of the embedded
-//! specs always runs.
+//! Postgres tests activate when `ANABASIS_TEST_PG_ADMIN_URL` is set. Redis tests
+//! spawn an isolated `redis-server` on a free loopback port when `redis-server` is
+//! on `PATH`, falling back to `ANABASIS_TEST_REDIS_PORT` (and optional
+//! `ANABASIS_TEST_REDIS_PASSWORD`). When dependencies are absent, live tests print
+//! a skip notice and exit cleanly unless `ANABASIS_TEST_REQUIRE_LIVE` is set;
+//! schema validation of the embedded specs always runs.
 
 #[path = "support/live_env.rs"]
 mod live_env;
+#[path = "support/ports.rs"]
+mod ports;
+#[path = "support/redis_server.rs"]
+mod redis_server;
 
 use std::collections::BTreeMap;
 
@@ -229,51 +233,43 @@ steps:
         equals: false
 "#;
 
-struct LiveEnv {
+struct LivePg {
     pg_admin_url: String,
     pg_port: u16,
-    redis_port: u16,
-    redis_password: Option<String>,
 }
 
-fn load_live_env() -> Option<LiveEnv> {
+fn load_live_pg() -> Option<LivePg> {
     let pg_admin_url = std::env::var("ANABASIS_TEST_PG_ADMIN_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let redis_port = std::env::var("ANABASIS_TEST_REDIS_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok());
+    let Some(pg_admin_url) = pg_admin_url else {
+        live_env::skip_or_fail(
+            &["postgres"],
+            "live_pg_redis Postgres test: set ANABASIS_TEST_PG_ADMIN_URL to enable",
+        );
+        return None;
+    };
+    let pg_port = extract_pg_port(&pg_admin_url).unwrap_or(5432);
+    Some(LivePg {
+        pg_admin_url,
+        pg_port,
+    })
+}
 
-    match (pg_admin_url, redis_port) {
-        (Some(pg_admin_url), Some(redis_port)) => {
-            let pg_port = extract_pg_port(&pg_admin_url).unwrap_or(5432);
-            let redis_password = std::env::var("ANABASIS_TEST_REDIS_PASSWORD")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            Some(LiveEnv {
-                pg_admin_url,
-                pg_port,
-                redis_port,
-                redis_password,
-            })
-        }
-        (pg, redis) => {
-            let mut missing = Vec::new();
-            if pg.is_none() {
-                missing.push("postgres");
-            }
-            if redis.is_none() {
-                missing.push("redis");
-            }
-            live_env::skip_or_fail(
-                &missing,
-                "live_pg_redis integration test: set ANABASIS_TEST_PG_ADMIN_URL and ANABASIS_TEST_REDIS_PORT to enable",
-            );
-            None
-        }
+fn load_live_redis() -> Option<redis_server::LiveRedis> {
+    let password = std::env::var("ANABASIS_TEST_REDIS_PASSWORD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let redis = redis_server::start_or_env(ports::free_port, password);
+    if redis.is_none() {
+        live_env::skip_or_fail(
+            &["redis"],
+            "live_pg_redis Redis test: install redis-server or set ANABASIS_TEST_REDIS_PORT to enable",
+        );
     }
+    redis
 }
 
 fn extract_pg_port(conn: &str) -> Option<u16> {
@@ -399,7 +395,7 @@ redis:
 
 #[test]
 fn live_postgres_template_clone_unprivileged_role_and_sql_steps() {
-    let Some(env) = load_live_env() else {
+    let Some(env) = load_live_pg() else {
         return;
     };
 
@@ -633,11 +629,11 @@ database:
 
 #[test]
 fn live_redis_seed_read_write_bullmq_queue_and_flushall() {
-    let Some(env) = load_live_env() else {
+    let Some(redis) = load_live_redis() else {
         return;
     };
 
-    let endpoint = RedisEndpoint::loopback(env.redis_port, env.redis_password.clone());
+    let endpoint = RedisEndpoint::loopback(redis.port, redis.password.clone());
 
     // 1. Verify FLUSHALL wipes pre-existing keys cleanly.
     endpoint
@@ -647,14 +643,14 @@ fn live_redis_seed_read_write_bullmq_queue_and_flushall() {
     let after_flush = endpoint.read_key("anabasis:pre_flush:sentinel").unwrap();
     assert_eq!(after_flush["exists"], false);
 
-    let cfg_yaml = match &env.redis_password {
+    let cfg_yaml = match &redis.password {
         Some(pw) => format!(
             "version: 2\nservices:\n  api:\n    url: http://127.0.0.1:19091\nredis:\n  port: {}\n  password: {pw}\n  flush_on_reset: true\n",
-            env.redis_port
+            redis.port
         ),
         None => format!(
             "version: 2\nservices:\n  api:\n    url: http://127.0.0.1:19091\nredis:\n  port: {}\n  flush_on_reset: true\n",
-            env.redis_port
+            redis.port
         ),
     };
     let config = ProjectConfig::parse_str(&cfg_yaml).expect("valid live Redis config");
