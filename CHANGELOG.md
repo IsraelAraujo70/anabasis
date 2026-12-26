@@ -16,7 +16,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 **Fixed**
 
-- **The confirmation of a secret is hidden too.** `transactionPin` was `<redacted>` in the evidence, and `transactionPinConfirmation` or `transaction_pin_confirmation`, which has the same value, was not. A secret name followed by `confirmation` or `confirm` is now hidden, and names such as `pinned` or `orderConfirmation` still show. Section 7.
+- **The confirmation of a secret is hidden too.** `transactionPin` was `<redacted>` in the evidence, and `transactionPinConfirmation` or `transaction_pin_confirmation`, which has the same value, was not. A secret name with `confirmation` or `confirm` after or before it, as in `confirmPin`, is now hidden, and names such as `pinned` or `orderConfirmation` still show. Section 7.
 
 ## 6.0.0 - 2026-12-26
 

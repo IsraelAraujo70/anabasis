@@ -96,10 +96,11 @@ pub fn is_secret_field(key: &str) -> bool {
         "qrcode",
         "qr_code",
     ];
-    // The same secret, typed again: `transactionPinConfirmation`, `pin_confirm`.
+    // The same secret, typed again: `transactionPinConfirmation`, `confirm_pin`.
     const AGAIN: &[&str] = &["confirmation", "confirm"];
-    let once = AGAIN.iter().find_map(|again| k.strip_suffix(again));
-    let once = once.map_or(k.as_str(), |name| name.trim_end_matches(['_', '-']));
+    let mut again = AGAIN.iter();
+    let once = again.find_map(|a| k.strip_suffix(a).or_else(|| k.strip_prefix(a)));
+    let once = once.map_or(k.as_str(), |name| name.trim_matches(['_', '-']));
     SUBSTRINGS.iter().any(|s| k.contains(s)) || EXACT.contains(&once)
 }
 
@@ -788,6 +789,11 @@ mod tests {
             "pin_confirm",
             "pin-confirmation",
             "cardNumberConfirmation",
+            "confirmPin",
+            "confirm_pin",
+            "confirm-pin",
+            "confirmTransactionPin",
+            "confirmation_transaction_pin",
             "passwordConfirmation",
             "password_confirmation",
         ] {
@@ -809,6 +815,11 @@ mod tests {
             "confirmation",
             "confirm",
             "orderConfirmation",
+            "confirmOrder",
+            "confirmPinned",
+            "confirm_pin_count",
+            "confirmedPin",
+            "confirmationId",
         ] {
             assert!(!is_secret_field(key), "{key}");
             assert_eq!(redact_value(&json!({ key: "1234" }))[key], "1234");
