@@ -8,7 +8,18 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
-**What may turn red when you update.** `explore` was green over probes that it never read, and the first four now stop. The last is of services:
+**Added**
+
+- **`check` does not search again a flow file whose model did not change.** What a search of a second or more found is kept in `~/.cache/anabasis/searches`, and the next `check` of the same model, limits and program uses it. The report says when it did. `--no-reuse` searches again, and CI (`CI` in the environment) always does. A `.tla` is always searched. In 8 flow files of a real project, with 198 checks, the second run went from 407 s to 39 s, with the same reports. Editing a flow, a `never`, a mutant or the data makes another model, which is searched. Section 6.4.1.
+
+## 6.0.0 - 2026-12-26
+
+Plain tests of an API can now be written in **TypeScript**, without a model: `test`, which is
+**experimental**. `check` can run one check of a flow file, and small checks take about half the time.
+This is a major version because `explore` could pass without having read anything of the service, and now it says so.
+
+**What may turn red when you update.** No command, flag or format was taken out. `explore` was green over
+probes that it never read, and the first four now stop. The last is of services:
 
 | When | Before | What to do |
 |---|---|---|
@@ -26,7 +37,6 @@ A probe of type `exec`, `dynamodb` or `sqs` with `{{run_id}}` was left out too. 
 - **`test`: plain tests of an API in TypeScript, without a model (experimental).** `expect(await ana.GET('/orders/1')).toAnswer(404)`: calls, and what is expected of them, in `anabasis/tests/<name>.ts`. The file is read, never run, and each `test` becomes the steps of a spec, for the same engine. `run`, `check`, `validate` and a folder of specs take it. Section 6.4.3.
 - **`anabasis validate <SPEC|DIR> --requests`** says what each spec asks: the service or provider, the method and the path of each request, in the order of its steps. A project can compare it with its routes, to see which ones no spec calls. It reads the specs and starts nothing. Without the option the output is as before. Section 6.2.
 - Library: `ValidatedSpecSummary.requests` and `PlannedRequest`.
-- **`check` does not search again a flow file whose model did not change.** What a search of a second or more found is kept in `~/.cache/anabasis/searches`, and the next `check` of the same model, limits and program uses it. The report says when it did. `--no-reuse` searches again, and CI (`CI` in the environment) always does. A `.tla` is always searched. Section 6.4.1.
 - Library: `ExploreReport.read_nothing`.
 - **`check` runs some of the checks of a flow file.** `anabasis check flows/pay.ts --name '*balance*'` tries only the mutants and scenarios with that name, and `--shard 1/2` half of them. Before, both needed a manifest. The report of a selection says how many checks were left out (`only 1 of 28 checks ran`, and `out_of` in `check.json`), also with a manifest. Section 6.2.
 - Library: `SaveSpec::Whole`, `WholeSave`, `Operator::Same`, `Includes`, `Operator::Undefined`, `Operator::Includes`, `Condition.same`, `Condition.undefined` and `Condition.includes`, which only a file of tests gives. No YAML has them, and what a YAML saves and compares is as before.
@@ -35,6 +45,7 @@ A probe of type `exec`, `dynamodb` or `sqs` with `{{run_id}}` was left out too. 
 
 - **The generated model of a flow file names a wait by its order in the flow, and not by its line.** `Book_bank_22_paid` is now `Book_bank_3_paid`, in `anabasis/.dist` and in the `trace` of `check.json`. A line that moves is no longer another model. The `story` of a counterexample and the comments of the model still have the lines of the file. No verdict changes.
 - **A service that comes up is found sooner.** While nobody answers its `healthcheck`, anabasis looks every 50 ms instead of every `interval_ms` (500 by default). From the first answer on it is `interval_ms`, so a service that says it is not ready is not asked more often. Section 3.2.
+- **`check` spawns parallel worker threads only when a search grows large or long enough to use them.** Before, every check with `--workers` above `1` spawned all worker threads before `Init`, and each one parsed and compiled the model, even for small mutants and scenarios that finished in a few dozen states without a single parallel level. On 8 workers, small checks in public flow examples and synthetic 30-check flows drop 2.0x–3.4x (and roughly in half across eight real-world flows, from 26.5 s to 13.9 s), with identical verdicts, state counts, depths and counterexamples across 1, 2, 4 and 8 workers and no slowdown on large 1M–2M state designs.
 
 **Fixed**
 
@@ -46,10 +57,6 @@ A probe of type `exec`, `dynamodb` or `sqs` with `{{run_id}}` was left out too. 
 - **A provider whose port is of another program has a `warning`.** When the server of a shell died because another program took its port, and the shell went on, that program was taken for the provider without a word.
 - **On Linux, what the `start` of a service started ends with it too.** With `start: npm run api`, only `npm` was ended, and the server stayed and kept the port, so the next run said that the port was in use. `down` does the same with the process of a `pid_file`, and leaves alone one that has anabasis under it. When a process does not end, as one of another user, `down` says so and keeps the `pid_file`; before, it said that the service had stopped. The same two kinds stay as for a provider. A service that `lifecycle.reuse_environment` keeps ends when its environment does, as before. If you counted on something that `start` left behind for the next run, start it in `reset` or outside of anabasis.
 - **What a run that was cut short left behind is found after the clock changed.** The number of a provider is kept with the time when it started, so a machine that slept does not leave it with the port.
-
-**Changed**
-
-- **`check` spawns parallel worker threads only when a search grows large or long enough to use them.** Before, every check with `--workers` above `1` spawned all worker threads before `Init`, and each one parsed and compiled the model, even for small mutants and scenarios that finished in a few dozen states without a single parallel level. On 8 workers, small checks in public flow examples and synthetic 30-check flows drop 2.0x–3.4x (and roughly in half across eight real-world flows, from 26.5 s to 13.9 s), with identical verdicts, state counts, depths and counterexamples across 1, 2, 4 and 8 workers and no slowdown on large 1M–2M state designs.
 
 ## 5.0.0 - 2026-12-26
 
