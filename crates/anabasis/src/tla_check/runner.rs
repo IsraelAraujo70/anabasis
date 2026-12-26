@@ -139,6 +139,13 @@ pub struct Limits {
 /// a module absolute before it reads it, and not that of a configuration.
 type Files = Vec<(String, String)>;
 
+#[derive(Default)]
+struct Given {
+    files: Files,
+    /// What is not in `files` does not exist.
+    closed: bool,
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -148,8 +155,7 @@ fn file_name(path: &str) -> &str {
 /// passes the answer on to its workers).
 struct CheckHost {
     inner: NativeHost,
-    /// Files that are not read from the disk.
-    files: Files,
+    given: Given,
     out: Rc<RefCell<String>>,
     deadline: Option<Instant>,
     max_states: Option<u64>,
@@ -197,8 +203,10 @@ impl MemoryLimit {
 
 impl Host for CheckHost {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        match self.files.iter().find(|(name, _)| name == file_name(path)) {
+        let files = &self.given.files;
+        match files.iter().find(|(name, _)| name == file_name(path)) {
             Some((_, text)) => Ok(text.clone().into_bytes()),
+            None if self.given.closed => Err(format!("'{path}' is not in the model")),
             None => self.inner.read_file(path),
         }
     }
@@ -209,7 +217,9 @@ impl Host for CheckHost {
         self.inner.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
-        self.files.iter().any(|(name, _)| name == file_name(path)) || self.inner.exists(path)
+        let files = &self.given.files;
+        files.iter().any(|(name, _)| name == file_name(path))
+            || (!self.given.closed && self.inner.exists(path))
     }
     fn env(&self) -> Vec<(String, String)> {
         self.inner.env()
@@ -276,21 +286,33 @@ pub fn run_model(spec: &Path, cfg: &Path, limits: Limits) -> RunResult {
             )));
         }
     }
-    run(spec, cfg, Vec::new(), limits, None)
+    run(spec, cfg, Given::default(), limits, None)
 }
 
 /// Checks a model given as text: its modules by file name, the one to run first,
 /// and its configuration.
 pub fn run_text(modules: Vec<(String, String)>, cfg: &str, limits: Limits) -> RunResult {
-    run_text_watched(modules, cfg, limits, None)
+    run_given(modules, cfg, limits, None, false)
 }
 
-/// Checks a model given as text with optional non-stopping latched invariant observers.
-pub(super) fn run_text_watched(
+/// As [`run_text`], for a model that is whole in `modules`: nothing else is read from the disk, so
+/// what it finds depends on nothing that is not given here. `watch` has rules that are looked at
+/// without ending the search.
+pub(super) fn run_closed(
     modules: Vec<(String, String)>,
     cfg: &str,
     limits: Limits,
     watch: Option<Arc<Watch>>,
+) -> RunResult {
+    run_given(modules, cfg, limits, watch, true)
+}
+
+fn run_given(
+    modules: Vec<(String, String)>,
+    cfg: &str,
+    limits: Limits,
+    watch: Option<Arc<Watch>>,
+    closed: bool,
 ) -> RunResult {
     let Some((main, _)) = modules.first() else {
         return RunResult::of(Actual::Invalid("there is no module".into()));
@@ -301,7 +323,7 @@ pub(super) fn run_text_watched(
     run(
         Path::new(&name),
         Path::new("model.cfg"),
-        files,
+        Given { files, closed },
         limits,
         watch,
     )
@@ -310,7 +332,7 @@ pub(super) fn run_text_watched(
 fn run(
     spec: &Path,
     cfg: &Path,
-    files: Files,
+    given: Given,
     limits: Limits,
     watch: Option<Arc<Watch>>,
 ) -> RunResult {
@@ -319,7 +341,7 @@ fn run(
     let handle = std::thread::Builder::new()
         .name("anabasis-check".into())
         .stack_size(CHECK_THREAD_STACK_BYTES)
-        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, files, limits, watch)));
+        .spawn(move || everystate::arena::run(|| run_in_arena(&spec, &cfg, given, limits, watch)));
     let handle = match handle {
         Ok(h) => h,
         Err(e) => {
@@ -348,7 +370,7 @@ fn run(
 fn run_in_arena(
     spec: &str,
     cfg: &str,
-    files: Files,
+    given: Given,
     limits: Limits,
     watch: Option<Arc<Watch>>,
 ) -> RunResult {
@@ -369,7 +391,7 @@ fn run_in_arena(
     }
     let host: HostRef = Rc::new(CheckHost {
         inner: NativeHost,
-        files,
+        given,
         out: out.clone(),
         deadline,
         max_states: limits.max_states,

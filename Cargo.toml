@@ -43,6 +43,10 @@ debug = 0
 opt-level = 3
 debug = 0
 
+# `check` hashes its own program, which is large without optimization.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"
