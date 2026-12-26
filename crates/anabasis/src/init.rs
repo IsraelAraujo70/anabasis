@@ -292,7 +292,7 @@ fn detect_layout_details(dir: &Path) -> DetectedLayoutDetails {
     let mut only_starter_health_spec = false;
 
     if let Some((found_dir, yaml_files)) = SPECS_DIR_CANDIDATES.iter().copied().find_map(|cand| {
-        let files = list_safe_files_with_ext(dir, cand, "yaml");
+        let files = list_safe_files_recursive(dir, cand, "yaml", 1);
         (!files.is_empty()).then_some((cand, files))
     }) {
         specs_dir = found_dir.to_string();
@@ -317,7 +317,7 @@ fn detect_layout_details(dir: &Path) -> DetectedLayoutDetails {
 
     if let Some((found_dir, yaml_files)) =
         ACTION_MAPS_DIR_CANDIDATES.iter().copied().find_map(|cand| {
-            let files = list_safe_files_with_ext(dir, cand, "yaml");
+            let files = list_safe_files_recursive(dir, cand, "yaml", 1);
             (!files.is_empty()).then_some((cand, files))
         })
     {
@@ -347,7 +347,7 @@ fn detect_layout_details(dir: &Path) -> DetectedLayoutDetails {
     let mutants_dir = MUTANTS_DIR_CANDIDATES
         .iter()
         .copied()
-        .find(|cand| !list_safe_files_with_ext(dir, cand, "diff").is_empty())
+        .find(|cand| !list_safe_files_recursive(dir, cand, "diff", 1).is_empty())
         .or_else(|| {
             MUTANTS_DIR_CANDIDATES
                 .iter()
@@ -682,41 +682,6 @@ fn is_safe_dir(root: &Path, rel: &str) -> bool {
     resolve_safe_path(root, rel).is_some_and(|(_, meta)| meta.is_dir())
 }
 
-/// Lists immediate non-symlink regular files with extension `ext` under `rel_dir`,
-/// sorted lexicographically as relative POSIX paths.
-fn list_safe_files_with_ext(root: &Path, rel_dir: &str, ext: &str) -> Vec<String> {
-    let Some((dir_path, meta)) = resolve_safe_path(root, rel_dir) else {
-        return Vec::new();
-    };
-    if !meta.is_dir() {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(&dir_path) else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() || ft.is_symlink() {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        if Path::new(name).extension().and_then(|e| e.to_str()) == Some(ext) {
-            files.push(format!("{rel_dir}/{name}"));
-        }
-    }
-    files.sort();
-    files
-}
-
 /// Lists non-symlink regular files with extension `ext` recursively under `rel_dir`
 /// up to `max_depth` levels (`1` = direct children only, `2` = direct children and
 /// immediate subdirectories), sorted lexicographically as relative POSIX paths.
@@ -745,9 +710,6 @@ fn collect_safe_files_recursive(
     remaining_depth: usize,
     out: &mut Vec<String>,
 ) {
-    if remaining_depth == 0 {
-        return;
-    }
     let Ok(entries) = std::fs::read_dir(dir_path) else {
         return;
     };

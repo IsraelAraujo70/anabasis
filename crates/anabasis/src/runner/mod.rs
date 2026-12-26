@@ -1044,7 +1044,7 @@ pub(super) fn step_kind(step: &Step) -> &'static str {
     }
 }
 
-pub(super) fn method_name(method: HttpMethod) -> &'static str {
+pub(crate) fn method_name(method: HttpMethod) -> &'static str {
     match method {
         HttpMethod::Get => "GET",
         HttpMethod::Post => "POST",

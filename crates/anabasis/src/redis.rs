@@ -382,25 +382,20 @@ impl RedisClient {
     /// Executes `SET key value [EX ttl_s]`.
     pub fn set_ex(&mut self, key: &str, value: &str, ttl_s: Option<u64>) -> Result<()> {
         validate_set_args(key, value, ttl_s, "ttl_s")?;
-        let ttl_str = ttl_s.map(|t| t.to_string());
-        let mut args: Vec<&[u8]> = vec![b"SET", key.as_bytes(), value.as_bytes()];
-        if let Some(t) = &ttl_str {
-            args.extend([b"EX".as_slice(), t.as_bytes()]);
-        }
-        let reply = self.command(&args)?.as_text()?;
-        if reply.as_deref() != Some("OK") {
-            bail!("SET {key} replied {reply:?}");
-        }
-        Ok(())
+        self.set(key, value, b"EX", ttl_s)
     }
 
     /// Executes `SET key value [PX ttl_ms]`.
     pub fn set_px(&mut self, key: &str, value: &str, ttl_ms: Option<u64>) -> Result<()> {
         validate_set_args(key, value, ttl_ms, "ttl_ms")?;
-        let ttl_str = ttl_ms.map(|t| t.to_string());
+        self.set(key, value, b"PX", ttl_ms)
+    }
+
+    fn set(&mut self, key: &str, value: &str, unit: &[u8], ttl: Option<u64>) -> Result<()> {
+        let ttl = ttl.map(|t| t.to_string());
         let mut args: Vec<&[u8]> = vec![b"SET", key.as_bytes(), value.as_bytes()];
-        if let Some(t) = &ttl_str {
-            args.extend([b"PX".as_slice(), t.as_bytes()]);
+        if let Some(t) = &ttl {
+            args.extend([unit, t.as_bytes()]);
         }
         let reply = self.command(&args)?.as_text()?;
         if reply.as_deref() != Some("OK") {
