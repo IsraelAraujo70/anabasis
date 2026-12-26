@@ -587,7 +587,7 @@ pub(super) fn resolve_database_url(db: &DatabaseConfig, guard: &EnvGuardConfig) 
     if let Some(url) = &db.url {
         // Nothing fills in a template here, so what is used is what is written.
         if db.kind == DatabaseKind::Postgres {
-            env_guard::validate_postgres_dsn(url, guard).context("database.url")?;
+            env_guard::validate_postgres_url(url, guard).context("database.url")?;
         }
         return Ok(url.clone());
     }

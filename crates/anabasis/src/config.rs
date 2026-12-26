@@ -1154,6 +1154,10 @@ impl ProjectConfig {
                 DatabaseKind::Mysql => self.validate_mysql_url(label, url)?,
                 // One with a template is looked at when it is filled in and used.
                 DatabaseKind::Postgres if url.contains("{{") => {}
+                // `url` may be only for the programs of the project; `admin_url` is used here.
+                DatabaseKind::Postgres if label == "database.url" => {
+                    env_guard::validate_postgres_url(url, &self.env_guard).context(label)?;
+                }
                 DatabaseKind::Postgres => {
                     env_guard::validate_postgres_dsn(url, &self.env_guard).context(label)?;
                 }
@@ -1935,8 +1939,14 @@ database:
                 "should reject {bad_url}"
             );
         }
+        let prisma = "services: { api: { url: 'http://127.0.0.1:1' } }\ndatabase: { url: 'postgres://u:p@127.0.0.1:5432/shop?schema=public' }\n";
+        ProjectConfig::parse_str(prisma).unwrap();
         for (label, address) in [
             ("url", "postgres://u:p@127.0.0.1/shop?host=db.example.com"),
+            (
+                "url",
+                "postgres://u:p@127.0.0.1/shop?schema=public&host=db.example.com",
+            ),
             ("admin_url", "postgres://postgres:p@db.example.com/postgres"),
             ("admin_url", "host=db.example.com user=postgres"),
         ] {

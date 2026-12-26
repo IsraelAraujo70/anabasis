@@ -404,7 +404,7 @@ impl SlotContext {
             let rendered = self.render_template(url, "", &empty)?;
             env_guard::validate_dsn_url(&rendered, &config.env_guard)?;
             if db.kind == DatabaseKind::Postgres {
-                env_guard::validate_postgres_dsn(&rendered, &config.env_guard)
+                env_guard::validate_postgres_url(&rendered, &config.env_guard)
                     .context("database.url")?;
             }
             return Ok(Some(rendered));

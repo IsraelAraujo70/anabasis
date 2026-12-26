@@ -959,4 +959,6 @@ fn a_template_in_the_address_of_the_database_does_not_hide_a_remote_host() {
     let why = format!("{:#}", why.unwrap_err());
     assert!(why.contains("loopback"), "{why}");
     address("postgres://u:p@127.0.0.1/shop?application_name={{run_id}}").unwrap();
+    // The form that Prisma writes: for the `reset` of the project, when no step has SQL.
+    address("postgres://u:p@127.0.0.1:5432/shop?schema=public").unwrap();
 }
