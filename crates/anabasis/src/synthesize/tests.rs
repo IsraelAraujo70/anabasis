@@ -995,7 +995,7 @@ fn an_action_map_says_what_is_wrong_and_what_to_write() {
             "{yaml}\n  expected: {part}\n  got: {err}"
         );
     }
-    let reads = "\nformal: { initial: { state: { x: { from: probe.p.x } } } }";
+    let reads = "\nformal: { probes: { p: { type: sql, query: SELECT 1 } }, initial: { state: { x: { from: probe.p.x } } } }";
     for yaml in [
         "calls: { A: { GET: api/confirm, expect: 200, has_effect: true } }",
         "calls: { A: { type: sqs, action: send_message, queue: q } }",
@@ -1390,4 +1390,140 @@ personas:
         let found = problems(wrong);
         assert!(found.contains(part), "{wrong}\n{found}");
     }
+}
+
+/// A name that some step may save is never refused, also when the model gives a part of it.
+#[test]
+fn only_a_name_that_nothing_saves_is_refused() {
+    let map = |save: &str, probe: &str, state: &str| {
+        ActionMap::parse_str(&format!(
+            r#"
+requires: {{ services: [shop] }}
+formal:
+  probes:
+    order: {probe}
+    spare: {{ type: sql, query: "SELECT '{{{{gone}}}}'" }}
+  observe_defaults: {{ probes: [order], state: {{ paid: {state} }} }}
+calls:
+  Pay:
+    POST: shop/pay
+    expect: 200
+    save: {save}
+"#
+        ))
+        .map_err(|e| format!("{e:#}"))
+    };
+    let read = "{ from: probe.order.paid }";
+    let sql = |name: &str| format!("{{ type: sql, query: \"SELECT '{name}'\" }}");
+    for (save, probe, state) in [
+        ("{ id: id }", sql("{{id}}"), read),
+        ("{ \"id_{{param.0}}\": id }", sql("{{id_t1}}"), read),
+        ("{ id: id }", sql("x"), "{ from: \"var.{{id}}\" }"),
+        (
+            "{ id: id }",
+            sql("x"),
+            "{ \"{{id}}\": { from: probe.order.paid } }",
+        ),
+        (
+            "{ id: id }",
+            "{ type: dynamodb, action: scan, table: \"t-{{run_id}}-{{containers.db.port}}\" }"
+                .into(),
+            read,
+        ),
+        ("{ run_id: id }", sql("{{run_id}}"), read),
+        ("{ action: id }", sql("{{action}}"), read),
+    ] {
+        let ok = map(save, &probe, state);
+        assert!(ok.is_ok(), "{save} {probe} {state}: {}", ok.unwrap_err());
+    }
+    for (probe, state, says) in [
+        (
+            sql("{{di}}"),
+            read,
+            "formal.probes.order: nothing saves '{{di}}'",
+        ),
+        (
+            sql("{{run_id}}"),
+            read,
+            "a probe of type sql does not know '{{run_id}}'",
+        ),
+        (
+            sql("{{slot}}"),
+            read,
+            "Only probes of type exec, dynamodb and sqs",
+        ),
+        (
+            sql("x"),
+            "{ from: var.di }",
+            "formal.observe_defaults: nothing saves '{{di}}'",
+        ),
+        (
+            "{ type: dynamodb, action: scan, table: \"t-{{run_di}}\" }".into(),
+            read,
+            "nothing saves '{{run_di}}'",
+        ),
+        (
+            sql("{{param.0}}"),
+            read,
+            "formal.probes.order: '{{param.0}}' is of one step",
+        ),
+        (
+            sql("{{action}}"),
+            read,
+            "formal.probes.order: '{{action}}' is of one step",
+        ),
+        (
+            sql("x"),
+            "\"{{state.x}}\"",
+            "formal.observe_defaults: '{{state.x}}' is of one step",
+        ),
+        (
+            sql("x"),
+            "{ from: probe.oredr.paid }",
+            "there is no probe 'oredr'",
+        ),
+    ] {
+        let why = map("{ id: id }", &probe, state).unwrap_err();
+        assert!(why.contains(says), "wanted {says}: {why}");
+        assert!(!why.contains("gone"), "{why}");
+    }
+}
+
+/// The names in the `observe` of a step are looked at too, also with a part that the model gives.
+#[test]
+fn the_names_of_every_step_are_looked_at() {
+    let map = |name: &str, own: &str| {
+        ActionMap::parse_str(&format!(
+            r#"
+requires: {{ services: [shop] }}
+formal:
+  probes: {{ order: {{ type: sql, query: "SELECT '{name}'" }} }}
+  observe_defaults: {{ probes: [order], state: {{ paid: {{ from: probe.order.paid }} }} }}
+calls:
+  Pay:
+    steps:
+      - type: http
+        service: shop
+        method: POST
+        path: /pay
+        expect: {{ status: 200 }}
+        save: {{ id_t1: id }}
+      - type: http
+        service: shop
+        method: POST
+        path: /b
+        expect: {{ status: 200 }}
+        observe: {{ state: {{ seen: {{ from: "{own}" }} }} }}
+"#
+        ))
+        .map_err(|e| format!("{e:#}"))
+    };
+    let ok = map("{{id_t1}}", "var.id_{{param.0}}");
+    assert!(ok.is_ok(), "{}", ok.unwrap_err());
+    let why = map("{{maed}}", "var.typo_{{param.0}}").unwrap_err();
+    assert!(why.contains("nothing saves '{{maed}}'"), "{why}");
+    assert!(
+        why.contains("calls.Pay: observe: nothing saves '{{typo_*}}'"),
+        "{why}"
+    );
 }

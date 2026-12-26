@@ -193,6 +193,10 @@ pub struct ExploreReport {
     /// Walks from a state in which the model has nothing to ask of the service.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub empty_walks: usize,
+    /// Walks that passed and took no value from the service, so any service would pass them. When
+    /// they are all that passed, the result is not green.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub read_nothing: usize,
     /// Requests for an action the model forbids in the state they were sent in.
     #[serde(default)]
     pub forbidden_calls: usize,
@@ -236,6 +240,7 @@ impl ExploreReport {
             || self.never_controlled()
             || !self.answered_enough()
             || !self.never_asked().is_empty()
+            || self.nothing_read()
         {
             ExploreStatus::Inconclusive
         } else if !self.missing_required.is_empty() {
@@ -243,6 +248,41 @@ impl ExploreReport {
         } else {
             ExploreStatus::Pass
         }
+    }
+
+    /// No walk that passed took a value from the service.
+    fn nothing_read(&self) -> bool {
+        self.passed_runs > 0 && self.read_nothing == self.passed_runs
+    }
+
+    /// The service was not seen doing any action: what was seen, the test did.
+    fn nothing_done(&self) -> bool {
+        self.passed_runs > 0 && self.covered_actions.is_empty()
+    }
+
+    /// Says, with what the runs warned of, how little the walks that passed say of the service.
+    pub(super) fn with_own_warnings(mut self) -> Self {
+        let mut own = Vec::new();
+        if self.nothing_done() {
+            let why = match self.simulated_actions.is_empty() {
+                true => "`gaps` says why",
+                false => "the test did what was seen, under 'simulated' of the action map",
+            };
+            own.push(format!(
+                "no action was seen done by the service, so the walks that passed do not say that it \
+                 works: {why}"
+            ));
+        }
+        if self.read_nothing > 0 {
+            own.push(format!(
+                "{} of {} walks that passed read nothing of the service, so any service would pass \
+                 them: a name that no step of theirs had saved, or a value that `omit_if_null` left out",
+                self.read_nothing, self.passed_runs
+            ));
+        }
+        own.append(&mut self.warnings);
+        self.warnings = own;
+        self
     }
 
     /// The actions whose refusal was only ever passed over.
@@ -353,6 +393,7 @@ impl ExploreReport {
                 .map(|warning| redact::text(warning, &[]))
                 .collect(),
             empty_walks: self.empty_walks,
+            read_nothing: self.read_nothing,
             forbidden_calls: self.forbidden_calls,
             forbidden_skipped: self
                 .forbidden_skipped
@@ -397,6 +438,9 @@ impl ExploreReport {
                 "INCONCLUSIVE (no bug, but never asked for where the model forbids it: {})",
                 clean.never_asked().join(", ")
             )
+        } else if clean.nothing_read() {
+            "INCONCLUSIVE (no bug, but no walk that passed read anything of the service)"
+                .to_string()
         } else if clean.passed_runs > 0 && !clean.missing_required.is_empty() {
             let names: Vec<&str> = clean
                 .missing_required
@@ -408,10 +452,17 @@ impl ExploreReport {
                 names.join(", ")
             )
         } else if clean.passed_runs > 0 && clean.inconclusive_runs > 0 {
+            let done = if clean.nothing_done() {
+                ", and no action seen done by the service"
+            } else {
+                ""
+            };
             format!(
-                "PASS (no bugs discovered; {} of {} walks gave no answer, accepted by --allow-unanswered {})",
+                "PASS (no bugs discovered{done}; {} of {} walks gave no answer, accepted by --allow-unanswered {})",
                 clean.inconclusive_runs, clean.iterations, clean.allow_unanswered
             )
+        } else if clean.nothing_done() {
+            "PASS (no bugs discovered, and no action seen done by the service)".to_string()
         } else if clean.passed_runs > 0 {
             "PASS (no bugs discovered)".to_string()
         } else {
@@ -714,6 +765,7 @@ pub(super) fn build_explore_report(
         repeated_walks: None,
         warnings: Vec::new(),
         empty_walks: 0,
+        read_nothing: 0,
         forbidden_calls,
         forbidden_skipped: Vec::new(),
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
