@@ -222,6 +222,17 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
         assert!(why.contains("loopback"), "{why}");
     }
 
+    // The text of one that was looked at, with another database, may be of another host.
+    for address in [
+        "host=127.0.0.1 user=postgres dbname='postgres hostaddr=10.0.0.7 application_name=x'",
+        "postgres://10.0.0.7:5432/x@127.0.0.1/postgres?user=admin",
+    ] {
+        remote.database.as_mut().unwrap().admin_url = Some(address.into());
+        ctx2.database_admin_url(&remote).unwrap();
+        let why = ctx2.database_admin_url_for_db(&remote, "shop").unwrap_err();
+        assert!(format!("{why:#}").contains("loopback"), "{why:#}");
+    }
+
     // Unknown placeholder fails, Go-template `{{.State}}` passes through untouched.
     let empty = BTreeMap::new();
     assert!(
@@ -890,6 +901,25 @@ fn down_stops_the_process_of_the_pid_file_and_no_other() {
     assert!(!alive && said.contains("'api' stopped"), "{said}");
     let (alive, said) = down(Duration::from_secs(3600));
     assert!(alive && said.contains("left alone"), "{said}");
+}
+
+/// A name of the configuration is only a name, whatever is in it.
+#[test]
+fn a_name_does_not_add_options_to_the_address_of_the_database() {
+    let config = "services: { api: { url: 'http://127.0.0.1:1' } }\ndatabase:\n  port: 5432\n  \
+                  database: 'shop hostaddr=10.0.0.7'\n  \
+                  role: { name: 'a host=db.example.com', password: \"it's hostaddr=10.0.0.7\" }\n";
+    let config = ProjectConfig::parse_str(config).unwrap();
+    let dsn = postgres_dsn(config.database.as_ref().unwrap(), 5432).unwrap();
+    let read: postgres::Config = dsn.parse().unwrap();
+    assert_eq!(
+        read.get_hosts(),
+        [postgres::config::Host::Tcp("127.0.0.1".into())]
+    );
+    assert!(read.get_hostaddrs().is_empty());
+    assert_eq!(read.get_dbname(), Some("shop hostaddr=10.0.0.7"));
+    assert_eq!(read.get_user(), Some("a host=db.example.com"));
+    assert_eq!(read.get_password(), Some(&b"it's hostaddr=10.0.0.7"[..]));
 }
 
 /// The address with another database is made from one that was already looked at.

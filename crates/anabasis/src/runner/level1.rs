@@ -18,7 +18,7 @@ use crate::config::{
 use crate::containers::RunningContainers;
 use crate::env_guard;
 use crate::interleave::{self, PgProxy};
-use crate::lifecycle::{SlotContext, resolve_under};
+use crate::lifecycle::{SlotContext, postgres_dsn, resolve_under};
 use crate::mysql_db;
 use crate::provider::{self, RunningProviders};
 use crate::redact::{self, EvidenceWriter};
@@ -597,18 +597,7 @@ pub(super) fn resolve_database_url(db: &DatabaseConfig, guard: &EnvGuardConfig) 
     if db.kind == DatabaseKind::Mysql {
         return mysql_db::url_of(db, port);
     }
-    let dbname = db
-        .database
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("database requires url or database name"))?;
-    let mut dsn = format!(
-        "host={} port={port} dbname={dbname} connect_timeout=5",
-        db.host
-    );
-    if let Some(role) = &db.role {
-        dsn.push_str(&format!(" user={} password={}", role.name, role.password));
-    }
-    Ok(dsn)
+    postgres_dsn(db, port)
 }
 
 /// Resolves a [`RedisConfig`] into a loopback [`RedisEndpoint`].

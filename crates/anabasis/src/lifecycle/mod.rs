@@ -52,6 +52,7 @@ pub(super) const SLOT_WAIT_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const DEFAULT_PORT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub use context::SlotContext;
+pub(crate) use database::postgres_dsn;
 pub use database::{TemplateStatus, validate_pg_ident};
 pub(crate) use process::run_command_with_timeout;
 pub use state::{MutantSlotGuard, SlotInstance, SlotReservation};

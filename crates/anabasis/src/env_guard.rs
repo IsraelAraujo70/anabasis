@@ -705,6 +705,10 @@ pub fn validate_postgres_dsn(dsn: &str, config: &EnvGuardConfig) -> Result<()> {
         #[cfg(unix)]
         Host::Unix(_) => true,
     };
+    // Without a host, `psql` and others take the one of `PGHOST`.
+    if parsed.get_hosts().is_empty() && parsed.get_hostaddrs().is_empty() {
+        bail!("it has to name a host (unless env_guard.allow_non_loopback_services is true)");
+    }
     if !parsed.get_hosts().iter().all(is_local)
         || !parsed.get_hostaddrs().iter().all(|addr| addr.is_loopback())
     {
@@ -1344,6 +1348,8 @@ mod tests {
             "postgres://u:secret@prod.db:5432/db",
             "postgres://u:secret@127.0.0.1/db?hostaddr=10.0.0.7",
             "host=localhost,prod.db user=u password=secret",
+            "postgres:///db?user=u&password=secret",
+            "dbname=db user=u password=secret",
             "postgres://u:secret@127.0.0.1/db?host=prod.db",
             "postgres://u:secret@localhost,prod.db/db",
             "host=prod.db user=u password=secret",

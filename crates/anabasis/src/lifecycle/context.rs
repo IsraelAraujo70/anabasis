@@ -13,7 +13,7 @@ use crate::mysql_db;
 use crate::redis::RedisEndpoint;
 use crate::runner;
 
-use super::database::{override_pg_dbname, quote_libpq_value};
+use super::database::{override_pg_dbname, postgres_dsn};
 use super::util::{absolutize_path, random_hex_32, resolve_under, short_sha};
 
 static TEMPLATE_TOKEN_RE: LazyLock<Regex> =
@@ -415,22 +415,7 @@ impl SlotContext {
         if db.kind == DatabaseKind::Mysql {
             return mysql_db::url_of(db, port).map(Some);
         }
-        let dbname = db
-            .database
-            .as_deref()
-            .ok_or_else(|| anyhow!("database requires url or database name"))?;
-        let mut dsn = format!(
-            "host={} port={port} dbname={dbname} connect_timeout=5",
-            db.host
-        );
-        if let Some(role) = &db.role {
-            dsn.push_str(&format!(
-                " user={} password={}",
-                quote_libpq_value(&role.name),
-                quote_libpq_value(&role.password)
-            ));
-        }
-        Ok(Some(dsn))
+        postgres_dsn(db, port).map(Some)
     }
 
     /// Resolves the admin connection URL/DSN for template & database DDL.
@@ -472,7 +457,13 @@ impl SlotContext {
         let Some(base) = self.database_admin_url(config)? else {
             return Ok(None);
         };
-        Ok(Some(override_pg_dbname(&base, dbname)))
+        let address = override_pg_dbname(&base, dbname);
+        // Looked at again: what was cut out of the text may have been a piece of a password.
+        if (config.database.as_ref()).is_some_and(|db| db.kind == DatabaseKind::Postgres) {
+            env_guard::validate_postgres_dsn(&address, &config.env_guard)
+                .with_context(|| format!("database.admin_url, with '{dbname}' as the database"))?;
+        }
+        Ok(Some(address))
     }
 
     /// Resolves the loopback [`RedisEndpoint`] for this slot.
