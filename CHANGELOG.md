@@ -11,6 +11,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 **Fixed**
 
 - **On Linux, what a provider started ends with it.** Of a provider that a shell or `npm run` starts, only that first process was ended, so the server stayed and kept the port, also after a run that failed. The next run said that the port was in use.
+- **A provider whose port is of another program has a `warning`.** When the server of a shell died because another program took its port, and the shell went on, that program was taken for the provider without a word.
 
 ## 5.0.0 - 2026-12-26
 
