@@ -1,10 +1,15 @@
 //! MySQL against a real server, 5.7 or 8: the clean database of each run, and what an old one has.
 //! `ANABASIS_TEST_MYSQL_ADMIN_URL=mysql://root:password@127.0.0.1:3306` turns these on.
 
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/live_env.rs"]
 mod live_env;
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use anabasis::cause::Cause;
 use anabasis::config::ProjectConfig;
@@ -65,12 +70,17 @@ ALTER TABLE sale AUTO_INCREMENT = 50;
 struct Server {
     admin: String,
     port: u16,
+    _alone: std::sync::MutexGuard<'static, ()>,
 }
 
 fn server() -> Option<Server> {
-    let admin = live_env::require_mysql_admin_url("live_mysql")?;
+    let (admin, alone) = live_env::require_mysql_admin_url("live_mysql")?;
     let port = Opts::from_url(&admin).unwrap().get_tcp_port();
-    Some(Server { admin, port })
+    Some(Server {
+        admin,
+        port,
+        _alone: alone,
+    })
 }
 
 /// A database of one test, its template and its role. All of it goes when the test ends.
@@ -99,7 +109,7 @@ impl Drop for Shop {
 impl Shop {
     fn new(server: &Server, test: &str, sql: &[&str]) -> Self {
         let name = format!("t{}_{test}", std::process::id());
-        let config = ProjectConfig::parse_str(&format!(
+        let yaml = format!(
             r#"
 services: {{ api: {{ url: "http://127.0.0.1:19090" }} }}
 lifecycle: {{ up: "true" }}
@@ -112,9 +122,10 @@ database:
   role: {{ name: {name}_qa, password: "verify-p@ss'w\\rd" }}
 "#,
             server.port, server.admin
-        ))
-        .unwrap();
+        );
+        let config = ProjectConfig::parse_str(&yaml).unwrap();
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("anabasis.yaml"), yaml).unwrap();
         let root = dir.path().to_path_buf();
         let ctx = SlotContext::new(&config, 0, SHA, root.join("work"), root.clone()).unwrap();
         let bench = Workbench::from_config(config, root, None, None, None).unwrap();
@@ -159,6 +170,17 @@ database:
 
     fn clone_it(&self) {
         self.bench.clone_from_template(&self.ctx).unwrap();
+    }
+
+    /// Whether it was put back. The defect of 5.7 is the one error that it may answer, and only there.
+    fn clone_beside_others(&self) -> bool {
+        let Err(why) = self.bench.clone_from_template(&self.ctx) else {
+            return true;
+        };
+        let is_defect = why.to_string().contains("MySQL 5.7 has this defect");
+        assert!(is_defect && is_5_7(&mut self.conn()), "{why:#}");
+        eprintln!("{why:#}");
+        false
     }
 
     /// Runs the steps, as the role of the configuration.
@@ -348,6 +370,145 @@ fn each_run_gets_the_database_as_the_template_has_it() {
         assert_eq!(dump(&shop, &shop.name), clean, "{change}");
     }
     assert_eq!(made(&mut shop.conn_to(&shop.name)), before);
+}
+
+/// 5.7 keeps one in some tens of the connections that are killed while four clients come and go, with
+/// what it had locked. 8.0 wakes it. The error is of the environment: nothing was tested.
+#[test]
+fn a_killed_connection_that_the_server_keeps_is_an_error() {
+    let Some(server) = server() else { return };
+    let shop = old_shop(&server, "kept");
+    let mut admin = shop.conn();
+    let steps = [sql("SELECT COUNT(*) AS n FROM customer")];
+    let spec = json!({ "id": "kept", "title": "kept", "source": "test", "steps": steps });
+    let file = shop.dir.path().join("kept.yaml");
+    std::fs::write(&file, spec.to_string()).unwrap();
+    // Without a repository the template is made of the database again, which waits for the lock.
+    shop.make_template().unwrap();
+    let config = shop.dir.path().join("anabasis.yaml");
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let up = r#"up: "true""#;
+    let yaml = yaml.replace(up, &format!(r#"{up}, template: "true""#));
+    std::fs::write(&config, yaml).unwrap();
+    let run = || {
+        let (code, _, result, log) = cli::run_cli(&config, &["run", file.to_str().unwrap()]);
+        (code, result, log)
+    };
+    let (code, result, log) = run();
+    assert_eq!(code, 0, "{result} {log}");
+    if !is_5_7(&mut admin) {
+        return;
+    }
+    // Only rows are put back, and then the tables too.
+    for (change, holds) in [
+        ("SELECT 1", "SELECT GET_LOCK('nightly', 0)"),
+        (
+            "ALTER TABLE customer ADD extra INT",
+            "START TRANSACTION; UPDATE customer SET note = 'held'",
+        ),
+    ] {
+        all(&mut shop.conn_to(&shop.name), change);
+        let (id, _holder) = kept_connection(&shop, &mut admin, holds);
+        let (code, result, log) = run();
+        assert_eq!(code, 2, "{result} {log}");
+        assert_eq!(result["outcome"], "inconclusive", "{result}");
+        assert_eq!(result["cause"], "environment", "{result}");
+        let why = result["summary"].as_str().unwrap();
+        let who = format!("connection {id} of the user 'root' was closed, and MySQL still has it");
+        assert!(why.contains(&who), "{why}");
+        assert!(why.contains("restart MySQL"), "{why}");
+        // Its wait_timeout.
+        let since = Instant::now();
+        while is_listed(&mut admin, id) {
+            assert!(since.elapsed() < Duration::from_secs(60), "it never ended");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (code, result, log) = run();
+        assert_eq!(code, 0, "{result} {log}");
+    }
+}
+
+fn is_5_7(conn: &mut Conn) -> bool {
+    let version: Option<String> = conn.query_first("SELECT VERSION()").unwrap();
+    version.unwrap().starts_with("5.7")
+}
+
+fn is_listed(admin: &mut Conn, id: u32) -> bool {
+    let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ?";
+    admin.exec_first::<u8, _, _>(sql, (id,)).unwrap().is_some()
+}
+
+/// Kills services that have something locked, while others connect, until the server keeps one.
+fn kept_connection(shop: &Shop, admin: &mut Conn, holds: &str) -> (u32, Conn) {
+    let began = Instant::now();
+    let done = AtomicBool::new(false);
+    let is_done = || done.load(Relaxed) || began.elapsed() > Duration::from_secs(60);
+    let kept = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut open = VecDeque::new();
+                while !is_done() {
+                    open.push_back(shop.conn());
+                    if open.len() > 8 {
+                        open.pop_front();
+                    }
+                }
+            });
+        }
+        while !is_done() {
+            let mut holder = shop.conn_to(&shop.name);
+            let id = holder.connection_id();
+            all(&mut holder, "SET SESSION wait_timeout = 20");
+            all(&mut holder, holds);
+            std::thread::sleep(Duration::from_millis(5));
+            admin.query_drop(format!("KILL {id}")).unwrap();
+            let killed = Instant::now();
+            while is_listed(admin, id) {
+                if killed.elapsed() > Duration::from_millis(300) {
+                    done.store(true, Relaxed);
+                    return Some((id, holder));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        None
+    });
+    kept.expect("the server ended every one")
+}
+
+/// As two projects do on one server. Each one reads the triggers of the server, and closes who is in
+/// its own database.
+#[test]
+fn two_databases_are_put_back_at_the_same_time() {
+    const ROUNDS: usize = 60;
+    let Some(server) = server() else { return };
+    let shops = ["one", "two"].map(|test| old_shop(&server, test));
+    let rounds = std::thread::scope(|scope| {
+        let both = shops.each_ref().map(|shop| {
+            scope.spawn(|| {
+                shop.make_template().unwrap();
+                if !shop.clone_beside_others() {
+                    return 0;
+                }
+                let clean = dump(shop, &shop.name);
+                for round in 0..ROUNDS {
+                    let mut service = shop.conn_to(&shop.name);
+                    all(&mut service, "INSERT INTO import_line VALUES ('B', 1)");
+                    if !shop.clone_beside_others() {
+                        return round;
+                    }
+                    assert!(service.query_drop("SELECT 1").is_err(), "it was closed");
+                }
+                assert_eq!(dump(shop, &shop.name), clean);
+                ROUNDS
+            })
+        });
+        both.map(|shop| shop.join().unwrap())
+    });
+    let stopped = rounds.iter().filter(|done| **done < ROUNDS).count();
+    println!("stopped by the defect of 5.7: {stopped} of 2, after {rounds:?} rounds");
+    // Or the error could hide that nothing was put back.
+    assert!(rounds.iter().any(|done| *done >= ROUNDS / 2), "{rounds:?}");
 }
 
 #[test]

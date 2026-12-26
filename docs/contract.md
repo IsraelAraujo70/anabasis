@@ -302,6 +302,19 @@ procedures and functions. From the second run on, when the definitions are still
 template, only the rows are put back, in one transaction. The connections of the services are closed
 first, so a pool has to reconnect, as with Postgres.
 
+What is closed is what is surely of that database: every connection of `role`, one that was seen at rest
+there, and one that stays there with the same statement for 2 s. A server may be shared with another
+project, and 5.7 says that whoever reads its triggers is in each database in turn, so a connection that
+is only passing by is left alone, and so is one whose statement reads definitions (`SHOW`,
+`information_schema`), however long it takes. When one is still there after 8 s, the database is not put
+back, and the error names the connection, its user and what it runs. Let the services connect with
+`role`, and all of theirs are closed.
+
+MySQL 5.7 has a defect that anabasis cannot go around: when a connection is killed at the instant that
+another one comes, the server may keep it, with whatever it had locked. Another KILL does not end it, so
+the database is not put back, the run is inconclusive, and the error says to restart MySQL. 8.0 did not do
+it once in 6,000. So do not share a 5.7 server between projects that run at the same time.
+
 - Every row is copied, so keep the template small: the rows that the specs need.
 - Give the data a memory disk. The time goes in writing tables: `docker run --tmpfs /var/lib/mysql
   mysql:8.0 --skip-log-bin --innodb-flush-log-at-trx-commit=0`.

@@ -306,7 +306,8 @@ impl Workbench {
             anyhow!("database.template requires database.admin_url or database.port")
         })?;
         if db.kind == DatabaseKind::Mysql {
-            return mysql::empty_clone(&mut mysql::admin(&admin_url)?, template, dbname);
+            let to = mysql::Place::of(db, dbname);
+            return mysql::empty_clone(&mut mysql::admin(&admin_url)?, template, to);
         }
         postgres::Client::connect(&admin_url, postgres::NoTls)
             .context("failed to connect to Postgres admin database to drop the last clone")?
@@ -348,7 +349,7 @@ impl Workbench {
         );
         if db.kind == DatabaseKind::Mysql {
             let mut admin = mysql::admin(&admin_url)?;
-            mysql::clone_template(&mut admin, template_name, dbname)?;
+            mysql::clone_template(&mut admin, template_name, mysql::Place::of(db, dbname))?;
             mysql::grant_role(&mut admin, db, dbname)?;
             return Ok(Some(cloned));
         }

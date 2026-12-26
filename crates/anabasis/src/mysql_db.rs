@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_statement_that_takes_too_long_is_stopped_in_the_server_too() {
-        let Some(admin) = crate::live_env::require_mysql_admin_url("mysql_db") else {
+        let Some((admin, _alone)) = crate::live_env::require_mysql_admin_url("mysql_db") else {
             return;
         };
         let url = format!("{}/mysql", admin.trim_end_matches('/'));

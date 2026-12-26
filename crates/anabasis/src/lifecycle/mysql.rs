@@ -2,7 +2,7 @@
 //! server copies every object of one database into another, or only the rows when the rest did not
 //! change, and a table in the template says of which commit it is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -11,6 +11,7 @@ use mysql::prelude::Queryable;
 
 use crate::config::DatabaseConfig;
 use crate::mysql_db;
+use crate::redact;
 
 use super::database::{TemplateStatus, validate_pg_ident};
 
@@ -34,6 +35,20 @@ pub(super) fn admin(url: &str) -> Result<Conn> {
     // variable, and always answers the one of now.
     let _ = conn.query_drop("SET SESSION information_schema_stats_expiry = 0");
     Ok(conn)
+}
+
+/// A database to put back, and the role of the project, which reaches no other one.
+#[derive(Clone, Copy)]
+pub(super) struct Place<'a> {
+    database: &'a str,
+    role: Option<&'a str>,
+}
+
+impl<'a> Place<'a> {
+    pub(super) fn of(db: &'a DatabaseConfig, database: &'a str) -> Self {
+        let role = db.role.as_ref().map(|role| role.name.as_str());
+        Self { database, role }
+    }
 }
 
 pub(super) fn template_status(
@@ -74,7 +89,15 @@ pub(super) fn make_template(
         Some(from) => {
             let shape = Shape::of(conn, from)?
                 .ok_or_else(|| anyhow!("there is no database '{from}' to make a template of"))?;
-            create_copy(conn, &shape, template)?;
+            let role = None;
+            create_copy(
+                conn,
+                &shape,
+                Place {
+                    database: template,
+                    role,
+                },
+            )?;
         }
         None if template_status(conn, template, stamp)? == TemplateStatus::Missing => {
             bail!("lifecycle.template did not create the database '{template}'")
@@ -95,62 +118,145 @@ pub(super) fn make_template(
 
 /// Puts the database back as the template has it. When only rows changed since the last time, only
 /// rows are put back, in one transaction, which is many times faster than new tables.
-pub(super) fn clone_template(conn: &mut Conn, template: &str, database: &str) -> Result<()> {
+pub(super) fn clone_template(conn: &mut Conn, template: &str, to: Place<'_>) -> Result<()> {
     let clean = Shape::of(conn, template)?
         .ok_or_else(|| anyhow!("there is no database '{template}' to copy"))?;
     clean.check_leaves_its_name_out()?;
     // What they still hold would keep even the definitions from being read.
-    close_connections(conn, database)?;
-    match Shape::of(conn, database)? {
-        Some(now) if now.is_like(&clean) => refill(conn, &now, Some(&clean)),
-        _ => create_copy(conn, &clean, database),
+    close_connections(conn, to)?;
+    match Shape::of(conn, to.database)? {
+        Some(now) if now.is_like(&clean) => refill(conn, &now, Some(&clean), to),
+        _ => create_copy(conn, &clean, to),
     }
 }
 
 /// Takes every row out of the database until [`clone_template`] fills it again, or drops it when
 /// its tables are not those of the template.
-pub(super) fn empty_clone(conn: &mut Conn, template: &str, database: &str) -> Result<()> {
+pub(super) fn empty_clone(conn: &mut Conn, template: &str, to: Place<'_>) -> Result<()> {
     let clean = Shape::of(conn, template)?;
-    close_connections(conn, database)?;
-    match (Shape::of(conn, database)?, clean) {
-        (Some(now), Some(clean)) if now.is_like(&clean) => refill(conn, &now, None),
-        _ => drop_database(conn, database),
+    close_connections(conn, to)?;
+    match (Shape::of(conn, to.database)?, clean) {
+        (Some(now), Some(clean)) if now.is_like(&clean) => refill(conn, &now, None, to),
+        _ => drop_database(conn, to),
     }
 }
 
 /// Drops a database, and first closes whatever a service still has open in it.
-fn drop_database(conn: &mut Conn, name: &str) -> Result<()> {
-    close_connections(conn, name)?;
+fn drop_database(conn: &mut Conn, place: Place<'_>) -> Result<()> {
+    close_connections(conn, place)?;
+    let name = place.database;
     conn.query_drop(format!("DROP DATABASE IF EXISTS `{name}`"))
         .with_context(|| format!("failed to drop the database '{name}'"))
 }
 
-fn close_connections(conn: &mut Conn, name: &str) -> Result<()> {
-    let own = conn.connection_id();
-    let until = Instant::now() + Duration::from_secs(5);
+/// A connection that was in a database in every look since the first of these.
+struct Seen {
+    /// `Sleep`, `Query`, `Killed`...
+    command: String,
+    /// What it runs, which is nothing when it is at rest.
+    statement: String,
+    /// Since when it does that.
+    since: Instant,
+    /// It was at rest there in some look.
+    rested: bool,
+}
+
+/// Closes what the services have open in a database.
+///
+/// Where the server says that a connection is cannot be trusted while it runs something: 5.7 says
+/// that whoever reads the triggers of the server is in each database in turn, and that may be
+/// another project. So a connection is closed when there is no doubt: it is of the role, which can
+/// be nowhere else, or it was seen there at rest and has not left. In two looks, because the place
+/// and the statement that the server tells may be of two instants. Any other has to stay there with
+/// one statement for `HELD`. What is still there after `LEAVES` is an error, and not something to go
+/// on with.
+fn close_connections(conn: &mut Conn, place: Place<'_>) -> Result<()> {
+    const HELD: Duration = Duration::from_secs(2);
+    const LEAVES: Duration = Duration::from_secs(8);
+    let own = u64::from(conn.connection_id());
+    let began = Instant::now();
+    let mut before: BTreeMap<u64, Seen> = BTreeMap::new();
+    // Who comes later finds the database as any service that has just started does.
+    let mut first: Option<BTreeSet<u64>> = None;
     loop {
-        // Id, User, Host, db, ...
-        let all: Vec<mysql::Row> = conn.query("SHOW PROCESSLIST")?;
-        let open: Vec<u64> = (all.iter())
-            .filter(|row| {
-                let db: Option<String> = row.get::<Option<String>, _>(3).flatten();
-                db.is_some_and(|db| db.eq_ignore_ascii_case(name))
-            })
-            .filter_map(|row| row.get::<u64, _>(0))
-            .filter(|id| *id != u64::from(own))
-            .collect();
-        if open.is_empty() || Instant::now() >= until {
-            return Ok(());
-        }
-        for id in open {
-            match conn.query_drop(format!("KILL {id}")) {
-                // It ended by itself.
-                Err(mysql::Error::MySqlError(e)) if e.code == 1094 => {}
-                done => done.context("failed to close the connections of the services")?,
+        // Id, User, Host, db, Command, Time, State, Info
+        let all: Vec<mysql::Row> = conn.query("SHOW FULL PROCESSLIST")?;
+        let mut now = BTreeMap::new();
+        for row in &all {
+            let Some(id) = row.get::<u64, _>(0).filter(|id| *id != own) else {
+                continue;
+            };
+            // It may name the database in its statements, and be in none.
+            let is_role = place.role.is_some() && text(row, 1).as_deref() == place.role;
+            let is_there = text(row, 3).is_some_and(|db| db.eq_ignore_ascii_case(place.database));
+            if !is_role && !is_there {
+                continue;
             }
+            let command = text(row, 4).unwrap_or_default();
+            let at_rest = command == "Sleep";
+            let statement = text(row, 7).filter(|_| !at_rest).unwrap_or_default();
+            let last = before.remove(&id);
+            let since = (last.as_ref())
+                .filter(|seen| seen.command == command && seen.statement == statement)
+                .map_or_else(Instant::now, |seen| seen.since);
+            let rested = last.as_ref().is_some_and(|seen| seen.rested);
+            // The server counts again for each statement, also when its words are the same: one that
+            // reads the triggers over and over, through a view, may seem to be always here.
+            let is_one =
+                matches!(row.get_opt::<i64, _>(5), Some(Ok(s)) if s >= HELD.as_secs() as i64);
+            let held = since.elapsed() >= HELD && is_one && !reads_definitions(&statement);
+            let is_killed = command == "Killed";
+            // In 5.7 a KILL does not always end a connection. When another one comes at that instant
+            // and gets the number of its socket, its thread goes on waiting there. Another KILL does
+            // nothing, and what it had locked is still locked, which cannot be seen from here: a
+            // GET_LOCK would only stop a service of the next run.
+            let closes = last.is_some() && !is_killed && (is_role || rested || held);
+            if closes {
+                match conn.query_drop(format!("KILL {id}")) {
+                    // It ended by itself.
+                    Err(mysql::Error::MySqlError(e)) if e.code == 1094 => {}
+                    done => done.context("failed to close the connections of the services")?,
+                }
+            }
+            let rested = rested || at_rest;
+            let seen = Seen {
+                command,
+                statement,
+                since,
+                rested,
+            };
+            now.insert(id, seen);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let first = first.get_or_insert_with(|| now.keys().copied().collect());
+        first.retain(|id| now.contains_key(id));
+        let Some(id) = first.first() else {
+            return Ok(());
+        };
+        if began.elapsed() >= LEAVES {
+            let row = all.iter().find(|row| row.get(0) == Some(*id));
+            let user = row.and_then(|row| text(row, 1)).unwrap_or_default();
+            let database = place.database;
+            if now[id].command != "Killed" || !now[id].statement.is_empty() {
+                bail!(
+                    "connection {id} of the user '{user}' has been in the database '{database}' for {} s and could not be closed, so it is not put back: it runs `{}`. End it, or let the service connect with database.role",
+                    LEAVES.as_secs(),
+                    redact::one_line(&now[id].statement)
+                );
+            }
+            bail!(
+                "connection {id} of the user '{user}' was closed, and MySQL still has it, with whatever it had locked, so the database '{database}' is not put back. MySQL 5.7 has this defect, when another connection comes at the instant of the KILL, and another KILL does not help: restart MySQL"
+            );
+        }
+        before = now;
+        std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Whether a statement reads what the databases have, and not their rows. The server goes through
+/// databases of others for it.
+fn reads_definitions(sql: &str) -> bool {
+    let sql = sql.trim_start().to_ascii_lowercase();
+    sql.starts_with("show") || sql.contains("information_schema")
 }
 
 /// An event changes the data when the clock says, also those of the template.
@@ -383,8 +489,9 @@ fn without_next(mut sql: String) -> (String, u64) {
 }
 
 /// Drops `to` and makes it again with everything that `from` has.
-fn create_copy(conn: &mut Conn, from: &Shape, to: &str) -> Result<()> {
-    drop_database(conn, to)?;
+fn create_copy(conn: &mut Conn, from: &Shape, place: Place<'_>) -> Result<()> {
+    drop_database(conn, place)?;
+    let to = place.database;
     let (charset, collation) = &from.text;
     conn.query_drop(format!(
         "CREATE DATABASE `{to}` CHARACTER SET {charset} COLLATE {collation}"
@@ -424,9 +531,9 @@ fn create_copy(conn: &mut Conn, from: &Shape, to: &str) -> Result<()> {
 
 /// Takes the rows of `now` out and puts those of `clean` in. To a service that is still there it
 /// happens at once, except in the tables without transactions.
-fn refill(conn: &mut Conn, now: &Shape, clean: Option<&Shape>) -> Result<()> {
-    let to = &now.database;
-    close_connections(conn, to)?;
+fn refill(conn: &mut Conn, now: &Shape, clean: Option<&Shape>, place: Place<'_>) -> Result<()> {
+    close_connections(conn, place)?;
+    let to = place.database;
     conn.query_drop(format!("USE `{to}`"))?;
     // They would run for each row.
     for (name, _) in &now.triggers {
@@ -536,10 +643,25 @@ pub(super) fn grant_role(conn: &mut Conn, db: &DatabaseConfig, database: &str) -
 mod tests {
     use super::*;
 
+    fn at(database: &str) -> Place<'_> {
+        let role = None;
+        Place { database, role }
+    }
+
+    /// Tells the other threads of a test to end, also when the test fails: they would hide why.
+    struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// What a service that is kept between runs can see while the next one is prepared.
     #[test]
     fn a_kept_service_finds_no_row_until_the_next_run() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         let name = format!("t{}_kept", std::process::id());
@@ -562,28 +684,312 @@ mod tests {
                 format!("(SELECT COUNT(*) FROM {name}.outbox), (SELECT COUNT(*) FROM {name}.seen)");
             conn.query_first(format!("SELECT {of}")).unwrap().unwrap()
         };
-        clone_template(&mut conn, &clean, &name).unwrap();
+        clone_template(&mut conn, &clean, at(&name)).unwrap();
         assert_eq!(count(&mut conn), (2, 0));
         conn.query_drop(format!("INSERT INTO {name}.outbox VALUES (3)"))
             .unwrap();
-        empty_clone(&mut conn, &clean, &name).unwrap();
+        empty_clone(&mut conn, &clean, at(&name)).unwrap();
         assert_eq!(count(&mut conn), (0, 0));
         // What it writes meanwhile is not of the next run.
         conn.query_drop(format!("INSERT INTO {name}.outbox VALUES (9)"))
             .unwrap();
-        clone_template(&mut conn, &clean, &name).unwrap();
+        clone_template(&mut conn, &clean, at(&name)).unwrap();
         assert_eq!(count(&mut conn), (2, 0));
         // Its tables are not those of the template any more.
         conn.query_drop(format!("ALTER TABLE {name}.outbox ADD a INT"))
             .unwrap();
-        empty_clone(&mut conn, &clean, &name).unwrap();
+        empty_clone(&mut conn, &clean, at(&name)).unwrap();
         assert!(Shape::of(&mut conn, &name).unwrap().is_none());
         mysql_db::run_all(&mut conn, &format!("DROP DATABASE {clean}")).unwrap();
     }
 
+    /// To read the triggers of the server, 5.7 goes through every database, and says that the
+    /// connection is in each one meanwhile. A view, a procedure or a function hides what it reads.
+    #[test]
+    fn only_who_is_in_the_database_is_closed() {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
+            return;
+        };
+        let name = format!("t{}_closed", std::process::id());
+        let mut conn = admin(&url).unwrap();
+        let mut sql = format!(
+            "CREATE DATABASE {name}_other; USE {name}_other; \
+             CREATE VIEW v AS SELECT COUNT(*) AS n FROM information_schema.TRIGGERS; \
+             CREATE PROCEDURE p() SELECT COUNT(*) FROM information_schema.TRIGGERS; \
+             CREATE FUNCTION f() RETURNS INT READS SQL DATA \
+               RETURN (SELECT COUNT(*) FROM information_schema.TRIGGERS); \
+             CREATE DATABASE {name}; USE {name};"
+        );
+        for i in 0..20 {
+            sql += &format!(
+                "CREATE TABLE a{i} (id INT); \
+                 CREATE TRIGGER t{i} AFTER INSERT ON a{i} FOR EACH ROW SET @a = 1;"
+            );
+        }
+        mysql_db::run_all(&mut conn, &sql).unwrap();
+        let service = || {
+            let mut service = mysql_db::connect(&url, None).unwrap();
+            service.query_drop(format!("USE {name}")).unwrap();
+            service
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let is_done = || done.load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let ends = Ends(&done);
+            let reads = [
+                "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS",
+                "SELECT COUNT(*) FROM information_schema.TRIGGERS t \
+                 JOIN information_schema.TABLES a ON a.TABLE_NAME = t.EVENT_OBJECT_TABLE",
+                "SELECT n FROM v",
+                "CALL p()",
+                "SELECT f()",
+            ];
+            let elsewhere = reads.map(|sql| {
+                let (url, name, is_done) = (&url, &name, &is_done);
+                scope.spawn(move || {
+                    let mut other = mysql_db::connect(url, None).unwrap();
+                    other.query_drop(format!("USE {name}_other")).unwrap();
+                    while !is_done() {
+                        mysql_db::run_all(&mut other, sql).map_err(|e| format!("{sql}: {e}"))?;
+                    }
+                    Ok::<_, String>(())
+                })
+            });
+            for _ in 0..100 {
+                let mut idle = service();
+                let mut holds = service();
+                mysql_db::run_all(&mut holds, "START TRANSACTION; INSERT INTO a0 VALUES (1)")
+                    .unwrap();
+                close_connections(&mut conn, at(&name)).unwrap();
+                for service in [&mut idle, &mut holds] {
+                    assert!(service.query_drop("INSERT INTO a0 VALUES (1)").is_err());
+                }
+            }
+            // One that never stops, with another statement each time. It is closed once it is seen at
+            // rest between two of them. Without the pause that was by luck: now and then none of the
+            // looks of 8 s found it so, which is an error.
+            let (mut stream, is_done) = (service(), &is_done);
+            let stream = scope.spawn(move || {
+                for i in 0.. {
+                    if is_done() {
+                        break;
+                    }
+                    stream.query_drop(format!("DO SLEEP(0.01), {i}"))?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok::<_, mysql::Error>(())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            close_connections(&mut conn, at(&name)).unwrap();
+            assert!(stream.join().unwrap().is_err());
+            // In the middle of a statement, once it is sure that it stays.
+            let mut slow = service();
+            let slow = scope.spawn(move || slow.query_drop("DO SLEEP(30)"));
+            std::thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            close_connections(&mut conn, at(&name)).unwrap();
+            assert!(slow.join().unwrap().is_err());
+            assert!(started.elapsed() < Duration::from_secs(5));
+            drop(ends);
+            for other in elsewhere {
+                other.join().unwrap().expect("it was never in the database");
+            }
+        });
+        let left: Option<u64> = conn
+            .query_first(format!("SELECT COUNT(*) FROM {name}.a0"))
+            .unwrap();
+        assert_eq!(left, Some(0));
+        let drop = format!("DROP DATABASE {name}; DROP DATABASE {name}_other");
+        mysql_db::run_all(&mut conn, &drop).unwrap();
+    }
+
+    #[test]
+    fn a_database_is_not_put_back_with_someone_at_work_in_it() {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
+            return;
+        };
+        let name = format!("t{}_work", std::process::id());
+        let mut conn = admin(&url).unwrap();
+        let sql = format!("CREATE DATABASE {name}; CREATE TABLE {name}.a (id INT)");
+        mysql_db::run_all(&mut conn, &sql).unwrap();
+        let mut busy = mysql_db::connect(&url, None).unwrap();
+        busy.query_drop(format!("USE {name}")).unwrap();
+        let id = busy.connection_id();
+        // It may be of anyone, so it is not closed.
+        let reads = "SELECT SLEEP(20) FROM information_schema.SCHEMATA LIMIT 1";
+        let busy = std::thread::spawn(move || busy.query_drop(reads));
+        std::thread::sleep(Duration::from_millis(200));
+        let why = close_connections(&mut conn, at(&name)).unwrap_err();
+        let why = why.to_string();
+        assert!(
+            why.contains(&format!("connection {id} of the user 'root'")),
+            "{why}"
+        );
+        assert!(why.contains("SELECT SLEEP(20)"), "{why}");
+        conn.query_drop(format!("KILL {id}")).unwrap();
+        assert!(busy.join().unwrap().is_err());
+        mysql_db::run_all(&mut conn, &format!("DROP DATABASE {name}")).unwrap();
+    }
+
+    /// A database of one table with a row, its clone, and a connection that does not wait long.
+    fn cloned(url: &str, test: &str) -> (Conn, String, String) {
+        let name = format!("t{}_{test}", std::process::id());
+        let clean = format!("{name}_clean");
+        let mut conn = admin(url).unwrap();
+        let sql = format!(
+            "CREATE DATABASE {clean}; CREATE TABLE {clean}.a (id INT) ENGINE=InnoDB; \
+             INSERT INTO {clean}.a VALUES (7); \
+             SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1"
+        );
+        mysql_db::run_all(&mut conn, &sql).unwrap();
+        clone_template(&mut conn, &clean, at(&name)).unwrap();
+        (conn, name, clean)
+    }
+
+    /// With another column the tables are made again, and without it only rows are put back.
+    fn change_the_table(conn: &mut Conn, name: &str) {
+        let sql = format!("ALTER TABLE {name}.a ADD b INT");
+        conn.query_drop(sql).unwrap();
+    }
+
+    fn rows(conn: &mut Conn, name: &str) -> Vec<Option<i64>> {
+        conn.query(format!("SELECT * FROM {name}.a")).unwrap()
+    }
+
+    #[test]
+    fn a_lock_that_someone_still_has_is_an_error() {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
+            return;
+        };
+        for (test, all_again) in [("lock_rows", false), ("lock_all", true)] {
+            let (mut conn, name, clean) = cloned(&url, test);
+            if all_again {
+                change_the_table(&mut conn, &name);
+            }
+            // It is in no database, so nothing tells that it uses this one.
+            let mut holder = mysql_db::connect(&url, None).unwrap();
+            let write = format!("START TRANSACTION; UPDATE {name}.a SET id = 8");
+            mysql_db::run_all(&mut holder, &write).unwrap();
+            let why = clone_template(&mut conn, &clean, at(&name)).unwrap_err();
+            assert!(format!("{why:#}").contains("Lock wait timeout"), "{why:#}");
+            holder.query_drop("ROLLBACK").unwrap();
+            // As the next run does.
+            let mut conn = admin(&url).unwrap();
+            clone_template(&mut conn, &clean, at(&name)).unwrap();
+            assert_eq!(rows(&mut conn, &name), [Some(7)]);
+            let drop = format!("DROP DATABASE {name}; DROP DATABASE {clean}");
+            mysql_db::run_all(&mut conn, &drop).unwrap();
+        }
+    }
+
+    /// What it wrote is taken back after the KILL, and its locks last until then, whatever the
+    /// server shows of it meanwhile.
+    #[test]
+    fn a_killed_connection_with_a_lock_never_leaves_a_wrong_database() {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
+            return;
+        };
+        for (test, all_again) in [("undo_rows", false), ("undo_all", true)] {
+            let (mut conn, name, clean) = cloned(&url, test);
+            if all_again {
+                change_the_table(&mut conn, &name);
+            }
+            let columns = if all_again { "id, b" } else { "id" };
+            // Enough of them to take longer than the wait for a lock, on any machine.
+            let still_had_it = (18..=21).any(|doubled| {
+                let mut holder = mysql_db::connect(&url, None).unwrap();
+                let id = holder.connection_id();
+                let more = format!("INSERT INTO a ({columns}) SELECT {columns} FROM a;");
+                let write = format!("USE {name}; START TRANSACTION; {}", more.repeat(doubled));
+                mysql_db::run_all(&mut holder, &write).unwrap();
+                conn.query_drop(format!("KILL {id}")).unwrap();
+                std::thread::sleep(Duration::from_millis(250));
+                let shown = conn
+                    .query::<mysql::Row, _>("SHOW FULL PROCESSLIST")
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.get(0) == Some(u64::from(id)))
+                    .map(|row| [4, 6, 7].map(|i| text(&row, i)));
+                let put_back = clone_template(&mut conn, &clean, at(&name));
+                match &put_back {
+                    Ok(()) => assert_eq!(rows(&mut conn, &name), [Some(7)]),
+                    Err(e) => {
+                        let why = format!("{e:#}");
+                        assert!(why.contains("Lock wait timeout"), "{why}");
+                        conn = admin(&url).unwrap();
+                        // Until it has taken everything back.
+                        while clone_template(&mut conn, &clean, at(&name)).is_err() {
+                            conn = admin(&url).unwrap();
+                        }
+                        assert_eq!(rows(&mut conn, &name), [Some(7)]);
+                    }
+                }
+                println!("{test}: 2^{doubled} rows, shown as {shown:?}, {put_back:?}");
+                let wait =
+                    "SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1";
+                conn.query_drop(wait).unwrap();
+                if all_again {
+                    change_the_table(&mut conn, &name);
+                }
+                put_back.is_err()
+            });
+            assert!(still_had_it, "{test}: it never took long enough");
+            let drop = format!("DROP DATABASE {name}; DROP DATABASE {clean}");
+            mysql_db::run_all(&mut conn, &drop).unwrap();
+        }
+    }
+
+    /// The role reaches nothing else, so it is closed wherever the server says that it is.
+    #[test]
+    fn whoever_is_of_the_role_is_closed() {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
+            return;
+        };
+        let name = format!("t{}_roles", std::process::id());
+        let port = mysql_db::parse_url(&url).unwrap().get_tcp_port();
+        let db: DatabaseConfig = serde_yaml::from_str(&format!(
+            "{{ kind: mysql, port: {port}, database: {name}, role: {{ name: {name}, password: verify-r }} }}"
+        ))
+        .unwrap();
+        let mut conn = admin(&url).unwrap();
+        let sql = format!("CREATE DATABASE {name}; CREATE TABLE {name}.a (id INT)");
+        mysql_db::run_all(&mut conn, &sql).unwrap();
+        grant_role(&mut conn, &db, &name).unwrap();
+        let role_url = mysql_db::url_of(&db, port).unwrap();
+        let (nowhere, _) = role_url.rsplit_once('/').unwrap();
+        let started = Instant::now();
+        let services = [
+            "SELECT 1",
+            "DO SLEEP(30)",
+            "SELECT SLEEP(30) FROM information_schema.SCHEMATA LIMIT 1",
+        ]
+        .map(|sql| {
+            let mut service = mysql_db::connect(nowhere, None).unwrap();
+            std::thread::spawn(move || {
+                let _ = service.query_drop(sql);
+                std::thread::sleep(Duration::from_secs(2));
+                service.query_drop("SELECT 1").is_err()
+            })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        close_connections(&mut conn, Place::of(&db, &name)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        for service in services {
+            assert!(service.join().unwrap());
+        }
+        let drop = format!("DROP DATABASE {name}; DROP USER '{name}'@'%'");
+        mysql_db::run_all(&mut conn, &drop).unwrap();
+    }
+
     #[test]
     fn the_role_does_not_reach_a_database_with_almost_the_same_name() {
-        let Some(url) = crate::live_env::require_mysql_admin_url("lifecycle::mysql") else {
+        let Some((url, _alone)) = crate::live_env::require_mysql_admin_url("lifecycle::mysql")
+        else {
             return;
         };
         let pid = std::process::id();

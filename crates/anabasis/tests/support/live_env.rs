@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub const REQUIRE_LIVE_ENV: &str = "ANABASIS_TEST_REQUIRE_LIVE";
 
@@ -95,7 +96,11 @@ pub fn require_python3(context: &str) -> bool {
     false
 }
 
-pub fn require_mysql_admin_url(context: &str) -> Option<String> {
+/// The server, for one test at a time. MySQL 5.7 may keep a connection that is killed at the instant
+/// that another one comes, with the locks of its transaction, so the connections of one test would
+/// now and then stop another.
+pub fn require_mysql_admin_url(context: &str) -> Option<(String, MutexGuard<'static, ()>)> {
+    static ALONE: Mutex<()> = Mutex::new(());
     let url = std::env::var("ANABASIS_TEST_MYSQL_ADMIN_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -106,5 +111,6 @@ pub fn require_mysql_admin_url(context: &str) -> Option<String> {
             &format!("{context}: set ANABASIS_TEST_MYSQL_ADMIN_URL to run it"),
         );
     }
-    url
+    let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    url.map(|url| (url, alone))
 }
