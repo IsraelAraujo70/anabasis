@@ -3,6 +3,15 @@
 #[path = "support/live_env.rs"]
 mod live_env;
 
+#[path = "support/ports.rs"]
+mod ports;
+
+#[path = "support/cli.rs"]
+mod cli;
+
+#[path = "support/mysql_service.rs"]
+mod mysql_service;
+
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
@@ -11,6 +20,7 @@ use anabasis::config::DatabaseKind;
 use anabasis::interleave::{BurstReport, PgProxy, Plan};
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts, OptsBuilder};
+use serde_json::Value;
 
 /// A database of its own, dropped at the end, and the proxy before it.
 struct Db {
@@ -26,7 +36,7 @@ impl Db {
         let port = Opts::from_url(&admin).unwrap().get_tcp_port();
         let db = Self {
             name: format!("t{}_{test}", std::process::id()),
-            proxy: PgProxy::start_for(DatabaseKind::Mysql, "127.0.0.1", port).unwrap(),
+            proxy: PgProxy::start_for(DatabaseKind::Mysql, "127.0.0.1", port, None).unwrap(),
             admin,
             _alone: alone,
         };
@@ -209,6 +219,147 @@ fn a_long_transaction_with_someone_waiting_is_controlled() {
     assert_eq!(db.balance(), 2);
 }
 
+/// An `ALTER TABLE` waits for whoever read the table, and that is no lock of InnoDB.
+#[test]
+fn a_wait_for_the_definition_of_a_table_is_not_controlled() {
+    let Some(db) = Db::create("ddl") else { return };
+    let (answers, report) = db.race(Some(switch_at(1)), |conn| {
+        conn.query_drop("START TRANSACTION")?;
+        conn.query_drop("SELECT balance FROM wallet")?;
+        conn.query_drop("ALTER TABLE wallet COMMENT = 'x'")
+    });
+    assert_eq!(
+        answers.iter().filter(|a| a.is_ok()).count(),
+        2,
+        "{answers:?}"
+    );
+    let why = report.uncontrolled.expect("not controlled");
+    assert!(why.contains("Waiting for table metadata lock"), "{why}");
+    assert_eq!(report.cause, Some(Cause::Spec));
+}
+
+/// The server names the wrong connection for a wait when the row moves to make room.
+#[test]
+fn a_row_that_grows_while_somebody_waits_changes_nothing() {
+    let Some(db) = Db::create("grows") else {
+        return;
+    };
+    let table = format!(
+        "CREATE TABLE {}.note (id INT PRIMARY KEY, text VARCHAR(200)) ENGINE=InnoDB",
+        db.name
+    );
+    db.direct().query_drop(table).unwrap();
+    db.direct()
+        .query_drop(format!("INSERT INTO {}.note VALUES (1, 'a')", db.name))
+        .unwrap();
+    let (answers, report) = db.race(Some(switch_at(1)), |conn| {
+        conn.query_drop("START TRANSACTION")?;
+        conn.query_drop("SELECT text FROM note WHERE id = 1 FOR UPDATE")?;
+        conn.query_drop("UPDATE note SET text = CONCAT(text, REPEAT('b', 50)) WHERE id = 1")?;
+        conn.query_drop("SELECT 1")?;
+        conn.query_drop("COMMIT")
+    });
+    assert_eq!(answers, [Ok(()), Ok(())]);
+    assert_eq!((report.uncontrolled, report.lock_waits), (None, 1));
+    assert_eq!(report.order, [1, 2, 1, 1, 1, 2, 2, 2]);
+}
+
+/// The status tells the last deadlock in the words of a wait, for as long as the server runs.
+#[test]
+fn the_last_deadlock_is_not_a_wait_of_now() {
+    let Some(db) = Db::create("deadlock") else {
+        return;
+    };
+    let (answers, _) = db.race(Some(switch_at(2)), |conn| {
+        let first: Option<i64> = conn.query_first("SELECT GET_LOCK('first', 0)")?;
+        let rows = if first == Some(1) { [1, 2] } else { [2, 1] };
+        conn.query_drop("START TRANSACTION")?;
+        for id in rows {
+            conn.query_drop(format!("UPDATE wallet SET balance = 1 WHERE id = {id}"))?;
+        }
+        conn.query_drop("COMMIT")
+    });
+    assert_eq!(
+        answers.iter().filter(|a| a.is_err()).count(),
+        1,
+        "{answers:?}"
+    );
+    let status: Option<(String, String, String)> = db
+        .direct()
+        .query_first("SHOW ENGINE INNODB STATUS")
+        .unwrap();
+    assert!(status.unwrap().2.contains("LATEST DETECTED DEADLOCK"));
+    let order = vec![1, 2, 1, 2];
+    let (_, report) = db.race(Some(Plan::Follow(order.clone())), read_and_write);
+    assert_eq!((report.uncontrolled, report.lock_waits), (None, 0));
+    assert_eq!(report.order, order);
+}
+
+/// The server leaves out a part of its status past 1 MB, and does not say who it left out.
+#[test]
+fn a_status_that_is_too_long_is_not_nobody_waiting() {
+    let Some(db) = Db::create("cut") else { return };
+    let mut direct = db.direct();
+    let was: Option<u8> = direct
+        .query_first("SELECT @@innodb_status_output_locks")
+        .unwrap();
+    let mut big = db.direct();
+    big.query_drop(format!("USE {}", db.name)).unwrap();
+    big.query_drop(
+        "CREATE TABLE big (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b INT, c INT) ENGINE=InnoDB",
+    )
+    .unwrap();
+    big.query_drop("INSERT INTO big (a, b, c) VALUES (1, 1, 1)")
+        .unwrap();
+    for _ in 0..14 {
+        big.query_drop("INSERT INTO big (a, b, c) SELECT a, b, c FROM big")
+            .unwrap();
+    }
+    big.query_drop("START TRANSACTION").unwrap();
+    big.query_drop("SELECT COUNT(*) FROM big FOR UPDATE")
+        .unwrap();
+    direct
+        .query_drop("SET GLOBAL innodb_status_output_locks = ON")
+        .unwrap();
+    let raced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.race(Some(switch_at(1)), lock_read_and_write)
+    }));
+    let back = format!("SET GLOBAL innodb_status_output_locks = {}", was.unwrap());
+    direct.query_drop(back).unwrap();
+    big.query_drop("ROLLBACK").unwrap();
+    let (answers, report) = raced.unwrap();
+    assert_eq!(answers, [Ok(()), Ok(())]);
+    let why = report.uncontrolled.expect("not controlled");
+    assert!(
+        why.contains("did not show the status of InnoDB whole"),
+        "{why}"
+    );
+    assert_eq!(report.cause, Some(Cause::Environment));
+}
+
+/// It says so before anything runs, and says what is missing.
+#[test]
+fn an_administrator_that_may_not_see_the_locks_is_told() {
+    let Some(project) = Project::new("limited") else {
+        return;
+    };
+    let name = &project.db.name;
+    let mut conn = project.db.direct();
+    conn.query_drop(format!(
+        "CREATE USER '{name}_admin'@'%' IDENTIFIED BY 'verify-admin'"
+    ))
+    .unwrap();
+    let url = Opts::from_url(&project.db.admin).unwrap();
+    let admin = format!(
+        "mysql://{name}_admin:verify-admin@127.0.0.1:{}",
+        url.get_tcp_port()
+    );
+    let why = anabasis::interleave::check_admin(&admin).unwrap_err();
+    assert!(format!("{why:#}").contains("needs PROCESS"), "{why:#}");
+    conn.query_drop(format!("DROP USER '{name}_admin'@'%'"))
+        .unwrap();
+}
+
 /// A lock of somebody else that is over soon is no reason to let the other request go.
 #[test]
 fn a_short_lock_of_somebody_else_is_waited_for() {
@@ -387,4 +538,310 @@ fn the_proxy_carries_the_whole_protocol() {
         .pass(Some("wrong"));
     let why = Conn::new(wrong).unwrap_err().to_string();
     assert!(why.contains("Access denied"), "{why}");
+}
+
+/// Not a test: the process that `services.api.start` runs.
+#[test]
+#[ignore = "the service the other tests start"]
+fn service_process() {
+    mysql_service::run();
+}
+
+/// A project whose service has the address of the database in parts, and whose runs each get the
+/// database as the template has it.
+struct Project {
+    db: Db,
+    dir: tempfile::TempDir,
+    api: u16,
+}
+
+struct Ran {
+    exit: i32,
+    json: Value,
+    log: String,
+}
+
+const THROUGH_PROXY: &str = "{{interleave.port}}";
+
+impl Project {
+    fn new(test: &str) -> Option<Self> {
+        let db = Db::create(test)?;
+        let mut conn = db.direct();
+        let name = &db.name;
+        conn.query_drop(format!("CREATE DATABASE {name}_clean"))
+            .unwrap();
+        conn.query_drop(format!("USE {name}_clean")).unwrap();
+        for sql in mysql_service::SCHEMA
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+        {
+            conn.query_drop(sql).unwrap();
+        }
+        let project = Self {
+            db,
+            dir: tempfile::tempdir().unwrap(),
+            api: ports::free_port(),
+        };
+        Some(project)
+    }
+
+    /// Runs two requests at once with this `interleave`.
+    fn run(&self, race: &Race, fixed: bool, db_port: &str, interleave: &str) -> Ran {
+        self.run_with(race, fixed, db_port, interleave, "")
+    }
+
+    fn run_with(
+        &self,
+        race: &Race,
+        fixed: bool,
+        db_port: &str,
+        interleave: &str,
+        lifecycle: &str,
+    ) -> Ran {
+        let Self { db, dir, api } = self;
+        let exe = std::env::current_exe().unwrap();
+        let port = Opts::from_url(&db.admin).unwrap().get_tcp_port();
+        let (exe, name) = (exe.display(), &db.name);
+        let config = format!(
+            "version: 2
+services:
+  api:
+    start: '{exe} service_process --exact --ignored --nocapture'
+    port: {api}
+    healthcheck: {{ path: /health, interval_ms: 20 }}
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: '{db_port}'
+      DB_NAME: {name}
+      DB_USER: {name}
+      DB_PASSWORD: verify-role
+      FIXED: '{}'
+database:
+  kind: mysql
+  port: {port}
+  database: {name}
+  template: {name}_clean
+  admin_url: '{}'
+  role: {{ name: {name}, password: verify-role }}
+lifecycle: {{ template: 'true'{lifecycle} }}
+",
+            u8::from(fixed),
+            db.admin,
+        );
+        let spec = format!(
+            "id: race
+title: Two requests at once
+source: interleave corpus
+steps:
+  - type: http_concurrent
+    name: both
+{interleave}    requests:
+      - {{ service: api, method: POST, path: {} }}
+      - {{ service: api, method: POST, path: {} }}
+    expect: {{ status: {{ one_of: {} }} }}
+  - type: sql
+    name: invariant
+    query: \"{}\"
+    expect: [{{ path: 0.ok, equals: 1 }}]
+",
+            race.paths[0], race.paths[1], race.statuses, race.invariant,
+        );
+        let at = |file: &str| dir.path().join(file);
+        std::fs::write(at("anabasis.yaml"), config).unwrap();
+        std::fs::write(at("race.yaml"), spec).unwrap();
+        let race = at("race.yaml");
+        let args = ["run", race.to_str().unwrap()];
+        let (exit, out, json, err) = cli::run_cli(&at("anabasis.yaml"), &args);
+        let log = format!("{out}{err}");
+        Ran { exit, json, log }
+    }
+
+    fn search(&self, race: &Race, fixed: bool, schedules: usize) -> Ran {
+        let interleave = format!("    interleave: {{ schedules: {schedules} }}\n");
+        self.run(race, fixed, THROUGH_PROXY, &interleave)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let name = &self.db.name;
+        let mut conn = self.db.direct();
+        let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS {name}_clean"));
+        let _ = conn.query_drop(format!("DROP USER IF EXISTS '{name}'@'%'"));
+    }
+}
+
+impl Ran {
+    fn expect(&self, exit: i32, what: &str) {
+        assert_eq!(self.exit, exit, "{what}\n{}", self.log);
+    }
+
+    fn burst(&self) -> &Value {
+        &self.json["interleave"]["bursts"][0]
+    }
+}
+
+/// Two requests, and what has to be true after them whatever their order.
+struct Race {
+    paths: [&'static str; 2],
+    statuses: &'static str,
+    invariant: &'static str,
+}
+
+const CHARGE: Race = Race {
+    paths: ["/charge", "/charge"],
+    statuses: "[201, 409]",
+    invariant: "SELECT COUNT(*) <= 1 AS ok FROM charges",
+};
+const RACES: [Race; 5] = [
+    CHARGE,
+    Race {
+        paths: ["/deposit", "/deposit"],
+        statuses: "[201]",
+        invariant: "SELECT balance = 20 AS ok FROM accounts WHERE id = 1",
+    },
+    Race {
+        paths: ["/leave/1", "/leave/2"],
+        statuses: "[201, 409]",
+        invariant: "SELECT COUNT(*) >= 1 AS ok FROM doctors WHERE on_call",
+    },
+    // A cancelled order that was charged.
+    Race {
+        paths: ["/cancel", "/charge"],
+        statuses: "[201, 409]",
+        invariant: "SELECT COUNT(*) = 0 AS ok FROM charges JOIN orders ON orders.id = order_id WHERE status <> 'paid'",
+    },
+    // The database ends a deadlock with an error, which the service answers with a 500.
+    Race {
+        paths: ["/transfer/1/2", "/transfer/2/1"],
+        statuses: "[201]",
+        invariant: "SELECT SUM(balance) = 0 AS ok FROM accounts",
+    },
+];
+
+/// Every race is found and repeated, and no correct version raises an alarm.
+fn corpus(rounds: usize) {
+    let Some(project) = Project::new("corpus") else {
+        return;
+    };
+    for race in &RACES {
+        for round in 0..rounds {
+            let what = format!("{:?} with the bug, round {round}", race.paths);
+            let started = Instant::now();
+            let found = project.search(race, false, 8);
+            let took = started.elapsed();
+            found.expect(1, &what);
+            assert_eq!(found.burst()["uncontrolled"], Value::Null, "{}", found.log);
+            assert_eq!(found.json["cause"], "product", "{}", found.log);
+
+            let order = format!("    interleave: {{ order: {} }}\n", found.burst()["order"]);
+            let again = project.run(race, false, THROUGH_PROXY, &order);
+            again.expect(1, &format!("{what}, repeated"));
+            assert_eq!(
+                again.burst()["order"],
+                found.burst()["order"],
+                "{}",
+                again.log
+            );
+
+            let what = format!("{:?} fixed, round {round}", race.paths);
+            let repeated = project.run(race, true, THROUGH_PROXY, &order);
+            repeated.expect(0, &format!("{what}, repeated"));
+            let started = Instant::now();
+            let searched = project.search(race, true, 8);
+            searched.expect(0, &what);
+            assert_eq!(searched.json["interleave"]["schedules"], 8);
+            println!(
+                "SEARCH {:?} found in {} ms after {} schedules, and 8 schedules of the fixed one in {} ms",
+                race.paths,
+                took.as_millis(),
+                found.json["interleave"]["schedules"],
+                started.elapsed().as_millis()
+            );
+        }
+    }
+}
+
+#[test]
+fn planted_races_are_found_and_correct_versions_pass() {
+    corpus(1);
+}
+
+/// `cargo test --test interleave_mysql -- --ignored twenty`.
+#[test]
+#[ignore = "the corpus 20 times over"]
+fn planted_races_are_found_twenty_times_out_of_twenty() {
+    corpus(20);
+}
+
+/// How often the same races show up by chance.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn rate_by_chance() {
+    let Some(project) = Project::new("chance") else {
+        return;
+    };
+    for race in &RACES {
+        let runs = (0..20).map(|_| project.run(race, false, THROUGH_PROXY, "").exit);
+        let hits = runs.filter(|exit| *exit == 1).count();
+        println!("SEARCH {:?} by chance: {hits} of 20", race.paths);
+    }
+}
+
+/// How often the defect of 5.7 ends a search, when the services stay and connect again each time.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn rate_of_kept_connections() {
+    let Some(project) = Project::new("rate") else {
+        return;
+    };
+    let (mut kept, mut other, mut reused, total) = (0, 0, 0, 100);
+    let started = Instant::now();
+    for k in 0..total {
+        let race = &RACES[k % RACES.len()];
+        let interleave = "    interleave: { schedules: 8 }\n";
+        let keep = ", reuse_environment: true";
+        let out = project.run_with(race, true, THROUGH_PROXY, interleave, keep);
+        reused += usize::from(out.json["reused_environment"] == true);
+        if out.log.contains("MySQL 5.7 has this defect") {
+            kept += 1;
+            println!("SEARCH kept: {}", out.json["summary"]);
+        } else if out.exit != 0 {
+            other += 1;
+            println!("SEARCH other: {}", out.json["summary"]);
+        }
+    }
+    println!(
+        "SEARCH {total} searches of 8, {reused} on kept services, {} ms each: {kept} ended by the defect, {other} by anything else",
+        started.elapsed().as_millis() / total as u128
+    );
+}
+
+/// The service got the port of the database, so nothing would be ordered. That is never green.
+#[test]
+fn a_service_that_goes_around_the_proxy_is_told_which_port_to_use() {
+    let Some(project) = Project::new("around") else {
+        return;
+    };
+    let schedules = "    interleave: { schedules: 8 }\n";
+    let out = project.run(&CHARGE, true, "{{database.port}}", schedules);
+    out.expect(2, "around the proxy");
+    assert_eq!(out.json["cause"], "spec", "{}", out.log);
+    let summary = out.json["summary"].as_str().unwrap_or_default();
+    assert!(summary.contains("controlled"), "{summary}");
+    assert!(summary.contains("{{interleave.port}}"), "{summary}");
+}
+
+/// Neither version says who has it, so what comes out is not a green.
+#[test]
+fn a_named_lock_is_never_a_green() {
+    let Some(project) = Project::new("other") else {
+        return;
+    };
+    let paths = ["/charge-named", "/charge-named"];
+    let out = project.search(&Race { paths, ..CHARGE }, true, 8);
+    out.expect(2, "a named lock");
+    assert_eq!(out.json["cause"], "spec", "{}", out.log);
+    let why = out.burst()["uncontrolled"].as_str().unwrap_or_default();
+    assert!(why.contains("User lock"), "{}", out.log);
 }

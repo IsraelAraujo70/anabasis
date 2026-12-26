@@ -140,7 +140,7 @@ impl Burst<'_> {
     }
 
     /// Schedules the burst until every request is answered. `database_url` is where to ask who
-    /// waits for whom; it does not go through the proxy.
+    /// waits for whom, if the proxy got no address for that; it does not go through the proxy.
     pub fn drive(&self, plan: Plan, database_url: &str) -> BurstReport {
         let mut driver = Driver {
             shared: self.shared,
@@ -153,7 +153,8 @@ impl Burst<'_> {
             launched_at: vec![None; self.requests],
             ran: vec![Duration::ZERO; self.requests],
         };
-        let mut why = match Locks::connect(self.shared.kind, database_url) {
+        let url = self.shared.admin_url.as_deref().unwrap_or(database_url);
+        let mut why = match Locks::connect(self.shared.kind, url) {
             Ok(locks) => {
                 driver.locks = Some(locks);
                 driver.run().err()
@@ -184,6 +185,7 @@ impl Burst<'_> {
         let few = || {
             match connections {
             0 if tls_refused => super::burst::tls_refused(self.shared.kind),
+            0 if self.shared.kind == DatabaseKind::Mysql => "no command of the requests reached the database through the proxy: give the service {{interleave.port}} where it takes the port of the database".to_string(),
             0 => "no command of the requests reached the database".to_string(),
             1 => "only 1 connection reached the database, so there was no order to choose (a pool of size 1?)".to_string(),
             _ => "no two requests were at the database at the same time".to_string(),

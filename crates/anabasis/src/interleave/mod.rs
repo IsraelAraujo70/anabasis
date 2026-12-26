@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, PhaseTimings};
-use crate::config::DatabaseKind;
+use crate::config::{DatabaseKind, ProjectConfig};
 use crate::mysql_db;
 use crate::redact;
 use crate::runner::{Outcome, RunResult};
@@ -425,11 +425,16 @@ pub(crate) fn search(
             Outcome::Inconclusive if done == 1 && !again => return Ok(result),
             // A schedule that took the service down says more than one that was not controlled.
             Outcome::Inconclusive => {
+                // No other schedule can go on where this one stopped.
+                let is_over = result.summary.contains(mysql_db::KEPT_CONNECTION);
                 let known = inconclusive.as_ref().map(|r| r.cause);
                 if known.is_none_or(|c| c != Some(Cause::Product))
                     && (known.is_none() || result.cause == Some(Cause::Product))
                 {
                     inconclusive = Some(result);
+                }
+                if is_over {
+                    break;
                 }
             }
             // The repeat of the first schedule only compares.
@@ -501,6 +506,7 @@ fn disturbance(result: &RunResult) -> Option<&str> {
 pub(crate) fn start(
     spec: &ReproductionSpec,
     database_url: Option<&str>,
+    admin_url: Option<String>,
 ) -> Result<Option<Arc<PgProxy>>> {
     if !is_used(spec) {
         return Ok(None);
@@ -509,7 +515,10 @@ pub(crate) fn start(
     if mysql_db::is_mysql(url) {
         let address = mysql_db::parse_url(url).context("invalid database address")?;
         let (host, port) = (address.get_ip_or_hostname(), address.get_tcp_port());
-        let proxy = PgProxy::start_for(DatabaseKind::Mysql, &host, port)?;
+        let admin = admin_url.context(mysql_db::NEEDS_ADMIN)?;
+        // It says now what the administrator may not see, and not in the middle of the search.
+        check_admin(&admin)?;
+        let proxy = PgProxy::start_for(DatabaseKind::Mysql, &host, port, Some(admin))?;
         return Ok(Some(Arc::new(proxy)));
     }
     let config: postgres::Config = url.parse().context("invalid database address")?;
@@ -521,8 +530,13 @@ pub(crate) fn start(
     Ok(Some(Arc::new(PgProxy::start(&host, port)?)))
 }
 
-/// Points the services at the proxy: every variable of `cmd` that holds a Postgres URL with the
-/// address of the database gets the address of the proxy.
+/// Whether this user of a MySQL sees who waits for a lock, or what it lacks.
+pub fn check_admin(admin_url: &str) -> Result<()> {
+    mysql::Locks::connect(admin_url).map(drop)
+}
+
+/// Points the services at the proxy: every variable of `cmd` that holds a URL with the address of the
+/// database gets the address of the proxy. `{{interleave.port}}` has it already.
 pub(crate) fn redirect(proxy: Option<&Arc<PgProxy>>, cmd: &mut Command) {
     let Some(proxy) = proxy else {
         return;
@@ -533,11 +547,39 @@ pub(crate) fn redirect(proxy: Option<&Arc<PgProxy>>, cmd: &mut Command) {
         let (k, v) = (k.to_string_lossy(), v.map(|v| v.to_string_lossy()));
         env.insert(k.into_owned(), v.map(|v| v.into_owned()));
     }
+    for arg in cmd.get_args() {
+        proxy.note_port_in(&arg.to_string_lossy());
+    }
     for (k, v) in env {
-        if let Some(url) = v.and_then(|v| proxy.redirect_url(&v)) {
+        let Some(v) = v else {
+            continue;
+        };
+        proxy.note_port_in(&v);
+        if let Some(url) = proxy.redirect_url(&v) {
             cmd.env(k, url);
         }
     }
+}
+
+/// What `{{interleave.port}}` is: the port of the proxy, or of the database when there is none.
+pub(crate) fn port_of(proxy: Option<&Arc<PgProxy>>, config: &ProjectConfig) -> Option<u16> {
+    let database = config.database.as_ref()?;
+    let in_url = || match (&database.url, database.kind) {
+        (None, _) => None,
+        (Some(url), DatabaseKind::Mysql) => Some(mysql_db::parse_url(url).ok()?.get_tcp_port()),
+        (Some(url), DatabaseKind::Postgres) => {
+            let url: postgres::Config = url.parse().ok()?;
+            url.get_ports().first().copied()
+        }
+    };
+    proxy.map(|p| p.port()).or(database.port).or_else(in_url)
+}
+
+/// Whether `config` leaves out what ordering the commands takes.
+pub(crate) fn lacks(config: &ProjectConfig) -> Option<&'static str> {
+    let database = config.database.as_ref()?;
+    let lacks_admin = database.kind == DatabaseKind::Mysql && database.admin_url.is_none();
+    lacks_admin.then_some(mysql_db::NEEDS_ADMIN)
 }
 
 /// The result of a run that a wrong setup of `interleave` stopped before its steps.
@@ -561,7 +603,7 @@ pub(crate) fn check_redirected(proxy: Option<&Arc<PgProxy>>) -> Result<()> {
         && !proxy.was_redirected()
     {
         bail!(
-            "interleave: no environment variable of the services holds a {}:// URL with the address of the database, {}; set one in services.<name>.env or slots.env",
+            "interleave: the order would not be controlled, because no environment variable of the services holds {{{{interleave.port}}}} or a {}:// URL with the address of the database, {}; set one in services.<name>.env or slots.env",
             match proxy.kind() {
                 DatabaseKind::Postgres => "postgres",
                 DatabaseKind::Mysql => "mysql",

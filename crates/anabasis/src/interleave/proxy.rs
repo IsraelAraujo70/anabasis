@@ -44,6 +44,8 @@ impl std::fmt::Debug for PgProxy {
 
 pub(super) struct Shared {
     pub(super) kind: DatabaseKind,
+    /// Where to ask about locks, when the role of the services may not.
+    pub(super) admin_url: Option<String>,
     pub(super) upstream: (String, u16),
     state: Mutex<State>,
     pub(super) changed: Condvar,
@@ -504,16 +506,22 @@ impl PgProxy {
     /// Listens on a free loopback port and forwards to `host:port`, which does not have to be up
     /// yet.
     pub fn start(host: &str, port: u16) -> Result<Self> {
-        Self::start_for(DatabaseKind::Postgres, host, port)
+        Self::start_for(DatabaseKind::Postgres, host, port, None)
     }
 
-    /// The same, for either database.
-    pub fn start_for(kind: DatabaseKind, host: &str, port: u16) -> Result<Self> {
+    /// The same, for either database. In MySQL only an administrator sees who waits for whom.
+    pub fn start_for(
+        kind: DatabaseKind,
+        host: &str,
+        port: u16,
+        admin_url: Option<String>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .context("failed to open a loopback port for the proxy of the database")?;
         let own_port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
             kind,
+            admin_url,
             upstream: (host.to_string(), port),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -574,6 +582,17 @@ impl PgProxy {
 
     pub(super) fn refused_tls(&self) -> bool {
         self.shared.lock().tls_refused
+    }
+
+    /// Notes that `value`, which a service gets, has the port of the proxy.
+    pub(super) fn note_port_in(&self, value: &str) {
+        let port = self.port.to_string();
+        if value
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|n| n == port)
+        {
+            self.redirected.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn was_redirected(&self) -> bool {
