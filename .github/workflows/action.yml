@@ -251,7 +251,8 @@ jobs:
           node -e 'const e = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (e.bugs_found < 1 || !e.shrunk_repros.length) process.exit(1);' "$OUT_DIR/explore.json"
 
       # The service of the example writes nothing, and its log has to be in the artifact too.
-      - run: sed 's/start: "/start: "echo the wallet starts; exec /' anabasis-buggy.yaml > anabasis-noisy.yaml
+      - run: |
+          sed 's/start: "/start: "echo the wallet starts; exec /' anabasis-buggy.yaml > anabasis-noisy.yaml
         working-directory: examples/python-wallet
 
       - id: flow_buggy
