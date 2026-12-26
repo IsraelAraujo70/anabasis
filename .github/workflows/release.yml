@@ -21,7 +21,10 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/anabasis/Cargo.toml
+      - crates/anabasis/src/main.rs
+      - crates/anabasis/src/tla_check/runner.rs
       - crates/everystate/Cargo.toml
+      - crates/everystate/src/memlimit.rs
 
 permissions: {}
 
@@ -119,6 +122,54 @@ jobs:
           out=$("$exe" --version)
           echo "$out"
           [ "$out" = "anabasis $VERSION" ]
+      - name: Memory ceiling reclaims pages between sequential checks
+        run: |
+          exe="$PWD/target/$TARGET/release/anabasis"
+          [ "$RUNNER_OS" = Windows ] && exe="$exe.exe"
+          node -e '
+            const fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process");
+            const exe = process.argv[1];
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anabasis-mem-"));
+            try {
+              const mk = (name, b) => {
+                fs.writeFileSync(path.join(dir, `${name}.tla`),
+                  `---- MODULE ${name} ----\nEXTENDS Naturals\nVARIABLES a, b, c, d\n` +
+                  `Init == a = 0 /\\ b = 0 /\\ c = 0 /\\ d = 0\n` +
+                  `Next == (a < ${b} /\\ a\x27 = a + 1 /\\ UNCHANGED <<b, c, d>>)\n` +
+                  `     \\/ (b < ${b} /\\ b\x27 = b + 1 /\\ UNCHANGED <<a, c, d>>)\n` +
+                  `     \\/ (c < ${b} /\\ c\x27 = c + 1 /\\ UNCHANGED <<a, b, d>>)\n` +
+                  `     \\/ (d < ${b} /\\ d\x27 = d + 1 /\\ UNCHANGED <<a, b, c>>)\n` +
+                  `Spec == Init /\\ [][Next]_<<a, b, c, d>>\nOk == a <= ${b}\n====\n`);
+                fs.writeFileSync(path.join(dir, `${name}.cfg`), "SPECIFICATION Spec\nINVARIANT Ok\n");
+              };
+              mk("Big", 80); mk("Mid", 30); mk("Small", 6);
+              const manifest = path.join(dir, "m.yaml");
+              fs.writeFileSync(manifest,
+                "version: 1\nchecks:\n" +
+                "  - { name: big, spec: Big.tla, cfg: Big.cfg, expect: pass }\n" +
+                "  - { name: small-1, spec: Small.tla, cfg: Small.cfg, expect: pass }\n" +
+                "  - { name: mid, spec: Mid.tla, cfg: Mid.cfg, expect: pass }\n" +
+                "  - { name: small-2, spec: Small.tla, cfg: Small.cfg, expect: pass }\n");
+              for (const wk of ["1", "4"]) {
+                const res = cp.spawnSync(exe, ["check", "--manifest", manifest, "--jobs", "1", "--workers", wk, "--max-memory-mb", "300", "--timeout-s", "60"], { encoding: "utf8" });
+                const report = JSON.parse(res.stdout);
+                const summary = report.checks.map(c => `${c.name}:${c.status}:${c.distinct_states || 0}`).join("  ");
+                console.log(`workers=${wk} exit=${res.status}  ${summary}`);
+                if (res.status !== 2) throw new Error(`expected exit 2, got ${res.status}: ${res.stderr}`);
+                const [big, s1, mid, s2] = report.checks;
+                if (big.status !== "budget" || big.actual.budget !== "max_memory" || !(big.distinct_states > 0)) {
+                  throw new Error(`unexpected big result: ${JSON.stringify(big)}`);
+                }
+                for (const c of [s1, mid, s2]) {
+                  if (c.status !== "ok" || c.actual.verdict !== "pass") {
+                    throw new Error(`subsequent check failed after memory stop: ${JSON.stringify(c)}`);
+                  }
+                }
+              }
+            } finally {
+              fs.rmSync(dir, { recursive: true, force: true });
+            }
+          ' "$exe"
       - name: Pack
         run: |
           sha() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }

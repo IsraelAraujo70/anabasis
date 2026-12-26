@@ -93,10 +93,36 @@ pub fn used() -> Option<u64> {
     (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, std::mem::size_of::<Counters>() as u32) } != 0).then_some(c.1[1] as u64)
 }
 
-/// anabasis: asks the system allocator to return freed heap pages to the OS so
+static RECLAIM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// anabasis: registers a binary-level allocator reclaim hook (for example
+/// `reclaim_mimalloc` when the binary installs `mimalloc` as global allocator).
+pub fn set_reclaim(f: fn()) {
+    let _ = RECLAIM_HOOK.set(f);
+}
+
+/// anabasis: synchronously purges abandoned mimalloc worker segments and arenas
+/// back to the OS. Only call from a binary that links `mimalloc`.
+#[cfg(target_env = "musl")]
+pub fn reclaim_mimalloc() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect(true)` is thread-safe in mimalloc and purges
+    // abandoned worker segments and arenas back to the OS.
+    unsafe {
+        mi_collect(true);
+    }
+}
+
+/// anabasis: asks the allocator to return freed heap pages to the OS so
 /// retained pages from a finished check do not count against the next check's
 /// memory ceiling.
 pub fn reclaim() {
+    if let Some(f) = RECLAIM_HOOK.get() {
+        f();
+        return;
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -116,6 +142,21 @@ pub fn reclaim() {
         // SAFETY: passing NULL relieves pressure across all default malloc zones.
         unsafe {
             malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetProcessHeap() -> isize;
+            fn HeapCompact(heap: isize, flags: u32) -> usize;
+        }
+        // SAFETY: `HeapCompact` coalesces and decommits free blocks in the
+        // default process heap without evicting live pages from WorkingSetSize.
+        unsafe {
+            let heap = GetProcessHeap();
+            if heap != 0 {
+                HeapCompact(heap, 0);
+            }
         }
     }
 }
