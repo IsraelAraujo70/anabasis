@@ -47,6 +47,7 @@ const SHARED: &[&str] = &[
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 const NOT_WAITED: &str = "this needs an `await`, or it may not have happened yet";
+const TWO_BRACES: &str = "a text cannot have `{{`: put a value in it with `${...}`";
 const WHO: &str = "write `as('admin')`, `as('admin', { headers: { ... } })`, `as({ to: 'bank' })` or \
                    `as({ basic: ['user', 'password'] })`";
 
@@ -66,27 +67,56 @@ pub(crate) fn is_api_test(path: &Path) -> bool {
     if !super::is_flow(path) {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
+    // One that cannot be read is told as an error, and never left out of a folder.
+    let Ok(text) = std::fs::read(path) else {
+        return !path.is_dir();
     };
+    let text = String::from_utf8_lossy(&text);
     let allocator = Allocator::default();
     let Ok(program) = parse(&allocator, text.trim_start_matches('\u{feff}')) else {
-        // One that cannot be read is told as an error, and never left out of a folder.
-        static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"import\s*\{[^}]*\btest\b[^}]*\}\s*from\s*['"]anabasis['"]"#).unwrap()
+        static LOOKS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r#"(?s)\btest\b.*from\s*['"]anabasis['"]|from\s*['"]anabasis['"].*\btest\s*\("#,
+            )
+            .unwrap()
         });
-        return IMPORT.is_match(&text);
+        return LOOKS.is_match(&text);
     };
-    let mut imports = program.body.iter().filter_map(|s| match s {
-        ts::Statement::ImportDeclaration(i) if i.source.value == "anabasis" => Some(i),
-        _ => None,
+    let mut of_anabasis = false;
+    for s in &program.body {
+        let ts::Statement::ImportDeclaration(i) = s else {
+            continue;
+        };
+        if i.source.value == "anabasis" {
+            of_anabasis = true;
+            let words = i.specifiers.iter().flatten();
+            for s in words {
+                match s {
+                    ts::ImportDeclarationSpecifier::ImportSpecifier(s)
+                        if s.imported.name() == "test" =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // One that forgot the import of `test`.
+    let calls_test = |s: &ts::Statement| {
+        let ts::Statement::ExpressionStatement(e) = s else {
+            return false;
+        };
+        matches!(&e.expression, ts::Expression::CallExpression(c)
+            if matches!(&c.callee, ts::Expression::Identifier(i) if i.name == "test"))
+    };
+    let elsewhere = program.body.iter().any(|s| match s {
+        ts::Statement::ImportDeclaration(i) if i.source.value != "anabasis" => {
+            (i.specifiers.iter().flatten()).any(|s| s.local().name == "test")
+        }
+        _ => false,
     });
-    imports.any(|i| {
-        (i.specifiers.iter().flatten()).any(|s| match s {
-            ts::ImportDeclarationSpecifier::ImportSpecifier(s) => s.imported.name() == "test",
-            _ => false,
-        })
-    })
+    of_anabasis && !elsewhere && program.body.iter().any(calls_test)
 }
 
 /// The tests of a file, in its order, each held to the rules of any spec.
@@ -334,6 +364,13 @@ struct Made {
     said: HashSet<usize>,
 }
 
+/// Something that was asked, and how many steps the test had then.
+struct Asked {
+    at: At,
+    waited: bool,
+    steps: usize,
+}
+
 struct Reader<'b, 'a, 'c> {
     source: &'c Text,
     path: &'c Path,
@@ -348,7 +385,7 @@ struct Reader<'b, 'a, 'c> {
     /// The step that gives each of these, and the place when it is whole.
     places: HashMap<String, (From, Option<Found>)>,
     /// What was asked, and whether something waited for it.
-    asked: Vec<(At, bool)>,
+    asked: Vec<Asked>,
     in_test: bool,
     depth: usize,
     line: At,
@@ -389,6 +426,14 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         for s in &program.body {
             let here = at(s.span());
             match s {
+                ts::Statement::VariableDeclaration(v)
+                    if v.kind != ts::VariableDeclarationKind::Const =>
+                {
+                    return refuse(
+                        here,
+                        "at the top of the file use `const`: a test does not change what another has",
+                    );
+                }
                 ts::Statement::ImportDeclaration(_)
                 | ts::Statement::TSTypeAliasDeclaration(_)
                 | ts::Statement::FunctionDeclaration(_)
@@ -483,26 +528,46 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
 
     /// What nobody waited for may not have happened, and nothing would tell.
     fn all_waited(&mut self) -> Read<()> {
-        match std::mem::take(&mut self.asked).iter().find(|(_, w)| !w) {
-            Some((at, _)) => refuse(*at, NOT_WAITED),
+        match std::mem::take(&mut self.asked).iter().find(|a| !a.waited) {
+            Some(a) => refuse(a.at, NOT_WAITED),
             None => Ok(()),
         }
     }
 
     fn ask<'x, 'y>(&mut self, here: At, ask: Ask) -> Value<'x, 'y> {
-        self.asked.push((here, false));
+        self.asked.push(Asked {
+            at: here,
+            waited: false,
+            steps: self.happened(),
+        });
         Value::Asked(ask, self.asked.len() - 1)
     }
 
     /// Something waits for it now, and only once: a second time would send it again.
     fn waited(&mut self, here: At, id: usize) -> Read<()> {
-        match std::mem::replace(&mut self.asked[id].1, true) {
+        let happened = self.happened();
+        let asked = &mut self.asked[id];
+        match std::mem::replace(&mut asked.waited, true) {
             true => refuse(
                 here,
                 "this was already waited for: keep what it gave in a `const`, or call again",
             ),
+            // JavaScript sends it at the call, and here it goes at the `await`.
+            false if asked.steps != happened => refuse(
+                here,
+                "something else happened between this call and its `await`. Wait for it where it is \
+                 called, or send them at the same moment: `await together(a, b)`",
+            ),
             false => Ok(()),
         }
+    }
+
+    /// How many steps do something. A signature is only a sum.
+    fn happened(&self) -> usize {
+        let steps = self.steps.iter();
+        steps
+            .filter(|s| !matches!(s.step, Step::Compute(_)))
+            .count()
     }
 
     fn test(&mut self, t: &Test<'b, 'a>, id: String) -> Read<ReproductionSpec> {
@@ -595,6 +660,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                         return refuse(here, "only a `let` changes, with `=`");
                     };
                     let value = self.value(&a.right, env)?;
+                    self.kept(here, &value)?;
                     if !env.set(&name.name, value) {
                         return refuse(here, format!("`{}` is not a `let`", name.name));
                     }
@@ -700,13 +766,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         env: &Env<'b, 'a>,
     ) -> Read<()> {
         let here = at(p.span());
+        self.kept(here, &value)?;
         match p {
             ts::BindingPattern::BindingIdentifier(i) => {
-                self.not_waited(here, &value).or_else(|r| match &value {
-                    // A request with a name, to be waited for later.
-                    Value::Asked(..) => Ok(()),
-                    _ => Err(r),
-                })?;
                 self.name(here, &i.name, value, changes, env)
             }
             ts::BindingPattern::ArrayPattern(a) if a.rest.is_none() => {
@@ -732,6 +794,15 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 here,
                 "write a name, `[one]` or `{ one }`, without `...` nor `=`",
             ),
+        }
+    }
+
+    /// Refuses what has no use under a name. A request may have one, and [`Self::all_waited`] sees
+    /// whether something waits for it.
+    fn kept(&self, here: At, v: &Value) -> Read<()> {
+        match v {
+            Value::Asked(..) => Ok(()),
+            v => self.not_waited(here, v),
         }
     }
 
@@ -777,12 +848,21 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
             ts::Expression::StringLiteral(s) => data(json!(own_text(here, s.value.as_str())?)),
             ts::Expression::TemplateLiteral(t) => {
                 let mut out = String::new();
+                // Two pieces that are fine alone may have a `{{` where they meet.
+                let mut join = |here: At, piece: &str| {
+                    let meets = out.ends_with('{') && piece.starts_with('{');
+                    if meets && !piece.starts_with("{{") {
+                        return refuse(here, TWO_BRACES);
+                    }
+                    out.push_str(piece);
+                    Ok(())
+                };
                 for (i, q) in t.quasis.iter().enumerate() {
                     let text = q.value.cooked.and_then(|t| t.as_str());
-                    out.push_str(own_text(at(q.span), text)?);
+                    join(at(q.span), own_text(at(q.span), text)?)?;
                     if let Some(e) = t.expressions.get(i) {
                         let v = self.value(e, env)?;
-                        out.push_str(&self.text(at(e.span()), v)?);
+                        join(at(e.span()), &self.text(at(e.span()), v)?)?;
                     }
                 }
                 data(json!(out))
@@ -872,12 +952,18 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
     }
 
     fn field(&self, here: At, v: Value<'b, 'a>, field: &str) -> Read<Value<'b, 'a>> {
-        if let ("not", Value::Claim { of, proof, .. }) = (field, &v) {
-            return Ok(Value::Claim {
-                of: of.clone(),
-                proof: *proof,
-                not: true,
-            });
+        let (of, proof) = match (field, &v) {
+            ("not", Value::Claim { not: true, .. }) => {
+                return refuse(here, "`not` goes once");
+            }
+            ("not", Value::Claim { of, proof, .. }) => (Some(of.clone()), *proof),
+            // Without an `expect`, it prepares.
+            ("not", Value::Until(..)) => (Some(Box::new(v.clone())), false),
+            _ => (None, false),
+        };
+        if let Some(of) = of {
+            let not = true;
+            return Ok(Value::Claim { of, proof, not });
         }
         self.not_waited(here, &v)?;
         let found = |from, part, path: &str| Ok(Value::Found(Found::of(from, part, path)));
@@ -900,8 +986,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 refuse(here, format!("this has no `{field}`"))
             }
             Value::Found(f) => {
-                if field.contains('.') {
-                    return refuse(here, "a field with `.` in its name cannot be read");
+                named(here, field)?;
+                if f.part == Part::Headers && !f.path.is_empty() {
+                    return refuse(here, "a header is a text");
                 }
                 let path = match (f.part, f.path.as_str()) {
                     (Part::Headers, _) => field.to_ascii_lowercase(),
@@ -963,9 +1050,18 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         let (says, save) = match &f.piece {
             _ if whole => (
                 whole_placeholder(&name),
-                SaveSpec::Whole(WholeSave { whole: path }),
+                SaveSpec::Whole(WholeSave {
+                    whole: path,
+                    as_text: false,
+                }),
             ),
-            None => (format!("{{{{{name}}}}}"), SaveSpec::Path(path)),
+            None => (
+                format!("{{{{{name}}}}}"),
+                SaveSpec::Whole(WholeSave {
+                    whole: path,
+                    as_text: true,
+                }),
+            ),
             Some(regex) => {
                 let regex = regex.clone();
                 let save = SaveSpec::Extract(ExtractSave { path, regex });
@@ -1080,7 +1176,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         c: &'b ts::CallExpression<'a>,
         env: &Env<'b, 'a>,
     ) -> Read<Value<'b, 'a>> {
-        if let ts::Expression::StaticMemberExpression(m) = &c.callee {
+        if let ts::Expression::StaticMemberExpression(m) = &c.callee
+            && !m.optional
+        {
             let name = m.property.name.as_str();
             if matches!(&m.object, ts::Expression::Identifier(i) if i.name == "redis")
                 && env.get("redis").is_none()
@@ -1266,7 +1364,15 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                     return how("until(() => ..., { within: '30s' })");
                 };
                 let f = f.clone();
-                match self.call(here, &f, Vec::new())? {
+                let before = self.steps.len();
+                let gives = self.call(here, &f, Vec::new())?;
+                if self.steps.len() != before {
+                    return refuse(
+                        here,
+                        "an `until` repeats only its request: make the code or the signature before it",
+                    );
+                }
+                match gives {
                     Value::Asked(
                         ask @ (Ask::Http(_)
                         | Ask::Redis(_)
@@ -1568,6 +1674,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         let mut part = no_part();
         let options = match all.as_mut_slice() {
             [Value::Data(Json::String(path)), more @ ..] => {
+                fixed(here, path)?;
                 part.file = Some(std::mem::take(path));
                 match more {
                     [] => serde_json::Map::new(),
@@ -1590,6 +1697,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 ("base64", None) => &mut part.content_base64,
                 _ => return refuse(here, how),
             };
+            if field != "text" {
+                fixed(here, &v)?;
+            }
             *to = Some(v);
         }
         Ok(Value::File(part))
@@ -2034,6 +2144,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 if f.part == Part::Size
                     || (f.part == Part::Body && f.path.is_empty()) && name == "toStartWith" =>
             {
+                self.not_of_until(here, from)?;
                 let Step::Http(s) = step_in(&mut self.steps[from.step].step) else {
                     return refuse(here, "this is said of the answer of one request");
                 };
@@ -2044,6 +2155,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 });
                 let twice = match (name, args.as_slice()) {
                     ("toStartWith", [Value::Data(Json::String(text))]) if f.part == Part::Body => {
+                        fixed(here, text)?;
                         raw.starts_with.replace(text.clone()).is_some()
                     }
                     ("toBeGreaterThanOrEqual", [Value::Data(n)]) if n.is_u64() => {
@@ -2068,17 +2180,10 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 if let (("toBe", [Value::Found(other)]), Part::Body) =
                     ((name, args.as_mut_slice()), f.part)
                     && other.from > f.from
+                    && other.part == Part::Body
+                    && other.piece.is_none()
                 {
                     std::mem::swap(&mut f, other);
-                }
-                // Of something that is not there, JavaScript does not say `undefined`: it throws.
-                if let ("toBeUndefined", Some((above, _))) = (name, f.path.rsplit_once('.')) {
-                    let above = Condition {
-                        path: above.to_string(),
-                        exists: Some(true),
-                        ..Condition::default()
-                    };
-                    self.condition(here, f.from, f.part, above)?;
                 }
                 let condition = self.compared(here, &f, name, args)?;
                 self.condition(here, f.from, f.part, condition)?;
@@ -2124,6 +2229,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         };
         let text = self.text(here, text)?;
         self.not_late(here, from, &text)?;
+        self.not_of_until(here, from)?;
         let Step::Log(s) = step_in(&mut self.steps[from.step].step) else {
             unreachable!("only a `log` gives this")
         };
@@ -2203,7 +2309,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
             ("toBeLessThan", [Json::Number(n)]) => c.lt = Some(n.clone()),
             ("toBeLessThanOrEqual", [Json::Number(n)]) => c.lte = Some(n.clone()),
             ("toBeDefined", []) => c.exists = Some(true),
-            ("toBeUndefined", []) => c.exists = Some(false),
+            ("toBeUndefined", []) if f.part == Part::Headers => c.exists = Some(false),
+            // Of what is not there, or is `null`, JavaScript does not say `undefined`: it throws.
+            ("toBeUndefined", []) if !f.path.is_empty() => c.undefined = Some(true),
             _ => {
                 return refuse(
                     here,
@@ -2216,7 +2324,20 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         Ok(c)
     }
 
+    /// What is said later of an `until` would be waited for too.
+    fn not_of_until(&self, here: At, from: From) -> Read<()> {
+        match &self.steps[from.step].step {
+            Step::WaitUntil(_) => refuse(
+                here,
+                "say it in the `until`, which waits for it: `until(() => ...).toAnswer(200, { \
+                 status: 'PAID' })`. To look once more, ask again",
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn condition(&mut self, here: At, from: From, part: Part, c: Condition) -> Read<()> {
+        self.not_of_until(here, from)?;
         self.not_late(here, from, &serde_json::to_string(&c).unwrap_or_default())?;
         let conditions = match (step_in(&mut self.steps[from.step].step), part) {
             (Step::Http(s), Part::Headers) => &mut s.expect.headers,
@@ -2413,25 +2534,31 @@ fn finish(made: Made) -> Read<Step> {
         }
         Step::HttpConcurrent(s) => {
             for g in &mut s.expect.responses {
-                if let Some(StatusExpect::Single(status)) = &g.status
-                    && s.expect.counts.get(status).is_some_and(|n| *n > 1)
-                {
-                    return refuse(
-                        made.at,
-                        format!("more than one answer is {status}, so `find` does not say which"),
-                    );
-                }
-                if let Some(StatusExpect::Single(status)) = &g.status
-                    && !s.expect.status.accepts(*status)
-                {
-                    return refuse(
-                        made.at,
-                        format!("say first which answers there are: `toAnswer([{status}, ...])`"),
-                    );
+                let Some(StatusExpect::Single(status)) = g.status else {
+                    unreachable!("`find` takes one by its status")
+                };
+                match s.expect.counts.get(&status) {
+                    Some(1) => {}
+                    Some(_) => {
+                        return refuse(
+                            made.at,
+                            format!(
+                                "more than one answer is {status}, so `find` does not say which"
+                            ),
+                        );
+                    }
+                    None => {
+                        return refuse(
+                            made.at,
+                            format!("say which answers there are: `toAnswer([{status}, ...])`"),
+                        );
+                    }
                 }
                 for save in g.save.values() {
                     let path = match save {
-                        SaveSpec::Path(path) | SaveSpec::Whole(WholeSave { whole: path }) => path,
+                        SaveSpec::Path(path) | SaveSpec::Whole(WholeSave { whole: path, .. }) => {
+                            path
+                        }
                         SaveSpec::Extract(e) => &e.path,
                         SaveSpec::Integrity(_) => continue,
                     };
@@ -2459,9 +2586,7 @@ fn flatten(
     out: &mut Vec<Condition>,
 ) -> Read<()> {
     for (name, v) in fields {
-        if name.contains('.') {
-            return refuse(here, "a field with `.` in its name cannot be read");
-        }
+        named(here, &name)?;
         let path = match above {
             "" => name,
             above => format!("{above}.{name}"),
@@ -2494,7 +2619,28 @@ fn found_status(f: &ts::ArrowFunctionExpression) -> Option<u16> {
     };
     let of = matches!(&m.object, ts::Expression::Identifier(i) if i.name == name.name);
     let is = b.operator == ts::BinaryOperator::StrictEquality && m.property.name == "status";
-    (of && is && (100.0..600.0).contains(&n.value)).then_some(n.value as u16)
+    (of && is && n.value.fract() == 0.0 && (100.0..600.0).contains(&n.value))
+        .then_some(n.value as u16)
+}
+
+/// A field that has a place in a path.
+fn named(here: At, field: &str) -> Read<()> {
+    match field {
+        "" => refuse(here, "a field without a name cannot be read"),
+        f if f.contains('.') => refuse(here, "a field with `.` in its name cannot be read"),
+        f => fixed(here, f),
+    }
+}
+
+/// A text that nothing of an answer is in.
+fn fixed(here: At, text: &str) -> Read<()> {
+    match text.contains("{{") {
+        true => refuse(
+            here,
+            "this is a text of this file, and not something that an answer gave",
+        ),
+        false => Ok(()),
+    }
 }
 
 fn key(k: &ts::PropertyKey) -> Option<String> {
@@ -2506,7 +2652,7 @@ fn key(k: &ts::PropertyKey) -> Option<String> {
 }
 
 fn number(n: f64) -> Json {
-    match n.fract() == 0.0 && n.abs() < 9e15 {
+    match n.fract() == 0.0 && n.abs() <= MAX_WHOLE {
         true => json!(n as i64),
         false => json!(n),
     }
@@ -2518,10 +2664,7 @@ fn own_text(here: At, text: Option<&str>) -> Read<&str> {
         return refuse(here, "this text has a broken escape");
     };
     match text.contains("{{") {
-        true => refuse(
-            here,
-            "a text cannot have `{{`: put a value in it with `${...}`",
-        ),
+        true => refuse(here, TWO_BRACES),
         false => Ok(text),
     }
 }

@@ -42,7 +42,7 @@ pub(crate) fn whole_placeholder(name: &str) -> String {
 /// The name that a saved value is kept under.
 pub(crate) fn kept_as(name: &str, save: &SaveSpec) -> String {
     match save {
-        SaveSpec::Whole(_) => format!("={name}"),
+        SaveSpec::Whole(w) if !w.as_text => format!("={name}"),
         _ => name.to_string(),
     }
 }
@@ -152,6 +152,17 @@ pub fn check_with(value: &Value, conditions: &[Condition], opaque: bool) -> Resu
                         [one] => format!("expected {one}"),
                         all => format!("expected one of [{}]", all.join(", ")),
                     }
+                })
+            }
+            Operator::Undefined => {
+                let above = cond.path.rsplit_once('.').map_or("", |(above, _)| above);
+                let has_place = lookup(value, above).is_some_and(|v| !v.is_null());
+                (found.is_some() || !has_place).then(|| match has_place {
+                    true => "expected not to exist".to_string(),
+                    false => format!(
+                        "expected not to exist in '{}', which is not there",
+                        label(above)
+                    ),
                 })
             }
             Operator::Contains(needle) => (!found.is_some_and(|a| value_text(a).contains(needle)))
@@ -308,7 +319,7 @@ pub fn describe_with(cond: &Condition, opaque: bool) -> String {
             format!("{lbl} does not contain {}", visible_snippet(t, secret))
         }
         Ok(Operator::Exists(true)) => format!("{lbl} exists"),
-        Ok(Operator::Exists(false)) => format!("{lbl} does not exist"),
+        Ok(Operator::Exists(false) | Operator::Undefined) => format!("{lbl} does not exist"),
         Ok(Operator::Length(n)) => format!("{lbl} has length {n}"),
         Ok(Operator::Occurrences(t, n)) => {
             format!("{lbl} has {} {n} times", visible_snippet(t, secret))
@@ -461,8 +472,13 @@ pub fn extract_saves(
                     bail!("nothing found at '{}'", label(&w.whole));
                 };
                 let secret = is_secret_field(name) || w.whole.split('.').any(is_secret_field);
+                let kept = match found {
+                    Value::Null if w.as_text => bail!("'{}' is null", label(&w.whole)),
+                    Value::String(s) if w.as_text => s.clone(),
+                    found => found.to_string(),
+                };
                 leaves(found, secret, &mut extracted);
-                vars.insert(kept_as(name, spec), found.to_string());
+                vars.insert(kept_as(name, spec), kept);
                 continue;
             }
         };
@@ -993,7 +1009,10 @@ mod tests {
     }
 
     fn whole(path: &str) -> BTreeMap<String, SaveSpec> {
-        let whole = crate::spec::WholeSave { whole: path.into() };
+        let whole = crate::spec::WholeSave {
+            whole: path.into(),
+            as_text: false,
+        };
         BTreeMap::from([("v".to_string(), SaveSpec::Whole(whole))])
     }
 
@@ -1020,6 +1039,19 @@ mod tests {
         }
         let missing = extract_saves(&answer, &whole("none"), &mut BTreeMap::new());
         assert!(missing.unwrap_err().to_string().contains("nothing found"));
+    }
+
+    #[test]
+    fn undefined_needs_the_place_where_it_would_be() {
+        let cond = |path: &str| Condition {
+            path: path.into(),
+            undefined: Some(true),
+            ..Default::default()
+        };
+        let is = |v: Value, path: &str| eval(&v, &[cond(path)]).unwrap().is_none();
+        assert!(is(json!({ "a": {} }), "a.b") && is(json!({}), "b"));
+        assert!(!is(json!({ "a": null }), "a.b") && !is(json!({}), "a.b"));
+        assert!(!is(json!(null), "b") && !is(json!({ "b": null }), "b"));
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub struct Condition {
     /// `test(...)` gives it, and no YAML has it.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub same: Option<Vec<serde_json::Value>>,
+    /// The field is not there, and what would have it is, and is not `null`. Also only of a file of
+    /// `test(...)`.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub undefined: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -73,6 +77,7 @@ pub enum Operator<'a> {
     Lt(&'a serde_json::Number),
     Lte(&'a serde_json::Number),
     Same(&'a [serde_json::Value]),
+    Undefined,
 }
 
 impl Condition {
@@ -117,6 +122,9 @@ impl Condition {
         if let Some(list) = &self.same {
             ops.push(Operator::Same(list));
         }
+        if self.undefined == Some(true) {
+            ops.push(Operator::Undefined);
+        }
         if matches!(
             ops.as_slice(),
             [Operator::Contains("") | Operator::NotContains("") | Operator::Occurrences("", _)]
@@ -154,6 +162,8 @@ pub enum SaveSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WholeSave {
     pub whole: String,
+    /// For the middle of a text, as a [`SaveSpec::Path`]. What is secret in it is told apart too.
+    pub as_text: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

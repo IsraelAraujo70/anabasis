@@ -2462,6 +2462,8 @@ test('ana does not change an order of bob', async () => {
 - **Nothing is left out in silence.** Refused: a call without its `await`, also one kept in a `const`; an
   `expect` that says nothing; a `sql`, `redis` or `log` that nobody looks at; a persona that `anabasis.yaml` does
   not have; an argument too many; an `if`.
+- **A request goes where its `await` is.** JavaScript sends it at the call, so nothing else may happen between
+  the two. For requests at the same moment, `await together(a, b)`.
 - **Functions, `const`, `let` and loops** over what is in the file are followed. How many things an answer has is
   only known when the test runs, so there is no loop over it.
 - **The comment right above a line** is the name of its step. Without one, it is the line.
@@ -2479,8 +2481,8 @@ test('ana does not change an order of bob', async () => {
 | `redis.get`, `.keys`, `.set`, `.hset`, `.delete` | `get` gives `exists`, `value`, `kind`, `ttl_ms` and `length`. `delete(pattern, { keys: 2 })` says how many it has to delete |
 | `queue(name, { data: { to } })` | The jobs of a BullMQ queue with these fields, the newest first |
 | `log(service)` | What it wrote in its `log_file`: `toContain` or `not.toContain`, one for each look |
-| `until(() => ..., { within: '30s' })` | Asks again each second. `await until(...).toEqual(...)` prepares, and `await expect(until(...)).toEqual(...)` proves |
-| `together(a, b)` | Requests at the same moment. `toAnswer([201, 409])` has one status for each, in any order, and does not say which request got which. `find((r) => r.status === 201)` takes the only one with it |
+| `until(() => ..., { within: '30s' })` | Asks again each second. All that it waits for goes in its own `toAnswer` or `toEqual`: nothing more is said of its answer later, and a field that a later call uses is waited for too. `await until(...).toEqual(...)` prepares, and `await expect(until(...)).toEqual(...)` proves |
+| `together(a, b)` | Requests at the same moment. `toAnswer([201, 409])` has one status for each, in any order, and does not say which request got which. `find((r) => r.status === 201)` takes the only one with it, once `toAnswer` said that there is one |
 | `sleep('12s')` | The test stands still |
 | `text.match(/token=(.+)/)[1]` | A piece of a text, for a later call. The pattern has one group and no flags |
 | `form({ ... })`, `file(path, { name, type })`, `file({ name, type, text })` | A form with files. `base64` may take the place of `text` |

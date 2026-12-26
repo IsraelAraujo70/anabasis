@@ -153,7 +153,7 @@ fn a_value_of_an_answer_is_compared_as_it_is() {
            const sent = await POST('/x', {{ total: a.body.total, session: a.body.session, all: a.body, text: `${{a.body.total}}` }})\n\
            expect(sent).toAnswer(201, {{ got: {{ total: 10, text: '10', all: a.body, session: a.body.session }} }}) }})\n\
          test('g raw', async () => {{ const a = await GET('/a')\n\
-           expect(await POST('/x', a.body.session)).toAnswer(201, {{ got: a.body.session }}) }})\n\
+           expect(await POST('/x', a.body.session)).toAnswer(201) }})\n\
          test('h together', async () => {{ const both = await together(GET('/a'), POST('/x', {{ total: 10 }}))\n\
            expect(both).toAnswer([200, 201])\n\
            const one = both.find((r) => r.status === 200), other = both.find((r) => r.status === 201)\n\

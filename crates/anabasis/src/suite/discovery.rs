@@ -295,7 +295,8 @@ fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
 
 fn subdir_has_yaml(subdir: &Path) -> Result<bool> {
     for entry in sorted_dir_entries(subdir)? {
-        if entry.extension().is_some_and(|e| e == "yaml") {
+        let is_yaml = entry.extension().is_some_and(|e| e == "yaml");
+        if is_yaml || crate::flow::api_test::is_api_test(&entry) {
             return Ok(true);
         }
     }

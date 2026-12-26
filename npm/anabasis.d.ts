@@ -182,7 +182,7 @@ export function together(...calls: Promise<Answer>[]): Promise<Answers>
 type Matchers<After> = {
   /** Exactly this text, number, boolean or `null`. */
   toBe(value: string | number | boolean | null | Found): After
-  toBeOneOf(values: readonly (string | number | boolean | null)[]): After
+  toBeOneOf(values: readonly (string | number | boolean | null | Found)[]): After
   /** Exactly this list or object, whole. */
   toEqual(value: readonly Value[] | Fields): After
   toContain(text: string | Found, options?: { times: number }): After
@@ -250,7 +250,7 @@ type Trigger = { readonly trigger: unique symbol }
 /** One statement in the Postgres or MySQL of the service, where `{id}` is a parameter: `sql('UPDATE sales SET lost = true WHERE id = {id}')`. */
 export function sql(statement: string): Trigger & Promise<Found>
 /** In a `test`: a `SELECT` gives its rows. One that writes is preparation, and may say how many rows it has to change. */
-export function sql(statement: string, options: { rows: number }): Promise<Found>
+export function sql(statement: string, options: { rows: number }): Promise<void>
 /** A program and its arguments, without a shell: `command('node', 'scripts/release.mjs', '{id}')`. */
 export function command(program: string, ...args: string[]): Trigger
 /**
@@ -266,6 +266,7 @@ export function test(name: string, options: { tags?: readonly string[]; fresh?: 
 /** What has to be so before the test proves anything. When it is not, the test says nothing (inconclusive) and does not fail. */
 export function given(answers: Answers): AnswersMatchers
 export function given(answer: Answer): AnswerMatchers<Answer>
+export function given(status: number): { toBe(status: number): void; toBeOneOf(statuses: readonly number[]): void }
 export function given(value: Found): Matchers<void>
 export function given(size: Size): { toBeGreaterThanOrEqual(bytes: number): void }
 /** The jobs of a BullMQ queue that have these fields, the newest first. */
@@ -295,7 +296,7 @@ export function totp(secret: Found): string
 /** Variables of the services in these tests. */
 export function env(variables: Record<string, string>): void
 /** The test stands still: `sleep('12s')`. To wait for something, use `until`. */
-export function sleep(time: `${number}s`): Promise<void>
+export function sleep(time: `${number}s` | `${number}m`): Promise<void>
 
 // What goes in `providers/<name>.ts`: only data, which nothing runs. `{id}` comes from the path, `{body.x}` from the request.
 type Reply = { readonly reply: unique symbol }

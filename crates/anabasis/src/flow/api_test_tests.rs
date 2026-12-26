@@ -47,7 +47,7 @@ fn same_as(body: &str, yaml: &str) {
                         _ => o.insert("one_of".into(), Json::Array(all)),
                     };
                 }
-                if let (1, Some(path)) = (o.len(), o.get("whole")) {
+                if let (2, Some(path)) = (o.len(), o.get("whole")) {
                     return path.clone();
                 }
                 o.into_iter().map(|(k, v)| (k, plain(v))).collect()
@@ -318,6 +318,19 @@ fn a_broken_file_of_tests_is_still_one() {
         "import { expect, test } from 'anabasis'\ntest('a', async () => { ("
     ));
     assert!(is("import { test as it } from 'anabasis'"));
+    assert!(is("import { test, GET from 'anabasis'"));
+    assert!(is(
+        "import { expect, GET } from 'anabasis'\ntest('a', async () => {})"
+    ));
+    assert!(!is(
+        "import { expect } from 'anabasis'\nimport { test } from 'other'\ntest('a', () => {})"
+    ));
+    std::fs::write(
+        dir.path().join("b.ts"),
+        b"import { test } from 'anabasis' // \xff",
+    )
+    .unwrap();
+    assert!(is_api_test(&dir.path().join("b.ts")));
     assert!(!is("import { test } from 'other'"));
     assert!(!is("import { flow, scenario } from 'anabasis'"));
     assert!(!is("import { flow } from 'anabasis'\nflow("));
@@ -335,10 +348,10 @@ fn a_value_keeps_its_type_when_it_is_all_there_is() {
     let [Step::Http(a), Step::Http(b), Step::Http(c)] = all.as_slice() else {
         panic!()
     };
-    let whole = WholeSave {
-        whole: "total".into(),
-    };
-    let saves = [SaveSpec::Whole(whole), SaveSpec::Path("total".into())];
+    let saves = [false, true].map(|as_text| {
+        let whole = "total".into();
+        SaveSpec::Whole(WholeSave { whole, as_text })
+    });
     assert!(saves.iter().all(|s| a.save.values().any(|x| x == s)));
     let name = |s: &SaveSpec| a.save.iter().find(|x| x.1 == s).unwrap().0.clone();
     let (whole, text) = (name(&saves[0]), name(&saves[1]));
@@ -524,10 +537,73 @@ fn what_does_not_fit_is_refused_with_its_line() {
 fn what_is_not_there_needs_its_place() {
     let all = steps("const [row] = await sql('SELECT 1')\nexpect(row.note).toBeUndefined()");
     let Step::Sql(s) = &all[0] else { panic!() };
-    let looks: Vec<_> = s
-        .expect
-        .iter()
-        .map(|c| (c.path.as_str(), c.exists))
-        .collect();
-    assert_eq!(looks, [("0", Some(true)), ("0.note", Some(false))]);
+    let look = &s.expect[0];
+    assert_eq!((look.path.as_str(), look.undefined), ("0.note", Some(true)));
+}
+
+/// What the review of this reader found: each one was read, and passed, as something else.
+#[test]
+fn what_would_be_read_as_something_else_is_refused() {
+    let two = "const a = await GET('/a'); const b = await GET('/b')\n";
+    let both = "const both = await together(GET('/a'), GET('/a'))\n";
+    let until = "const u = await expect(until(() => GET('/u'))).toAnswer(200)\n";
+    for (body, line, says) in [
+        // The other side of a comparison is not in a body, or is a piece of it.
+        (format!("{two}expect(a.body.code).toBe(b.status)"), 5, "only what is in the body"),
+        (format!("{two}expect(a.body.code).toBe(b.size)"), 5, "only what is in the body"),
+        (format!("{two}expect(a.body.code).toBe(b.body.raw.match(/id=(.+)/)[1])"), 5, "comes after it"),
+        // Two answers may have this status, and nobody said how many.
+        (format!("{both}expect(both.find((r) => r.status === 200).body.ok).toBe(true)"), 4, "say which answers"),
+        (format!("{both}expect(both.find((r) => r.status === 200.5).body.ok).toBe(true)"), 5, "answers.find"),
+        // Nothing would say what these are.
+        ("let x = 0\nx = expect(await GET('/a'))".into(), 5, "say what it has to be"),
+        ("let x = 0\nx = until(() => GET('/a'))".into(), 5, "say what it waits for"),
+        ("const {} = expect(await GET('/a'))".into(), 4, "say what it has to be"),
+        ("const [] = until(() => GET('/a'))".into(), 4, "say what it waits for"),
+        // JavaScript sends each one at its call.
+        ("const p = POST('/a')\nconst q = POST('/a')\nexpect(await p).toAnswer(200)\nexpect(await q).toAnswer(409)".into(), 7, "something else happened"),
+        ("const before = GET('/a')\nawait POST('/b')\nexpect(await before).toAnswer(200)".into(), 6, "something else happened"),
+        ("const p = GET('/a')\nawait sleep('1s')\nawait together(p, GET('/b'))".into(), 6, "something else happened"),
+        // It would be waited for, and not only looked at.
+        (format!("{until}expect(u.body.status).toBe('PAID')"), 5, "say it in the `until`"),
+        (format!("{until}expect(u.size).toBeGreaterThanOrEqual(1)"), 5, "say it in the `until`"),
+        (format!("{until}expect(u.headers.a).toBe('1')"), 5, "say it in the `until`"),
+        ("expect((await GET('/a')).headers.foo.bar).toBe('1')".into(), 4, "a header is a text"),
+        ("expect((await GET('/a')).body.x).not.not.toContain('e')".into(), 4, "`not` goes once"),
+        ("const a = await GET('/a')\nawait until(() => { const code = totp(a.body.s); return POST('/b', { code }) }).toAnswer(200)".into(), 5, "repeats only its request"),
+        ("expect((await GET('/a')).body['']).toBe(1)".into(), 4, "without a name"),
+        ("expect(await GET('/a')).toAnswer(200, { '': 1 })".into(), 4, "without a name"),
+        // These go as they are written, so the name of a value would go too.
+        ("const a = await GET('/a')\nawait POST('/f', form({ f: file('a.png', { name: `${a.body.id}.png` }) }))".into(), 5, "of this file"),
+        ("const a = await GET('/a')\nexpect((await GET('/pdf')).body).toStartWith(`${a.body.x}`)".into(), 5, "of this file"),
+        ("const a = await GET('/a')\nexpect(a.body[`${a.body.x}`]).toBe(1)".into(), 5, "of this file"),
+        ("const open = '{'\nawait POST('/x', { text: `${open}{=v_id_1}}` })".into(), 5, "cannot have `{{`"),
+    ] {
+        refused(&format!("{body}\nexpect(await GET('/z')).toAnswer(200)"), line, says);
+    }
+    let top = |head: &str| {
+        let text =
+            format!("{head}\ntest('it', async () => {{ expect(await GET('/')).toAnswer(200) }})");
+        format!("{:#}", specs(&text).unwrap_err())
+    };
+    assert!(top("let n = 0").contains("use `const`"));
+}
+
+#[test]
+fn what_is_close_to_what_is_refused_still_goes() {
+    let all = steps(
+        "const key = 'verify-k'\nconst a = await GET('/a')\n\
+         const both = await together(as({ headers: { s: hmac('sha1', key, `${a.body.t}`) } }).GET('/a'), as({ headers: { s: hmac('sha1', key, 'x') } }).GET('/a'))\n\
+         expect(both).toAnswer([200, 200])\n\
+         await until(() => log('shop')).not.toContain('error')\n\
+         expect(await POST('/x', { id: 9007199254740991, text: `{${a.body.id}}` })).toAnswer(200)",
+    );
+    assert!(matches!(&all[4], Step::WaitUntil(w) if w.role == Role::Setup));
+    let Step::Http(last) = &all[5] else { panic!() };
+    let body = last.body.as_ref().unwrap();
+    assert_eq!(body["id"], json!(9007199254740991_i64));
+    assert!(
+        body["text"].as_str().unwrap().starts_with("{{{v_id_"),
+        "{body}"
+    );
 }
