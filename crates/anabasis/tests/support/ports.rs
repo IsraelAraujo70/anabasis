@@ -8,8 +8,14 @@
 #![allow(dead_code)]
 
 use std::fs::File;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::Ipv4Addr;
+#[cfg(not(unix))]
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::Duration;
 
 const FIRST: u16 = 20_000;
 const LAST: u16 = 32_000;
@@ -23,6 +29,26 @@ fn lock_file(port: u16) -> File {
     let dir = std::env::temp_dir().join("anabasis-test-ports");
     std::fs::create_dir_all(&dir).unwrap();
     File::create(dir.join(port.to_string())).unwrap()
+}
+
+/// Checks whether `127.0.0.1:port` has no listener without binding the port itself.
+///
+/// Probing with `TcpListener::bind` briefly creates a listening socket on `port`. Under
+/// multi-threaded `cargo test`, a sibling thread calling `Command::spawn` (`fork` + `exec`)
+/// can inherit that listening FD until `exec` closes it (`SOCK_CLOEXEC`), causing the
+/// caller's immediate `TcpListener::bind` on `port` to fail with `EADDRINUSE`.
+#[cfg(unix)]
+fn port_is_free(port: u16) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    matches!(
+        TcpStream::connect_timeout(&addr, Duration::from_millis(50)),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+#[cfg(not(unix))]
+fn port_is_free(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 
 /// The first of `count` ports in a row that nobody else has.
@@ -39,8 +65,7 @@ pub fn free_ports(count: u16) -> u16 {
             .map(lock_file)
             .take_while(|file| file.try_lock().is_ok())
             .collect();
-        let free = |p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok();
-        if locks.len() == usize::from(step / BLOCK) && (port..port + count).all(free) {
+        if locks.len() == usize::from(step / BLOCK) && (port..port + count).all(port_is_free) {
             held.extend(locks);
             return port;
         }
