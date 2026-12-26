@@ -410,7 +410,7 @@ explicitly relaxed:
 | `max` | `u8` | `8` | Hard upper bound on slots (`1..=16`). |
 | `port_offset` | `PortOffset` | `{ base: 2000, step: 100 }` | Slot `0` uses offset `0`; slot `n >= 1` uses `base + step * n`. Validated so highest port + max offset `<= 65535`. |
 | `ports` | `BTreeMap<String, u16>` | `{}` | Named auxiliary ports (e.g. `kafka`, `payments`, `shipping`) shifted by slot offset and exposed as `{{ports.<name>}}`. |
-| `env` | `BTreeMap<String, String>` | `{}` | Per-slot environment templates exported to lifecycle hooks. Supports `{{slot}}`, `{{sha}}`, `{{workdir}}`, `{{worktree}}`, `{{ports.<name>}}`, `{{services.<name>.port}}`, `{{database.port}}`, `{{redis.port}}`, `{{random_hex_32}}`. |
+| `env` | `BTreeMap<String, String>` | `{}` | Per-slot environment templates exported to lifecycle hooks and to the services that anabasis starts. Supports `{{slot}}`, `{{sha}}`, `{{workdir}}`, `{{worktree}}`, `{{ports.<name>}}`, `{{services.<name>.port}}`, `{{database.port}}`, `{{redis.port}}`, `{{random_hex_32}}` (one value for the whole run). |
 
 #### `lifecycle`
 
