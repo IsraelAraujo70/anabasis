@@ -10,7 +10,7 @@ use crate::formal::{
     self, ActionRisk, ModelCoverageReport, ModelRisk, PRIORITY_FACTOR, SuiteFormalRun,
     WitnessBudget, mark_priority, risk_order_by,
 };
-use crate::lifecycle::Workbench;
+use crate::lifecycle::{Workbench, push_unique};
 use crate::redact;
 use crate::spec::FormalSpec;
 
@@ -160,27 +160,14 @@ fn build_suite_formal_search_roots(
     resolved_sha: Option<&str>,
 ) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && !roots.iter().any(|existing| existing == &p) {
-            roots.push(p);
-        }
-    };
-
     if let (Some(sha), Some(_)) = (resolved_sha, &workbench.repo) {
-        for cand in workbench.clean_worktree_candidates(sha) {
-            if cand.is_dir() {
-                push_unique(cand);
-                break;
-            }
-        }
+        let mut candidates = workbench.clean_worktree_candidates(sha).into_iter();
+        roots.extend(candidates.find(|dir| dir.is_dir()));
     }
-    if let Some(repo) = &workbench.repo
-        && repo.is_dir()
-    {
-        push_unique(repo.clone());
+    for root in workbench.search_roots() {
+        push_unique(&mut roots, &root);
     }
-    push_unique(workbench.config_dir.clone());
-    push_unique(suite_dir.to_path_buf());
+    push_unique(&mut roots, suite_dir);
     roots
 }
 

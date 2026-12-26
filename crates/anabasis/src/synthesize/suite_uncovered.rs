@@ -129,7 +129,7 @@ pub(super) fn synthesize_suite_uncovered(
         // The witnesses in the report are enough to write the specs, but not to know the names.
         if let Some(path) = resolved_entry_spec.as_deref().filter(|p| p.is_file()) {
             let formal = build_probe_formal_spec(path, resolved_entry_cfg.as_deref(), action_map)?;
-            let roots = build_search_roots(opts, path);
+            let roots = build_search_roots(opts.search_roots, path, opts.map);
             let model = validate_model(&formal, opts.formal_defaults, &roots)
                 .map_err(|e| anyhow!("{e}"))?;
             action_map.check_names(&model.declared_actions)?;
@@ -170,7 +170,7 @@ pub(super) fn synthesize_suite_uncovered(
             } else if let Some(spec_path) = &resolved_entry_spec {
                 let probe_formal =
                     build_probe_formal_spec(spec_path, resolved_entry_cfg.as_deref(), action_map)?;
-                let search_roots = build_search_roots(opts, spec_path);
+                let search_roots = build_search_roots(opts.search_roots, spec_path, opts.map);
                 match search_action_witness(
                     &probe_formal,
                     action_map,

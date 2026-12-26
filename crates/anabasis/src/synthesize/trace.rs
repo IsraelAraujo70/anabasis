@@ -127,7 +127,7 @@ pub(super) fn synthesize_counterexample(
         .spec
         .ok_or_else(|| anyhow!("--spec <TLA> is required in counterexample mode"))?;
     let probe_formal = build_probe_formal_spec(spec_arg, opts.cfg, action_map)?;
-    let search_roots = build_search_roots(opts, spec_arg);
+    let search_roots = build_search_roots(opts.search_roots, spec_arg, opts.map);
 
     let outcome = run_counterexample_check(
         &probe_formal,
@@ -442,7 +442,7 @@ pub(super) fn synthesize_action(
     }
 
     let probe_formal = build_probe_formal_spec(spec_arg, opts.cfg, action_map)?;
-    let search_roots = build_search_roots(opts, spec_arg);
+    let search_roots = build_search_roots(opts.search_roots, spec_arg, opts.map);
 
     let outcome = search_action_witness(
         &probe_formal,

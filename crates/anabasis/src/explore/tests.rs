@@ -10,7 +10,7 @@ use crate::lifecycle::Workbench;
 use crate::spec::{FormalMode, Step};
 use crate::synthesize::{ActionMap, build_probe_formal_spec};
 
-use super::driver::EventPlan;
+use super::driver::{CandidateTrace, EventPlan};
 use super::report::build_explore_report;
 use super::shrink::{FailureKind, Tried, shorten_tail};
 use super::*;

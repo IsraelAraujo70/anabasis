@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,7 @@ use crate::aws;
 use crate::config::ProjectConfig;
 use crate::formal::{self, FormalReport, FormalStatus, ProjectionContext};
 use crate::json_match::interpolate;
-use crate::lifecycle::{resolve_under, run_command_with_timeout};
+use crate::lifecycle::{push_unique, resolve_under, run_command_with_timeout};
 use crate::redact::{self, MAX_SHOWN, marked};
 use crate::spec::{FormalProbe, HttpRequest, ObserveSpec, SqsAction, default_exec_inherit_env};
 
@@ -22,15 +22,10 @@ use super::{CapturedObservation, ExecCtx, RunTarget};
 
 fn build_formal_search_roots(target: &RunTarget) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    let mut push_unique = |p: &Path| {
-        if !p.as_os_str().is_empty() && !roots.iter().any(|existing| existing == p) {
-            roots.push(p.to_path_buf());
-        }
-    };
-    push_unique(&target.root_dir);
-    push_unique(&target.config_dir);
+    push_unique(&mut roots, &target.root_dir);
+    push_unique(&mut roots, &target.config_dir);
     if let Some(spec_dir) = &target.spec_dir {
-        push_unique(spec_dir);
+        push_unique(&mut roots, spec_dir);
     }
     roots
 }

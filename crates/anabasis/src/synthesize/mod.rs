@@ -39,8 +39,8 @@ pub use self::action_map::{ActionMap, ConcurrencyConfig, FormalTemplate, How, Ma
 
 pub(crate) use self::action_map::refuse;
 pub(crate) use self::emit::{
-    build_probe_formal_spec, concurrent_step, expand_transition_steps, format_output_formal_path,
-    render_and_validate_spec, slugify,
+    build_probe_formal_spec, build_search_roots, concurrent_step, expand_transition_steps,
+    format_output_formal_path, render_and_validate_spec, slugify,
 };
 pub(crate) use self::observe::{Observer, saved_vars};
 pub(crate) use self::placeholders::interpolate_initial_observe;

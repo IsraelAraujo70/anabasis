@@ -18,7 +18,9 @@ use serde::Serialize;
 use crate::config::{ProjectConfig, PullPolicy};
 use crate::containers;
 use crate::formal::{self, ModelSummary};
-use crate::lifecycle::{RunOnceOptions, Workbench, absolutize_path, git, resolve_under};
+use crate::lifecycle::{
+    RunOnceOptions, Workbench, absolutize_path, git, push_unique, resolve_under,
+};
 use crate::provider;
 use crate::removed;
 use crate::runner::RunResult;
@@ -1038,11 +1040,7 @@ pub(crate) fn resolve_synthesize_context(
 ) -> Result<(crate::config::FormalDefaults, Vec<PathBuf>)> {
     if let Some(config_path) = config {
         let project_cfg = ProjectConfig::load(&config_path)?;
-        let raw_config_dir = config_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let config_dir = absolutize_path(raw_config_dir)?;
+        let config_dir = absolutize_path(spec_parent_dir(&config_path))?;
         let mut roots = Vec::new();
         let repo_opt = match repo {
             Some(r) => Some(absolutize_path(&r)?),
@@ -1079,11 +1077,7 @@ pub(crate) fn load_workbench(
 ) -> Result<Workbench> {
     let config_path = config_opt.unwrap_or_else(|| PathBuf::from("anabasis.yaml"));
     let config = ProjectConfig::load(&config_path)?;
-    let raw_config_dir = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let config_dir = absolutize_path(raw_config_dir)?;
+    let config_dir = absolutize_path(spec_parent_dir(&config_path))?;
     let workdir = workdir.map(|w| absolutize_path(&w)).transpose()?;
     let repo = repo.map(|r| absolutize_path(&r)).transpose()?;
 
@@ -1185,7 +1179,7 @@ pub fn validate_target(
         false => check_models(workbench, &loaded_specs),
     };
     if !no_formal {
-        let roots = build_validate_formal_search_roots(workbench, &workbench.config_dir);
+        let roots = workbench.search_roots();
         formal_errors.extend(formal::priority_model_problems(
             &workbench.config.formal,
             &roots,
@@ -1273,7 +1267,8 @@ fn check_models(
 ) -> (Vec<ValidatedFormalSummary>, Vec<String>) {
     let (mut models, mut errors) = (Vec::new(), Vec::new());
     for (file, spec) in specs {
-        let roots = build_validate_formal_search_roots(workbench, spec_parent_dir(file));
+        let mut roots = workbench.search_roots();
+        push_unique(&mut roots, spec_parent_dir(file));
         match formal::validate_spec_model(spec, &workbench.config.formal, &roots) {
             None => {}
             Some(Ok(model)) => models.push(ValidatedFormalSummary {
@@ -1286,21 +1281,16 @@ fn check_models(
     (models, errors)
 }
 
-fn build_validate_formal_search_roots(workbench: &Workbench, spec_dir: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && !roots.iter().any(|existing| existing == &p) {
-            roots.push(p);
-        }
+fn port_check(name: String, what: &str, port: u16) -> DoctorCheck {
+    let (status, state) = match provider::is_port_busy(port) {
+        true => ("fail", "already in use"),
+        false => ("ok", "free"),
     };
-    if let Some(repo) = &workbench.repo
-        && repo.is_dir()
-    {
-        push_unique(repo.clone());
+    DoctorCheck {
+        name,
+        status,
+        detail: format!("{what} 127.0.0.1:{port} is {state}"),
     }
-    push_unique(workbench.config_dir.clone());
-    push_unique(spec_dir.to_path_buf());
-    roots
 }
 
 /// Runs read-only environment diagnostics for `anabasis doctor`.
@@ -1401,28 +1391,18 @@ pub fn run_doctor(workbench: &Workbench, config_path: &Path) -> DoctorReport {
             }
 
             if let Some(port) = c.port {
-                let busy = provider::is_port_busy(port);
-                checks.push(DoctorCheck {
-                    name: format!("container_port:{name}"),
-                    status: if busy { "fail" } else { "ok" },
-                    detail: if busy {
-                        format!("loopback port 127.0.0.1:{port} is already in use")
-                    } else {
-                        format!("loopback port 127.0.0.1:{port} is free")
-                    },
-                });
+                checks.push(port_check(
+                    format!("container_port:{name}"),
+                    "loopback port",
+                    port,
+                ));
             }
             for (pname, pmap) in &c.ports {
-                let busy = provider::is_port_busy(pmap.port);
-                checks.push(DoctorCheck {
-                    name: format!("container_port:{name}.{pname}"),
-                    status: if busy { "fail" } else { "ok" },
-                    detail: if busy {
-                        format!("loopback port 127.0.0.1:{} is already in use", pmap.port)
-                    } else {
-                        format!("loopback port 127.0.0.1:{} is free", pmap.port)
-                    },
-                });
+                checks.push(port_check(
+                    format!("container_port:{name}.{pname}"),
+                    "loopback port",
+                    pmap.port,
+                ));
             }
         }
 
@@ -1431,19 +1411,16 @@ pub fn run_doctor(workbench: &Workbench, config_path: &Path) -> DoctorReport {
             let config_dir = &workbench.config_dir;
             let root = workbench.repo.as_ref().unwrap_or(config_dir);
             let file_path = containers::resolve_file(root, config_dir, &compose.file);
-            if file_path.is_file() {
-                checks.push(DoctorCheck {
-                    name: "compose_file".to_string(),
-                    status: "ok",
-                    detail: format!("compose file '{}' found", file_path.display()),
-                });
-            } else {
-                checks.push(DoctorCheck {
-                    name: "compose_file".to_string(),
-                    status: "fail",
-                    detail: format!("compose file '{}' not found", file_path.display()),
-                });
-            }
+            let found = file_path.is_file();
+            checks.push(DoctorCheck {
+                name: "compose_file".to_string(),
+                status: if found { "ok" } else { "fail" },
+                detail: format!(
+                    "compose file '{}' {}",
+                    file_path.display(),
+                    if found { "found" } else { "not found" }
+                ),
+            });
             if docker_ok {
                 match containers::check_docker_compose() {
                     Ok(ver) => checks.push(DoctorCheck {
@@ -1469,16 +1446,11 @@ pub fn run_doctor(workbench: &Workbench, config_path: &Path) -> DoctorReport {
     for (name, svc) in &cfg.services {
         if let Some(start_cmd) = &svc.start {
             if let Some(port) = svc.port {
-                let busy = provider::is_port_busy(port);
-                checks.push(DoctorCheck {
-                    name: format!("service_port:{name}"),
-                    status: if busy { "fail" } else { "ok" },
-                    detail: if busy {
-                        format!("managed service port 127.0.0.1:{port} is already in use")
-                    } else {
-                        format!("managed service port 127.0.0.1:{port} is free")
-                    },
-                });
+                checks.push(port_check(
+                    format!("service_port:{name}"),
+                    "managed service port",
+                    port,
+                ));
             }
             if let Some(bin) = extract_plain_command_binary(start_cmd) {
                 let found = is_executable_in_path(&bin, &workbench.config_dir);

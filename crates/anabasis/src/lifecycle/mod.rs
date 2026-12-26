@@ -57,7 +57,7 @@ pub(crate) use process::run_command_with_timeout;
 pub use state::{MutantSlotGuard, SlotInstance, SlotReservation};
 pub use util::{absolutize_path, create_unique_dir, random_hex_32, utc_timestamp};
 pub(crate) use util::{
-    attach_run_replay, hex_encode, resolve_under, sha256_hex, short_prefix, short_sha,
+    attach_run_replay, hex_encode, push_unique, resolve_under, sha256_hex, short_prefix, short_sha,
     utc_date_and_time,
 };
 pub use warm::WarmEnvironment;
@@ -146,6 +146,17 @@ pub struct Workbench {
 }
 
 impl Workbench {
+    /// Where the files of the project are looked for: its repository, and the folder of
+    /// `anabasis.yaml`.
+    pub(crate) fn search_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(repo) = self.repo.as_ref().filter(|repo| repo.is_dir()) {
+            push_unique(&mut roots, repo);
+        }
+        push_unique(&mut roots, &self.config_dir);
+        roots
+    }
+
     /// Builds a [`Workbench`] from a validated [`ProjectConfig`] and optional CLI overrides.
     pub fn from_config(
         config: ProjectConfig,
