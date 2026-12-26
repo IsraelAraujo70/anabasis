@@ -783,6 +783,11 @@ fn start_managed_service(
     })
 }
 
+/// Between two looks at a service that does not answer yet.
+const NOBODY_ANSWERS: Duration = Duration::from_millis(50);
+
+/// Waits until the service answers `hc.path` with `hc.status`. `hc.interval_ms` is between two
+/// answers. Until the first one it looks more often, which no service notices: nothing of it runs.
 pub(crate) fn wait_for_healthcheck(
     base_url: &str,
     hc: &crate::config::HealthcheckConfig,
@@ -803,11 +808,12 @@ pub(crate) fn wait_for_healthcheck(
         {
             bail!("service exited with {status} before healthcheck {url} succeeded");
         }
-        match agent.get(&url).call() {
+        let pause = match agent.get(&url).call() {
             Ok(resp) if resp.status() == hc.status => return Ok(()),
             Err(ureq::Error::Status(status, _)) if status == hc.status => return Ok(()),
-            _ => {}
-        }
+            Err(ureq::Error::Transport(_)) => interval.min(NOBODY_ANSWERS),
+            _ => interval,
+        };
         if start.elapsed() >= timeout {
             bail!(
                 "healthcheck {url} did not return status {} within {}s",
@@ -815,7 +821,7 @@ pub(crate) fn wait_for_healthcheck(
                 hc.timeout_s
             );
         }
-        sleep(interval.min(timeout - start.elapsed()));
+        sleep(pause.min(timeout.saturating_sub(start.elapsed())));
     }
 }
 
