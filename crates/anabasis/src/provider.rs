@@ -591,6 +591,9 @@ pub fn listen_addrs_for_pid(pid: u32) -> Option<Vec<String>> {
 /// when the system says nothing.
 #[cfg(target_os = "linux")]
 fn listening(pid: u32, port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
+    use std::io::ErrorKind::NotFound;
+
+    let answers = port.is_some_and(port_answers);
     // Before the files of the process: a socket that it opens in between is only not seen yet.
     let mut sockets = Vec::new();
     for (table, listens) in [("tcp", "0A"), ("tcp6", "0A"), ("udp", "07"), ("udp6", "07")] {
@@ -600,24 +603,18 @@ fn listening(pid: u32, port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
                     .filter_map(|row| Socket::of_row(row, listens, table.starts_with("tcp"))),
             ),
             // The ones of IPv6 are not there when the system has none.
-            Err(_) if table.ends_with('6') => {}
+            Err(e) if table.ends_with('6') && e.kind() == NotFound => {}
             Err(_) => return None,
         }
     }
-    let own: Option<Vec<String>> = std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .ok()
-        .map(|files| {
-            files
-                .flatten()
-                .filter_map(|file| std::fs::read_link(file.path()).ok())
-                .filter_map(|link| {
-                    let inode = link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
-                    Some(inode.to_string())
-                })
-                .collect()
-        });
-    let is_own = |inode: &String| own.as_ref().is_some_and(|own| own.contains(inode));
     let of_port = |socket: &Socket| socket.is_tcp && Some(socket.addr.port()) == port;
+    // Something answers there, and the table does not have it: it is one that is always empty, as
+    // in WSL 1. It is asked before, as the provider may have come up in between.
+    if answers && !sockets.iter().any(of_port) {
+        return None;
+    }
+    let own = sockets_of(pid);
+    let is_own = |inode: &String| own.as_ref().is_some_and(|own| own.contains(inode));
     let has_port = sockets.iter().any(|s| of_port(s) && is_own(&s.inode));
     let addrs = sockets
         .iter()
@@ -630,6 +627,24 @@ fn listening(pid: u32, port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
 #[cfg(not(target_os = "linux"))]
 fn listening(_pid: u32, _port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
     None
+}
+
+/// The inodes of the sockets of `pid`. `None` when the system hides them.
+#[cfg(target_os = "linux")]
+fn sockets_of(pid: u32) -> Option<Vec<String>> {
+    let mut inodes = Vec::new();
+    for file in std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten() {
+        match std::fs::read_link(file.path()) {
+            Ok(link) => inodes.extend(link.to_str().and_then(|link| {
+                let inode = link.strip_prefix("socket:[")?.strip_suffix(']')?;
+                Some(inode.to_string())
+            })),
+            // It was closed in between.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(inodes)
 }
 
 /// A row of `/proc/net/{tcp,udp}{,6}`.
@@ -788,7 +803,14 @@ pub(crate) fn is_process_of(pid: u32, pid_file: &Path) -> bool {
 
 /// Whether `pid` is a live (non-zombie) process. `None` where this cannot be checked.
 pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
-    #[cfg(unix)]
+    // Without `/proc`, nobody is seen, alive or not.
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc/self/stat")
+            .exists()
+            .then(|| is_pid_alive(pid))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         Some(is_pid_alive(pid))
     }
@@ -1135,7 +1157,10 @@ srv.listen(Number(e.PORT), '127.0.0.1');
             (IpAddr::from(mapped), true),
             (IpAddr::from([127, 0, 0, 2]), false),
         ] {
-            let server = std::net::TcpListener::bind((ip, 0)).unwrap();
+            let server = match std::net::TcpListener::bind((ip, 0)) {
+                Err(_) if ip.is_ipv6() => continue, // A system without IPv6.
+                server => server.unwrap(),
+            };
             let addr = server.local_addr().unwrap();
             let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let udp = udp.local_addr().unwrap();
@@ -1151,8 +1176,10 @@ srv.listen(Number(e.PORT), '127.0.0.1');
             let seen = listening(other.id(), Some(addr.port())).unwrap();
             other.kill().unwrap();
             other.wait().unwrap();
-            assert_eq!(seen, (vec![addr], true));
-            assert_eq!(ensure_loopback_addrs("it", &seen.0).is_ok(), is_local);
+            // Another program may have the same port in another address.
+            let of_port = seen.0.iter().all(|a| a.port() == addr.port());
+            assert!(seen.1 && of_port && seen.0.contains(&addr), "{seen:?}");
+            assert_eq!(ensure_loopback_addrs("it", &[addr]).is_ok(), is_local);
         }
     }
 
