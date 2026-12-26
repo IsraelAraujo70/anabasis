@@ -680,6 +680,15 @@ fn a_429_says_that_it_may_be_a_limit_and_changes_no_result() {
     assert!(!ran.log.contains("makes `run` keep"), "{}", ran.log);
     assert_eq!((status, warnings.len()), ("passed".into(), 1));
 
+    // The path of the call is in the warning, and a secret of it is not.
+    let secret = PAID_TWICE_FLOW.replace("POST('/pay')", "POST('/pay?token=s3cr3t-of-ana')");
+    let (ran, status, warnings) = click("limited", "", &secret);
+    ran.says(0, &["POST /pay?token=<redacted> was answered 429"]);
+    assert_eq!((status, warnings.len()), ("passed".into(), 1));
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("/pay?token=<redacted> was"), "{warning}");
+    assert!(!format!("{}{}", ran.log, ran.json["scenarios"]).contains("s3cr3t"));
+
     // A design that takes both.
     let takes = PAID_TWICE_FLOW
         .replace("  if (order.status !== 'OPEN') return refused()\n", "")
