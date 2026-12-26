@@ -259,7 +259,8 @@ def read_folder(folder, login):
             run["pause"] = pause(last, run, items) if last else 0.0
             # Another process answers for a service: it was started again.
             run["is_new"] = not last or run["pids"] != last["pids"]
-            run["startup"] = ((items.get(run["name"]) or {}).get("phases") or {}).get("startup_ms")
+            run["phases"] = (items.get(run["name"]) or {}).get("phases") or {}
+            run["startup"] = run["phases"].get("startup_ms")
     return lanes, suites
 
 
@@ -397,6 +398,8 @@ def main():
     runs = [run for lane in lanes for run in lane]
     startups = lambda new: sorted(r["startup"] for r in runs if r["is_new"] == new and r["startup"] is not None)
     started = lambda some: f"{len(some)} runs, {seconds(sum(some))} s, median {statistics.median(some):.0f} ms" if some else "0 runs"
+    around = lambda phase, some: started(sorted(r["phases"][phase] for r in some if phase in r["phases"]))
+    kept = [run for run in runs if not run["is_new"]]
     reasons = collections.defaultdict(list)
     for lane in lanes:
         for last, run in zip([None, *lane], lane):
@@ -444,6 +447,15 @@ def main():
             "of_runs_that_keep_it": started(startups(False)),
             "providers_started": sum(len(run["asked"].get("providers") or []) for run in runs),
             "environments_asked_for": len({json.dumps(run["asked"], sort_keys=True) for run in runs}),
+        },
+        "database_and_teardown": {
+            f"{name}, {what}": around(phase, some)
+            for name, phase in (("database", "database_ms"), ("teardown", "teardown_ms"))
+            for what, some in (
+                ("a service was started", [run for run in runs if run["is_new"]]),
+                ("kept, with a provider", [run for run in kept if run["asked"].get("providers")]),
+                ("kept, without one", [run for run in kept if not run["asked"].get("providers")]),
+            )
         },
         "why_a_service_was_started": {
             why: started(sorted(r["startup"] or 0 for r in some))
