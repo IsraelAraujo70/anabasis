@@ -8,7 +8,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
-**What may turn red when you update.** Four things that went on without a word now stop a command or a run:
+**What may turn red when you update.** Five things that went on without a word now stop a command or a run:
 
 | When | Before | What to do |
 |---|---|---|
@@ -16,6 +16,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 | The address of a Postgres has a space, `#` or `\`, an `@` or `?` out of its place, or a `;` in its options, as in a password that is written as it is | It was used, and another program could read another host in it | Write them in `%`: `@` as `%40`, `#` as `%23`, `/` as `%2F`, `?` as `%3F`, `;` as `%3B` |
 | The `pid_file` of a service has the number of a process that ended, or of another user | Its environment was not looked at, and the run went on | Fix the `pid_file`, or take it out of `anabasis.yaml`. The run is `Inconclusive`, cause `environment` |
 | The callback of a `chaos` fault takes a field that the request does not have | Nothing was sent, and the run went on as if it had been | Fix the field. If only one of the calls has it, give the fault its `route_path`. The run is `Inconclusive`, cause `spec` |
+| `check` runs with `--jobs` above `1` and the checks together pass `--max-memory-mb` (4096 MB by default for a flow file) | Each check was counted from its own starting memory, so concurrent checks could stack past the ceiling | Raise `--max-memory-mb` (or `memoryMb` in `limits(...)`), or run with fewer `--jobs`. A stopped check ends in `budget` (exit `2`) |
 
 **Added**
 
@@ -33,9 +34,11 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **The services of a run share `{{random_hex_32}}`.** When anabasis starts them itself (`start`, without `lifecycle.up`), each got a key of its own from the same line of `slots.env`, and one could not read what another had encrypted or signed. Now there is one key for each run, for its services and its hooks.
 - **`down` does not kill a process that only has the number of the service.** With a `pid_file` left behind by a run that was cut short, or from before the machine restarted, the number could be of another process by then. One that started after the file was written is left alone, and the output says so. On Linux, `down` does not wait any more for a service that has already ended.
 - **`doctor` finds the compose file where `run` does:** at the root of `repo` first, and then beside `anabasis.yaml`. It called a project unhealthy when the file was only at the root.
+- **`check --max-memory-mb` now applies to the whole process**, as the contract says (#326). Before, each check measured only how much the process grew after it started, so memory left behind by an earlier check or held by concurrent `--jobs` could stack past the ceiling. Freed heap pages are now returned to the OS between checks, and a check stopped by a memory or time limit exits without allocating merge buffers.
 
 **Changed**
 
+- **`check` is faster on models with more than 32 variables** (#333). `UNCHANGED` lists above 32 variables (or variable indices above 63) no longer fall back to the interpreter, constant boolean branches are folded, and integer order guards (`<`, `<=`, `>`, `>=`) run in the fast path. On synthetic 40- and 70-variable models (`--workers 4`), CPU time dropped 3.8x (8.3 s to 2.2 s) and 4.6x (6.7 s to 1.5 s) with the same explored states; small models under 32 variables do not change.
 - **`replay.*` and `formal.json` are not written over a symbolic link.** The other reports already refused it. Before, the link was replaced by the file. If a command says so, delete the link.
 - Library: new module `compare`, `DatabaseKind::Mysql` and `ExploreReport.warnings`.
 
