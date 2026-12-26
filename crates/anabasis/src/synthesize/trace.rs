@@ -2,22 +2,22 @@
 //! bounded `everystate` worker orchestration, and TLA+ state/action conversion.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Result, anyhow, bail};
 use everystate::checker::{CheckOptions, Checker, Events, LnCheck};
 use everystate::conform::to_json;
-use everystate::eval::{Evaluator, StateRef};
+use everystate::eval::Evaluator;
 use everystate::host::{Host, HostRef};
 use everystate::model::{Action, Model};
 use serde_json::Value;
 
 use crate::config::FormalDefaults;
 use crate::formal::{
-    self, BfsNode, display_path, everystate_json_to_serde, hash_state, run_in_everystate_thread,
-    state_passes_constraints, state_to_json_map,
+    self, BfsNode, Hit, WitnessBudget, display_path, everystate_json_to_serde,
+    run_in_everystate_thread, search_actions, state_to_json_map, steps_checker,
 };
 use crate::spec::{BurstAction, FormalSpec, HttpStep, StatusExpect, refusal_statuses};
 
@@ -548,151 +548,51 @@ pub(super) fn search_action_witness(
             );
         }
 
-        let respect_constraints = formal_spec.constraints.unwrap_or(true);
-        let ck = Checker::new(
-            model,
-            CheckOptions {
-                check_deadlock: false,
-                record_graph: false,
-                lncheck: LnCheck::Off,
-                par: None,
-                store: None,
-                continuation: false,
-                coverage: false,
+        let budget = WitnessBudget {
+            max_states,
+            max_depth,
+            respect_constraints: formal_spec.constraints.unwrap_or(true),
+        };
+        let targets = BTreeSet::from([target_action.clone()]);
+        let search = search_actions(&steps_checker(model), model, &targets, budget)?;
+        Ok(match search.hits.get(&target_action) {
+            Some(hit) => ActionSearchOutcome::Found {
+                trace: reconstruct_bfs_trace(
+                    model,
+                    &loaded.spec_path,
+                    loaded.cfg_path.as_deref(),
+                    &search.nodes,
+                    hit,
+                    &target_action,
+                ),
             },
-        );
-
-        if let Some(res) = ck.check_assumptions() {
-            bail!(
-                "TLA+ assumption failed during witness search: {}",
-                res.message.unwrap_or_else(|| res.status.to_string())
-            );
-        }
-
-        let nvars = model.vars.len();
-        let mut nodes: Vec<BfsNode> = Vec::new();
-        let mut queue: VecDeque<usize> = VecDeque::new();
-        let mut visited: HashSet<u64> = HashSet::new();
-        let mut hit_budget = false;
-
-        let init_states = ck
-            .enumerate_init()
-            .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
-
-        for state in init_states {
-            if respect_constraints
-                && !state_passes_constraints(&ck, model, None, &state)
-                    .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
-            {
-                continue;
-            }
-            let h =
-                hash_state(&state, nvars).map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
-            if !visited.insert(h) {
-                continue;
-            }
-            if nodes.len() >= max_states {
-                hit_budget = true;
-                break;
-            }
-            let idx = nodes.len();
-            nodes.push(BfsNode {
-                state,
-                parent: None,
-                action_idx: None,
-                depth: 0,
-            });
-            queue.push_back(idx);
-        }
-
-        let mut succs: Vec<StateRef> = Vec::new();
-        let mut acts: Vec<u32> = Vec::new();
-
-        while let Some(cur_idx) = queue.pop_front() {
-            let cur_depth = nodes[cur_idx].depth;
-            if cur_depth >= max_depth {
-                hit_budget = true;
-                continue;
-            }
-
-            let cur_state = nodes[cur_idx].state.clone();
-            succs.clear();
-            acts.clear();
-            ck.successors(&cur_state, &mut succs, &mut acts)
-                .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
-
-            for (succ_state, &act_raw) in succs.iter().zip(acts.iter()) {
-                if respect_constraints
-                    && !state_passes_constraints(&ck, model, Some(&cur_state), succ_state)
-                        .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?
-                {
-                    continue;
-                }
-
-                let act_idx = act_raw as usize;
-                let act = &model.actions[act_idx];
-                if act.part_name() == target_action {
-                    let trace = reconstruct_bfs_trace(
-                        model,
-                        &loaded.spec_path,
-                        loaded.cfg_path.as_deref(),
-                        &nodes,
-                        cur_idx,
-                        act_idx,
-                        succ_state,
-                        &target_action,
-                    );
-                    return Ok(ActionSearchOutcome::Found { trace });
-                }
-
-                let h = hash_state(succ_state, nvars)
-                    .map_err(|e| anyhow!("{}", ck.describe_err(&e, true)))?;
-                if visited.insert(h) {
-                    if nodes.len() >= max_states {
-                        hit_budget = true;
-                        continue;
-                    }
-                    let next_idx = nodes.len();
-                    nodes.push(BfsNode {
-                        state: succ_state.clone(),
-                        parent: Some(cur_idx),
-                        action_idx: Some(act_idx),
-                        depth: cur_depth + 1,
-                    });
-                    queue.push_back(next_idx);
-                }
-            }
-        }
-
-        Ok(ActionSearchOutcome::Unreachable {
-            spec_path: display_path(&loaded.spec_path),
-            cfg_path: loaded.cfg_path.as_deref().map(display_path),
-            states_explored: nodes.len(),
-            hit_budget,
+            None => ActionSearchOutcome::Unreachable {
+                spec_path: display_path(&loaded.spec_path),
+                cfg_path: loaded.cfg_path.as_deref().map(display_path),
+                states_explored: search.nodes.len(),
+                hit_budget: search.hit_budget,
+            },
         })
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reconstruct_bfs_trace(
     model: &Model,
     spec_path: &Path,
     cfg_path: Option<&Path>,
     nodes: &[BfsNode],
-    parent_idx: usize,
-    final_act_idx: usize,
-    final_state: &StateRef,
+    hit: &Hit,
     target_action: &str,
 ) -> ExtractedTrace {
     let mut chain: Vec<(Option<usize>, BTreeMap<String, Value>)> = Vec::new();
-    let mut cursor = Some(parent_idx);
+    let mut cursor = Some(hit.from);
     while let Some(idx) = cursor {
         let node = &nodes[idx];
         chain.push((node.action_idx, state_to_json_map(model, &node.state)));
         cursor = node.parent;
     }
     chain.reverse();
-    chain.push((Some(final_act_idx), state_to_json_map(model, final_state)));
+    chain.push((Some(hit.action_idx), state_to_json_map(model, &hit.state)));
 
     let initial_state = chain.first().map(|(_, st)| st.clone()).unwrap_or_default();
     let mut transitions = Vec::with_capacity(chain.len().saturating_sub(1));
@@ -714,7 +614,7 @@ fn reconstruct_bfs_trace(
         cfg_path: cfg_path.map(Path::to_path_buf),
         initial_state,
         transitions,
-        states_explored: nodes.len(),
+        states_explored: hit.states_explored,
     }
 }
 
