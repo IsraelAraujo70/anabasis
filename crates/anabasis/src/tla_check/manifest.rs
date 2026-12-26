@@ -118,7 +118,7 @@ pub struct Check {
     pub model: Model,
 }
 
-/// Which checks of the manifest to run.
+/// Which checks of the manifest, or of the flow file, to run.
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
     /// Exact names, or patterns with `*` (any run of characters).
@@ -371,12 +371,12 @@ impl Check {
 pub fn select(checks: Vec<Check>, sel: &Selection) -> Result<Vec<Check>> {
     for pattern in &sel.names {
         if !checks.iter().any(|c| glob_match(pattern, &c.name)) {
-            bail!("--name '{pattern}' matches no check in the manifest");
+            bail!("--name '{pattern}' matches no check");
         }
     }
     for tag in &sel.tags {
         if !checks.iter().any(|c| c.tags.contains(tag)) {
-            bail!("--tag '{tag}' matches no check in the manifest");
+            bail!("--tag '{tag}' matches no check");
         }
     }
     let dirs: Vec<String> = sel
@@ -387,7 +387,7 @@ pub fn select(checks: Vec<Check>, sel: &Selection) -> Result<Vec<Check>> {
         .collect();
     for dir in &dirs {
         if !checks.iter().any(|c| &c.dir == dir) {
-            bail!("--dir '{dir}' matches no check in the manifest");
+            bail!("--dir '{dir}' matches no check");
         }
     }
     let kept: Vec<Check> = checks

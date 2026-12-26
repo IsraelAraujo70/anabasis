@@ -1812,7 +1812,7 @@ the model gives waits until the model gives it.
 
 ```text
 anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
-anabasis check <FLOW.ts> [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
+anabasis check <FLOW.ts> [--name <NAME|PATTERN>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
 anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--budget-min <M>] [--deadlock] [--out <DIR>]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--allow-unanswered <N|P%>] [--dry-run] [--out <DIR>]
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
@@ -1973,6 +1973,9 @@ the command to run instead, with the arguments they were given.
   (exact or `*` patterns), `--tag`, `--exclude-tag`, `--dir` (all repeatable)
   and `--shard K/N` (deterministic; entries expecting `pass` and entries
   expecting a violation are dealt round-robin separately, in manifest order).
+  A flow file takes `--name` and `--shard` too: `check pay.ts --name '*balance*'` runs only
+  those of its checks, by the names in the report. When something was left out,
+  the report says how many of how many checks ran (`out_of` in `check.json`).
   Limits: `--timeout-s` / `--max-states` cap every check (an entry may ask for
   less), `--max-memory-mb` caps what the process may take during a check (looked at
   as the search runs; checks running at the same time share it), `--budget-min` stops starting checks after a deadline, `--deadlock`
@@ -2112,7 +2115,8 @@ give it a configuration of its own that lists only that invariant.
 `depth`, `duration_ms`, `workers` (how many the check had), `trace_len` and, for an unexpected result (and always for
 a single model), the counterexample `trace` (`action` and the value of every
 variable at each state). The top level carries `mode`, `manifest`, `shard`,
-`jobs`, `workers`, `total`, `ok`, `unexpected`, `budget`, `invalid`, `not_run`.
+`jobs`, `workers`, `total`, `ok`, `unexpected`, `budget`, `invalid`, `not_run`, and `out_of`
+(how many checks there are) when the selection left some out.
 
 A check that reaches more than `--max-states` distinct states has no verdict,
 whatever it would have found past them, and one with exactly that many does. The

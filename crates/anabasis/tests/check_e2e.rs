@@ -96,6 +96,8 @@ fn invalid_input_exits_three() {
         vec!["check", "--manifest", manifest, "--shard", "3/2"],
         vec!["check", "--manifest", manifest, "--cfg", "x.cfg"],
         vec!["check", model, "--tag", "smoke"],
+        vec!["check", model, "--name", "WalletLedger"],
+        vec!["check", model, "--shard", "1/1"],
         vec!["check", model, "--jobs", "0"],
         vec!["check", model, "--bogus"],
         vec!["--bogus"],
@@ -146,6 +148,10 @@ fn selection_and_shards_pick_a_deterministic_slice() {
     let mut both: Vec<String> = a.into_iter().chain(b).collect();
     both.sort();
     assert_eq!(both, ["wallet-ledger", "wallet-ledger-no-guard"]);
+    let whole = run(&["check", "--manifest", manifest, "--name", "wallet-*"]);
+    assert!(json(&whole)["out_of"].is_null(), "nothing was left out");
+    let part = run(&["check", "--manifest", manifest, "--shard", "1/2"]);
+    assert_eq!(json(&part)["out_of"], 2);
 }
 
 #[test]

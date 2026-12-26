@@ -148,6 +148,9 @@ pub struct CheckOutput {
     pub budget_min: Option<u64>,
     pub duration_ms: u64,
     pub total: usize,
+    /// How many checks the manifest or the flow file has, when the selection left some out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_of: Option<usize>,
     pub ok: usize,
     pub unexpected: usize,
     pub budget: usize,
@@ -459,6 +462,7 @@ pub fn build_output(
         budget_min: options.budget_min,
         duration_ms: elapsed.as_millis() as u64,
         total: checks.len(),
+        out_of: None,
         ok: count(ItemStatus::Ok),
         unexpected: count(ItemStatus::Unexpected),
         budget: count(ItemStatus::Budget),
@@ -557,10 +561,13 @@ impl CheckOutput {
         let mut md = String::new();
         md.push_str("# Anabasis Check Report\n\n");
         let verdict = match self.exit_code() {
-            EXIT_OK => "PASS (every check as expected)",
-            EXIT_FAIL => "FAIL (a result differs from the expectation)",
-            EXIT_INCONCLUSIVE => "INCONCLUSIVE (a limit stopped a check)",
-            _ => "INVALID (a spec, configuration or manifest cannot be used)",
+            EXIT_OK => match self.out_of {
+                Some(all) => format!("PASS (only {} of {all} checks ran)", self.total),
+                None => "PASS (every check as expected)".into(),
+            },
+            EXIT_FAIL => "FAIL (a result differs from the expectation)".into(),
+            EXIT_INCONCLUSIVE => "INCONCLUSIVE (a limit stopped a check)".into(),
+            _ => "INVALID (a spec, configuration or manifest cannot be used)".to_string(),
         };
         md.push_str("| Metric | Value |\n| --- | --- |\n");
         let _ = writeln!(md, "| Verdict | **{verdict}** |");
@@ -570,7 +577,10 @@ impl CheckOutput {
         if let Some(s) = self.shard {
             let _ = writeln!(md, "| Shard | {}/{} |", s.k, s.n);
         }
-        let _ = writeln!(md, "| Checks | {} |", self.total);
+        let _ = match self.out_of {
+            Some(all) => writeln!(md, "| Checks | {} of {all} |", self.total),
+            None => writeln!(md, "| Checks | {} |", self.total),
+        };
         let _ = writeln!(md, "| As expected | {} |", self.ok);
         let _ = writeln!(md, "| Differ from expected | {} |", self.unexpected);
         let _ = writeln!(md, "| Stopped by a limit | {} |", self.budget);

@@ -757,11 +757,6 @@ fn exec_explore(args: ExploreArgs) -> Result<(u8, Value)> {
 }
 
 fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
-    let selecting = !args.names.is_empty()
-        || !args.tags.is_empty()
-        || !args.exclude_tags.is_empty()
-        || !args.dirs.is_empty()
-        || args.shard.is_some();
     let options = crate::tla_check::CheckOptions {
         selection: crate::tla_check::Selection {
             names: args.names,
@@ -786,9 +781,6 @@ fn exec_check(args: CheckArgs) -> Result<(u8, Value)> {
     };
     let mut output = match (&args.spec, &args.manifest) {
         (Some(spec), None) => {
-            if selecting {
-                bail!("names, tags, exclude_tags, dirs and shard need a manifest");
-            }
             if crate::flow::api_test::is_api_test(spec) {
                 bail!(
                     "'{}' is a file of tests, with no model to search: use anabasis_validate",
@@ -843,11 +835,11 @@ pub fn list_tools() -> Vec<Value> {
                     "spec": { "type": "string", "description": "A .tla model that must hold, or a flow file in TypeScript (.ts, experimental). Omit when using manifest." },
                     "cfg": { "type": "string", "description": "Configuration for spec (default: spec with .cfg)." },
                     "manifest": { "type": "string", "description": "Path to checks.yaml." },
-                    "names": { "type": "array", "items": { "type": "string" }, "description": "Check names or patterns with `*`." },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Check names or patterns with `*`, of a manifest or of a flow file." },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "exclude_tags": { "type": "array", "items": { "type": "string" } },
                     "dirs": { "type": "array", "items": { "type": "string" }, "description": "Spec folders, relative to the manifest." },
-                    "shard": { "type": "string", "description": "K/N deterministic slice, e.g. 2/8." },
+                    "shard": { "type": "string", "description": "K/N deterministic slice of a manifest or of a flow file, e.g. 2/8." },
                     "jobs": { "type": "integer", "minimum": 1, "description": "Checks running at the same time (default 1)." },
                     "workers": { "type": "integer", "minimum": 1, "description": "Workers in all, shared by the running checks (default: the machine's cores). They change the duration, not the result." },
                     "timeout_s": { "type": "integer", "minimum": 1 },

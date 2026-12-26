@@ -372,7 +372,8 @@ pub enum Command {
         /// A `checks.yaml` listing models and what each is expected to find.
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Run only checks with this name; `*` matches any run of characters (repeatable).
+        /// Run only checks with this name, of a manifest or of a flow file; `*` matches any run of
+        /// characters (repeatable).
         #[arg(long = "name")]
         names: Vec<String>,
         /// Run only checks with any of these tags (repeatable).
@@ -1038,17 +1039,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 return Ok(EXIT_OK);
             }
             let mut output = match (&spec, &manifest) {
-                (Some(spec), None) => {
-                    let selecting = !options.selection.names.is_empty()
-                        || !options.selection.tags.is_empty()
-                        || !options.selection.exclude_tags.is_empty()
-                        || !options.selection.dirs.is_empty()
-                        || options.selection.shard.is_some();
-                    if selecting {
-                        bail!("--name, --tag, --exclude-tag, --dir and --shard need --manifest");
-                    }
-                    crate::tla_check::run_single(spec, cfg.as_deref(), &options)?
-                }
+                (Some(spec), None) => crate::tla_check::run_single(spec, cfg.as_deref(), &options)?,
                 (None, Some(manifest)) => {
                     if cfg.is_some() {
                         bail!("--cfg belongs to a single SPEC, not to --manifest");
