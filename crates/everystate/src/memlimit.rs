@@ -92,3 +92,30 @@ pub fn used() -> Option<u64> {
     // SAFETY: `Counters` is `PROCESS_MEMORY_COUNTERS`; `WorkingSetSize` is the second of its sizes
     (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, std::mem::size_of::<Counters>() as u32) } != 0).then_some(c.1[1] as u64)
 }
+
+/// anabasis: asks the system allocator to return freed heap pages to the OS so
+/// retained pages from a finished check do not count against the next check's
+/// memory ceiling.
+pub fn reclaim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free
+        // pages from arenas back to the OS.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: passing NULL relieves pressure across all default malloc zones.
+        unsafe {
+            malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+        }
+    }
+}

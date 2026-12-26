@@ -170,13 +170,17 @@ impl MemoryLimit {
         })
     }
 
+    fn passed_now(&self) -> bool {
+        self.next.set(Instant::now() + MEMORY_EVERY);
+        everystate::memlimit::used().is_some_and(|used| used > self.bytes)
+    }
+
     fn passed(&self) -> bool {
         let now = Instant::now();
         if now < self.next.get() {
             return false;
         }
-        self.next.set(now + MEMORY_EVERY);
-        everystate::memlimit::used().is_some_and(|used| used > self.bytes)
+        self.passed_now()
     }
 }
 
@@ -285,7 +289,7 @@ fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
             )));
         }
     };
-    match handle.join() {
+    let result = match handle.join() {
         Ok(result) => result,
         Err(payload) => {
             let detail = payload
@@ -295,7 +299,11 @@ fn run(spec: &Path, cfg: &Path, files: Files, limits: Limits) -> RunResult {
                 .unwrap_or("unknown panic");
             RunResult::of(Actual::Error(format!("the checker panicked: {detail}")))
         }
+    };
+    if limits.max_memory.is_some() {
+        everystate::memlimit::reclaim();
     }
+    result
 }
 
 fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResult {
@@ -308,8 +316,11 @@ fn run_in_arena(spec: &str, cfg: &str, files: Files, limits: Limits) -> RunResul
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return RunResult::of(Actual::Budget(BudgetKind::Timeout));
     }
-    if memory.as_ref().is_some_and(MemoryLimit::passed) {
-        return RunResult::of(Actual::Budget(BudgetKind::MaxMemory));
+    if memory.as_ref().is_some_and(MemoryLimit::passed_now) {
+        everystate::memlimit::reclaim();
+        if memory.as_ref().is_some_and(MemoryLimit::passed_now) {
+            return RunResult::of(Actual::Budget(BudgetKind::MaxMemory));
+        }
     }
     let host: HostRef = Rc::new(CheckHost {
         inner: NativeHost,

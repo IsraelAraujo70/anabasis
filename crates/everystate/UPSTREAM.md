@@ -89,6 +89,9 @@ thread-local read at each of these points.
   state too. Upstream's workers cannot be stopped. When cancelled, `init`, `init_enum`,
   `level_ids`, and `level` return early without allocating merge/claim buffers, and
   `finish` skips `hand_over` on a cancelled run.
+- `src/memlimit.rs`: `reclaim()` calls `malloc_trim(0)` on glibc Linux and
+  `malloc_zone_pressure_relief(NULL, 0)` on macOS so freed heap pages are
+  returned to the OS between checks.
 - `Host::state_limit`, `par::Overrun`: with a limit of states, a level that is
   sure to pass it is not finished by the workers. They stop at a prefix of the
   level and the one-thread search goes on from there, so that the limit is passed,
