@@ -368,13 +368,8 @@ fn a_killed_connection_that_the_server_keeps_is_an_error() {
     let Some(server) = server() else { return };
     let shop = old_shop(&server, "kept");
     let mut admin = shop.conn();
-    let version: Option<String> = admin.query_first("SELECT VERSION()").unwrap();
-    if !version.unwrap().starts_with("5.7") {
-        return;
-    }
-    let spec = json!({ "id": "kept", "title": "kept", "source": "test",
-        "steps": [{ "type": "sql", "name": "read", "query": "SELECT COUNT(*) AS n FROM customer",
-                    "expect": { "rows": 1 } }] });
+    let steps = [sql("SELECT COUNT(*) AS n FROM customer")];
+    let spec = json!({ "id": "kept", "title": "kept", "source": "test", "steps": steps });
     let file = shop.dir.path().join("kept.yaml");
     std::fs::write(&file, spec.to_string()).unwrap();
     let run = || {
@@ -384,6 +379,10 @@ fn a_killed_connection_that_the_server_keeps_is_an_error() {
     };
     let (code, result, log) = run();
     assert_eq!(code, 0, "{result} {log}");
+    let version: Option<String> = admin.query_first("SELECT VERSION()").unwrap();
+    if !version.unwrap().starts_with("5.7") {
+        return;
+    }
     // Only rows are put back, and then the tables too.
     for change in ["SELECT 1", "ALTER TABLE customer ADD extra INT"] {
         all(&mut shop.conn_to(&shop.name), change);
