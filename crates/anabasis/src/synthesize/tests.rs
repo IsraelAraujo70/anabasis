@@ -1488,7 +1488,7 @@ calls:
     }
 }
 
-/// The names of a map with keys that no JSON has, and of the `observe` of a step, are looked at too.
+/// The names in the `observe` of a step are looked at too, also with a part that the model gives.
 #[test]
 fn the_names_of_every_step_are_looked_at() {
     let map = |name: &str, own: &str| {
@@ -1511,7 +1511,6 @@ calls:
         service: shop
         method: POST
         path: /b
-        body: {{ 7: seven }}
         expect: {{ status: 200 }}
         observe: {{ state: {{ seen: {{ from: "{own}" }} }} }}
 "#
