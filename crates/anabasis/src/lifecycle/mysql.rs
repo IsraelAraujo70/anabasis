@@ -648,6 +648,15 @@ mod tests {
         Place { database, role }
     }
 
+    /// Tells the other threads of a test to end, also when the test fails: they would hide why.
+    struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// What a service that is kept between runs can see while the next one is prepared.
     #[test]
     fn a_kept_service_finds_no_row_until_the_next_run() {
@@ -727,6 +736,7 @@ mod tests {
         let done = std::sync::atomic::AtomicBool::new(false);
         let is_done = || done.load(std::sync::atomic::Ordering::Relaxed);
         std::thread::scope(|scope| {
+            let ends = Ends(&done);
             let reads = [
                 "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS",
                 "SELECT COUNT(*) FROM information_schema.TRIGGERS t \
@@ -756,11 +766,17 @@ mod tests {
                     assert!(service.query_drop("INSERT INTO a0 VALUES (1)").is_err());
                 }
             }
-            // One that never stops, with another statement each time.
-            let mut stream = service();
+            // One that never stops, with another statement each time. It is closed once it is seen at
+            // rest between two of them. Without the pause that was by luck: now and then none of the
+            // looks of 8 s found it so, which is an error.
+            let (mut stream, is_done) = (service(), &is_done);
             let stream = scope.spawn(move || {
                 for i in 0.. {
+                    if is_done() {
+                        break;
+                    }
                     stream.query_drop(format!("DO SLEEP(0.01), {i}"))?;
+                    std::thread::sleep(Duration::from_millis(1));
                 }
                 Ok::<_, mysql::Error>(())
             });
@@ -775,7 +791,7 @@ mod tests {
             close_connections(&mut conn, at(&name)).unwrap();
             assert!(slow.join().unwrap().is_err());
             assert!(started.elapsed() < Duration::from_secs(5));
-            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(ends);
             for other in elsewhere {
                 other.join().unwrap().expect("it was never in the database");
             }
