@@ -39,20 +39,14 @@ pub use self::action_map::{ActionMap, ConcurrencyConfig, FormalTemplate, How, Ma
 
 pub(crate) use self::action_map::refuse;
 pub(crate) use self::emit::{
-    build_probe_formal_spec, display_path, expand_transition_steps, format_output_formal_path,
-    merge_observations, render_and_validate_spec, slugify,
+    build_probe_formal_spec, concurrent_step, expand_transition_steps, format_output_formal_path,
+    render_and_validate_spec, slugify,
 };
 pub(crate) use self::observe::{Observer, saved_vars};
 pub(crate) use self::placeholders::interpolate_initial_observe;
-#[allow(unused_imports)]
-pub(crate) use self::placeholders::parse_action_label_params;
 pub(crate) use self::step_check::step_problems;
-#[allow(unused_imports)]
-pub(crate) use self::trace::run_in_everystate_thread;
-pub(crate) use self::trace::{
-    TraceTransition, hash_state, state_passes_constraints, state_to_json_map,
-    transition_from_action,
-};
+pub(crate) use self::trace::{TraceTransition, transition_from_action};
+pub(crate) use crate::formal::display_path;
 
 use self::suite_uncovered::synthesize_suite_uncovered;
 use self::trace::{synthesize_action, synthesize_counterexample};

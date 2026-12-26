@@ -358,11 +358,11 @@ struct WitnessSearchResult {
     hit_budget: bool,
 }
 
-struct BfsNode {
-    state: StateRef,
-    parent: Option<usize>,
-    action_idx: Option<usize>,
-    depth: usize,
+pub(crate) struct BfsNode {
+    pub(crate) state: StateRef,
+    pub(crate) parent: Option<usize>,
+    pub(crate) action_idx: Option<usize>,
+    pub(crate) depth: usize,
 }
 
 fn search_minimal_witnesses(
@@ -629,7 +629,7 @@ fn changed_variables(
     Ok(touched)
 }
 
-fn state_passes_constraints(
+pub(crate) fn state_passes_constraints(
     ck: &Checker<'_>,
     model: &Model,
     prev: Option<&StateRef>,
@@ -656,7 +656,7 @@ fn var_hash(state: &StateRef, i: usize) -> R<u64> {
     Ok(h.finish())
 }
 
-fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
+pub(crate) fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
     let mut h = Hasher::new();
     for i in 0..nvars {
         h.value(&state.get(i))?;

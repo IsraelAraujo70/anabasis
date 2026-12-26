@@ -9,14 +9,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::formal::FormalStatus;
 use crate::runner::{Outcome, RunResult};
 use crate::spec::{
-    BurstAction, FormalMode, FormalSpec, HttpConcurrentExpect, HttpConcurrentStep, HttpExpect,
-    HttpStep, MAX_FORMAL_HIDDEN, ObserveSpec, ReproductionSpec, Role, StatusExpect, StatusOneOf,
-    Step, refusal_statuses,
+    BurstAction, FormalMode, FormalSpec, HttpConcurrentStep, HttpExpect, HttpStep,
+    MAX_FORMAL_HIDDEN, ObserveSpec, ReproductionSpec, Role, StatusExpect, StatusOneOf, Step,
+    refusal_statuses,
 };
 use crate::synthesize::{
-    ActionMap, MappedAction, Observer, TraceTransition, expand_transition_steps,
-    format_output_formal_path, interpolate_initial_observe, merge_observations,
-    render_and_validate_spec, slugify,
+    ActionMap, MappedAction, Observer, TraceTransition, concurrent_step, expand_transition_steps,
+    format_output_formal_path, interpolate_initial_observe, render_and_validate_spec, slugify,
 };
 
 use super::driver::{CandidateEvent, CandidateTrace};
@@ -338,84 +337,29 @@ fn build_concurrent_step(
     let label = distinct_actions.join("-");
     let name = format!("concurrent-{label}-{burst_start}-to-{burst_end}");
 
-    let role = if http_steps.iter().any(|h| h.role == Role::Proof) {
-        Role::Proof
-    } else {
-        Role::Setup
-    };
-
-    let requests = http_steps.iter().map(HttpStep::as_request).collect();
-
-    let mut all_statuses: BTreeSet<u16> = BTreeSet::new();
-    let mut all_single = true;
-    let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
-    for h in http_steps {
-        match &h.expect.status {
-            StatusExpect::Single(code) => {
-                all_statuses.insert(*code);
-                *counts.entry(*code).or_insert(0) += 1;
-            }
-            StatusExpect::OneOf(list) => {
-                all_single = false;
-                for &code in &list.one_of {
-                    all_statuses.insert(code);
-                }
-            }
-        }
-    }
-
-    let (status, counts) = if commuting {
-        let status = if all_statuses.len() == 1 {
-            StatusExpect::Single(*all_statuses.iter().next().expect("non-empty statuses"))
-        } else {
-            StatusExpect::OneOf(StatusOneOf {
-                one_of: all_statuses.into_iter().collect(),
-            })
-        };
-        if !all_single {
-            counts.clear();
-        }
-        (status, counts)
-    } else {
+    let http_steps: Vec<&HttpStep> = http_steps.iter().collect();
+    let entries = burst.iter().cloned().map(Some).collect();
+    let mut step = concurrent_step(name, &http_steps, entries);
+    // Intermediate response snapshots depend on thread scheduling order;
+    // settled post-burst state is verified via `observe:` + `formal:`.
+    step.expect.body.clear();
+    if !commuting {
         // Competing burst: winners return template status(es), losers return 4xx conflict/rejection
         // or a status their action declares as a refusal.
-        all_statuses.extend(burst.iter().flat_map(|b| b.refused.iter().flatten()));
+        let mut statuses: BTreeSet<u16> = match &step.expect.status {
+            StatusExpect::Single(code) => BTreeSet::from([*code]),
+            StatusExpect::OneOf(list) => list.one_of.iter().copied().collect(),
+        };
+        statuses.extend(burst.iter().flat_map(|b| b.refused.iter().flatten()));
         let contested = burst.iter().filter(|b| b.refused_when_disabled);
-        all_statuses.extend(contested.flat_map(|b| refusal_statuses(b.refused.as_deref())));
-        for &code in COMPETING_BURST_CLIENT_STATUSES {
-            all_statuses.insert(code);
-        }
-        let status = StatusExpect::OneOf(StatusOneOf {
-            one_of: all_statuses.into_iter().collect(),
+        statuses.extend(contested.flat_map(|b| refusal_statuses(b.refused.as_deref())));
+        statuses.extend(COMPETING_BURST_CLIENT_STATUSES);
+        step.expect.status = StatusExpect::OneOf(StatusOneOf {
+            one_of: statuses.into_iter().collect(),
         });
-        (status, BTreeMap::new())
-    };
-
-    // Merge post-burst observations and replace action/params with the burst's actions, so
-    // `everystate::conform` accepts any order of the ones that were answered with a success, and
-    // nothing else.
-    let mut observe = merge_observations(http_steps.iter().filter_map(|h| h.observe.as_ref()));
-    if let Some(obs) = &mut observe {
-        obs.action = None;
-        obs.params = None;
-        obs.burst = burst.into_iter().map(Some).collect();
+        step.expect.counts.clear();
     }
-
-    HttpConcurrentStep {
-        name,
-        role,
-        requests,
-        expect: HttpConcurrentExpect {
-            status,
-            counts,
-            // Intermediate response snapshots depend on thread scheduling order;
-            // settled post-burst state is verified via `observe:` + `formal:`.
-            body: Vec::new(),
-            responses: Vec::new(),
-        },
-        interleave: None,
-        observe,
-    }
+    step
 }
 
 fn build_explore_formal_spec(

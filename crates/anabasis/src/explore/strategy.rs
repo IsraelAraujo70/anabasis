@@ -10,11 +10,9 @@ use everystate::eval::StateRef;
 use everystate::model::Model;
 use serde_json::Value;
 
+use crate::formal::{hash_state, state_passes_constraints, state_to_json_map};
 use crate::spec::MAX_CONCURRENT_REQUESTS;
-use crate::synthesize::{
-    ActionMap, How, TraceTransition, hash_state, state_passes_constraints, state_to_json_map,
-    transition_from_action,
-};
+use crate::synthesize::{ActionMap, How, TraceTransition, transition_from_action};
 
 use super::driver::{CandidateEvent, CandidateTrace, SplitMix64, drop_silent_tail, fits_a_burst};
 use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position, call_label};
@@ -236,6 +234,14 @@ pub(super) fn generate_guided_trace(
                     }
                     other => other,
                 };
+                let (ChosenBurst::Commuting { transitions, .. }
+                | ChosenBurst::Competing { transitions, .. }) = &burst_choice;
+                for tr in transitions {
+                    walk_actions.insert(tr.action.clone());
+                    *st.global_action_hits.entry(tr.action.clone()).or_insert(0) += 1;
+                    let lbl = tr.action_label.clone().unwrap_or_else(|| tr.action.clone());
+                    *st.global_label_hits.entry(lbl).or_insert(0) += 1;
+                }
                 match burst_choice {
                     ChosenBurst::Commuting {
                         act_indices,
@@ -253,13 +259,6 @@ pub(super) fn generate_guided_trace(
                         visited_state_hashes.push(final_hash);
                         trace_visited.insert(final_hash);
                         st.global_visited_states.insert(final_hash);
-
-                        for tr in &transitions {
-                            walk_actions.insert(tr.action.clone());
-                            *st.global_action_hits.entry(tr.action.clone()).or_insert(0) += 1;
-                            let lbl = tr.action_label.clone().unwrap_or_else(|| tr.action.clone());
-                            *st.global_label_hits.entry(lbl).or_insert(0) += 1;
-                        }
 
                         events.push(CandidateEvent::ConcurrentBurst {
                             act_indices,
@@ -283,12 +282,6 @@ pub(super) fn generate_guided_trace(
                         for h in candidate_hashes {
                             visited_state_hashes.push(h);
                             st.global_visited_states.insert(h);
-                        }
-                        for tr in &transitions {
-                            walk_actions.insert(tr.action.clone());
-                            *st.global_action_hits.entry(tr.action.clone()).or_insert(0) += 1;
-                            let lbl = tr.action_label.clone().unwrap_or_else(|| tr.action.clone());
-                            *st.global_label_hits.entry(lbl).or_insert(0) += 1;
                         }
 
                         events.push(CandidateEvent::ConcurrentBurst {
@@ -436,12 +429,7 @@ fn choose_concurrent_burst(
     let mut options: Vec<BurstOption> = Vec::new();
     let mut opt_weights: Vec<f64> = Vec::new();
 
-    let is_same_group = |idx: usize| -> bool {
-        !same_action_groups.is_empty()
-            && same_action_groups
-                .iter()
-                .any(|g| g == &enabled[idx].action_name)
-    };
+    let is_same_group = |idx: usize| same_action_groups.contains(&enabled[idx].action_name);
 
     // Cap pairwise inspection for models with very high branching factors.
     let pair_cap = http_eligible.len().min(12);
@@ -457,7 +445,7 @@ fn choose_concurrent_burst(
                 1.0
             };
             let base = (weights[i] + weights[j]) * group_bonus;
-            if let Some(_joined) = check_commuting_pair(
+            if check_commuting_pair(
                 model,
                 ck,
                 nvars,
@@ -594,11 +582,11 @@ fn check_commuting_pair(
     respect_constraints: bool,
     a: &EnabledTransition,
     b: &EnabledTransition,
-) -> Result<Option<(StateRef, u64)>> {
+) -> Result<bool> {
     if a.act_idx == b.act_idx {
-        return Ok(None);
+        return Ok(false);
     }
-    let Some((ab_state, ab_hash)) = find_action_successor(
+    let Some((_, ab_hash)) = find_action_successor(
         model,
         ck,
         &a.succ_state,
@@ -607,7 +595,7 @@ fn check_commuting_pair(
         respect_constraints,
     )?
     else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some((_, ba_hash)) = find_action_successor(
         model,
@@ -618,13 +606,9 @@ fn check_commuting_pair(
         respect_constraints,
     )?
     else {
-        return Ok(None);
+        return Ok(false);
     };
-    if ab_hash == ba_hash {
-        Ok(Some((ab_state, ab_hash)))
-    } else {
-        Ok(None)
-    }
+    Ok(ab_hash == ba_hash)
 }
 
 #[allow(clippy::type_complexity)]

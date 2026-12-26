@@ -8,30 +8,27 @@ use std::rc::Rc;
 
 use anyhow::{Result, anyhow, bail};
 use everystate::checker::{CheckOptions, Checker, Events, LnCheck};
-use everystate::conform::{Json as EverystateJson, to_json};
+use everystate::conform::to_json;
 use everystate::eval::{Evaluator, StateRef};
 use everystate::host::{Host, HostRef};
-use everystate::intern::R;
 use everystate::model::{Action, Model};
-use everystate::value::Hasher;
-use serde_json::{Map, Number, Value};
+use serde_json::Value;
 
 use crate::config::FormalDefaults;
-use crate::formal::{self, FormalLoadError, FormalLoadErrorKind};
+use crate::formal::{
+    self, BfsNode, display_path, everystate_json_to_serde, hash_state, run_in_everystate_thread,
+    state_passes_constraints, state_to_json_map,
+};
 use crate::spec::{BurstAction, FormalSpec, HttpStep, StatusExpect, refusal_statuses};
 
 use super::action_map::{ActionMap, MappedAction};
 use super::emit::{
-    build_probe_formal_spec, build_search_roots, compile_trace_to_spec, display_path,
-    write_single_output,
+    build_probe_formal_spec, build_search_roots, compile_trace_to_spec, write_single_output,
 };
 use super::{
     SkippedSynthesis, SynthesizeMode, SynthesizeOptions, SynthesizeReport, SynthesizeStatus,
     SynthesizedSpecSummary,
 };
-
-/// Stack size (8 MiB) for dedicated `everystate` arena worker threads.
-const EVERYSTATE_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 // -----------------------------------------------------------------------------
 // Internal trace representation
@@ -186,31 +183,7 @@ pub(super) fn synthesize_counterexample(
                 .unwrap_or_else(|| "counterexample".to_string());
             let spec_path_str = trace.spec_path.as_deref().map(display_path);
             let cfg_path_str = trace.cfg_path.as_deref().map(display_path);
-            let states_explored = trace.states_explored;
-
-            let compiled = compile_trace_to_spec(
-                &trace,
-                action_map,
-                concurrency_enabled,
-                opts.out,
-                opts.search_roots,
-                None,
-            )?;
-            compiled.spec.check_reads_state()?;
-
-            let out_file = write_single_output(opts.out, &compiled)?;
-            let summary = SynthesizedSpecSummary {
-                id: compiled.spec.id.clone(),
-                title: compiled.spec.title.clone(),
-                target: target.clone(),
-                yaml: out_file.is_none().then_some(compiled.yaml),
-                out_file,
-                steps: compiled.spec.steps.len(),
-                trace_len: compiled.trace_len,
-                concurrent_groups: compiled.concurrent_groups,
-                actions: compiled.actions,
-                not_driven: compiled.not_driven,
-            };
+            let summary = write_found(opts, action_map, concurrency_enabled, &trace, &target)?;
 
             Ok(SynthesizeReport {
                 status: SynthesizeStatus::Synthesized,
@@ -220,7 +193,7 @@ pub(super) fn synthesize_counterexample(
                 violation,
                 invariant,
                 budget_exceeded: false,
-                states_explored,
+                states_explored: trace.states_explored,
                 message: format!(
                     "Synthesized counterexample reproduction '{}' for {} ({} step(s) from {} transition(s)).",
                     summary.id, target, summary.steps, summary.trace_len
@@ -230,6 +203,27 @@ pub(super) fn synthesize_counterexample(
             })
         }
     }
+}
+
+/// Compiles the trace that a search found and writes its spec.
+fn write_found(
+    opts: &SynthesizeOptions<'_>,
+    action_map: &ActionMap,
+    concurrency_enabled: bool,
+    trace: &ExtractedTrace,
+    target: &str,
+) -> Result<SynthesizedSpecSummary> {
+    let compiled = compile_trace_to_spec(
+        trace,
+        action_map,
+        concurrency_enabled,
+        opts.out,
+        opts.search_roots,
+        None,
+    )?;
+    compiled.spec.check_reads_state()?;
+    let out_file = write_single_output(opts.out, &compiled)?;
+    Ok(compiled.summary(target, out_file))
 }
 
 /// Nothing of the search is reported while it runs.
@@ -352,17 +346,11 @@ fn run_counterexample_check(
         let states_explored = usize::try_from(res.distinct).unwrap_or(usize::MAX);
 
         match res.status {
-            _ if stopped.get() => Ok(CounterexampleOutcome::NoViolation {
+            status if stopped.get() || status == "ok" => Ok(CounterexampleOutcome::NoViolation {
                 spec_path: display_path(&loaded.spec_path),
                 cfg_path: loaded.cfg_path.as_deref().map(display_path),
                 states_explored,
-                budget_exceeded: true,
-            }),
-            "ok" => Ok(CounterexampleOutcome::NoViolation {
-                spec_path: display_path(&loaded.spec_path),
-                cfg_path: loaded.cfg_path.as_deref().map(display_path),
-                states_explored,
-                budget_exceeded: false,
+                budget_exceeded: stopped.get(),
             }),
             "invariant" | "invariant-init" | "implied-init" | "action-property" | "liveness" => {
                 let raw_trace = res.trace.ok_or_else(|| {
@@ -508,31 +496,8 @@ pub(super) fn synthesize_action(
         ActionSearchOutcome::Found { trace } => {
             let spec_path_str = trace.spec_path.as_deref().map(display_path);
             let cfg_path_str = trace.cfg_path.as_deref().map(display_path);
-            let states_explored = trace.states_explored;
-
-            let compiled = compile_trace_to_spec(
-                &trace,
-                action_map,
-                concurrency_enabled,
-                opts.out,
-                opts.search_roots,
-                None,
-            )?;
-            compiled.spec.check_reads_state()?;
-
-            let out_file = write_single_output(opts.out, &compiled)?;
-            let summary = SynthesizedSpecSummary {
-                id: compiled.spec.id.clone(),
-                title: compiled.spec.title.clone(),
-                target: target_action.to_string(),
-                yaml: out_file.is_none().then_some(compiled.yaml),
-                out_file,
-                steps: compiled.spec.steps.len(),
-                trace_len: compiled.trace_len,
-                concurrent_groups: compiled.concurrent_groups,
-                actions: compiled.actions,
-                not_driven: compiled.not_driven,
-            };
+            let summary =
+                write_found(opts, action_map, concurrency_enabled, &trace, target_action)?;
 
             Ok(SynthesizeReport {
                 status: SynthesizeStatus::Synthesized,
@@ -542,7 +507,7 @@ pub(super) fn synthesize_action(
                 violation: None,
                 invariant: None,
                 budget_exceeded: false,
-                states_explored,
+                states_explored: trace.states_explored,
                 message: format!(
                     "Synthesized witness reproduction '{}' for action '{}' ({} step(s) from {} transition(s)).",
                     summary.id, target_action, summary.steps, summary.trace_len
@@ -552,13 +517,6 @@ pub(super) fn synthesize_action(
             })
         }
     }
-}
-
-struct BfsNode {
-    state: StateRef,
-    parent: Option<usize>,
-    action_idx: Option<usize>,
-    depth: usize,
 }
 
 pub(super) fn search_action_witness(
@@ -760,37 +718,8 @@ fn reconstruct_bfs_trace(
     }
 }
 
-pub(crate) fn state_passes_constraints(
-    ck: &Checker<'_>,
-    model: &Model,
-    prev: Option<&StateRef>,
-    next: &StateRef,
-) -> R<bool> {
-    for c in &model.constraints {
-        if !ck.eval_pred(c, next, None)? {
-            return Ok(false);
-        }
-    }
-    if let Some(s) = prev {
-        for ac in &model.action_constraints {
-            if !ck.eval_pred(ac, s, Some(next))? {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
-pub(crate) fn hash_state(state: &StateRef, nvars: usize) -> R<u64> {
-    let mut h = Hasher::new();
-    for i in 0..nvars {
-        h.value(&state.get(i))?;
-    }
-    Ok(h.finish())
-}
-
 // -----------------------------------------------------------------------------
-// Everystate conversion & worker thread
+// Everystate conversion
 // -----------------------------------------------------------------------------
 
 pub(crate) fn transition_from_action(
@@ -812,72 +741,5 @@ pub(crate) fn transition_from_action(
         named_params,
         prev_state,
         state,
-    }
-}
-
-pub(crate) fn state_to_json_map(model: &Model, state: &StateRef) -> BTreeMap<String, Value> {
-    model
-        .vars
-        .iter()
-        .enumerate()
-        .map(|(i, var)| {
-            let val = state.get(i);
-            (
-                var.name.to_string(),
-                everystate_json_to_serde(&to_json(&val)),
-            )
-        })
-        .collect()
-}
-
-fn everystate_json_to_serde(j: &EverystateJson) -> Value {
-    match j {
-        EverystateJson::Null => Value::Null,
-        EverystateJson::Bool(b) => Value::Bool(*b),
-        EverystateJson::Int(i) => Value::Number((*i).into()),
-        EverystateJson::Num(f) => Number::from_f64(*f)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        EverystateJson::Str(s) => Value::String(s.clone()),
-        EverystateJson::Arr(items) => {
-            Value::Array(items.iter().map(everystate_json_to_serde).collect())
-        }
-        EverystateJson::Obj(entries) => {
-            let mut map = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                map.insert(k.clone(), everystate_json_to_serde(v));
-            }
-            Value::Object(map)
-        }
-    }
-}
-
-pub(crate) fn run_in_everystate_thread<T, F>(f: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T> + Send + 'static,
-{
-    let handle = std::thread::Builder::new()
-        .name("anabasis-synthesize".to_string())
-        .stack_size(EVERYSTATE_THREAD_STACK_BYTES)
-        .spawn(move || everystate::arena::run(f))
-        .map_err(|e| FormalLoadError {
-            kind: FormalLoadErrorKind::InternalError,
-            message: format!("failed to spawn everystate worker thread: {e}"),
-            path: None,
-            module: None,
-            line: None,
-        })?;
-
-    match handle.join() {
-        Ok(result) => result,
-        Err(payload) => {
-            let detail = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("unknown panic");
-            bail!("everystate synthesis worker panicked: {detail}");
-        }
     }
 }

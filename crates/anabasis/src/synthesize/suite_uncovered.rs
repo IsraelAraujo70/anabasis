@@ -8,12 +8,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
-use crate::formal::{WitnessStep, validate_model};
+use crate::formal::{WitnessStep, display_path, validate_model};
 
 use super::action_map::ActionMap;
 use super::emit::{
-    build_probe_formal_spec, build_search_roots, compile_trace_to_spec, display_path,
-    write_yaml_file,
+    build_probe_formal_spec, build_search_roots, compile_trace_to_spec, write_yaml_file,
 };
 use super::placeholders::parse_action_label_params;
 use super::trace::{
@@ -255,18 +254,7 @@ pub(super) fn synthesize_suite_uncovered(
                 None
             };
 
-            specs.push(SynthesizedSpecSummary {
-                id: compiled.spec.id.clone(),
-                title: compiled.spec.title.clone(),
-                target: uncovered.action.clone(),
-                yaml: out_file.is_none().then_some(compiled.yaml),
-                out_file,
-                steps: compiled.spec.steps.len(),
-                trace_len: compiled.trace_len,
-                concurrent_groups: compiled.concurrent_groups,
-                actions: compiled.actions,
-                not_driven: compiled.not_driven,
-            });
+            specs.push(compiled.summary(&uncovered.action, out_file));
         }
     }
 
@@ -378,10 +366,6 @@ fn trace_from_witness_steps(
     cfg_path: Option<PathBuf>,
     steps: &[WitnessStep],
 ) -> Result<ExtractedTrace> {
-    if steps.len() < 2 {
-        bail!("witness for action '{target_action}' must contain Init and at least one transition");
-    }
-
     let initial_state = steps[0].state.clone();
     let mut transitions = Vec::with_capacity(steps.len() - 1);
     let mut prev_state = initial_state.clone();

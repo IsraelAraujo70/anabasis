@@ -903,7 +903,7 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
     }
 }
 
-pub(super) fn display_path(path: &Path) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     let rendered = path.to_string_lossy();
     if cfg!(windows) {
         rendered.replace('\\', "/")

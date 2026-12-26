@@ -121,7 +121,8 @@ pub(super) fn render_yaml_string(
             && !inner.contains("{{")
         {
             if let Some(resolved) = resolve_synth_expr(inner, step_index, tr)? {
-                return json_to_yaml(&resolved);
+                return serde_yaml::to_value(&resolved)
+                    .context("failed to convert JSON value to YAML value");
             }
             // Unknown placeholder (runtime `{{var}}`): preserve verbatim.
             return Ok(serde_yaml::Value::String(current));
@@ -323,10 +324,6 @@ fn json_scalar_to_string(v: &Value) -> String {
         Value::Null => "null".to_string(),
         other => serde_json::to_string(other).unwrap_or_default(),
     }
-}
-
-fn json_to_yaml(v: &Value) -> Result<serde_yaml::Value> {
-    serde_yaml::to_value(v).context("failed to convert JSON value to YAML value")
 }
 
 // -----------------------------------------------------------------------------

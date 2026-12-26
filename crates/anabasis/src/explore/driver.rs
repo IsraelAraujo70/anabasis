@@ -13,20 +13,16 @@ use everystate::model::Model;
 use serde_json::Value;
 
 use crate::config::FormalDefaults;
-use crate::formal;
-use crate::spec::FormalSpec;
-use crate::synthesize::{
-    ActionMap, MappedAction, TraceTransition, hash_state, state_passes_constraints,
-    state_to_json_map, transition_from_action,
+use crate::formal::{
+    self, EVERYSTATE_THREAD_STACK_BYTES, hash_state, state_passes_constraints, state_to_json_map,
 };
+use crate::spec::FormalSpec;
+use crate::synthesize::{ActionMap, MappedAction, TraceTransition, transition_from_action};
 
 use super::forbidden::{ForbiddenCalls, ForbiddenHits, Position, SkippedCall};
 use super::strategy::{
     WorkerExplorerState, execute_commuting_sequence, find_action_successor, generate_guided_trace,
 };
-
-/// Stack size (8 MiB) for the dedicated `everystate` model driver thread.
-const EVERYSTATE_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Keeps the draw of `--swarm` apart from the walk's own: the same seed gives another sequence.
 const SWARM_SEED_SALT: u64 = 0x5eed_5a47_c0de_f00d;
