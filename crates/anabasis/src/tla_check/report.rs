@@ -48,7 +48,7 @@ pub struct ActualView {
     /// For `violates`: the invariant or property that was violated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invariant: Option<String>,
-    /// For `budget`: `timeout` or `max_states`.
+    /// For `budget`: `timeout`, `max_states` or `max_memory`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<&'static str>,
 }

@@ -86,7 +86,7 @@ fn tighter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-/// Runs a manifest, or one spec when `single` is given.
+/// Runs every check of a manifest.
 pub fn run_manifest(manifest: &Path, options: &CheckOptions) -> Result<CheckOutput> {
     let (_, checks) = Manifest::load(manifest)?;
     let selected = select(checks, &options.selection)?;

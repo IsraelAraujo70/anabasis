@@ -1,6 +1,6 @@
 # Anabasis Contract
 
-> Single source of truth for `anabasis` v3. What changed since v2 is in
+> Single source of truth for `anabasis` v4. What changed since v2 is in
 > [migrating to v3](migrating-to-v3.md). Everything in the CLI,
 > `anabasis.yaml`, and reproduction YAML specs is English-only with no aliases
 > and strict field validation (`deny_unknown_fields`).
@@ -23,7 +23,7 @@ redacted evidence (`steps.jsonl`, `formal.json`) and self-contained offline
 replays (`replay.html`, `replay.md`).
 
 **Frozen.** These keep working as described here, with no further development
-planned: `chaos_providers` and `chaos` steps, `clock` and `clock` steps, and
+planned: `chaos_providers` and `chaos` steps, the `clock` configuration and `clock` steps, and
 `pr-proof`.
 
 Two configuration levels are supported by the same binary:
@@ -52,45 +52,44 @@ Workspace members:
 
 ### Module Layout (`crates/anabasis/src/`)
 
-Modules are partitioned to prevent hot-file conflicts across parallel or
-sequential implementation slices:
-
-| Module | Responsibility | Owner Slice |
-|---|---|---|
-| `lib.rs` | Public module exports only | Slice 0 |
-| `main.rs` | Entrypoint calling `cli::run_from_env()` and mapping exit codes (`0`/`1`/`2`/`3`/`4`) | Slice 0 |
-| `cli.rs` | `clap` CLI definition, global flags, subcommands, dispatch | Slice 0–14B |
-| `config.rs` | `anabasis.yaml` schema (`services`, `containers`, `compose`, `aws`, `chaos_providers`, `clock`, `database`, `redis`, `personas`, `env_guard`, `providers`, `slots`, `lifecycle`, `mutant`, `formal`), loader, Level 1/2 validation | Slice 0–11 |
-| `spec/` | Reproduction YAML (`mod.rs`, `conditions.rs`, `formal.rs`, `steps.rs`, `validate.rs`, `validate_steps.rs`), `formal.observe_defaults`, `chaos` & `clock` steps | Slice 0–16A |
-| `redact.rs` | Single-exit redaction (`<redacted>`), JWT scrubbing, runtime secret masking, truncation | Slice 1 |
-| `json_match.rs` | Dotted JSON path lookup, condition matcher, `{{var}}` interpolation, `save` extraction | Slice 1 |
-| `env_guard.rs` | Env/flag/header/forged-IP/Redis-value validation, dead-proxy checks | Slice 1 |
-| `mysql_db.rs` | MySQL (Section 3.3.1): its address, the session anabasis opens, and how a row becomes JSON | v4 |
-| `redis.rs` | Minimal RESP client (string/hash/list/set/zset, `KEYS`, `SET`, `HSET`, `DEL`, `FLUSHALL`, BullMQ queues) | Slice 2 |
-| `provider.rs` | Fake provider process spawn (loopback-only), port readiness, teardown, leftover cleanup | Slice 2 |
-| `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup | Slice 11 / 16A |
-| `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture | Slice 2–16A |
-| `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `mysql.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, template DB + unprivileged role, hook runner | Slice 3 / 16A |
-| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) | v3 |
-| `stand_in.rs` | Serves the files of `providers/` of a flow file (Section 6.4.2) | v3 |
-| `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) | v3 |
-| `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction | Slice 4 / 16A |
-| `compare.rs` | `anabasis compare`: the answers and the rows of two targets, from the evidence of their runs (Section 6.2.1) | v4 |
-| `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` | Slice 5 |
-| `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` | Slice 5 |
-| `mutant_suite/` | Multi-patch Formal Mutation Score runner (`mod.rs`, `discovery.rs`, `score.rs`, `report.rs`), concrete vs formal kill classification, `--min-formal-score` / `--min-score` gates, `mutant_suite.{json,md}` | Slice 13 / 16B |
-| `suite/` | Folder runner (`mod.rs`, `discovery.rs`, `scheduler.rs`, `formal_coverage.rs`, `replays.rs`, `report.rs`), `--tag`/`--list`, retry-once policy, parallel slots, `scope: suite` containers, budget timer, `suite.{json,md}` | Slice 6 / 16B |
-| `replay.rs` | Offline single-file `replay.html` (CSP-locked, dual-track concrete + formal, side-by-side diff), `replay.md` (≤ 60,000 chars), `replay.json`, `anabasis replay <dir>` | Slice 6 |
-| `containers.rs` | Isolated per-run / per-suite-worker Docker containers (`anabasis.managed=true`, `127.0.0.1` ports, `scope: run \| suite`, `env_clear()` setup hooks) and Compose stacks with RAII `Drop` cleanup | Slice 8B / 10 |
-| `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) | Slice 8B |
-| `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `short_form.rs`, `observe.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) | Slice 8A / 16B |
-| `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` | Slice 12 / 16B |
-| `interleave/` | Order of concurrent requests in Postgres (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`, `wire.rs`): loopback Postgres proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) | v3 |
-| `pr_proof/` | Pull request summary, frozen (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` | Slice 14A / 16B |
-| `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `workers.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, `--workers`, time/state budgets, `check.{json,md}` | v3 |
-| `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing the daily commands as in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) | Slice 14B |
-| `removed.rs` | Names that v3 removed from the CLI and the MCP server, and what to use instead | v3 |
-| `init.rs` | Auto-detecting project onboarding (`anabasis init`), starter `anabasis.yaml` & spec, `.gitignore` update, `.agents`/`.claude` `SKILL.md` installation, optional `.mcp.json` merge | Slice 14B |
+| Module | Responsibility |
+|---|---|
+| `lib.rs` | Public module exports only |
+| `main.rs` | Entrypoint calling `cli::run_from_env()` and mapping exit codes (`0`/`1`/`2`/`3`/`4`) |
+| `cli.rs` | `clap` CLI definition, global flags, subcommands, dispatch |
+| `config.rs` | `anabasis.yaml` schema (`services`, `containers`, `compose`, `aws`, `chaos_providers`, `clock`, `database`, `redis`, `personas`, `env_guard`, `providers`, `slots`, `lifecycle`, `mutant`, `formal`), loader, Level 1/2 validation |
+| `spec/` | Reproduction YAML (`mod.rs`, `conditions.rs`, `formal.rs`, `steps.rs`, `validate.rs`, `validate_steps.rs`), `formal.observe_defaults`, `chaos` & `clock` steps |
+| `redact.rs` | Single-exit redaction (`<redacted>`), JWT scrubbing, runtime secret masking, truncation |
+| `json_match.rs` | Dotted JSON path lookup, condition matcher, `{{var}}` interpolation, `save` extraction |
+| `env_guard.rs` | Env/flag/header/forged-IP/Redis-value validation, dead-proxy checks |
+| `mysql_db.rs` | MySQL (Section 3.3.1): its address, the session anabasis opens, and how a row becomes JSON |
+| `cause.rs` | Whose fault a run that did not pass is (`cause`), and its time per phase (Section 6.5) |
+| `markdown.rs` | Text made safe for the Markdown of the reports |
+| `redis.rs` | Minimal RESP client (string/hash/list/set/zset, `KEYS`, `SET`, `HSET`, `DEL`, `FLUSHALL`, BullMQ queues) |
+| `provider.rs` | Fake provider process spawn (loopback-only), port readiness, teardown, leftover cleanup |
+| `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup |
+| `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture |
+| `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `mysql.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, template DB + unprivileged role, hook runner |
+| `flow/` | Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) |
+| `stand_in.rs` | Serves the files of `providers/` of a flow file (Section 6.4.2) |
+| `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) |
+| `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction |
+| `compare.rs` | `anabasis compare`: the answers and the rows of two targets, from the evidence of their runs (Section 6.2.1) |
+| `pair.rs` | Before/after commit comparison (2× clean runs per side), verdict matrix, `pair.json`, `card.md` |
+| `mutant.rs` | Strict git-diff parser & `git apply` double-check against `MutantPolicy`, mutant worktree + slot marker, 2× clean + 2× mutant runs, `mutant.json`, `card.md` |
+| `mutant_suite/` | Multi-patch Formal Mutation Score runner (`mod.rs`, `discovery.rs`, `score.rs`, `report.rs`), concrete vs formal kill classification, `--min-formal-score` / `--min-score` gates, `mutant_suite.{json,md}` |
+| `suite/` | Folder runner (`mod.rs`, `discovery.rs`, `scheduler.rs`, `formal_coverage.rs`, `replays.rs`, `report.rs`), `--tag`/`--list`, retry-once policy, parallel slots, `scope: suite` containers, budget timer, `suite.{json,md}` |
+| `replay.rs` | Offline single-file `replay.html` (CSP-locked, dual-track concrete + formal, side-by-side diff), `replay.md` (≤ 60,000 chars), `replay.json`, `anabasis replay <dir>` |
+| `containers.rs` | Isolated per-run / per-suite-worker Docker containers (`anabasis.managed=true`, `127.0.0.1` ports, `scope: run \| suite`, `env_clear()` setup hooks) and Compose stacks with RAII `Drop` cleanup |
+| `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) |
+| `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `short_form.rs`, `observe.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) |
+| `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` |
+| `interleave/` | Order of concurrent requests in Postgres (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`, `wire.rs`): loopback Postgres proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) |
+| `pr_proof/` | Pull request summary, frozen (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` |
+| `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `workers.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, `--workers`, time/state budgets, `check.{json,md}` |
+| `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing the daily commands as in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) |
+| `removed.rs` | Names that v3 removed from the CLI and the MCP server, and what to use instead |
+| `init.rs` | Auto-detecting project onboarding (`anabasis init`), starter `anabasis.yaml` & spec, `.gitignore` update, `.agents`/`.claude` `SKILL.md` installation, optional `.mcp.json` merge |
 
 Workspace lints remain enforced on `crates/anabasis`:
 `unsafe_code = "forbid"` and `clippy::all = "warn"` (CI runs `-D warnings`).
@@ -107,7 +106,7 @@ Unknown fields are rejected (`deny_unknown_fields`). `anabasis` searches for
 
 ```yaml
 version: 2                    # optional, defaults to 2; any value != 2 is rejected
-services: { ... }             # map<service_name, ServiceConfig> (optional if containers or compose is set)
+services: { ... }             # map<service_name, ServiceConfig> (optional if containers, compose or chaos_providers is set)
 containers: { ... }           # optional map<container_name, ContainerConfig> (isolated Docker containers)
 compose: { ... }              # optional ComposeConfig (isolated Docker Compose stack)
 aws: { ... }                  # optional AwsConfig (loopback LocalStack/DynamoDB/SQS endpoint + SigV4)
@@ -168,7 +167,7 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 | `pid_file` | `Option<String>` | Path template to PID file used for process env / dead-proxy checks. |
 
 Validation rules:
-- At least one of `services`, `containers`, or `compose` must be declared.
+- At least one of `services`, `containers`, `compose`, or `chaos_providers` must be declared.
 - Every service must declare either `url`, (`start` + `port`), or `port` when
   `lifecycle.up` is configured (Level 2).
 - `start` cannot be empty/whitespace.
@@ -371,7 +370,9 @@ explicitly relaxed:
 | `deny` | `Vec<String>` | `[]` | Additional denied env var names/prefixes, merged with built-in protected defaults. |
 | `allow_non_loopback_services` | `bool` | `false` | When `false`, service/DB/Redis URLs must resolve to loopback (`127.0.0.1`, `localhost`, `::1`). |
 
-**Built-in protected defaults (always denied in `requires.env` / `requires.flags`):**
+**Built-in protected defaults.** The names in the first three points are denied in
+`requires.env` and `requires.flags` unless a rule of `allow` names them (`deny` goes before
+`allow`). `allow` does not lift the other points, which are about values:
 - Exact: `DATABASE_URL`, `USE_SSL`, `NODE_ENV`, `NODE_OPTIONS`,
   `NODE_TLS_REJECT_UNAUTHORIZED`, `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
   `PORT`, `TZ`, `LANG`, `TMPDIR`, `TERM`, `ENCRYPTION_KEY`,
@@ -389,7 +390,7 @@ explicitly relaxed:
   `*API_KEY*`): value must match one of `synthetic_prefixes`.
 - Other values: `true`/`false`, integer of 1–7 digits or 11–20 digits that
   cannot parse as a 32-bit decimal or octal IPv4 (`inet_aton`), single-label
-  identifier (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`), or local loopback URL.
+  identifier (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`), UUID, or local loopback URL.
 
 ### 3.7 `providers` (Optional)
 
@@ -667,7 +668,7 @@ steps:                             # non-empty; at least one proof step (or stri
 - `env`: `BTreeMap<String, String>` — validated by `env_guard`, injected into
   service processes on top of base env.
 - `providers`: `Vec<FakeProvider>` (up to `providers.max_per_run`, default 6):
-  - `name`: `^[a-z0-9-]+$` (unique)
+  - `name`: `^[a-z0-9][a-z0-9-]{0,63}$` (unique)
   - `script`: relative path within `providers.search_paths` (no `..`)
   - `args`: `Vec<String>` — `{port}`, `{log}`, or simple literal (`^[A-Za-z0-9_.-]+$`)
   - `env`: `BTreeMap<String, String>` — starts from clean env; `PORT`/`*_PORT` only accept `{port}`
@@ -1412,6 +1413,8 @@ A probe in `formal.probes` is a read-only data source:
 - `sql`: `{ query: String }` (runs in `READ ONLY` transaction; result is row array `0.col`)
 - `http`: `{ service: String, method: GET, path: String, persona?: String, headers?: ... }`
 - `redis`: `{ key?: String, keys?: String, queue?: String }`
+- `exec`: `{ command: String, args?: [String], ... }`, a local command that only reads
+- `dynamodb` and `sqs`: the actions that only read, as in the steps of the same names
 
 An `ObserveSpec` (used in `formal.initial` or on any step's `observe:`) emits
 one JSON observation line for `everystate::conform::read_observations`:
@@ -1574,6 +1577,13 @@ says why it is there:
 The order is: the first three kinds before `raise_budget` before `review_model`
 (what cannot be covered yet never ranks above what can), then a higher `score`,
 more `watched_changes`, the shorter witness, the name of the action and of the
+model. An action the model never fires has no `changes` and no score. With no
+invariant of any weight, every score is `0` and the order is the shortest
+witness. The weights are relative to one model, so a score does not compare
+exactly between models, and a model with many invariants tends to rank above one
+with few; the list does not interleave models, because that measured no better.
+It ranks what to cover first, not how safe a model is.
+
 **Marking a model.** `formal.priority_models` (Section 3.8) lists the specs whose
 errors cost more, for what no model can say about itself, such as money leaving.
 It says priority, not what the priority is. The uncovered actions of a marked
@@ -1583,13 +1593,6 @@ model's own; `reason` says that the mark counted, and the model's entry in
 `formal_coverage` has `priority: true`. With no mark the order is the one above,
 unchanged. Coverage, verdicts, exit codes and `--no-formal-regression` do not
 depend on it.
-
-model. An action the model never fires has no `changes` and no score. With no
-invariant of any weight, every score is `0` and the order is the shortest
-witness. The weights are relative to one model, so a score does not compare
-exactly between models, and a model with many invariants tends to rank above one
-with few; the list does not interleave models, because that measured no better
-(see the pull request). It ranks what to cover first, not how safe a model is.
 
 ### 5.4 Action Maps
 
@@ -1828,7 +1831,8 @@ the command to run instead, with the arguments they were given.
   failures/inconclusives retry once:
   - `Fail + Fail` → `Fail`
   - `Fail + Pass` → `Flaky`
-  - `Inconclusive + Inconclusive` or `Fail + Inconclusive` → `Inconclusive`
+  - `Inconclusive + Inconclusive`, `Fail + Inconclusive` or `Inconclusive + Fail` →
+    `Inconclusive`
   - `Inconclusive + Pass` → `Pass` (with warning in summary), **unless** the
     inconclusive attempt has cause `product` (a request took the service down, a
     `setup` step got a 5xx): that is `Flaky`, like `Fail + Pass`, because a product
@@ -1930,7 +1934,7 @@ the command to run instead, with the arguments they were given.
 - `mcp`: Runs the native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
   (auto-detecting newline-delimited JSON and LSP `Content-Length` framing, zero
   extra crates, zero shell execution). Exposes six in-process redacted tools, with
-  the arguments of the commands: `anabasis_check`, `anabasis_explore`,
+  the arguments of the commands (but `explore --dry-run`): `anabasis_check`, `anabasis_explore`,
   `anabasis_validate`, `anabasis_run` (a file or a folder in `spec`),
   `anabasis_pair` and `anabasis_down`. A tool that v3 removed answers with the
   JSON-RPC error `-32602` and the tool or the command to use instead.
@@ -2187,7 +2191,7 @@ would be the same, so the data are too loose to need it. The second
 searches the design again, within the time of the check and 2,000,000 states in all;
 what it could not answer gives no warning.
 
-**Limits.** Without others, 10,000,000 states, 300 seconds and 4096 MB for each check. A file that
+**Limits.** Without others, 10,000,000 states, 300 seconds for each check, and 4096 MB for the process, which checks running at the same time share. A file that
 needs more says so: `limits({ states: 40_000_000, memoryMb: 16_000 })`, for each of its checks, also
 in `run`. Raise both: 10,000,000 states of a small flow already take over 3 GB. `max_states` of a
 manifest, in the entry or in `defaults`, goes before `states`, and `--max-states` and `--max-memory-mb` only lower
