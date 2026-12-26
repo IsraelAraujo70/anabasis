@@ -12,6 +12,8 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - **On Linux, what a provider started ends with it.** Of a provider that a shell or `npm run` starts, only that first process was ended, so the server stayed and kept the port, also after a run that failed. The next run said that the port was in use.
 - **A provider whose port is of another program has a `warning`.** When the server of a shell died because another program took its port, and the shell went on, that program was taken for the provider without a word.
+- **On Linux, what the `start` of a service started ends with it too.** With `start: npm run api`, only `npm` was ended, and the server stayed and kept the port, so the next run said that the port was in use. `down` does the same with the process of a `pid_file`. A service that `lifecycle.reuse_environment` keeps ends when its environment does, as before. If you counted on something that `start` left behind for the next run, start it in `reset` or outside of anabasis.
+- **What a run that was cut short left behind is found after the clock changed.** The number of a provider is kept with the time when it started, so a machine that slept does not leave it with the port.
 
 ## 5.0.0 - 2026-12-26
 

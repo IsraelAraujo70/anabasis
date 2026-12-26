@@ -120,15 +120,7 @@ impl RunningProviders {
 impl Drop for RunningProviders {
     fn drop(&mut self) {
         for child in &mut self.children {
-            // The number of one that ended may be of another program by now.
-            if !matches!(child.try_wait(), Ok(None)) {
-                continue;
-            }
-            // Listed before: once it ends, nobody says any more that they are of it.
-            let started = descendants(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-            end_processes(&started);
+            end_child(child, || {});
         }
         // The processes are dead and reaped; only reuse the ports once the sockets closed too.
         for port in &self.ports {
@@ -314,7 +306,10 @@ pub fn start_providers_waiting(
             .unwrap_or("anabasis-provider");
         std::fs::write(
             pids_dir.join(&provider.name),
-            format!("{pid}\n{script_marker}\n"),
+            match started_at(pid) {
+                Some(started) => format!("{pid}\n{script_marker}\n{started}\n"),
+                None => format!("{pid}\n{script_marker}\n"),
+            },
         )?;
 
         let child_ref = running.children.last_mut().expect("just pushed child");
@@ -744,8 +739,13 @@ fn cleanup_leftovers_with_grace(pids_dir: &Path, grace: Duration) -> Result<()> 
             let mut lines = text.lines();
             if let Some(pid) = lines.next().and_then(|l| l.trim().parse::<u32>().ok()) {
                 let marker = lines.next().map(str::trim).filter(|s| !s.is_empty());
-                // As in `down`: one that is newer than the file is another program.
-                if is_process_of(pid, &path) {
+                let started = lines.next().and_then(|l| l.trim().parse::<u64>().ok());
+                let is_it = match started {
+                    Some(started) => started_at(pid) == Some(started),
+                    // As in `down`: one that is newer than the file is another program.
+                    None => is_process_of(pid, &path),
+                };
+                if is_it {
                     cleanup_pid_if_provider(pid, marker, grace)?;
                 }
             }
@@ -767,17 +767,37 @@ fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>, grace: Duration) -> R
     if !matches_provider {
         return Ok(());
     }
-    let started = descendants(pid);
-    let own = std::process::id();
-    if pid == own || started.iter().any(|(pid, _)| *pid == own) {
-        return Ok(());
-    }
-    let ended = terminate_pid(pid, grace);
-    end_processes(&started);
-    if !ended {
+    if !terminate_tree(pid, grace) {
         bail!("leftover fake provider pid {pid} did not exit after SIGKILL");
     }
     Ok(())
+}
+
+/// Ends a process that this one started, after `ask` asked it to, and what it started.
+pub(crate) fn end_child(child: &mut Child, ask: impl FnOnce()) {
+    // Listed before: once it ends, nobody says any more that they are of it. And the number of one
+    // that already ended may be of another program by now.
+    let started = match child.try_wait() {
+        Ok(None) => descendants(child.id()),
+        _ => Vec::new(),
+    };
+    ask();
+    let _ = child.kill();
+    let _ = child.wait();
+    end_processes(&started);
+}
+
+/// Asks a process of an earlier run to end, kills it after `grace`, and ends what it started.
+/// Returns whether it is gone. Never one that has this process under it.
+pub(crate) fn terminate_tree(pid: u32, grace: Duration) -> bool {
+    let started = descendants(pid);
+    let own = std::process::id();
+    if pid == own || started.iter().any(|(pid, _)| *pid == own) {
+        return true;
+    }
+    let ended = terminate_pid(pid, grace);
+    end_processes(&started);
+    ended
 }
 
 /// By the shell, which has its own `kill`: a small container may not have the program.
@@ -852,24 +872,36 @@ fn started_at(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
+fn started_at(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
 fn descendants(_pid: u32) -> Vec<Started> {
     Vec::new()
 }
 
-/// Kills the ones that are still the processes that were listed.
+/// Kills the ones that are still the processes that were listed, and waits until they are gone, as
+/// what comes next may want their ports.
 fn end_processes(listed: &[Started]) {
     #[cfg(target_os = "linux")]
-    for (pid, started) in listed {
-        if started_at(*pid) == Some(*started) {
+    {
+        let is_there =
+            |(pid, started): &&Started| started_at(*pid) == Some(*started) && is_pid_alive(*pid);
+        for (pid, _) in listed.iter().filter(is_there) {
             signal("-KILL", *pid);
+        }
+        let deadline = Instant::now() + PORT_RELEASE_ON_DROP;
+        while listed.iter().any(|process| is_there(&process)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = listed;
 }
 
-/// What `/proc/<pid>/stat` has after the name: the state, the parent and, in the place 19, when it
-/// started.
+/// What `/proc/<pid>/stat` has after the name: the state, the parent and, in the places 17 and 19,
+/// how many threads it has and when it started.
 #[cfg(target_os = "linux")]
 fn stat_of(pid: u32) -> Option<Vec<String>> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -879,14 +911,17 @@ fn stat_of(pid: u32) -> Option<Vec<String>> {
 
 /// Asks the process to end, and kills it after `grace`. Returns whether it is gone.
 #[cfg(unix)]
-pub(crate) fn terminate_pid(pid: u32, grace: Duration) -> bool {
+fn terminate_pid(pid: u32, grace: Duration) -> bool {
+    // Once it ends, its number may be of another program.
+    let started = started_at(pid);
+    let is_there = || is_pid_alive(pid) && started_at(pid) == started;
     for sig in ["-TERM", "-KILL"] {
         signal(sig, pid);
         let deadline = Instant::now() + grace;
-        while is_pid_alive(pid) && Instant::now() < deadline {
+        while is_there() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if !is_pid_alive(pid) {
+        if !is_there() {
             return true;
         }
     }
@@ -894,7 +929,7 @@ pub(crate) fn terminate_pid(pid: u32, grace: Duration) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn terminate_pid(_pid: u32, _grace: Duration) -> bool {
+fn terminate_pid(_pid: u32, _grace: Duration) -> bool {
     false
 }
 
@@ -967,8 +1002,11 @@ pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 fn is_pid_alive(pid: u32) -> bool {
-    let state = stat_of(pid).and_then(|stat| stat.into_iter().next());
-    state.is_some_and(|state| state != "Z" && state != "X")
+    // The first thread may have ended while others still have the files and the ports.
+    stat_of(pid).is_some_and(|stat| {
+        let has_ended = matches!(stat[0].as_str(), "Z" | "X");
+        !has_ended || stat.get(17).is_some_and(|n| n != "0" && n != "1")
+    })
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -1436,6 +1474,15 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         leave(pid, "sleep", Duration::from_secs(3600));
         assert!(is_pid_alive(pid));
         leave(pid, "sleep", Duration::ZERO);
+        assert!(!is_pid_alive(pid));
+
+        // With the time when it started, the clock does not matter.
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let (pid, started) = (child.id(), started_at(child.id()).unwrap());
+        let _child = KillOnDrop(Some(child));
+        leave(pid, &format!("sleep\n{}", started + 1), Duration::ZERO);
+        assert!(is_pid_alive(pid));
+        leave(pid, &format!("sleep\n{started}"), Duration::from_secs(3600));
         assert!(!is_pid_alive(pid));
 
         // The end of this process would be the end of the test.

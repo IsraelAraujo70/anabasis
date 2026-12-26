@@ -48,11 +48,12 @@ struct ManagedServices {
 impl Drop for ManagedServices {
     fn drop(&mut self) {
         for handle in self.handles.iter_mut().rev() {
-            if let Some(stop_cmd) = &handle.stop_cmd {
-                let _ = run_shell_command(stop_cmd, &handle.cwd, &BTreeMap::new());
-            }
-            let _ = handle.child.kill();
-            let _ = handle.child.wait();
+            let (stop_cmd, cwd) = (&handle.stop_cmd, &handle.cwd);
+            provider::end_child(&mut handle.child, || {
+                if let Some(stop_cmd) = stop_cmd {
+                    let _ = run_shell_command(stop_cmd, cwd, &BTreeMap::new());
+                }
+            });
             if let Some(pid_file) = &handle.pid_file {
                 let _ = std::fs::remove_file(pid_file);
             }
@@ -758,8 +759,7 @@ fn start_managed_service(
     };
 
     if let Err(e) = ready {
-        let _ = child.kill();
-        let _ = child.wait();
+        provider::end_child(&mut child, || {});
         let tail = std::fs::read_to_string(&effective_log).unwrap_or_default();
         let trimmed = tail.trim();
         if trimmed.is_empty() {

@@ -158,7 +158,7 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 |---|---|---|
 | `url` | `Option<String>` | Base URL of an already-running service (e.g. `http://127.0.0.1:3000`). Must target loopback (`127.0.0.1`, `localhost`, `[::1]`) unless `env_guard.allow_non_loopback_services: true`. |
 | `start` | `Option<String>` | Shell command to start the service (Level 1 managed process). Requires `port` (or `url` with explicit port). |
-| `stop` | `Option<String>` | Optional shell command to stop the service; otherwise Anabasis signals the process group. |
+| `stop` | `Option<String>` | Optional shell command to stop the service. It runs first, and then what `start` began is killed, with the processes that it started (on Linux, see [3.7](#37-providers-optional)). |
 | `port` | `Option<u16>` | Base loopback TCP port (`1..=65535`). In Level 2, shifted by `slots.port_offset` per slot. |
 | `healthcheck` | `Option<HealthcheckConfig>` | `{ path: String, status?: u16 (default 200), timeout_s?: u64 (default 30), interval_ms?: u64 (default 500) }`. `path` must start with `/`. |
 | `cwd` | `Option<String>` | Working directory for `start`/`stop`. |
@@ -425,9 +425,11 @@ and a Linux without `/proc`, do not say where a process listens, so there the ru
 goes on, its `warning` says that nobody looked, and `listen_addrs` in
 `providers.json` is empty.
 
-At the end of a run, on Linux, what a provider started ends with it, as the server
-of `npm run`. What was no longer of it by then stays: a process whose parent ended
-before. On other systems only the process that anabasis started is ended.
+At the end of a run, on Linux, what a provider or the `start` of a service started
+ends with it, as the server of `npm run`. With `lifecycle.reuse_environment`, a
+service that is kept ends when its environment does. What was no longer of it by
+then stays: a process whose parent ended before. On other systems only the process
+that anabasis started is ended.
 
 ### 3.8 Level 2: `slots`, `lifecycle`, `mutant`, `formal`
 
