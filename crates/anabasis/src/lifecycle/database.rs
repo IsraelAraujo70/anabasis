@@ -263,7 +263,7 @@ impl Workbench {
             ensure_unprivileged_role(&mut admin, db)?;
             let db_admin_url = ctx
                 .database_admin_url_for_db(&self.config, dbname)?
-                .unwrap_or_else(|| override_pg_dbname(&admin_url, dbname));
+                .context("no address for the admin of the database")?;
             let mut db_admin = postgres::Client::connect(&db_admin_url, postgres::NoTls)
                 .with_context(|| {
                     format!("failed to connect to database '{dbname}' for role grants")
@@ -369,7 +369,7 @@ impl Workbench {
         if db.role.is_some() {
             let db_admin_url = ctx
                 .database_admin_url_for_db(&self.config, dbname)?
-                .unwrap_or_else(|| override_pg_dbname(&admin_url, dbname));
+                .context("no address for the admin of the database")?;
             let mut db_admin = postgres::Client::connect(&db_admin_url, postgres::NoTls)
                 .with_context(|| {
                     format!("failed to connect to cloned database '{dbname}' for role grants")
