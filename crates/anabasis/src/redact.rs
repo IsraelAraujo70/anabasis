@@ -173,6 +173,8 @@ impl RawLog {
             line.clear();
         }
         to.flush()?;
+        // Windows does not replace a file that is open.
+        drop((from, to));
         std::fs::rename(&name, &self.0)?;
         Ok(())
     }
