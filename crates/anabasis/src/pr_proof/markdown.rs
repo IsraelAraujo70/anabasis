@@ -149,7 +149,7 @@ pub(super) fn render_bundle_markdown(bundle: &PrProofBundle) -> String {
             .sum();
         let left_out = match left_out {
             0 => String::new(),
-            n => format!("; {n} tests of the file were left out"),
+            n => format!("; tests left out by `--name`: {n}"),
         };
         md.push_str(&format!(
             "| Formal Mutation Score | `{}` | {detail}{left_out} |\n",

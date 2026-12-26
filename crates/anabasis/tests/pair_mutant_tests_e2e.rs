@@ -311,10 +311,7 @@ fn mutant_with_some_tests_of_a_file_says_that_it_was_some() {
     let (code, _, says) = w.run(&[&args[..], &[out.to_str().unwrap()]].concat());
     assert_eq!(code, 0, "{says}");
     let proof = std::fs::read_to_string(out.join("pr-proof.md")).unwrap();
-    assert!(
-        proof.contains("2 tests of the file were left out"),
-        "{proof}"
-    );
+    assert!(proof.contains("tests left out by `--name`: 2"), "{proof}");
 
     // One test and one patch give the scores too.
     let one = TESTS.split("test('what").next().unwrap();
