@@ -252,6 +252,8 @@ fn to_contain_looks_at_what_the_value_is() {
         ),
         ("JSON.stringify(c.body.gone)", "not.toContain('x')", false),
         ("plain.body", "toContain('say \"hi\"')", true),
+        ("plain.body", "toStartWith('say')", true),
+        ("c.body", "toStartWith('{')", false),
         (
             "JSON.stringify(plain.body)",
             "toContain('say \"hi\"')",

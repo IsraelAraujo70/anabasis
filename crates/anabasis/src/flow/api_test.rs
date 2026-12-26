@@ -2101,6 +2101,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                     let Json::Object(fields) = self.json(here, v)? else {
                         return refuse(here, "after the status go fields: `{ code: 'IN_USE' }`");
                     };
+                    if fields.is_empty() {
+                        return refuse(here, "`{}` says nothing of the body: leave it out");
+                    }
                     let mut all = Vec::new();
                     flatten(here, "", fields, &mut all)?;
                     for condition in all {
@@ -2184,6 +2187,19 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 };
                 if twice {
                     return refuse(here, "this was already said");
+                }
+                // The bytes of a JSON have a beginning too, and it is not a text.
+                if let [Value::Data(text @ Json::String(_))] = args.as_slice() {
+                    let is_text = Condition {
+                        includes: Some(Includes {
+                            item: text.clone(),
+                            times: None,
+                            not: false,
+                            in_json: false,
+                        }),
+                        ..Condition::default()
+                    };
+                    self.condition(here, from, Part::Body, is_text)?;
                 }
             }
             (Value::Found(f), _) if f.part == Part::Size => return refuse(here, SIZE),
@@ -2313,6 +2329,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
             ("not.toContain", [item]) => includes(item, None, true)?,
             ("toContain", [item, o]) if only(o, &["times"]) && o["times"].is_u64() => {
                 let times = o["times"].as_u64().unwrap_or_default() as usize;
+                if times == 0 {
+                    return refuse(here, "what is not there is `not.toContain(...)`");
+                }
                 includes(item, Some(times), false)?;
             }
             _ if f.part == Part::Json => return refuse(here, STRINGIFY),
@@ -2372,7 +2391,9 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
             (Step::Http(s), _) => &mut s.expect.body,
             (Step::Sql(s), _) => &mut s.expect,
             (Step::Redis(s), _) => &mut s.expect,
-            (Step::HttpConcurrent(s), Part::Body) => &mut s.expect.responses[from.group].body,
+            (Step::HttpConcurrent(s), Part::Body | Part::Json) => {
+                &mut s.expect.responses[from.group].body
+            }
             _ => return refuse(here, "this cannot be looked at"),
         };
         conditions.push(c);

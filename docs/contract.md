@@ -2476,7 +2476,7 @@ test('ana does not change an order of bob', async () => {
 | `as(persona, { headers, to, basic })`, `as({ ... })` | Who calls, in front: `const ana = as('ana')`, `ana.GET('/me')`. `to` is another service, or a provider. `basic` is `[user, password]`. Nothing about who calls goes after the body |
 | `expect(answer).toAnswer(409, { code: 'IN_USE' })` | The status, and fields that the body has among others. It gives the answer back |
 | `answer.status`, `.body`, `.headers`, `.size` | Used in a later call, or compared. `.size` is the bytes of the body, with `toBeGreaterThanOrEqual` |
-| `toBe`, `toEqual`, `toBeOneOf`, `toContain`, `not.toContain`, `toHaveLength`, `toBeDefined`, `toBeUndefined`, `toBeGreaterThan`, `toBeLessThan` and their `OrEqual` | `toEqual` compares the whole list or object. `toContain` is below. `toStartWith` is only of a whole body that is not JSON |
+| `toBe`, `toEqual`, `toBeOneOf`, `toContain`, `not.toContain`, `toHaveLength`, `toBeDefined`, `toBeUndefined`, `toBeGreaterThan`, `toBeLessThan` and their `OrEqual` | `toEqual` compares the whole list or object. `toContain` is below. `toStartWith` is only of a whole body that is not JSON. `toHaveLength` counts the items of a list or the letters of a text, as in JavaScript. `toBeUndefined` needs the object that would have the field |
 | `sql(text, { rows })` | A `SELECT` gives its rows. What writes prepares, and `rows` is how many it has to change |
 | `redis.get`, `.keys`, `.set`, `.hset`, `.delete` | `get` gives `exists`, `value`, `kind`, `ttl_ms` and `length`. `delete(pattern, { keys: 2 })` says how many it has to delete |
 | `queue(name, { data: { to } })` | The jobs of a BullMQ queue with these fields, the newest first |

@@ -41,7 +41,7 @@ pub struct Condition {
     /// `test(...)` gives it, and no YAML has it.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub same: Option<Vec<serde_json::Value>>,
-    /// The field is not there, and what would have it is, and is not `null`. Also only of a file of
+    /// The field is not there, and what would have it is an object, or a list. Also only of a file of
     /// `test(...)`.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub undefined: Option<bool>,

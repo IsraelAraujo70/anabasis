@@ -215,12 +215,16 @@ pub fn check_with(value: &Value, conditions: &[Condition], opaque: bool) -> Resu
                 })
             }
             Operator::Undefined => {
-                let above = cond.path.rsplit_once('.').map_or("", |(above, _)| above);
-                let has_place = lookup(value, above).is_some_and(|v| !v.is_null());
+                let (above, field) = cond.path.rsplit_once('.').unwrap_or(("", &cond.path));
+                let has_place = match lookup(value, above) {
+                    Some(Value::Object(_)) => true,
+                    Some(Value::Array(_)) => field.parse::<usize>().is_ok(),
+                    _ => false,
+                };
                 (found.is_some() || !has_place).then(|| match has_place {
                     true => "expected not to exist".to_string(),
                     false => format!(
-                        "expected not to exist in '{}', which is not there",
+                        "expected not to exist in '{}', which has no such field",
                         label(above)
                     ),
                 })
@@ -1155,6 +1159,8 @@ mod tests {
         let is = |v: Value, path: &str| eval(&v, &[cond(path)]).unwrap().is_none();
         assert!(is(json!({ "a": {} }), "a.b") && is(json!({}), "b"));
         assert!(!is(json!({ "a": null }), "a.b") && !is(json!({}), "a.b"));
+        assert!(is(json!([1]), "1") && !is(json!({ "a": [1] }), "a.length"));
+        assert!(!is(json!({ "a": "hi" }), "a.0") && !is(json!({ "a": 42 }), "a.b"));
         assert!(!is(json!(null), "b") && !is(json!({ "b": null }), "b"));
     }
 

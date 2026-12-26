@@ -294,7 +294,7 @@ fn a_test_that_looks_at_nothing_is_never_green() {
     refused("await as('nobody').GET('/a')", 4, "no persona 'nobody'");
     // One argument more, which nothing would read.
     refused(
-        "expect(await GET('/a')).toAnswer(200, {}, 1)",
+        "expect(await GET('/a')).toAnswer(200, { a: 1 }, 1)",
         4,
         "toAnswer(409",
     );
@@ -447,7 +447,7 @@ fn forms_signatures_and_raw_bodies_are_the_same_steps() {
             { field: kind, value: photo }, { field: n, value: "2" },
             { field: photo, file: img/a.png, content_type: image/png },
             { field: note, content: hi, filename: a.txt } ],
-            expect: { status: 200, raw: { min_bytes: 60, starts_with: "%PDF" } } }
+            expect: { status: 200, raw: { min_bytes: 60, starts_with: "%PDF" }, body: [{ path: "", contains: "%PDF" }] } }
         - { type: http, name: a, role: setup, service: shop, method: POST, path: /mfa, expect: { status: { one_of: [2xx] } },
             save: { v_id_2: id, v_raw_2: raw, v_key_2: key } }
         - { type: compute, name: a, hmac: { algorithm: sha256, secret: verify-key, message: "1.{{v_id_2}}", format: base64 }, save: v_hmac_3 }
@@ -650,5 +650,29 @@ fn a_json_as_text_is_only_looked_at() {
         &format!("{of}expect(a.body.x).toContain('')"),
         5,
         "an empty one",
+    );
+    refused(
+        &format!("{of}expect(a.body.x).toContain('a', {{ times: 0 }})"),
+        5,
+        "not.toContain",
+    );
+    refused(
+        "expect(await GET('/a')).toAnswer(200, {})",
+        4,
+        "leave it out",
+    );
+    let both = "const b = await together(GET('/a'), POST('/a'))\nexpect(b).toAnswer([200, 201])\n";
+    let all = steps(&format!(
+        "{both}expect(JSON.stringify(b.find((r) => r.status === 200).body)).toContain('x')"
+    ));
+    let Step::HttpConcurrent(s) = &all[0] else {
+        panic!()
+    };
+    assert!(
+        s.expect.responses[0].body[0]
+            .includes
+            .as_ref()
+            .unwrap()
+            .in_json
     );
 }
