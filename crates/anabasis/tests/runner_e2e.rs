@@ -1053,3 +1053,32 @@ fn e2e_what_a_service_started_ends_with_it_and_not_before() {
             .unwrap();
     }
 }
+
+/// As one of another user: here nothing can be ended, because `down` finds no shell to ask.
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_down_does_not_say_that_it_stopped_what_did_not_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("anabasis.yaml");
+    let service = "url: 'http://127.0.0.1:1', pid_file: api.pid";
+    std::fs::write(&config, format!("services: {{ api: {{ {service} }} }}\n")).unwrap();
+    let pid_file = dir.path().join("api.pid");
+    let mut api = Command::new("sleep").arg("60").spawn().unwrap();
+    std::fs::write(&pid_file, api.id().to_string()).unwrap();
+
+    let down = Command::new(ANABASIS_BIN)
+        .args(["--config", config.to_str().unwrap(), "down"])
+        .env("PATH", dir.path())
+        .output()
+        .unwrap();
+    let is_there = api.try_wait().unwrap().is_none();
+    api.kill().unwrap();
+    api.wait().unwrap();
+
+    let said = String::from_utf8_lossy(&down.stdout) + String::from_utf8_lossy(&down.stderr);
+    assert!(is_there && down.status.success(), "{said}");
+    let expected = format!("process {} did not end", api.id());
+    assert!(said.contains(&expected), "{said}");
+    assert!(!said.contains("stopped"), "{said}");
+    assert!(pid_file.exists());
+}

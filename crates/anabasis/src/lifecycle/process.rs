@@ -193,14 +193,19 @@ impl Workbench {
                              was written, as far as the system says, so it is not the service",
                             pf.display()
                         ));
-                    } else if provider::terminate_tree(pid, Duration::from_secs(3))
-                        == provider::Ended::LeftAlone
-                    {
-                        lines.push(format!(
-                            "service '{name}': process {pid} left alone. This anabasis runs under it"
-                        ));
-                        continue;
                     } else {
+                        let left = match provider::terminate_tree(pid, Duration::from_secs(3)) {
+                            provider::Ended::Yes => None,
+                            provider::Ended::No => Some("did not end"),
+                            provider::Ended::LeftAlone => {
+                                Some("left alone. This anabasis runs under it")
+                            }
+                        };
+                        if let Some(why) = left {
+                            // The file stays: nothing else says which process it is.
+                            lines.push(format!("service '{name}': process {pid} {why}"));
+                            continue;
+                        }
                         stopped = true;
                     }
                     let _ = std::fs::remove_file(&pf);
