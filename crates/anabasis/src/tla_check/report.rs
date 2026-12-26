@@ -686,11 +686,11 @@ pub fn write_outputs(dir: &Path, output: &CheckOutput) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("failed to create output directory '{}'", dir.display()))?;
     let json = serialize_redacted_json(output)?;
-    write_atomic(&dir.join("check.json"), &format!("{json}\n"))?;
-    write_atomic(&dir.join("check.md"), &output.render_markdown())
+    write_atomic(&dir.join("check.json"), format!("{json}\n"))?;
+    write_atomic(&dir.join("check.md"), output.render_markdown())
 }
 
-pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -704,7 +704,7 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let tmp = path.with_file_name(tmp_name);
     let mut file = File::create(&tmp)
         .with_context(|| format!("failed to create temp file '{}'", tmp.display()))?;
-    file.write_all(content.as_bytes())
+    file.write_all(content.as_ref())
         .with_context(|| format!("failed to write '{}'", tmp.display()))?;
     file.sync_all()
         .with_context(|| format!("failed to sync '{}'", tmp.display()))?;

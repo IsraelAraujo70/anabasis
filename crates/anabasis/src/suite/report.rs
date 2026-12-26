@@ -1,8 +1,6 @@
 //! Suite report types (`SuiteItem`, `SuiteOutput`), redaction, atomic `suite.json` /
 //! `suite.md` writing, and Markdown sanitization helpers.
 
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,10 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, CauseCounts, PhaseTimings};
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
-use crate::formal::{FormalReport, FormalStatus, WitnessStatus};
+use crate::formal::{FormalReport, WitnessStatus};
+use crate::lifecycle::short_sha;
 use crate::markdown::{md_code_inner, md_inline_code, md_link, md_prose};
 use crate::redact;
 use crate::runner::{FORGED_IP_NOTICE, FormalSummary};
+use crate::tla_check::write_atomic;
 
 use super::formal_coverage::{FormalModelCoverage, RankedGap, rank_uncovered};
 use super::replays::{FailedStep, ensure_destination_not_symlink};
@@ -48,7 +48,7 @@ pub struct SuiteItem {
     /// `true` when the spec declared `requires.forge_origin_ip: true`.
     pub forged_ip: bool,
     /// `true` when the first attempt was `Inconclusive` and the retry `Pass`ed.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retried_after_inconclusive: bool,
     /// Non-fatal warning note (e.g. `retried_after_inconclusive: ...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,10 +75,6 @@ pub struct SuiteItem {
     /// Internal: full redacted formal report from the cited attempt.
     #[serde(skip)]
     pub(crate) attempt_formal_report: Option<FormalReport>,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 impl SuiteItem {
@@ -353,12 +349,7 @@ impl SuiteOutput {
                 item.status.as_str().to_string()
             };
             let formal_cell = match &item.formal {
-                Some(f) => format!(
-                    "{} ({}/{})",
-                    formal_status_label(f.status),
-                    f.matched,
-                    f.observations
-                ),
+                Some(f) => format!("{} ({}/{})", f.status.as_str(), f.matched, f.observations),
                 None => "—".to_string(),
             };
             let replay_cell = match &item.replay {
@@ -619,7 +610,7 @@ pub fn write_suite_outputs(out_dir: &Path, output: &SuiteOutput) -> Result<()> {
     ensure_destination_not_symlink(&json_path)?;
     ensure_destination_not_symlink(&md_path)?;
 
-    write_atomic(&json_path, &format!("{redacted_json}\n"))?;
+    write_atomic(&json_path, format!("{redacted_json}\n"))?;
     write_atomic(&md_path, &markdown)?;
     Ok(())
 }
@@ -632,53 +623,11 @@ pub fn serialize_redacted_json(output: &SuiteOutput) -> Result<String> {
     serde_json::to_string_pretty(&clean).context("failed to format suite.json")
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut tmp = File::create(&tmp_path)
-        .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
-    tmp.write_all(content.as_bytes())
-        .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
-    tmp.sync_all()
-        .with_context(|| format!("failed to sync temp file '{}'", tmp_path.display()))?;
-    drop(tmp);
-    std::fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to replace '{}' from '{}'",
-            path.display(),
-            tmp_path.display()
-        )
-    })?;
-    Ok(())
-}
-
 // -----------------------------------------------------------------------------
 // Markdown formatting & sanitization helpers
 // -----------------------------------------------------------------------------
 
-pub(super) fn formal_status_label(status: FormalStatus) -> &'static str {
-    match status {
-        FormalStatus::Conforms => "conforms",
-        FormalStatus::Mismatch => "mismatch",
-        FormalStatus::Invariant => "invariant",
-        FormalStatus::Limit => "limit",
-        FormalStatus::TraceError => "trace-error",
-        FormalStatus::Assumption => "assumption",
-        FormalStatus::Error => "error",
-    }
-}
-
-pub(super) fn short_sha(sha: &str) -> &str {
-    let end = sha.len().min(7);
-    if sha.is_char_boundary(end) {
-        &sha[..end]
-    } else {
-        sha
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
+pub(crate) fn format_duration_ms(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
     } else if ms < 60_000 {

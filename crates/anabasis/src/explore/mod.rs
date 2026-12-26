@@ -36,6 +36,7 @@ use crate::formal::FormalStatus;
 use crate::interleave;
 use crate::lifecycle::{
     RunOnceOptions, SlotContext, SlotReservation, WarmEnvironment, Workbench, attach_run_replay,
+    short_sha,
 };
 use crate::runner::{Outcome, RunResult};
 use crate::spec::{MAX_FORMAL_HIDDEN, ReproductionSpec};
@@ -43,6 +44,7 @@ use crate::synthesize::{
     ActionMap, build_probe_formal_spec, display_path, refuse, render_and_validate_spec, slugify,
     step_problems,
 };
+use crate::tla_check::write_atomic;
 
 pub use self::driver::SplitMix64;
 pub use self::report::{
@@ -61,8 +63,7 @@ pub(crate) use self::driver::{CandidateEvent, CandidateTrace, ModelInitInfo};
 
 use self::report::{
     build_bug_summary, build_bug_title, build_explore_report, copy_bug_replay, create_unique_dir,
-    describe_forbidden_call, ensure_destination_not_symlink, formal_status_label, short_sha,
-    utc_timestamp, write_atomic, write_explore_outputs,
+    describe_forbidden_call, ensure_destination_not_symlink, utc_timestamp, write_explore_outputs,
 };
 use self::shrink::{BugFingerprint, FailureKind, shrink_failing_trace};
 use self::unanswered::no_answer;
@@ -681,7 +682,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
                 let formal_status = final_result
                     .formal_report
                     .as_ref()
-                    .map(|r| formal_status_label(r.status).to_string());
+                    .map(|r| r.status.as_str().to_string());
                 let invariant_name = shrunk.failure_kind.invariant_name();
                 let summary = match forbidden {
                     Some((_, summary)) => summary,

@@ -1,6 +1,7 @@
 //! GitHub-safe Markdown rendering (`pr-proof.md`, <= 60_000 chars) and sanitization
 //! helpers for `anabasis pr-proof`.
 
+use crate::lifecycle::short_prefix;
 use crate::markdown::{ZERO_WIDTH_SPACE, unlinked_line};
 use crate::mutant::MutantVerdict;
 use crate::pair::PairVerdict;
@@ -444,15 +445,6 @@ fn join_limited_codes<'a>(
         format!("{} (+{} more)", shown.join(", "), all.len() - limit)
     } else {
         shown.join(", ")
-    }
-}
-
-fn short_prefix(s: &str, max_bytes: usize) -> &str {
-    let end = s.len().min(max_bytes);
-    if s.is_char_boundary(end) {
-        &s[..end]
-    } else {
-        s
     }
 }
 

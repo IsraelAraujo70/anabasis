@@ -19,8 +19,6 @@
 //!   (`|` -> `│`), and backtick fences inside payloads.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -32,6 +30,7 @@ use crate::markdown::{md_inline_code, md_prose};
 use crate::redact;
 use crate::runner::FORGED_IP_NOTICE;
 use crate::spec::{ReproductionSpec, Role, Step};
+use crate::tla_check::write_atomic;
 
 /// Schema format version written to `replay.json`.
 pub const FORMAT_VERSION: u32 = 2;
@@ -405,7 +404,7 @@ pub fn write_replay_files(evidence_dir: &Path, index: &ReplayIndex) -> Result<Re
     let html_path = evidence_dir.join(HTML_FILE);
     let markdown_path = evidence_dir.join(MARKDOWN_FILE);
 
-    write_atomic(&index_path, &format!("{index_json}\n"))?;
+    write_atomic(&index_path, format!("{index_json}\n"))?;
     write_atomic(&html_path, &html_content)?;
     write_atomic(&markdown_path, &markdown_content)?;
 
@@ -467,27 +466,6 @@ fn validate_index_version(index: &ReplayIndex, index_path: &Path) -> Result<()> 
             index.format
         );
     }
-    Ok(())
-}
-
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut tmp = File::create(&tmp_path)
-        .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
-    tmp.write_all(content.as_bytes())
-        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
-    tmp.sync_all()
-        .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
-    drop(tmp);
-    std::fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to replace {} from {}",
-            path.display(),
-            tmp_path.display()
-        )
-    })?;
     Ok(())
 }
 
@@ -1136,21 +1114,9 @@ fn render_step_detail(label: &str, line: &Value) -> String {
     )
 }
 
-fn formal_status_str(status: FormalStatus) -> &'static str {
-    match status {
-        FormalStatus::Conforms => "conforms",
-        FormalStatus::Mismatch => "mismatch",
-        FormalStatus::Invariant => "invariant",
-        FormalStatus::Limit => "limit",
-        FormalStatus::TraceError => "trace-error",
-        FormalStatus::Assumption => "assumption",
-        FormalStatus::Error => "error",
-    }
-}
-
 fn render_formal_section(label: &str, report: &FormalReport) -> String {
     let mut out = String::new();
-    let status = formal_status_str(report.status);
+    let status = report.status.as_str();
     let mode = match report.mode {
         crate::spec::FormalMode::Strict => "strict",
         crate::spec::FormalMode::Advisory => "advisory",
@@ -1335,12 +1301,7 @@ fn render_markdown(index: &ReplayIndex, loaded: &[LoadedExecution]) -> String {
         let formal_part = item
             .formal
             .as_ref()
-            .map(|f| {
-                format!(
-                    " [TLA+: {}]",
-                    md_inline_code(formal_status_str(f.status), 20)
-                )
-            })
+            .map(|f| format!(" [TLA+: {}]", md_inline_code(f.status.as_str(), 20)))
             .unwrap_or_default();
         let cause_part = exec
             .cause

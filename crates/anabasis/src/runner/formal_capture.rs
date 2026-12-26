@@ -21,18 +21,6 @@ use super::pace::paced;
 use super::template::{interpolate_runtime, interpolate_runtime_json};
 use super::{CapturedObservation, ExecCtx, RunTarget};
 
-pub(super) fn formal_status_label(status: FormalStatus) -> &'static str {
-    match status {
-        FormalStatus::Conforms => "conforms",
-        FormalStatus::Mismatch => "mismatch",
-        FormalStatus::Invariant => "invariant",
-        FormalStatus::Limit => "limit",
-        FormalStatus::TraceError => "trace-error",
-        FormalStatus::Assumption => "assumption",
-        FormalStatus::Error => "error",
-    }
-}
-
 fn build_formal_search_roots(target: &RunTarget) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push_unique = |p: &Path| {

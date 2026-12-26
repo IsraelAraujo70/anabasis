@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
+use crate::lifecycle::sha256_hex;
 use crate::redact;
 
 use super::schema::{
@@ -459,16 +459,6 @@ fn write_canonical_json(value: &Value, out: &mut Vec<u8>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
 }
 
 pub(super) fn is_valid_sha256_hex(s: &str) -> bool {

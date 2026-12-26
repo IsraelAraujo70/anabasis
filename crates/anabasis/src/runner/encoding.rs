@@ -1,8 +1,5 @@
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,8 +18,6 @@ use super::{ExecCtx, MAX_MULTIPART_FILE_BYTES, RunTarget, StepOutcome};
 /// Minimum remaining time before a 30 s TOTP boundary; below this we wait past
 /// the boundary so the generated code does not expire in flight.
 const TOTP_MARGIN: Duration = Duration::from_secs(5);
-
-static BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // -----------------------------------------------------------------------------
 // Compute (HMAC, TOTP, Basic)
@@ -83,7 +78,7 @@ pub(super) fn step_compute(
             }
         }
         (None, None, Some(b)) => match resolve_basic_auth(ctx, b) {
-            Ok((_user, password, encoded)) => {
+            Ok((password, encoded)) => {
                 let header_val = format!("Basic {encoded}");
                 (
                     header_val,
@@ -116,10 +111,8 @@ pub(super) fn step_compute(
     )
 }
 
-pub(super) fn resolve_basic_auth(
-    ctx: &ExecCtx<'_>,
-    b: &BasicAuth,
-) -> Result<(String, String, String)> {
+/// The password, and what goes after `Basic ` in the header.
+pub(super) fn resolve_basic_auth(ctx: &ExecCtx<'_>, b: &BasicAuth) -> Result<(String, String)> {
     let username = interpolate(&b.username, &ctx.vars)?;
     let password = interpolate(&b.password, &ctx.vars)?;
     let valid =
@@ -130,7 +123,7 @@ pub(super) fn resolve_basic_auth(
         );
     }
     let encoded = base64_encode(format!("{username}:{password}").as_bytes());
-    Ok((username, password, encoded))
+    Ok((password, encoded))
 }
 
 /// Computes HMAC-SHA1 / SHA256 / SHA512 formatted as hex, base64, or base64url.
@@ -216,29 +209,11 @@ pub fn compute_totp(secret_base32: &str, unix_secs: u64) -> Result<String> {
 // Multipart, Base64, SRI Integrity
 // -----------------------------------------------------------------------------
 
-fn random_hex_32() -> String {
-    let mut parts = [0u64; 2];
-    let counter = BOUNDARY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    for (i, slot) in parts.iter_mut().enumerate() {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(counter);
-        h.write_u128(nanos);
-        h.write_u32(std::process::id());
-        h.write_usize(i);
-        *slot = h.finish();
-    }
-    format!("{:016x}{:016x}", parts[0], parts[1])
-}
-
 pub(super) fn build_multipart(
     ctx: &ExecCtx<'_>,
     parts: &[MultipartPart],
 ) -> Result<(String, Vec<u8>, Value)> {
-    let boundary = format!("anabasis-{}", random_hex_32());
+    let boundary = format!("anabasis-{}", &crate::lifecycle::random_hex_32()[..32]);
     let mut payload = Vec::new();
     let mut evidence = Vec::with_capacity(parts.len());
 

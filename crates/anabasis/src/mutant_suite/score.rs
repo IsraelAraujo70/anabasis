@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::{FormalStatus, VerdictEffect, verdict_effect_for};
-use crate::pair::{RUNS_PER_SIDE, formal_status_label};
+use crate::pair::RUNS_PER_SIDE;
 use crate::runner::{FORGED_IP_NOTICE, Outcome, RunResult};
 
 /// Maximum `steps.jsonl` size read when inspecting concrete step verdicts (64 MiB).
@@ -244,7 +244,7 @@ pub fn inspect_run_signal(run: &RunResult) -> SingleRunSignal {
                 .as_ref()
                 .and_then(|r| r.diagnostics.as_ref())
                 .and_then(|d| d.invariant_name.clone());
-            let status_str = formal_status_label(summary.status);
+            let status_str = summary.status.as_str();
             let reason = match effect {
                 VerdictEffect::Fail | VerdictEffect::Inconclusive => Some(match &report_msg {
                     Some(msg) => format!("formal {status_str}: {msg}"),

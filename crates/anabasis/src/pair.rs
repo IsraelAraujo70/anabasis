@@ -3,16 +3,14 @@
 //! commit), each from clean state, producing `pair.json`, `card.md`, and
 //! dual-track `replay.{json,html,md}`.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::formal::FormalStatus;
 use crate::lifecycle::{
-    RunOnceOptions, SlotReservation, Workbench, create_unique_dir, utc_timestamp,
+    RunOnceOptions, SlotReservation, Workbench, create_unique_dir, short_prefix, utc_timestamp,
 };
 use crate::redact;
 use crate::replay::{self, ReplayCommand, ReplayExecution, ReplayIndex};
@@ -324,28 +322,7 @@ pub(crate) fn execute_side_run(
             let detail = format!("clean-state run failed to start: {err:#}");
             let env_file = sub_dir.join("env.txt");
             let _ = std::fs::write(&env_file, redact::text(&detail, &[]));
-            RunResult {
-                spec_id: spec.id.clone(),
-                outcome: Outcome::Inconclusive,
-                summary: redact::text(&detail, &[]),
-                evidence_dir: sub_dir.clone(),
-                steps_dir: sub_dir.clone(),
-                steps_file: env_file,
-                duration_ms: 0,
-                cause: Some(crate::cause::Cause::Environment),
-                phases: Default::default(),
-                warning: None,
-                reused_environment: false,
-                proofs: BTreeMap::new(),
-                forged_ip: spec.requires.forge_origin_ip,
-                formal: None,
-                replay: None,
-                interleave: None,
-                formal_report: None,
-                observations: Vec::new(),
-                secrets: Vec::new(),
-            }
-            .redacted()
+            RunResult::not_started(spec, detail, &sub_dir, env_file)
         }
     };
 
@@ -389,23 +366,11 @@ pub(crate) fn outcome_label(outcome: Outcome) -> &'static str {
     }
 }
 
-pub(crate) fn formal_status_label(status: FormalStatus) -> &'static str {
-    match status {
-        FormalStatus::Conforms => "conforms",
-        FormalStatus::Mismatch => "mismatch",
-        FormalStatus::Invariant => "invariant",
-        FormalStatus::Limit => "limit",
-        FormalStatus::TraceError => "trace-error",
-        FormalStatus::Assumption => "assumption",
-        FormalStatus::Error => "error",
-    }
-}
-
 pub(crate) fn format_formal_tag(formal: Option<&FormalSummary>) -> String {
     match formal {
         Some(f) => format!(
             " [TLA+: {} {}/{}]",
-            formal_status_label(f.status),
+            f.status.as_str(),
             f.matched,
             f.observations
         ),
@@ -422,12 +387,7 @@ pub(crate) fn forged_ip_card_line(spec: &ReproductionSpec) -> String {
 }
 
 pub(crate) fn short_sha_display(sha: &str) -> &str {
-    let end = sha.len().min(9);
-    if sha.is_char_boundary(end) {
-        &sha[..end]
-    } else {
-        sha
-    }
+    short_prefix(sha, 9)
 }
 
 /// Renders a concise redacted Markdown card (`card.md`, printed to stderr) summarizing
@@ -493,8 +453,11 @@ pub fn render_card(spec: &ReproductionSpec, output: &PairOutput) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
+    use crate::formal::FormalStatus;
     use crate::spec::FormalMode;
 
     fn sample_spec(forged_ip: bool) -> ReproductionSpec {

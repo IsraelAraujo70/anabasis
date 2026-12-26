@@ -35,17 +35,17 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use crate::lifecycle::sha256_hex;
 use crate::mutant_suite::MutantSuiteOutput;
 use crate::redact;
 use crate::suite::SuiteOutput;
+use crate::tla_check::write_atomic;
 
 pub use self::delta::compute_formal_coverage_deltas;
 pub use self::hash::compute_bundle_sha256_from_value;
@@ -63,7 +63,7 @@ use self::delta::{
 };
 use self::hash::{
     ArtifactCollector, MAX_EVIDENCE_FILE_BYTES, is_valid_sha256_hex, resolve_manifest_path,
-    scan_bytes_for_secrets, sha256_hex,
+    scan_bytes_for_secrets,
 };
 use self::schema::{ExploreEvidenceInput, MutantEvidenceInput, PairEvidenceInput};
 
@@ -478,7 +478,7 @@ pub fn build_pr_proof(opts: &PrProofOptions) -> Result<PrProofBundle> {
         serde_json::to_string_pretty(&safe_val).context("failed to format pr-proof.json")?;
     let rendered_md = final_bundle.render_markdown();
 
-    write_atomic(&json_path, &format!("{rendered_json}\n"))?;
+    write_atomic(&json_path, format!("{rendered_json}\n"))?;
     write_atomic(&markdown_path, &rendered_md)?;
 
     Ok(final_bundle)
@@ -743,25 +743,4 @@ fn ensure_destination_not_symlink(dest: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
     }
-}
-
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut tmp = File::create(&tmp_path)
-        .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
-    tmp.write_all(content.as_bytes())
-        .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
-    tmp.sync_all()
-        .with_context(|| format!("failed to sync temp file '{}'", tmp_path.display()))?;
-    drop(tmp);
-    std::fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to replace '{}' from '{}'",
-            path.display(),
-            tmp_path.display()
-        )
-    })?;
-    Ok(())
 }
