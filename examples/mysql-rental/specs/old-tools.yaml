@@ -33,7 +33,7 @@ steps:
     path: /rentals
     body: { tool_id: 2, customer: "Ana", days: 1 }
     expect: { status: 409 }
-  # No `expect`: `anabasis compare` holds the rows of one service to those of the other.
+  # No `expect`: the rows stay in the evidence, to hold one service to the other.
   - type: sql
     name: what was written down
     query: "SELECT page, tool_id FROM visit ORDER BY page, tool_id"
