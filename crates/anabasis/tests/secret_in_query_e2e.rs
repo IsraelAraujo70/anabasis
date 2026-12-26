@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 class S(BaseHTTPRequestHandler):
     def do_GET(self):
         print('GET ' + self.path, flush=True)
-        with open(sys.argv[2], 'a') as log: log.write(json.dumps({'n': 1.50, 'path': self.path}) + '\\n')
+        with open(sys.argv[2], 'a') as log: log.write(json.dumps({'n': 1.50, 'path': self.path}) + '\n')
         self.send_response(200)
         self.send_header('content-length', '2')
         self.end_headers()
@@ -146,6 +146,9 @@ fn a_secret_in_a_query_goes_only_to_the_service() {
     );
 
     let sources = files_under(dir.path());
+    // Whole, because a provider runs in another folder and is given the place of its log.
+    let bank = dir.path().join("out/bank");
+    let bank = bank.to_str().unwrap();
     let mut leaks = Vec::new();
     for (args, code) in [
         (vec!["run", "passes.yaml", "--out", "out/one"], 0),
@@ -156,14 +159,7 @@ fn a_secret_in_a_query_goes_only_to_the_service() {
         (vec!["check", "flow.ts", "--out", "out/check"], 0),
         (vec!["--config", "far.yaml", "doctor"], 1),
         (
-            vec![
-                "--config",
-                "no-log.yaml",
-                "run",
-                "bank.yaml",
-                "--out",
-                "out/bank",
-            ],
+            vec!["--config", "no-log.yaml", "run", "bank.yaml", "--out", bank],
             0,
         ),
         (
