@@ -702,8 +702,9 @@ pub fn validate_postgres_dsn(dsn: &str, config: &EnvGuardConfig) -> Result<()> {
     };
     let is_local = |host: &Host| match host {
         Host::Tcp(name) => is_loopback_host(name),
+        // One folder here, and a list of hosts for `psql` and others.
         #[cfg(unix)]
-        Host::Unix(_) => true,
+        Host::Unix(path) => !path.to_string_lossy().contains(','),
     };
     // Without a host, `psql` and others take the one of `PGHOST`.
     if parsed.get_hosts().is_empty() && parsed.get_hostaddrs().is_empty() {
@@ -723,6 +724,13 @@ pub fn validate_postgres_dsn(dsn: &str, config: &EnvGuardConfig) -> Result<()> {
 /// (`reset` gets it as `DATABASE_URL`) and have options that the client here does not take, such as
 /// the `?schema=` of Prisma. Those are left out, and the ones that may say where to connect are not.
 pub fn validate_postgres_url(url: &str, config: &EnvGuardConfig) -> Result<()> {
+    // The client here takes an `@` after the first `/` for the end of the password.
+    validate_dsn_url(url, config)?;
+    // `postgresql+psycopg://`: SQLAlchemy has the name of its driver there.
+    let url = &match url.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.split('+').next().unwrap_or(scheme)),
+        None => url.to_string(),
+    };
     let Some((address, options)) = url
         .split_once('?')
         .filter(|_| url.parse::<postgres::Config>().is_err())
@@ -732,7 +740,14 @@ pub fn validate_postgres_url(url: &str, config: &EnvGuardConfig) -> Result<()> {
     let may_say_where = |option: &&str| {
         let name = option.split('=').next().unwrap_or_default();
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-        let of_an_address = ["host", "hostaddr", "port", "service", "servicefile"];
+        let of_an_address = [
+            "host",
+            "hostaddr",
+            "port",
+            "service",
+            "servicefile",
+            "connectionstring", // of `pg` in Node, which takes it over the rest
+        ];
         !name.chars().all(plain) || of_an_address.contains(&&*name.to_ascii_lowercase())
     };
     let kept: Vec<&str> = options
@@ -1370,6 +1385,7 @@ mod tests {
             "postgresql://u:p@localhost/shop?connection_limit=5&pgbouncer=true&sslmode=verify-full",
             "postgres://u:p@localhost/shop?schema=public&host=127.0.0.1&port=5433",
             "postgres://u:p@localhost/shop?schema=public&host=/var/run/postgresql",
+            "postgresql+psycopg://u:p@localhost:5432/shop",
         ] {
             validate_postgres_url(local, &cfg).unwrap();
         }
@@ -1386,6 +1402,11 @@ mod tests {
             "postgres://u:secret@localhost/shop?schema=public#&host=db.example.com",
             "postgres://u:secret@localhost/shop?schema=public;host=db.example.com",
             "postgres://u:secret@localhost/shop?schema=public&service=production",
+            "postgres://u:secret@localhost/shop?host=/tmp,db.example.com",
+            "postgres://u:secret@localhost/shop?schema=public&host=/tmp%2Cdb.example.com",
+            "postgres://db.example.com/shop?application_name=secret@127.0.0.1",
+            "postgresql+psycopg://u:secret@localhost/shop?host=db.example.com",
+            "postgres://u:secret@localhost/shop?connectionString=postgres://db.example.com/shop",
         ] {
             let why = validate_postgres_url(remote, &cfg).unwrap_err().to_string();
             assert!(!why.contains("secret"), "{remote}: {why}");
