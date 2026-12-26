@@ -957,7 +957,7 @@ fn only_what_is_read_after_a_wait_is_kept() {
     )
     .unwrap();
     let (actions, variables) = names_of(&model);
-    assert_eq!(actions, ["F", "F_commit_13"]);
+    assert_eq!(actions, ["F", "F_commit_1"]);
     assert_eq!(
         variables,
         [
@@ -978,7 +978,7 @@ fn a_function_called_twice_waits_in_two_places() {
     };
     let model = file("await add(2)");
     let (actions, variables) = names_of(&model);
-    assert_eq!(actions, ["F", "F_commit_9", "F_commit_9_2"]);
+    assert_eq!(actions, ["F", "F_commit_1", "F_commit_2"]);
     assert!(!variables.contains(&"F_k"), "{variables:?}");
     assert!(model.tla.contains("w_n' = (w_n + 1)") && model.tla.contains("w_n' = (w_n + 2)"));
     // One call with a value that depends on the path.
@@ -1316,7 +1316,7 @@ fn loops_inside_loops_are_refused_and_not_tried() {
 fn a_loop_that_waits_waits_once_for_each_row() {
     let model = in_flow("for (const r of rows) { await commit(); r.k = 1 }").unwrap();
     let (actions, _) = names_of(&model);
-    assert_eq!(actions, ["F", "F_commit_10", "F_commit_10_2"]);
+    assert_eq!(actions, ["F", "F_commit_1", "F_commit_2"]);
     assert!(model.tla.contains("![\"row1\"] = 1") && model.tla.contains("![\"row2\"] = 1"));
 }
 
@@ -1475,4 +1475,48 @@ fn who_never_asks_is_told() {
     assert!(!warned(
         "flow('pay', async () => { await admin.POST('/pay'); w.n = 1 })"
     ));
+}
+
+/// What the checker gets has nothing of where things are in the file.
+#[test]
+fn a_line_that_moves_is_not_another_model() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flow");
+    let mut waits = 0;
+    for name in [
+        "booking.ts",
+        "orders.ts",
+        "shipping.ts",
+        "stock.ts",
+        "wallet.ts",
+        "scenarios/shop.ts",
+    ] {
+        let text = std::fs::read_to_string(fixtures.join(name)).unwrap();
+        let asked = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("x.ts");
+            std::fs::write(&path, text).unwrap();
+            // The name of the file is in comments of the model too.
+            let label = format!("{} lines", text.lines().count());
+            let file = FlowFile::load(&path, &label).unwrap();
+            let all = (0..file.checks()).map(|c| {
+                let control = file.control(c).map(str::to_string);
+                (
+                    file.modules(c),
+                    file.cfg(c).to_string(),
+                    control,
+                    file.stops(c),
+                )
+            });
+            all.collect::<Vec<_>>()
+        };
+        let before = asked(&text);
+        let moved = format!("// one\n\n// two\n{}", text.replace("\n", "  // here\n\n"));
+        assert_eq!(before, asked(&moved), "{name}");
+        let models = before.iter().flat_map(|(modules, ..)| modules);
+        for (_, tla) in models {
+            assert!(!tla.contains("\\*"), "{name}: {tla}");
+            waits += tla.matches("_at' = ").count();
+        }
+    }
+    assert!(waits > 0, "some of them wait");
 }

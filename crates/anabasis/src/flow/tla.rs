@@ -368,20 +368,10 @@ pub fn write(
                 Some(topic) => format!("{}Consumer", capital(&slug(&topic.name))),
                 None => capital(&slug(&f.label)),
             });
-            let mut labels: Vec<String> = Vec::new();
-            for p in &walked.pauses {
-                let label = format!("{}_{}", slug(&p.what), source.place(p.at).line);
-                let twin = (1..)
-                    .map(|i| {
-                        if i == 1 {
-                            label.clone()
-                        } else {
-                            format!("{label}_{i}")
-                        }
-                    })
-                    .find(|l| !labels.contains(l));
-                labels.extend(twin);
-            }
+            // By their order, and not by their line: a line that moves is not another model.
+            let labels: Vec<String> = (walked.pauses.iter().zip(1..))
+                .map(|(p, n)| format!("{}_{n}", slug(&p.what)))
+                .collect();
             let kept: BTreeSet<LocalId> = (walked.pauses.iter())
                 .flat_map(|p| p.keeps.iter().copied())
                 .collect();
