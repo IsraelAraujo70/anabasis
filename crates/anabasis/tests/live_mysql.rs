@@ -172,15 +172,13 @@ database:
         self.bench.clone_from_template(&self.ctx).unwrap();
     }
 
-    /// Whether it was put back. The defect of 5.7 is the one error that it may answer.
+    /// Whether it was put back. The defect of 5.7 is the one error that it may answer, and only there.
     fn clone_beside_others(&self) -> bool {
         let Err(why) = self.bench.clone_from_template(&self.ctx) else {
             return true;
         };
-        assert!(
-            why.to_string().contains("MySQL 5.7 has this defect"),
-            "{why:#}"
-        );
+        let is_defect = why.to_string().contains("MySQL 5.7 has this defect");
+        assert!(is_defect && is_5_7(&mut self.conn()), "{why:#}");
         eprintln!("{why:#}");
         false
     }
@@ -398,8 +396,7 @@ fn a_killed_connection_that_the_server_keeps_is_an_error() {
     };
     let (code, result, log) = run();
     assert_eq!(code, 0, "{result} {log}");
-    let version: Option<String> = admin.query_first("SELECT VERSION()").unwrap();
-    if !version.unwrap().starts_with("5.7") {
+    if !is_5_7(&mut admin) {
         return;
     }
     // Only rows are put back, and then the tables too.
@@ -429,6 +426,11 @@ fn a_killed_connection_that_the_server_keeps_is_an_error() {
         let (code, result, log) = run();
         assert_eq!(code, 0, "{result} {log}");
     }
+}
+
+fn is_5_7(conn: &mut Conn) -> bool {
+    let version: Option<String> = conn.query_first("SELECT VERSION()").unwrap();
+    version.unwrap().starts_with("5.7")
 }
 
 fn is_listed(admin: &mut Conn, id: u32) -> bool {
@@ -478,28 +480,35 @@ fn kept_connection(shop: &Shop, admin: &mut Conn, holds: &str) -> (u32, Conn) {
 /// its own database.
 #[test]
 fn two_databases_are_put_back_at_the_same_time() {
+    const ROUNDS: usize = 60;
     let Some(server) = server() else { return };
     let shops = ["one", "two"].map(|test| old_shop(&server, test));
-    std::thread::scope(|scope| {
-        for shop in &shops {
+    let rounds = std::thread::scope(|scope| {
+        let both = shops.each_ref().map(|shop| {
             scope.spawn(|| {
                 shop.make_template().unwrap();
                 if !shop.clone_beside_others() {
-                    return;
+                    return 0;
                 }
                 let clean = dump(shop, &shop.name);
-                for _ in 0..60 {
+                for round in 0..ROUNDS {
                     let mut service = shop.conn_to(&shop.name);
                     all(&mut service, "INSERT INTO import_line VALUES ('B', 1)");
                     if !shop.clone_beside_others() {
-                        return;
+                        return round;
                     }
                     assert!(service.query_drop("SELECT 1").is_err(), "it was closed");
                 }
                 assert_eq!(dump(shop, &shop.name), clean);
-            });
-        }
+                ROUNDS
+            })
+        });
+        both.map(|shop| shop.join().unwrap())
     });
+    let stopped = rounds.iter().filter(|done| **done < ROUNDS).count();
+    println!("stopped by the defect of 5.7: {stopped} of 2, after {rounds:?} rounds");
+    // Or the error could hide that nothing was put back.
+    assert!(rounds.iter().any(|done| *done >= ROUNDS / 2), "{rounds:?}");
 }
 
 #[test]
