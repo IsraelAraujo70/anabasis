@@ -611,19 +611,20 @@ fn listening(pid: u32, port: Option<u16>) -> Listening {
     let mut seen: Vec<&Socket> = sockets.iter().filter(|s| own.contains(&s.inode)).collect();
     let mut unseen = (!is_whole).then_some(HIDDEN);
     if !seen.iter().any(of_port) {
-        let started: Vec<String> = descendants(pid)
-            .iter()
-            .flat_map(|(pid, _)| sockets_of(*pid).0)
-            .collect();
-        let (of_it, of_others): (Vec<&Socket>, Vec<&Socket>) = sockets
-            .iter()
-            .filter(of_port)
-            .partition(|s| started.contains(&s.inode));
-        if of_it.is_empty() && !of_others.is_empty() {
-            seen.extend(of_others);
+        let (mut started, mut are_whole) = (Vec::new(), true);
+        for (pid, _) in descendants(pid) {
+            let (inodes, is_whole) = sockets_of(pid);
+            started.extend(inodes);
+            are_whole &= is_whole;
+        }
+        let have_port: Vec<&Socket> = sockets.iter().filter(of_port).collect();
+        if !are_whole {
+            unseen = Some(HIDDEN);
+        } else if !have_port.is_empty() && !have_port.iter().any(|s| started.contains(&s.inode)) {
             unseen = unseen.or(Some(OF_ANOTHER));
         }
-        seen.extend(of_it);
+        // Whoever they are of: a server that lost its parent may be open next to one that is not.
+        seen.extend(have_port);
     }
     Listening {
         addrs: seen.iter().map(|s| s.addr).collect(),
@@ -633,7 +634,7 @@ fn listening(pid: u32, port: Option<u16>) -> Listening {
 }
 
 #[cfg(target_os = "linux")]
-const HIDDEN: &str = "the system hides whether its process listens anywhere else";
+const HIDDEN: &str = "the system hides whether its processes listen anywhere else";
 
 /// Not refused: it may be the one of a container that the provider started.
 #[cfg(target_os = "linux")]
@@ -652,8 +653,10 @@ fn listening(_pid: u32, _port: Option<u16>) -> Listening {
 /// The inodes of the sockets of `pid`, and whether they are all.
 #[cfg(target_os = "linux")]
 fn sockets_of(pid: u32) -> (Vec<String>, bool) {
-    let Ok(files) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return (Vec::new(), false);
+    let files = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(files) => files,
+        // One that ended has none.
+        Err(e) => return (Vec::new(), e.kind() == std::io::ErrorKind::NotFound),
     };
     let (mut inodes, mut is_whole) = (Vec::new(), true);
     for file in files.flatten() {
@@ -1384,6 +1387,10 @@ srv.listen(Number(e.PORT), '127.0.0.1');
                 let (addrs, unseen) = look_at_providers(&running.records).unwrap();
                 assert_eq!(addrs["up"], [format!("127.0.0.1:{port}")]);
                 assert_eq!(unseen, Vec::<String>::new());
+                // The port in another address, which is not of the provider for sure.
+                let _open = std::net::TcpListener::bind(("127.0.0.2", port)).unwrap();
+                let why = look_at_providers(&running.records).unwrap_err();
+                assert!(why.to_string().contains("outside loopback"), "{why}");
                 assert!(is_pid_alive(server));
             }
             wait_until_gone(server);
