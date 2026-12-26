@@ -8,6 +8,18 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+**What may turn red when you update.** `explore` was green over probes that it never read, and the first four now stop. The last is of services:
+
+| When | Before | What to do |
+|---|---|---|
+| A probe of type `sql`, `http` or `redis`, or a `state`, of an action map has `{{run_id}}` or another name of the run | What needed it was left out without a word, and `explore` went on | These know only what a step saved. Write a fixed name, or `save` it in a step before. In a probe of type `exec`, `dynamodb` or `sqs` it is now read. Exit `3` |
+| A probe or a `state` of an action map has a name that no step of the map saves, such as a typing mistake | The same | Fix the name, or `save` it. Exit `3`, also in `synthesize` |
+| A probe, or `formal.observe_defaults`, has `{{param.0}}`, `{{state.x}}` or `{{action}}`, or a `state` takes from a probe that is not in `formal.probes` | It was left out, or no walk could be judged | They are the same for every step, so put it in the `observe` of the step. Exit `3`, also in `synthesize` |
+| No walk of `explore` that passed read anything of the service | `PASS` | See the warning, and why the probes had nothing to read: most often the step that saves a name is never reached. Exit `2` |
+| The `start` of a service left something running for the next run, on Linux | It stayed, and kept the port | It now ends with the service. Start what has to stay in `reset`, or outside anabasis |
+
+A probe of type `exec`, `dynamodb` or `sqs` with `{{run_id}}` was left out too. It is now read, so `explore` may find a defect that was there.
+
 **Added**
 
 - **`as('admin')` in flow files.** Who asks goes in front of the request: `const admin = as('admin')`, and then `admin.POST('/pay', { tx })` or `admin.GET('/state')`. It is the same as `{ as: 'admin' }` after the body, which goes on. Section 6.4.1.
@@ -15,21 +27,29 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`anabasis validate <SPEC|DIR> --requests`** says what each spec asks: the service or provider, the method and the path of each request, in the order of its steps. A project can compare it with its routes, to see which ones no spec calls. It reads the specs and starts nothing. Without the option the output is as before. Section 6.2.
 - Library: `ValidatedSpecSummary.requests` and `PlannedRequest`.
 - **`check` does not search again a flow file whose model did not change.** What a search of a second or more found is kept in `~/.cache/anabasis/searches`, and the next `check` of the same model, limits and program uses it. The report says when it did. `--no-reuse` searches again, and CI (`CI` in the environment) always does. A `.tla` is always searched. Section 6.4.1.
+- Library: `ExploreReport.read_nothing`.
 - **`check` runs some of the checks of a flow file.** `anabasis check flows/pay.ts --name '*balance*'` tries only the mutants and scenarios with that name, and `--shard 1/2` half of them. Before, both needed a manifest. The report of a selection says how many checks were left out (`only 1 of 28 checks ran`, and `out_of` in `check.json`), also with a manifest. Section 6.2.
 - Library: `SaveSpec::Whole`, `WholeSave`, `Operator::Same`, `Includes`, `Operator::Undefined`, `Operator::Includes`, `Condition.same`, `Condition.undefined` and `Condition.includes`, which only a file of tests gives. No YAML has them, and what a YAML saves and compares is as before.
 
 **Changed**
 
 - **The generated model of a flow file names a wait by its order in the flow, and not by its line.** `Book_bank_22_paid` is now `Book_bank_3_paid`, in `anabasis/.dist` and in the `trace` of `check.json`. A line that moves is no longer another model. The `story` of a counterexample and the comments of the model still have the lines of the file. No verdict changes.
+- **A service that comes up is found sooner.** While nobody answers its `healthcheck`, anabasis looks every 50 ms instead of every `interval_ms` (500 by default). From the first answer on it is `interval_ms`, so a service that says it is not ready is not asked more often. Section 3.2.
 
 **Fixed**
 
+- **`explore` reads a probe that has a name of the run.** `{{run_id}}`, `{{slot}}` and the others were taken for names that a step had yet to save, so the probe was never read, with all of the `state` that came from it, and a service with a defect was green. Section 5.4.
+- **`explore` says when it read nothing.** `read_nothing` in `explore.json` counts the walks that passed without a value of the service, and a warning says how many of how many. Another warning says when no action was seen done by the service.
 - **`{log}` of a provider is a whole path.** With a relative `--out`, a fake provider got a path from the folder of the command, and it runs in the folder of the evidence. One that writes its calls there failed, and the request to it had no answer.
 - **A secret in the query of a URL is no longer in the output.** `path: "/reset?token=..."` was written as it is in `steps.jsonl`, in the replays, in the reports, in messages and in the log of the service. It is now `token=<redacted>`, for each parameter with a secret name. The logs of services and providers in the evidence, which were kept as they came, go through the redaction once their process ends, so secret-named fields and JWTs in them are hidden too. The service still gets the value. If such an output of yours was published, change the secret. Section 7.
 - **On Linux, what a provider started ends with it.** Of a provider that a shell or `npm run` starts, only that first process was ended, so the server stayed and kept the port, also after a run that failed. The next run said that the port was in use. Two kinds stay: a process that opened a session of its own (`setsid`, `detached: true` in Node), as the daemon of a build tool, and one whose parent ended before.
 - **A provider whose port is of another program has a `warning`.** When the server of a shell died because another program took its port, and the shell went on, that program was taken for the provider without a word.
 - **On Linux, what the `start` of a service started ends with it too.** With `start: npm run api`, only `npm` was ended, and the server stayed and kept the port, so the next run said that the port was in use. `down` does the same with the process of a `pid_file`, and leaves alone one that has anabasis under it. When a process does not end, as one of another user, `down` says so and keeps the `pid_file`; before, it said that the service had stopped. The same two kinds stay as for a provider. A service that `lifecycle.reuse_environment` keeps ends when its environment does, as before. If you counted on something that `start` left behind for the next run, start it in `reset` or outside of anabasis.
 - **What a run that was cut short left behind is found after the clock changed.** The number of a provider is kept with the time when it started, so a machine that slept does not leave it with the port.
+
+**Changed**
+
+- **`check` spawns parallel worker threads only when a search grows large or long enough to use them.** Before, every check with `--workers` above `1` spawned all worker threads before `Init`, and each one parsed and compiled the model, even for small mutants and scenarios that finished in a few dozen states without a single parallel level. On 8 workers, small checks in public flow examples and synthetic 30-check flows drop 2.0x–3.4x (and roughly in half across eight real-world flows, from 26.5 s to 13.9 s), with identical verdicts, state counts, depths and counterexamples across 1, 2, 4 and 8 workers and no slowdown on large 1M–2M state designs.
 
 ## 5.0.0 - 2026-12-26
 

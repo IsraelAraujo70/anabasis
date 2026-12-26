@@ -65,6 +65,7 @@ use data::{
 };
 use encoding::step_compute;
 use exec::step_exec;
+pub(crate) use formal_capture::some_was_read;
 use formal_capture::{capture_observation, evaluate_formal_observations};
 use http::{step_http, step_http_concurrent};
 use look::step_look;

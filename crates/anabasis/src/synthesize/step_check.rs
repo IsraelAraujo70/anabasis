@@ -11,8 +11,8 @@ use super::placeholders::{is_from_model, is_text, whole_placeholder};
 
 /// What stands in for a text that the model fills: a variable, which most fields take, as when a step
 /// saved it. An error that quotes it is about a value nobody knows yet.
-const STAND_IN: &str = "{{zz1z}}";
-const STAND_IN_NAME: &str = "zz1z";
+pub(super) const STAND_IN: &str = "{{zz1z}}";
+pub(super) const STAND_IN_NAME: &str = "zz1z";
 
 /// A place in a step, from its top.
 type Place = Vec<Yaml>;
@@ -212,7 +212,7 @@ fn typed_value(key: Option<&str>, parent: Option<&str>, last: Option<&Yaml>) -> 
 }
 
 /// Replaces the placeholders of the model in `input`, the innermost first, and leaves the variables.
-fn fill_text(input: &str) -> String {
+pub(super) fn fill_text(input: &str) -> String {
     let mut out = input.to_string();
     let mut from = 0;
     while let Some(close) = out[from..].find("}}").map(|i| from + i) {

@@ -214,6 +214,37 @@ fn explore_report_json_markdown_and_exit_codes() {
     assert_eq!(pass_report.coverage_pct, 100.0);
     assert!(pass_report.uncovered_actions.is_empty());
 
+    // A walk that reads does not hide the ones that did not, and only all of them change the result.
+    let some = ExploreReport {
+        read_nothing: 11,
+        ..pass_report.clone()
+    }
+    .with_own_warnings();
+    assert_eq!(some.exit_code(), crate::cli::EXIT_OK);
+    assert!(some.warnings[0].starts_with("11 of 12 walks that passed read nothing"));
+    assert!(
+        some.render_markdown()
+            .contains("| Warning | 11 of 12 walks")
+    );
+    let none = ExploreReport {
+        read_nothing: 12,
+        ..pass_report.clone()
+    };
+    assert_eq!(none.exit_code(), crate::cli::EXIT_INCONCLUSIVE);
+    // The test did it all: the result is as before, and says so.
+    let own = ExploreReport {
+        covered_actions: Vec::new(),
+        ..pass_report.clone()
+    }
+    .with_own_warnings();
+    assert_eq!(own.exit_code(), crate::cli::EXIT_OK);
+    assert!(own.warnings[0].starts_with("no action was seen done by the service"));
+    assert!(own.warnings[0].ends_with("`gaps` says why"));
+    assert!(
+        own.render_markdown()
+            .contains("PASS (no bugs discovered, and no action seen done")
+    );
+
     // `--interleave`: the reach of every search is added, and said once, not once per run.
     let reach = |tried, total, at_least| InterleaveSummary {
         schedules: 6,

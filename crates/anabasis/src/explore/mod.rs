@@ -37,7 +37,7 @@ use crate::lifecycle::{
     RunOnceOptions, SlotContext, SlotReservation, WarmEnvironment, Workbench, attach_run_replay,
     short_sha,
 };
-use crate::runner::{Outcome, RunResult};
+use crate::runner::{Outcome, RunResult, some_was_read};
 use crate::spec::{MAX_FORMAL_HIDDEN, ReproductionSpec};
 use crate::synthesize::{
     ActionMap, build_probe_formal_spec, build_search_roots, display_path, refuse,
@@ -377,7 +377,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             swarm: opts.swarm,
             stopped_by_budget,
             allow_unanswered: opts.allow_unanswered,
-            ..report.require(&required)
+            ..report.require(&required).with_own_warnings()
         };
         report.status = report.verdict();
         report.redacted()
@@ -450,6 +450,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     let mut executed_iterations = 0usize;
     let mut passed_runs = 0usize;
     let mut empty_walks = 0usize;
+    let mut read_nothing = 0usize;
     let mut repeated = RepeatedWalks::default();
     // Off after a repeat that did not help, until a walk is answered: with the service down for
     // good, every walk would wait for it twice.
@@ -605,6 +606,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         match result.outcome {
             Outcome::Pass => {
                 passed_runs += 1;
+                read_nothing += usize::from(!some_was_read(&result.observations));
                 confirmed_unique_states.extend(&trace.visited_state_hashes);
                 seen.record(&result);
             }
@@ -719,6 +721,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
     );
     report.interleave = interleaved;
     report.empty_walks = empty_walks;
+    report.read_nothing = read_nothing;
     report.forbidden_skipped = skipped
         .into_iter()
         .map(|((action, reason), times)| SkippedForbidden {
