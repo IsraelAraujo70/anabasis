@@ -6,6 +6,7 @@
 //! [`search`] repeats a run, each time from a clean environment, with one schedule after another.
 
 mod burst;
+mod pg;
 mod proxy;
 mod schedule;
 mod wire;

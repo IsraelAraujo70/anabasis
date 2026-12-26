@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::cause::Cause;
 use crate::redact;
 
+use super::pg;
 use super::proxy::{
     BurstState, Conn, PgProxy, Phase, SILENCE, SILENCE_AFTER_MOVE, Shared, State, Whose,
 };
@@ -151,9 +152,9 @@ impl Burst<'_> {
             launched_at: vec![None; self.requests],
             ran: vec![Duration::ZERO; self.requests],
         };
-        let mut why = match postgres::Client::connect(database_url, postgres::NoTls) {
-            Ok(client) => {
-                driver.locks = Some(client);
+        let mut why = match pg::Locks::connect(database_url) {
+            Ok(locks) => {
+                driver.locks = Some(locks);
                 driver.run().err()
             }
             Err(e) => Some(no_locks(&e)),
@@ -232,7 +233,7 @@ fn no_locks(e: &postgres::Error) -> Stop {
 struct Driver<'a> {
     shared: &'a Shared,
     chooser: Chooser,
-    locks: Option<postgres::Client>,
+    locks: Option<pg::Locks>,
     order: Vec<usize>,
     /// Requests that were at the database at the same time: for each one `None`, or the number of
     /// its command when that one is only presumed to be its own.
@@ -543,17 +544,10 @@ impl Driver<'_> {
         let mut waits: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
         let mut next = asked.clone();
         while !next.is_empty() {
-            let rows = locks
-                .query(
-                    "SELECT pid, pg_blocking_pids(pid) FROM unnest($1::int4[]) AS pid",
-                    &[&next],
-                )
-                .map_err(|e| no_locks(&e))?;
             let mut found = Vec::new();
-            for row in rows {
-                let blockers: Vec<i32> = row.get(1);
+            for (pid, blockers) in locks.blockers(&next).map_err(|e| no_locks(&e))? {
                 found.extend(blockers.iter().copied().filter(|p| !ours.contains(p)));
-                waits.insert(row.get(0), blockers);
+                waits.insert(pid, blockers);
             }
             found.retain(|pid| !waits.contains_key(pid));
             next = found;
