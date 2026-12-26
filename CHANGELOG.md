@@ -8,12 +8,13 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
-**What may turn red when you update.** `explore` was green over probes that it never read. Three cases now stop:
+**What may turn red when you update.** `explore` was green over probes that it never read. Four cases now stop:
 
 | When | Before | What to do |
 |---|---|---|
 | A probe of type `sql`, `http` or `redis`, or a `state`, of an action map has `{{run_id}}` or another name of the run | What needed it was left out without a word, and `explore` went on | These know only what a step saved. Write a fixed name, or `save` it in a step before. In a probe of type `exec`, `dynamodb` or `sqs` it is now read. Exit `3` |
 | A probe or a `state` of an action map has a name that no step of the map saves, such as a typing mistake | The same | Fix the name, or `save` it. Exit `3`, also in `synthesize` |
+| A probe, or `formal.observe_defaults`, has `{{param.0}}`, `{{state.x}}` or `{{action}}`, or a `state` takes from a probe that is not in `formal.probes` | It was left out, or no walk could be judged | They are the same for every step, so put it in the `observe` of the step. Exit `3`, also in `synthesize` |
 | No walk of `explore` that passed read anything of the service | `PASS` | See the warning, and why the probes had nothing to read: most often the step that saves a name is never reached. Exit `2` |
 
 A probe of type `exec`, `dynamodb` or `sqs` with `{{run_id}}` was left out too. It is now read, so `explore` may find a defect that was there.

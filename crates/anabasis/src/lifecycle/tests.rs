@@ -181,7 +181,15 @@ fn slot_context_computes_deterministic_ports_and_renders_env_templates() {
         known.keys().all(|name| super::is_run_name(name)),
         "{known:?}"
     );
-    assert!(!super::is_run_name("run_di") && !super::is_run_name("order.id"));
+    for name in [
+        "run_di",
+        "order.id",
+        "database.url",
+        "aws.regin",
+        "containers.db",
+    ] {
+        assert!(!super::is_run_name(name), "{name}");
+    }
     assert_eq!(ctx0.offset, 0);
     assert_eq!(ctx0.service_ports["shop-api"], 18080);
     assert_eq!(ctx0.service_ports["admin-api"], 18081);

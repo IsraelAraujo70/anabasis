@@ -239,6 +239,7 @@ fn explore_report_json_markdown_and_exit_codes() {
     .with_own_warnings();
     assert_eq!(own.exit_code(), crate::cli::EXIT_OK);
     assert!(own.warnings[0].starts_with("no action was seen done by the service"));
+    assert!(own.warnings[0].ends_with("`gaps` says why"));
     assert!(
         own.render_markdown()
             .contains("PASS (no bugs discovered, and no action seen done")

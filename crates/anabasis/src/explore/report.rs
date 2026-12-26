@@ -264,11 +264,14 @@ impl ExploreReport {
     pub(super) fn with_own_warnings(mut self) -> Self {
         let mut own = Vec::new();
         if self.nothing_done() {
-            own.push(
+            let why = match self.simulated_actions.is_empty() {
+                true => "`gaps` says why",
+                false => "the test did what was seen, under 'simulated' of the action map",
+            };
+            own.push(format!(
                 "no action was seen done by the service, so the walks that passed do not say that it \
-                 works: put its requests under 'calls' of the action map"
-                    .to_string(),
-            );
+                 works: {why}"
+            ));
         }
         if self.read_nothing > 0 {
             own.push(format!(
@@ -449,8 +452,13 @@ impl ExploreReport {
                 names.join(", ")
             )
         } else if clean.passed_runs > 0 && clean.inconclusive_runs > 0 {
+            let done = if clean.nothing_done() {
+                ", and no action seen done by the service"
+            } else {
+                ""
+            };
             format!(
-                "PASS (no bugs discovered; {} of {} walks gave no answer, accepted by --allow-unanswered {})",
+                "PASS (no bugs discovered{done}; {} of {} walks gave no answer, accepted by --allow-unanswered {})",
                 clean.inconclusive_runs, clean.iterations, clean.allow_unanswered
             )
         } else if clean.nothing_done() {

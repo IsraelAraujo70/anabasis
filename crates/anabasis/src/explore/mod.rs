@@ -37,7 +37,7 @@ use crate::lifecycle::{
     RunOnceOptions, SlotContext, SlotReservation, WarmEnvironment, Workbench, attach_run_replay,
     short_sha,
 };
-use crate::runner::{Outcome, RunResult};
+use crate::runner::{Outcome, RunResult, some_was_read};
 use crate::spec::{MAX_FORMAL_HIDDEN, ReproductionSpec};
 use crate::synthesize::{
     ActionMap, build_probe_formal_spec, build_search_roots, display_path, refuse,
@@ -606,7 +606,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
         match result.outcome {
             Outcome::Pass => {
                 passed_runs += 1;
-                read_nothing += usize::from(compiled.spec.check_reads_state().is_err());
+                read_nothing += usize::from(!some_was_read(&result.observations));
                 confirmed_unique_states.extend(&trace.visited_state_hashes);
                 seen.record(&result);
             }

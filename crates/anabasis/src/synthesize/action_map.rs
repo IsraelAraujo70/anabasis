@@ -203,8 +203,12 @@ impl ActionMap {
         }
         match map.check_hidden() {
             Ok(()) => {
+                // What an action that could not be read saves is not known.
+                let all_read = problems.is_empty();
                 problems.extend(step_problems(&map, None));
-                problems.extend(name_problems(&map));
+                if all_read {
+                    problems.extend(name_problems(&map));
+                }
             }
             Err(e) => problems.push(e.to_string()),
         }

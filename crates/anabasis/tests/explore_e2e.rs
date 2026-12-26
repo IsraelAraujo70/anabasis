@@ -1283,6 +1283,10 @@ calls:
 
 /// `explore` of a till that takes the money `times`, with this map.
 fn explore_till(times: u8, map: &str) -> (i32, Value, String) {
+    explore_till_with(times, map, TILL_TLA)
+}
+
+fn explore_till_with(times: u8, map: &str, model: &str) -> (i32, Value, String) {
     let dir = tempfile::tempdir().unwrap();
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
@@ -1296,7 +1300,7 @@ fn explore_till(times: u8, map: &str) -> (i32, Value, String) {
              print(urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open('http://127.0.0.1:{port}/').read().decode())"
         ),
     );
-    write("Till.tla", TILL_TLA);
+    write("Till.tla", model);
     write(
         "Till.cfg",
         "SPECIFICATION Spec\nCONSTANTS\n  Txs = {t1, t2}\n",
@@ -1394,4 +1398,38 @@ fn explore_that_read_nothing_is_not_green() {
         "{warning}"
     );
     assert!(says.contains("no walk that passed read anything"), "{says}");
+
+    // A place that is not there, left out each time, is not a value read.
+    let nowhere = TILL_MAP
+        .replace("NAME", "orders")
+        .replace(
+            "probe.taken.t1, as: int",
+            "probe.taken.1t, omit_if_null: true",
+        )
+        .replace(
+            "probe.taken.t2, as: int",
+            "probe.taken.2t, omit_if_null: true",
+        )
+        .replace(
+            "t2: { from: probe.taken.2t, omit_if_null: true } }",
+            "t2: { from: probe.taken.2t, omit_if_null: true }, \"...\": 0 }",
+        );
+    let (code, json, says) = explore_till(2, &nowhere);
+    assert_eq!(code, 2, "{json}\n{says}");
+    assert_eq!(json["read_nothing"], 4);
+}
+
+/// What a step saved is read in the state too, and not taken for a constant.
+#[test]
+fn explore_reads_what_a_step_saved() {
+    let map =
+        TILL_MAP.replace("NAME", "orders") + "    observe: { state: { last: \"{{made}}\" } }\n";
+    let model = TILL_TLA
+        .replace("VARIABLES taken", "VARIABLES taken, last")
+        .replace("|-> 0]\n", "|-> 0] /\\ last = \"none\"\n")
+        .replace("![t] = 1]\n", "![t] = 1] /\\ last' = \"another\"\n")
+        .replace("UNCHANGED taken", "UNCHANGED <<taken, last>>")
+        .replace("_taken", "_<<taken, last>>");
+    let (code, json, says) = explore_till_with(1, &map, &model);
+    assert_eq!(code, 1, "{json}\n{says}");
 }

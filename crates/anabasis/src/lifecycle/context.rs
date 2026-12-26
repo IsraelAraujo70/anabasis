@@ -61,17 +61,17 @@ const RUN_NAMES: &[&str] = &[
     "sha7",
 ];
 
+/// Those with a `.`, as [`SlotContext::runtime_templates`] writes them.
+static RUN_NAME_OF_CONFIG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:database\.port|redis\.port|aws\.(?:endpoint|region|table_prefix)|ports\.[^.]+|services\.[^.]+\.(?:port|url)|containers\.[^.]+\.(?:port|url|ports\.[^.]+))$",
+    )
+    .unwrap()
+});
+
 /// Whether `{{name}}` is one that anabasis itself knows, and no step has to save.
 pub(crate) fn is_run_name(name: &str) -> bool {
-    let families = [
-        "services.",
-        "containers.",
-        "ports.",
-        "aws.",
-        "database.",
-        "redis.",
-    ];
-    RUN_NAMES.contains(&name) || families.iter().any(|f| name.starts_with(f))
+    RUN_NAMES.contains(&name) || RUN_NAME_OF_CONFIG.is_match(name)
 }
 
 impl SlotContext {

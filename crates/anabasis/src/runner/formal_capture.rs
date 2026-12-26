@@ -30,6 +30,29 @@ fn build_formal_search_roots(target: &RunTarget) -> Vec<PathBuf> {
     roots
 }
 
+fn project(cap: &CapturedObservation) -> Result<formal::ProjectedObservation> {
+    let step_output = if cap.step_index == 0 && cap.step_output.is_null() {
+        None
+    } else {
+        Some(&cap.step_output)
+    };
+    let ctx = ProjectionContext {
+        step_output,
+        probe_outputs: &cap.probe_outputs,
+        vars: &cap.vars,
+        step_index: (cap.step_index > 0).then_some(cap.step_index),
+        step_name: Some(cap.step_name.as_str()),
+    };
+    formal::project_observation(&cap.observe, &ctx)
+}
+
+/// Whether some step took a value from the service into its state. One that came as nothing, and that
+/// `omit_if_null` left out, is not one.
+pub(crate) fn some_was_read(observations: &[CapturedObservation]) -> bool {
+    let mut steps = observations.iter().filter(|cap| cap.step_index > 0);
+    steps.any(|cap| project(cap).is_ok_and(|p| p.read.is_some_and(|read| !read.is_empty())))
+}
+
 pub(super) fn evaluate_formal_observations(
     formal_spec: &crate::spec::FormalSpec,
     config: &ProjectConfig,
@@ -38,19 +61,7 @@ pub(super) fn evaluate_formal_observations(
 ) -> FormalReport {
     let mut projected = Vec::with_capacity(observations.len());
     for cap in observations {
-        let step_output = if cap.step_index == 0 && cap.step_output.is_null() {
-            None
-        } else {
-            Some(&cap.step_output)
-        };
-        let ctx = ProjectionContext {
-            step_output,
-            probe_outputs: &cap.probe_outputs,
-            vars: &cap.vars,
-            step_index: (cap.step_index > 0).then_some(cap.step_index),
-            step_name: Some(cap.step_name.as_str()),
-        };
-        match formal::project_observation(&cap.observe, &ctx) {
+        match project(cap) {
             Ok(mut obs) => {
                 obs.read_answers(&cap.observe.burst, &cap.statuses);
                 obs.actors.clone_from(&cap.actors);

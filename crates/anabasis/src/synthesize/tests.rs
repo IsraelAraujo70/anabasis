@@ -995,7 +995,7 @@ fn an_action_map_says_what_is_wrong_and_what_to_write() {
             "{yaml}\n  expected: {part}\n  got: {err}"
         );
     }
-    let reads = "\nformal: { initial: { state: { x: { from: probe.p.x } } } }";
+    let reads = "\nformal: { probes: { p: { type: sql, query: SELECT 1 } }, initial: { state: { x: { from: probe.p.x } } } }";
     for yaml in [
         "calls: { A: { GET: api/confirm, expect: 200, has_effect: true } }",
         "calls: { A: { type: sqs, action: send_message, queue: q } }",
@@ -1418,8 +1418,7 @@ calls:
     for (save, probe, state) in [
         ("{ id: id }", sql("{{id}}"), read),
         ("{ \"id_{{param.0}}\": id }", sql("{{id_t1}}"), read),
-        ("{ id_t1: id }", sql("{{id_{{param.0}}}}"), read),
-        ("{ id: id }", sql("{{param.0}}"), "{ from: var.id }"),
+        ("{ id: id }", sql("x"), "{ from: \"var.{{id}}\" }"),
         (
             "{ id: id }",
             sql("x"),
@@ -1462,9 +1461,69 @@ calls:
             read,
             "nothing saves '{{run_di}}'",
         ),
+        (
+            sql("{{param.0}}"),
+            read,
+            "formal.probes.order: '{{param.0}}' is of one step",
+        ),
+        (
+            sql("{{action}}"),
+            read,
+            "formal.probes.order: '{{action}}' is of one step",
+        ),
+        (
+            sql("x"),
+            "\"{{state.x}}\"",
+            "formal.observe_defaults: '{{state.x}}' is of one step",
+        ),
+        (
+            sql("x"),
+            "{ from: probe.oredr.paid }",
+            "there is no probe 'oredr'",
+        ),
     ] {
         let why = map("{ id: id }", &probe, state).unwrap_err();
         assert!(why.contains(says), "wanted {says}: {why}");
         assert!(!why.contains("gone"), "{why}");
     }
+}
+
+/// The names of a map with keys that no JSON has, and of the `observe` of a step, are looked at too.
+#[test]
+fn the_names_of_every_step_are_looked_at() {
+    let map = |name: &str, own: &str| {
+        ActionMap::parse_str(&format!(
+            r#"
+requires: {{ services: [shop] }}
+formal:
+  probes: {{ order: {{ type: sql, query: "SELECT '{name}'" }} }}
+  observe_defaults: {{ probes: [order], state: {{ paid: {{ from: probe.order.paid }} }} }}
+calls:
+  Pay:
+    steps:
+      - type: http
+        service: shop
+        method: POST
+        path: /pay
+        expect: {{ status: 200 }}
+        save: {{ id_t1: id }}
+      - type: http
+        service: shop
+        method: POST
+        path: /b
+        body: {{ 7: seven }}
+        expect: {{ status: 200 }}
+        observe: {{ state: {{ seen: {{ from: "{own}" }} }} }}
+"#
+        ))
+        .map_err(|e| format!("{e:#}"))
+    };
+    let ok = map("{{id_t1}}", "var.id_{{param.0}}");
+    assert!(ok.is_ok(), "{}", ok.unwrap_err());
+    let why = map("{{maed}}", "var.typo_{{param.0}}").unwrap_err();
+    assert!(why.contains("nothing saves '{{maed}}'"), "{why}");
+    assert!(
+        why.contains("calls.Pay: observe: nothing saves '{{typo_"),
+        "{why}"
+    );
 }
