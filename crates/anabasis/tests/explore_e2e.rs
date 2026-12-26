@@ -1257,6 +1257,66 @@ calls:
     assert!(!stderr.contains("Refusals Not Looked At"), "{stderr}");
 }
 
+/// What the report says of `Close` is looked for past where the walks go, and there the guard of this
+/// model breaks. That only means that nobody knows, and does not end the exploration.
+#[test]
+fn explore_goes_on_when_the_model_breaks_only_past_its_walks() {
+    let server = WalletServer::start(WalletMode::Clean);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = write_wallet_config(tmp.path(), server.port);
+    let tla = tmp.path().join("Far.tla");
+    let model = r#"---- MODULE Far ----
+EXTENDS Integers, Sequences
+VARIABLES status, c, n
+Init == status = "NONE" /\ c = 0 /\ n = 0
+Tick == c < 400 /\ c' = c + 1 /\ UNCHANGED <<status, n>>
+Noise == n < 400 /\ n' = n + 1 /\ UNCHANGED <<status, c>>
+Open == status = "NONE" /\ status' = "PROCESSING" /\ UNCHANGED <<c, n>>
+Close == (IF c < 200 THEN FALSE ELSE <<1>>[c] = 1) /\ status' = "CLOSED" /\ UNCHANGED <<c, n>>
+Spec == Init /\ [][Tick \/ Noise \/ Open \/ Close]_<<status, c, n>>
+====
+"#;
+    std::fs::write(&tla, model).unwrap();
+    std::fs::write(tla.with_extension("cfg"), "SPECIFICATION Spec\n").unwrap();
+    let map_path = tmp.path().join("map.yaml");
+    let map = r#"requires: { services: [wallet] }
+formal:
+  probes: { wallet_state: { type: http, service: wallet, method: GET, path: /state } }
+  observe_defaults:
+    probes: [wallet_state]
+    state: { status: { from: probe.wallet_state.status.t1 } }
+  initial: {}
+calls:
+  Open: { POST: wallet/tx/open, body: { tx: t1 }, expect: 200, try_forbidden: false }
+  Close:
+    steps: [ { POST: wallet/tx/fail, body: { tx: t1 }, expect: 200 }, { GET: wallet/state, expect: 200 } ]
+internal: [Tick, Noise]
+"#;
+    std::fs::write(&map_path, map).unwrap();
+    let (code, _, json, stderr) = run_bin(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--workdir",
+        tmp.path().to_str().unwrap(),
+        "explore",
+        "--spec",
+        tla.to_str().unwrap(),
+        "--map",
+        map_path.to_str().unwrap(),
+        "--iterations",
+        "3",
+        "--max-depth",
+        "2",
+        "--concurrency",
+        "0",
+        "--seed",
+        "7",
+    ]);
+    assert_eq!(code, 0, "{json}\n{stderr}");
+    let told = json["forbidden_not_tried"].to_string();
+    assert!(told.contains("Open") && !told.contains("Close"), "{told}");
+}
+
 /// `run` over the same model: the clean service gets its answer, and a refund nobody approved is
 /// caught. When the deliveries matter to an invariant they cannot be left out, and then it is no
 /// proof of a bug: with more of them than the checker could search, the service might be right.

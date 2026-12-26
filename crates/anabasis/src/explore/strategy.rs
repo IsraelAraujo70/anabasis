@@ -129,7 +129,7 @@ pub(super) fn generate_guided_trace(
                 json: &cur_json,
                 saved: &saved,
             };
-            not_candidates.extend(forbidden.not_candidates(&at, &mut st.forbidden_hits)?);
+            not_candidates.extend(forbidden.not_candidates(&at, &mut st.forbidden_hits));
             let call = forbidden.pick(
                 &at,
                 cur_hash,

@@ -53,8 +53,9 @@ struct Other {
 pub(super) struct ForbiddenHits {
     by_call: BTreeMap<String, usize>,
     by_state: HashSet<(u64, String)>,
-    /// Actions already told by [`ForbiddenCalls::not_candidates`].
-    told: BTreeSet<String>,
+    /// For [`ForbiddenCalls::not_candidates`]: the actions told, and where each was looked at.
+    told: HashSet<usize>,
+    looked_at: HashSet<(usize, u64)>,
 }
 
 /// A state of the walk, and the variables its earlier steps have saved.
@@ -94,6 +95,13 @@ pub(crate) struct SkippedCall {
     pub(crate) reason: &'static str,
 }
 
+/// An action that asks the service, and is never made as a forbidden call.
+struct NeverTried {
+    call: SkippedCall,
+    labels: HashSet<String>,
+    relevant: Relevant,
+}
+
 /// The call may be the request of an action the model allows: no answer to it would tell.
 const SAME_REQUEST: &str = "after its internal actions the service may be in too many states to look at, and in one of them the same request may be that of another action, which the model allows";
 
@@ -108,6 +116,7 @@ pub(super) struct ForbiddenCalls<'a> {
     /// The actions of `map` that ask the service, with only what makes their requests.
     requests: BTreeMap<String, MappedAction>,
     relevance: OnceCell<Relevance>,
+    never_tried: OnceCell<Vec<NeverTried>>,
     thorough: Cell<bool>,
     /// What `may_allow` said, by state, call and request.
     judged: RefCell<HashMap<(u64, String, String), MayAllow>>,
@@ -127,6 +136,7 @@ impl<'a> ForbiddenCalls<'a> {
             requests: requests_of(&map),
             map,
             relevance: OnceCell::new(),
+            never_tried: OnceCell::new(),
             thorough: Cell::new(false),
             judged: RefCell::default(),
         }
@@ -209,41 +219,62 @@ impl<'a> ForbiddenCalls<'a> {
     }
 
     /// The actions that ask the service, that the model forbids at `at`, and that are never made as
-    /// a forbidden call. Each one is told once.
+    /// a forbidden call. Each one is told once. This is only for the report, so what cannot be told,
+    /// also because the model breaks in a state that no walk goes to, is left out.
     pub(super) fn not_candidates(
         &self,
         at: &Position<'_>,
         hits: &mut ForbiddenHits,
-    ) -> Result<Vec<SkippedCall>> {
+    ) -> Vec<SkippedCall> {
+        let never_tried = self.never_tried.get_or_init(|| self.find_never_tried());
         let mut found = Vec::new();
-        for (name, mapped) in &self.map.actions {
-            let Some(reason) = why_not_tried(mapped).filter(|_| !hits.told.contains(name)) else {
+        for (i, action) in never_tried.iter().enumerate() {
+            if hits.told.contains(&i) {
+                continue;
+            }
+            // States that only differ in what does not matter to the action are one.
+            let Ok(state) = self.hash_of(at.state, &action.relevant.vars) else {
                 continue;
             };
-            let actions = self.model.actions.iter().enumerate();
-            let asked: Vec<usize> = actions
-                .filter_map(|(i, a)| (a.part_name() == name).then_some(i))
-                .collect();
-            let labels = asked.iter().map(|i| call_label(&self.model.actions[*i]));
-            // Those not seen enabled, here or after what the service does by itself.
-            let left = RefCell::new(labels.collect::<HashSet<String>>());
-            let all_enabled = |reached: &Reached| {
-                let mut left = left.borrow_mut();
-                for (_, i) in &reached.successors {
-                    left.remove(&call_label(&self.model.actions[*i]));
-                }
-                left.is_empty()
-            };
-            let none = vec![false; self.model.vars.len()];
-            if self.search(at.state, &asked, none, all_enabled)? == MayAllow::No {
-                hits.told.insert(name.clone());
-                found.push(SkippedCall {
-                    action: name.clone(),
-                    reason,
-                });
+            if hits.looked_at.insert((i, state)) && self.is_forbidden(at.state, action) {
+                hits.told.insert(i);
+                found.push(action.call.clone());
             }
         }
-        Ok(found)
+        found
+    }
+
+    fn find_never_tried(&self) -> Vec<NeverTried> {
+        let actions = &self.model.actions;
+        let internal: Vec<bool> = actions.iter().map(|a| self.is_internal(a)).collect();
+        let relevance = self.relevance.get_or_init(|| Relevance::of(self.model));
+        let never = |(name, mapped): (&String, &MappedAction)| {
+            let reason = why_not_tried(mapped)?;
+            let asked = (0..actions.len()).filter(|i| actions[*i].part_name() == name);
+            let none = vec![false; self.model.vars.len()];
+            Some(NeverTried {
+                call: SkippedCall {
+                    action: name.clone(),
+                    reason,
+                },
+                labels: asked.clone().map(|i| call_label(&actions[i])).collect(),
+                relevant: relevance.to(asked, none, &internal),
+            })
+        };
+        self.map.actions.iter().filter_map(never).collect()
+    }
+
+    /// Whether a call of `action` is enabled neither at `state` nor after what the service does by
+    /// itself. False also when that cannot be told.
+    fn is_forbidden(&self, state: &StateRef, action: &NeverTried) -> bool {
+        let mut left = action.labels.clone();
+        let complete = self.reach(state, &action.relevant, MAX_INTERNAL_STATES, |reached| {
+            for (_, i) in &reached.successors {
+                left.remove(&call_label(&self.model.actions[*i]));
+            }
+            left.is_empty()
+        });
+        complete.is_ok_and(|complete| complete && !left.is_empty())
     }
 
     fn skipped(&self, act_idx: usize, reason: &'static str) -> SkippedCall {
@@ -608,6 +639,15 @@ impl<'a> ForbiddenCalls<'a> {
         anyhow!("{}", self.ck.describe_err(&e, true))
     }
 
+    /// The hash of the variables of `state` that `vars` marks.
+    fn hash_of(&self, state: &StateRef, vars: &[bool]) -> Result<u64> {
+        let mut hasher = Hasher::new();
+        for (i, _) in vars.iter().enumerate().filter(|(_, marked)| **marked) {
+            hasher.value(&state.get(i)).map_err(|e| self.fail(e))?;
+        }
+        Ok(hasher.finish())
+    }
+
     /// Hands `stop` each state from `state` on through the actions of `relevant`, one for each value
     /// of its variables, until it says so. False when there were more than `most`.
     fn reach(
@@ -618,13 +658,7 @@ impl<'a> ForbiddenCalls<'a> {
         mut stop: impl FnMut(&Reached) -> bool,
     ) -> Result<bool> {
         let fail = |e: Box<Fail>| self.fail(e);
-        let hash = |state: &StateRef| {
-            let mut hasher = Hasher::new();
-            for (i, _) in relevant.vars.iter().enumerate().filter(|(_, r)| **r) {
-                hasher.value(&state.get(i)).map_err(fail)?;
-            }
-            anyhow::Ok(hasher.finish())
-        };
+        let hash = |state: &StateRef| self.hash_of(state, &relevant.vars);
         let mut seen = HashSet::from([hash(state)?]);
         let mut queue = VecDeque::from([state.clone()]);
         let mut looked_at = 0;
