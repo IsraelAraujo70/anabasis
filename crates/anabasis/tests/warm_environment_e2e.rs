@@ -10,6 +10,8 @@
 mod live_env;
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "support/redis_server.rs"]
+mod redis_server;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -837,7 +839,7 @@ fn an_environment_that_cannot_be_emptied_is_replaced() {
 struct LiveEnv {
     pg_admin_url: String,
     pg_port: u16,
-    redis_port: u16,
+    redis: redis_server::LiveRedis,
 }
 
 fn load_live_env(context: &str) -> Option<LiveEnv> {
@@ -849,33 +851,28 @@ fn load_live_env(context: &str) -> Option<LiveEnv> {
         url.split_whitespace()
             .find_map(|t| t.strip_prefix("port=")?.parse().ok())
     });
-    let redis_port = std::env::var("ANABASIS_TEST_REDIS_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse().ok());
 
-    match (pg_admin_url, pg_port, redis_port) {
-        (Some(pg_admin_url), Some(pg_port), Some(redis_port)) => Some(LiveEnv {
-            pg_admin_url,
-            pg_port,
-            redis_port,
-        }),
-        (pg_url, pg_port, redis) => {
-            let mut missing = Vec::new();
-            if pg_url.is_none() || pg_port.is_none() {
-                missing.push("postgres");
-            }
-            if redis.is_none() {
-                missing.push("redis");
-            }
-            let hint = if pg_url.is_some() && pg_port.is_none() {
-                "ANABASIS_TEST_PG_ADMIN_URL must include port=N, and set ANABASIS_TEST_REDIS_PORT"
-            } else {
-                "set ANABASIS_TEST_PG_ADMIN_URL (with port=N) and ANABASIS_TEST_REDIS_PORT"
-            };
-            live_env::skip_or_fail(&missing, &format!("{context}: {hint}"));
-            None
-        }
-    }
+    let Some((pg_admin_url, pg_port)) = pg_admin_url.as_ref().zip(pg_port) else {
+        let hint = if pg_admin_url.is_some() {
+            "ANABASIS_TEST_PG_ADMIN_URL must include port=N"
+        } else {
+            "set ANABASIS_TEST_PG_ADMIN_URL (with port=N)"
+        };
+        live_env::skip_or_fail(&["postgres"], &format!("{context}: {hint}"));
+        return None;
+    };
+    let Some(redis) = redis_server::start_or_env(ports::free_port, None) else {
+        live_env::skip_or_fail(
+            &["redis"],
+            &format!("{context}: install redis-server or set ANABASIS_TEST_REDIS_PORT"),
+        );
+        return None;
+    };
+    Some(LiveEnv {
+        pg_admin_url: pg_admin_url.clone(),
+        pg_port,
+        redis,
+    })
 }
 
 struct DropDb {
@@ -950,7 +947,7 @@ fn live_fixture(env: &LiveEnv) -> (Fixture, DropDb) {
     }
 
     let admin_url = env.pg_admin_url.replace('"', "\\\"");
-    let (pg_port, redis_port) = (env.pg_port, env.redis_port);
+    let (pg_port, redis_port) = (env.pg_port, env.redis.port);
     let fx = Fixture::new(
         move |y| {
             format!(
