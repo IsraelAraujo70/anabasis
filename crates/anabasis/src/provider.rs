@@ -506,37 +506,29 @@ pub(crate) fn look_at_providers(
         if pid_alive(rec.pid) == Some(false) {
             bail!("fake provider '{name}' (pid {}) has ended", rec.pid);
         }
-        let addrs = match listening(rec.pid, Some(rec.port)) {
-            Some((addrs, _)) if addrs.is_empty() => {
-                bail!(
-                    "fake provider '{name}' (pid {}) is no longer listening",
-                    rec.pid
-                );
-            }
-            Some((addrs, whole)) => {
-                ensure_loopback_addrs(name, &addrs)?;
-                if !whole {
-                    unseen.push(format!(
-                        "the port of provider '{name}' is only on loopback, but the system hides \
-                         whether its process listens anywhere else"
-                    ));
-                }
-                addrs.iter().map(SocketAddr::to_string).collect()
-            }
-            None if !port_answers(rec.port) => {
-                bail!(
-                    "fake provider '{name}' is no longer accepting connections on 127.0.0.1:{}",
-                    rec.port
-                );
-            }
-            None => {
-                unseen.push(format!(
-                    "nobody looked at whether provider '{name}' listens only on loopback: this \
-                     system does not say where a process listens"
-                ));
-                Vec::new()
-            }
-        };
+        let seen = listening(rec.pid, Some(rec.port));
+        ensure_loopback_addrs(name, &seen.addrs)?;
+        if seen.is_said && seen.addrs.is_empty() {
+            bail!(
+                "fake provider '{name}' (pid {}) is no longer listening",
+                rec.pid
+            );
+        }
+        if !seen.is_said && !port_answers(rec.port) {
+            bail!(
+                "fake provider '{name}' is no longer accepting connections on 127.0.0.1:{}",
+                rec.port
+            );
+        }
+        if !seen.is_said {
+            unseen.push(format!(
+                "nobody looked at whether provider '{name}' listens only on loopback: this system \
+                 does not say where a process listens"
+            ));
+        } else if let Some(why) = seen.unseen {
+            unseen.push(format!("provider '{name}' listens on loopback, but {why}"));
+        }
+        let addrs = seen.addrs.iter().map(SocketAddr::to_string).collect();
         out.insert(name.clone(), addrs);
     }
     Ok((out, unseen))
@@ -556,13 +548,11 @@ fn wait_for_ready(child: &mut Child, pid: u32, port: u16, out_path: &Path) -> Re
             );
         }
 
-        match listening(pid, Some(port)) {
-            Some((addrs, _)) if addrs.iter().any(|a| a.port() == port) => {
-                ensure_loopback_addrs("provider", &addrs)?;
-                return Ok(addrs.iter().map(SocketAddr::to_string).collect());
-            }
-            None if port_answers(port) => return Ok(Vec::new()),
-            _ => {}
+        let seen = listening(pid, Some(port));
+        let is_up = seen.addrs.iter().any(|a| a.port() == port);
+        if is_up || (!seen.is_said && port_answers(port)) {
+            ensure_loopback_addrs("provider", &seen.addrs)?;
+            return Ok(seen.addrs.iter().map(SocketAddr::to_string).collect());
         }
 
         if start.elapsed() > STARTUP_TIMEOUT {
@@ -589,58 +579,84 @@ fn ensure_loopback_addrs(label: &str, addrs: &[SocketAddr]) -> Result<()> {
 /// The TCP and UDP addresses where `pid` listens. `None` when the system does not say them: only
 /// Linux does, and not for a process that it hides.
 pub fn listen_addrs_for_pid(pid: u32) -> Option<Vec<String>> {
-    let (addrs, whole) = listening(pid, None)?;
-    whole.then(|| addrs.iter().map(SocketAddr::to_string).collect())
+    let seen = listening(pid, None);
+    (seen.is_said && seen.unseen.is_none())
+        .then(|| seen.addrs.iter().map(SocketAddr::to_string).collect())
 }
 
-/// Where `pid` listens. When it does not listen on the TCP `port`, also who does: it may be a process
-/// that `pid` started. With it, whether the sockets of `pid` were all seen, or only that one. `None`
-/// when the system says nothing.
+/// What the system says of where a provider listens.
+struct Listening {
+    /// Every one that was seen, also when others were not.
+    addrs: Vec<SocketAddr>,
+    /// Whether the system says where its processes listen.
+    is_said: bool,
+    /// What was not seen of this process, when the system says the rest.
+    unseen: Option<&'static str>,
+}
+
+/// Where `pid` listens. When it does not listen on the TCP `port`, also who does, which may be a
+/// process that `pid` started.
 #[cfg(target_os = "linux")]
-fn listening(pid: u32, port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
-    use std::io::ErrorKind::NotFound;
+fn listening(pid: u32, port: Option<u16>) -> Listening {
+    let of_port = |socket: &&Socket| socket.is_tcp && Some(socket.addr.port()) == port;
+    let (mut sockets, mut is_said) = Socket::all();
+    // The table first: a server that takes one connection and ends would not be in it after this.
+    if !sockets.iter().any(|s| of_port(&s)) && port.is_some_and(port_answers) {
+        // It may have come up in between. If not, the table is always empty, as in WSL 1.
+        (sockets, is_said) = Socket::all();
+        is_said &= sockets.iter().any(|s| of_port(&s));
+    }
 
-    let answers = port.is_some_and(port_answers);
-    // Before the files of the process: a socket that it opens in between is only not seen yet.
-    let mut sockets = Vec::new();
-    for (table, listens) in [("tcp", "0A"), ("tcp6", "0A"), ("udp", "07"), ("udp6", "07")] {
-        match std::fs::read_to_string(format!("/proc/net/{table}")) {
-            Ok(rows) => sockets.extend(
-                rows.lines()
-                    .filter_map(|row| Socket::of_row(row, listens, table.starts_with("tcp"))),
-            ),
-            // The ones of IPv6 are not there when the system has none.
-            Err(e) if table.ends_with('6') && e.kind() == NotFound => {}
-            Err(_) => return None,
+    let (own, is_whole) = sockets_of(pid);
+    let mut seen: Vec<&Socket> = sockets.iter().filter(|s| own.contains(&s.inode)).collect();
+    let mut unseen = (!is_whole).then_some(HIDDEN);
+    if !seen.iter().any(of_port) {
+        let started: Vec<String> = descendants(pid)
+            .iter()
+            .flat_map(|(pid, _)| sockets_of(*pid).0)
+            .collect();
+        let (of_it, of_others): (Vec<&Socket>, Vec<&Socket>) = sockets
+            .iter()
+            .filter(of_port)
+            .partition(|s| started.contains(&s.inode));
+        if of_it.is_empty() && !of_others.is_empty() {
+            seen.extend(of_others);
+            unseen = unseen.or(Some(OF_ANOTHER));
         }
+        seen.extend(of_it);
     }
-    let of_port = |socket: &Socket| socket.is_tcp && Some(socket.addr.port()) == port;
-    // Something answers there, and the table does not have it: it is one that is always empty, as
-    // in WSL 1. It is asked before, as the provider may have come up in between.
-    if answers && !sockets.iter().any(of_port) {
-        return None;
+    Listening {
+        addrs: seen.iter().map(|s| s.addr).collect(),
+        is_said,
+        unseen,
     }
-    let own = sockets_of(pid);
-    let is_own = |inode: &String| own.as_ref().is_some_and(|own| own.contains(inode));
-    let has_port = sockets.iter().any(|s| of_port(s) && is_own(&s.inode));
-    let addrs = sockets
-        .iter()
-        .filter(|s| is_own(&s.inode) || (!has_port && of_port(s)))
-        .map(|s| s.addr)
-        .collect();
-    Some((addrs, own.is_some()))
 }
+
+#[cfg(target_os = "linux")]
+const HIDDEN: &str = "the system hides whether its process listens anywhere else";
+
+/// Not refused: it may be the one of a container that the provider started.
+#[cfg(target_os = "linux")]
+const OF_ANOTHER: &str =
+    "its port is of a process that it did not start, so it may be another program";
 
 #[cfg(not(target_os = "linux"))]
-fn listening(_pid: u32, _port: Option<u16>) -> Option<(Vec<SocketAddr>, bool)> {
-    None
+fn listening(_pid: u32, _port: Option<u16>) -> Listening {
+    Listening {
+        addrs: Vec::new(),
+        is_said: false,
+        unseen: None,
+    }
 }
 
-/// The inodes of the sockets of `pid`. `None` when the system hides them.
+/// The inodes of the sockets of `pid`, and whether they are all.
 #[cfg(target_os = "linux")]
-fn sockets_of(pid: u32) -> Option<Vec<String>> {
-    let mut inodes = Vec::new();
-    for file in std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten() {
+fn sockets_of(pid: u32) -> (Vec<String>, bool) {
+    let Ok(files) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return (Vec::new(), false);
+    };
+    let (mut inodes, mut is_whole) = (Vec::new(), true);
+    for file in files.flatten() {
         match std::fs::read_link(file.path()) {
             Ok(link) => inodes.extend(link.to_str().and_then(|link| {
                 let inode = link.strip_prefix("socket:[")?.strip_suffix(']')?;
@@ -648,10 +664,10 @@ fn sockets_of(pid: u32) -> Option<Vec<String>> {
             })),
             // It was closed in between.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(_) => is_whole = false,
         }
     }
-    Some(inodes)
+    (inodes, is_whole)
 }
 
 /// A row of `/proc/net/{tcp,udp}{,6}`.
@@ -664,6 +680,24 @@ struct Socket {
 
 #[cfg(target_os = "linux")]
 impl Socket {
+    /// Every one that listens, and whether every table could be read.
+    fn all() -> (Vec<Self>, bool) {
+        let (mut sockets, mut is_said) = (Vec::new(), true);
+        for (table, listens) in [("tcp", "0A"), ("tcp6", "0A"), ("udp", "07"), ("udp6", "07")] {
+            let is_tcp = table.starts_with("tcp");
+            match std::fs::read_to_string(format!("/proc/net/{table}")) {
+                Ok(rows) => {
+                    let rows = rows.lines();
+                    sockets.extend(rows.filter_map(|row| Self::of_row(row, listens, is_tcp)));
+                }
+                // The ones of IPv6 are not there when the system has none.
+                Err(e) if table.ends_with('6') && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => is_said = false,
+            }
+        }
+        (sockets, is_said)
+    }
+
     /// The one of `row`, if its state is `listens`.
     fn of_row(row: &str, listens: &str, is_tcp: bool) -> Option<Self> {
         let columns: Vec<&str> = row.split_whitespace().collect();
@@ -1265,20 +1299,19 @@ srv.listen(Number(e.PORT), '127.0.0.1');
             let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let udp = udp.local_addr().unwrap();
 
-            let (own, whole) = listening(std::process::id(), None).unwrap();
-            assert!(
-                whole && own.contains(&addr) && own.contains(&udp),
-                "{own:?}"
-            );
+            let own = listening(std::process::id(), None);
+            assert!(own.is_said && own.unseen.is_none());
+            assert!(own.addrs.contains(&addr) && own.addrs.contains(&udp));
 
-            // Of a process that does not have it, as the shell that started a server.
+            // Of a process that does not have it, and did not start the one that has.
             let mut other = Command::new("sleep").arg("60").spawn().unwrap();
-            let seen = listening(other.id(), Some(addr.port())).unwrap();
+            let seen = listening(other.id(), Some(addr.port()));
             other.kill().unwrap();
             other.wait().unwrap();
             // Another program may have the same port in another address.
-            let of_port = seen.0.iter().all(|a| a.port() == addr.port());
-            assert!(seen.1 && of_port && seen.0.contains(&addr), "{seen:?}");
+            assert!(seen.addrs.iter().all(|a| a.port() == addr.port()));
+            assert!(seen.is_said && seen.addrs.contains(&addr));
+            assert_eq!(seen.unseen, Some(OF_ANOTHER));
             assert_eq!(ensure_loopback_addrs("it", &[addr]).is_ok(), is_local);
         }
     }
