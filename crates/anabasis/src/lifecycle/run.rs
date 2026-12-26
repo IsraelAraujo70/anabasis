@@ -22,7 +22,6 @@ use crate::spec::{ReproductionSpec, Step};
 use super::context::SlotContext;
 use super::process::{
     Level2ServicesGuard, SlotManagedChild, read_pid_file, run_command_with_timeout,
-    wait_for_port_open,
 };
 use super::retry::{self, DEFAULT_TRANSIENT_RETRY, retry_default};
 use super::state::SlotReservation;
@@ -139,6 +138,17 @@ impl Workbench {
             secrets,
             None,
         )
+    }
+
+    /// [`Self::run_hook`] with nothing besides the slot.
+    pub(crate) fn run_plain_hook(
+        &self,
+        hook_name: &str,
+        hook: &HookSpec,
+        ctx: &SlotContext,
+    ) -> Result<String> {
+        let none = BTreeMap::new();
+        self.run_hook(hook_name, hook, ctx, &none, &none, &none, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -291,7 +301,7 @@ impl Workbench {
                 runner::wait_for_healthcheck(&base_url, hc, None)
                     .with_context(|| format!("service '{svc_name}' healthcheck"))?;
             } else if let Some(&port) = ctx.service_ports.get(svc_name) {
-                wait_for_port_open(port, DEFAULT_PORT_WAIT_TIMEOUT)
+                provider::wait_port_open("service", port, DEFAULT_PORT_WAIT_TIMEOUT, None)
                     .with_context(|| format!("service '{svc_name}' port readiness"))?;
             }
 
@@ -658,15 +668,7 @@ impl Workbench {
         // environment keeps its services; their logs are truncated further down.
         if !reused {
             if let Some(down_hook) = self.config.lifecycle.as_ref().and_then(|l| l.down.as_ref())
-                && let Err(e) = self.run_hook(
-                    "down",
-                    down_hook,
-                    ctx,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &[],
-                )
+                && let Err(e) = self.run_plain_hook("down", down_hook, ctx)
             {
                 clock.lap(Phase::Teardown);
                 return fail_early(format!("pre-run down: {e:#}"), clock.phases, &warnings);
@@ -771,15 +773,7 @@ impl Workbench {
         if let Some(reset_hook) = lifecycle
             .filter(|l| !reused || l.reset_reused.is_none())
             .and_then(|l| l.reset.as_ref())
-            && let Err(e) = self.run_hook(
-                "reset",
-                reset_hook,
-                ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )
+            && let Err(e) = self.run_plain_hook("reset", reset_hook, ctx)
         {
             clock.lap(Phase::Startup);
             return fail_early(format!("reset: {e:#}"), clock.phases, &warnings);
@@ -983,15 +977,7 @@ impl Workbench {
                 || {
                     // Stop whatever the failed attempt left running before trying again.
                     if let Some(down) = down_hook {
-                        let _ = self.run_hook(
-                            "down",
-                            down,
-                            ctx,
-                            &BTreeMap::new(),
-                            &BTreeMap::new(),
-                            &BTreeMap::new(),
-                            &[],
-                        );
+                        let _ = self.run_plain_hook("down", down, ctx);
                     }
                 },
             );
@@ -1188,8 +1174,7 @@ impl Workbench {
             return Ok(());
         };
         self.drop_cloned_database(ctx)?;
-        let none = BTreeMap::new();
-        self.run_hook("reset_reused", hook, ctx, &none, &none, &none, &[])?;
+        self.run_plain_hook("reset_reused", hook, ctx)?;
         Ok(())
     }
 

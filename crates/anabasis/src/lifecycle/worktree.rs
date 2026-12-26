@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -101,15 +100,7 @@ impl Workbench {
                 .as_ref()
                 .and_then(|l| l.prepare.as_ref())
             {
-                self.run_hook(
-                    "prepare",
-                    hook,
-                    ctx,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &[],
-                )?;
+                self.run_plain_hook("prepare", hook, ctx)?;
             }
             if let Some(parent) = stamp.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -120,19 +111,19 @@ impl Workbench {
     }
 
     pub(super) fn prepare_stamp_path(&self, worktree: &Path) -> PathBuf {
-        let name = worktree
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("worktree");
-        self.worktrees_dir().join(format!(".prepared-{name}"))
+        self.stamp_path("prepared", worktree)
     }
 
     pub(super) fn build_stamp_path(&self, worktree: &Path) -> PathBuf {
+        self.stamp_path("built", worktree)
+    }
+
+    fn stamp_path(&self, what: &str, worktree: &Path) -> PathBuf {
         let name = worktree
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("worktree");
-        self.worktrees_dir().join(format!(".built-{name}"))
+        self.worktrees_dir().join(format!(".{what}-{name}"))
     }
 
     // -------------------------------------------------------------------------
@@ -273,15 +264,7 @@ impl Workbench {
                 self.workdir.clone(),
                 record.worktree.clone(),
             )?;
-            self.run_hook(
-                "down",
-                down_hook,
-                &ctx,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-            )?;
+            self.run_plain_hook("down", down_hook, &ctx)?;
         }
 
         match std::fs::remove_file(marker_path) {

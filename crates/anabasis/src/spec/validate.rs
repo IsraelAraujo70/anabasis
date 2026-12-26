@@ -11,9 +11,9 @@ use crate::json_match;
 
 use super::sql::{SqlPlace, validate_single_sql_statement};
 use super::{
-    FormalMode, FormalProbe, FormalSpec, HttpRequest, MAX_EXEC_PROBE_TIMEOUT_S, MAX_FORMAL_HIDDEN,
-    MAX_FORMAL_LIMIT, MAX_REGEX_LEN, ORIGIN_IP_HEADERS, ObserveDefaults, ObserveSpec,
-    PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role, SaveSpec, Step, VAR_NAME,
+    BasicAuth, FormalMode, FormalProbe, FormalSpec, HttpRequest, MAX_EXEC_PROBE_TIMEOUT_S,
+    MAX_FORMAL_HIDDEN, MAX_FORMAL_LIMIT, MAX_REGEX_LEN, ORIGIN_IP_HEADERS, ObserveDefaults,
+    ObserveSpec, PROVIDER_NAME, QUEUE_NAME, ReproductionSpec, Role, SaveSpec, Step, VAR_NAME,
     is_projection_descriptor, is_valid_tag,
 };
 
@@ -741,6 +741,27 @@ fn collect_step_services(step: &Step, out: &mut Vec<String>) {
     }
 }
 
+fn check_basic(step: &str, basic: Option<&BasicAuth>, config: &ProjectConfig) -> Result<()> {
+    if let Some(basic) = basic
+        && (!env_guard::is_synthetic_or_var(&basic.username, &config.env_guard)
+            || !env_guard::is_synthetic_or_var(&basic.password, &config.env_guard))
+    {
+        bail!(
+            "step '{step}': basic username and password must use a synthetic prefix or single {{{{var}}}}"
+        );
+    }
+    Ok(())
+}
+
+/// A credential that `env_guard` takes, for a value that is not known before the run.
+fn placeholder_credential(config: &ProjectConfig) -> String {
+    let prefixes = &config.env_guard.synthetic_prefixes;
+    format!(
+        "{}placeholder",
+        prefixes.first().map_or("test-", String::as_str)
+    )
+}
+
 fn validate_step_against_config(
     step: &Step,
     spec: &ReproductionSpec,
@@ -787,15 +808,7 @@ fn validate_step_against_config(
                     .with_context(|| format!("step '{name}'"))?;
             }
         }
-        if let Some(basic) = &r.basic
-            && (!env_guard::is_synthetic_or_var(&basic.username, &config.env_guard)
-                || !env_guard::is_synthetic_or_var(&basic.password, &config.env_guard))
-        {
-            bail!(
-                "step '{name}': basic username and password must use a synthetic prefix or single {{{{var}}}}"
-            );
-        }
-        Ok(())
+        check_basic(name, r.basic.as_ref(), config)
     };
 
     match step {
@@ -825,16 +838,7 @@ fn validate_step_against_config(
                     c.name
                 );
             }
-            if let Some(basic) = &c.basic
-                && (!env_guard::is_synthetic_or_var(&basic.username, &config.env_guard)
-                    || !env_guard::is_synthetic_or_var(&basic.password, &config.env_guard))
-            {
-                bail!(
-                    "step '{}': basic username and password must use a synthetic prefix or single {{{{var}}}}",
-                    c.name
-                );
-            }
-            Ok(())
+            check_basic(&c.name, c.basic.as_ref(), config)
         }
         Step::Log(l) => {
             let Some(svc) = config.services.get(&l.service) else {
@@ -868,13 +872,7 @@ fn validate_step_against_config(
                     if env_guard::is_address_env(k) {
                         "http://127.0.0.1:1".to_string()
                     } else if env_guard::is_credential_env(k) {
-                        let prefix = config
-                            .env_guard
-                            .synthetic_prefixes
-                            .first()
-                            .map(String::as_str)
-                            .unwrap_or("test-");
-                        format!("{prefix}placeholder")
+                        placeholder_credential(config)
                     } else {
                         "placeholder".to_string()
                     }
@@ -935,13 +933,7 @@ fn validate_step_against_config(
                     // headers; validate via env_guard with a safe placeholder probe when templated.
                     let probe = if hv.contains("{{") && !env_guard::is_single_var(hv) {
                         if env_guard::is_secret_header(hk) {
-                            let prefix = config
-                                .env_guard
-                                .synthetic_prefixes
-                                .first()
-                                .map(String::as_str)
-                                .unwrap_or("test-");
-                            format!("{prefix}placeholder")
+                            placeholder_credential(config)
                         } else {
                             "placeholder".to_string()
                         }

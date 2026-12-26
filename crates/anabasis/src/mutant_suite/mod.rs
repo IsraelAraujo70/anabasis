@@ -21,19 +21,15 @@ mod score;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
 use crate::formal::FormalStatus;
-use crate::lifecycle::{
-    SlotContext, Workbench, create_unique_dir, utc_timestamp, verify_clean_worktree,
-};
+use crate::lifecycle::{Workbench, create_unique_dir, utc_timestamp, verify_clean_worktree};
 use crate::mutant::{self, ValidatedPatch};
 use crate::pair::{self, RUNS_PER_SIDE, RunSide, short_sha_display};
-use crate::provider;
 use crate::runner::Outcome;
 use crate::suite::LoadedSpec;
 
@@ -275,13 +271,7 @@ fn run_clean_baseline(
         spec_statuses.push(classify_clean_outcomes(&outcomes));
     }
 
-    let clean_after_err = if verify_clean {
-        verify_clean_worktree(&clean_res.instance.worktree)
-            .err()
-            .map(|e| format!("{e:#}"))
-    } else {
-        None
-    };
+    let clean_after_err = mutant::dirty_reason(verify_clean, clean_res);
 
     drop(reservations);
 
@@ -329,42 +319,7 @@ fn evaluate_single_mutant(
     let reservations = workbench.reserve_slots(&[sha])?;
     let clean_res = reservations[0].as_ref();
 
-    let prepared_mutant = workbench
-        .prepare_mutant_worktree(sha, &patch.hash, &patch.bytes, &patch.files)
-        .and_then(|mutant_wt| {
-            mutant::copy_from_clean_worktree(
-                &clean_res.instance.worktree,
-                &mutant_wt,
-                &workbench.config.mutant.copy_from_clean,
-                &patch.files,
-            )?;
-            let pids_dir = workbench.provider_pids_dir(clean_res.instance.slot, &mutant_wt)?;
-            provider::cleanup_leftovers(&pids_dir)?;
-            if let Some(down_hook) = workbench
-                .config
-                .lifecycle
-                .as_ref()
-                .and_then(|l| l.down.as_ref())
-            {
-                let mutant_ctx = SlotContext::new(
-                    &workbench.config,
-                    clean_res.instance.slot,
-                    sha,
-                    workbench.workdir.clone(),
-                    mutant_wt.clone(),
-                )?;
-                workbench.run_hook(
-                    "down",
-                    down_hook,
-                    &mutant_ctx,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &[],
-                )?;
-            }
-            Ok(mutant_wt)
-        });
+    let prepared_mutant = mutant::prepare_mutant(workbench, clean_res, sha, &patch);
 
     let mut run_summaries = Vec::with_capacity(specs.len() * RUNS_PER_SIDE);
     let mut per_spec_classifications = Vec::with_capacity(specs.len());
@@ -377,13 +332,7 @@ fn evaluate_single_mutant(
     let infra_reason = match prepared_mutant {
         Err(err) => Some(format!("mutant not prepared: {err:#}")),
         Ok(mutant_wt) => {
-            let dirty_before = if verify_clean {
-                verify_clean_worktree(&clean_res.instance.worktree)
-                    .err()
-                    .map(|e| format!("{e:#}"))
-            } else {
-                None
-            };
+            let dirty_before = mutant::dirty_reason(verify_clean, clean_res);
             match dirty_before {
                 Some(dirty_msg) => Some(dirty_msg),
                 None => {
@@ -457,13 +406,7 @@ fn evaluate_single_mutant(
                         .finish()
                         .err()
                         .map(|err| format!("mutant teardown failed: {err:#}"));
-                    let dirty_after = if verify_clean {
-                        verify_clean_worktree(&clean_res.instance.worktree)
-                            .err()
-                            .map(|e| format!("{e:#}"))
-                    } else {
-                        None
-                    };
+                    let dirty_after = mutant::dirty_reason(verify_clean, clean_res);
                     teardown_err.or(dirty_after)
                 }
             }

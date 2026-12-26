@@ -240,7 +240,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn resolve_under(base: &Path, raw: &str) -> PathBuf {
+pub(crate) fn resolve_under(base: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
         p.to_path_buf()

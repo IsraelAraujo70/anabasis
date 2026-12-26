@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 
 use crate::env_guard::{self, EnvOrigin};
 use crate::json_match::{check_with, extract_saves};
-use crate::lifecycle::run_command_with_timeout;
+use crate::lifecycle::{resolve_under, run_command_with_timeout};
 use crate::redact::{MAX_SHOWN, marked};
 use crate::spec::{ExecJsonSource, ExecStep};
 
-use super::level1::{build_shell_command, resolve_under};
+use super::level1::build_shell_command;
 use super::template::{interpolate_conditions_runtime, interpolate_runtime};
 use super::{ExecCtx, MAX_RESPONSE_BYTES, StepOutcome, describe_ok};
 
