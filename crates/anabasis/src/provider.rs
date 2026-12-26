@@ -495,6 +495,10 @@ pub(crate) fn look_at_providers(
     let (mut out, mut unseen) = (BTreeMap::new(), Vec::new());
     for rec in records {
         let name = &rec.name;
+        // Whoever has its port now is another program.
+        if pid_alive(rec.pid) == Some(false) {
+            bail!("fake provider '{name}' (pid {}) has ended", rec.pid);
+        }
         let addrs = match listening(rec.pid, Some(rec.port)) {
             Some((addrs, _)) if addrs.is_empty() => {
                 bail!(
@@ -1150,6 +1154,31 @@ srv.listen(Number(e.PORT), '127.0.0.1');
             assert_eq!(seen, (vec![addr], true));
             assert_eq!(ensure_loopback_addrs("it", &seen.0).is_ok(), is_local);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_that_ended_is_not_whoever_has_its_port() {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut provider = Command::new("sleep").arg("60").spawn().unwrap();
+        let port = server.local_addr().unwrap().port();
+        let record = ProviderRecord {
+            name: "bank".into(),
+            script: "bank.mjs".into(),
+            port,
+            pid: provider.id(),
+            env_var: None,
+            url: format!("http://127.0.0.1:{port}"),
+            listen_addrs: Vec::new(),
+            log: PathBuf::new(),
+        };
+        let record = std::slice::from_ref(&record);
+        let alive = verify_providers_alive(record);
+        provider.kill().unwrap();
+        provider.wait().unwrap();
+        alive.unwrap();
+        let why = verify_providers_alive(record).unwrap_err().to_string();
+        assert!(why.contains("has ended"), "{why}");
     }
 
     #[cfg(target_os = "linux")]
