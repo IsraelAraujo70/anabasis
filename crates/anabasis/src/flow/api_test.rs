@@ -356,6 +356,7 @@ struct Test<'b, 'a> {
     name: String,
     tags: Vec<String>,
     fresh: bool,
+    keep_rate_limit: bool,
     body: Rc<Closure<'b, 'a>>,
 }
 
@@ -600,6 +601,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
         }
         let mut requires = self.requires.clone();
         requires.fresh_environment |= t.fresh;
+        requires.keep_rate_limit |= t.keep_rate_limit;
         requires.forge_origin_ip = steps.iter().any(crate::spec::step_forges_origin_ip);
         Ok(ReproductionSpec {
             id,
@@ -1508,7 +1510,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                     Value::Function(body),
                 ],
             ) if one_object(more) => {
-                let (mut tags, mut fresh) = (Vec::new(), false);
+                let (mut tags, mut fresh, mut keep_rate_limit) = (Vec::new(), false, false);
                 if let [Value::Data(Json::Object(o))] = more {
                     for (field, v) in o.iter() {
                         match (field.as_str(), v) {
@@ -1520,7 +1522,11 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                                 tags = texts;
                             }
                             ("fresh", Json::Bool(b)) => fresh = *b,
-                            _ => return refuse(here, "a test takes `tags` and `fresh`"),
+                            ("keepRateLimit", Json::Bool(b)) => keep_rate_limit = *b,
+                            _ => {
+                                let why = "a test takes `tags`, `fresh` and `keepRateLimit`";
+                                return refuse(here, why);
+                            }
                         }
                     }
                 }
@@ -1529,6 +1535,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                     name: name.clone(),
                     tags,
                     fresh,
+                    keep_rate_limit,
                     body: body.clone(),
                 });
                 Ok(Value::Nothing)

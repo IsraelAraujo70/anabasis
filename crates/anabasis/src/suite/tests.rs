@@ -610,6 +610,36 @@ fn validates_parallel_against_level1_and_slots() {
 }
 
 #[test]
+fn slots_that_share_a_redis_do_not_clear_the_limit_of_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let validate = |redis: &str, clear: &str, parallel| {
+        let mut config = level2_config(2, 4);
+        let more = format!(
+            "version: 2\nservices: {{ api: {{ url: 'http://127.0.0.1:1' }} }}\nredis: {redis}\nhttp_rate_limit: {{ max: 3, per_ms: 1000{clear} }}\n"
+        );
+        let more = ProjectConfig::parse_str(&more).unwrap();
+        (config.redis, config.http_rate_limit) = (more.redis, more.http_rate_limit);
+        let dir = dir.path().to_path_buf();
+        let workbench = Workbench::from_config(config, dir, None, None, None).unwrap();
+        let options = SuiteOptions {
+            parallel,
+            ..Default::default()
+        };
+        validate_suite_params(&workbench, &options)
+    };
+    let (own, shared) = ("{ port: 6379 }", "{ url: 'redis://127.0.0.1:6379' }");
+    let clear = ", clear: { redis: 'throttle:*' }";
+    let refused = validate(shared, clear, 2).unwrap_err().to_string();
+    assert!(
+        refused.contains("slots 0 and 1 share 127.0.0.1:6379"),
+        "{refused}"
+    );
+    for (redis, clear, parallel) in [(shared, clear, 1), (shared, "", 2), (own, clear, 2)] {
+        validate(redis, clear, parallel).unwrap();
+    }
+}
+
+#[test]
 fn collect_failed_replays_copies_non_passing_and_skips_pass_and_partial() {
     let work = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();

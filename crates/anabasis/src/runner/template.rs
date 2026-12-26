@@ -15,7 +15,6 @@ use crate::spec::Condition;
 
 use super::encoding::base64_encode;
 use super::level1::run_shell_command;
-use super::pace::paced;
 use super::{ExecCtx, RunTarget, method_name};
 
 /// How a persona `http_login` failed when it reached the service at all.
@@ -238,7 +237,7 @@ pub(super) fn resolve_persona_headers(
                 req = req.set(hk, hv);
             }
             let target = [(method_name(*method), url.as_str())];
-            let response = paced(ctx.config.http_rate_limit.as_ref(), &target, || {
+            let response = ctx.pacing.paced(&target, || {
                 let sent = match &resolved_body {
                     Some(val) => req.send_json(val),
                     None => req.call(),

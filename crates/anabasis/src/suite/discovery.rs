@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProjectConfig;
-use crate::lifecycle::Workbench;
+use crate::lifecycle::{SlotContext, Workbench};
 use crate::markdown::md_prose;
 use crate::redact;
 use crate::spec::ReproductionSpec;
@@ -328,6 +328,30 @@ pub fn validate_suite_params(workbench: &Workbench, opts: &SuiteOptions<'_>) -> 
             opts.parallel,
             workbench.slots
         );
+    }
+    let limit = workbench.config.http_rate_limit.as_ref();
+    if opts.parallel > 1 && limit.is_some_and(|limit| limit.clear.is_some()) {
+        refuse_a_limiter_of_two_slots(workbench)?;
+    }
+    Ok(())
+}
+
+/// What one slot deletes with `http_rate_limit.clear` is gone for all that count in the same Redis,
+/// so a refusal that a spec of another slot has to see would not come.
+fn refuse_a_limiter_of_two_slots(workbench: &Workbench) -> Result<()> {
+    let mut taken = BTreeMap::new();
+    for slot in 0..workbench.slots {
+        let (workdir, worktree) = (workbench.workdir.clone(), workbench.config_dir.clone());
+        let context = SlotContext::new(&workbench.config, slot, "", workdir, worktree)?;
+        let Some(redis) = context.redis_endpoint(&workbench.config)? else {
+            continue;
+        };
+        if let Some(other) = taken.insert(redis.addr(), slot) {
+            bail!(
+                "http_rate_limit.clear needs a Redis for each slot, and slots {other} and {slot} share {}: give `redis` a `port`, which each slot moves, or run with --parallel 1",
+                redis.addr()
+            );
+        }
     }
     Ok(())
 }

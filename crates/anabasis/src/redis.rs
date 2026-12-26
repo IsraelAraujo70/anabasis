@@ -245,6 +245,17 @@ impl RedisClient {
     /// string and reads the full response (capped at [`MAX_RESPONSE_BYTES`]).
     /// Redis `-ERR` replies are returned as `Err`.
     pub fn command(&mut self, args: &[&[u8]]) -> Result<Resp> {
+        match self.ask(args)? {
+            Resp::Error(msg) => bail!(
+                "{} replied {msg}",
+                String::from_utf8_lossy(args.first().copied().unwrap_or_default())
+            ),
+            reply => Ok(reply),
+        }
+    }
+
+    /// Like [`Self::command`], with what Redis refused as an answer: an `Err` is only that none came.
+    pub(crate) fn ask(&mut self, args: &[&[u8]]) -> Result<Resp> {
         if args.is_empty() {
             bail!("cannot send empty Redis command");
         }
@@ -255,13 +266,7 @@ impl RedisClient {
             request.extend_from_slice(b"\r\n");
         }
         self.reader.get_mut().write_all(&request)?;
-        match read_resp(&mut self.reader)? {
-            Resp::Error(msg) => bail!(
-                "{} replied {msg}",
-                String::from_utf8_lossy(args.first().copied().unwrap_or_default())
-            ),
-            reply => Ok(reply),
-        }
+        read_resp(&mut self.reader)
     }
 
     /// Reads one key into `{ exists, kind, ttl_ms, value, length }`.
@@ -442,6 +447,30 @@ impl RedisClient {
         let deleted = u64::try_from(deleted)
             .with_context(|| format!("DEL returned negative count {deleted}"))?;
         Ok((matched, deleted))
+    }
+
+    /// The keys matching `pattern`, a page at a time: `KEYS` holds everybody until it is done. The
+    /// pattern is one the config checked, with letters a key of a spec may not have.
+    pub(crate) fn scan(&mut self, pattern: &str) -> Result<Vec<String>> {
+        let (mut cursor, mut found) = ("0".to_string(), Vec::new());
+        loop {
+            let args: [&[u8]; 6] = [
+                b"SCAN",
+                cursor.as_bytes(),
+                b"MATCH",
+                pattern.as_bytes(),
+                b"COUNT",
+                b"1000",
+            ];
+            let page = <[Resp; 2]>::try_from(self.command(&args)?.into_array()?)
+                .map_err(|other| anyhow::anyhow!("SCAN replied {other:?}"))?;
+            let [next, keys] = page;
+            found.extend(keys.into_texts()?.into_iter().flatten());
+            cursor = next.as_text()?.unwrap_or_default();
+            if cursor == "0" || cursor.is_empty() {
+                return Ok(found);
+            }
+        }
     }
 
     /// Executes `FLUSHALL`.
