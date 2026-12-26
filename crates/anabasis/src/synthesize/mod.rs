@@ -17,6 +17,7 @@
 
 mod action_map;
 mod emit;
+mod names;
 mod observe;
 mod placeholders;
 mod short_form;

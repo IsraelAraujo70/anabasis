@@ -49,6 +49,31 @@ pub struct SlotContext {
     pub aux_ports: BTreeMap<String, u16>,
 }
 
+/// What a step or a probe that takes the names of the run may name, besides those with a `.`, which
+/// come from `anabasis.yaml`. [`SlotContext::runtime_templates`] gives their values.
+const RUN_NAMES: &[&str] = &[
+    "slot",
+    "run_id",
+    "random_uuid",
+    "workdir",
+    "worktree",
+    "sha",
+    "sha7",
+];
+
+/// Those with a `.`, as [`SlotContext::runtime_templates`] writes them.
+static RUN_NAME_OF_CONFIG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:database\.port|redis\.port|aws\.(?:endpoint|region|table_prefix)|ports\.[^.]+|services\.[^.]+\.(?:port|url)|containers\.[^.]+\.(?:port|url|ports\.[^.]+))$",
+    )
+    .unwrap()
+});
+
+/// Whether `{{name}}` is one that anabasis itself knows, and no step has to save.
+pub(crate) fn is_run_name(name: &str) -> bool {
+    RUN_NAMES.contains(&name) || RUN_NAME_OF_CONFIG.is_match(name)
+}
+
 impl SlotContext {
     /// Builds a [`SlotContext`] for `slot` by applying `PortOffset` to all declared
     /// service, container, database, Redis, provider, and `slots.ports` base ports.
@@ -347,15 +372,10 @@ impl SlotContext {
     /// `{{containers.<name>.port}}`, `{{containers.<name>.url}}`, etc.).
     pub fn runtime_templates(&self, aws: Option<&ResolvedAwsConfig>) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
-        map.insert("slot".to_string(), self.slot.to_string());
-        map.insert("run_id".to_string(), self.run_id.clone());
-        map.insert("random_uuid".to_string(), self.random_uuid.clone());
-        map.insert("workdir".to_string(), self.workdir.display().to_string());
-        map.insert("worktree".to_string(), self.worktree.display().to_string());
-        if !self.sha.is_empty() {
-            map.insert("sha".to_string(), self.sha.clone());
-            map.insert("sha7".to_string(), short_sha(&self.sha).to_string());
-        }
+        let names = RUN_NAMES
+            .iter()
+            .filter(|n| !n.starts_with("sha") || !self.sha.is_empty());
+        map.extend(names.filter_map(|n| Some((n.to_string(), self.resolve_token(n, "").ok()?))));
         for (name, port) in &self.service_ports {
             map.insert(format!("services.{name}.port"), port.to_string());
         }
