@@ -748,8 +748,11 @@ fn validate_postgres_hosts(parsed: &postgres::Config) -> Result<()> {
 fn validate_url_with_one_reading(url: &str) -> Result<()> {
     let one_reading = || -> Option<(&str, &str)> {
         let (scheme, rest) = url.split_once("://")?;
-        let scheme = scheme.strip_prefix("jdbc:").unwrap_or(scheme);
-        let of_a_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+        // A `jdbc:` may have more than one name, as `jdbc:otel:postgresql`.
+        let is_jdbc = scheme.starts_with("jdbc:");
+        let of_a_scheme = |c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') || (is_jdbc && c == ':')
+        };
         let never = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '#' | '\\');
         if scheme.is_empty() || !scheme.chars().all(of_a_scheme) || rest.contains(never) {
             return None;
@@ -757,6 +760,8 @@ fn validate_url_with_one_reading(url: &str) -> Result<()> {
         let (address, options) = rest.split_once('?').unwrap_or((rest, ""));
         let (authority, path) = address.split_once('/').unwrap_or((address, ""));
         let hosts = match authority.split_once('@') {
+            // JDBC has no user there, and takes what is before the `@` for a host.
+            Some(_) if is_jdbc => return None,
             Some((_, hosts)) => hosts,
             None => authority,
         };
@@ -766,7 +771,7 @@ fn validate_url_with_one_reading(url: &str) -> Result<()> {
     };
     let Some((hosts, options)) = one_reading() else {
         bail!(
-            "a connection url takes one `@`, before the first `/`, and one `?`, with no space, `#` or `\\`, nor `;` in the options: in a user, a password or an option write `@` as %40, `#` as %23, `/` as %2F, `?` as %3F and `;` as %3B"
+            "a connection url takes one `@`, before the first `/`, and one `?`, with no space, `#` or `\\`, nor `;` in the options (and a `jdbc:` one has its user and password in the options): in a user, a password or an option write `@` as %40, `#` as %23, `/` as %2F, `?` as %3F and `;` as %3B"
         );
     };
     if !hosts.is_empty() && !hosts.split(',').all(is_loopback_authority) {
@@ -790,8 +795,8 @@ fn validate_url_with_one_reading(url: &str) -> Result<()> {
             "hostaddr" => value
                 .split(',')
                 .all(|addr| addr.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())),
-            // The last one is of `pg` in Node, which takes it over the rest.
-            "service" | "servicefile" | "connectionstring" => false,
+            // The last three are a whole address, for `pg` in Node and for `psycopg` 2 and 3.
+            "service" | "servicefile" | "connectionstring" | "dsn" | "conninfo" => false,
             _ => true,
         };
         if !is_local {
@@ -1432,6 +1437,7 @@ mod tests {
             "postgresql+psycopg://u:p@localhost:5432/shop",
             "postgis://u:p@localhost/shop",
             "jdbc:postgresql://localhost:5432/shop?user=u&password=p%40%23",
+            "jdbc:otel:postgresql://localhost/shop",
             "postgres://u:p%40%23%2F%3F@[::1]:5432/shop?host=%2Fvar%2Frun%2Fpostgresql",
         ] {
             validate_postgres_url(local, &cfg).unwrap();
@@ -1460,6 +1466,9 @@ mod tests {
             "host=db.example.com,x://localhost/shop",
             "postgis://localhost/shop?host=localhost;x=secret",
             "postgis://localhost/shop?host=localhost:5432",
+            "jdbc:postgresql://db.example.com:5432,@127.0.0.1:5432/shop?user=u",
+            "postgresql+psycopg2://u:p@localhost/shop?dsn=hostaddr%3D10.0.0.7",
+            "postgresql+psycopg://u:p@localhost/shop?conninfo=hostaddr%3D10.0.0.7",
             "postgres://u:secret@localhost/shop?connectionString=postgres://db.example.com/shop",
         ] {
             let why = validate_postgres_url(remote, &cfg).unwrap_err().to_string();
