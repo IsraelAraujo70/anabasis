@@ -160,7 +160,7 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 | `start` | `Option<String>` | Shell command to start the service (Level 1 managed process). Requires `port` (or `url` with explicit port). |
 | `stop` | `Option<String>` | Optional shell command to stop the service. It runs first, and then what `start` began is killed, with the processes that it started (on Linux, see [3.7](#37-providers-optional)). |
 | `port` | `Option<u16>` | Base loopback TCP port (`1..=65535`). In Level 2, shifted by `slots.port_offset` per slot. |
-| `healthcheck` | `Option<HealthcheckConfig>` | `{ path: String, status?: u16 (default 200), timeout_s?: u64 (default 30), interval_ms?: u64 (default 500) }`. `path` must start with `/`. |
+| `healthcheck` | `Option<HealthcheckConfig>` | `{ path: String, status?: u16 (default 200), timeout_s?: u64 (default 30), interval_ms?: u64 (default 500) }`. `path` must start with `/`. `interval_ms` is between two answers that are not the expected one. While nobody answers, it looks every 50 ms, or every `interval_ms` when that is less. |
 | `cwd` | `Option<String>` | Working directory for `start`/`stop`. |
 | `env` | `BTreeMap<String, String>` | Static or templated env vars passed to `start`. |
 | `log_file` | `Option<String>` | Path template (relative to worktree/cwd) read by `log` steps. |
