@@ -23,13 +23,7 @@ pub(super) enum Liveness {
 
 /// Looks at `service` once: the process first, then its configured healthcheck.
 pub(super) fn probe_service(config: &ProjectConfig, service: &ResolvedService) -> Liveness {
-    let pid = service.pid.or_else(|| {
-        service.pid_file.as_ref().and_then(|p| {
-            std::fs::read_to_string(p)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-        })
-    });
+    let pid = service.known_pid();
     let pid_alive = pid.and_then(provider::pid_alive);
     if pid_alive == Some(false) {
         return Liveness::Down(format!("its process (pid {}) is gone", pid.unwrap_or(0)));

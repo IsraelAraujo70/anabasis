@@ -21,6 +21,7 @@ mod strategy;
 mod tests;
 mod unanswered;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -145,6 +146,9 @@ pub(crate) struct ExploreSession {
     reservation: Option<Arc<SlotReservation>>,
     pub(crate) startup_err: Option<String>,
     interleave: Option<InterleaveSearch>,
+    /// What any of its runs warned of: also of one that was cut, made again or tried to shorten a
+    /// failure.
+    warnings: RefCell<BTreeSet<String>>,
 }
 
 impl ExploreSession {
@@ -229,6 +233,7 @@ impl ExploreSession {
             reservation,
             startup_err,
             interleave,
+            warnings: RefCell::default(),
         }
     }
 }
@@ -247,7 +252,7 @@ pub(super) fn execute_candidate(
         interleave::request_search(&mut spec, search.schedules, search.seed);
         spec
     });
-    workbench.run_once(
+    let result = workbench.run_once(
         searching.as_ref().unwrap_or(spec),
         RunOnceOptions {
             sha: sha_ref,
@@ -257,7 +262,9 @@ pub(super) fn execute_candidate(
             fresh_environment,
             ..session.run_options()
         },
-    )
+    )?;
+    (session.warnings.borrow_mut()).extend(result.warning.clone());
+    Ok(result)
 }
 
 /// Checks the options, loads the map, and compiles the model (an error here is exit `3`).
@@ -726,6 +733,7 @@ pub fn run_explore(workbench: &Workbench, opts: ExploreOptions<'_>) -> Result<Ex
             reason: reason.to_string(),
         })
         .collect();
+    report.warnings = session.warnings.take().into_iter().collect();
     report.repeated_walks = (repeated.walks > 0).then_some(repeated);
     let report = finish(report, stopped_by_budget);
 

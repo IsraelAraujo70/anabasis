@@ -308,7 +308,8 @@ impl Workbench {
 
             let pid = pid_file.as_deref().and_then(read_pid_file);
 
-            if let Some(pid) = pid {
+            // The first step looks at the one that was started here, which got the proxy from us.
+            if let Some(pid) = pid.filter(|_| !self.config.starts(svc_name)) {
                 env_guard::check_process_dead_proxy(pid, &self.config.env_guard).with_context(
                     || format!("service '{svc_name}' (pid {pid}) dead_proxy check"),
                 )?;

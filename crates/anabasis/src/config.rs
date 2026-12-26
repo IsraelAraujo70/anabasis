@@ -807,6 +807,12 @@ impl ProjectConfig {
         self.repo.is_some() || self.slots.is_some() || self.lifecycle.is_some()
     }
 
+    /// Whether anabasis starts the process of `service` itself, and not a hook or somebody else.
+    pub(crate) fn starts(&self, service: &str) -> bool {
+        let by_hook = (self.lifecycle.as_ref()).is_some_and(|hooks| hooks.up.is_some());
+        !by_hook && (self.services.get(service)).is_some_and(|service| service.start.is_some())
+    }
+
     /// Computes the resolved port for `base_port` in `slot`.
     pub fn slot_port(&self, base_port: u16, slot: u8) -> Result<u16> {
         let offset = match &self.slots {

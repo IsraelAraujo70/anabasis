@@ -214,6 +214,20 @@ pub struct ResolvedService {
     pub pid: Option<u32>,
 }
 
+impl ResolvedService {
+    /// Its process: the one started here, or the one in its `pid_file`.
+    pub(super) fn known_pid(&self) -> Option<u32> {
+        let written = || {
+            std::fs::read_to_string(self.pid_file.as_ref()?)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        self.pid.or_else(written)
+    }
+}
+
 /// Resolved runtime environment passed into [`execute`].
 ///
 /// Both Level 1 ([`run_level1`]) and Level 2 (`lifecycle.rs`, Slice 3) build
@@ -265,6 +279,11 @@ impl RunTarget {
             let why = chaos.callback_error()?;
             Some(format!("chaos '{name}' did not send its callback: {why}"))
         })
+    }
+
+    /// What the spec asks of the environment of its services.
+    fn requested_env(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.applied_flags.iter().chain(&self.applied_env)
     }
 
     /// Tells the Postgres proxy, if there is one, that the run starts to use the services.
@@ -409,6 +428,7 @@ pub fn execute(
     let mut secrets = Vec::new();
     let mut probes_ms = 0u64;
     let mut bursts = Vec::new();
+    let mut unverified = None;
 
     let run_res = run_steps(
         spec,
@@ -420,6 +440,7 @@ pub fn execute(
         &mut secrets,
         &mut probes_ms,
         &mut bursts,
+        &mut unverified,
     )
     .and_then(|(mut outcome, mut summary, mut cause)| {
         let mut formal_summary = None;
@@ -515,7 +536,10 @@ pub fn execute(
             .filter(|_| outcome == Outcome::Pass)
             .and_then(|i| i.unfollowed(spec));
         let complaints = target.stand_ins.values().flat_map(|s| s.complaints());
-        let warning = (warning.into_iter().chain(complaints)).reduce(|a, b| format!("{a}; {b}"));
+        let warning = (warning.into_iter())
+            .chain(unverified)
+            .chain(complaints)
+            .reduce(|a, b| format!("{a}; {b}"));
 
         Ok(RunResult {
             spec_id: spec.id.clone(),
@@ -558,12 +582,16 @@ fn run_steps(
     secrets: &mut Vec<String>,
     probes_ms: &mut u64,
     bursts: &mut Vec<StepBurst>,
+    unverified: &mut Option<String>,
 ) -> Result<StepsVerdict> {
     // Step 0a: environment, fake providers, and dead-proxy verification.
     let t = Instant::now();
     let env_check = verify_environment(config, target);
     let (verdict, detail, received) = match env_check {
-        Ok((d, r)) => ("match", d, r),
+        Ok((d, r, warning)) => {
+            *unverified = warning;
+            ("match", d, r)
+        }
         Err(e) => ("error", format!("{e:#}"), Value::Null),
     };
     let mask_env = |m: &BTreeMap<String, String>| -> BTreeMap<String, String> {
@@ -884,34 +912,73 @@ fn formal_inconclusive_cause(status: FormalStatus) -> Cause {
     }
 }
 
-fn verify_environment(config: &ProjectConfig, target: &RunTarget) -> Result<(String, Value)> {
+/// The environment of the process of a service, or why nobody can look at it. An error when what is
+/// there cannot be trusted: the process ended, or it is of somebody else.
+fn environment_of(
+    config: &ProjectConfig,
+    svc: &ResolvedService,
+    pid: Option<u32>,
+) -> Result<std::result::Result<BTreeMap<String, String>, &'static str>> {
+    let Some(pid) = pid else {
+        return Ok(Err("its process is not known: give its `pid_file`"));
+    };
+    // Started here, with the environment that the spec asks for. The system may still hide it: a
+    // program with capabilities, such as a `node` that may take port 80.
+    let started_here = svc.pid.is_some() && config.starts(&svc.name);
+    let denied = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    let why = match env_guard::read_process_env(pid) {
+        Ok(Some(env)) if !env.is_empty() => return Ok(Ok(env)),
+        Ok(None) => return Ok(Err("only Linux shows the environment of a process")),
+        Err(e) if started_here && denied(&e) => {
+            return Ok(Err("started here, and the system hides it from this user"));
+        }
+        Ok(Some(_)) => "it has ended".to_string(),
+        Err(e) => format!("{e:#}"),
+    };
+    bail!(
+        "service '{}': the environment of its process (pid {pid}) cannot be read, so whether it \
+         has what the spec asks for and the dead proxy is not known: {why}",
+        svc.name
+    )
+}
+
+/// What was seen, for the evidence, and the variables of the spec that no service was seen to have,
+/// for the `warning` of the result: a pass may be of a service that runs without them.
+fn verify_environment(
+    config: &ProjectConfig,
+    target: &RunTarget,
+) -> Result<(String, Value, Option<String>)> {
     let mut notes = Vec::new();
+    let mut unseen = Vec::new();
     let mut observed = Map::new();
 
-    let requested_env: Vec<(&String, &String)> = target
-        .applied_flags
-        .iter()
-        .chain(&target.applied_env)
-        .collect();
+    let requested_env: Vec<(&String, &String)> = target.requested_env().collect();
+    let dead_proxy = config.env_guard.dead_proxy.as_deref().unwrap_or_default();
+    let guarded = !requested_env.is_empty() || !dead_proxy.is_empty();
 
     for (name, svc) in &target.services {
         let mut svc_info = Map::new();
         svc_info.insert("url".into(), json!(svc.base_url));
-        let pid = svc.pid.or_else(|| {
-            svc.pid_file.as_ref().and_then(|p| {
-                std::fs::read_to_string(p)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-            })
-        });
+        let pid = svc.known_pid();
         if let Some(pid) = pid {
             svc_info.insert("pid".into(), json!(pid));
-            if let Ok(Some(proc_env)) = env_guard::read_process_env(pid) {
+        }
+        if !guarded {
+            observed.insert(name.clone(), Value::Object(svc_info));
+            continue;
+        }
+        // Read once: the process, and its `pid_file`, may be others a moment later.
+        match environment_of(config, svc, pid)? {
+            Ok(proc_env) => {
                 for (k, expected) in &requested_env {
                     let actual = proc_env.get(*k);
                     if actual != Some(*expected) {
                         bail!(
-                            "service '{name}' (pid {pid}) missing env {k}={} (found {:?})",
+                            "service '{name}' (pid {}) missing env {k}={} (found {:?})",
+                            pid.unwrap_or_default(),
                             env_guard::display_env_value(k, expected),
                             actual.map(|v| env_guard::display_env_value(k, v))
                         );
@@ -921,9 +988,22 @@ fn verify_environment(config: &ProjectConfig, target: &RunTarget) -> Result<(Str
                         json!(env_guard::display_env_value(k, expected)),
                     );
                 }
-                if let Some(msg) = env_guard::check_process_dead_proxy(pid, &config.env_guard)? {
+                if !dead_proxy.is_empty() {
+                    let msg = env_guard::verify_dead_proxy_env(&proc_env, dead_proxy)?;
                     notes.push(format!("{name}: {msg}"));
                 }
+            }
+            Err(why) => {
+                let mut asked: Vec<&str> = requested_env.iter().map(|(k, _)| k.as_str()).collect();
+                if !dead_proxy.is_empty() {
+                    asked.push("the dead proxy");
+                }
+                notes.push(format!(
+                    "{name}: not verified: {} ({})",
+                    asked.join(", "),
+                    why
+                ));
+                unseen.push(format!("'{name}' ({why})"));
             }
         }
         observed.insert(name.clone(), Value::Object(svc_info));
@@ -948,12 +1028,28 @@ fn verify_environment(config: &ProjectConfig, target: &RunTarget) -> Result<(Str
         notes.push(format!("chaos:{name} listening"));
     }
 
+    if target.services.is_empty() {
+        unseen.push("there is no service to give them to".into());
+    }
+    let asked: Vec<&str> = requested_env.iter().map(|(k, _)| k.as_str()).collect();
+    let warning = (!asked.is_empty() && !unseen.is_empty()).then(|| {
+        format!(
+            "nobody looked at whether the service has {}: {}",
+            asked.join(", "),
+            unseen.join(", ")
+        )
+    });
+    if target.services.is_empty()
+        && let Some(warning) = &warning
+    {
+        notes.push(warning.clone());
+    }
     let summary = if notes.is_empty() {
         "environment ready".to_string()
     } else {
         notes.join("; ")
     };
-    Ok((summary, Value::Object(observed)))
+    Ok((summary, Value::Object(observed), warning))
 }
 
 fn run_step(
