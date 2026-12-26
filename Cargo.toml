@@ -30,9 +30,17 @@ sha2 = "0.10"
 tempfile = "3"
 ureq = { version = "2", default-features = false, features = ["json", "gzip"] }
 
+# Smaller debug binaries and faster incremental links; backtraces keep file:line.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 # The model checker runs specs and traces: optimized even in a debug build.
 [profile.dev.package.anabasis-everystate]
 opt-level = 3
+debug = 0
 
 [profile.release]
 opt-level = 3
