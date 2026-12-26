@@ -214,6 +214,20 @@ pub struct ResolvedService {
     pub pid: Option<u32>,
 }
 
+impl ResolvedService {
+    /// Its process: the one started here, or the one in its `pid_file`.
+    pub(super) fn known_pid(&self) -> Option<u32> {
+        let written = || {
+            std::fs::read_to_string(self.pid_file.as_ref()?)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        self.pid.or_else(written)
+    }
+}
+
 /// Resolved runtime environment passed into [`execute`].
 ///
 /// Both Level 1 ([`run_level1`]) and Level 2 (`lifecycle.rs`, Slice 3) build
@@ -265,6 +279,11 @@ impl RunTarget {
             let why = chaos.callback_error()?;
             Some(format!("chaos '{name}' did not send its callback: {why}"))
         })
+    }
+
+    /// What the spec asks of the environment of its services.
+    fn requested_env(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.applied_flags.iter().chain(&self.applied_env)
     }
 
     /// Tells the Postgres proxy, if there is one, that the run starts to use the services.
@@ -515,7 +534,10 @@ pub fn execute(
             .filter(|_| outcome == Outcome::Pass)
             .and_then(|i| i.unfollowed(spec));
         let complaints = target.stand_ins.values().flat_map(|s| s.complaints());
-        let warning = (warning.into_iter().chain(complaints)).reduce(|a, b| format!("{a}; {b}"));
+        let warning = (warning.into_iter())
+            .chain(unverified_env(target))
+            .chain(complaints)
+            .reduce(|a, b| format!("{a}; {b}"));
 
         Ok(RunResult {
             spec_id: spec.id.clone(),
@@ -884,47 +906,93 @@ fn formal_inconclusive_cause(status: FormalStatus) -> Cause {
     }
 }
 
+/// Why nobody could look at the environment of `svc`.
+fn why_not_verified(svc: &ResolvedService) -> &'static str {
+    match svc.known_pid() {
+        Some(_) => "only Linux shows the environment of a process",
+        None => "its process is not known: give its `pid_file`",
+    }
+}
+
+/// The variables that the spec asks for and that no service was seen to have, for the result: a
+/// pass may be of a service that runs without them.
+fn unverified_env(target: &RunTarget) -> Option<String> {
+    let asked: Vec<&str> = target.requested_env().map(|(k, _)| k.as_str()).collect();
+    let unseen = |svc: &&ResolvedService| !cfg!(target_os = "linux") || svc.known_pid().is_none();
+    let services = target.services.values().filter(unseen);
+    let services: Vec<String> = (services)
+        .map(|svc| format!("'{}' ({})", svc.name, why_not_verified(svc)))
+        .collect();
+    (!asked.is_empty() && !services.is_empty()).then(|| {
+        format!(
+            "nobody looked at whether the service has {}: {}",
+            asked.join(", "),
+            services.join(", ")
+        )
+    })
+}
+
 fn verify_environment(config: &ProjectConfig, target: &RunTarget) -> Result<(String, Value)> {
     let mut notes = Vec::new();
     let mut observed = Map::new();
 
-    let requested_env: Vec<(&String, &String)> = target
-        .applied_flags
-        .iter()
-        .chain(&target.applied_env)
-        .collect();
+    let requested_env: Vec<(&String, &String)> = target.requested_env().collect();
+    let dead_proxy = config.env_guard.dead_proxy.as_deref().unwrap_or_default();
+    let guarded = !requested_env.is_empty() || !dead_proxy.is_empty();
 
     for (name, svc) in &target.services {
         let mut svc_info = Map::new();
         svc_info.insert("url".into(), json!(svc.base_url));
-        let pid = svc.pid.or_else(|| {
-            svc.pid_file.as_ref().and_then(|p| {
-                std::fs::read_to_string(p)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-            })
-        });
+        let pid = svc.known_pid();
         if let Some(pid) = pid {
             svc_info.insert("pid".into(), json!(pid));
-            if let Ok(Some(proc_env)) = env_guard::read_process_env(pid) {
-                for (k, expected) in &requested_env {
-                    let actual = proc_env.get(*k);
-                    if actual != Some(*expected) {
-                        bail!(
-                            "service '{name}' (pid {pid}) missing env {k}={} (found {:?})",
-                            env_guard::display_env_value(k, expected),
-                            actual.map(|v| env_guard::display_env_value(k, v))
-                        );
-                    }
-                    svc_info.insert(
-                        (*k).clone(),
-                        json!(env_guard::display_env_value(k, expected)),
+        }
+        // Read once: the process may end between two reads. One that ended has nothing to read.
+        let proc_env = match pid {
+            Some(pid) if guarded => env_guard::read_process_env(pid)
+                .and_then(|env| match env {
+                    Some(env) if env.is_empty() => bail!("it has ended"),
+                    env => Ok(env),
+                })
+                .with_context(|| {
+                    format!(
+                        "service '{name}': the environment of its process (pid {pid}) cannot be \
+                         read, so whether it has what the spec asks for and the dead proxy is not \
+                         known"
+                    )
+                })?,
+            _ => None,
+        };
+        if let Some(proc_env) = proc_env {
+            for (k, expected) in &requested_env {
+                let actual = proc_env.get(*k);
+                if actual != Some(*expected) {
+                    bail!(
+                        "service '{name}' (pid {}) missing env {k}={} (found {:?})",
+                        pid.unwrap_or_default(),
+                        env_guard::display_env_value(k, expected),
+                        actual.map(|v| env_guard::display_env_value(k, v))
                     );
                 }
-                if let Some(msg) = env_guard::check_process_dead_proxy(pid, &config.env_guard)? {
-                    notes.push(format!("{name}: {msg}"));
-                }
+                svc_info.insert(
+                    (*k).clone(),
+                    json!(env_guard::display_env_value(k, expected)),
+                );
             }
+            if !dead_proxy.is_empty() {
+                let msg = env_guard::verify_dead_proxy_env(&proc_env, dead_proxy)?;
+                notes.push(format!("{name}: {msg}"));
+            }
+        } else if guarded {
+            let mut asked: Vec<&str> = requested_env.iter().map(|(k, _)| k.as_str()).collect();
+            if !dead_proxy.is_empty() {
+                asked.push("the dead proxy");
+            }
+            notes.push(format!(
+                "{name}: not verified: {} ({})",
+                asked.join(", "),
+                why_not_verified(svc)
+            ));
         }
         observed.insert(name.clone(), Value::Object(svc_info));
     }

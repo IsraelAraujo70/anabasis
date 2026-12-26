@@ -164,7 +164,7 @@ Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to `ServiceConfig`:
 | `cwd` | `Option<String>` | Working directory for `start`/`stop`. |
 | `env` | `BTreeMap<String, String>` | Static or templated env vars passed to `start`. |
 | `log_file` | `Option<String>` | Path template (relative to worktree/cwd) read by `log` steps. |
-| `pid_file` | `Option<String>` | Path template to PID file used for process env / dead-proxy checks. |
+| `pid_file` | `Option<String>` | Path template to PID file used for process env / dead-proxy checks. A process whose environment cannot be read makes the run `Inconclusive` (cause `environment`). When there is nothing to look at (no `pid_file` nor `start`, no pid in the file, or not on Linux), step `0` of `steps.jsonl` says what was not verified, and so does the `warning` of the result when the spec asks for variables (`requires.env`, `requires.flags`). |
 
 Validation rules:
 - At least one of `services`, `containers`, `compose`, or `chaos_providers` must be declared.

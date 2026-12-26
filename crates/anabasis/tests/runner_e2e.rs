@@ -332,6 +332,62 @@ steps:
 // 2. http_concurrent with barrier + cross-group save + forged_ip notice
 // -----------------------------------------------------------------------------
 
+/// The service answers, and nobody can tell with which environment it runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_an_environment_that_nobody_saw_is_never_called_ready() {
+    let app = HttpTestServer::start(|_, _, _, _| (200, vec![], "{}".to_string()));
+    let run = |pid_file: Option<&str>, requires: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = format!("url: 'http://127.0.0.1:{}'", app.port);
+        if let Some(pid) = pid_file {
+            std::fs::write(dir.path().join("app.pid"), pid).unwrap();
+            service.push_str(", pid_file: app.pid");
+        }
+        let config = dir.path().join("anabasis.yaml");
+        let text = format!("version: 2\nservices: {{ app: {{ {service} }} }}\n");
+        std::fs::write(&config, text).unwrap();
+        let spec = dir.path().join("spec.yaml");
+        let steps = "- { type: http, name: read, service: app, method: GET, path: /, \
+                     role: proof, expect: { status: 200 } }";
+        let text = format!("id: env\ntitle: env\nsource: e2e\n{requires}\nsteps:\n  {steps}\n");
+        std::fs::write(&spec, text).unwrap();
+        let out = dir.path().join("out");
+        let (code, res, stderr) = run_cli(&config, &spec, &["--out", out.to_str().unwrap()]);
+        let steps = std::fs::read_to_string(out.join("steps.jsonl")).unwrap_or(stderr);
+        (code, res, steps)
+    };
+    let tenant = "requires: { env: { TENANT: qa } }";
+
+    // The process is gone: whatever answers now is not what the file says.
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    for requires in [tenant, ""] {
+        let (code, res, _) = run(Some(&gone.id().to_string()), requires);
+        assert_eq!((code, &res["cause"]), (2, &json!("environment")), "{res}");
+        let summary = res["summary"].as_str().unwrap();
+        assert!(summary.contains("cannot be read"), "{summary}");
+    }
+
+    // No process to look at: it runs, and says what nobody saw.
+    for pid_file in [Some(""), None] {
+        let (code, res, steps) = run(pid_file, tenant);
+        assert_eq!(code, 0, "{res}");
+        assert!(
+            steps.contains("app: not verified: TENANT, the dead proxy"),
+            "{steps}"
+        );
+        let warning = res["warning"].as_str().unwrap();
+        assert!(warning.contains("TENANT: 'app'"), "{warning}");
+    }
+    let (code, res, steps) = run(None, "");
+    assert_eq!((code, &res["warning"]), (0, &Value::Null), "{res}");
+    assert!(
+        steps.contains("app: not verified: the dead proxy"),
+        "{steps}"
+    );
+}
+
 #[test]
 fn e2e_http_concurrent_barrier_cross_group_save_and_forged_ip() {
     let active = Arc::new(AtomicUsize::new(0));
