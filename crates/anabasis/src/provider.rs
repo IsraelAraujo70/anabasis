@@ -598,6 +598,51 @@ fn cleanup_pid_if_provider(_pid: u32, _marker: Option<&str>, _grace: Duration) -
     Ok(())
 }
 
+/// How long ago the process `pid` started. `None` when the system does not say.
+#[cfg(target_os = "linux")]
+fn running_for(pid: u32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_name) = stat.rsplit_once(')')?;
+    // Field 22, in hundredths of a second after the boot. The name is the second one.
+    let started: f64 = after_name.split_whitespace().nth(19)?.parse().ok()?;
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    Duration::try_from_secs_f64(uptime - started / 100.0).ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn running_for(pid: u32) -> Option<Duration> {
+    let ps = Command::new("ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    // [[days-]hours:]minutes:seconds
+    let text = String::from_utf8(ps.stdout).ok()?;
+    let (days, time) = text.trim().split_once('-').unwrap_or(("0", text.trim()));
+    let of_a_day = time
+        .split(':')
+        .try_fold(0, |sum, part| Some(sum * 60 + part.parse::<u64>().ok()?))?;
+    Some(Duration::from_secs(
+        days.parse::<u64>().ok()? * 86_400 + of_a_day,
+    ))
+}
+
+#[cfg(not(unix))]
+fn running_for(_pid: u32) -> Option<Duration> {
+    None
+}
+
+/// Whether the live process `pid` is the one that `pid_file` was written for. The system gives
+/// the number of a process that ended to another one, which then started after the file.
+pub(crate) fn is_process_of(pid: u32, pid_file: &Path) -> bool {
+    let written = std::fs::metadata(pid_file).and_then(|file| file.modified());
+    let (Ok(written), Some(running_for)) = (written, running_for(pid)) else {
+        return false;
+    };
+    let file_age = written.elapsed().unwrap_or_default();
+    running_for + Duration::from_secs(2) >= file_age
+}
+
 /// Whether `pid` is a live (non-zombie) process. `None` where this cannot be checked.
 pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
     #[cfg(unix)]

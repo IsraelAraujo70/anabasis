@@ -840,3 +840,43 @@ lifecycle:
         );
     }
 }
+
+/// The number in a `pid_file` that was left behind may be of another process by now.
+#[cfg(unix)]
+#[test]
+fn down_stops_the_process_of_the_pid_file_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("api.pid");
+    let down = |file_age: Duration| {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::write(&pid_file, child.id().to_string()).unwrap();
+        let file = File::options().write(true).open(&pid_file).unwrap();
+        file.set_modified(std::time::SystemTime::now() - file_age)
+            .unwrap();
+        let config = "services: { api: { url: 'http://127.0.0.1:1', pid_file: api.pid } }";
+        let config = ProjectConfig::parse_str(config).unwrap();
+        let bench = Workbench::from_config(config, dir.path().to_path_buf(), None, None, None);
+        let lines = std::thread::scope(|scope| {
+            let down = scope.spawn(|| bench.unwrap().down_slots(None).unwrap());
+            while !down.is_finished() {
+                // Whoever starts a process has to ask how it ended, or its number stays taken.
+                let _ = child.try_wait();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            down.join().unwrap()
+        });
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!pid_file.exists());
+        (alive, lines.join("\n"))
+    };
+
+    let (alive, said) = down(Duration::ZERO);
+    assert!(!alive && said.contains("'api' stopped"), "{said}");
+    let (alive, said) = down(Duration::from_secs(3600));
+    assert!(alive && said.contains("left alone"), "{said}");
+}
