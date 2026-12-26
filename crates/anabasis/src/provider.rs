@@ -120,8 +120,11 @@ impl RunningProviders {
 impl Drop for RunningProviders {
     fn drop(&mut self) {
         for child in &mut self.children {
+            // Listed before: once it ends, nobody says any more that they are of it.
+            let started = descendants(child.id());
             let _ = child.kill();
             let _ = child.wait();
+            end_processes(&started);
         }
         // The processes are dead and reaped; only reuse the ports once the sockets closed too.
         for port in &self.ports {
@@ -720,21 +723,83 @@ fn cleanup_pid_if_provider(pid: u32, marker: Option<&str>, grace: Duration) -> R
     if !matches_provider {
         return Ok(());
     }
-    if !terminate_pid(pid, grace) {
+    let started = descendants(pid);
+    let ended = terminate_pid(pid, grace);
+    end_processes(&started);
+    if !ended {
         bail!("leftover fake provider pid {pid} did not exit after SIGKILL");
     }
     Ok(())
+}
+
+/// By the shell, which has its own `kill`: a small container may not have the program.
+#[cfg(unix)]
+fn signal(sig: &str, pid: u32) {
+    let _ = Command::new("sh")
+        .args(["-c", &format!("kill {sig} {pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// A process and when it started: the system gives the number of one that ended to another one.
+type Started = (u32, String);
+
+/// The processes that `pid` started, and the ones that those started. Only Linux says them.
+#[cfg(target_os = "linux")]
+fn descendants(pid: u32) -> Vec<Started> {
+    let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let all: Vec<(u32, u32, String)> = processes
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = stat_of(pid)?;
+            Some((pid, stat.get(1)?.parse().ok()?, stat.get(19)?.clone()))
+        })
+        .collect();
+    let mut found: Vec<Started> = Vec::new();
+    let mut parents = vec![pid];
+    while let Some(parent) = parents.pop() {
+        for (child, _, started) in all.iter().filter(|(_, of, _)| *of == parent) {
+            if !found.iter().any(|(seen, _)| seen == child) {
+                found.push((*child, started.clone()));
+                parents.push(*child);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn descendants(_pid: u32) -> Vec<Started> {
+    Vec::new()
+}
+
+/// Kills the ones that are still the processes that were listed.
+fn end_processes(listed: &[Started]) {
+    #[cfg(target_os = "linux")]
+    for (pid, started) in listed {
+        if stat_of(*pid).is_some_and(|stat| stat.get(19) == Some(started)) {
+            signal("-KILL", *pid);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = listed;
+}
+
+/// What `/proc/<pid>/stat` has after the name: the state, the parent and, in the place 19, when it
+/// started, in hundredths of a second after the boot.
+#[cfg(target_os = "linux")]
+fn stat_of(pid: u32) -> Option<Vec<String>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_name) = stat.rsplit_once(')')?;
+    Some(after_name.split_whitespace().map(str::to_string).collect())
 }
 
 /// Asks the process to end, and kills it after `grace`. Returns whether it is gone.
 #[cfg(unix)]
 pub(crate) fn terminate_pid(pid: u32, grace: Duration) -> bool {
     for sig in ["-TERM", "-KILL"] {
-        let _ = Command::new("kill")
-            .args([sig, &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal(sig, pid);
         let deadline = Instant::now() + grace;
         while is_pid_alive(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -759,10 +824,7 @@ fn cleanup_pid_if_provider(_pid: u32, _marker: Option<&str>, _grace: Duration) -
 /// How long ago the process `pid` started. `None` when the system does not say.
 #[cfg(target_os = "linux")]
 fn running_for(pid: u32) -> Option<Duration> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, after_name) = stat.rsplit_once(')')?;
-    // Field 22, in hundredths of a second after the boot. The name is the second one.
-    let started: f64 = after_name.split_whitespace().nth(19)?.parse().ok()?;
+    let started: f64 = stat_of(pid)?.get(19)?.parse().ok()?;
     let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
     let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
     Duration::try_from_secs_f64(uptime - started / 100.0).ok()
@@ -823,15 +885,8 @@ pub(crate) fn pid_alive(pid: u32) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 fn is_pid_alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            let (_, rest) = s.rsplit_once(')')?;
-            rest.split_whitespace()
-                .next()
-                .map(|state| state != "Z" && state != "X")
-        })
-        .unwrap_or(false)
+    let state = stat_of(pid).and_then(|stat| stat.into_iter().next());
+    state.is_some_and(|state| state != "Z" && state != "X")
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -1206,6 +1261,71 @@ srv.listen(Number(e.PORT), '127.0.0.1');
         alive.unwrap();
         let why = verify_providers_alive(record).unwrap_err().to_string();
         assert!(why.contains("has ended"), "{why}");
+    }
+
+    /// A signal takes a moment.
+    #[cfg(target_os = "linux")]
+    fn wait_until_gone(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_pid_alive(pid) {
+            assert!(Instant::now() < deadline, "{pid} is still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// As `npm run` does: the process that has the port is not the one that was started.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_provider_started_is_looked_at_and_ends_with_it() {
+        for (host, is_local) in [("127.0.0.1", true), ("0.0.0.0", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut provider, mut cfg) = listening_provider(dir.path());
+            let up = dir.path().join("providers/up.mjs");
+            let server = std::fs::read_to_string(&up).unwrap();
+            std::fs::write(&up, server.replace("127.0.0.1", host)).unwrap();
+            let (up, pid_file) = (up.display(), dir.path().join("server.pid"));
+            let shell = format!("node '{up}' &\necho $! > '{}'\nwait\n", pid_file.display());
+            std::fs::write(dir.path().join("providers/up.sh"), shell).unwrap();
+            provider.script = "up.sh".into();
+            cfg.runtime = "sh".into();
+            let port = crate::test_ports::free_port();
+
+            let started = start_providers(
+                &[provider],
+                &cfg,
+                &EnvGuardConfig::default(),
+                port,
+                &[dir.path()],
+                &dir.path().join("pids"),
+                &dir.path().join("ev"),
+            );
+            assert_eq!(started.is_ok(), is_local);
+            let server = std::fs::read_to_string(&pid_file).unwrap();
+            let server: u32 = server.trim().parse().unwrap();
+            if let Ok(running) = started {
+                let (addrs, unseen) = look_at_providers(&running.records).unwrap();
+                assert_eq!(addrs["up"], [format!("127.0.0.1:{port}")]);
+                assert_eq!(unseen, Vec::<String>::new());
+                assert!(is_pid_alive(server));
+            }
+            wait_until_gone(server);
+            assert!(!is_port_busy(port));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_number_that_is_of_another_process_now_is_left_alone() {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let _child = KillOnDrop(Some(child));
+        let listed = descendants(std::process::id());
+        let (_, started) = listed.iter().find(|(seen, _)| *seen == pid).unwrap();
+        end_processes(&[(pid, format!("{started}0"))]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(is_pid_alive(pid));
+        end_processes(&[(pid, started.clone())]);
+        wait_until_gone(pid);
     }
 
     #[cfg(target_os = "linux")]
