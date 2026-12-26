@@ -159,7 +159,7 @@ regression.
 3. Look for differences:
    `{cli} explore --spec {example_tla} --map {example_action_map} --out .anabasis/explore`
    Read `explore.md`: the bugs, and why each uncovered action was not covered. For races in
-   Postgres add `--interleave 20`: it controls the order of the requests, and starts the services once
+   the database add `--interleave 20`: it controls the order of the requests, and starts the services once
    for each order.
 4. Decide who is wrong, the service or the model. Do not loosen the model to make it pass.
 5. Move `repro-1.yaml` to `{specs_dir}/`, fix the service, and run it again:

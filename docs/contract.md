@@ -84,7 +84,7 @@ Workspace members:
 | `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) |
 | `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `short_form.rs`, `observe.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) |
 | `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` |
-| `interleave/` | Order of concurrent requests in Postgres (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`, `wire.rs`): loopback Postgres proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) |
+| `interleave/` | Order of concurrent requests in the database (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`; `pg.rs` and `wire.rs` for Postgres, `mysql.rs` for MySQL): loopback proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) |
 | `pr_proof/` | Pull request summary, frozen (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` |
 | `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `workers.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, `--workers`, time/state budgets, `check.{json,md}` |
 | `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing the daily commands as in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) |
@@ -261,8 +261,7 @@ configuration or the spec shows it.
 | `sql`, `formal.probes` | Works: `SELECT`, `WITH`, `SHOW`, `EXPLAIN`. The session is read only, also for tables without transactions. What begins with another word is refused, also `CALL`, because a procedure may write. So are two columns with the same name, of which only one could be read |
 | `sql_write` | Works. `rows` counts the rows that were found, as in Postgres, also when they already had the value |
 | `table(...)` and `sql(...)` of a flow file | Work. There is one statement for each row, all in one snapshot. `1` and `0` are read as true and false |
-| `together` of a flow file | The requests go at the same moment, in whatever order they arrive (`order.by` is `chance`) |
-| `interleave`, `explore --interleave` | Refused: only Postgres is ordered |
+| `together` of a flow file, `interleave`, `explore --interleave` | Work, with `admin_url` (refused without). See Section 4.7 |
 | `lifecycle.reuse_environment`, `pair`, `mutant`, `explore`, suites, `compare` | Work |
 | `requires.env` | `MYSQL_*` is protected, as `POSTGRES*` and `PG*` are. `env_guard.allow` lets one through |
 | `cause` | A statement that the server rejects is `spec`. A lock that does not come (50 s), a deadlock or a full server is `environment` |
@@ -424,7 +423,7 @@ explicitly relaxed:
 | `max` | `u8` | `8` | Hard upper bound on slots (`1..=16`). |
 | `port_offset` | `PortOffset` | `{ base: 2000, step: 100 }` | Slot `0` uses offset `0`; slot `n >= 1` uses `base + step * n`. Validated so highest port + max offset `<= 65535`. |
 | `ports` | `BTreeMap<String, u16>` | `{}` | Named auxiliary ports (e.g. `kafka`, `payments`, `shipping`) shifted by slot offset and exposed as `{{ports.<name>}}`. |
-| `env` | `BTreeMap<String, String>` | `{}` | Per-slot environment templates exported to lifecycle hooks and to the services that anabasis starts. Supports `{{slot}}`, `{{sha}}`, `{{workdir}}`, `{{worktree}}`, `{{ports.<name>}}`, `{{services.<name>.port}}`, `{{database.port}}`, `{{redis.port}}`, `{{random_hex_32}}` (one value for the whole run). |
+| `env` | `BTreeMap<String, String>` | `{}` | Per-slot environment templates exported to lifecycle hooks and to the services that anabasis starts. Supports `{{slot}}`, `{{sha}}`, `{{workdir}}`, `{{worktree}}`, `{{ports.<name>}}`, `{{services.<name>.port}}`, `{{database.port}}`, `{{interleave.port}}` (Section 4.7), `{{redis.port}}`, `{{random_hex_32}}` (one value for the whole run). |
 
 #### `lifecycle`
 
@@ -872,11 +871,11 @@ all evidence (including prior lines via final rewrite).
 14. **`clock`** (frozen):
     - Mutates the configured virtual `clock:` target (`action`: `{ advance: { seconds } }`, `{ set: { epoch_ms } }`, or `reset`). Defaults to `role: setup`. Supports `observe`.
 
-### 4.7 `interleave`: the order of concurrent requests in Postgres
+### 4.7 `interleave`: the order of concurrent requests in the database
 
 Two requests sent together meet in a window of less than a millisecond only by
-luck. With `interleave`, anabasis puts a proxy between the services and Postgres
-and decides which request moves, one database command at a time. The proxy only
+luck. With `interleave`, anabasis puts a proxy between the services and the
+database, Postgres or MySQL, and decides which request moves, one database command at a time. The proxy only
 delays messages, so every order it makes is one the service can meet by itself.
 
 ```yaml
@@ -897,11 +896,13 @@ Exactly one of `schedules` and `order`; `seed` only with `schedules`.
 
 **Setup.** The spec needs `database` in `anabasis.yaml`, and the services must be
 started by anabasis (`services.<name>.start` or `lifecycle.up`). Every
-environment variable that holds a `postgres://` URL with the host and port of
-the database gets the address of the proxy instead, from `services.<name>.env`,
-`slots.env` or the environment anabasis runs in. When there is none, the run is
-`Inconclusive`. A script of `lifecycle.up` that builds the URL from a port has to
-take a URL from `slots.env` instead. Fixtures, `sql` steps, probes and the other
+environment variable that holds a `postgres://` or `mysql://` URL with the host and
+port of the database gets the address of the proxy instead, from
+`services.<name>.env`, `slots.env` or the environment anabasis runs in. A service
+that takes the port by itself (`DB_HOST` and `DB_PORT`) gets
+`{{interleave.port}}`: the port of the proxy in these runs, and of the database in
+all the others. When no service gets either, the run is `Inconclusive`, and the
+error says so. Fixtures, `sql` steps, probes and the other
 hooks go straight to the database. A run whose spec has no `interleave` starts no
 proxy and is not changed in any way.
 
@@ -943,8 +944,8 @@ number to reach. With every single switch tried there is no note. A failure has
 none either. `schedules` is at most `500`: for a request with more commands than
 that, `seed` is the way to try others.
 
-**Locks.** When a command waits for a lock (`pg_blocking_pids`, asked on a
-connection of its own), the request that holds it goes on. `lock_waits` counts
+**Locks.** When a command waits for a lock (`pg_blocking_pids`, or the status of
+InnoDB, asked on a connection of its own), the request that holds it goes on. `lock_waits` counts
 those commands. This is why an `order` recorded with a bug still runs once the bug
 is fixed: the database refuses the order, and the run goes on with what is
 possible. Entries for a request that was already answered are skipped, and
@@ -1072,11 +1073,25 @@ the service remembered something. The search goes on, in case another schedule
 fails for good. A second attempt in a suite starts new services for every
 schedule.
 
-**Limits.** Only Postgres commands are ordered: what a request does in Redis, in
-a queue or in memory runs when it runs. With `database.kind: mysql` an `interleave`
-is refused (exit `3`). A lease or lock that expires in less than
+**MySQL.** It works in 5.7 and 8.0, with these differences:
+
+- It needs `database.admin_url`, of a user with `PROCESS`, and in 8.0 also with `SELECT` on
+  `performance_schema.data_lock_waits`: the role of the services does not see who waits for whom. What
+  is missing is said before the services start.
+- Only waits for a row are followed. When a command waits for a `GET_LOCK`, for `LOCK TABLES` or for the
+  definition of a table (`ALTER TABLE`), the order is not controlled, and the result says for which one.
+- `BEGIN` with a transaction open, `SET autocommit = 1`, a `SET` with parentheses and DDL are counted and
+  wait for their turn, because they commit or read. `SELECT @@variable` is not counted.
+- 5.7 takes about 0.1 s to say who has a lock each time that a wait begins. When another program reads
+  `INNODB_TRX` without pause it never says so, and the order is not controlled.
+- A status of InnoDB longer than 1 MB is cut by the server. The order is not controlled then either.
+- When the server keeps a connection after a `KILL` (Section 3.3.1), the search ends there, and the
+  summary says how many schedules it had tried.
+
+**Limits.** Only commands of the database are ordered: what a request does in Redis, in
+a queue or in memory runs when it runs. The proxy offers no TLS to the services. A lease or lock that expires in less than
 1.5 s can expire because of the hold. A connection pooler between the service and
-Postgres hides which connection waits for which.
+the database hides which connection waits for which.
 
 Whose a command is comes from what is seen. These are not held, and only
 `background` shows them:
@@ -2274,7 +2289,7 @@ the output says why. A scenario passes only when some `expect` or `until` of it 
 `never`, when it has none) in a row that exists. Otherwise it is inconclusive.
 
 **`together`.** With `database` in `anabasis.yaml`, the requests go through the proxy of
-[`interleave`](#47-interleave-the-order-of-concurrent-requests-in-postgres), which
+[`interleave`](#47-interleave-the-order-of-concurrent-requests-in-the-database), which
 stops each one before each of its commands and lets another one go first. That takes one
 clean run for each order, at most `--tries` (default 20), and ends when every single switch was
 tried; `lifecycle.reuse_environment` keeps the services between them. Without Postgres, or when
@@ -2406,7 +2421,7 @@ debits.t1`) and `no_row`. `evidence` is the line of `steps.jsonl` that shows it:
 **Environment reuse (`lifecycle.reuse_environment: true`, Level 2, off by default).** The services started for one run are kept for the next run that asks for exactly the same environment (the same services, `requires.env`, `requires.flags`, fake providers, chaos providers, and commit). It applies between:
 
 - the specs of a folder (`run <DIR>`), for each worker;
-- the schedules of one `interleave`, with the conditions of [4.7](#47-interleave-the-order-of-concurrent-requests-in-postgres), also in `run <SPEC>`;
+- the schedules of one `interleave`, with the conditions of [4.7](#47-interleave-the-order-of-concurrent-requests-in-the-database), also in `run <SPEC>`;
 - the runs of one `explore`, shrinking included.
 
 Between runs it still: runs `lifecycle.reset_reused` (or `reset`), recreates the database from its template, flushes Redis, truncates service logs, and stops and starts fake providers again. It does **not** reset memory or caches inside the services, and a pool that does not reconnect after its database is recreated will fail the next run, which is why reuse is off by default. A bug that only a process that has just started has (a cache filled by the first request) is looked for once per start, not once per run.
