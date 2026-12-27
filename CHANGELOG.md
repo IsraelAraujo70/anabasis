@@ -6,7 +6,11 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
-## Unreleased
+## 6.1.0 - 2026-12-26
+
+Doing `check` again on a flow file takes seconds when its model did not change, and `pair` and `mutant` take tests in
+TypeScript. No command, flag or format was taken out. One thing may turn red: a flow file with `http_rate_limit` that was
+green over a `429` that anabasis itself provoked.
 
 **Added**
 

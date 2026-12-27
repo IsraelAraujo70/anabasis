@@ -171,9 +171,9 @@ worktree and one database per run.
 - uses: actions/checkout@v7
 - uses: actions/setup-node@v7
   with: { node-version: 24 }
-- uses: IsraelAraujo70/anabasis@v6.0.0
+- uses: IsraelAraujo70/anabasis@v6.1.0
   with: { command: check, target: checks.yaml }
-- uses: IsraelAraujo70/anabasis@v6.0.0
+- uses: IsraelAraujo70/anabasis@v6.1.0
   with: { command: run, target: specs }
 ```
 
