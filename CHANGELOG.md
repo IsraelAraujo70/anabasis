@@ -6,6 +6,13 @@ request. The contract is in [`docs/contract.md`](docs/contract.md); historical v
 [`legacy/v1`](https://github.com/IsraelAraujo70/anabasis/tree/legacy/v1) and
 tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
+## Unreleased
+
+**Added**
+
+- **`explore` says which refusals it never looks at.** An action that the model forbids in some state, and that is not a single request (or has `try_forbidden: false` or `refused: []`), was left out without a word. `forbidden_not_tried` in `explore.json`, and a table in `explore.md`, now say which ones and why. No result changes. Section 5.1.
+- Library: `ExploreReport.forbidden_not_tried` and `NotTried`.
+
 ## 6.1.0 - 2026-12-26
 
 Doing `check` again on a flow file takes seconds when its model did not change, and `pair` and `mutant` take tests in
