@@ -194,6 +194,8 @@ pub(crate) struct CandidateTrace {
     pub(crate) edges: Vec<(u64, String, u64)>,
     /// Forbidden calls that the walk passed over.
     pub(crate) skipped: Vec<SkippedCall>,
+    /// Actions that the model forbids somewhere in the walk, and that are no forbidden call.
+    pub(crate) not_candidates: Vec<SkippedCall>,
 }
 
 impl CandidateTrace {
@@ -727,6 +729,7 @@ fn reground_plan(
         visited_state_hashes,
         edges: Vec::new(),
         skipped: Vec::new(),
+        not_candidates: Vec::new(),
     }))
 }
 

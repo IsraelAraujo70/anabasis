@@ -111,6 +111,7 @@ pub(super) fn generate_guided_trace(
     let mut events: Vec<CandidateEvent> = Vec::new();
     let mut edges: Vec<(u64, String, u64)> = Vec::new();
     let mut skipped = Vec::new();
+    let mut not_candidates = Vec::new();
 
     let mut saved: BTreeSet<String> = BTreeSet::new();
 
@@ -128,6 +129,7 @@ pub(super) fn generate_guided_trace(
                 json: &cur_json,
                 saved: &saved,
             };
+            not_candidates.extend(forbidden.not_candidates(&at, &mut st.forbidden_hits));
             let call = forbidden.pick(
                 &at,
                 cur_hash,
@@ -350,6 +352,7 @@ pub(super) fn generate_guided_trace(
         visited_state_hashes,
         edges,
         skipped,
+        not_candidates,
     })
 }
 
