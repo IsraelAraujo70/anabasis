@@ -583,6 +583,233 @@ providers: {{ port_base: {bank} }}
     dir
 }
 
+/// Its defect: it never looks whether the order is already paid. With a limit, one payment in MODE
+/// seconds, it does not come to it.
+const PAID_TWICE: &str = r#"
+import time
+
+paid = []
+last = [float("-inf")]
+apart = float(os.environ.get("MODE") or 0)
+
+class Shop(Handler):
+    def do_GET(self):
+        self.answer(200, {"status": "PAID" if paid else "OPEN"})
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        if time.monotonic() - last[0] < apart:
+            return self.answer(429, {})
+        last[0] = time.monotonic()
+        paid.append(1)
+        self.answer(200, {})
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Shop).serve_forever()
+"#;
+
+const PAID_TWICE_FLOW: &str = "import { expect, flow, GET, never, one, POST, readFrom, refused, scenario, service } from 'anabasis'
+
+const order = one('Order', { status: ['OPEN', 'PAID'], lost: false })
+const pay = flow('pay', async () => {
+  await POST('/pay')
+  if (order.status !== 'OPEN') return refused()
+  order.status = 'PAID'
+})
+never('lost', () => order.lost)
+scenario('the second click is refused', async () => {
+  await pay()
+  await pay()
+  expect(order.status).toBe('PAID')
+})
+service('shop')
+readFrom(order, GET('/order'))
+";
+
+#[test]
+fn a_429_says_that_it_may_be_a_limit_and_changes_no_result() {
+    let click = |mode: &str, limit: &str, flow: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let port = ports::free_port();
+        let config = format!(
+            "version: 2
+{limit}services:
+  shop:
+    start: python3 shop.py
+    port: {port}
+    healthcheck: {{ path: /health, interval_ms: 50 }}
+    env: {{ PORT: \"{port}\", MODE: \"{mode}\" }}
+"
+        );
+        for (name, text) in [
+            ("anabasis.yaml", config),
+            ("shop.py", format!("{HTTP_BASE}{PAID_TWICE}")),
+            ("shop.ts", flow.to_string()),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let ran = run(dir.path(), &["shop.ts"]);
+        let scenario = ran.scenario("shop.the_second_click_is_refused").clone();
+        let warnings = scenario["warnings"].as_array().unwrap().clone();
+        for warning in &warnings {
+            assert!(ran.log.contains(warning.as_str().unwrap()), "{}", ran.log);
+        }
+        (ran, scenario["status"].clone(), warnings)
+    };
+    let keeps = "http_rate_limit: { max: 1, per_ms: 1000 }\n";
+    let too_many = "http_rate_limit: { max: 9, per_ms: 1000 }\n";
+
+    // The service has the defect in all of them.
+    for (mode, limit) in [("", ""), ("1", keeps)] {
+        let (ran, status, warnings) = click(mode, limit, PAID_TWICE_FLOW);
+        ran.says(
+            1,
+            &["the design refuses this call, and the service answered 200"],
+        );
+        assert_eq!((status, warnings.len()), ("failed".into(), 0));
+    }
+    let (ran, status, warnings) = click("60", "", PAID_TWICE_FLOW);
+    ran.says(
+        0,
+        &[
+            "line 12: POST /pay was answered 429",
+            "makes `run` keep to the limit",
+        ],
+    );
+    assert_eq!((status, warnings.len()), ("passed".into(), 1));
+    let (ran, status, warnings) = click("60", too_many, PAID_TWICE_FLOW);
+    ran.says(0, &["`max` or `per_ms` may not be what the service takes"]);
+    assert!(!ran.log.contains("makes `run` keep"), "{}", ran.log);
+    assert_eq!((status, warnings.len()), ("passed".into(), 1));
+
+    // The path of the call is in the warning, and a secret of it is not.
+    let secret = PAID_TWICE_FLOW.replace("POST('/pay')", "POST('/pay?token=s3cr3t-of-ana')");
+    let (ran, status, warnings) = click("60", "", &secret);
+    ran.says(0, &["POST /pay?token=<redacted> was answered 429"]);
+    assert_eq!((status, warnings.len()), ("passed".into(), 1));
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("/pay?token=<redacted> was"), "{warning}");
+    assert!(!format!("{}{}", ran.log, ran.json["scenarios"]).contains("s3cr3t"));
+
+    // A design that takes both.
+    let takes = PAID_TWICE_FLOW
+        .replace("  if (order.status !== 'OPEN') return refused()\n", "")
+        .replace("refused, ", "");
+    let (ran, status, warnings) = click("60", "", &takes);
+    ran.says(
+        1,
+        &[
+            "the design accepts this call, and the service answered 429: a rate limit may",
+            "makes `run` keep to the limit",
+        ],
+    );
+    assert_eq!((status, warnings.len()), ("failed".into(), 1));
+}
+
+/// Takes one payment in a second, and is slow to count the first one, as a service that just came up.
+const LIMITED_TILL: &str = r#"
+import threading, time, urllib.request
+
+lock = threading.Lock()
+until = 0
+delay = [0.3]
+
+class Till(Handler):
+    def do_GET(self):
+        self.answer(200, {})
+    def do_POST(self):
+        global until
+        time.sleep(delay.pop() if delay else 0)
+        with lock:
+            over = time.monotonic() < until
+            if not over:
+                until = time.monotonic() + 1
+        if over:
+            return self.answer(429, {})
+        ask = urllib.request.Request(os.environ["BANK_URL"] + "/charges/o1", b"{}", method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener.open(ask, timeout=20).read()
+        self.answer(200, {})
+
+ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Till).serve_forever()
+"#;
+
+const LIMITED_TILL_FLOW: &str = "import { answers, expect, fake, flow, never, one, POST, provider, readFrom, scenario, service } from 'anabasis'
+
+const money = one('Money', { charged: 0 })
+const charge = provider('bank', () => {
+  money.charged += 1
+  return 'paid'
+})
+const pay = flow('pay', async () => {
+  await POST('/pay')
+  await charge()
+})
+never('charged too often', () => money.charged > 2)
+scenario('one pays while the other is held', async () => {
+  await pay()
+  await pay()
+  await charge.answers('paid')
+  await charge.answers('paid')
+  expect(money.charged).toBe(2)
+})
+service('till')
+answers(charge, 'bank')
+readFrom(money, fake('bank'), { charged: 'paid' })
+";
+
+fn limited_till(service: &str, flow: &str) -> TempDir {
+    let dir = till("");
+    let file = |name: &str| dir.path().join(name);
+    std::fs::write(file("till.py"), format!("{HTTP_BASE}{service}")).unwrap();
+    std::fs::write(file("till.ts"), flow).unwrap();
+    let config = std::fs::read_to_string(file("anabasis.yaml")).unwrap();
+    let limit = "http_rate_limit: { max: 1, per_ms: 1000 }\n";
+    std::fs::write(file("anabasis.yaml"), config + limit).unwrap();
+    dir
+}
+
+#[test]
+fn a_held_call_counts_for_the_rate_limit_from_when_it_was_held() {
+    let dir = limited_till(LIMITED_TILL, LIMITED_TILL_FLOW);
+    run(dir.path(), &["till.ts"]).says(0, &[]);
+}
+
+/// Says yes to the first payment, asks the provider half a second later, and is slow to say no to
+/// the second. That one waits for the limit, and the first asks meanwhile.
+#[test]
+fn what_a_step_before_asks_during_the_wait_is_not_of_this_one() {
+    let till_py = "
+import threading, time, urllib.request
+paid = []
+
+def charge():
+    time.sleep(0.5)
+    ask = urllib.request.Request(os.environ['BANK_URL'] + '/charges/o1', b'{}', method='POST')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener.open(ask, timeout=20).read()
+
+class Till(Handler):
+    def do_GET(self):
+        self.answer(200, {})
+    def do_POST(self):
+        if paid:
+            time.sleep(1.5)
+            return self.answer(409, {})
+        paid.append(1)
+        threading.Thread(target=charge).start()
+        self.answer(202, {})
+
+ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Till).serve_forever()
+";
+    let flow = LIMITED_TILL_FLOW
+        .replace("one('Money', { charged: 0 })", "one('Money', { charged: 0 })\nconst order = one('Order', { status: ['OPEN', 'CHARGING'] })")
+        .replace("await POST('/pay')", "await POST('/pay')\n  if (order.status !== 'OPEN') return refused()\n  order.status = 'CHARGING'")
+        .replace("readFrom, scenario", "readFrom, refused, scenario")
+        .replacen("  await charge.answers('paid')\n", "", 1)
+        .replace("toBe(2)", "toBe(1)");
+    let dir = limited_till(till_py, &flow);
+    run(dir.path(), &["till.ts"]).says(0, &[]);
+}
+
 #[test]
 fn a_scenario_answers_for_the_provider() {
     let dir = till("");

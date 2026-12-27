@@ -420,6 +420,12 @@ pub enum Command {
         /// Report deadlocks as violations (off by default).
         #[arg(long)]
         deadlock: bool,
+        /// Search again what an earlier `check` of a flow file already answered. The answers are
+        /// kept in ~/.cache/anabasis/searches ($XDG_CACHE_HOME or $ANABASIS_CACHE_DIR move it),
+        /// which can be deleted at any time. They are used for the same model, limits and
+        /// program, and never in CI. The report says when one was.
+        #[arg(long)]
+        no_reuse: bool,
         /// Output directory for check.json and check.md.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -1013,6 +1019,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             max_memory_mb,
             budget_min,
             deadlock,
+            no_reuse,
             out,
         } => {
             let options = crate::tla_check::CheckOptions {
@@ -1034,6 +1041,9 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                 deadlock,
                 budget_min,
                 progress: true,
+                reuse: crate::tla_check::Reuse::of_user()
+                    .filter(|_| !no_reuse)
+                    .map(std::sync::Arc::new),
                 budget_override: None,
             };
             if let (Some(tests), None) = (&spec, &manifest)
@@ -1049,6 +1059,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
                     || o.workers.is_some()
                     || o.jobs != 1
                     || o.deadlock
+                    || no_reuse
                     || lists.iter().any(|l| !l.is_empty())
                     || numbers.iter().any(Option::is_some)
                 {

@@ -1829,8 +1829,8 @@ the model gives waits until the model gives it.
 
 ```text
 anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
-anabasis check <FLOW.ts> [--name <NAME|PATTERN>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
-anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--budget-min <M>] [--deadlock] [--out <DIR>]
+anabasis check <FLOW.ts> [--name <NAME|PATTERN>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--no-reuse] [--out <DIR>]
+anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--budget-min <M>] [--deadlock] [--no-reuse] [--out <DIR>]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--allow-unanswered <N|P%>] [--dry-run] [--out <DIR>]
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
 anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
@@ -2302,6 +2302,26 @@ more to get where it is.
 sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
 file.
 
+**Answers of earlier runs.** `check` keeps what a search of a flow file found, and does not make the
+same search again, in any project of the same user. Editing a comment or a scenario leaves the design
+as it was; editing a flow, a `never`, a mutant or the data makes another model, and a new search.
+
+- *Same* is the whole text that the checker gets, its configuration, the limits asked for (time,
+  states, memory) and the bytes of the `anabasis` program. The workers do not count: they change no
+  answer. The report is always made from the file as it is now.
+- Only an answer is kept, that nothing was violated or what was, and only of a search of a second or
+  more. A search that a limit stopped, or that failed, is made again. The search of a mutant that
+  breaks several rules is always made. A `.tla` is always searched, and so is what `run` asks.
+- The report says it: `| Reused |` in the summary, `reused` next to the time of the check, and in
+  `check.json` `reused` (`checks`, `dir`) and the `searches` of each one (`made`, `reused`).
+- `--no-reuse` searches everything again. With `CI` in the environment nothing is reused or kept, nor
+  with a variable of the checker (`EVERYSTATE_...`).
+- The files are in `~/.cache/anabasis/searches` (`$XDG_CACHE_HOME/anabasis/searches`, or
+  `$ANABASIS_CACHE_DIR/searches`; on Windows, `%LOCALAPPDATA%\anabasis\searches`). Delete that folder whenever you want. Past 64 MB what was not
+  used for longest goes. They have the values of your model as they
+  are, also those that `check.json` hides, in a folder that only you can read. One that is damaged, or
+  of another version, is a new search.
+
 **Generated model.** `anabasis/flows/pay.ts` leaves its TLA+, configurations and
 manifest in `anabasis/.dist/pay/` (`.dist/pay/` next to a file that is not in a
 `flows` folder), kept out of git by a `.gitignore` of its own. It is there to be
@@ -2341,6 +2361,11 @@ rule over it would say nothing.
    stops the scenario (exit `2`), with both values.
 3. A flow is its request. It has to be answered as the design does in some order of events: 2xx
    or 3xx when it is accepted, 4xx for `refused()`. A 5xx always fails.
+   A `429` counts as any 4xx, and has a warning with the call: a rate limit in front of the
+   service may have said it, and then the rule of the design never ran. `http_rate_limit`
+   ([3.1](#31-top-level-fields)) makes `run` keep to such a limit. Only the run that is reported is
+   looked at, and only what was answered before its end, so no warning does not prove that there
+   was no `429`.
 4. After each step the service is read, and every `never` is held to it. When something seems
    wrong and it reads more than one place, which are not of the same moment, it is read once more.
 5. `until` reads again until it is true, for the time that it says (`await until(() => ..., { within: '90s' })`,
@@ -2611,7 +2636,8 @@ lifecycle:
 1. **Single-Exit Redaction (`redact.rs`):** Every line of `steps.jsonl`,
    `formal.json`, summaries, `card.md`, `replay.json`, `replay.html`, and
    `replay.md` passes through a single redaction pipeline that:
-   - Redacts secret-named JSON keys and credential headers to `<redacted>`.
+   - Redacts secret-named JSON keys and credential headers to `<redacted>`, also when the
+     name says that it was typed again: `transactionPinConfirmation`, `confirm_pin`.
    - Scrubs JWT-shaped tokens (`eyJ…`) in free text.
    - Hides the value of a secret-named parameter in the query of a URL, or after its
      `#`, in any text: `/reset?token=<redacted>`. That is the path of a request, a
