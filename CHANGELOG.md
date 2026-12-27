@@ -15,8 +15,6 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - **`--name <ID|PATTERN>` chooses tests of a file** in `run`, `pair` and `mutant`, and `name` in the MCP tool `anabasis_pair`. A name that finds none is exit `3`, with the ids next to the names. When some tests were left out, also by `--tag`, the reports say it, and `suite.json` and `mutant_suite.json` have `out_of`.
 - **A `429` in a flow file has a warning.** It counts as the refusal of the design, as any 4xx, though a rate limit in front of the service may have said it before the rule ran. The warning says which call it was and points to `http_rate_limit`. No result changes. Section 6.4.2.
 - Library: `SuiteOptions.names`, `MutantSuiteOptions.names`, `SuiteOutput.out_of`, `MutantSuiteOutput.out_of`, `SuiteSummary.out_of` and `MutantSuiteSummary.tests_left_out`. `list_suite_specs` also takes the names.
-- **`explore` says which refusals it never looks at.** An action that the model forbids in some state, and that is not a single request (or has `try_forbidden: false` or `refused: []`), was left out without a word. `forbidden_not_tried` in `explore.json`, and a table in `explore.md`, now say which ones and why. No result changes. Section 5.1.
-- Library: `ExploreReport.forbidden_not_tried` and `NotTried`.
 
 **Fixed**
 
