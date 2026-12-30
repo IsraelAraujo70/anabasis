@@ -32,6 +32,6 @@ fi
 node film/sound.mjs &
 node film/render.mjs
 wait
-ffmpeg -v error -y -i out/picture.mp4 -i out/sound.wav -c:v copy -af loudnorm=I=-14:TP=-1.5:LRA=9 -ar 48000 \
+ffmpeg -v error -y -i out/picture.mp4 -i out/sound.wav -c:v copy -af loudnorm=I=-14:TP=-2.5:LRA=9 -ar 48000 \
   -c:a aac -b:a 256k -movflags +faststart -shortest out/anabasis-v6.2.0.mp4
 echo "$PWD/out/anabasis-v6.2.0.mp4"

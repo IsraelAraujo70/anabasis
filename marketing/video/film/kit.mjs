@@ -5,7 +5,7 @@ import { createCanvas, GlobalFonts } from '@napi-rs/canvas'
 export const W = 1920
 export const H = 1080
 export const INK = '#f3efe6'
-export const DIM = '#8d8980'
+export const DIM = '#aaa69d'
 export const GOLD = '#f0b03f'
 export const BLACK = '#08080a'
 

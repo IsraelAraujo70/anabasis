@@ -50,7 +50,7 @@ function hook(ctx, t) {
   const x = lerp(CX - wa / 2, CX - both / 2, outExpo(ramp(t, hit - 0.12, 0.4)))
   text(ctx, a, x, 880, { font: f, track: -3 })
   if (t >= hit) {
-    const s = 1 + 0.35 * (1 - outExpo(ramp(t, hit, 0.3)))
+    const s = 1 + 0.08 * (1 - outExpo(ramp(t, hit, 0.3)))
     ctx.save()
     ctx.translate(x + wa + 46, 880)
     ctx.scale(s, s)
@@ -112,7 +112,7 @@ function mocks(ctx, t) {
       ctx.save()
       ctx.translate(60 + i * 120 + f * (hash(n + 7) - 0.5) * 260, y)
       ctx.rotate(f * (hash(n + 3) - 0.5) * 7)
-      ctx.globalAlpha = lerp(0.75, 0.2, ramp(u, 0.75, 0.35))
+      ctx.globalAlpha = lerp(0.75, 0.2, ramp(u, 0.35, 0.3))
       ctx.strokeStyle = INK
       ctx.lineWidth = 8
       ctx.beginPath()
@@ -125,8 +125,8 @@ function mocks(ctx, t) {
   }
   ctx.restore()
   const opt = { t, font: serif(196), size: 196, align: 'center', track: -4, d: 0.45 }
-  rise(ctx, 'Mocked unit tests', CX, 500, { ...opt, at: CUTS.mocks + 0.75 })
-  rise(ctx, 'only test the mocks.', CX, 706, { ...opt, at: CUTS.mocks + 1.05 })
+  rise(ctx, 'Mocked unit tests', CX, 500, { ...opt, at: CUTS.mocks + 0.35 })
+  rise(ctx, 'only test the mocks.', CX, 706, { ...opt, at: CUTS.mocks + 0.6 })
   // What they did not see is still there.
   const p = outBack(ramp(u, 1.6, 0.35))
   if (u > 1.6) dot(ctx, CX, 860, 24 * p, GOLD, 0.3)
@@ -240,17 +240,17 @@ function check(ctx, t) {
   }
   ctx.restore()
   for (const n of G.nodes) {
-    const s = outBack(ramp(t, time(n.level), 0.3))
-    if (t >= time(n.level)) dot(ctx, n.x, n.y, (n.level ? 17 : 26) * s, INK, 0.12)
+    const s = n.level ? outBack(ramp(t, time(n.level), 0.3)) : 1 // the coin is there from the cut
+    if (!n.level || t >= time(n.level)) dot(ctx, n.x, n.y, (n.level ? 17 : 26) * s, INK, 0.12)
   }
   rise(ctx, 'Every order in the model.', 150, 905, { t, at: c + 0.2, font: serif(128), size: 128, track: -2, d: 0.45 })
-  text(ctx, 'anabasis check', 154, 1005, { font: mono(56, 600), color: DIM, alpha: ramp(t, c + 0.3, 0.25) })
+  text(ctx, 'anabasis check', 154, 1005, { font: mono(64, 600), color: DIM, alpha: ramp(t, c + 0.3, 0.25) })
   if (t > c + 1.9) {
     const s = 1 + 0.2 * (1 - outExpo(ramp(t, c + 1.9, 0.3)))
     ctx.save()
     ctx.translate(1770, 1005)
     ctx.scale(s, s)
-    text(ctx, '✓ 21 states, 15ms', 0, 0, { font: mono(56, 700), align: 'right' })
+    text(ctx, '✓ 21 states, 15ms', 0, 0, { font: mono(64, 700), align: 'right' })
     ctx.restore()
   }
 }
@@ -267,7 +267,7 @@ function run(ctx, t) {
   ctx.translate(Math.sin(t * 90) * shake, Math.cos(t * 77) * shake)
   rise(ctx, 'Then run it against', 130, 268, { t, at: c + 0.05, font: serif(134), size: 134, track: -2, d: 0.4 })
   rise(ctx, 'the real service.', 130, 408, { t, at: c + 0.2, font: serif(134), size: 134, track: -2, d: 0.4 })
-  text(ctx, 'anabasis run', 134, 520, { font: mono(56, 600), color: DIM, alpha: ramp(t, c + 0.3, 0.25) })
+  text(ctx, 'anabasis run', 134, 520, { font: mono(64, 600), color: DIM, alpha: ramp(t, c + 0.3, 0.25) })
   if (k >= 0) {
     const u = outExpo(ramp(t, steps[k][0], 0.35))
     ctx.save()
@@ -364,12 +364,12 @@ function race(ctx, t) {
     ctx.fillStyle = color
     ctx.fillRect(x - 24, y - 62, 640, 82)
     ctx.restore()
-    text(ctx, sql, x - (1 - u) * 60, y, { font: mono(72, 700), color: decay(t, at, 0.5) > 0.45 ? BLACK : color })
+    text(ctx, sql, x - (1 - u) * 16, y, { font: mono(72, 700), color: decay(t, at, 0.5) > 0.45 ? BLACK : color })
     if (read) text(ctx, `→ ${read}`, x + 300, y, { font: mono(72, 500), color: decay(t, at, 0.5) > 0.45 ? BLACK : DIM })
   })
   const k = STEPS.findLastIndex((_, i) => t >= RACE[i])
-  text(ctx, 'Postgres', LX[1], 862, { font: mono(52), color: DIM })
-  text(ctx, 'order ' + STEPS.slice(0, k + 1).map(([l]) => l + 1).join(' '), LX[1], 940, { font: mono(52), color: DIM })
+  text(ctx, 'Postgres', LX[1], 862, { font: mono(64), color: DIM })
+  text(ctx, 'order ' + STEPS.slice(0, k + 1).map(([l]) => l + 1).join(' '), LX[1], 950, { font: mono(58), color: DIM })
   if (k >= 0) {
     const from = k ? STEPS[k - 1][0] : 0
     const u = outExpo(ramp(t, RACE[k], 0.28))
@@ -432,7 +432,7 @@ function lock(ctx, t) {
     if (t < LOCK[i]) return
     const u = outExpo(ramp(t, LOCK[i], 0.25))
     const yy = top + i * row
-    text(ctx, sql, LX[lane] - (1 - u) * 60, yy, { font: mono(72, 700), alpha: u })
+    text(ctx, sql, LX[lane] - (1 - u) * 16, yy, { font: mono(72, 700), alpha: u })
     if (read) text(ctx, `→ ${read}`, LX[lane] + 300, yy, { font: mono(72), color: DIM, alpha: u })
   })
   // The second request waits on the row until the first one commits.
@@ -441,7 +441,8 @@ function lock(ctx, t) {
     const y0 = top + 2 * row + 34
     ctx.fillStyle = INK
     ctx.fillRect(LX[0], y0, 14, (row * 2 - 60) * w)
-    text(ctx, t < LOCK[4] ? 'waits' : '→ paid', LX[0] + 54, top + row * 3.45, { font: t < LOCK[4] ? serif(104) : mono(72, 700) })
+    text(ctx, 'waits', LX[0] + 54, top + row * 3.05, { font: serif(104) })
+    text(ctx, '→ paid', LX[0] + 54, top + row * 4, { font: mono(72, 700), alpha: ramp(t, LOCK[4] + 0.1, 0.12) })
   }
   const k = FIXED.findLastIndex((_, i) => t >= LOCK[i])
   if (k >= 0) {
@@ -461,7 +462,7 @@ function held(ctx, t) {
   ctx.save()
   ctx.globalAlpha = 1 - gone
   rise(ctx, 'One charge.', 960, 430, { t, at: c + 0.1, font: serif(188), size: 188, track: -4, d: 0.45 })
-  text(ctx, '201 · 409', 968, 580, { font: mono(100, 700), alpha: ramp(t, c + 0.4, 0.2) })
+  text(ctx, '409 · 201', 968, 580, { font: mono(100, 700), alpha: ramp(t, c + 0.4, 0.2) })
   rise(ctx, 'Held in seven', 960, 760, { t, at: c + 0.75, font: serif(124), size: 124, track: -2, d: 0.45 })
   rise(ctx, 'different orders.', 960, 884, { t, at: c + 0.9, font: serif(124), size: 124, track: -2, d: 0.45 })
   ctx.restore()
@@ -480,8 +481,8 @@ const fctx = soft.getContext('2d')
 const layer = createCanvas(W, H)
 const lctx = layer.getContext('2d')
 
-/** The frame of the plate that shows at `t`. */
-export const plateFrame = (t) => clamp(Math.floor((t - CUTS.bust) * 52), 0, 359)
+/** The frame of the plate that shows at `t`. The bust comes to rest at 45.3 s. */
+export const plateFrame = (t) => clamp(Math.floor(((t - CUTS.bust) / 4.3) * 359), 0, 359)
 
 function bust(ctx, t, plate) {
   const c = CUTS.bust

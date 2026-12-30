@@ -33,7 +33,7 @@
 | 27.5-31.5 s | Eight queries, one each beat; request 1 keeps its old read | still 'open' | `evidence/interleave-race.json.txt` |
 | 31.5-34.5 s | The two coins again | expected 1, got 2 | same |
 | 34.5-38 s | `FOR UPDATE`; one lane waits | waits, paid | `evidence/interleave-fixed.json.txt` |
-| 38-41 s | One coin | One charge. 201, 409. Held in seven different orders. | same |
+| 38-41 s | One coin | One charge. 409, 201. Held in seven different orders. | same |
 | 41-44 s | The queries become a bust; light turns half of it to marble | | `bust/` |
 | 44-48 s | The coin lands as the dot of the logo | anabasis, `npm i -D anabasis` | |
 
