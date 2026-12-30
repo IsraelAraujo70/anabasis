@@ -71,8 +71,8 @@ use http::{step_http, step_http_concurrent};
 use look::step_look;
 use send::{step_provider, step_send};
 
-/// Maximum HTTP response payload accepted (20 MiB).
-pub const MAX_RESPONSE_BYTES: u64 = 20 << 20;
+/// Maximum HTTP response payload accepted (20 MiB), the one of `anabasis-env`.
+pub use anabasis_env::MAX_RESPONSE_BYTES;
 
 /// Maximum multipart file size read from disk (10 MiB).
 pub const MAX_MULTIPART_FILE_BYTES: u64 = 10 << 20;

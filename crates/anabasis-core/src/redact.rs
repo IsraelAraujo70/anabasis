@@ -620,7 +620,7 @@ mod tests {
             }
         }
         assert!(
-            scanned >= 6,
+            scanned >= 7,
             "found only {scanned} crates/anabasis*/src folders"
         );
 
