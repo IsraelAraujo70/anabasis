@@ -1,0 +1,7 @@
+node_modules/
+out/
+target/
+tmp/
+*.mp4
+*.mov
+*.wav

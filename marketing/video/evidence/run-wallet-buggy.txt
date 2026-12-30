@@ -1,0 +1,26 @@
+✓ open and approve — passed  (anabasis/flows/wallet.ts:60)
+    read wallet.available = 3
+    2 of 3 `never` held, 1 not put to the test
+✓ a failure gives the money back — passed  (anabasis/flows/wallet.ts:66)
+    read wallet.available = 7
+    2 of 3 `never` held, 1 not put to the test
+✓ a refund keeps the fee — passed  (anabasis/flows/wallet.ts:72)
+    read wallet.available = 6
+    3 of 3 `never` held
+✗ a double click debits once — FAILED  (anabasis/flows/wallet.ts:80)
+    anabasis/flows/wallet.ts:81  await together(open('t1'), open('t1'))
+    never 'negative balance' (anabasis/flows/wallet.ts:50) happened
+      wallet.available = -1  ← GET /state → available
+    never 'debited twice' (anabasis/flows/wallet.ts:51) happened
+      txs[t1].debits = 2  ← GET /state → debits.t1
+      txs[t2].debits = 0  ← GET /state → debits.t2
+    calls
+      line 81  POST /tx/open {"tx":"t1"} → 200 {"available":-1,"debits":{"t1":2,"t2":0},"refunds":{"t1":0,"t2":0},"status":{"t1":"PROCESSING","t2":"NONE"},"tx":"t1"}
+      line 81  POST /tx/open {"tx":"t1"} → 200 {"available":3,"debits":{"t1":1,"t2":0},"refunds":{"t1":0,"t2":0},"status":{"t1":"PROCESSING","t2":"NONE"},"tx":"t1"}
+    order: by chance, 1 time(s), because there is no `database` in anabasis.yaml, so nothing orders the requests. It depends on who arrives first: `--tries N` repeats it
+    replay: wallet.a_double_click_debits_once/replay.html
+    again:  anabasis run anabasis/flows/wallet.ts --name 'wallet.a_double_click_debits_once'
+rules, over all the scenarios
+✗ never 'negative balance' — BROKEN  (scenarios: broken 1, held 3)
+✗ never 'debited twice' — BROKEN  (scenarios: broken 1, held 3)
+✓ never 'refunded twice' — held  (scenarios: held 1, not_tried 3)

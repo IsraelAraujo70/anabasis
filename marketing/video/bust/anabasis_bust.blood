@@ -1,0 +1,82 @@
+/// Anabasis bust. A marble Herakles turns out of the dark.
+/// Silent. Reads target/herakles.glb, made by prepare.py.
+namespace bloodshot.anabasis_bust
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+@derive(Copy)
+priv struct Settings { yaw0: f32, yaw1: f32, key: f32, rim: f32, zoom: f32 }
+
+priv fn number(mut p: bloodshot.FilmParams, name: str, initial: f64, min: f64, max: f64) -> f32 fails { bloodshot.Error } {
+    let x = p.float(bloodshot.FloatParam { name: name.clone(), domain: .Look, initial, min, max, help: "Look control" })?
+    x.to_f32()
+}
+
+priv fn controls(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    Settings {
+        yaw0: number(mut p, "yaw0", 0.5, -3.2, 3.2)?
+        yaw1: number(mut p, "yaw1", -1.0, -3.2, 3.2)?
+        key: number(mut p, "key", 250.0, 0.0, 400.0)?
+        rim: number(mut p, "rim", 400.0, 0.0, 400.0)?
+        zoom: number(mut p, "zoom", 1.12, 0.3, 3.0)?
+    }
+}
+
+@derive(Copy)
+pub struct Plinth { priv s: Settings, priv bust: bloodshot.MeshId, priv card: bloodshot.MeshId }
+
+impl bloodshot.Painter for Plinth {
+    fn draw(r: Plinth, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("bust", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let u = ui.clamp01(bloodshot.secs(sample.t_ns) / 6.0)
+            let e = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u)
+            let yaw = r.s.yaw0 + (r.s.yaw1 - r.s.yaw0) * e
+            let aim = v(0.0, 0.30, 0.0)
+            let eye = v(0.0, 0.22, 6.0 / r.s.zoom)
+            let cam = bloodshot.Camera3D.photograph(eye, aim, 5.6 / r.s.zoom, 0.024, 0.070, 8.0)
+            stage.scene3d.begin_shutter(cam, cam, bloodshot.Trace3D {
+                spp: 48u32, bounces: 4u32, sample_key: .Some(620u64), denoise_passes: 3u32
+                environment: v(0.0, 0.0, 0.0), exposure: 1.0
+            })
+            stage.scene3d.instance(r.bust, bloodshot.Transform3D {}.yaw(yaw), bloodshot.Material3D {
+                albedo: v(0.78, 0.76, 0.72), roughness: 0.42, base_ior: 1.49
+            })
+            let up = v(0.0, 1.0, 0.0)
+            let at = v(0.0, 0.35, 0.0)
+            stage.scene3d.area_light(r.card, v(-3.4, 2.6, 1.9), at, up, 1.2, 2.2, v(1.0, 0.97, 0.92).mul(r.s.key))
+            stage.scene3d.area_light(r.card, v(3.1, 1.7, -2.3), at, up, 0.7, 2.6, v(0.86, 0.92, 1.0).mul(r.s.rim))
+        }
+    }
+}
+
+priv fn film(s: Settings) -> bloodshot.Scene<Plinth> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let parts = bloodshot.load_gltf_file(mut g, "target/herakles.glb")?
+    let bust = parts[0].part.mesh
+    let card = g.add(bloodshot.Mesh3D.panel())
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Turn")
+    seq.seek(bloodshot.ms(6000))
+    bloodshot.Scene<Plinth> {
+        title: "Anabasis bust", duration_ns: bloodshot.ms(6000), rig: Plinth { s, bust, card }, geometry: move g
+        spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        // `run_parametric_cli` builds without the disk, and the mesh is a file.
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let settings = controls(mut params)?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            bloodshot.run_scene_cli(film(settings)?, move opts)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bust: ${e.detail}")
+                1u8
+            }
+        }
+    }
+}

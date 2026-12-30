@@ -1,0 +1,6 @@
+✓ a double click debits once — passed  (anabasis/flows/double-click.ts:22)
+    read wallet.available = 6
+    1 of 1 `never` held
+    order: by chance, 1 time(s), because there is no `database` in anabasis.yaml, so nothing orders the requests. It depends on who arrives first: `--tries N` repeats it
+rules, over all the scenarios
+✓ never 'debited twice' — held  (scenarios: held 1)
