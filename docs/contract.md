@@ -48,9 +48,25 @@ Workspace members:
 - `crates/everystate` (`anabasis-everystate`, library name `everystate`) —
   vendored TLA+ model checker and trace conformance engine (`everystate::conform`),
   preserved intact.
-- `crates/anabasis` (`anabasis`) — CLI binary and library.
+- `crates/anabasis-core` (`anabasis-core`) — what is read and said without starting anything:
+  `config`, `spec` (with the data of `chaos`, `interleave` and `stand_in` that a spec holds),
+  `redact`, `cause`, `env_guard`, `json_match`, `markdown`, the exit codes and the address of a
+  MySQL database. It depends on no other crate of the workspace.
+- `crates/anabasis-flow` (`anabasis-flow`) — reads a flow file or a file of tests with `oxc` and
+  writes its TLA+ model (`flow/`). Nothing is run. It depends on `anabasis-core`.
+- `crates/anabasis-formal` (`anabasis-formal`) — `formal/` and `tla_check/`: the model checker
+  runs and the trace of a service is held to a model. It depends on `anabasis-core`,
+  `anabasis-flow` and `anabasis-everystate`.
+- `crates/anabasis` (`anabasis`) — CLI binary and library. Its `lib.rs` re-exports the modules
+  of the crates above under their old paths (`anabasis::config`, `anabasis::flow`,
+  `anabasis::tla_check`, ...), so the public API of `anabasis` has not changed.
 
-### Module Layout (`crates/anabasis/src/`)
+### Module Layout (`crates/anabasis/src/`, and the crates it re-exports)
+
+`config`, `spec/`, `redact`, `json_match`, `env_guard`, `cause` and `markdown` are in
+`crates/anabasis-core/src/`, `flow/` is `crates/anabasis-flow/src/`, and `formal/` and
+`tla_check/` are in `crates/anabasis-formal/src/`. The rows below say what each one does.
+
 
 | Module | Responsibility |
 |---|---|

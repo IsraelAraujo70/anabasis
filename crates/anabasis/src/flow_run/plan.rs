@@ -15,8 +15,8 @@ use crate::flow::{Begins, FlowFile, Scenic};
 use crate::lifecycle::Workbench;
 use crate::spec::{
     Act, ClockAction, ClockStep, HttpConcurrentExpect, HttpConcurrentStep, HttpExpect, HttpMethod,
-    HttpRequest, HttpStep, LookStep, ProviderStep, ReproductionSpec, Requires, Role, SendStep,
-    StatusExpect, StatusOneOf, Step,
+    HttpRequest, HttpStep, LookHandle, LookStep, ProviderStep, ReproductionSpec, Requires, Role,
+    SendStep, StatusExpect, StatusOneOf, Step,
 };
 
 use super::report::{ScenarioRun, Status};
@@ -243,7 +243,7 @@ impl Plan {
         let look = |name: String, asks: Asks| {
             Step::Look(LookStep {
                 name,
-                look: self.look(i, asks),
+                look: LookHandle::new(self.look(i, asks)),
             })
         };
         steps.push(look(
@@ -276,7 +276,7 @@ impl Plan {
                         provider: provider.unwrap_or_default(),
                         answer,
                         within,
-                        look: self.look(i, Asks::Rules),
+                        look: LookHandle::new(self.look(i, Asks::Rules)),
                     }));
                     of_step.push(Some(step));
                     steps.push(look(format!("{name} (after it)"), Asks::Rules));

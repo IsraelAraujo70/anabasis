@@ -6,18 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::explore::SplitMix64;
 
-/// What the burst is asked to do.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Plan {
-    /// Release the commands in this order, one request number per command.
-    Follow(Vec<usize>),
-    /// Run `start` until it ends, then the others. Each switch hands over to another request before
-    /// the command of that position (counted from 0 in the whole burst).
-    Switch {
-        start: usize,
-        switches: Vec<(usize, usize)>,
-    },
-}
+pub use anabasis_core::interleave::Plan;
 
 /// How a request stands when the next command is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

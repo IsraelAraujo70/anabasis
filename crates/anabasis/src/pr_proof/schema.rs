@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::cause::CauseCounts;
-use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
+use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::WitnessStatus;
 use crate::mutant::MutantVerdict;
 use crate::mutant_suite::{CleanStatus, MutantSuiteScores, MutantSuiteVerdict};

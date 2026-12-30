@@ -43,7 +43,7 @@ use crate::synthesize::{
     ActionMap, build_probe_formal_spec, build_search_roots, display_path, refuse,
     render_and_validate_spec, slugify, step_problems,
 };
-use crate::tla_check::write_atomic;
+use anabasis_core::files::write_atomic;
 
 pub use self::driver::SplitMix64;
 pub use self::report::{

@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use mysql::consts::{CapabilityFlags, ColumnType};
 use mysql::prelude::Queryable;
-use mysql::{Column, Conn, DriverError, Opts, OptsBuilder, Params, Row, Value as Sql};
+use mysql::{Column, Conn, OptsBuilder, Params, Row, Value as Sql};
 use serde_json::{Map, Value};
 
-use crate::config::DatabaseConfig;
 use crate::flow::look::Select;
 
-const SCHEME: &str = "mysql://";
+pub(crate) use anabasis_core::mysql_url::{NEEDS_ADMIN, NotAReading, is_mysql, parse_url, url_of};
 
 /// The character set of a column that holds bytes and not text.
 const BINARY: u16 = 63;
@@ -26,62 +25,8 @@ const LOCK_WAIT_S: u32 = 50;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) const NEEDS_ADMIN: &str =
-    "in MySQL only an administrator sees who waits for a lock: set database.admin_url";
 /// What is said of a connection that stays after a KILL, until the server starts again.
 pub(crate) const KEPT_CONNECTION: &str = "MySQL 5.7 has this defect";
-
-pub(crate) fn is_mysql(url: &str) -> bool {
-    url.starts_with(SCHEME)
-}
-
-/// The address of `database.database` on `port`, with the role of the configuration.
-pub(crate) fn url_of(db: &DatabaseConfig, port: u16) -> Result<String> {
-    let name = (db.database.as_deref()).context("database requires url or database name")?;
-    let role = db.role.as_ref().context(NO_USER)?;
-    let host = db.host.trim_matches(['[', ']']);
-    let host = match host.contains(':') {
-        true => format!("[{host}]"),
-        false => host.to_string(),
-    };
-    Ok(format!(
-        "{SCHEME}{}:{}@{host}:{port}/{}",
-        encoded(&role.name),
-        encoded(&role.password),
-        encoded(name)
-    ))
-}
-
-pub(crate) const NO_USER: &str =
-    "MySQL has no default user: set database.role, or give the whole address in database.url";
-
-fn encoded(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(b));
-            }
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
-}
-
-/// Reads an address. Parameters are refused, because one of them can name another host.
-pub(crate) fn parse_url(url: &str) -> Result<Opts> {
-    if !is_mysql(url) {
-        bail!("must be a mysql:// address, such as mysql://user:password@127.0.0.1:3306/shop");
-    }
-    if url.contains(['?', '#']) {
-        bail!(
-            "takes no parameters after '?' (nor a '#'; write '%3F' and '%23' for the ones in a password)"
-        );
-    }
-    Opts::from_url(url).map_err(|e| anyhow!("is not a valid address: {e}"))
-}
 
 /// Opens a connection that says and reads the same on every server:
 ///
@@ -234,18 +179,6 @@ pub(crate) fn query_each(url: &str, selects: &[Select]) -> Result<Value> {
     Ok(Value::Array(vec![Value::Object(all)]))
 }
 
-/// A query that the database took, and whose answer says that the spec is wrong.
-#[derive(Debug)]
-struct NotAReading(String);
-
-impl std::fmt::Display for NotAReading {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NotAReading {}
-
 /// What a query begins with.
 const QUERIES: [&str; 9] = [
     "SELECT", "WITH", "(", "SHOW", "TABLE", "VALUES", "EXPLAIN", "DESCRIBE", "DESC",
@@ -380,64 +313,9 @@ fn push_fraction(text: &mut String, micro: u32, digits: u8) {
     let _ = write!(text, ".{}", &format!("{micro:06}")[..digits]);
 }
 
-/// Whether the statement is to blame for an error. `None` when it is not one of MySQL.
-pub(crate) fn blames_statement(error: &(dyn std::error::Error + 'static)) -> Option<bool> {
-    if error.is::<NotAReading>() {
-        return Some(true);
-    }
-    Some(match error.downcast_ref::<mysql::Error>()? {
-        mysql::Error::MySqlError(e) => !matches!(
-            e.code,
-            // Too many connections, no memory or disk, a server that stops or only reads, a lock
-            // that did not come, a deadlock, a statement or connection that was ended, and a
-            // database that is not there or does not let us in.
-            1021 | 1037 | 1038 | 1040 | 1041 | 1044 | 1045 | 1049 | 1053 | 1114 | 1129 | 1130 | 1158
-                ..=1161
-                    | 1203
-                    | 1205
-                    | 1206
-                    | 1213
-                    | 1226
-                    | 1290
-                    | 1317
-                    | 1836
-                    | 1927
-                    | 3024
-                    | 3159
-        ),
-        // A `?` or a `:name` out of quotes.
-        mysql::Error::DriverError(
-            DriverError::MismatchedStmtParams(..)
-            | DriverError::Params(_)
-            | DriverError::MixedParams,
-        ) => true,
-        _ => false,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_address_has_the_role_with_whatever_its_password_has() {
-        let db: DatabaseConfig = serde_yaml::from_str(
-            "{ kind: mysql, port: 3306, database: shop, role: { name: qa, password: 'a@b:/?#%' } }",
-        )
-        .unwrap();
-        let url = url_of(&db, 5306).unwrap();
-        assert_eq!(url, "mysql://qa:a%40b%3A%2F%3F%23%25@127.0.0.1:5306/shop");
-        let opts = parse_url(&url).unwrap();
-        assert_eq!(opts.get_pass(), Some("a@b:/?#%"));
-        assert_eq!(opts.get_tcp_port(), 5306);
-    }
-
-    #[test]
-    fn an_address_cannot_name_another_host_in_a_parameter() {
-        let why = parse_url("mysql://a:b@127.0.0.1/shop?host=db.example.com").unwrap_err();
-        assert!(why.to_string().contains("no parameters"), "{why}");
-        assert!(parse_url("postgres://a:b@127.0.0.1/shop").is_err());
-    }
 
     #[test]
     fn a_statement_that_takes_too_long_is_stopped_in_the_server_too() {

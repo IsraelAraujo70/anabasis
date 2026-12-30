@@ -12,8 +12,11 @@ rust-version = "1.98"
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
-# crates/everystate, at the version of the workspace (npm/scripts/versions.mjs
-# checks it).
+# The crates of this workspace, at the version of the workspace
+# (npm/scripts/versions.mjs checks each of them).
+anabasis-core = { path = "crates/anabasis-core", version = "=6.1.0" }
+anabasis-flow = { path = "crates/anabasis-flow", version = "=6.1.0" }
+anabasis-formal = { path = "crates/anabasis-formal", version = "=6.1.0" }
 everystate = { package = "anabasis-everystate", path = "crates/everystate", version = "=6.1.0" }
 hmac = "0.12"
 oxc_allocator = "0.161"

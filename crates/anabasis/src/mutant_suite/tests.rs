@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::config::MutantPolicy;
+use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::{FormalDiagnostics, FormalReport, FormalStatus, verdict_effect_for};
 use crate::runner::{FORGED_IP_NOTICE, FormalSummary, Outcome, RunResult};
 use crate::spec::FormalMode;

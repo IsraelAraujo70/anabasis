@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-// Checks that the crate, the npm package, its platform packages and (with
+// Checks that the crates, the npm package, its platform packages and (with
 // `--tag vX.Y.Z`) the release tag all carry one version, and prints it.
 // Exits 1, naming each mismatch, when they do not.
 import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.join(import.meta.dirname, '..', '..');
+
+// The dependencies of [workspace.dependencies] that are crates of this workspace: the model
+// checker (named `everystate` for its library) and the crates that `anabasis` is split into.
+const INTERNAL_CRATES = ['everystate', 'anabasis-core', 'anabasis-flow', 'anabasis-formal'];
 
 export function versions() {
   const cargo = fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8');
@@ -17,9 +21,12 @@ export function versions() {
   const problems = [];
   if (!crate) problems.push('Cargo.toml: no version in [workspace.package]');
   if (pkg.version !== crate) problems.push(`npm/package.json is ${pkg.version}, Cargo.toml is ${crate}`);
-  // The model checker crate is published with anabasis, at its version.
-  const checker = cargo.match(/^everystate\s*=\s*\{[^}]*version\s*=\s*"=([^"]+)"/m)?.[1];
-  if (checker !== crate) problems.push(`Cargo.toml: the everystate dependency is =${checker}, the version is ${crate}`);
+  // The other crates of the workspace are published with anabasis, at its version, and each one
+  // is pinned (`=`) where the workspace names it.
+  for (const name of INTERNAL_CRATES) {
+    const pinned = cargo.match(new RegExp(`^${name}\\s*=\\s*\\{[^}]*version\\s*=\\s*"=([^"]+)"`, 'm'))?.[1];
+    if (pinned !== crate) problems.push(`Cargo.toml: the ${name} dependency is =${pinned}, the version is ${crate}`);
+  }
   const optional = pkg.optionalDependencies ?? {};
   const expected = platforms.map((p) => `@israelaraujo70/anabasis-${p}`).sort();
   const listed = Object.keys(optional).sort();

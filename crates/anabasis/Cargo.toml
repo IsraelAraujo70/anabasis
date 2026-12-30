@@ -15,14 +15,12 @@ include = ["src/**/*.rs", "src/replay.html", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow.workspace = true
+anabasis-core.workspace = true
+anabasis-flow.workspace = true
+anabasis-formal.workspace = true
 clap.workspace = true
 everystate.workspace = true
 hmac.workspace = true
-# Reads the flow files (`flow/syntax.rs`): only the syntax, nothing is run.
-oxc_allocator.workspace = true
-oxc_ast.workspace = true
-oxc_parser.workspace = true
-oxc_span.workspace = true
 mysql.workspace = true
 postgres.workspace = true
 regex.workspace = true

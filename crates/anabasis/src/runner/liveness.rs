@@ -98,11 +98,19 @@ pub(super) fn diagnose_transport_error(
             (names.into_iter().collect(), "its requests".to_string())
         }
         Step::Provider(p) => (
-            p.look.service().into_iter().collect(),
+            p.look
+                .get::<crate::flow::look::Look>()
+                .service()
+                .into_iter()
+                .collect(),
             format!("the answer of '{}'", p.provider),
         ),
         Step::Look(l) => (
-            l.look.service().into_iter().collect(),
+            l.look
+                .get::<crate::flow::look::Look>()
+                .service()
+                .into_iter()
+                .collect(),
             "a look at it".to_string(),
         ),
         _ => return (Cause::Environment, detail.to_string()),

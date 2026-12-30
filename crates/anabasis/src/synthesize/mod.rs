@@ -154,9 +154,9 @@ impl SynthesizeReport {
     /// other specs were written: "not found" is only an answer when everything was searched.
     pub fn exit_code(&self) -> u8 {
         if self.budget_exceeded {
-            crate::cli::EXIT_INCONCLUSIVE
+            crate::exit::EXIT_INCONCLUSIVE
         } else {
-            crate::cli::EXIT_OK
+            crate::exit::EXIT_OK
         }
     }
 }

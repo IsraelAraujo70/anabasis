@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
+use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::{FormalStatus, VerdictEffect, verdict_effect_for};
 use crate::pair::RUNS_PER_SIDE;
 use crate::runner::{FORGED_IP_NOTICE, Outcome, RunResult};

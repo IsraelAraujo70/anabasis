@@ -7,7 +7,7 @@ a TLA+ model checker, MIT license, copyright (c) 2026 Matt Carey (see `LICENSE`)
 - Upstream commit: `dd2f6fb87f67991d9ce7bbaa52d88c33b7273b4e`
 
 anabasis calls it as a library: `anabasis check` runs its command line in
-process (`crates/anabasis/src/tla_check/runner.rs`), and `formal`, `explore` and
+process (`crates/anabasis-formal/src/tla_check/runner.rs`), and `formal`, `explore` and
 `synthesize` use its model, evaluator and `conform`.
 
 ## Left out
@@ -69,7 +69,7 @@ Upstream checks one model per process and says so (`src/lib.rs`).
 - `src/stepmemo.rs`: `state_reads` is public. It gives the variables a predicate on
   one state may read, told from its text by `Reads`, which the step memos already
   use. anabasis ranks uncovered actions of a model by the invariants that read what
-  they change (`crates/anabasis/src/formal/risk.rs`). Upstream has nothing
+  they change (`crates/anabasis-formal/src/formal/risk.rs`). Upstream has nothing
   equivalent.
 
 ### To stop a run at a limit

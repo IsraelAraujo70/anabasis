@@ -1,0 +1,34 @@
+[package]
+name = "anabasis-core"
+description = "The specs, the project config, redaction and the matching that anabasis is built on: no process, container or network is started here"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://github.com/IsraelAraujo70/anabasis"
+keywords = ["tla-plus", "formal-verification", "conformance", "testing"]
+categories = ["development-tools"]
+include = ["src/**/*.rs", "LICENSE"]
+
+[dependencies]
+anyhow.workspace = true
+# Only to read and refuse an address, and to tell a driver error apart.
+mysql.workspace = true
+postgres.workspace = true
+# Reads only the syntax of a file, to tell a flow file from one of tests.
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+everystate.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
