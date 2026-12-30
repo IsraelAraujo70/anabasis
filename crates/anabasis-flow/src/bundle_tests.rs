@@ -118,15 +118,149 @@ fn covers_are_sorted_without_repeats_and_from_constants() {
 }
 
 #[test]
-fn the_folder_of_a_project_is_where_flows_tests_and_providers_are() {
-    for (file, project) in [
-        ("a/anabasis/flows/f.ts", "a/anabasis"),
-        ("a/anabasis/flows/order/index.ts", "a/anabasis"),
-        ("a/anabasis/tests/x/y/t.ts", "a/anabasis"),
-        ("a/other/f.ts", "a/other"),
+fn a_path_keeps_the_parents_that_it_cannot_take_away() {
+    for (path, normal) in [
+        ("a/./b/../c", "a/c"),
+        ("../../q/m", "../../q/m"),
+        ("a/../../b", "../b"),
+        ("../a/../../b", "../../b"),
+        ("x/y/../../../z", "../z"),
     ] {
-        assert_eq!(bundle::project_of(Path::new(file)), Path::new(project));
+        assert_eq!(bundle::normal(Path::new(path)), Path::new(normal), "{path}");
     }
+}
+
+#[test]
+fn what_a_file_may_import_stops_at_the_repository_and_at_the_nearest_flows_or_tests() {
+    let dir = project(&[
+        ("repo/.git/HEAD", ""),
+        ("repo/anabasis/flows/order/index.ts", ""),
+        ("repo/anabasis/tests/x/y/t.ts", ""),
+        ("repo/tests/e2e/shop.ts", ""),
+        ("far/tests/proj/other/f.ts", ""),
+        ("far/tests/proj/anabasis.yaml", ""),
+    ]);
+    let real = |p: &str| dir.path().join(p).canonicalize().unwrap();
+    for (file, root) in [
+        ("repo/anabasis/flows/order/index.ts", "repo/anabasis"),
+        ("repo/anabasis/tests/x/y/t.ts", "repo/anabasis"),
+        // A `tests` folder is the root, as in the file of tests it is the folder of the suite.
+        ("repo/tests/e2e/shop.ts", "repo"),
+        // A `tests` folder far above the project is not where it ends.
+        ("far/tests/proj/other/f.ts", "far/tests/proj"),
+    ] {
+        assert_eq!(
+            bundle::root_of(&dir.path().join(file)),
+            real(root),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_chain_of_imports_has_an_end() {
+    let mut files: Vec<(String, String)> = (0..70)
+        .map(|n| {
+            (
+                format!("anabasis/flows/m{n}.ts"),
+                format!("import './m{}'\n", n + 1),
+            )
+        })
+        .collect();
+    files.push((
+        "anabasis/flows/m70.ts".into(),
+        "export const x = 1\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let dir = project(&refs);
+    let told = refused(&dir, "anabasis/flows/m0.ts");
+    assert!(told.contains("more than 64 deep"), "{told}");
+}
+
+#[test]
+fn a_constant_cannot_be_declared_in_two_files() {
+    let dir = project(&[
+        (
+            "anabasis/tests/m.ts",
+            "export const DIR = 'src/billing'\ncovers(DIR)\n",
+        ),
+        (
+            "anabasis/tests/a.ts",
+            "import './m'\nconst DIR = 'src/orders'\ncovers(DIR)\n",
+        ),
+        ("anabasis/tests/n.ts", "export const L = ['x']\n"),
+        (
+            "anabasis/tests/b.ts",
+            "import './n'\nconst L = ['y']\ncovers(L)\n",
+        ),
+    ]);
+    for file in ["a.ts", "b.ts"] {
+        let told = refused(&dir, &format!("anabasis/tests/{file}"));
+        assert!(told.contains("is declared twice"), "{told}");
+        assert!(told.contains(&format!("anabasis/tests/{file}:")), "{told}");
+    }
+}
+
+#[test]
+fn covers_is_a_statement_of_its_own_called_by_its_name() {
+    let dir = project(&[]);
+    for (n, text) in [
+        "(covers('x'))",
+        "if (true) { covers('x') }",
+        "const f = () => covers('x')",
+        "const c = covers('x')",
+        "covers('x') || 1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = format!("anabasis/flows/f{n}.ts");
+        std::fs::create_dir_all(dir.path().join("anabasis/flows")).unwrap();
+        std::fs::write(dir.path().join(&file), format!("{text}\n")).unwrap();
+        let told = refused(&dir, &file);
+        assert!(
+            told.contains("a line of its own at the top"),
+            "{text}: {told}"
+        );
+    }
+    std::fs::write(
+        dir.path().join("anabasis/flows/alias.ts"),
+        "import { covers as c } from 'anabasis'\nc('x')\n",
+    )
+    .unwrap();
+    let told = refused(&dir, "anabasis/flows/alias.ts");
+    assert!(told.contains("a line of its own at the top"), "{told}");
+}
+
+#[test]
+fn a_constant_that_covers_reads_and_the_file_too() {
+    // A text stays where the file reads it.
+    let dir = project(&[(
+        "anabasis/tests/t.ts",
+        "const DIR = 'src/orders'\ncovers(DIR)\nconst again = DIR\n",
+    )]);
+    let bundle = load(dir.path(), "anabasis/tests/t.ts").unwrap();
+    assert!(bundle.text.contains("const DIR"), "{}", bundle.text);
+    assert_eq!(bundle.covers, ["src/orders"]);
+    // A list cannot be one, and says so with the place.
+    let dir = project(&[(
+        "anabasis/tests/t.ts",
+        "const DIRS = ['src/orders']\ncovers(DIRS)\nconst n = DIRS.length\n",
+    )]);
+    let told = refused(&dir, "anabasis/tests/t.ts");
+    assert!(told.contains("is a list that `covers` reads"), "{told}");
+    assert!(told.contains("anabasis/tests/t.ts:3:"), "{told}");
+}
+
+#[test]
+fn a_file_that_is_not_utf8_is_refused() {
+    let dir = project(&[("anabasis/flows/f.ts", "")]);
+    std::fs::write(dir.path().join("anabasis/flows/f.ts"), b"// \xff\xfe\n").unwrap();
+    let told = refused(&dir, "anabasis/flows/f.ts");
+    assert!(told.contains("is not valid UTF-8"), "{told}");
 }
 
 #[test]
@@ -141,4 +275,23 @@ fn a_flow_is_named_after_its_file_or_its_folder() {
     ] {
         assert_eq!(dist_name(Path::new(file)), name, "{file}");
     }
+}
+
+#[test]
+fn the_line_above_is_of_the_same_file() {
+    let dir = project(&[
+        (
+            "anabasis/tests/h.ts",
+            "export const a = 1\n// the helper's last words\n",
+        ),
+        ("anabasis/tests/t.ts", "import './h'\nconst b = 2\n"),
+    ]);
+    let bundle = load(dir.path(), "anabasis/tests/t.ts").unwrap();
+    let source = Text::bundled(bundle, "t.ts");
+    let at = ast::At(source.text.find("const b").unwrap() as u32);
+    // The first line of `t.ts` has the last line of `h.ts` above it in the text, and not in the file.
+    let first = source.line_above(at);
+    assert_eq!(first.map(str::trim), Some(""), "{first:?}");
+    let at = ast::At(source.text.find("const a").unwrap() as u32);
+    assert_eq!(source.line_above(at), None);
 }

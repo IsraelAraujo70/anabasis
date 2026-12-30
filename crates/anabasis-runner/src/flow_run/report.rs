@@ -368,15 +368,16 @@ pub(super) fn calls_of(line: &Value) -> Vec<Call> {
 impl ScenarioRun {
     pub(super) fn new(file: &FlowFile, stem: &str, i: usize) -> Self {
         let (text, line, regression) = file.scenario_text(i);
-        let place = |(text, line)| Place {
+        let place = |(text, line, other): (String, usize, Option<String>)| Place {
             text,
-            file: file.label().to_string(),
+            file: other.unwrap_or_else(|| file.label().to_string()),
             line,
         };
+        let scenario_file = file.scenario_file(i);
         let steps = file.scenes(i, DatabaseKind::default());
         ScenarioRun {
             name: format!("{stem}.{}", file.scenario_name(i)),
-            place: place((text, line)),
+            place: place((text, line, scenario_file.clone())),
             kind: match regression {
                 true => Kind::Regression,
                 false => Kind::Scenario,
@@ -394,7 +395,7 @@ impl ScenarioRun {
                     };
                     Some(ClaimRun {
                         kind,
-                        place: place((text.clone(), *line)),
+                        place: place((text.clone(), *line, scenario_file.clone())),
                         status: "not_reached",
                         seen: false,
                         expected: None,
@@ -858,7 +859,7 @@ impl FlowRun {
         scenarios: Vec<ScenarioRun>,
     ) -> Self {
         let rules = (file.nevers().into_iter().enumerate())
-            .map(|(n, (text, line))| {
+            .map(|(n, (text, line, other))| {
                 let all: Vec<&ScenarioRule> = scenarios.iter().map(|s| &s.rules[n]).collect();
                 let mut tried = Vec::new();
                 all.iter().for_each(|r| add_tried(&mut tried, &r.tried));
@@ -879,7 +880,7 @@ impl FlowRun {
                 RuleRun {
                     place: Place {
                         text,
-                        file: label.clone(),
+                        file: other.unwrap_or_else(|| label.clone()),
                         line,
                     },
                     status,

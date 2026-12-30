@@ -66,6 +66,9 @@ struct Place {
     column: usize,
     /// The line, to be shown.
     text: String,
+    /// Where the line begins in the text of the bundle, and where its file begins.
+    start: usize,
+    base: usize,
 }
 
 impl Text {
@@ -111,7 +114,23 @@ impl Text {
             line: self.text[base..start].matches('\n').count() + 1,
             column: self.text[start..at].chars().count() + 1,
             text: anabasis_core::redact::redact_text(self.text[start..end].trim()),
+            start,
+            base,
         }
+    }
+
+    /// The line of the place, and the file when it is not the one that was asked for.
+    fn spot(&self, at: At) -> (usize, Option<String>) {
+        let p = self.place(at);
+        let other = p.file != self.label;
+        (p.line, other.then_some(p.file))
+    }
+
+    /// The line above the one of `at`, in its own file.
+    fn line_above(&self, at: At) -> Option<&str> {
+        let p = self.place(at);
+        let before = self.text[p.base..p.start].strip_suffix('\n')?;
+        Some(before.rsplit('\n').next().unwrap_or(before))
     }
 
     fn say(&self, refusal: &Refusal) -> String {
@@ -243,9 +262,17 @@ fn check_files(program: &Program, path: &Path) -> Read<BTreeMap<String, provider
         }
     }
     for s in &program.stand_ins {
-        let file = project_of(path)
-            .join("providers")
-            .join(format!("{}.ts", s.name));
+        // The `providers/` where it always was; then that of the project, for a flow in a folder.
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let always = match is_flows(dir) {
+            true => dir.parent().unwrap_or(Path::new("")),
+            false => dir,
+        };
+        let mut file = always.join("providers").join(format!("{}.ts", s.name));
+        if !file.is_file() {
+            let project = project_of(path).join("providers");
+            file = project.join(format!("{}.ts", s.name));
+        }
         if s.has_modes {
             continue;
         }
@@ -395,9 +422,9 @@ impl FlowFile {
     }
 
     /// The step of a scenario by its number, from 0, as the file has it.
-    pub fn scene(&self, check: usize, step: usize) -> Option<(String, usize)> {
-        let (text, line, _) = self.scene_in(check, step)?;
-        Some((text, line))
+    pub fn scene(&self, check: usize, step: usize) -> Option<(String, usize, Option<String>)> {
+        let (text, line, file) = self.scene_in(check, step)?;
+        Some((text, line, (file != self.source.label).then_some(file)))
     }
 
     /// [`FlowFile::scene`], and the file that has it.
@@ -475,7 +502,6 @@ impl FlowFile {
     /// What the check is about, in the words of the file.
     pub fn about(&self, check: usize) -> About {
         let c = &self.model.checks[check];
-        let line = |at| self.source.place(at).line;
         About {
             file: self.source.label.clone(),
             rules: self.program.nevers.len(),
@@ -484,11 +510,13 @@ impl FlowFile {
                 .is_some_and(|(m, _)| self.program.mutants[m].finding),
             scenario: c.scenario.map(|i| {
                 let s = &self.program.scenarios[i];
-                (s.label.clone(), line(s.at))
+                let (line, file) = self.source.spot(s.at);
+                (s.label.clone(), line, file)
             }),
             mutant: c.mutant.map(|(m, _)| {
                 let m = &self.program.mutants[m];
-                (m.label.clone(), line(m.at))
+                let (line, file) = self.source.spot(m.at);
+                (m.label.clone(), line, file)
             }),
             breaks: c
                 .mutant
@@ -529,7 +557,7 @@ impl FlowFile {
     }
 
     /// What is probably a mistake: what nothing uses, and the guards in `idle`.
-    pub fn warnings(&self, idle: &[usize]) -> Vec<(String, usize)> {
+    pub fn warnings(&self, idle: &[usize]) -> Vec<Spot> {
         let mut all = self.program.warnings.clone();
         for g in idle {
             let guard = "this never refuses, in any order of events, so the design would be the \
@@ -539,16 +567,22 @@ impl FlowFile {
         all.sort();
         let place = |at| self.source.place(at);
         all.into_iter()
-            .map(|(at, says)| (format!("{says}: `{}`", place(at).text), place(at).line))
+            .map(|(at, says)| {
+                let (line, file) = self.source.spot(at);
+                (format!("{says}: `{}`", place(at).text), line, file)
+            })
             .collect()
     }
 
     /// The rules that no mutant breaks: nothing shows that they can catch something.
-    pub fn untested_rules(&self) -> Vec<(String, usize)> {
+    pub fn untested_rules(&self) -> Vec<Spot> {
         let nevers = self.program.nevers.iter().enumerate();
         nevers
             .filter(|(n, _)| !self.program.mutants.iter().any(|m| m.breaks.contains(n)))
-            .map(|(_, n)| (n.label.clone(), self.source.place(n.at).line))
+            .map(|(_, n)| {
+                let (line, file) = self.source.spot(n.at);
+                (n.label.clone(), line, file)
+            })
             .collect()
     }
 
@@ -624,6 +658,9 @@ impl FlowFile {
     }
 }
 
+/// A sentence of the file, its line, and the file when it is not the one that was asked for.
+pub type Spot = (String, usize, Option<String>);
+
 /// What one check of a flow file is about.
 #[derive(Debug, Clone)]
 pub struct About {
@@ -633,9 +670,9 @@ pub struct About {
     /// The mutant is a bug that is known and still open.
     pub finding: bool,
     /// The scenario that is followed, and its line.
-    pub scenario: Option<(String, usize)>,
+    pub scenario: Option<Spot>,
     /// The mutant that is on, and its line.
-    pub mutant: Option<(String, usize)>,
+    pub mutant: Option<Spot>,
     /// The sentence that the mutant must break.
     pub breaks: Option<String>,
 }
@@ -651,10 +688,15 @@ fn cfg_with_rules(cfg: &str, rules: &[&str]) -> String {
     format!("{}INVARIANTS\n  {}\n", &cfg[..end], rules.join("\n  "))
 }
 
-/// `anabasis` for `anabasis/flows/pay.ts` and for `anabasis/flows/pay/index.ts`, and its own
-/// folder for any other file.
+/// The folder that has `providers/` and `.dist` for a flow file: that of the nearest `flows`
+/// above it (`anabasis` for `anabasis/flows/pay.ts` and for `anabasis/flows/pay/index.ts`), and
+/// the folder of any other file. Never a `tests` folder: a flow is not one of its tests.
 fn project_of(path: &Path) -> PathBuf {
-    bundle::project_of(path)
+    let dir = path.parent().unwrap_or(Path::new(""));
+    match dir.ancestors().find(|up| is_flows(up)) {
+        Some(flows) => flows.parent().unwrap_or(Path::new("")).to_path_buf(),
+        None => dir.to_path_buf(),
+    }
 }
 
 /// The name of a flow file in `.dist` and in the model: `pay` for `flows/pay.ts`, for

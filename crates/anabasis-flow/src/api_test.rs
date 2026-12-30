@@ -1813,12 +1813,17 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
     /// The comment right above the line, or the line itself.
     fn step_name(&self) -> String {
         let place = self.source.place(self.line);
-        let above = (place.line.checked_sub(2)).and_then(|n| self.source.text.lines().nth(n));
+        let above = self.source.line_above(self.line);
         let says = match above.and_then(|l| l.trim().strip_prefix("//")) {
             Some(comment) if !comment.trim().is_empty() => comment.trim(),
             _ => place.text.trim(),
         };
-        format!("line {}: {}", place.line, says.replace("{{", "{ {"))
+        // A step of a file that the test imports says whose line it is.
+        let whose = match place.file == self.source.label {
+            true => String::new(),
+            false => format!("{} ", place.file),
+        };
+        format!("{whose}line {}: {}", place.line, says.replace("{{", "{ {"))
     }
 
     fn push(&mut self, here: At, step: Step) -> Read<From> {

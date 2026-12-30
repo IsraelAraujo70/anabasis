@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use super::FlowFile;
+use super::ast::At;
 use super::steps::Var;
 use super::tla::{FOUND, Is, Told};
 use anabasis_core::redact;
@@ -71,6 +72,9 @@ pub struct Change {
     pub to: String,
     /// The lines that may have done it.
     pub lines: Vec<usize>,
+    /// Those in another file than the story's, as `file:line`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<String>,
 }
 
 impl Story {
@@ -127,7 +131,9 @@ impl Story {
                 let _ = writeln!(out, "       {said}");
             }
             for c in &m.changes {
-                let lines: Vec<_> = c.lines.iter().map(|l| format!("line {l}")).collect();
+                let lines: Vec<_> = (c.lines.iter().map(|l| format!("line {l}")))
+                    .chain(c.elsewhere.iter().cloned())
+                    .collect();
                 let _ = writeln!(
                     out,
                     "       {}: {} -> {}   ({})",
@@ -151,11 +157,16 @@ pub struct Growth {
     pub steps: usize,
     /// Every line that changes it.
     pub lines: Vec<usize>,
+    /// Those in another file than the one that was asked for, as `file:line`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<String>,
 }
 
 impl Growth {
     pub fn say(&self) -> String {
-        let lines: Vec<_> = self.lines.iter().map(|l| format!("line {l}")).collect();
+        let lines: Vec<_> = (self.lines.iter().map(|l| format!("line {l}")))
+            .chain(self.elsewhere.iter().cloned())
+            .collect();
         format!(
             "`{}` grows: it is {} after {} steps ({}). Give the flow a `times`, or change it only \
              under a condition that ends",
@@ -250,6 +261,23 @@ fn in_file(mut steps: Vec<Moment>, file: &str) -> Vec<Moment> {
 }
 
 impl FlowFile {
+    /// The lines of these places that are in `file`, and the others as `file:line`.
+    fn lines_in<'a>(
+        &self,
+        places: impl Iterator<Item = &'a At>,
+        file: &str,
+    ) -> (Vec<usize>, Vec<String>) {
+        let (mut here, mut elsewhere) = (Vec::new(), Vec::new());
+        for at in places {
+            let p = self.source.place(*at);
+            match p.file == file {
+                true => here.push(p.line),
+                false => elsewhere.push(format!("{}:{}", p.file, p.line)),
+            }
+        }
+        (here, elsewhere)
+    }
+
     /// The counterexample `trace`, which ends where `invariant` is violated.
     /// `None` when it is not about a rule of the file.
     pub fn story(&self, trace: &[TraceStep], invariant: &str) -> Option<Story> {
@@ -298,7 +326,6 @@ impl FlowFile {
 
     /// What each step of a trace is. `None` when one is not of the file.
     fn moments(&self, trace: &[TraceStep]) -> Option<Vec<Moment>> {
-        let line = |at| self.source.place(at).line;
         let mut steps = Vec::new();
         for pair in trace.windows(2) {
             let [before, after] = pair else { continue };
@@ -315,6 +342,7 @@ impl FlowFile {
                 None => model.actions.iter().position(|a| a.name == name)?,
             };
             let action = &model.actions[f];
+            let acting_file = self.source.place(action.at).file;
             let flow = &self.program.flows[action.flow];
             let (mut row, mut run) = (None, None);
             if let Some(Told::Nothing(_, id)) = told {
@@ -387,11 +415,14 @@ impl FlowFile {
                         false => value,
                     };
                     let places = self.changes[f].get(&Var::Field(e, field));
+                    let (lines, elsewhere) =
+                        self.lines_in(places.into_iter().flatten(), &acting_file);
                     changes.push(Change {
                         what: format!("{}.{field_name}", id.as_ref().unwrap_or(&entity.name)),
                         from: shown(from),
                         to: shown(to),
-                        lines: places.into_iter().flatten().map(|at| line(*at)).collect(),
+                        lines,
+                        elsewhere,
                     });
                 }
             }
@@ -439,9 +470,11 @@ impl FlowFile {
             |(_, value): &(Vec<String>, String)| value.parse::<i64>().map_or(0, i64::unsigned_abs);
         let (row, to) = cells(value).into_iter().max_by_key(largest)?;
         let places = self.changes.iter().filter_map(|c| c.get(&var)).flatten();
-        let mut lines: Vec<_> = places.map(|at| self.source.place(*at).line).collect();
+        let (mut lines, mut elsewhere) = self.lines_in(places, &self.source.label);
         lines.sort_unstable();
         lines.dedup();
+        elsewhere.sort_unstable();
+        elsewhere.dedup();
         Some(Growth {
             what: match var {
                 Var::Field(e, f) => {
@@ -454,6 +487,7 @@ impl FlowFile {
             to,
             steps: trace.len() - 1,
             lines,
+            elsewhere,
         })
     }
 }

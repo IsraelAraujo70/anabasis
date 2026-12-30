@@ -633,7 +633,7 @@ pub fn write(
             let place = source.place(action.at);
             out.push_str(&format!(
                 "\n\\* {}:{}  {}\n{head} ==\n",
-                source.label, place.line, place.text
+                place.file, place.line, place.text
             ));
             let (at, slot) = (&waiting.at, waiting.slot());
             let mut guards = Vec::new();
@@ -715,7 +715,7 @@ pub fn write(
         let place = source.place(rule.at);
         out.push_str(&format!(
             "\n\\* {}:{}  {}\n{} == ~{}\n",
-            source.label,
+            place.file,
             place.line,
             place.text,
             rules[n],

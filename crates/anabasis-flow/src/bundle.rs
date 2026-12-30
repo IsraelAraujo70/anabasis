@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Result, bail};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as ts;
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
 use super::Text;
@@ -58,13 +59,21 @@ pub struct Bundle {
     pub calls: BTreeSet<String>,
 }
 
-/// The folder that holds `flows/`, `tests/` and `providers/` for a file in any of them, at any
-/// depth; the folder of the file when it is in none.
-pub fn project_of(path: &Path) -> PathBuf {
-    let dir = path.parent().unwrap_or(Path::new(""));
+/// How deep a chain of imports may go: past it there is a mistake, and no stack for it.
+const MAX_DEPTH: usize = 64;
+
+/// The folder that a file may import from: the one that holds the nearest `flows/` or `tests/`
+/// above it, and never past the folder of the repository (`.git`) or of `anabasis.yaml`. The
+/// folder of the file when it is in none. `path` is a real path: a link is followed first.
+pub fn root_of(path: &Path) -> PathBuf {
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = real.parent().unwrap_or(Path::new("/"));
     for up in dir.ancestors() {
         if up.file_name().is_some_and(|n| n == "flows" || n == "tests") {
-            return up.parent().unwrap_or(Path::new("")).to_path_buf();
+            return up.parent().unwrap_or(up).to_path_buf();
+        }
+        if up.join(".git").exists() || up.join("anabasis.yaml").is_file() {
+            return up.to_path_buf();
         }
     }
     dir.to_path_buf()
@@ -109,19 +118,14 @@ struct Loader {
     /// Each constant, and the statement that declares it when it is the only one in it.
     constants: HashMap<String, (Value, Option<Statement>)>,
     covers: Vec<Vec<Value>>,
+    /// Each place that reads a name other than in a `covers`.
+    references: Vec<(String, Loc)>,
     calls: BTreeSet<String>,
 }
 
 /// Reads `entry` and what it imports. `label` is how messages name `entry`.
 pub fn load(entry: &Path, label: &str) -> Result<Bundle> {
-    let project = project_of(entry);
-    let project = match project.as_os_str().is_empty() {
-        true => Path::new("."),
-        false => &project,
-    };
-    let root = project
-        .canonicalize()
-        .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", project.display()))?;
+    let root = root_of(entry);
     let mut loader = Loader {
         root,
         sources: Vec::new(),
@@ -130,16 +134,32 @@ pub fn load(entry: &Path, label: &str) -> Result<Bundle> {
         stack: Vec::new(),
         constants: HashMap::new(),
         covers: Vec::new(),
+        references: Vec::new(),
         calls: BTreeSet::new(),
     };
     loader.visit(entry, label.to_string())?;
     let (covers, used) = loader.covers()?;
-    // What only `covers` reads is not part of the flow: lists are not a value of one.
+    // What only `covers` reads is not part of the flow: a list is not a value of one.
     for name in used {
-        if let Some((_, Some((source, start, end)))) = loader.constants.get(&name).cloned()
-            && let Some(m) = loader.modules.iter_mut().find(|m| m.source == source)
-        {
-            blank(&mut m.text, start, end);
+        let Some((value, span)) = loader.constants.get(&name).cloned() else {
+            continue;
+        };
+        let elsewhere = loader.references.iter().find(|(n, _)| *n == name);
+        match (elsewhere, value, span) {
+            (Some((_, at)), Value::List(_), _) => {
+                let message = format!(
+                    "'{name}' is a list that `covers` reads, and a flow has no list value: use \
+                     another name for what this reads"
+                );
+                return Err(loader.say(*at, message));
+            }
+            // A text that is also read by the file stays in it.
+            (Some(_), ..) | (None, _, None) => {}
+            (None, _, Some((source, start, end))) => {
+                if let Some(m) = loader.modules.iter_mut().find(|m| m.source == source) {
+                    blank(&mut m.text, start, end);
+                }
+            }
         }
     }
     let (calls, modules) = (loader.calls, loader.modules);
@@ -191,16 +211,18 @@ fn blank(text: &mut String, from: usize, to: usize) {
 }
 
 /// `a/./b/../c` as `a/c`.
-fn normal(path: &Path) -> PathBuf {
+pub(crate) fn normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+            // `..` only takes away a name: another `..` stays.
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                _ => out.push(".."),
+            },
             part => out.push(part),
         }
     }
@@ -233,7 +255,8 @@ impl Loader {
         }
         let read = std::fs::read(&canonical)
             .map_err(|e| anyhow::anyhow!("failed to read '{label}': {e}"))?;
-        let original = String::from_utf8_lossy(&read)
+        let original = String::from_utf8(read)
+            .map_err(|_| anyhow::anyhow!("'{label}' is not valid UTF-8"))?
             .trim_start_matches('\u{feff}')
             .to_string();
         let source = self.sources.len();
@@ -282,6 +305,12 @@ impl Loader {
                 ),
             ));
         };
+        if self.stack.len() >= MAX_DEPTH {
+            return Err(self.say(
+                at,
+                format!("files import files more than {MAX_DEPTH} deep: that is a mistake"),
+            ));
+        }
         let target = file
             .canonicalize()
             .map_err(|e| anyhow::anyhow!("failed to read '{label}': {e}"))?;
@@ -328,6 +357,14 @@ impl Loader {
                     let from = i.source.value.display().to_string();
                     let from = from.as_str();
                     if from == "anabasis" {
+                        for spec in i.specifiers.iter().flatten() {
+                            if let ts::ImportDeclarationSpecifier::ImportSpecifier(spec) = spec
+                                && spec.imported.name() == "covers"
+                                && spec.local.name != "covers"
+                            {
+                                return Err(self.say(here(spec.span.start), COVERS_ALONE));
+                            }
+                        }
                         continue;
                     }
                     if !is_local(from) {
@@ -378,13 +415,13 @@ impl Loader {
                         blank(&mut text, start, e.span.end as usize);
                     }
                     if let ts::Declaration::VariableDeclaration(v) = &e.declaration {
-                        self.constants(v, source);
+                        self.constants(v, source)?;
                     }
                 }
                 ts::Statement::TSInterfaceDeclaration(i) if !is_entry => {
                     blank(&mut text, i.span.start as usize, i.span.end as usize);
                 }
-                ts::Statement::VariableDeclaration(v) => self.constants(v, source),
+                ts::Statement::VariableDeclaration(v) => self.constants(v, source)?,
                 ts::Statement::ExportNamedDeclaration(e) => {
                     for spec in &e.specifiers {
                         let name = spec.local.name().to_string();
@@ -459,10 +496,33 @@ impl Loader {
                 _ => {}
             }
         }
+        // Where a name is read other than by `covers`, and a `covers` that is not at the top.
+        let mut refs = Refs::default();
+        for s in &program.body {
+            let skip = match s {
+                ts::Statement::ExpressionStatement(e) => is_covers_call(&e.expression),
+                ts::Statement::ExportNamedDeclaration(_) => true,
+                ts::Statement::VariableDeclaration(v) => is_list_constant(v),
+                ts::Statement::ExportDeclaration(e) => match &e.declaration {
+                    ts::Declaration::VariableDeclaration(v) => is_list_constant(v),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !skip {
+                refs.visit_statement(s);
+            }
+        }
+        if let Some(at) = refs.covers.first() {
+            return Err(self.say(here(*at), COVERS_ALONE));
+        }
+        for (name, at) in refs.names {
+            self.references.push((name, here(at)));
+        }
         Ok((text, exports))
     }
 
-    fn constants(&mut self, v: &ts::VariableDeclaration, source: usize) {
+    fn constants(&mut self, v: &ts::VariableDeclaration, source: usize) -> Result<()> {
         for d in &v.declarations {
             if let (ts::BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) {
                 let value = value(init, &|at| Loc { source, at });
@@ -471,11 +531,23 @@ impl Loader {
                     v.span.start as usize,
                     v.span.end as usize,
                 ));
-                self.constants
-                    .entry(id.name.to_string())
-                    .or_insert((value, span));
+                let name = id.name.to_string();
+                if self.constants.contains_key(&name) {
+                    // One of them would silently win in what `covers` reads.
+                    let at = Loc {
+                        source,
+                        at: id.span.start,
+                    };
+                    let message = format!(
+                        "'{name}' is declared twice: the names of all files are one set, so two \
+                         files cannot each have a constant with this name"
+                    );
+                    return Err(self.say(at, message));
+                }
+                self.constants.insert(name, (value, span));
             }
         }
+        Ok(())
     }
 
     /// The paths of every `covers(...)`: valid, without repeats, in order.
@@ -535,7 +607,7 @@ impl Loader {
         let trimmed = path.trim_end_matches('/');
         let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
         let bad = |why: &str| self.say(at, format!("'{path}' is not a path to cover: {why}"));
-        if trimmed.is_empty() {
+        if trimmed.trim().is_empty() {
             return Err(bad("it is empty"));
         }
         if path.starts_with('/') || path.starts_with('\\') || path.chars().nth(1) == Some(':') {
@@ -558,6 +630,8 @@ impl Loader {
     }
 }
 
+const COVERS_ALONE: &str = "`covers(...)` is a line of its own at the top of the file, called \
+                            by that name: it is not read anywhere else";
 const NOT_READ: &str = "`covers` takes texts: `covers('src/orders')`, or a constant of the files \
                         that is a text or a list of texts";
 const SPREAD: &str = "`...` goes before a list of texts";
@@ -642,4 +716,50 @@ fn value(e: &ts::Expression, place: &impl Fn(u32) -> Loc) -> Value {
         ts::Expression::ParenthesizedExpression(p) => value(&p.expression, place),
         other => Value::Other(place(other.span().start)),
     }
+}
+
+fn is_covers_call(e: &ts::Expression) -> bool {
+    matches!(e, ts::Expression::CallExpression(c)
+        if matches!(&c.callee, ts::Expression::Identifier(i) if i.name == "covers"))
+}
+
+fn is_list_constant(v: &ts::VariableDeclaration) -> bool {
+    fn list(e: &ts::Expression) -> bool {
+        match e {
+            ts::Expression::ArrayExpression(_) => true,
+            ts::Expression::TSAsExpression(a) => list(&a.expression),
+            ts::Expression::TSSatisfiesExpression(a) => list(&a.expression),
+            ts::Expression::ParenthesizedExpression(p) => list(&p.expression),
+            _ => false,
+        }
+    }
+    !v.declarations.is_empty()
+        && v.declarations
+            .iter()
+            .all(|d| d.init.as_ref().is_some_and(list))
+}
+
+/// The names that a file reads, and the `covers` calls that are not a statement of their own.
+#[derive(Default)]
+struct Refs {
+    names: Vec<(String, u32)>,
+    covers: Vec<u32>,
+}
+
+impl<'a> Visit<'a> for Refs {
+    fn visit_identifier_reference(&mut self, it: &ts::IdentifierReference<'a>) {
+        self.names.push((it.name.to_string(), it.span.start));
+    }
+
+    fn visit_call_expression(&mut self, it: &ts::CallExpression<'a>) {
+        if is_covers_call_of(it) {
+            self.covers.push(it.span.start);
+            return;
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+fn is_covers_call_of(c: &ts::CallExpression) -> bool {
+    matches!(&c.callee, ts::Expression::Identifier(i) if i.name == "covers")
 }

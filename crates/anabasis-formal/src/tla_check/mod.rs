@@ -161,7 +161,7 @@ fn run_flows_of(dir: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Resul
         if entry.kind != flow::covers::Kind::Flow {
             continue;
         }
-        let name = flow::covers::name_in(dir, &entry.file);
+        let name = flow::dist_name(&entry.file);
         if !seen.insert(name.clone()) {
             bail!("two flow files of '{}' are named '{name}'", dir.display());
         }
@@ -182,10 +182,14 @@ fn run_flows_of(dir: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Resul
 
 /// The check of a model, or those of a flow file.
 fn checks_of(spec: &Path, cfg: PathBuf, is_flow: bool) -> Vec<Check> {
-    let name = spec
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "model".into());
+    // `order` for `flows/order.ts` and for `flows/order/index.ts`, wherever it is checked from.
+    let name = match is_flow {
+        true => flow::dist_name(spec),
+        false => spec
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".into()),
+    };
     let check = check_of(spec, cfg, name);
     match is_flow {
         true => check.of_flow(),

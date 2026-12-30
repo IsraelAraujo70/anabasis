@@ -576,9 +576,13 @@ impl Look {
         let all: Vec<_> = nevers
             .filter(|(_, said)| said.verdict == Verdict::Broken)
             .map(|(never, said)| {
-                let line = self.file.source.place(never.at).line;
+                let (line, file) = self.file.source.spot(never.at);
+                let at = match file {
+                    Some(file) => format!("{file}:{line}"),
+                    None => format!("line {line}"),
+                };
                 let read = self.shown(seen, Some(said));
-                format!("'{}' happened (line {line}): {read}", never.label)
+                format!("'{}' happened ({at}): {read}", never.label)
             })
             .collect();
         (!all.is_empty()).then(|| all.join("; "))

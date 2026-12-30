@@ -2394,9 +2394,11 @@ all of them and two files cannot declare the same one. A module has `export cons
 `as` is not accepted, because the names are one set. It may call `never(...)`, `flow(...)` and the others too.
 Each file imports the words of `'anabasis'` that it uses.
 
-- An import has to stay in the project folder, the one that holds `flows/`, `tests/` and `providers/`, also by a
-  link, and files may not import each other: both are exit `3`, and the second says the cycle,
-  `a.ts -> b.ts -> a.ts`. An import that is not `'anabasis'` nor of the project is exit `3`. So is a name that the
+- An import has to stay in the project folder, the one that holds the nearest `flows/` or `tests/` above the
+  file (never past the folder with `.git` or `anabasis.yaml`), also by a link; files may not import each other,
+  and a chain of imports is at most 64 files deep: all are exit `3`, and a cycle is told,
+  `a.ts -> b.ts -> a.ts`. A `.ts` that is not UTF-8 is exit `3`. A flow finds `providers/<name>.ts` in the folder
+  where it always was (`../providers` of `flows/`, the folder of any other file), and then in that of the project. An import that is not `'anabasis'` nor of the project is exit `3`. So is a name that the
   file does not export.
 - An error, and a counterexample, say the file and the line where it is: `flows/order/rules.ts:3`. The result
   of `check` is of what all the files say, so an edit of an imported file that changes nothing of the model
@@ -2409,8 +2411,10 @@ Each file imports the words of `'anabasis'` that it uses.
 - **`covers(...paths)`** says which paths of the repository the flow covers (the CI chooses what to run by it).
   It takes texts, or a constant of the files that is a text or a list of texts, `covers(...PATHS)`, and may be
   called more than once and in any file. A path is relative to the root of the repository, not empty, with no
-  `/` before and no `..`: else exit `3`. A constant that only `covers` reads is not part of the flow.
-  `validate --covers` says them ([6.2](#62-subcommands)).
+  `/` before and no `..`: else exit `3`. A constant that only `covers` reads is not part of the flow; a text that the file also reads stays in it,
+  a list cannot be both (exit `3`). Two files cannot declare a constant with the same name, and `covers` is
+  always a statement of its own at the top, called by that name. A folder that `check` or `validate --covers`
+  reads may not have a link to a file outside of it. `validate --covers` says them ([6.2](#62-subcommands)).
 
 #### 6.4.2 `run` of a Flow File (experimental)
 

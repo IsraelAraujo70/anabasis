@@ -43,7 +43,15 @@ pub struct Report {
 /// Every `.ts` file of a folder, and of the folders inside it, in order of name. Folders that
 /// start with a `.`, `node_modules` and links to folders are left out.
 pub fn ts_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let root = dir
+        .canonicalize()
+        .with_context(|| format!("failed to read directory '{}'", dir.display()))?;
     let mut out = Vec::new();
+    files_in(dir, &root, &mut out)?;
+    Ok(out)
+}
+
+fn files_in(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let ctx = || format!("failed to read directory '{}'", dir.display());
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .with_context(ctx)?
@@ -57,16 +65,19 @@ pub fn ts_files(dir: &Path) -> Result<Vec<PathBuf>> {
         let kind = entry.file_type().with_context(ctx)?;
         if kind.is_dir() {
             if !name.starts_with('.') && name != "node_modules" {
-                out.extend(ts_files(&path)?);
+                files_in(&path, root, out)?;
             }
         } else if name.ends_with(".ts") && !name.ends_with(".d.ts") {
-            // A link to a file is read, and the project folder holds what it leads to.
+            // A link to a file is read only when what it leads to is in the folder.
             if path.is_file() {
-                out.push(path);
+                match path.canonicalize() {
+                    Ok(real) if real.starts_with(root) => out.push(path),
+                    _ => bail!("{}: link points outside the folder", path.display()),
+                }
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// What a file of `.ts` is, and what it covers; `None` for a module.
@@ -116,6 +127,10 @@ pub fn entries(target: &Path) -> Result<Vec<Entry>> {
     Ok(all)
 }
 
+fn redact(path: &str) -> String {
+    anabasis_core::redact::redact_text(path)
+}
+
 /// `validate --covers`.
 pub fn report(target: &Path) -> Result<Report> {
     if !target.exists() {
@@ -123,27 +138,17 @@ pub fn report(target: &Path) -> Result<Report> {
     }
     let files = entries(target)?;
     let all: BTreeSet<&String> = files.iter().flat_map(|e| &e.covers).collect();
-    let covers = all.into_iter().cloned().collect();
+    let covers = all.into_iter().map(|p| redact(p)).collect();
+    let files = files
+        .into_iter()
+        .map(|mut e| {
+            e.covers = e.covers.iter().map(|p| redact(p)).collect();
+            e
+        })
+        .collect();
     Ok(Report {
         target: target.to_path_buf(),
         files,
         covers,
     })
-}
-
-/// The name of a flow of a folder in its checks: `order` for `order.ts`, `order/index.ts` and
-/// `order/order.ts`, and `order-refund` for `order/refund.ts`.
-pub fn name_in(dir: &Path, file: &Path) -> String {
-    let relative = file.strip_prefix(dir).unwrap_or(file).with_extension("");
-    let mut parts: Vec<String> = relative
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if parts.len() > 1 && (parts.last().is_some_and(|l| l == "index")) {
-        parts.pop();
-    }
-    if parts.len() > 1 && parts[parts.len() - 1] == parts[parts.len() - 2] {
-        parts.pop();
-    }
-    parts.join("-")
 }

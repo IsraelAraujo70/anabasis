@@ -83,11 +83,19 @@ impl FlowFile {
         (s.label.clone(), self.source.place(s.at).line, s.regression)
     }
 
-    /// Each `never`, with its line.
-    pub fn nevers(&self) -> Vec<(String, usize)> {
+    /// The file of a scenario, and so of its steps, when it is not the one that was asked for.
+    pub fn scenario_file(&self, i: usize) -> Option<String> {
+        self.source.spot(self.program.scenarios[i].at).1
+    }
+
+    /// Each `never`, with its line and its file when it is not the one that was asked for.
+    pub fn nevers(&self) -> Vec<super::Spot> {
         let nevers = self.program.nevers.iter();
         nevers
-            .map(|n| (n.label.clone(), self.source.place(n.at).line))
+            .map(|n| {
+                let (line, file) = self.source.spot(n.at);
+                (n.label.clone(), line, file)
+            })
             .collect()
     }
 

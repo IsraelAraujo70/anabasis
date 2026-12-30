@@ -748,3 +748,183 @@ fn a_flow_in_a_folder_finds_its_providers_its_setup_and_has_its_own_model() {
         write(dir.path(), &files);
     }
 }
+
+/// What was told as the line of the entry file when it was a line of a module.
+#[test]
+fn a_scenario_a_rule_and_a_warning_of_a_module_say_their_own_file() {
+    let dir = project(&[
+        ("anabasis/flows/order/model.ts", MODEL),
+        (
+            "anabasis/flows/order/add.ts",
+            "import { flow, POST } from 'anabasis'\nimport { w } from './model'\nexport const add = flow('add', { times: 3 }, async () => {\n  await POST('/add')\n  w.n += 1\n})\n",
+        ),
+        ("anabasis/flows/order/rules.ts", RULES),
+        (
+            "anabasis/flows/order/scen.ts",
+            "import { regression } from 'anabasis'\nimport { add } from './add'\n\n\nregression('one add', async () => {\n  await add()\n})\n",
+        ),
+        (
+            "anabasis/flows/order/index.ts",
+            "import './add'\nimport './rules'\nimport './scen'\n",
+        ),
+    ]);
+    let out = anabasis(dir.path(), &["check", "anabasis/flows/order/index.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report = json(&out);
+    let untested = &report["checks"][0]["flow"]["untested"][0];
+    assert_eq!(
+        untested["file"], "anabasis/flows/order/rules.ts",
+        "{untested}"
+    );
+    assert_eq!(untested["line"], 3);
+    let scenario = &report["checks"][1]["flow"]["scenario"];
+    assert_eq!(
+        scenario["file"], "anabasis/flows/order/scen.ts",
+        "{scenario}"
+    );
+    assert_eq!(scenario["line"], 5);
+}
+
+#[test]
+fn a_flow_is_named_the_same_from_its_file_its_folder_and_its_parent() {
+    let dir = project(&order());
+    for target in [
+        "anabasis/flows/order/index.ts",
+        "anabasis/flows/order",
+        "anabasis/flows",
+    ] {
+        let out = anabasis(dir.path(), &["check", target]);
+        assert_eq!(code(&out), 0, "{target}\n{}", stderr(&out));
+        let report = json(&out);
+        let names: Vec<_> = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["order", "order.one_add"], "{target}");
+        let out = anabasis(dir.path(), &["check", target, "--name", "order.one_add"]);
+        assert_eq!(code(&out), 0, "{target}\n{}", stderr(&out));
+    }
+}
+
+/// These passed before files could import: a `tests` or a `flows` folder above must not change them.
+#[test]
+fn a_flow_that_found_its_providers_beside_it_still_does() {
+    let shop = include_str!("fixtures/flow/scenarios/shop.ts");
+    let flow = format!("import {{ answers }} from 'anabasis'\nanswers(charge, 'bank')\n{shop}");
+    for folder in ["tests/e2e", "flows/pay/models", "anabasis/flows/pay/models"] {
+        let shop_ts = format!("{folder}/shop.ts");
+        let bank_ts = format!("{folder}/providers/bank.ts");
+        let dir = project(&[(&shop_ts, &flow), (&bank_ts, BANK)]);
+        let out = anabasis(dir.path(), &["check", &shop_ts]);
+        assert_eq!(code(&out), 0, "{folder}\n{}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_file_is_read_from_a_folder_above_with_dots_in_the_path() {
+    let dir = project(&[
+        ("q/anabasis/flows/a.ts", &format!("import './m'\n{FLAT}")),
+        ("q/anabasis/flows/m.ts", "export const x = 1\n"),
+        ("x/y/keep", ""),
+    ]);
+    let out = anabasis(
+        &dir.path().join("x/y"),
+        &["validate", "--covers", "../../q/anabasis/flows/a.ts"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = anabasis(
+        &dir.path().join("x/y"),
+        &["check", "../../q/anabasis/flows/a.ts"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
+
+#[test]
+fn a_constant_of_two_files_a_covers_that_is_not_alone_and_bad_bytes_are_refused() {
+    let dir = project(&[
+        (
+            "anabasis/flows/m.ts",
+            "export const DIR = 'src/billing'\ncovers(DIR)\n",
+        ),
+        (
+            "anabasis/flows/a.ts",
+            &format!("import './m'\nconst DIR = 'src/orders'\ncovers(DIR)\n{FLAT}"),
+        ),
+    ]);
+    let out = anabasis(dir.path(), &["validate", "--covers", "anabasis/flows/a.ts"]);
+    assert_eq!(code(&out), 3);
+    assert!(
+        stderr(&out).contains("'DIR' is declared twice"),
+        "{}",
+        stderr(&out)
+    );
+
+    for (text, says) in [
+        ("(covers('x'))", "a line of its own"),
+        ("if (true) { covers('x') }", "a line of its own"),
+        ("covers(' ')", "it is empty"),
+        ("covers('src/x?token=abcdefgh1234')", ""),
+    ] {
+        let flow = format!("{FLAT}{text}\n");
+        let dir = project(&[("anabasis/flows/f.ts", &flow)]);
+        let out = anabasis(dir.path(), &["validate", "--covers", "anabasis/flows/f.ts"]);
+        if says.is_empty() {
+            // A path with a secret in it is not printed.
+            assert_eq!(code(&out), 0, "{}", stderr(&out));
+            let told = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(!told.contains("abcdefgh1234"), "{told}");
+        } else {
+            assert_eq!(code(&out), 3, "{text}");
+            assert!(stderr(&out).contains(says), "{text}\n{}", stderr(&out));
+            let out = anabasis(dir.path(), &["check", "anabasis/flows/f.ts"]);
+            assert_eq!(code(&out), 3, "{text}");
+        }
+    }
+
+    let dir = project(&[("anabasis/flows/f.ts", FLAT)]);
+    std::fs::write(dir.path().join("anabasis/flows/f.ts"), b"// \xff\n").unwrap();
+    let out = anabasis(dir.path(), &["validate", "--covers", "anabasis/flows/f.ts"]);
+    assert_eq!(code(&out), 3);
+    assert!(stderr(&out).contains("not valid UTF-8"), "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_folder_to_a_file_outside_is_not_an_entry() {
+    let dir = project(&[("outside/f.ts", FLAT), ("anabasis/flows/ok.ts", FLAT)]);
+    std::os::unix::fs::symlink(
+        dir.path().join("outside/f.ts"),
+        dir.path().join("anabasis/flows/link.ts"),
+    )
+    .unwrap();
+    for args in [
+        &["check", "anabasis/flows"][..],
+        &["validate", "--covers", "anabasis/flows"][..],
+    ] {
+        let out = anabasis(dir.path(), args);
+        assert_eq!(code(&out), 3, "{args:?}\n{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("link points outside"),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn a_constant_of_covers_that_the_file_reads_says_so() {
+    let flow = format!("{FLAT}const DIRS = ['src/a']\ncovers(DIRS)\nconst n = DIRS\n");
+    let dir = project(&[("anabasis/flows/f.ts", &flow)]);
+    let out = anabasis(dir.path(), &["check", "anabasis/flows/f.ts"]);
+    assert_eq!(code(&out), 3);
+    assert!(
+        json(&out)["checks"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is a list that `covers` reads"),
+        "{}",
+        json(&out)
+    );
+}
