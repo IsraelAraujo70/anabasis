@@ -461,14 +461,16 @@ jobs:
             if [ -z "$published" ]; then
               # crates.io takes a burst of 5 new crates, then 1 more every 10
               # minutes, and answers 429 past that: wait and try the crate again.
+              # The log stays outside the checkout: cargo publish refuses a dirty tree.
+              log="${RUNNER_TEMP:-/tmp}/publish.log"
               attempt=1
               while :; do
-                if cargo publish --locked -p "$crate" >publish.log 2>&1; then
-                  cat publish.log
+                if cargo publish --locked -p "$crate" >"$log" 2>&1; then
+                  cat "$log"
                   break
                 fi
-                cat publish.log >&2
-                if ! grep -qiE 'status 429|429 too many requests|too many requests|rate limit' publish.log; then
+                cat "$log" >&2
+                if ! grep -qiE 'status 429|429 too many requests|too many requests|rate limit' "$log"; then
                   echo "cargo publish of $crate failed, not because of the rate limit" >&2
                   exit 1
                 fi
