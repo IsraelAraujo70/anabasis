@@ -717,7 +717,11 @@ impl CheckOutput {
         }
         let warnings: Vec<String> = (self.checks.iter())
             .filter_map(|c| c.flow.as_ref())
-            .flat_map(|f| f.warnings.iter().map(|s| (&f.file, s)))
+            .flat_map(|f| {
+                f.warnings
+                    .iter()
+                    .map(|s| (s.file.as_ref().unwrap_or(&f.file), s))
+            })
             .map(|(file, s)| format!("- {}:{} {}\n", md_cell(file), s.line, md_cell(&s.text)))
             .collect();
         if !warnings.is_empty() {
@@ -727,7 +731,11 @@ impl CheckOutput {
         }
         let untested: Vec<String> = (self.checks.iter())
             .filter_map(|c| c.flow.as_ref())
-            .flat_map(|f| f.untested.iter().map(|s| (&f.file, s)))
+            .flat_map(|f| {
+                f.untested
+                    .iter()
+                    .map(|s| (s.file.as_ref().unwrap_or(&f.file), s))
+            })
             .map(|(file, s)| format!("- {}:{} '{}'\n", md_cell(file), s.line, md_cell(&s.text)))
             .collect();
         if !untested.is_empty() {

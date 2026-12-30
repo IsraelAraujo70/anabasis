@@ -86,7 +86,7 @@ pub fn load_as(path: &Path, config: &ProjectConfig, stem: &str) -> Result<Loaded
     let bundle = super::bundle::load(path, &path.display().to_string())?;
     let (files, covers) = (bundle.files.clone(), bundle.covers.clone());
     let source = Text::bundled(bundle, &path.display().to_string());
-    let specs = match read(&source, path, stem, config) {
+    let specs = match read(&source, stem, config) {
         Ok(specs) => specs,
         Err(refusal) => bail!("{}", source.say(&refusal)),
     };
@@ -102,15 +102,10 @@ pub fn load_as(path: &Path, config: &ProjectConfig, stem: &str) -> Result<Loaded
     })
 }
 
-fn read(
-    source: &Text,
-    path: &Path,
-    stem: &str,
-    config: &ProjectConfig,
-) -> Read<Vec<ReproductionSpec>> {
+fn read(source: &Text, stem: &str, config: &ProjectConfig) -> Read<Vec<ReproductionSpec>> {
     let allocator = Allocator::default();
     let program = parse(&allocator, &source.text)?;
-    let mut r = Reader::new(source, path, config);
+    let mut r = Reader::new(source, config);
     r.top(&program)?;
     let tests = std::mem::take(&mut r.tests);
     if tests.is_empty() {
@@ -337,7 +332,6 @@ struct Asked {
 
 struct Reader<'b, 'a, 'c> {
     source: &'c Text,
-    path: &'c Path,
     config: &'c ProjectConfig,
     imported: HashSet<String>,
     top: Env<'b, 'a>,
@@ -358,10 +352,9 @@ struct Reader<'b, 'a, 'c> {
 type Args<'b, 'a> = &'b [ts::Argument<'a>];
 
 impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
-    fn new(source: &'c Text, path: &'c Path, config: &'c ProjectConfig) -> Self {
+    fn new(source: &'c Text, config: &'c ProjectConfig) -> Self {
         Reader {
             source,
-            path,
             config,
             imported: HashSet::new(),
             top: Rc::default(),
@@ -1400,7 +1393,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 Ok(Value::Nothing)
             }
             ("setup", [Value::Data(Json::String(file))]) => {
-                let from = self.path.parent().unwrap_or(Path::new("")).join(&*file);
+                let from = self.source.dir_of(here).join(&*file);
                 match self.requires.add_setup(&from) {
                     Ok(()) => Ok(Value::Nothing),
                     Err(e) => refuse(here, format!("{e:#}")),

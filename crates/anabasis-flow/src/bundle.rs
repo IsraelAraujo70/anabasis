@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Result, bail};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as ts;
-use oxc_ast_visit::{Visit, walk};
+use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
 
 use super::Text;
@@ -77,6 +77,26 @@ pub fn root_of(path: &Path) -> PathBuf {
         }
     }
     dir.to_path_buf()
+}
+
+/// The folders between the nearest `flows` and a file, from its real path: `[]` for a file right in
+/// `flows`, `None` for one that is not in one. A `flows` above the folder of the repository (`.git`
+/// or `anabasis.yaml`) is not one of the project.
+pub fn flows_context(path: &Path) -> Option<Vec<String>> {
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = real.parent()?;
+    let mut parts = Vec::new();
+    for up in dir.ancestors() {
+        if up.file_name().is_some_and(|n| n == "flows") {
+            parts.reverse();
+            return Some(parts);
+        }
+        if up.join(".git").exists() || up.join("anabasis.yaml").is_file() {
+            return None;
+        }
+        parts.extend(up.file_name().map(|n| n.to_string_lossy().into_owned()));
+    }
+    None
 }
 
 /// A place in one of the files that were read.
@@ -425,6 +445,9 @@ impl Loader {
                 ts::Statement::ExportNamedDeclaration(e) => {
                     for spec in &e.specifiers {
                         let name = spec.local.name().to_string();
+                        if name == "covers" {
+                            return Err(self.say(here(spec.span.start), COVERS_ALONE));
+                        }
                         if spec.exported.name() != name.as_str() {
                             return Err(self.say(here(spec.span.start), ALIAS));
                         }
@@ -499,9 +522,8 @@ impl Loader {
         // Where a name is read other than by `covers`, and a `covers` that is not at the top.
         let mut refs = Refs::default();
         for s in &program.body {
-            let skip = match s {
-                ts::Statement::ExpressionStatement(e) => is_covers_call(&e.expression),
-                ts::Statement::ExportNamedDeclaration(_) => true,
+            // A list that only `covers` reads is not a value of the file, but `covers` is not read in it.
+            let list = match s {
                 ts::Statement::VariableDeclaration(v) => is_list_constant(v),
                 ts::Statement::ExportDeclaration(e) => match &e.declaration {
                     ts::Declaration::VariableDeclaration(v) => is_list_constant(v),
@@ -509,8 +531,16 @@ impl Loader {
                 },
                 _ => false,
             };
-            if !skip {
-                refs.visit_statement(s);
+            match s {
+                ts::Statement::ExpressionStatement(e) if is_covers_call(&e.expression) => {}
+                // The names of an `export { }` are those that it declares, and are checked above.
+                ts::Statement::ExportNamedDeclaration(_) => {}
+                _ if list => {
+                    let mut inside = Refs::default();
+                    inside.visit_statement(s);
+                    refs.covers.extend(inside.covers);
+                }
+                _ => refs.visit_statement(s),
             }
         }
         if let Some(at) = refs.covers.first() {
@@ -747,19 +777,12 @@ struct Refs {
 }
 
 impl<'a> Visit<'a> for Refs {
+    // `covers` is read where it is a statement of its own; any other use of the word is a mistake
+    // that would leave what a file covers empty without a word.
     fn visit_identifier_reference(&mut self, it: &ts::IdentifierReference<'a>) {
-        self.names.push((it.name.to_string(), it.span.start));
-    }
-
-    fn visit_call_expression(&mut self, it: &ts::CallExpression<'a>) {
-        if is_covers_call_of(it) {
-            self.covers.push(it.span.start);
-            return;
+        match it.name == "covers" {
+            true => self.covers.push(it.span.start),
+            false => self.names.push((it.name.to_string(), it.span.start)),
         }
-        walk::walk_call_expression(self, it);
     }
-}
-
-fn is_covers_call_of(c: &ts::CallExpression) -> bool {
-    matches!(&c.callee, ts::Expression::Identifier(i) if i.name == "covers")
 }

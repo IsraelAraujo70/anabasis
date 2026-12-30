@@ -928,3 +928,201 @@ fn a_constant_of_covers_that_the_file_reads_says_so() {
         json(&out)
     );
 }
+
+/// What is not in the entry file says so in the Markdown too, which `check` prints to stderr.
+#[test]
+fn the_markdown_says_the_file_of_a_rule_of_a_module() {
+    let dir = project(&order());
+    let out = anabasis(dir.path(), &["check", "anabasis/flows/order/index.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let told = stderr(&out);
+    assert!(
+        told.contains("- anabasis/flows/order/rules.ts:3 'below zero'"),
+        "{told}"
+    );
+    assert!(!told.contains("index.ts:3 'below zero'"), "{told}");
+}
+
+/// The project is told from the real path and the repository, and not from where `check` is run.
+#[test]
+fn the_project_of_a_flow_does_not_depend_on_where_it_is_run_from() {
+    let mut files = order();
+    files.push(("anabasis/flows/flat.ts", FLAT));
+    let dir = project(&files);
+    let flows = dir.path().join("anabasis/flows");
+    for (args, names) in [
+        (&["check", "order"][..], &["order", "order.one_add"][..]),
+        (&["check", "."][..], &["flat", "order", "order.one_add"][..]),
+        (
+            &["check", "order/index.ts"][..],
+            &["order", "order.one_add"][..],
+        ),
+    ] {
+        let out = anabasis(&flows, args);
+        assert_eq!(code(&out), 0, "{args:?}\n{}", stderr(&out));
+        let report = json(&out);
+        let found: Vec<_> = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(found, names, "{args:?}");
+    }
+    assert!(
+        dir.path()
+            .join("anabasis/.dist/order/checks.yaml")
+            .is_file()
+    );
+    assert!(!flows.join(".dist").exists());
+    assert!(!dir.path().join("anabasis/flows/order/.dist").exists());
+
+    // The providers of the project are found from inside the folder of the flow.
+    let shop = include_str!("fixtures/flow/scenarios/shop.ts");
+    let flow = format!("import {{ answers }} from 'anabasis'\nanswers(charge, 'bank')\n{shop}");
+    let dir = project(&[
+        ("anabasis/flows/shop/index.ts", &flow),
+        ("anabasis/providers/bank.ts", BANK),
+    ]);
+    let out = anabasis(
+        &dir.path().join("anabasis/flows/shop"),
+        &["check", "index.ts"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(dir.path().join("anabasis/.dist/shop/checks.yaml").is_file());
+}
+
+/// A `flows` folder above the repository is not the flows of the project.
+#[test]
+fn a_flows_folder_above_the_repository_is_not_the_flows_of_the_project() {
+    let dir = project(&[
+        ("flows/repo/.git/HEAD", ""),
+        ("flows/repo/anabasis.yaml", "version: 2\n"),
+        ("flows/repo/design/pay.ts", FLAT),
+    ]);
+    let absolute = dir.path().join("flows/repo/design/pay.ts");
+    let out = anabasis(dir.path(), &["check", absolute.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["checks"][0]["name"], "pay");
+    assert!(
+        dir.path()
+            .join("flows/repo/design/.dist/pay/checks.yaml")
+            .is_file()
+    );
+    assert!(!dir.path().join(".dist").exists());
+    assert!(!dir.path().join("flows/.dist").exists());
+}
+
+#[test]
+fn setup_is_next_to_the_file_that_says_it_also_in_a_module() {
+    let files = [
+        (
+            "anabasis/flows/order/sub/wiring.ts",
+            "import { setup } from 'anabasis'\nsetup('w.setup.yaml')\n",
+        ),
+        ("anabasis/flows/order/sub/w.setup.yaml", "requires: {}"),
+        (
+            "anabasis/flows/order/index.ts",
+            &format!("import './sub/wiring'\n{FLAT}"),
+        ),
+    ];
+    let dir = project(&files);
+    let out = anabasis(dir.path(), &["check", "anabasis/flows/order/index.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    std::fs::remove_file(dir.path().join("anabasis/flows/order/sub/w.setup.yaml")).unwrap();
+    let out = anabasis(dir.path(), &["check", "anabasis/flows/order/index.ts"]);
+    assert_eq!(code(&out), 3);
+    let message = json(&out)["checks"][0]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        message.contains("there is no file 'anabasis/flows/order/sub/w.setup.yaml'"),
+        "{message}"
+    );
+}
+
+#[test]
+fn any_other_use_of_covers_is_refused_and_not_left_empty() {
+    for text in [
+        "const X = [covers('x')]",
+        "const c = covers",
+        "new covers('x')",
+        "covers`x`",
+        "covers.call(null, 'x')",
+        "export { covers }",
+    ] {
+        let flow = format!("{FLAT}{text}\n");
+        let dir = project(&[("anabasis/flows/f.ts", &flow)]);
+        let out = anabasis(dir.path(), &["validate", "--covers", "anabasis/flows/f.ts"]);
+        assert_eq!(code(&out), 3, "{text}\n{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("a line of its own"),
+            "{text}\n{}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn a_suite_reads_links_inside_it_and_leaves_alone_what_is_not_a_test() {
+    let (_keep, dir) = wallet();
+    write(
+        &dir,
+        &[
+            ("anabasis/tests/shared/h.ts", CREATE),
+            ("anabasis/tests/shared/helpers.ts", HELPERS),
+            ("anabasis/tests/auth/keep", ""),
+            // What a package has, even if it looks like a test.
+            ("anabasis/tests/node_modules/pkg/t.ts", CREATE),
+            ("anabasis/tests/.hidden/t.ts", CREATE),
+            // Not a test, and outside the suite.
+            ("anabasis/src/k.ts", "export const k = 1\n"),
+            ("anabasis/tests/fixtures/keep", ""),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let tests = dir.join("anabasis/tests");
+        // A link to a test of another folder of the same suite.
+        symlink(tests.join("shared/h.ts"), tests.join("auth/h.ts")).unwrap();
+        // A link to a file of the project that is no test.
+        symlink(dir.join("anabasis/src/k.ts"), tests.join("fixtures/k.ts")).unwrap();
+    }
+    let out = anabasis(&dir, &["run", "anabasis/tests", "--list"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let listed = json(&out);
+    let ids: Vec<_> = listed["specs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(ids.contains(&"auth.h".to_string()), "{ids:?}");
+    assert!(ids.contains(&"shared.h".to_string()), "{ids:?}");
+    assert!(
+        !ids.iter()
+            .any(|i| i.contains("pkg") || i.contains("hidden")),
+        "{ids:?}"
+    );
+
+    // A test that is a link to a file outside the suite is refused.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("o.ts"), CREATE).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("o.ts"),
+            dir.join("anabasis/tests/auth/o.ts"),
+        )
+        .unwrap();
+        let out = anabasis(&dir, &["run", "anabasis/tests", "--list"]);
+        assert_eq!(code(&out), 3);
+        assert!(
+            stderr(&out).contains("link points outside"),
+            "{}",
+            stderr(&out)
+        );
+    }
+}

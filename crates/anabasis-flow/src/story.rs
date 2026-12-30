@@ -72,7 +72,7 @@ pub struct Change {
     pub to: String,
     /// The lines that may have done it.
     pub lines: Vec<usize>,
-    /// Those in another file than the story's, as `file:line`.
+    /// Those in another file than the step's, as `file:line`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub elsewhere: Vec<String>,
 }

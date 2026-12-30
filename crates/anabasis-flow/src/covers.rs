@@ -47,11 +47,18 @@ pub fn ts_files(dir: &Path) -> Result<Vec<PathBuf>> {
         .canonicalize()
         .with_context(|| format!("failed to read directory '{}'", dir.display()))?;
     let mut out = Vec::new();
-    files_in(dir, &root, &mut out)?;
+    files_in(dir, Some(&root), &mut out)?;
     Ok(out)
 }
 
-fn files_in(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// [`ts_files`] for who has its own limit: a link is listed wherever it leads.
+pub fn ts_files_listed(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    files_in(dir, None, &mut out)?;
+    Ok(out)
+}
+
+fn files_in(dir: &Path, root: Option<&Path>, out: &mut Vec<PathBuf>) -> Result<()> {
     let ctx = || format!("failed to read directory '{}'", dir.display());
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .with_context(ctx)?
@@ -70,8 +77,9 @@ fn files_in(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         } else if name.ends_with(".ts") && !name.ends_with(".d.ts") {
             // A link to a file is read only when what it leads to is in the folder.
             if path.is_file() {
-                match path.canonicalize() {
-                    Ok(real) if real.starts_with(root) => out.push(path),
+                match (root, path.canonicalize()) {
+                    (None, _) => out.push(path),
+                    (Some(root), Ok(real)) if real.starts_with(root) => out.push(path),
                     _ => bail!("{}: link points outside the folder", path.display()),
                 }
             }

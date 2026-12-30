@@ -126,6 +126,15 @@ impl Text {
         (p.line, other.then_some(p.file))
     }
 
+    /// The folder of the file that `at` is in: what `setup('x.yaml')` is relative to.
+    fn dir_of(&self, at: At) -> PathBuf {
+        let file = self.place(at).file;
+        Path::new(&file)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_path_buf()
+    }
+
     /// The line above the one of `at`, in its own file.
     fn line_above(&self, at: At) -> Option<&str> {
         let p = self.place(at);
@@ -253,10 +262,14 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
 
 /// The files that a flow file names: what stands for each provider, which has to
 /// give every answer of the design, and what a test needs before it begins.
-fn check_files(program: &Program, path: &Path) -> Read<BTreeMap<String, providers::File>> {
+fn check_files(
+    program: &Program,
+    path: &Path,
+    source: &Text,
+) -> Read<BTreeMap<String, providers::File>> {
     let mut all = BTreeMap::new();
     for (at, name) in &program.files {
-        let file = path.parent().unwrap_or(Path::new("")).join(name);
+        let file = source.dir_of(*at).join(name);
         if !file.is_file() {
             return ast::refuse(*at, format!("there is no file '{}'", file.display()));
         }
@@ -264,9 +277,9 @@ fn check_files(program: &Program, path: &Path) -> Read<BTreeMap<String, provider
     for s in &program.stand_ins {
         // The `providers/` where it always was; then that of the project, for a flow in a folder.
         let dir = path.parent().unwrap_or(Path::new(""));
-        let always = match is_flows(dir) {
-            true => dir.parent().unwrap_or(Path::new("")),
-            false => dir,
+        let always = match bundle::flows_context(path).is_some_and(|p| p.is_empty()) {
+            true => up(dir),
+            false => dir.to_path_buf(),
         };
         let mut file = always.join("providers").join(format!("{}.ts", s.name));
         if !file.is_file() {
@@ -346,7 +359,7 @@ impl FlowFile {
             Err(e) => bail!("failed to start the reader: {e}"),
         };
         let compiled = compiled.and_then(|all| {
-            let providers = check_files(&all.0, path)?;
+            let providers = check_files(&all.0, path, &source)?;
             Ok((all, providers))
         });
         let ((program, model, changes), providers) = match compiled {
@@ -688,14 +701,23 @@ fn cfg_with_rules(cfg: &str, rules: &[&str]) -> String {
     format!("{}INVARIANTS\n  {}\n", &cfg[..end], rules.join("\n  "))
 }
 
+/// The folder one up from `dir`, also when `dir` is empty, `.` or ends in `..`.
+fn up(dir: &Path) -> PathBuf {
+    match (dir.components().next_back(), dir.parent()) {
+        (Some(std::path::Component::Normal(_)), Some(p)) => p.to_path_buf(),
+        _ => dir.join(".."),
+    }
+}
+
 /// The folder that has `providers/` and `.dist` for a flow file: that of the nearest `flows`
 /// above it (`anabasis` for `anabasis/flows/pay.ts` and for `anabasis/flows/pay/index.ts`), and
-/// the folder of any other file. Never a `tests` folder: a flow is not one of its tests.
+/// the folder of any other file. Never a `tests` folder, and never a `flows` above the repository.
+/// It is told from the real path, so `cd flows && check order` finds the same one.
 fn project_of(path: &Path) -> PathBuf {
-    let dir = path.parent().unwrap_or(Path::new(""));
-    match dir.ancestors().find(|up| is_flows(up)) {
-        Some(flows) => flows.parent().unwrap_or(Path::new("")).to_path_buf(),
-        None => dir.to_path_buf(),
+    let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    match bundle::flows_context(path) {
+        Some(parts) => (0..=parts.len()).fold(dir, |d, _| up(&d)),
+        None => dir,
     }
 }
 
@@ -703,29 +725,13 @@ fn project_of(path: &Path) -> PathBuf {
 /// `flows/pay/index.ts` and for `flows/pay/pay.ts`, `pay-refund` for `flows/pay/refund.ts`.
 pub fn dist_name(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("flow");
-    let dir = path.parent().unwrap_or(Path::new(""));
-    // The folders between `flows` and the file.
-    let mut parts: Vec<&str> = Vec::new();
-    let mut inside = false;
-    for up in dir.ancestors() {
-        if is_flows(up) {
-            inside = true;
-            break;
-        }
-        parts.extend(up.file_name().and_then(|n| n.to_str()));
-    }
-    if !inside {
+    let Some(mut parts) = bundle::flows_context(path) else {
         return stem.to_string();
-    }
-    parts.reverse();
-    if stem != "index" && parts.last() != Some(&stem) {
-        parts.push(stem);
+    };
+    if stem != "index" && parts.last().map(String::as_str) != Some(stem) {
+        parts.push(stem.to_string());
     }
     parts.join("-")
-}
-
-fn is_flows(p: &Path) -> bool {
-    p.file_name().is_some_and(|n| n == "flows")
 }
 
 /// `anabasis/flows/pay.ts` has its model in `anabasis/.dist/pay`; any other

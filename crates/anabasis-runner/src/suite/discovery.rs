@@ -314,10 +314,11 @@ pub fn discover_and_validate_specs(
                 }
             }
             // Files of tests (.ts) are found in the folders inside, at any depth.
-            let hidden = path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-            if !hidden {
+            let left_out = path.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with('.') || n == "node_modules"
+            });
+            if !left_out {
                 match nested_tests(dir, &dir_canon, &path) {
                     Ok(found) => nested.extend(found),
                     Err(e) => errors.push(format!("{e:#}")),
@@ -419,10 +420,11 @@ fn subdir_has_yaml(subdir: &Path) -> Result<bool> {
 
 /// The files of tests inside `subdir`, at any depth, each with the start of the ids of its tests:
 /// the folders that lead to it and its name, joined by `.` (`auth/login.ts` is `auth.login`).
-/// A `.ts` that is not a file of tests is a module of one, or is none of the suite.
+/// A `.ts` that is not a file of tests is a module of one, or is none of the suite. A link may lead
+/// anywhere in the suite, and only a file of tests that leads out of it is an error.
 fn nested_tests(dir: &Path, dir_canon: &Path, subdir: &Path) -> Result<BTreeMap<PathBuf, String>> {
     let mut found = BTreeMap::new();
-    for file in crate::flow::covers::ts_files(subdir)? {
+    for file in crate::flow::covers::ts_files_listed(subdir)? {
         if !crate::flow::api_test::is_api_test(&file) {
             continue;
         }

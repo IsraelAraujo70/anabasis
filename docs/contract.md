@@ -2358,7 +2358,9 @@ more to get where it is.
 `nothing`, `messages` and `changes`: `what`, `from`, `to`, `lines`),
 `growth` (`what`, `to`, `steps`, `lines`) and, for the design, `untested`: the
 sentences that no mutant breaks, and `warnings` (`text`, `line`). The Markdown tells the same with the lines of the
-file.
+file. When a sentence, a step or a `story` is in a file that the flow imports, it has `file` (a `story` always has it,
+the others only when it is not the flow file), and `changes` and `growth` have `elsewhere`: the lines of other
+files, as `file:line`. `line` is always that of its own file.
 
 **Answers of earlier runs.** `check` keeps what a search of a flow file found, and does not make the
 same search again, in any project of the same user. Editing a comment or a scenario leaves the design
@@ -2405,7 +2407,7 @@ Each file imports the words of `'anabasis'` that it uses.
   gives the same search, and one that changes it is searched again (`--no-reuse` below).
 - `anabasis/flows/order/index.ts` is `order` in the names of the checks, in `.dist/order` and in the names of the
   scenarios of `run`; `flows/order/refund.ts` is `order-refund`. `setup('order.setup.yaml')` is next to the file
-  that says it, and `providers/<name>.ts` is that of the project, as for any flow.
+  that says it (also a module that the flow imports), and `providers/<name>.ts` is that of the project, as for any flow.
 - `check <DIR>` checks each flow file of the folder and of the folders in it, in the order of their names. A `.ts` that
   another one imports is a module of it, and is not checked alone. A folder with none is exit `3`.
 - **`covers(...paths)`** says which paths of the repository the flow covers (the CI chooses what to run by it).
