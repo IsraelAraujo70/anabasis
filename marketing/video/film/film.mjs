@@ -3,7 +3,7 @@
 import { createCanvas } from '@napi-rs/canvas'
 import {
   ascii, BLACK, clamp, coin, decay, DIM, dot, H, hash, inCubic, INK, inOut, lerp, mark, mono, outBack,
-  outCubic, outExpo, ramp, RED, rise, serif, text, W, width,
+  outCubic, outExpo, ramp, GOLD, rise, serif, text, W, width,
 } from './kit.mjs'
 
 export const FPS = 60
@@ -38,7 +38,7 @@ function hook(ctx, t) {
   const y = lerp(392, H / 2, out)
   const gap = lerp(330 * u, 0, out)
   const turn = -0.75 + t * 0.55
-  if (t >= hit) coin(ctx, CX + gap, y, r, { turn: turn + (1 - u) * 5, color: RED })
+  if (t >= hit) coin(ctx, CX + gap, y, r, { turn: turn + (1 - u) * 5, color: GOLD })
   coin(ctx, CX - gap, y, r, { turn, color: INK })
   ctx.globalAlpha = 1 - out
   const f = serif(176, 600)
@@ -54,7 +54,7 @@ function hook(ctx, t) {
     ctx.save()
     ctx.translate(x + wa + 46, 880)
     ctx.scale(s, s)
-    text(ctx, b, 0, 0, { font: f, color: RED, track: -3 })
+    text(ctx, b, 0, 0, { font: f, color: GOLD, track: -3 })
     ctx.restore()
   }
   if (t >= 1.5) {
@@ -129,7 +129,7 @@ function mocks(ctx, t) {
   rise(ctx, 'only test the mocks.', CX, 706, { ...opt, at: CUTS.mocks + 1.05 })
   // What they did not see is still there.
   const p = outBack(ramp(u, 1.6, 0.35))
-  if (u > 1.6) dot(ctx, CX, 860, 24 * p, RED, 0.3)
+  if (u > 1.6) dot(ctx, CX, 860, 24 * p, GOLD, 0.3)
 }
 
 // ---- 8.5-12.5 s: what to keep ----
@@ -163,7 +163,7 @@ function never(ctx, t) {
     const n = clamp(typed, 0, s.length)
     typed -= s.length
     text(ctx, s.slice(0, n), x, 580 + i * 132, { font: f, color })
-    if (i === 0) text(ctx, 'never'.slice(0, n), x, 580, { font: f, color: RED })
+    if (i === 0) text(ctx, 'never'.slice(0, n), x, 580, { font: f, color: GOLD })
   })
   const lit = ramp(t, c + 1.9, 0.3)
   ctx.save()
@@ -275,7 +275,7 @@ function run(ctx, t) {
     ctx.rect(1100, 60, 820, 660)
     ctx.clip()
     if (k > 0) text(ctx, steps[k - 1][1], 1500, 640 + u * 720, { font: mono(560, 700), align: 'center', track: -30 })
-    text(ctx, steps[k][1], 1500, 640 - (1 - u) * 720, { font: mono(560, 700), align: 'center', track: -30, color: bad ? RED : INK })
+    text(ctx, steps[k][1], 1500, 640 - (1 - u) * 720, { font: mono(560, 700), align: 'center', track: -30, color: bad ? GOLD : INK })
     ctx.restore()
   }
   const post = (i, at) => {
@@ -287,7 +287,7 @@ function run(ctx, t) {
   post(1, c + 0.9)
   if (bad) {
     const u = outExpo(ramp(t, steps[2][0] + 0.15, 0.35))
-    ctx.fillStyle = RED
+    ctx.fillStyle = GOLD
     ctx.fillRect(0, 840, W * u, 240)
     if (u > 0.5) {
       text(ctx, "never 'negative balance' happened", 134, 938, { font: mono(64, 700), color: BLACK })
@@ -342,14 +342,14 @@ function race(ctx, t) {
     const len = (y1 - y0) * ramp(t, RACE[1], RACE[5] - RACE[1])
     ctx.save()
     ctx.setLineDash([10, 14])
-    ctx.strokeStyle = t >= RACE[5] ? RED : INK
+    ctx.strokeStyle = t >= RACE[5] ? GOLD : INK
     ctx.lineWidth = 6
     ctx.beginPath()
     ctx.moveTo(LX[0] + 36, y0)
     ctx.lineTo(LX[0] + 36, y0 + len)
     ctx.stroke()
     ctx.restore()
-    text(ctx, "still 'open'", LX[0] + 80, TOP + ROW * 2.7, { font: serif(92, 600), color: t >= RACE[5] ? RED : INK, alpha: ramp(t, RACE[2], 0.3) })
+    text(ctx, "still 'open'", LX[0] + 80, TOP + ROW * 2.7, { font: serif(92, 600), color: t >= RACE[5] ? GOLD : INK, alpha: ramp(t, RACE[2], 0.3) })
   }
   STEPS.forEach(([lane, sql, read], i) => {
     const at = RACE[i]
@@ -358,7 +358,7 @@ function race(ctx, t) {
     const second = i >= 5
     const y = TOP + i * ROW + 26
     const x = LX[lane]
-    const color = second ? RED : INK
+    const color = second ? GOLD : INK
     ctx.save()
     ctx.globalAlpha = decay(t, at, 0.5) * 0.9
     ctx.fillStyle = color
@@ -373,7 +373,7 @@ function race(ctx, t) {
   if (k >= 0) {
     const from = k ? STEPS[k - 1][0] : 0
     const u = outExpo(ramp(t, RACE[k], 0.28))
-    dot(ctx, lerp(LX[from], LX[STEPS[k][0]], u) - 58, lerp(TOP + Math.max(0, k - 1) * ROW, TOP + k * ROW, u), 21, k >= 5 ? RED : INK, 0.35)
+    dot(ctx, lerp(LX[from], LX[STEPS[k][0]], u) - 58, lerp(TOP + Math.max(0, k - 1) * ROW, TOP + k * ROW, u), 21, k >= 5 ? GOLD : INK, 0.35)
   }
 }
 
@@ -386,14 +386,14 @@ function verdict(ctx, t) {
   ctx.save()
   ctx.translate(Math.sin(t * 95) * shake, Math.cos(t * 83) * shake)
   coin(ctx, CX - 330, 392, 262, { turn: -0.7 + (t - c) * 0.45 - (1 - u) * 4 })
-  coin(ctx, CX + 330, 392, 262, { turn: -0.7 + (t - c) * 0.45 + (1 - u) * 4, color: RED })
+  coin(ctx, CX + 330, 392, 262, { turn: -0.7 + (t - c) * 0.45 + (1 - u) * 4, color: GOLD })
   text(ctx, 'charges', CX, 800, { font: mono(58, 600), color: DIM, align: 'center', alpha: ramp(t, c + 0.25, 0.2) })
   if (t > c + 0.4) {
     const s = 1 + 0.3 * (1 - outExpo(ramp(t, c + 0.4, 0.3)))
     ctx.save()
     ctx.translate(CX, 938)
     ctx.scale(s, s)
-    text(ctx, 'expected 1, got 2', 0, 0, { font: mono(124, 700), color: RED, align: 'center' })
+    text(ctx, 'expected 1, got 2', 0, 0, { font: mono(124, 700), color: GOLD, align: 'center' })
     ctx.restore()
   }
   ctx.restore()

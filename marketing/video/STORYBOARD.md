@@ -8,7 +8,7 @@
 
 ## Direction
 
-- Marble white on black. Red only for what must not happen.
+- Marble white on black. Bronze gold only for what must not happen.
 - A large classical serif for the words, a monospace for everything the tool says.
 - One object goes through every cut: a coin. It is the debit, then the dot of the
   logo, then the light on the bust.
@@ -22,9 +22,9 @@
 
 | Time | Picture | Words | Source |
 | --- | --- | --- | --- |
-| 0-3 s | One coin, struck into two; the second is red | One order. Charged twice. `HTTP 201` twice | `evidence/interleave-race*` |
+| 0-3 s | One coin, struck into two; the second is gold | One order. Charged twice. `HTTP 201` twice | `evidence/interleave-race*` |
 | 3-5.5 s | Code runs past; the coin is the full stop | AI writes code fast. | illustration |
-| 5.5-8.5 s | A wall of checks falls; the red coin stays | Mocked unit tests only test the mocks. | illustration, no count shown |
+| 5.5-8.5 s | A wall of checks falls; the gold coin stays | Mocked unit tests only test the mocks. | illustration, no count shown |
 | 8.5-12.5 s | Three lines, the coin goes down them | Keep strict types. Keep linters. Keep pure-function tests. | |
 | 12.5-16.5 s | One rule is typed | Then say what must never happen. | `flows/wallet.ts:50` |
 | 16.5-20.5 s | The 21 states of that model, searched again by `film.mjs` | Every order in the model. `anabasis check` | `evidence/check-wallet.txt` |
