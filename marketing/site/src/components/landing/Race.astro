@@ -9,7 +9,7 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
 
 <section class="race light" id="race" aria-labelledby="race-h" data-moment="race">
   <div class="wrap">
-    <h2 id="race-h">Find the order that charges twice. <span>Drag request 2 into request 1.</span></h2>
+    <h2 id="race-h">Find the order that charges twice. <span>Drag request&nbsp;2 into request&nbsp;1.</span></h2>
 
     <div class="stage" data-runs={JSON.stringify(runs)} data-stop="1" data-service="written">
       <div class="lanes">
@@ -21,7 +21,7 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
         <div class="track track--two">
           <div class="train" role="slider" tabindex="0" aria-label="Where request 2 goes in" aria-valuemin="1" aria-valuemax="4" aria-valuenow="4" aria-valuetext={places[0]}>
             {commands.map((sql, i) => <div class="cmd two" data-sql={sql} style={`--at:${i};--span:1`}><b>{sql}</b><small></small></div>)}
-            <span class="grip" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="grip" aria-hidden="true"><svg viewBox="0 0 32 14" width="32" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2 2 7l5 5M25 2l5 5-5 5M2 7h28" /></svg></span>
           </div>
         </div>
       </div>
@@ -116,7 +116,7 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
       cell.dataset.state = seen.has(cell.dataset.go!) ? (n === 2 ? 'fail' : 'pass') : '';
       cell.toggleAttribute('aria-current', s === service && Number(i) === stop);
     }
-    out('seen').textContent = seen.size === 8 ? '3 of 4 orders charge twice. With the lock, none.' : `Orders seen: ${seen.size} of 8`;
+    out('seen').textContent = seen.size === 8 ? '3 of 4 charge twice. With the lock, 0.' : `Orders seen: ${seen.size} of 8`;
   };
   const go = (to: number) => { const next = Math.min(4, Math.max(1, to)); if (stopOf(next) !== stop) { stop = stopOf(next); show(); } };
 

@@ -4,6 +4,7 @@ import { Code } from 'astro:components';
 import flow from '@examples/python-wallet/anabasis/flows/double-click.ts?raw';
 import * as outputs from '../../data/outputs';
 
+/** Shown in the page, and not in the file: what a phone shows first. */
 const code = flow.slice(flow.indexOf('// What there is'), flow.indexOf('// Where to read')).trim();
 const lines = code.split('\n');
 const range = (from: string, to = from) => {
@@ -11,6 +12,7 @@ const range = (from: string, to = from) => {
   const b = lines.findIndex((l, i) => i >= a && l.includes(to));
   return `${a}-${b}`;
 };
+const main = [range("never('debited"), range("regression('a", '})')];
 const rule = range("never('debited"), mutant = range("mutant('does"), path = range("regression('a", '})'), call = range('await together');
 
 const about = (line: string) =>
@@ -25,18 +27,20 @@ const tabs = [
 
 <section class="proofs" id="flow" aria-labelledby="flow-h">
   <div class="wrap">
-    <h2 id="flow-h">One file, three proofs. <span>The binary reads the TypeScript and never runs it, so your service can be in any language.</span></h2>
+    <h2 id="flow-h">One file, three proofs</h2>
+    <p class="under">The binary reads the TypeScript and never runs it, so your service can be in any language.</p>
     <div class="editor">
       <div class="editor__code">
-        <p class="bar">double-click.ts</p>
-        <div class="code" data-lines><Code code={code} lang="ts" theme="css-variables" wrap /></div>
+        <p class="bar">double-click.ts <a class="tag" href="/docs/flows/">Experimental</a></p>
+        <div class="code" data-lines data-main={main.join(' ')}><Code code={code} lang="ts" theme="css-variables" /></div>
+        <button class="whole" type="button" aria-expanded="false">Show the whole file</button>
       </div>
       <div class="editor__out">
         <div class="tabs" role="tablist" aria-label="Commands">
-          {tabs.map((t, i) => <button role="tab" id={`t-${t.id}`} aria-controls={`p-${t.id}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1} type="button">{t.label}</button>)}
+          {tabs.map((t, i) => <button role="tab" id={`t-${t.id}`} aria-controls={`p-${t.id}`} aria-selected={i === 2 ? 'true' : 'false'} tabindex={i === 2 ? 0 : -1} type="button">{t.label}</button>)}
         </div>
         {tabs.map((t, i) => (
-          <div class="panel" role="tabpanel" id={`p-${t.id}`} aria-labelledby={`t-${t.id}`} hidden={i > 0}>
+          <div class="panel" role="tabpanel" id={`p-${t.id}`} aria-labelledby={`t-${t.id}`} hidden={i !== 2}>
             <p class="panel__says">{t.says}</p>
             <p class="panel__cmd"><i>$</i> {t.command}</p>
             <div class="lines">
@@ -58,6 +62,15 @@ const tabs = [
 <script>
   const lines = [...document.querySelectorAll<HTMLElement>('[data-lines] .line')];
   const box = document.querySelector<HTMLElement>('[data-lines]')!;
+  // A phone shows the rule and the path first, and the rest of the file on demand.
+  const kept = box.dataset.main!.split(' ').map((r) => r.split('-').map(Number) as [number, number]);
+  lines.forEach((line, i) => line.toggleAttribute('data-kept', kept.some(([from, to]) => i >= from && i <= to)));
+  const whole = document.querySelector<HTMLButtonElement>('.whole')!;
+  whole.addEventListener('click', () => {
+    const open = whole.getAttribute('aria-expanded') !== 'true';
+    whole.setAttribute('aria-expanded', String(open));
+    whole.textContent = open ? 'Show less' : 'Show the whole file';
+  });
   const light = (about?: string) => {
     const [from, to] = about ? about.split('-').map(Number) : [1, 0];
     box.toggleAttribute('data-lit', Boolean(about));

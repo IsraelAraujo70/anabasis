@@ -43,6 +43,7 @@ const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, '
     <meta name="theme-color" content="#0a0a0b" />
     {Astro.site && <link rel="canonical" href={Astro.site} />}
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" as="image" href={sheet.src} />
     <script is:inline>document.documentElement.classList.add('js', 'm-enter');</script>
   </head>
   <body>
@@ -61,8 +62,9 @@ const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, '
     <main id="top">
       <section class="hero" data-enter aria-labelledby="hero-h">
         <div class="bust" data-enter-media>
-          <img src={picture.src} width="1536" height="1674" alt="A marble bust of Heracles, drawn in letters" />
-          <canvas data-sheet={sheet.src} aria-hidden="true"></canvas>
+          <!-- The still picture is only for a browser without scripts or without WebGL 2. -->
+          <noscript><img src={picture.src} width="1536" height="1674" alt="A marble bust of Heracles, drawn in letters" /></noscript>
+          <canvas data-sheet={sheet.src} data-still={picture.src} role="img" aria-label="A marble bust of Heracles, drawn in letters, with a light that follows the pointer"></canvas>
         </div>
         <div class="wrap hero-text">
           <h1 id="hero-h">Model checking for your running backend</h1>
@@ -72,8 +74,8 @@ const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, '
           </p>
           <div class="actions">
             <a class="btn" href="/docs/quickstart/">Read the quickstart</a>
-            <button class="install" type="button" data-copy="npm install -D anabasis" aria-label="Copy npm install -D anabasis">
-              <code>npm install -D anabasis</code><span data-label>Copy</span>
+            <button class="install" type="button" data-copy="npm install -g anabasis" aria-label="Copy npm install -g anabasis">
+              <code>npm install -g anabasis</code><span data-label>Copy</span>
             </button>
           </div>
           <p class="facts">Version 6.2.0. MIT. One Rust binary, no JVM.</p>
@@ -85,7 +87,7 @@ const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, '
 
       <section class="sight" id="limits" aria-labelledby="limits-h">
         <div class="wrap">
-          <h2 id="limits-h">What each check can see. <span>A mock answers what the test told it to answer. The bugs that cost money are in the lock, the retry and the second click.</span></h2>
+          <h2 id="limits-h">What each check can see</h2>
           <div class="sight__grid">
             <table>
               <thead><tr><th>Check</th><th>Sees</th><th>Cannot see</th><th><span class="hide">What to do</span></th></tr></thead>
@@ -143,7 +145,7 @@ const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, '
       mountBust(live, live.dataset.sheet!, document.querySelector<HTMLElement>('.hero')!).catch((error) => {
         // Without WebGL 2, the still picture.
         console.info('bust:', error.message);
-        document.documentElement.classList.add('no-gl');
+        live.replaceWith(Object.assign(new Image(1536, 1674), { src: live.dataset.still!, alt: 'A marble bust of Heracles, drawn in letters' }));
       });
     </script>
   </body>

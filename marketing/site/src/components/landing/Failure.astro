@@ -14,7 +14,8 @@ const tests = [
 
 <section class="failure" id="replay" aria-labelledby="replay-h">
   <div class="wrap">
-    <h2 id="replay-h">A failure you can replay. <span><code>explore</code> found this double debit by itself, cut it from 4 steps to 1, and left a spec for the CI.</span></h2>
+    <h2 id="replay-h">A failure you can replay</h2>
+    <p class="under"><code>explore</code> found this double debit by itself, cut it from 4 steps to 1, and left a spec for the CI.</p>
     <div class="cards">
       <article class="card replay" data-step="2">
         <header>
@@ -46,7 +47,7 @@ const tests = [
       </article>
 
       <article class="card tests">
-        <h3>API tests, without a model</h3>
+        <h3>API tests, without a model <a class="tag" href="/docs/tests/">Experimental</a></h3>
         <p>HTTP, SQL, Redis, BullMQ and logs. Each test from a clean state.</p>
         <pre class="snippet"><code>{`const both = await together(
   open('t1'), open('t1'))
