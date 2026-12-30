@@ -1,0 +1,6 @@
+*
+!examples/**
+!marketing/site/**
+marketing/site/node_modules
+marketing/site/dist
+marketing/site/.astro
