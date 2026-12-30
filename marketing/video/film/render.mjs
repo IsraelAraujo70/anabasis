@@ -96,7 +96,7 @@ if (v.stills) {
     }
   }
   await Promise.all(Array.from({ length: Number(v.jobs) }, worker))
-  if (parts.some((i) => !existsSync(name(i)))) process.exit(0)
+  if (v.only) process.exit(0)
   writeFileSync(join(out, 'parts.txt'), parts.map((i) => `file '${name(i)}'`).join('\n'))
   const r = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', join(out, 'parts.txt'), '-c', 'copy', join(out, 'picture.mp4')], { stdio: 'inherit' })
   if (r.status) process.exit(1)
