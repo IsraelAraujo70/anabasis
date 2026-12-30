@@ -1,6 +1,7 @@
 // The film: `draw(ctx, t, assets)` paints the frame at `t` seconds.
 // Every output, number and order on screen comes from ../evidence.
-import { createCanvas } from '@napi-rs/canvas'
+import { fileURLToPath } from 'node:url'
+import { createCanvas, loadImage } from '@napi-rs/canvas'
 import {
   ascii, BLACK, clamp, coin, decay, DIM, dot, H, hash, inCubic, INK, inOut, lerp, mark, mono, outBack,
   outCubic, outExpo, ramp, GOLD, rise, serif, text, W, width,
@@ -13,7 +14,7 @@ const CX = W / 2
 /** Where each scene starts, in seconds. The sound reads the same table. */
 export const CUTS = {
   hook: 0, fast: 3, mocks: 5.5, pyramid: 8.5, all: 13.5, folder: 18, never: 21, check: 24.5, run: 28.5,
-  control: 32.5, race: 35.5, verdict: 39.5, lock: 42.5, held: 46, bust: 49, logo: 52,
+  talk: 32.5, verdict: 38, replay: 40, orders: 43.5, bust: 49, logo: 52,
 }
 /** When each course of the pyramid lights, and then its top. */
 export const COURSES = [0.2, 1.2, 2.2, 3.2].map((x) => CUTS.pyramid + x)
@@ -21,15 +22,18 @@ export const COURSES = [0.2, 1.2, 2.2, 3.2].map((x) => CUTS.pyramid + x)
 export const WORDS = [
   'Black box', 'End to end', 'TLA+', 'API tests', 'Races', 'Retries', 'Webhooks', 'Queues', 'Crashes', 'Providers', 'Regressions', 'Any language',
 ].map((word, i) => ({ word, at: CUTS.all + (i < 3 ? i * 0.5 : 1.5 + (i - 3) * 0.25) }))
-/** Release times of the eight commands, then of the six with the lock. */
-export const RACE = Array.from({ length: 8 }, (_, i) => CUTS.race + i * 0.5)
-export const LOCK = Array.from({ length: 6 }, (_, i) => CUTS.lock + 1 + i * 0.375)
+/** The talk of the two requests: who speaks, what, and when. */
+export const TALK = [
+  [0, 'Paid yet? No.', 0.3], [1, 'Paid yet? No.', 1.05], [1, 'Charge.', 1.8], [1, 'Done.', 2.55], [0, 'Charge.', 3.55], [0, 'Again.', 4.05],
+].map(([who, words, at]) => ({ who, words, at: CUTS.talk + at }))
+/** The orders that ran with the fix, from ../evidence/interleave-fixed-orders.txt. */
+export const ORDERS = ['111122', '121112', '112112', '111212', '212221', '222121', '221221'].map((o, i) => ({ order: [...o].map(Number), at: CUTS.orders + 1.75 + i * 0.25 }))
 
 /** Motion blur is only worth its price where things fly. */
 export function samples(t) {
   const c = CUTS
-  const hot = [[0.95, 1.4], [2.75, 3.3], [5.4, 5.8], [c.control - 0.1, c.control + 0.4], [c.verdict - 0.1, c.verdict + 0.4],
-    [c.held - 0.1, c.held + 0.4], [c.logo - 0.1, c.logo + 0.7]]
+  const hot = [[0.95, 1.4], [2.75, 3.3], [5.4, 5.8], [c.verdict - 0.1, c.verdict + 0.4],
+    [c.logo - 0.1, c.logo + 0.7]]
   return hot.some(([a, b]) => t >= a && t < b) ? 6 : 1
 }
 
@@ -420,84 +424,31 @@ function run(ctx, t) {
   ctx.restore()
 }
 
-// ---- the race, one query at a time ----
+// ---- the race, in words ----
 
-const LX = [330, 1130]
-const ROW = 96
-const TOP = 268
-
-function lanes(ctx, t, at, head) {
-  LX.forEach((x, i) => {
-    const u = outExpo(ramp(t, at + i * 0.1, 0.5))
+function talk(ctx, t) {
+  const c = CUTS.talk
+  const X = [130, 1010]
+  const Y = [330, 480, 630, 780, 930, 930]
+  X.forEach((x, i) => text(ctx, `request ${i + 1}`, x + 4, 160, { font: mono(62, 600), color: DIM, alpha: ramp(t, c + i * 0.1, 0.25) }))
+  // Request 1 stands still, with what it read.
+  const wait = ramp(t, TALK[0].at + 0.35, TALK[4].at - TALK[0].at - 0.4)
+  if (wait > 0) {
     ctx.save()
-    ctx.globalAlpha = 0.35
-    ctx.fillStyle = INK
-    ctx.fillRect(x - 60, 205, 4, 830 * u)
-    ctx.restore()
-    text(ctx, head, x, 180, { font: mono(58, 700), alpha: u })
-  })
-}
-
-function control(ctx, t) {
-  const c = CUTS.control
-  const up = inOut(ramp(t, CUTS.race - 0.55, 0.5))
-  ctx.save()
-  ctx.globalAlpha = 1 - up
-  rise(ctx, 'Now control the race.', CX, 560 - up * 200, { t, at: c + 0.05, font: serif(200), size: 200, align: 'center', track: -4, d: 0.45 })
-  text(ctx, 'interleave: { order: [1, 2, 2, 2, 2, 1, 1, 1] }', CX, 720 - up * 200, { font: mono(56, 600), color: DIM, align: 'center', alpha: ramp(t, c + 0.5, 0.3) })
-  ctx.restore()
-  if (up > 0) lanes(ctx, t, CUTS.race - 0.5, 'POST /charge')
-}
-
-/** Order 1 2 2 2 2 1 1 1. BEGIN is not held by the proxy, so it is not counted. */
-const STEPS = [
-  [0, 'SELECT', 'open'], [1, 'SELECT', 'open'], [1, 'INSERT', ''], [1, 'UPDATE', ''], [1, 'COMMIT', ''],
-  [0, 'INSERT', ''], [0, 'UPDATE', ''], [0, 'COMMIT', ''],
-]
-
-function race(ctx, t) {
-  lanes(ctx, t, CUTS.race - 0.5, 'POST /charge')
-  // Request 1 stands still with what it read.
-  const held = ramp(t, RACE[1], 0.2)
-  if (held > 0) {
-    const y0 = TOP + ROW * 0.62
-    const y1 = TOP + ROW * 4.6
-    const len = (y1 - y0) * ramp(t, RACE[1], RACE[5] - RACE[1])
-    ctx.save()
-    ctx.setLineDash([10, 14])
-    ctx.strokeStyle = t >= RACE[5] ? GOLD : INK
-    ctx.lineWidth = 6
+    ctx.setLineDash([10, 16])
+    ctx.lineCap = 'round'
+    ctx.strokeStyle = t >= TALK[4].at ? GOLD : DIM
+    ctx.lineWidth = 7
     ctx.beginPath()
-    ctx.moveTo(LX[0] + 36, y0)
-    ctx.lineTo(LX[0] + 36, y0 + len)
+    ctx.moveTo(158, 385)
+    ctx.lineTo(158, 385 + 435 * wait)
     ctx.stroke()
     ctx.restore()
-    text(ctx, "still 'open'", LX[0] + 80, TOP + ROW * 2.7, { font: serif(92, 600), color: t >= RACE[5] ? GOLD : INK, alpha: ramp(t, RACE[2], 0.3) })
   }
-  STEPS.forEach(([lane, sql, read], i) => {
-    const at = RACE[i]
-    if (t < at) return
-    const u = outExpo(ramp(t, at, 0.3))
-    const second = i >= 5
-    const y = TOP + i * ROW + 26
-    const x = LX[lane]
-    const color = second ? GOLD : INK
-    ctx.save()
-    ctx.globalAlpha = decay(t, at, 0.5) * 0.9
-    ctx.fillStyle = color
-    ctx.fillRect(x - 24, y - 62, 640, 82)
-    ctx.restore()
-    text(ctx, sql, x - (1 - u) * 16, y, { font: mono(72, 700), color: decay(t, at, 0.5) > 0.45 ? BLACK : color })
-    if (read) text(ctx, `→ ${read}`, x + 300, y, { font: mono(72, 500), color: decay(t, at, 0.5) > 0.45 ? BLACK : DIM })
+  TALK.forEach(({ who, words, at }, i) => {
+    const x = X[who] + (i === 5 ? 440 : 0)
+    rise(ctx, words, x, Y[i], { t, at, font: serif(142), size: 142, track: -3, d: 0.35, gap: 0.05, color: i >= 4 ? GOLD : INK })
   })
-  const k = STEPS.findLastIndex((_, i) => t >= RACE[i])
-  text(ctx, 'Postgres', LX[1], 862, { font: mono(64), color: DIM })
-  text(ctx, 'order ' + STEPS.slice(0, k + 1).map(([l]) => l + 1).join(' '), LX[1], 950, { font: mono(58), color: DIM })
-  if (k >= 0) {
-    const from = k ? STEPS[k - 1][0] : 0
-    const u = outExpo(ramp(t, RACE[k], 0.28))
-    dot(ctx, lerp(LX[from], LX[STEPS[k][0]], u) - 58, lerp(TOP + Math.max(0, k - 1) * ROW, TOP + k * ROW, u), 21, k >= 5 ? GOLD : INK, 0.35)
-  }
 }
 
 // ---- the verdict ----
@@ -522,73 +473,112 @@ function verdict(ctx, t) {
   ctx.restore()
 }
 
-// ---- the lock. Order 2 2 1 2 2 1, one wait. ----
+// ---- the replay that anabasis writes ----
 
-const FIXED = [
-  [1, 'SELECT', 'open'], [1, 'INSERT', ''], [0, 'SELECT', ''], [1, 'UPDATE', ''], [1, 'COMMIT', ''], [0, 'COMMIT', ''],
-]
+const screen = await loadImage(fileURLToPath(new URL('../evidence/run-wallet-replay.png', import.meta.url)))
 
-function lock(ctx, t) {
-  const c = CUTS.lock
-  const up = inOut(ramp(t, c + 0.6, 0.4))
-  const y = lerp(600, 200, up)
-  const f = mono(lerp(96, 76, up), 700)
-  const a = 'SELECT … '
-  const b = 'FOR UPDATE'
-  const wa = width(ctx, a, f)
-  const wb = width(ctx, b, f)
-  const x = CX - (wa + wb) / 2
-  text(ctx, a, x, y, { font: f, color: DIM })
-  const n = Math.floor(clamp((t - c - 0.1) * 30, 0, b.length))
-  text(ctx, b.slice(0, n), x + wa, y, { font: f })
-  if (up <= 0) return
-  const top = 372
-  const row = 112
-  LX.forEach((lx) => {
-    ctx.save()
-    ctx.globalAlpha = 0.35 * up
-    ctx.fillStyle = INK
-    ctx.fillRect(lx - 60, 290, 4, 740 * outExpo(ramp(t, c + 0.95, 0.4)))
-    ctx.restore()
-  })
-  FIXED.forEach(([lane, sql, read], i) => {
-    if (t < LOCK[i]) return
-    const u = outExpo(ramp(t, LOCK[i], 0.25))
-    const yy = top + i * row
-    text(ctx, sql, LX[lane] - (1 - u) * 16, yy, { font: mono(72, 700), alpha: u })
-    if (read) text(ctx, `→ ${read}`, LX[lane] + 300, yy, { font: mono(72), color: DIM, alpha: u })
-  })
-  // The second request waits on the row until the first one commits.
-  const w = ramp(t, LOCK[2], LOCK[4] - LOCK[2])
-  if (t >= LOCK[2]) {
-    const y0 = top + 2 * row + 34
-    ctx.fillStyle = INK
-    ctx.fillRect(LX[0], y0, 14, (row * 2 - 60) * w)
-    text(ctx, 'waits', LX[0] + 54, top + row * 3.05, { font: serif(104) })
-    text(ctx, '→ paid', LX[0] + 54, top + row * 4, { font: mono(72, 700), alpha: ramp(t, LOCK[4] + 0.1, 0.12) })
-  }
-  const k = FIXED.findLastIndex((_, i) => t >= LOCK[i])
-  if (k >= 0) {
-    const from = k ? FIXED[k - 1][0] : 1
-    const u = outExpo(ramp(t, LOCK[k], 0.22))
-    dot(ctx, lerp(LX[from], LX[FIXED[k][0]], u) - 58, top - 24 + lerp(Math.max(0, k - 1), k, u) * row, 21, INK, 0.35)
-  }
+function replay(ctx, t) {
+  const c = CUTS.replay
+  const u = outExpo(ramp(t, c, 0.7))
+  const near = inOut(ramp(t, c + 1, 0.9))
+  ctx.save()
+  ctx.translate(CX, lerp(lerp(1500, 650, u), 690, near))
+  ctx.transform(1, lerp(-0.07, 0, near), lerp(0.03, 0, near), 1, 0, 0)
+  const s = lerp(0.68, 1.12, near)
+  ctx.scale(s, s)
+  // It goes to the line that broke.
+  ctx.translate(lerp(-screen.width / 2, -screen.width * 0.567, near), lerp(-screen.height / 2, -screen.height * 0.44, near))
+  ctx.shadowColor = GOLD
+  ctx.shadowBlur = 70 * (1 - near)
+  ctx.drawImage(screen, 0, 0)
+  ctx.restore()
+  const g = ctx.createLinearGradient(0, 0, 0, 400)
+  g.addColorStop(0, BLACK)
+  g.addColorStop(0.68, BLACK)
+  g.addColorStop(1, 'rgba(8,8,10,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, W, 400)
+  rise(ctx, 'See where it broke.', CX, 200, { t, at: c + 0.15, font: serif(178), size: 178, align: 'center', track: -4, d: 0.45 })
 }
 
-// ---- held ----
+// ---- two threads: each is a request, and is above while it moves ----
 
-function held(ctx, t) {
-  const c = CUTS.held
-  const u = outExpo(ramp(t, c, 0.5))
-  const gone = inCubic(ramp(t, c + 2.7, 0.3))
-  coin(ctx, 500, H / 2, 370 * (0.4 + 0.6 * u) * (1 + gone * 0.3), { turn: -0.7 + (t - c) * 0.45 - (1 - u) * 3, cw: 11, ch: 18, alpha: 1 - gone })
+function threads(ctx, order, { x, y, w, amp, line, upTo = 1, bad = order.length }) {
+  const n = order.length
+  const at = (who, u) => {
+    const i = Math.min(n - 1, Math.floor(u * n))
+    const side = (k) => (order[Math.min(n - 1, k)] === who ? -1 : 1)
+    const v = clamp((u * n - i - 0.5) * 2)
+    return y + amp * lerp(side(i), side(i + 1), v * v * (3 - 2 * v))
+  }
+  const steps = Math.ceil(n * 26 * upTo)
   ctx.save()
-  ctx.globalAlpha = 1 - gone
-  rise(ctx, 'One charge.', 960, 430, { t, at: c + 0.1, font: serif(188), size: 188, track: -4, d: 0.45 })
-  text(ctx, '409 · 201', 968, 580, { font: mono(100, 700), alpha: ramp(t, c + 0.4, 0.2) })
-  rise(ctx, 'Held in seven', 960, 760, { t, at: c + 0.75, font: serif(124), size: 124, track: -2, d: 0.45 })
-  rise(ctx, 'different orders.', 960, 884, { t, at: c + 0.9, font: serif(124), size: 124, track: -2, d: 0.45 })
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  // Piece by piece, the one below first, so that one goes over the other.
+  for (const who of [2, 1]) {
+    for (const under of [true, false]) {
+      let gold = null
+      ctx.lineWidth = under ? line * 2.1 : line
+      for (let k = 0; k <= steps; k++) {
+        const u = Math.min(upTo, k / (n * 26))
+        const g = who === 1 && u * n >= bad
+        if (g !== gold) {
+          if (gold !== null) ctx.stroke()
+          ctx.beginPath()
+          ctx.strokeStyle = under ? BLACK : g ? GOLD : who === 1 ? INK : '#8d8980'
+          gold = g
+        }
+        ctx.lineTo(x + w * u, at(who, u))
+      }
+      ctx.stroke()
+    }
+  }
   ctx.restore()
+  return at(1, upTo)
+}
+
+function orders(ctx, t) {
+  const c = CUTS.orders
+  const open = inOut(ramp(t, c + 1.3, 0.4))
+  if (open < 1) {
+    ctx.save()
+    ctx.globalAlpha = 1 - open
+    rise(ctx, 'This order broke it.', CX, 270, { t, at: c + 0.05, font: serif(178), size: 178, align: 'center', track: -4, d: 0.35 })
+    const u = inOut(ramp(t, c + 0.1, 0.95))
+    const y = threads(ctx, [1, 2, 2, 2, 2, 1, 1, 1], { x: 130, y: 650, w: 1660, amp: 125, line: 20, upTo: u, bad: 5 })
+    dot(ctx, 130 + 1660 * u, y, 30, u > 0.62 ? GOLD : INK, 0.4)
+    ctx.restore()
+  }
+  if (open <= 0) return
+  rise(ctx, 'Fixed. Seven orders, one charge.', CX, 220, { t, at: c + 1.5, font: serif(134), size: 134, align: 'center', track: -3, d: 0.45, gap: 0.04 })
+  ORDERS.forEach(({ order, at }, i) => {
+    if (t < at) return
+    const col = i < 4 ? 0 : 1
+    const x = 130 + col * 880
+    const y = 385 + (i % 4) * 178
+    const u = outCubic(ramp(t, at, 0.6))
+    threads(ctx, order, { x, y, w: 620, amp: 40, line: 11, upTo: Math.max(0.01, u) })
+    const k = outBack(ramp(t, at + 0.45, 0.25))
+    if (t > at + 0.45) {
+      ctx.save()
+      ctx.translate(x + 712, y)
+      ctx.scale(k, k)
+      ctx.strokeStyle = GOLD
+      ctx.lineWidth = 13
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      ctx.beginPath()
+      ctx.moveTo(-32, 2)
+      ctx.lineTo(-9, 25)
+      ctx.lineTo(36, -28)
+      ctx.stroke()
+      ctx.restore()
+    }
+  })
+  // The eighth place is for the coin that is left.
+  const p = outExpo(ramp(t, c + 3.7, 0.5))
+  if (p > 0) coin(ctx, 1366, 940, 92 * p, { turn: -0.7 + (t - c - 3.7) * 0.5 - (1 - p) * 4, cw: 7, ch: 11 })
 }
 
 // ---- the bust, then the name ----
@@ -637,7 +627,7 @@ function bust(ctx, t, plate) {
         const n = j * COLS + i
         const u = outExpo(ramp(t, c + hash(n) * 0.45, 0.75))
         if (u >= 1) return [0, 0, 1]
-        const lane = hash(n + 5) < 0.5 ? LX[0] : LX[1]
+        const lane = hash(n + 5) < 0.5 ? 440 : 1320
         return [(lane - i * CW) * (1 - u), (hash(n + 11) - 0.5) * 1500 * (1 - u), clamp(u * 1.6)]
       },
     })
@@ -686,7 +676,7 @@ function bust(ctx, t, plate) {
 
 const SCENES = [
   ['hook', hook], ['fast', fast], ['mocks', mocks], ['pyramid', pyramid], ['all', all], ['folder', folder], ['never', never], ['check', check],
-  ['run', run], ['control', control], ['race', race], ['verdict', verdict], ['lock', lock], ['held', held],
+  ['run', run], ['talk', talk], ['verdict', verdict], ['replay', replay], ['orders', orders],
   ['bust', bust],
 ]
 

@@ -1,6 +1,6 @@
 # Launch film, anabasis v6.2.0
 
-1920x1080, 60 fps, 56 s, with sound. `./make.sh` builds it; the code is in `film/`.
+1920x1080, 60 fps, 56 s, with music. `./make.sh` builds the picture; the code is in `film/`.
 
 > AI writes code fast. Mocked unit tests only test the mocks. Keep strict types,
 > linters and pure-function tests. Use `anabasis` to verify the design and hold
@@ -31,15 +31,16 @@
 | 21-24.5 s | One rule is typed | Say what must never happen. | `flows/wallet.ts:50` |
 | 24.5-28.5 s | The 21 states of that model, searched again by `film.mjs` | Every order in the model. `anabasis check` | `evidence/check-wallet.txt` |
 | 28.5-32.5 s | The balance: 7, 3, -1 | Then run it against the real service. `anabasis run` | `evidence/run-wallet-buggy.txt` |
-| 32.5-35.5 s | The words, then two lanes | Now control the race. | `examples/pg-race` |
-| 35.5-39.5 s | Eight queries, one each beat; request 1 keeps its old read | still 'open' | `evidence/interleave-race.json.txt` |
-| 39.5-42.5 s | The two coins again | expected 1, got 2 | same |
-| 42.5-46 s | `FOR UPDATE`; one lane waits | waits, paid | `evidence/interleave-fixed.json.txt` |
-| 46-49 s | One coin | One charge. 409, 201. Held in seven different orders. | same |
-| 49-52 s | The queries become a bust; light turns half of it to marble | | `bust/` |
+| 32.5-38 s | Two requests talk; the first one waits with what it read | Paid yet? No. Charge. Done. Charge. Again. | the order of `evidence/interleave-race.json.txt`, in words |
+| 38-40 s | The two coins again | expected 1, got 2 | same |
+| 40-43.5 s | The replay of the wallet, a real screen; the camera goes to line 81 | See where it broke. | `evidence/run-wallet-replay.png` |
+| 43.5-45 s | Two threads, one for each request; one turns to gold | This order broke it. | order 1 2 2 2 2 1 1 1, same evidence |
+| 45-49 s | Seven pairs of threads, and the coin that is left | Fixed. Seven orders, one charge. | `evidence/interleave-fixed-orders.txt` |
+| 49-52 s | The characters become a bust; light turns half of it to marble | | `bust/` |
 | 52-56 s | The coin lands as the dot of the logo | anabasis, `npm i -D anabasis` | |
 
-The proxy does not hold `BEGIN` and does hold `COMMIT`
+No SQL is on screen: a first cut had it, and made anabasis look like a tool for
+databases. The proxy does not hold `BEGIN` and does hold `COMMIT`
 (`crates/anabasis-interleave/src/wire.rs`), so 1 2 2 2 2 1 1 1 is: SELECT; SELECT,
 INSERT, UPDATE, COMMIT; INSERT, UPDATE, COMMIT.
 
@@ -62,6 +63,8 @@ INSERT, UPDATE, COMMIT; INSERT, UPDATE, COMMIT.
 
 ## Tools
 
-The bust is path-traced with bloodshot (`bust/`). The type, the characters and
-the sound are plain JavaScript in `film/`: each frame is a pure function of time.
+The music is not in this repository. `make.sh` takes it as `FILM_SOUND`.
+
+The bust is path-traced with bloodshot (`bust/`). The type and the
+characters are plain JavaScript in `film/`: each frame is a pure function of time.
 A frame of characters needs more marks than the 4,096 that bloodshot draws.

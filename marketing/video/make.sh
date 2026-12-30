@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds out/anabasis-v6.2.0.mp4 from nothing but this folder and the network.
-#   ./make.sh          picture and sound; makes fonts and the bust when they are missing
+# Builds out/anabasis-v6.2.0.mp4.
+#   ./make.sh                         the picture; makes fonts and the bust when they are missing
+#   FILM_SOUND=score.wav ./make.sh     with the music, which is not in this repository
 # Needs: Node 24, ffmpeg. For the bust also Blender and a Mac with Metal.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -29,9 +30,12 @@ if [ ! -f "$FILM_WORK/plate/frames/0360.png" ]; then
 fi
 
 [ -d node_modules ] || npm ci --ignore-scripts
-node film/sound.mjs &
 node film/render.mjs
-wait
-ffmpeg -v error -y -i out/picture.mp4 -i out/sound.wav -c:v copy -af loudnorm=I=-14:TP=-2.5:LRA=9 -ar 48000 \
-  -c:a aac -b:a 256k -movflags +faststart -shortest out/anabasis-v6.2.0.mp4
-echo "$PWD/out/anabasis-v6.2.0.mp4"
+film=out/anabasis-v6.2.0.mp4
+if [ -n "${FILM_SOUND:-}" ]; then
+  ffmpeg -v error -y -i out/picture.mp4 -i "$FILM_SOUND" -map 0:v -map 1:a -c:v copy -af loudnorm=I=-14:TP=-2:LRA=9 -ar 48000 \
+    -c:a aac -b:a 256k -movflags +faststart -shortest "$film"
+else
+  ffmpeg -v error -y -i out/picture.mp4 -c copy -movflags +faststart "$film"
+fi
+echo "$PWD/$film"
