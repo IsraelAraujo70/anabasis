@@ -5,9 +5,9 @@
 
 const LETTERS = ' .,:;\'`"-_~^=+*!|/\\()[]{}<>?iclrsvxzjtfLTYJ7123456890#%&@$ΑΒΓΔΕΖΗΘΛΞΠΣΦΨΩ';
 /** A cell in CSS pixels. A phone has a small screen and many pixels, so its letters are smaller. */
-const cellFor = (width: number) => (width < 560 ? { w: 4, h: 7 } : { w: 6, h: 10 });
+const cellFor = (width: number) => (width < 768 ? { w: 3, h: 5 } : { w: 5, h: 8 });
 /** Width over height of the baked view. */
-const RATIO = 512 / 558;
+const RATIO = 768 / 837;
 
 const VERTEX = `#version 300 es
 void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2. - 1., 0, 1); }`;
@@ -25,41 +25,28 @@ vec3 look(vec2 uv, vec2 corner) { // corner: which quarter of the sheet, from th
   uv = clamp(uv, .002, .998);
   return texture(sheet, (vec2(uv.x, 1. - uv.y) + corner) * .5).rgb;
 }
-float lit(vec2 uv, out float material) {
-  vec3 info = texelFetch(sheet, ivec2((vec2(clamp(uv.x, .002, .998), 1. - clamp(uv.y, .002, .998)) + vec2(1, 0)) * .5 * vec2(textureSize(sheet, 0))), 0).rgb;
-  material = floor(info.r * 5. + .5);
-  if (material < .5) return 0.;
+float lit(vec2 uv) {
+  vec3 info = look(uv, vec2(1, 0));
+  if (info.r < .3) return 0.;
   vec3 n = normalize(look(uv, vec2(0, 0)) * 2. - 1.);
   const float ratio = ${RATIO.toFixed(4)};
   vec2 away = (light - uv) * vec2(ratio, 1.) * 2.1;
-  vec3 l = normalize(vec3(away, .95 - .25 * info.b));
-  float reach = 1. / (1. + .32 * dot(away, away));
+  vec3 l = normalize(vec3(away, 1.05 - .25 * info.b));
+  float reach = 1. / (1. + .26 * dot(away, away));
   // The shadows were baked for six lamps: this one is somewhere between them.
-  vec2 from = clamp((light - vec2(.45, .5)) * vec2(2.4, 1.9), -1., 1.);
+  vec2 from = clamp((light - vec2(.45, .5)) * vec2(2.2, 1.9), -1., 1.);
   vec3 side = vec3(max(-from.x, 0.), 1. - abs(from.x), max(from.x, 0.));
   float shade = mix(dot(look(uv, vec2(0, 1)), side), dot(look(uv, vec2(1, 1)), side), clamp(from.y + .3, 0., 1.));
-  shade = mix(.16, 1., shade);
-  float ao = info.g;
-  float diffuse = max(dot(n, l), 0.);
   // A weak second lamp, always at the right, keeps the far side from going flat.
   float fill = max(dot(n, vec3(.80, .22, .56)), 0.);
   // What stands out catches light and what is cut in loses it, as in an engraving.
   vec2 d = vec2(2.2) / vec2(512, 558);
   float relief = look(uv + vec2(d.x, 0), vec2(0)).x - look(uv - vec2(d.x, 0), vec2(0)).x
                + look(uv + vec2(0, d.y), vec2(0)).y - look(uv - vec2(0, d.y), vec2(0)).y;
-  vec3 r = reflect(vec3(0, 0, -1), n);
-  float shine = max(dot(r, l), 0.);
   float edge = pow(1. - max(n.z, 0.), 2.6);
-  float v;
-  if (material < 1.5) v = .05 + diffuse * .46 * shade + pow(shine, 10.) * .70 * shade + fill * .13 + edge * .16 + .09 * smoothstep(.2, .9, r.y);
-  else if (material < 2.5) v = .07 + diffuse * .56 * shade + fill * .26 + edge * .10;
-  else if (material < 3.5) v = .06 + diffuse * .64 * shade + fill * .17 + edge * .12;
-  else if (material < 4.5) v = .05 + diffuse * .46 * shade + fill * .11 + edge * .08;
-  else v = diffuse * .05;
-  v *= mix(.22, 1., ao) * mix(.6, 1.12, reach) * power;
-  v *= 1. + clamp(relief * 1.9, -.75, .8);
-  // The bust ends in fewer and fewer letters.
-  return clamp(v, 0., 1.) * smoothstep(.0, .17, uv.y);
+  float v = .04 + max(dot(n, l), 0.) * .82 * mix(.14, 1., shade) + fill * .20 + edge * .12;
+  v *= mix(.18, 1., info.g) * mix(.6, 1.1, reach) * power;
+  return clamp(v * (1. + clamp(relief * 1.1, -.7, .7)), 0., 1.);
 }
 
 float chance(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
@@ -67,11 +54,11 @@ float chance(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5
 void main() {
   vec2 at = floor(gl_FragCoord.xy);
   float v[6];
-  float top = 0., least = 1., sum = 0., material = 0., m;
+  float top = 0., least = 1., sum = 0.;
   for (int i = 0; i < 6; i++) {
     vec2 part = (vec2(float(i % 2), float(2 - i / 2)) + .5) / vec2(2, 3);
-    v[i] = lit((at + part) / cells, m);
-    if (v[i] >= top) { top = v[i]; material = m; }
+    v[i] = lit((at + part) / cells);
+    top = max(top, v[i]);
     least = min(least, v[i]);
     sum += v[i];
   }
@@ -89,7 +76,7 @@ void main() {
     float d = dot(da, da) + dot(db, db) + (.04 + .34 * even * even) * full * chance(at + float(i) * 7.13);
     if (d < best) { best = d; letter = i; }
   }
-  cell = vec4(float(letter) / 255., sum, material / 5., 1.);
+  cell = vec4(float(letter) / 255., sum, 0., 1.);
 }`;
 
 const PRINT = `#version 300 es
@@ -99,14 +86,10 @@ uniform sampler2D letters; // all the letters, side by side
 uniform vec2 cells;
 uniform vec2 size;
 out vec4 color;
-vec3 tone(float m, float v) {
-  vec3 low, mid, high;
-  if (m < 1.5) { low = vec3(.17, .38, .37); mid = vec3(.80, .55, .28); high = vec3(1., .90, .70); }
-  else if (m < 2.5) { low = vec3(.30, .15, .17); mid = vec3(.74, .31, .22); high = vec3(.98, .68, .52); }
-  else if (m < 3.5) { low = vec3(.20, .28, .34); mid = vec3(.62, .66, .68); high = vec3(.97, .96, .92); }
-  else if (m < 4.5) { low = vec3(.22, .26, .29); mid = vec3(.66, .60, .53); high = vec3(.96, .90, .82); }
-  else return vec3(.16, .22, .25);
-  return v < .34 ? mix(low, mid, smoothstep(.02, .34, v)) : mix(mid, high, smoothstep(.34, .82, v));
+// Marble: cold where it is dark, a little warm where the lamp falls.
+vec3 tone(float v) {
+  const vec3 low = vec3(.17, .19, .23), mid = vec3(.60, .62, .65), high = vec3(1., .985, .95);
+  return v < .30 ? mix(low, mid, smoothstep(.02, .30, v)) : mix(mid, high, smoothstep(.30, .70, v));
 }
 void main() {
   vec2 p = gl_FragCoord.xy / size * cells;
@@ -115,7 +98,7 @@ void main() {
   float letter = floor(c.r * 255. + .5);
   vec2 in_ = fract(p);
   float ink = texture(letters, vec2((letter + in_.x) / float(COUNT), 1. - in_.y)).r;
-  color = vec4(tone(c.b * 5., c.g) * ink, ink);
+  color = vec4(tone(c.g) * ink, ink);
 }`;
 
 function program(gl: WebGL2RenderingContext, fragment: string) {
@@ -163,11 +146,11 @@ function cutLetters(font: string, w: number, h: number) {
   return { canvas, ink: ink.map((v) => v / most) };
 }
 
-const REST = { x: 0.24, y: 0.78 };
+const REST = { x: 0.12, y: 0.78 };
 
-export async function mountHoplite(canvas: HTMLCanvasElement, sheetUrl: string, area: HTMLElement) {
+export async function mountBust(canvas: HTMLCanvasElement, sheetUrl: string, area: HTMLElement) {
   const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, powerPreference: 'low-power' });
-  if (!gl) return;
+  if (!gl) throw new Error('no WebGL 2');
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const font = getComputedStyle(canvas).fontFamily;
   const sheet = Object.assign(new Image(), { src: sheetUrl });
@@ -256,7 +239,7 @@ export async function mountHoplite(canvas: HTMLCanvasElement, sheetUrl: string, 
   if (still) return;
   const aim = (event: PointerEvent) => {
     const box = canvas.getBoundingClientRect();
-    goal.x = Math.min(1.15, Math.max(-0.25, (event.clientX - box.left) / box.width));
+    goal.x = Math.min(1.1, Math.max(-0.2, (event.clientX - box.left) / box.width));
     goal.y = Math.min(1.1, Math.max(-0.05, 1 - (event.clientY - box.top) / box.height));
     pace = 0.11;
     wake();

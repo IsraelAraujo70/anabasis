@@ -1,0 +1,68 @@
+---
+// The replay that `explore` left for the wallet (public/replay), step by step, with its values.
+const steps = [
+  { name: 'The start', sent: null, seen: { available: 10, debits: 0 }, model: { available: 10, debits: 0 }, says: 'The service begins as the model does.' },
+  { name: 'Two requests at once', sent: ['200', '200'], seen: null, model: null, says: 'Both answers say that the transaction was opened.' },
+  { name: 'What the service has', sent: ['200', '200'], seen: { available: 2, debits: 2 }, model: { available: 6, debits: 1 }, says: 'No order of the 2 concurrent actions of the burst produces the observed values.' },
+];
+const tests = [
+  ['a transaction opens once, and debits once', '431 ms'],
+  ['of two that open at the same time, one is refused', '353 ms'],
+  ['what was not opened is not approved', '236 ms'],
+];
+---
+
+<section class="failure" id="replay" aria-labelledby="replay-h">
+  <div class="wrap">
+    <h2 id="replay-h">A failure you can replay. <span><code>explore</code> found this double debit by itself, cut it from 4 steps to 1, and left a spec for the CI.</span></h2>
+    <div class="cards">
+      <article class="card replay" data-step="2">
+        <header>
+          <h3>wallet-explore-bug-1</h3>
+          <div class="stepper" role="group" aria-label="Steps of the replay">
+            {steps.map((s, i) => <button type="button" data-to={i} aria-pressed={i === 2 ? 'true' : 'false'}>{s.name}</button>)}
+          </div>
+        </header>
+        {steps.map((s, i) => (
+          <div class="step" data-i={i} hidden={i !== 2}>
+            <div class="calls">
+              {[0, 1].map((c) => (
+                <div class:list={['call', { idle: !s.sent }]}><b>POST</b> /tx/open <i>{'{ tx: "t1" }'}</i><span>{s.sent ? s.sent[c] : '–'}</span></div>
+              ))}
+            </div>
+            <div class="compare">
+              {(['available', 'debits'] as const).map((k) => (
+                <div class:list={['pair', { off: s.seen && s.model && s.seen[k] !== s.model[k] }]}>
+                  <p>{k === 'debits' ? 'debits.t1' : k}</p>
+                  <div><small>the model allows</small><strong>{s.model ? s.model[k] : '·'}</strong></div>
+                  <div><small>the service has</small><strong>{s.seen ? s.seen[k] : '·'}</strong></div>
+                </div>
+              ))}
+            </div>
+            <p class="step__says">{s.says}</p>
+          </div>
+        ))}
+        <a class="more" href="/replay/">Open the whole replay</a>
+      </article>
+
+      <article class="card tests">
+        <h3>API tests, without a model</h3>
+        <p>HTTP, SQL, Redis, BullMQ and logs. Each test from a clean state.</p>
+        <pre class="snippet"><code>{`const both = await together(
+  open('t1'), open('t1'))
+expect(both).toAnswer([200, 409])`}</code></pre>
+        <ul>{tests.map(([name, time]) => <li><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m3 8.5 3.200 3.200L13 4.800" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round" /></svg><span>{name}</span><i>{time}</i></li>)}</ul>
+        <a class="more" href="/docs/tests/">Write one</a>
+      </article>
+    </div>
+  </div>
+</section>
+
+<script>
+  const card = document.querySelector<HTMLElement>('.replay')!;
+  const buttons = [...card.querySelectorAll<HTMLButtonElement>('[data-to]')];
+  for (const button of buttons) button.addEventListener('click', () => {
+    for (const b of buttons) b.setAttribute('aria-pressed', String(b === button));
+    for (const step of card.querySelectorAll<HTMLElement>('.step')) step.hidden = step.dataset.i !== button.dataset.to;
+  });
+</script>

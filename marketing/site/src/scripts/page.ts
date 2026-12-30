@@ -1,18 +1,10 @@
-// The small things of the landing page: the entrance, the menu, the tabs and the copy button.
+// The small things of the landing page: the entrance, the late button, the tabs and the copy buttons.
 const root = document.documentElement;
 requestAnimationFrame(() => requestAnimationFrame(() => root.classList.add('m-enter-done')));
 
-const toggle = document.querySelector<HTMLButtonElement>('.nav__toggle')!;
-const menu = (open: boolean) => {
-  toggle.setAttribute('aria-expanded', String(open));
-  root.classList.toggle('menu-open', open);
-};
-toggle.addEventListener('click', () => menu(toggle.getAttribute('aria-expanded') !== 'true'));
-document.getElementById('menu')!.addEventListener('click', () => menu(false));
-addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && root.classList.contains('menu-open')) { menu(false); toggle.focus(); }
-});
-matchMedia('(min-width: 1024px)').addEventListener('change', () => menu(false));
+// The button of the header shows up when the one of the hero is gone.
+const main = document.querySelector('.hero .btn')!;
+new IntersectionObserver(([entry]) => root.classList.toggle('past-hero', !entry!.isIntersecting), { rootMargin: '-64px 0px 0px' }).observe(main);
 
 for (const list of document.querySelectorAll('[role=tablist]')) {
   const tabs = [...list.querySelectorAll<HTMLButtonElement>('[role=tab]')];
@@ -38,9 +30,15 @@ for (const list of document.querySelectorAll('[role=tablist]')) {
 }
 
 for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy]')) {
+  const label = button.querySelector<HTMLElement>('[data-label]')!;
+  const words = label.textContent;
   button.addEventListener('click', async () => {
-    await navigator.clipboard.writeText(button.dataset.copy!);
-    button.dataset.copied = '';
-    setTimeout(() => delete button.dataset.copied, 1800);
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy!);
+      label.textContent = 'Copied';
+    } catch {
+      label.textContent = 'Not copied';
+    }
+    setTimeout(() => (label.textContent = words), 1800);
   });
 }

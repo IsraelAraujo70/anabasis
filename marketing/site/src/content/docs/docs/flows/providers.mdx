@@ -7,7 +7,7 @@ description: Payment providers, webhooks, retries, dead letters and processes th
 
 `await provider('paid', 'refused')` asks a provider, who may give any of these answers. When it also does something on its side, such as moving money, give it a name and a body. What it does and what it answers are one step:
 
-```ts title="anabasis/flows/charge.ts" sample
+```ts title="anabasis/flows/charge.ts"
 import { flow, many, maybe, never, one, POST, provider, refused, swap, mutant } from 'anabasis'
 
 const bank = one('Bank', { charges: 0 })

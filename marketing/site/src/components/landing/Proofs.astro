@@ -1,0 +1,73 @@
+---
+// One file and what three commands say of it. Each line of the output points at the lines it is about.
+import { Code } from 'astro:components';
+import flow from '@examples/python-wallet/anabasis/flows/double-click.ts?raw';
+import * as outputs from '../../data/outputs';
+
+const code = flow.slice(flow.indexOf('// What there is'), flow.indexOf('// Where to read')).trim();
+const lines = code.split('\n');
+const range = (from: string, to = from) => {
+  const a = lines.findIndex((l) => l.includes(from));
+  const b = lines.findIndex((l, i) => i >= a && l.includes(to));
+  return `${a}-${b}`;
+};
+const rule = range("never('debited"), mutant = range("mutant('does"), path = range("regression('a", '})'), call = range('await together');
+
+const about = (line: string) =>
+  /does_not_look/.test(line) ? mutant : /a_double_click|a double click/.test(line) ? path : /together\(/.test(line) ? call : /never/.test(line) ? rule : '';
+const kind = (line: string) => (/^(✓|ok )/.test(line) ? 'pass' : /^✗|happened$|= 2 /.test(line) ? 'fail' : '');
+const tabs = [
+  { id: 'check', label: 'check', command: 'anabasis check double-click.ts', text: outputs.check, exit: 0, says: 'The design, in every order of the requests.' },
+  { id: 'run', label: 'run', command: 'anabasis run double-click.ts', text: outputs.run, exit: 0, says: 'The same double click, over HTTP, against the service.' },
+  { id: 'race', label: 'run, with a race', command: 'anabasis --config anabasis-buggy.yaml run double-click.ts', text: outputs.race, exit: 1, says: 'The same service, started with a race.' },
+];
+---
+
+<section class="proofs" id="flow" aria-labelledby="flow-h">
+  <div class="wrap">
+    <h2 id="flow-h">One file, three proofs. <span>The binary reads the TypeScript and never runs it, so your service can be in any language.</span></h2>
+    <div class="editor">
+      <div class="editor__code">
+        <p class="bar">double-click.ts</p>
+        <div class="code" data-lines><Code code={code} lang="ts" theme="css-variables" wrap /></div>
+      </div>
+      <div class="editor__out">
+        <div class="tabs" role="tablist" aria-label="Commands">
+          {tabs.map((t, i) => <button role="tab" id={`t-${t.id}`} aria-controls={`p-${t.id}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1} type="button">{t.label}</button>)}
+        </div>
+        {tabs.map((t, i) => (
+          <div class="panel" role="tabpanel" id={`p-${t.id}`} aria-labelledby={`t-${t.id}`} hidden={i > 0}>
+            <p class="panel__says">{t.says}</p>
+            <p class="panel__cmd"><i>$</i> {t.command}</p>
+            <div class="lines">
+              {t.text.split('\n').filter((l) => !/^rules|replay:|t2\]/.test(l.trim())).map((line) => {
+                const lineAbout = about(line), text = line.trim();
+                return lineAbout
+                  ? <button type="button" class:list={['out', kind(text)]} data-about={lineAbout} style={`--in:${line.search(/\S/)}`}>{text}</button>
+                  : <p class:list={['out', kind(text)]} style={`--in:${line.search(/\S/)}`}>{text}</p>;
+              })}
+            </div>
+            <p class:list={['exit', t.exit ? 'fail' : 'pass']}>exit {t.exit}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const lines = [...document.querySelectorAll<HTMLElement>('[data-lines] .line')];
+  const box = document.querySelector<HTMLElement>('[data-lines]')!;
+  const light = (about?: string) => {
+    const [from, to] = about ? about.split('-').map(Number) : [1, 0];
+    box.toggleAttribute('data-lit', Boolean(about));
+    lines.forEach((line, i) => line.toggleAttribute('data-on', i >= from! && i <= to!));
+  };
+  for (const out of document.querySelectorAll<HTMLElement>('[data-about]')) {
+    out.addEventListener('pointerenter', () => light(out.dataset.about));
+    out.addEventListener('pointerleave', () => light());
+    out.addEventListener('focus', () => light(out.dataset.about));
+    out.addEventListener('blur', () => light());
+    out.addEventListener('click', () => light(out.dataset.about));
+  }
+</script>

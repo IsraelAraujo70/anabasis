@@ -18,8 +18,8 @@ This is the stable way, and the one with `explore`, `pair`, `mutant` and suites.
 
 ## A model
 
-<Code code={model.slice(model.indexOf('OpenAndDebit(t) =='), model.indexOf('Approve(t) =='))} lang="tla" title="Part of WalletLedger.tla" />
-<Code code={model.slice(model.indexOf('AvailableNeverNegative'), model.lastIndexOf('===='))} lang="tla" title="Its invariants" />
+<Code code={model.slice(model.indexOf('OpenAndDebit(t) =='), model.indexOf('Approve(t) =='))} lang="txt" title="Part of WalletLedger.tla" />
+<Code code={model.slice(model.indexOf('AvailableNeverNegative'), model.lastIndexOf('===='))} lang="txt" title="Its invariants" />
 
 ```sh
 anabasis check WalletLedger.tla            # exit 0

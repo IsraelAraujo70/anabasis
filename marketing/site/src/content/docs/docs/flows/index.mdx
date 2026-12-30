@@ -11,7 +11,7 @@ The format of flow files may change in any version. The stable way is [TLA+ and 
 
 ## A whole flow
 
-```ts title="anabasis/flows/pay.ts" sample
+```ts title="anabasis/flows/pay.ts"
 import { flow, many, mutant, never, one, POST, refused, swap } from 'anabasis'
 
 const wallet = one('Wallet', { available: 7 })
@@ -63,7 +63,7 @@ What is between two waits is one step, and nothing else gets in. At each `await`
 
 `await commit()` says that a write is saved and others may get in before the next line. This is how you write a read that is not in the same transaction as its write:
 
-```ts title="anabasis/flows/seats.ts" sample=fails
+```ts title="anabasis/flows/seats.ts"
 import { commit, flow, many, never, one, POST, refused } from 'anabasis'
 
 const show = one('Show', { left: 1 })

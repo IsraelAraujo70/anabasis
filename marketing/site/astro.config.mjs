@@ -16,6 +16,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'anabasis',
+      disable404Route: true,
       description: 'Check the design of a backend in every order of events, and hold the running service to it.',
       favicon: '/favicon.svg',
       social: [{ icon: 'github', label: 'GitHub', href: repository }],
@@ -40,7 +41,7 @@ export default defineConfig({
             editorTabBarBackground: 'var(--code-bar)',
             editorActiveTabBackground: 'var(--code-ground)',
             editorActiveTabIndicatorTopColor: 'transparent',
-            editorActiveTabIndicatorBottomColor: 'var(--bronze)',
+            editorActiveTabIndicatorBottomColor: 'var(--link)',
             editorTabBarBorderBottomColor: 'var(--line)',
             terminalBackground: 'var(--code-ground)',
             terminalTitlebarBackground: 'var(--code-bar)',

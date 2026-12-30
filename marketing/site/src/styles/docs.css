@@ -18,12 +18,12 @@
   --sl-color-hairline: var(--line);
   --sl-color-hairline-light: var(--line);
   --sl-color-hairline-shade: var(--line);
-  --sl-color-accent: var(--bronze);
-  --sl-color-accent-high: var(--bronze);
-  --sl-color-accent-low: color-mix(in oklab, var(--bronze) 16%, var(--ground));
-  --sl-color-text-accent: var(--bronze);
-  --sl-color-text-invert: var(--bronze-ink);
-  --sl-color-bg-accent: var(--bronze);
+  --sl-color-accent: var(--link);
+  --sl-color-accent-high: var(--link);
+  --sl-color-accent-low: color-mix(in oklab, var(--link) 16%, var(--ground));
+  --sl-color-text-accent: var(--link);
+  --sl-color-text-invert: var(--action-ink);
+  --sl-color-bg-accent: var(--link);
   --sl-content-width: 46rem;
   --sl-sidebar-width: 17.5rem;
   --sl-text-h1: 2.75rem;
@@ -34,7 +34,7 @@
 }
 body { -webkit-font-smoothing: antialiased; }
 
-.sl-markdown-content :is(h2, h3, h4):not(:where(.not-content *)) { color: var(--ink); font-weight: 500; letter-spacing: -.012em; font-variation-settings: 'FLAR' 100, 'VOLM' 40; }
+.sl-markdown-content :is(h2, h3, h4):not(:where(.not-content *)) { color: var(--ink); font-weight: 500; letter-spacing: -.012em; }
 .sl-markdown-content h2:not(:where(.not-content *)) { margin-top: 3rem; }
 .sl-markdown-content h3:not(:where(.not-content *)) { margin-top: 2.25rem; }
 .sl-markdown-content a:not(:where(.not-content *)) { text-decoration-thickness: 1px; text-underline-offset: .2em; }
@@ -54,10 +54,14 @@ body { -webkit-font-smoothing: antialiased; }
 .starlight-aside { --sl-color-asides-text-accent: var(--ink); border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 1rem 1.25rem; }
 .starlight-aside__title { font-size: 1rem; font-weight: 500; }
 .starlight-aside--note .starlight-aside__icon, .starlight-aside--tip .starlight-aside__icon { color: var(--pass); }
-.starlight-aside--caution .starlight-aside__icon { color: var(--unknown); }
+.starlight-aside--caution .starlight-aside__icon { color: var(--muted); }
 .starlight-aside--danger .starlight-aside__icon { color: var(--fail); }
 
 .right-sidebar { border-inline-start: 0 !important; }
 .right-sidebar-panel h2 { color: var(--muted) !important; font-size: .875rem !important; font-weight: 500 !important; }
 .right-sidebar-panel a[aria-current='true'] { color: var(--ink) !important; }
 .pagination-links a { border-radius: 10px; border-color: var(--line); box-shadow: none; }
+
+/* One page, with no line under the title. */
+.content-panel + .content-panel { border-top: 0 !important; padding-top: 0; }
+.sidebar-content ul ul li { border-inline-start: 0; padding-inline-start: 0; margin-inline-start: 0; }

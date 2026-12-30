@@ -1,39 +1,42 @@
-/* The colours are those of the sculpture: slate for the ground, marble for the words, bronze for
-   what can be done, verdigris for what passed and cinnabar for what failed. */
+/* Neutral grounds and one white button. A colour always means something: blue is request 1, red is
+   a failure and green is a pass. */
 :root {
-  --font-text: 'Commissioner Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-text: 'Host Grotesk Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'Commit Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
 
-  --ground: #0d1114;
-  --surface: #13191d;
-  --raised: #1b2328;
-  --line: #273138;
-  --line-strong: #3b4850;
-  --ink: #ece8df;
-  --soft: #b9c0c1;
-  --muted: #8f9b9f;
-  --bronze: #e2a95f;
-  --bronze-ink: #17110a;
-  --pass: #7fc0ad;
-  --fail: #f08066;
-  --unknown: #d9c077;
-  --code-ground: #0f1518;
-  --code-bar: #161d21;
+  --ground: #0a0a0b;
+  --surface: #141416;
+  --raised: #1d1d20;
+  --line: #29292d;
+  --line-strong: #3d3d43;
+  --ink: #f2f1ee;
+  --soft: #b9b9bf;
+  --muted: #97979f;
+  --one: #6f8cff;
+  --pass: #49c98a;
+  --fail: #ff6a57;
+  --action: #f2f1ee;
+  --action-ink: #0a0a0b;
+  --link: #9db0ff;
+  --code-ground: #111113;
+  --code-bar: #18181b;
 }
-:root[data-theme='light'] {
-  --ground: #fbfaf8;
-  --surface: #f4f2ee;
-  --raised: #eae7e1;
-  --line: #e0dcd4;
-  --line-strong: #c6c0b5;
-  --ink: #171c1f;
-  --soft: #3d474c;
-  --muted: #61696c;
-  --bronze: #8a5516;
-  --bronze-ink: #fffaf2;
-  --pass: #1f6f5d;
-  --fail: #b03a22;
-  --unknown: #755a08;
+:root[data-theme='light'], .light {
+  --ground: #eceae4;
+  --surface: #f6f5f1;
+  --raised: #dfdcd4;
+  --line: #d3d0c7;
+  --line-strong: #aeaaa0;
+  --ink: #111113;
+  --soft: #3f3f45;
+  --muted: #5f5f66;
+  --one: #3f5fe8;
+  --pass: #0f7a48;
+  --fail: #cf2f1b;
+  --action: #111113;
+  --action-ink: #f6f5f1;
+  --link: #2f4bd0;
   --code-ground: #ffffff;
-  --code-bar: #f4f2ee;
+  --code-bar: #f6f5f1;
 }
+:root[data-theme='light'] { --ground: #ffffff; --surface: #f7f6f3; --raised: #edebe6; --line: #e4e2dc; }
