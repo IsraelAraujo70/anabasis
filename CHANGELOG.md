@@ -8,6 +8,11 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+## 6.2.0 - 2026-12-30
+
+The library is split into crates, flows and tests may live in several `.ts` files and in folders, and a flow says what it
+covers. No command, flag or format was taken out.
+
 **Changed**
 
 - **The library is split into crates, with one binary.** `anabasis-core` (config, specs, redaction, matching), `anabasis-flow` (reads flow files and files of tests), `anabasis-formal` (`formal` and `tla_check`), `anabasis-interleave` (the proxy of the database that orders concurrent requests), `anabasis-env` (slots, worktrees, databases, containers, providers, Redis, AWS, chaos) and `anabasis-runner` (runs, suites, pairs, mutants, `explore`, `synthesize`, replays) are published with `anabasis`, at its version, in the order that their dependencies ask. No crate depends on one that depends on it, and none but `anabasis` reads the command line. The paths of `anabasis::config`, `anabasis::runner`, `anabasis::lifecycle`, `anabasis::tla_check` and the others are the same, and no command, flag or format changed. For a user of the library, `Workbench::run_once` is now a method of the trait `anabasis::WorkbenchRun`, which has to be in scope, and `LookHandle::get` gives an `Option`.
@@ -18,6 +23,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 - Library: `ExploreReport.forbidden_not_tried` and `NotTried`.
 - **Flows and tests in several `.ts` files, and in folders.** A flow file or a file of tests may import files of its project (`import { rows } from './model'`, `export * from`, `export { a }`), read without Node and kept inside the project folder; a cycle, or a name that the file does not export, is exit `3`. An error or a counterexample says the file and the line of the module. `flows/order/index.ts` is `order` in `.dist` and in the names of the checks, `check <DIR>` takes every flow of a folder, and `tests/auth/login.ts` runs as `auth.login` (a folder with YAML is still in `skipped_subdirs`). Nothing changes for a flat file, except that a flow in a folder below `flows/` (`flows/pay/models/shop.ts`) has its model in `anabasis/.dist/pay-models-shop`, where it was next to the file. Section 6.4.1 and 6.4.3.
 - **`covers('src/orders', ...)` and `validate --covers <FILE|DIR>`** say which paths of the repository a flow or a file of tests covers, in the `.ts` itself instead of a file beside it. Section 6.2.
+
+**Fixed**
+
+- **The release waits when crates.io says to.** Publishing the six new crates at once goes over the limit of new crates that crates.io takes in a burst (it answers `429`). `publish-crate` now waits as long as crates.io says, or 60 to 660 seconds, and tries that crate again, instead of stopping half way.
 
 ## 6.1.0 - 2026-12-26
 

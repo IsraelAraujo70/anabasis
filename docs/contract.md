@@ -93,7 +93,7 @@ They are published in this order: `anabasis-everystate`, `anabasis-core`, `anaba
 
 `config`, `spec/`, `redact`, `json_match`, `env_guard`, `cause` and `markdown` are in
 `crates/anabasis-core/src/`, `flow/` is `crates/anabasis-flow/src/`, `formal/` and `tla_check/` are
-in `crates/anabasis-formal/src/`, `interleave/` and `mysql_db` are in
+in `crates/anabasis-formal/src/`, `interleave` (its `lib.rs`) and `mysql_db` are in
 `crates/anabasis-interleave/src/`, `lifecycle/`, `containers`, `provider`, `redis`, `aws`,
 `chaos/` and `stand_in` are in `crates/anabasis-env/src/`, and `runner/`, `flow_run/`, `suite/`,
 `explore/`, `synthesize/`, `mutant`, `mutant_suite/`, `pair`, `compare`, `replay` and `pr_proof/` are
@@ -133,7 +133,12 @@ in `crates/anabasis-runner/src/`. The rows below say what each one does.
 | `aws.rs` | Native AWS SigV4 HTTP JSON-RPC client for loopback DynamoDB and SQS steps and read-only formal probes (zero extra crates) |
 | `synthesize/` | TLA+ counterexample, action witness, and `suite-uncovered` YAML synthesizer (`mod.rs`, `action_map.rs`, `short_form.rs`, `observe.rs`, `trace.rs`, `emit.rs`, `suite_uncovered.rs`) |
 | `explore/` | Model-guided concurrency fuzzer with auto-shrinking (`mod.rs`, `driver.rs`, `strategy.rs`, `compile.rs`, `shrink.rs`, `report.rs`), SplitMix64 PRNG, commuting/competing `http_concurrent` bursts, forbidden calls (`forbidden.rs`), delta-debugging shrinker, `explore.{json,md}`, `repro-<n>.yaml`, `repro-<n>-replay.{html,md}` |
-| `interleave/` | Order of concurrent requests in the database (`mod.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`; `pg.rs` and `wire.rs` for Postgres, `mysql.rs` for MySQL): loopback proxy that holds commands during an `http_concurrent` burst, lock detection, schedule search and replay (Section 4.7) |
+| `interleave/` (`crates/anabasis-interleave/src/`) | Order of concurrent requests in the database (`lib.rs`, `proxy.rs`, `burst.rs`, `schedule.rs`; `pg.rs` and `wire.rs` for Postgres, `mysql.rs` for MySQL): loopback proxy that holds commands during an `http_concurrent` burst, lock detection and the schedules (Section 4.7) |
+| `interleave_search.rs` (runner) | The search of `interleave`: repeats a run from a clean environment with one schedule after another, and replays the one that found a race (Section 4.7) |
+| `workbench_run.rs` (runner) | The trait `WorkbenchRun`: one clean run of a spec, in Level 1 or Level 2, as a method of `Workbench` once the trait is in scope |
+| `services.rs` (env) | Which services a run needs and where they answer: the addresses of the services, the database and Redis, as `anabasis.yaml` says them |
+| `shell.rs` (env) | Starting a shell command and waiting for a service to answer its healthcheck |
+| `rng.rs` (core) | The deterministic SplitMix64 generator, keyed by `--seed`, that the choice of a schedule and the walk of `explore` share |
 | `pr_proof/` | Pull request summary, frozen (`mod.rs`, `schema.rs`, `hash.rs`, `delta.rs`, `markdown.rs`), SHA-256 manifest, secret-leak audit, per-model TLA+ coverage deltas, `pr-proof.{json,md}` |
 | `tla_check/` | `anabasis check`: TLA+ model checking on the embedded `everystate` (`mod.rs`, `manifest.rs`, `runner.rs`, `workers.rs`, `report.rs`): single model or `checks.yaml` manifest with expected `pass` / `violates <Invariant>`, selection by name/tag/folder, `--shard K/N`, `--jobs`, `--workers`, time/state budgets, `check.{json,md}` |
 | `mcp.rs` | Native stdio JSON-RPC 2.0 MCP server (`anabasis mcp`) exposing the daily commands as in-process `anabasis_*` tools (newline & `Content-Length` framing, single-exit redaction) |
