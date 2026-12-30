@@ -1,0 +1,50 @@
+---
+title: Reproduction specs
+description: A YAML file with steps, conditions and, when you want it, a TLA+ model to hold them to.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import spec from '@examples/mysql-rental/specs/rent-and-return.yaml?raw';
+
+A spec is data. Unknown keys and wrong types fail before any service is touched, exit `3`.
+
+<Code code={spec} lang="yaml" title="examples/mysql-rental/specs/rent-and-return.yaml" />
+
+```sh
+anabasis validate specs                 # reads them all, starts nothing
+anabasis run specs/rent-and-return.yaml
+anabasis run specs --out report --tag concurrency
+```
+
+## Steps
+
+| `type` | What it does |
+| --- | --- |
+| `http` | One request, with `expect` and `save` |
+| `http_concurrent` | 2 to 10 requests at the same moment, with an optional [`interleave`](/docs/interleave/) |
+| `sql`, `sql_write` | One read-only query, or one statement that prepares |
+| `redis`, `redis_write` | A key, keys by pattern, a BullMQ queue |
+| `log` | What a service wrote |
+| `wait_until` | Repeats a read until it matches |
+| `sleep` | 1 to 70 seconds |
+| `compute` | An HMAC, a TOTP code or a basic header |
+| `exec` | A local command, with a clean environment |
+| `dynamodb`, `sqs` | Calls to a loopback endpoint such as LocalStack |
+
+`chaos` and `clock` steps also exist and are frozen: they work, with no further development planned.
+
+## Proof and setup
+
+Every step with an assertion has a `role`. In a `proof` step, the default, a mismatch is a failure, exit `1`. In a `setup` step it is inconclusive, exit `2`. A network error or a query that the database rejects is always inconclusive.
+
+## Conditions
+
+`path` is a dotted path, and each condition has one operator: `equals`, `one_of`, `contains`, `not_contains`, `exists`, `length` or `occurrences`. A value saved with `save: { rental: id }` is used later as `{{rental}}`.
+
+## Hold it to a model
+
+With a `formal` block, each step names the action it asks for, and the state read after it has to be one the model allows. See [`happy-path.yaml`](https://github.com/IsraelAraujo70/anabasis/blob/main/examples/python-wallet/specs/happy-path.yaml) for a whole one.
+
+## A folder
+
+`run <DIR>` validates every file before it runs any. A spec that does not pass is tried once more: a failure followed by a pass is `Flaky`, exit `1`. The folder gets `suite.json`, `suite.md` and the replays of what did not pass.

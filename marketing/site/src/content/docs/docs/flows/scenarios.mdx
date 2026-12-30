@@ -1,0 +1,40 @@
+---
+title: Scenarios
+description: A fixed path that the design has to be able to follow, and that run makes against the service.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import wallet from '@examples/python-wallet/anabasis/flows/wallet.ts?raw';
+
+<Code code={wallet.slice(wallet.indexOf("scenario('open and"), wallet.indexOf('// ---- Where things'))} lang="ts" title="examples/python-wallet/anabasis/flows/wallet.ts" />
+
+A `regression` is a scenario for a bug that was found, kept so that it does not come back.
+
+## Steps
+
+| Step | Meaning |
+| --- | --- |
+| `await open('t1')` | Begins a flow. It ends when the run does |
+| `await together(open('t1'), open('t1'))` | Begins several, in any order, and ends when all have |
+| `await until(() => ...)` | Waits for it to happen. `{ within: '90s' }` is how long a test waits |
+| `expect(x).toBe(y)` | At this line it is so, in every order of events that gets here |
+| `expect(x).toBeOneOf([y, z])` | Two results that are both right |
+| `await bank.called()` | A named [provider](/docs/flows/providers/) was asked |
+| `await bank.answers('paid')` | It answers this |
+
+A scenario fails in `check` when an `expect` finds something else in some order, or when no order gets past a step.
+
+## Time passes during until
+
+Flows that start with `clock` may begin only during an `until`, and any of them may begin during any `until`. So this may fail:
+
+```ts
+await until(() => order.status === 'PAID')
+expect(wallet.held).toBe(4)   // a job may have released the money already
+```
+
+Write `toBeOneOf`, or put the `expect` before the `until`.
+
+## Faults do not happen here
+
+In a scenario a `maybe` is false and nobody dies, because a test cannot make those happen. The rules of the design still see all of them.

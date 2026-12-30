@@ -1,0 +1,83 @@
+---
+title: Add it to your repository
+description: Install the binary, let init read the repository, and make a first run.
+---
+
+import { Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+## Install
+
+<Tabs>
+<TabItem label="npm">
+
+```sh
+npm install -D anabasis
+```
+
+Prebuilt for Linux, macOS and Windows. The package holds a launcher, and the binary comes in an optional dependency for your platform, so do not install with `--omit=optional`.
+
+</TabItem>
+<TabItem label="Cargo">
+
+```sh
+cargo install anabasis --locked
+```
+
+From source, with Rust 1.98 or later.
+
+</TabItem>
+<TabItem label="Binary">
+
+Download one from the [releases](https://github.com/IsraelAraujo70/anabasis/releases). `ANABASIS_BINARY` tells the npm launcher to use it.
+
+</TabItem>
+</Tabs>
+
+The TLA+ checker is inside the binary. There is no JVM to install, and Node is not used to read your `.ts` files.
+
+## Run init
+
+```sh
+npx anabasis init
+```
+
+`init` looks at the repository (Node, Bun, pnpm, Rust, Python, Go, Docker Compose, Prisma, `formal/*.tla`) and writes:
+
+- `anabasis.yaml`, for that stack
+- `specs/health.yaml`, a first spec
+- a line for `.anabasis/` in `.gitignore`
+- a skill that teaches the cycle to coding agents, in `.agents/skills/anabasis/` or `.claude/skills/anabasis/`
+
+| Option | What it does |
+| --- | --- |
+| `--level 2` | Writes the skeleton with worktrees and slots |
+| `--agents <auto\|agents\|claude\|both\|none>` | Where the skill goes |
+| `--mcp` | Adds the [MCP server](/docs/reference/mcp/) to `.mcp.json` |
+| `--force` | Overwrites. Without it, a file that exists stops `init` with exit `3` |
+
+## Where files go
+
+<FileTree>
+- anabasis.yaml
+- anabasis/
+  - flows/
+    - pay.ts what the backend does
+    - order/
+      - index.ts
+      - rules.ts a module of the flow
+  - tests/
+    - auth/
+      - login.ts plain API tests
+  - providers/
+    - bank.ts what stands for a provider
+- specs/
+  - health.yaml
+</FileTree>
+
+## Check that it is ready
+
+```sh
+npx anabasis doctor      # config, repository, Docker, ports and services
+npx anabasis validate    # anabasis.yaml, without starting anything
+npx anabasis run specs
+```

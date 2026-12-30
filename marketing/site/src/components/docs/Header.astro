@@ -1,0 +1,38 @@
+---
+import Search from '@astrojs/starlight/components/Search.astro';
+import ThemeSelect from '@astrojs/starlight/components/ThemeSelect.astro';
+import Mark from '../Mark.astro';
+
+const here = Astro.url.pathname;
+const tabs = [
+  { label: 'Guides', href: '/docs/', on: !here.startsWith('/docs/reference') },
+  { label: 'Reference', href: '/docs/reference/cli/', on: here.startsWith('/docs/reference') },
+];
+---
+
+<div class="bar">
+  <a class="logo" href="/"><Mark size={20} /><span>anabasis</span><small>docs</small></a>
+  <nav class="tabs" aria-label="Documentation">
+    {tabs.map((t) => <a href={t.href} class:list={{ on: t.on }}>{t.label}</a>)}
+  </nav>
+  <div class="tools">
+    <Search />
+    <span class="wide"><ThemeSelect /></span>
+    <a class="wide git" href="https://github.com/IsraelAraujo70/anabasis">GitHub</a>
+  </div>
+</div>
+
+<style>
+  .bar { display: flex; align-items: center; gap: 1.5rem; height: 100%; }
+  .logo { display: inline-flex; align-items: center; gap: .55rem; color: var(--ink); text-decoration: none; font-size: 1.1875rem; font-weight: 500; }
+  .logo small { color: var(--muted); font-size: 1rem; font-weight: 400; }
+  .tabs { display: none; gap: .25rem; margin-left: 1.5rem; }
+  .tabs a { display: inline-flex; align-items: center; min-height: 2.25rem; padding: 0 .875rem; border-radius: 8px; color: var(--soft); font-size: .9375rem; font-weight: 500; text-decoration: none; }
+  .tabs a:hover { color: var(--ink); }
+  .tabs a.on { background: var(--raised); color: var(--ink); }
+  .tools { display: flex; align-items: center; gap: 1rem; margin-left: auto; }
+  .wide { display: none; }
+  .git { color: var(--soft); font-size: .9375rem; font-weight: 500; text-decoration: none; }
+  .git:hover { color: var(--ink); }
+  @media (min-width: 50rem) { .tabs { display: flex; } .wide { display: inline-flex; } }
+</style>

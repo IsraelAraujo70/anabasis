@@ -1,0 +1,58 @@
+---
+title: Isolation, level 1 and 2
+description: Start with a service that is there, and add worktrees, slots and cloned databases when you need them.
+---
+
+| | Level 1 | Level 2 |
+| --- | --- | --- |
+| The service | A `url`, or `start` and `port` | Built from a commit, in a git worktree |
+| Clean state | The `reset` command | A database cloned from a template, Redis flushed, hooks |
+| At the same time | One run | One run in each slot |
+| Commands | `check`, `explore`, `run`, `replay`, `down` | Also `--sha`, `pair`, `mutant` and `run <DIR> --parallel` |
+
+The same binary does both. You are at level 2 when the configuration has `repo`, `slots` or `lifecycle`.
+
+## Slots
+
+A slot is a set of ports, a worktree and a database that one run holds, locked with `flock`. Slot 0 uses the ports you wrote. Slot `n` adds `base + step × n`.
+
+```yaml
+slots:
+  default: 4
+  max: 8
+  port_offset: { base: 2000, step: 100 }
+  ports: { payments: 59990 }
+  env:
+    PAYMENTS_PORT: "{{ports.payments}}"
+```
+
+Two agents can then run specs on one machine without touching each other's data.
+
+## Hooks
+
+| Hook | When |
+| --- | --- |
+| `prepare` | Once for a commit: install dependencies |
+| `build` | Builds the services, again for a mutant |
+| `template` | Makes the clean database |
+| `up`, `down` | Start and stop the services |
+| `reset` | Between runs |
+| `reset_reused` | Instead of `reset`, when the services were kept |
+| `teardown` | Takes everything down |
+
+## A database for each run
+
+With `database.template`, every run starts with a copy of a clean database. `role` is an SQL user without privileges to create, and the specs use it for their reads and writes.
+
+## Reuse the environment
+
+Most of the time of a suite goes in starting services. `lifecycle.reuse_environment: true` keeps them for the next run that asks for the same environment. [`examples/warm-environment`](https://github.com/IsraelAraujo70/anabasis/tree/main/examples/warm-environment) has a service that takes 3 s to boot and five specs:
+
+| | Wall time | Service starts |
+| --- | ---: | ---: |
+| `reuse_environment: false` | 16.7 s | 5 |
+| `reuse_environment: true` | 3.4 s | 1 |
+
+Between runs the database, Redis and logs still go back to clean. Memory inside the service does not. A spec that needs a new process says `requires.fresh_environment: true`, and one that fails on a kept environment is repeated on a new one.
+
+`reset` may throw away a broker that `up` starts. With kept services `up` does not run, so `reset_reused` has to empty the broker and leave it running.

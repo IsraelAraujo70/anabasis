@@ -1,0 +1,73 @@
+---
+title: Providers, queues, time
+description: Payment providers, webhooks, retries, dead letters and processes that die in the middle.
+---
+
+## Providers
+
+`await provider('paid', 'refused')` asks a provider, who may give any of these answers. When it also does something on its side, such as moving money, give it a name and a body. What it does and what it answers are one step:
+
+```ts title="anabasis/flows/charge.ts"
+import { flow, many, maybe, never, one, POST, provider, refused, swap, mutant } from 'anabasis'
+
+const bank = one('Bank', { charges: 0 })
+const orders = many('Order', 1, { status: ['OPEN', 'ASKED', 'PAID', 'REFUSED'] })
+const isOpen = (status: string) => status === 'OPEN'
+
+const charge = provider('charge', () => {
+  if (maybe('the card is refused')) return 'refused'
+  bank.charges += 1
+  return 'paid'
+})
+
+flow('pay', orders, async (order) => {
+  await POST('/orders/pay', { order })
+  if (!isOpen(order.status)) return refused()
+  order.status = 'ASKED'
+  const answer = await charge()
+  order.status = answer === 'paid' ? 'PAID' : 'REFUSED'
+})
+
+never('charged twice', () => bank.charges > 1)
+mutant('does not look at whether it is open', 'charged twice', swap(isOpen, () => true))
+```
+
+### A stand-in for the test
+
+`answers(charge, 'bank')` names what stands for the provider when `run` makes the requests: `providers/bank.ts`, beside `flows`. The file is data, and the binary serves it on a loopback port.
+
+```ts title="anabasis/providers/bank.ts"
+import { on, reply, standsFor } from 'anabasis'
+
+standsFor('BANK_URL')   // the variable of the service that has the address
+on('POST /charges/{id}', {
+  paid: reply(201, { id: '{id}', status: 'paid' }),
+  refused: reply(422),
+})
+```
+
+In a scenario, `charge.called()` waits until the service asks, and `charge.answers('paid')` lets it go on. Between the two you decide what else happens.
+
+## Queues
+
+```ts
+const asked = topic('refund-asked', orders)
+
+consumer(asked, { retries: 3, onDeadLetter: (order) => { order.status = 'STUCK' } }, async (order) => {
+  if (order.status !== 'PAID') return
+  order.status = 'REFUNDED'
+})
+```
+
+A message is tried once and `retries` times more.
+
+| In a consumer | What it does |
+| --- | --- |
+| `throw new Error(why)` | The message goes to its next try and, after the last one, to the dead-letter queue |
+| `throw defer(why)` | The message comes back later, from the start, and no try is spent |
+| `lastTry()` | True when a `throw` now goes to the dead-letter queue |
+| `asked.send(order)` | Sends, together with what is written beside it |
+
+## What may go wrong
+
+`maybe(what)` happens or not. `oneOf('a', 'b')` is any of these words. `crashes(times)` lets the process die while a flow waits: what was written stays, and the run is gone. With `{ duringProvider: true }` it may also die while a provider is asked, before or after the provider did its part.

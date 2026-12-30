@@ -1,0 +1,35 @@
+---
+title: Evidence and replays
+description: What a run leaves behind, and what is taken out of it.
+---
+
+| File | What it has |
+| --- | --- |
+| `steps.jsonl` | Each step: what was sent, what came back, whether it matched |
+| `formal.json` | The trace held to the model |
+| `suite.json`, `suite.md` | A folder: verdicts, causes, time by phase, coverage |
+| `flow-run.json` | The scenarios, claims and rules of a flow file |
+| `replay.html`, `replay.md` | The run, for a person |
+
+## Replays
+
+`replay.html` is one file that works offline. It has two tracks: the requests and answers, and the state of the model at the same step. [Open one](/replay/) from a race that `explore` found.
+
+`replay.md` is at most 60,000 characters, so it fits in a GitHub comment.
+
+```sh
+anabasis replay <EVIDENCE_DIR>     # makes them again, without a service
+```
+
+## Redaction
+
+Everything goes out through one redaction:
+
+- Fields and headers with the name of a secret become `<redacted>`.
+- Text in the shape of a JWT is taken out.
+- Secret parameters in the query of a URL are hidden.
+- Tokens of personas, values read from Redis and values saved from secret fields are masked in all of the evidence.
+
+:::caution
+A secret in the path of a URL, `/reset/<secret>`, is not known and is shown. So is one that a service makes up and logs in plain text. Look at the folder before you publish it.
+:::

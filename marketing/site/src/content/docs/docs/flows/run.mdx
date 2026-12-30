@@ -1,0 +1,73 @@
+---
+title: Run against the service
+description: Say where each field is, and run makes the scenarios against the running service.
+---
+
+`anabasis run anabasis/flows/wallet.ts` makes each `scenario` and `regression` against the service, each from a clean state. [`anabasis.yaml`](/docs/configuration/) says how the service starts. The file says the rest.
+
+```ts
+service('wallet')                               // who answers, and others that have to be up
+setup('wallet.setup.yaml')                      // rows and variables that exist before
+readFrom(wallet, GET('/state'))                 // each field under its own name
+readFrom(txs, GET('/state'), '{field}.{id}')    // a pattern for all the fields
+```
+
+## Where fields are read
+
+| Place | How it is read |
+| --- | --- |
+| `GET(path, { as, headers })` | JSON of the service. A place is a dotted path, `data.items.0.status` |
+| `table(name, condition)` | Postgres or MySQL. `{id}` is a parameter. A place is a column or any SQL |
+| `fake(name)` | What a stand-in in `providers/` counted: `calls`, an answer or a route |
+
+`table` reads what the API does not say:
+
+```ts
+readFrom(order, table('orders', 'id = {id}'), {
+  paid: 'paid_at IS NOT NULL',
+  status: 'status',
+})
+```
+
+## What happens
+
+1. `check` runs on the scenario first. One that the design does not follow is `invalid`, and nothing starts.
+2. The service is read. A field that does not start as the file says stops the scenario, exit `2`, with both values.
+3. Each flow is its request. It has to be answered as the design does: 2xx or 3xx when accepted, 4xx for `refused()`. A 5xx always fails.
+4. After each step the service is read, and every `never` is held to it.
+
+A scenario passes only when some `expect` or `until` of it was read. Without that it is inconclusive.
+
+## together
+
+With `database` in `anabasis.yaml`, the requests of a `together` go through the [interleaving](/docs/interleave/) proxy, which tries one order after another. `--tries` is the most runs, 20 by default.
+
+Without a database the requests are sent at the same moment and go as they arrive. The result says which of the two it was:
+
+```text
+order: by chance, 1 time(s), because there is no `database` in anabasis.yaml, so nothing orders the requests. It depends on who arrives first: `--tries N` repeats it
+```
+
+## Triggers
+
+A flow that starts with `webhook`, `someone` or `clock` says how a test makes it begin:
+
+```ts
+trigger(paid, POST('/webhooks/bank', { charge: '{id}' }))               // a request
+trigger(dispute, sql('INSERT INTO disputes (order_id) VALUES ({id})'))  // a statement
+trigger(release, command('node', 'scripts/release.mjs', '{id}'))        // a program
+```
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--name <NAME\|PATTERN>` | Some scenarios, by the names of `check` |
+| `--tries <N>` | How many orders of a `together` |
+| `--until-s <S>` | How long an `until` waits, 30 by default |
+| `--sha <REF>` | The service built from that commit ([level 2](/docs/configuration/isolation/)) |
+| `--out <DIR>` | Where `flow-run.json`, the evidence and the replays go |
+
+## Does a scenario catch the bug?
+
+`pair` and `mutant` do not take a flow file. Commit the defect on a branch of your own and run `--sha <COMMIT>`: the service is built from that commit, and the flow file is the one in your folder.

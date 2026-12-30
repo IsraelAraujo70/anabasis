@@ -1,0 +1,89 @@
+---
+title: Commands
+description: Every command of the binary, with its options.
+tableOfContents: { maxHeadingLevel: 2 }
+---
+
+`anabasis <command> --help` has the whole text.
+
+## Global options
+
+| Option | Variable | Default |
+| --- | --- | --- |
+| `--config <PATH>` | `ANABASIS_CONFIG` | `./anabasis.yaml` |
+| `--workdir <PATH>` | `ANABASIS_WORKDIR` | `.anabasis` |
+| `--repo <PATH>` | `ANABASIS_REPO` | from the configuration |
+| `--slots <N>` | `ANABASIS_SLOTS` | from the configuration, `1` |
+
+## check
+
+Checks a model or a flow file. It needs no service and no `anabasis.yaml`.
+
+```sh
+anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock]
+anabasis check <FLOW.ts|DIR> [--name <PATTERN>] [--no-reuse]
+anabasis check --manifest <CHECKS_YAML> [--name] [--tag] [--exclude-tag] [--dir] [--shard <K/N>]
+```
+
+All three take `--workers`, `--timeout-s`, `--max-states`, `--max-memory-mb` and `--out`. `--jobs <N>` runs several checks at once.
+
+## run
+
+Runs a spec, a folder, a flow file or a file of tests against the service.
+
+```sh
+anabasis run <SPEC> [--sha <REF>] [--out <DIR>] [--no-formal]
+anabasis run <DIR> [--parallel <N>] [--budget-min <M>] [--tag <TAG>] [--list]
+anabasis run <TESTS.ts> [--name <PATTERN>] [--parallel <N>] [--tag <TAG>] [--list]
+anabasis run <FLOW.ts> [--name <PATTERN>] [--tries <N>] [--until-s <S>]
+```
+
+## explore
+
+Walks a model against the service. See [its page](/docs/tla/explore/).
+
+```sh
+anabasis explore --spec <TLA> --map <ACTION_MAP> [--out <DIR>]
+```
+
+## synthesize
+
+Writes specs from a counterexample, from an action, or from what a suite left uncovered.
+
+```sh
+anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--mode <counterexample|action|suite-uncovered>] [--out <PATH>]
+```
+
+## pair, mutant, compare
+
+```sh
+anabasis pair <SPEC|TESTS.ts> --before <REF> --after <REF>
+anabasis mutant <SPEC|DIR|TESTS.ts> --mutant <PATCH|DIR> [--min-score <PCT>] [--min-formal-score <PCT>]
+anabasis compare <RUN_A> <RUN_B> [--ignore <FIELD>] [--out <DIR>]
+```
+
+See [the guide](/docs/tla/compare/).
+
+## validate
+
+Reads the configuration, specs and models, and starts nothing.
+
+```sh
+anabasis validate [SPEC|DIR] [--no-formal] [--requests]
+anabasis validate --covers <FILE.ts|DIR>
+```
+
+`--requests` adds what the steps ask: service, method and path.
+
+## The others
+
+| Command | What it does |
+| --- | --- |
+| `init` | Writes the first files. See [the guide](/docs/install/) |
+| `doctor` | Looks at the configuration, Docker, ports and services |
+| `replay <EVIDENCE_DIR>` | Makes the replays again |
+| `down [--slot <N>]` | Stops services, stand-ins and containers |
+| `mcp` | The [MCP server](/docs/reference/mcp/) |
+| `pr-proof` | One summary of the reports of a pull request. Frozen |
+
+`setup`, `suite` and `mutant-suite` were removed in v3. They exit with `3` and say what to run instead.

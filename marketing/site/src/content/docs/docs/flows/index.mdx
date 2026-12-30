@@ -1,0 +1,88 @@
+---
+title: Write a flow
+description: One TypeScript file says what the backend does and what must never happen.
+---
+
+A flow file is read by the binary and never run. There is no Node behind it, and the service may be in any language. Files go in `anabasis/flows/<flow>.ts`, and `import ... from 'anabasis'` finds its types in the npm package, for the editor.
+
+:::caution[Experimental]
+The format of flow files may change in any version. The stable way is [TLA+ and YAML](/docs/tla/models/).
+:::
+
+## A whole flow
+
+```ts title="anabasis/flows/pay.ts"
+import { flow, many, mutant, never, one, POST, refused, swap } from 'anabasis'
+
+const wallet = one('Wallet', { available: 7 })
+const txs = many('Tx', 2, { status: ['NONE', 'PAID'] })
+const enough = () => wallet.available >= 4
+
+flow('pay', txs, async (tx) => {
+  await POST('/pay', { tx })
+  if (tx.status !== 'NONE' || !enough()) return refused()
+  wallet.available -= 4
+  tx.status = 'PAID'
+})
+
+never('negative balance', () => wallet.available < 0)
+mutant('pays without looking at the balance', 'negative balance', swap(enough, () => true))
+```
+
+```sh
+anabasis check anabasis/flows/pay.ts
+```
+
+## What there is
+
+`one(name, fields)` is one thing. `many(name, count or ids, fields)` is several of the same thing. A field starts with a whole number, `true` or `false`, a text, or a list of words. A list is a status, and starts as the first word.
+
+Read a `many` with `some`, `every`, `filter(...).length` and `length`.
+
+## What it does
+
+`flow(name, [rows], [options], body)` goes from what starts it, in its first line, to its end.
+
+| First line | Who starts it |
+| --- | --- |
+| `await POST(path, body)`, `PUT`, `PATCH`, `DELETE` | A request |
+| `await webhook(name)` | Something that a provider tells us |
+| `await clock(what)` | Time passes |
+| `await someone(what)` | A person changes the data by hand |
+
+`return refused()` says that the API answers no and nothing changes. It goes before the first wait.
+
+| Option | Meaning |
+| --- | --- |
+| `times` | How often the flow may happen in all. Any number by default |
+| `atOnce` | How many runs may be in the middle at once, for a flow that waits. 2 by default, the double click |
+
+## Where others get in
+
+What is between two waits is one step, and nothing else gets in. At each `await`, any other flow may run, or another run of the same one. After a wait a flow reads the fields again, and its locals are what they were.
+
+`await commit()` says that a write is saved and others may get in before the next line. This is how you write a read that is not in the same transaction as its write:
+
+```ts title="anabasis/flows/seats.ts"
+import { commit, flow, many, never, one, POST, refused } from 'anabasis'
+
+const show = one('Show', { left: 1 })
+const people = many('Person', 2, { seats: 0 })
+
+flow('book', people, async (person) => {
+  await POST('/book', { person })
+  const left = show.left
+  if (left < 1) return refused()
+  await commit()
+  show.left = left - 1
+  person.seats += 1
+})
+
+never('more people than seats', () => people.filter((p) => p.seats > 0).length > 1)
+```
+
+`check` finds it and tells the story in the lines of your file.
+
+## The TypeScript it takes
+
+`if`, `for (const row of rows)`, `const`, `let`, `=`, `+=`, `-=`, `++`, `--`, `return`, functions of the file, comparisons, `+ - *`, `&& || !`, `? :` and `['A', 'B'].includes(x)`. Anything else is an error with its line and what to write instead, exit `3`.

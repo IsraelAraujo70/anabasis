@@ -1,0 +1,33 @@
+---
+title: Exit codes and causes
+description: Five codes, the same in every command.
+---
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | As expected | |
+| `1` | The service or the model is wrong, or a result is flaky | Read the replay |
+| `2` | No answer: the environment or a limit | Fix the cause, and never count it as a pass |
+| `3` | Invalid input: options, configuration, spec, model | Read the message, which names the line |
+| `4` | Only `explore --require`: no bug, but an action was never seen done | Read `gaps` |
+
+A bug, `1`, goes before `2`, and `2` before `4`.
+
+## By command
+
+| Command | `1` | `2` |
+| --- | --- | --- |
+| `check` | A result is not the expected one | A time, state or memory limit |
+| `run` | `Fail` or `Flaky` | `Inconclusive` or `NotRun` |
+| `explore` | At least one bug | Nothing passed, or a walk without an answer |
+| `pair`, `mutant` | The verdict failed, or a score was missed | `Inconclusive`, or the budget ended |
+| `compare` | Something is different | Not all of it could be compared |
+| `doctor` | Not healthy | |
+
+## Causes
+
+Every result that did not pass carries a `cause`: `product`, `environment`, `spec` or `limit`. It is in the output of `run`, in `suite.json` and in the replay. See [what each one means](/docs/concepts/green/#cause).
+
+## Flaky
+
+A spec of a folder that did not pass is tried once more. A failure and then a pass is `Flaky`, exit `1`. An environment that failed and then a pass is a pass with a warning.

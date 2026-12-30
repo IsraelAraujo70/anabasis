@@ -1,0 +1,80 @@
+---
+title: API tests
+description: "Plain tests in TypeScript: calls, and what is expected of them, from a clean state."
+---
+
+import { Code } from '@astrojs/starlight/components';
+import open from '@examples/python-wallet/anabasis/tests/open.ts?raw';
+
+A file is one of tests when it imports `test`. It goes in `anabasis/tests/`, is read and never run, and each `test` starts from a clean state.
+
+:::caution[Experimental]
+The format may change in any version.
+:::
+
+<Code code={open} lang="ts" title="examples/python-wallet/anabasis/tests/open.ts" />
+
+```sh
+anabasis run anabasis/tests/open.ts
+anabasis run anabasis/tests/open.ts --name '*refused*'
+anabasis run anabasis/tests --tag wallet --list
+```
+
+## What proves and what prepares
+
+`expect` proves: when it is not so, the test fails. Anything else prepares: when it is not so, the test is inconclusive. `given(...)` says how the preparation has to be, and a call alone has to answer 2xx.
+
+A test without `expect` is refused, and so is a call without its `await` or a `sql` that nobody looks at.
+
+## People
+
+`as` puts a persona of [`anabasis.yaml`](/docs/configuration/#personas) in front of the call:
+
+```ts
+const ana = as('ana')
+const bob = as('bob')
+
+test('ana does not change an order of bob', async () => {
+  const made = given(await bob.POST('/orders', { item: 'book' })).toAnswer(201)
+  // the order is not hers
+  expect(await ana.PATCH(`/orders/${made.body.id}`, { item: 'pen' })).toAnswer(404)
+  expect(await sql(`SELECT item FROM orders WHERE id = '${made.body.id}'`)).toEqual([{ item: 'book' }])
+})
+```
+
+The comment above a line is the name of its step in the report.
+
+## Requests at the same moment
+
+```ts
+const both = await together(open('t1'), open('t1'))
+expect(both).toAnswer([200, 409])                 // one of each, in any order
+const opened = both.find((r) => r.status === 200)
+```
+
+These go by chance. To control the order in the database, use a [flow file](/docs/flows/run/#together) or a [spec with `interleave`](/docs/interleave/).
+
+## Wait for something
+
+`until` asks again each second, for 30 seconds or `within`:
+
+```ts
+await until(() => GET('/orders/1')).toAnswer(200, { status: 'PAID' })            // prepares
+await expect(until(() => GET('/orders/1'))).toAnswer(200, { status: 'PAID' })    // proves
+```
+
+## Beyond HTTP
+
+| Word | What it gives |
+| --- | --- |
+| `sql(text)` | The rows of a `SELECT`. One that writes prepares, and `{ rows: 1 }` says how many it has to change |
+| `redis.get`, `.keys`, `.set`, `.hset`, `.delete` | `get` gives `exists`, `value`, `kind`, `ttl_ms` and `length` |
+| `queue(name, { data: { to } })` | The jobs of a BullMQ queue with these fields, the newest first |
+| `log(service)` | What it wrote in its log: `toContain` or `not.toContain` |
+| `form({ ... })`, `file(path)` | A request with files |
+| `hmac('sha256', secret, message)`, `totp(secret)` | A signature, and the code of an authenticator now |
+| `setup(...)`, `env({ ... })` | What is there before each test |
+
+## Folders and helpers
+
+Tests may be in folders at any depth and import helpers, as [flows do](/docs/flows/modules/). `tests/auth/login.ts` runs as `auth.login`. A `.ts` that does not import `test` is a module.

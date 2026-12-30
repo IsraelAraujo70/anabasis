@@ -1,0 +1,39 @@
+---
+title: Three layers of tests
+description: What to keep, what to let go, and where anabasis fits when an AI writes most of the code.
+---
+
+AI writes code fast. It also writes tests fast, and the easiest test to write puts a mock where the database was. That test passes when the code calls the mock as the test says. It cannot see a lock that is missing, a message that comes twice, or the second click.
+
+Three layers cover more, with fewer tests.
+
+## 1. Types and linters
+
+They read all of the code on every change and cost almost nothing. Keep them strict. When the same mistake comes back, make it a type or a lint rule.
+
+## 2. Tests of pure functions
+
+A fee, a rounding rule, a date range, a parser: input and output, with nothing to replace. Keep them, and move logic into pure functions so that there is more to test this way.
+
+## 3. The design, and the service held to it
+
+What is left is what happens between parts: requests at the same time, retries, webhooks, queues, crashes. That needs two questions.
+
+**Is the design right?** `anabasis check` reads a [flow file](/docs/flows/) or a TLA+ model and tries every order of events. It takes no service, so it works before there is code.
+
+**Does the service do what the design says?** `anabasis run` makes the requests against the real service, with its real database, and reads the state after each step. `anabasis explore` walks a TLA+ model against it without a scenario.
+
+| | Sees | Cannot see |
+| --- | --- | --- |
+| Types and linters | Code that does not fit together | What happens at run time |
+| Pure-function tests | The rules inside one function | Two requests at once |
+| `check` | Every order of events in the design | The code |
+| `run`, `explore` | The running service and its database | Values and orders that no run tried |
+
+## What to do with the mocks
+
+A mock of something you own, such as your database, is the first to go: use the real one, from a [clean state](/docs/configuration/isolation/) for each run. For something you do not own, such as a payment provider, use a [stand-in](/docs/flows/providers/) that the service calls over HTTP. The service then runs the same code as in production.
+
+:::note
+anabasis does not replace the first two layers. `check` says nothing about your code, and `run` is slower than a unit test. Use it for the flows that must not go wrong: money, stock, bookings, permissions.
+:::

@@ -1,0 +1,184 @@
+---
+// Two requests charge one order. Request 2 is dragged into request 1, to one of the four places that
+// were recorded, and everything shown comes from that recording (src/data/orders.ts).
+import { asWritten, withLock } from '../../data/orders';
+const runs = { written: asWritten, locked: withLock };
+const places = ['after COMMIT', 'after SELECT', 'after INSERT', 'after UPDATE'];
+const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
+---
+
+<section class="race light" id="race" aria-labelledby="race-h" data-moment="race">
+  <div class="wrap">
+    <h2 id="race-h">Find the order that charges twice. <span>Drag request&nbsp;2 into request&nbsp;1.</span></h2>
+
+    <div class="stage" data-runs={JSON.stringify(runs)} data-stop="1" data-service="written">
+      <div class="lanes">
+        <p class="lane-name one">Request 1</p>
+        <p class="lane-name two">Request 2</p>
+        <div class="track track--one">
+          {commands.map((sql, i) => <div class="cmd one" data-sql={sql} style={`--at:${i};--span:1`}><b>{sql}</b><small></small></div>)}
+        </div>
+        <div class="track track--two">
+          <div class="train" role="slider" tabindex="0" aria-label="Where request 2 goes in" aria-valuemin="1" aria-valuemax="4" aria-valuenow="4" aria-valuetext={places[0]}>
+            {commands.map((sql, i) => <div class="cmd two" data-sql={sql} style={`--at:${i};--span:1`}><b>{sql}</b><small></small></div>)}
+            <span class="grip" aria-hidden="true"><svg viewBox="0 0 32 14" width="32" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2 2 7l5 5M25 2l5 5-5 5M2 7h28" /></svg></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="result">
+        <div class="count" aria-live="polite">
+          <p class="count__n" data-out="n">1</p>
+          <p class="count__what"><span data-out="what">charge</span><small data-out="exit">Pass, exit 0</small></p>
+        </div>
+        <div class="table">
+          <p>SELECT * FROM charges</p>
+          <div class="tr th"><span>id</span><span>order_id</span><span>answer</span></div>
+          <div class="tr"><span>1</span><span>1</span><span>201</span></div>
+          <div class="tr second" data-out="second"><span>2</span><span>1</span><span>201</span></div>
+          <div class="tr none" data-out="refused"><span>refused</span><span></span><span>409</span></div>
+        </div>
+        <div class="fix">
+          <p id="fix-l">The fix, in one line</p>
+          <button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="fix-l fix-c"><i></i><code id="fix-c">SELECT … FOR UPDATE</code></button>
+          <p class="why" data-out="why"></p>
+        </div>
+        <div class="seen">
+          <p data-out="seen">Orders seen</p>
+          <button class="all" type="button" data-all>Run all eight</button>
+          {(['written', 'locked'] as const).map((service) => (
+            <div class="seen__row" role="group" aria-label={service === 'written' ? 'Without the lock' : 'With the lock'}>
+              {[0, 1, 2, 3].map((stop) => <button type="button" data-go={`${service} ${stop}`} aria-label={`${places[stop]}${service === 'locked' ? ', with the lock' : ''}`}></button>)}
+              <small>{service === 'written' ? 'as written' : 'with the lock'}</small>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+    <p class="source">Eight recorded runs of <code>examples/pg-race</code> on Postgres 16. anabasis holds your Postgres or MySQL in the same way, one command at a time. <a href="/docs/interleave/">How interleaving works</a></p>
+  </div>
+</section>
+
+<script>
+  import type { Run } from '../../data/orders';
+  type Service = 'written' | 'locked';
+  const stage = document.querySelector<HTMLElement>('.stage')!;
+  const runs = JSON.parse(stage.dataset.runs!) as Record<Service, Run[]>;
+  const train = stage.querySelector<HTMLElement>('.train')!;
+  const track = stage.querySelector<HTMLElement>('.track--two')!;
+  const fix = stage.querySelector<HTMLButtonElement>('.switch')!;
+  const out = (name: string) => stage.querySelector<HTMLElement>(`[data-out=${name}]`)!;
+  const places = ['after COMMIT', 'after SELECT', 'after INSERT', 'after UPDATE'];
+  const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  const upright = matchMedia('(max-width: 767px)');
+  const seen = new Set<string>();
+  let stop = 0, service: Service = 'written', held: { from: number; start: number } | null = null, touched = false;
+
+  /** The slot where request 2 begins: 1 to 4. Not being stopped is to begin after the last command. */
+  const slotOf = (s: number) => (s === 0 ? 4 : s);
+  const stopOf = (slot: number) => (slot === 4 ? 0 : slot);
+
+  const show = () => {
+    const { commands, charges, answers } = runs[service][stop]!;
+    const begin = slotOf(stop);
+    for (const block of stage.querySelectorAll<HTMLElement>('.cmd')) {
+      const by = block.classList.contains('one') ? 1 : 2;
+      const at = commands.findIndex((c) => c.by === by && c.sql === block.dataset.sql);
+      block.toggleAttribute('data-off', at < 0);
+      if (at < 0) continue;
+      const waits = commands[at]!.waited;
+      // A command that waits lasts until request 1 commits and lets the row go.
+      const until = waits ? commands.findIndex((c) => c.by === 1 && c.sql === 'COMMIT') : at;
+      block.toggleAttribute('data-waits', Boolean(waits));
+      block.style.setProperty('--at', String(by === 1 ? at : at - begin));
+      block.style.setProperty('--span', String(until - at + 1));
+      const paid = commands.slice(0, until + 1).some((c) => c.by !== by && c.sql === 'COMMIT');
+      block.querySelector('small')!.textContent =
+        waits ? 'waits for the row' : { SELECT: paid ? 'reads paid' : 'reads open', INSERT: 'one charge', UPDATE: 'sets paid', COMMIT: '' }[block.dataset.sql!]!;
+    }
+    track.style.setProperty('--begin', String(begin));
+    const twice = charges === 2, waited = commands.some((c) => c.waited);
+    stage.dataset.verdict = twice ? 'fail' : 'pass';
+    out('n').textContent = String(charges);
+    out('what').textContent = twice ? 'charges' : 'charge';
+    out('exit').textContent = twice ? 'Fail, exit 1' : 'Pass, exit 0';
+    out('second').hidden = !twice;
+    out('refused').hidden = !answers.includes(409);
+    out('why').textContent = twice ? 'Both requests read the order while it was open.' : waited ? 'Request 2 waits for the row, then reads that it is paid.' : 'Request 2 begins when the order is already paid.';
+    fix.setAttribute('aria-checked', String(service === 'locked'));
+    train.setAttribute('aria-valuenow', String(begin));
+    train.setAttribute('aria-valuetext', `${places[stop]}: ${charges} ${twice ? 'charges' : 'charge'}`);
+    seen.add(`${service} ${stop}`);
+    for (const cell of stage.querySelectorAll<HTMLButtonElement>('[data-go]')) {
+      const [s, i] = cell.dataset.go!.split(' ') as [Service, string];
+      const n = runs[s][Number(i)]!.charges;
+      cell.textContent = seen.has(cell.dataset.go!) ? String(n) : '';
+      cell.dataset.state = seen.has(cell.dataset.go!) ? (n === 2 ? 'fail' : 'pass') : '';
+      cell.toggleAttribute('aria-current', s === service && Number(i) === stop);
+    }
+    out('seen').textContent = seen.size === 8 ? '3 of 4 charge twice. With the lock, 0.' : `Orders seen: ${seen.size} of 8`;
+  };
+  const go = (to: number) => { const next = Math.min(4, Math.max(1, to)); if (stopOf(next) !== stop) { stop = stopOf(next); show(); } };
+
+  const along = (event: PointerEvent) => (upright.matches ? event.clientY : event.clientX);
+  const slot = () => (upright.matches ? track.clientHeight : track.clientWidth) / 8;
+  train.addEventListener('pointerdown', (event) => {
+    touched = true;
+    train.setPointerCapture(event.pointerId);
+    held = { from: along(event), start: slotOf(stop) };
+    train.dataset.held = '';
+  });
+  train.addEventListener('pointermove', (event) => {
+    if (!held) return;
+    const at = Math.min(4.25, Math.max(0.75, held.start + (along(event) - held.from) / slot()));
+    track.style.setProperty('--drag', String(at));
+    go(Math.round(at));
+  });
+  const drop = () => { held = null; delete train.dataset.held; track.style.removeProperty('--drag'); };
+  train.addEventListener('pointerup', drop);
+  train.addEventListener('pointercancel', drop);
+  train.addEventListener('keydown', (event) => {
+    const by = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1, Home: -9, End: 9 }[event.key];
+    if (!by) return;
+    event.preventDefault();
+    touched = true;
+    go(slotOf(stop) + by);
+  });
+  // All of them, one after the other. Any touch of the visitor takes over.
+  const all = stage.querySelector<HTMLButtonElement>('[data-all]')!;
+  let turn = 0;
+  const rest = () => { clearTimeout(turn); turn = 0; all.textContent = 'Run all eight'; };
+  all.addEventListener('click', () => {
+    touched = true;
+    if (turn) return rest();
+    all.textContent = 'Stop';
+    const order = (['written', 'locked'] as const).flatMap((s) => [0, 1, 2, 3].map((i) => [s, i] as const));
+    const next = (n: number) => {
+      [service, stop] = order[n]!;
+      show();
+      turn = n < 7 ? window.setTimeout(next, calm.matches ? 300 : 850, n + 1) : 0;
+      if (!turn) rest();
+    };
+    next(0);
+  });
+  stage.addEventListener('pointerdown', (event) => { if (turn && event.target !== all) rest(); });
+  stage.addEventListener('keydown', (event) => { if (turn && event.target !== all) rest(); });
+  fix.addEventListener('click', () => { touched = true; service = service === 'written' ? 'locked' : 'written'; show(); });
+  stage.addEventListener('click', (event) => {
+    const cell = (event.target as HTMLElement).closest<HTMLElement>('[data-go]');
+    if (!cell) return;
+    touched = true;
+    const [s, i] = cell.dataset.go!.split(' ');
+    service = s as Service;
+    stop = Number(i);
+    show();
+  });
+
+  show();
+  // The first time it is seen, request 2 slides in by itself: that it moves is the thing to learn.
+  new IntersectionObserver(([entry], watch) => {
+    if (!entry!.isIntersecting) return;
+    watch.disconnect();
+    setTimeout(() => { if (!touched) go(1); }, calm.matches ? 0 : 900);
+  }, { threshold: 0.5 }).observe(stage);
+</script>

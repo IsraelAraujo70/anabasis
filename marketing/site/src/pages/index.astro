@@ -1,0 +1,152 @@
+---
+import '../styles/fonts.css';
+import '../styles/tokens.css';
+import '../styles/landing.css';
+import { getImage } from 'astro:assets';
+import Mark from '../components/Mark.astro';
+import Failure from '../components/landing/Failure.astro';
+import Proofs from '../components/landing/Proofs.astro';
+import Race from '../components/landing/Race.astro';
+import sheet from '../assets/herakles.webp';
+import still from '../assets/herakles-still.webp';
+
+const repository = 'https://github.com/IsraelAraujo70/anabasis';
+const title = 'anabasis: model checking for your running backend';
+const description = 'Check the design of a backend in every order of events, then hold the running service and its database to it. One Rust binary, for a service in any language.';
+const share = Astro.site ? new URL('/share.png', Astro.site) : '/share.png';
+const picture = await getImage({ src: still, format: 'webp', width: 1152 });
+
+const checks = [
+  { check: 'Strict types and linters', sees: 'Code that does not fit together', blind: 'What happens at run time', then: 'Keep' },
+  { check: 'Tests of pure functions', sees: 'The rules inside one function', blind: 'Two requests at the same time', then: 'Keep' },
+  { check: 'Unit tests over mocks', sees: 'That a mock is called as the test says', blind: 'The real database, queue or provider', then: 'Let go' },
+  { check: 'anabasis check', ours: true, sees: 'Every order of events in the design', blind: 'The code', then: 'Add' },
+  { check: 'anabasis run', ours: true, sees: 'The running service and its database', blind: 'Values and orders that no run tried', then: 'Add' },
+];
+const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, 'cd anabasis/examples/python-wallet', 'anabasis check anabasis/flows/double-click.ts'];
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark" data-type="software">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="site-kind" content="software" />
+    <meta name="page-type" content="software" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={share} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0a0a0b" />
+    {Astro.site && <link rel="canonical" href={Astro.site} />}
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" as="image" href={sheet.src} />
+    <script is:inline>document.documentElement.classList.add('js', 'm-enter');</script>
+  </head>
+  <body>
+    <a class="skip-link" href="#top">Skip to content</a>
+    <header class="nav">
+      <div class="wrap">
+        <a class="logo" href="#top"><Mark size={22} />anabasis</a>
+        <nav aria-label="Main">
+          <a href="/docs/">Docs</a>
+          <a href={repository}>GitHub</a>
+          <a class="btn btn--small" href="/docs/quickstart/" data-late>Quickstart</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero" data-enter aria-labelledby="hero-h">
+        <div class="bust" data-enter-media>
+          <!-- The still picture is only for a browser without scripts or without WebGL 2. -->
+          <noscript><img src={picture.src} width="1536" height="1674" alt="A marble bust of Heracles, drawn in letters" /></noscript>
+          <canvas data-sheet={sheet.src} data-still={picture.src} role="img" aria-label="A marble bust of Heracles, drawn in letters, with a light that follows the pointer"></canvas>
+        </div>
+        <div class="wrap hero-text">
+          <h1 id="hero-h">Model checking for your running backend</h1>
+          <p class="lead">
+            AI writes code fast. Mocked unit tests only test the mocks. Keep strict types, linters, and
+            pure-function tests — use <b>anabasis</b> to verify the design and hold the running backend to it.
+          </p>
+          <div class="actions">
+            <a class="btn" href="/docs/quickstart/">Read the quickstart</a>
+            <button class="install" type="button" data-copy="npm install -g anabasis" aria-label="Copy npm install -g anabasis">
+              <code>npm install -g anabasis</code><span data-label>Copy</span>
+            </button>
+          </div>
+          <p class="facts">Version 6.2.0. MIT. One Rust binary, no JVM.</p>
+        </div>
+      </section>
+
+      <Race />
+      <Proofs />
+
+      <section class="sight" id="limits" aria-labelledby="limits-h">
+        <div class="wrap">
+          <h2 id="limits-h">What each check can see</h2>
+          <div class="sight__grid">
+            <table>
+              <thead><tr><th>Check</th><th>Sees</th><th>Cannot see</th><th><span class="hide">What to do</span></th></tr></thead>
+              <tbody>
+                {checks.map((c) => (
+                  <tr class:list={{ ours: c.ours, gone: c.then === 'Let go' }}>
+                    <th scope="row">{c.ours ? <code>{c.check}</code> : c.check}</th>
+                    <td data-l="Sees">{c.sees}</td><td data-l="Cannot see">{c.blind}</td><td class="then">{c.then}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div class="limits">
+              <article class="card"><code>exit 2</code><p>No answer. A search hit a limit, or an order could not be controlled. It never counts as a pass.</p></article>
+              <article class="card"><code>not_tried</code><p>The rule held, and nothing came close to breaking it. A rule about refunds, where nobody refunded.</p></article>
+              <a class="more" href="/docs/concepts/green/">What a green does not prove</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <Failure />
+
+      <section class="start" id="start" aria-labelledby="start-h">
+        <div class="wrap">
+          <h2 id="start-h">Try it on a wallet with a race. <span>A service in one Python file. You need Python 3 and Node.js.</span></h2>
+          <div class="commands">
+            <ol>{start.map((c) => <li><code>{c}</code></li>)}</ol>
+            <button class="btn btn--small btn--quiet" type="button" data-copy={start.join('\n')}><span data-label>Copy all four</span></button>
+          </div>
+          <a class="btn" href="/docs/quickstart/">Read the quickstart</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="wrap">
+        <a class="logo" href="#top"><Mark size={20} />anabasis</a>
+        <nav aria-label="Footer">
+          <a href="/docs/">Docs</a>
+          <a href="/docs/reference/ci/">GitHub Action</a>
+          <a href="/docs/reference/mcp/">MCP server</a>
+          <a href="https://www.npmjs.com/package/anabasis">npm</a>
+          <a href={`${repository}/blob/main/CHANGELOG.md`}>Changelog</a>
+          <a href={repository}>GitHub</a>
+        </nav>
+        <p>MIT License. TLA+ checker vendored from <a href="https://github.com/mattzcarey/everystate">everystate</a>. Bust from a <a href="https://commons.wikimedia.org/wiki/File:Ubekendt,_Herakles_fra_statue_af_Herakles_Farnese_typen,_,_KAS701,_Statens_Museum_for_Kunst,_3D_model.stl">public domain scan</a> of Statens Museum for Kunst.</p>
+      </div>
+    </footer>
+
+    <script>
+      import '../scripts/page';
+      import { mountBust } from '../scripts/bust';
+      const live = document.querySelector<HTMLCanvasElement>('.bust canvas')!;
+      mountBust(live, live.dataset.sheet!, document.querySelector<HTMLElement>('.hero')!).catch((error) => {
+        // Without WebGL 2, the still picture.
+        console.info('bust:', error.message);
+        live.replaceWith(Object.assign(new Image(1536, 1674), { src: live.dataset.still!, alt: 'A marble bust of Heracles, drawn in letters' }));
+      });
+    </script>
+  </body>
+</html>

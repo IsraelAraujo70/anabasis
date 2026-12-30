@@ -1,0 +1,47 @@
+---
+title: CI and the GitHub Action
+description: Check models and run specs on each pull request, with the replays as an artifact.
+---
+
+```yaml title=".github/workflows/anabasis.yml"
+on: pull_request
+
+jobs:
+  anabasis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - uses: IsraelAraujo70/anabasis@v6.2.0
+        with: { command: check, target: checks.yaml }
+      - uses: IsraelAraujo70/anabasis@v6.2.0
+        with: { command: run, target: specs }
+```
+
+The Action writes the report to the job summary and uploads the replays.
+
+## Inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `command` | `run` | `run`, `check`, `explore`, `validate`, `mutant`, `doctor` or `pr-proof` |
+| `target` | | A spec, a folder, a manifest, a `.tla` or a `.ts` |
+| `config` | `anabasis.yaml` | The configuration |
+| `args` | | More options, with spaces between them |
+| `working-directory` | `.` | Where it runs |
+| `package` | this version | What to install from npm |
+| `upload-replays` | `true` | Uploads replays and reports |
+| `artifact-name` | `anabasis-replays` | The name of the artifact |
+
+## Outputs
+
+`exit-code`, `outcome`, `report` (the path of the JSON) and `out-dir`.
+
+## Share the work
+
+`check --manifest checks.yaml --shard 1/4` gives each job a part of the checks, always the same one. `run <DIR> --parallel <N>` uses [slots](/docs/configuration/isolation/#slots) on one machine. `--budget-min` starts nothing after a deadline, and what did not start is exit `2`.
+
+## Run only what changed
+
+[`covers(...)`](/docs/flows/modules/#say-what-a-file-covers) says which paths a flow or a test is for, and `anabasis validate --covers <DIR>` prints them as JSON.

@@ -1,0 +1,75 @@
+---
+title: anabasis.yaml
+description: How the service starts, where its data is, and who the test can be.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import wallet from '@examples/python-wallet/anabasis.yaml?raw';
+
+<Code code={wallet} lang="yaml" title="examples/python-wallet/anabasis.yaml" />
+
+anabasis looks for `anabasis.yaml` in the current folder. `--config <PATH>` or `ANABASIS_CONFIG` gives another. An unknown field is an error.
+
+## services
+
+| Field | Meaning |
+| --- | --- |
+| `url` | A service that is already up. Only loopback addresses |
+| `start`, `port` | A command that starts it, and its port |
+| `stop` | A command that stops it. What `start` began is ended anyway |
+| `healthcheck` | `{ path, status, timeout_s, interval_ms }` |
+| `env`, `cwd` | For `start` |
+| `log_file` | Read by `log` steps and by `log(...)` in a test |
+
+Each service has a `url`, or `start` and `port`, or a `port` when `lifecycle.up` starts it.
+
+## database
+
+```yaml
+database:
+  kind: postgres            # or mysql
+  url: postgres://app:app@127.0.0.1:5432/app_test
+```
+
+At level 2, use `port`, `database`, `template`, `admin_url` and `role` instead, and each run gets a [clean copy](/docs/configuration/isolation/#a-database-for-each-run). For MySQL, see [its page](/docs/mysql/).
+
+## redis
+
+`url`, or `port` with an optional `password`. `flush_on_reset` is `true` by default and runs `FLUSHALL` on a clean reset, so give the tests a Redis of their own.
+
+## reset
+
+A command that puts a level 1 service back to clean between runs.
+
+## personas
+
+Who the test can be. The login happens before the step, and the token is redacted in the evidence.
+
+```yaml
+personas:
+  alice:
+    service: api
+    auth:
+      type: http_login
+      path: /auth/login
+      body: { email: "alice@example.test", password: "qa-password" }
+      token_path: token
+```
+
+| `type` | Fields |
+| --- | --- |
+| `http_login` | `path`, `body`, `token_path`, and optional `header`, `prefix`, `expect_status`, `credentials_file` |
+| `static_header` | `header`, `value` |
+| `bearer` | `token` |
+| `basic` | `username`, `password` |
+| `script` | `command`, whose output is the token |
+
+## Rate limits
+
+`http_rate_limit: { max: 3, per_ms: 1000 }` makes anabasis wait before a request that would go over the limit of the service. It never hides a `429`.
+
+## Containers
+
+`containers` starts Docker containers on loopback ports, for each run or for a whole suite. `compose` does it with a Compose file. `aws` gives the loopback endpoint for `dynamodb` and `sqs` steps.
+
+The [contract](https://github.com/IsraelAraujo70/anabasis/blob/main/docs/contract.md#3-project-configuration-anabasisyaml) has every field with its default.

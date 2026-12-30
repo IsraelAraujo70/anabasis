@@ -1,0 +1,56 @@
+---
+// The first page of the docs: what to do first, and then a way in for each job.
+const start = [
+  { title: 'Try the wallet example', text: 'A service in one Python file, with a race you can turn on.', href: '/docs/quickstart/', tag: '1 minute' },
+  { title: 'Write a flow file', text: 'What a request does, and what must never happen.', href: '/docs/flows/', tag: 'TypeScript' },
+  { title: 'Test an API', text: 'Calls and what is expected of them, without a model.', href: '/docs/tests/', tag: 'TypeScript' },
+  { title: 'Control a race', text: 'Decide which request reaches the database first.', href: '/docs/interleave/', tag: 'Postgres, MySQL' },
+];
+const jobs = [
+  { job: 'You have a design and no code yet', links: [['Write a flow', '/docs/flows/'], ['Rules, mutants and findings', '/docs/flows/checks/']] },
+  { job: 'You have a service that must not go wrong', links: [['Run a flow against it', '/docs/flows/run/'], ['Walk a TLA+ model with explore', '/docs/tla/explore/']] },
+  { job: 'You want to know that a test catches the bug', links: [['pair and mutant', '/docs/tla/compare/'], ['What a green does not prove', '/docs/concepts/green/']] },
+  { job: 'You are replacing an old system', links: [['compare two targets', '/docs/tla/compare/#compare'], ['MySQL', '/docs/mysql/']] },
+  { job: 'You want it in CI, or in a coding agent', links: [['The GitHub Action', '/docs/reference/ci/'], ['The MCP server', '/docs/reference/mcp/']] },
+];
+---
+
+<div class="home not-content">
+  <h1 id="_top">Check the design, then hold the backend to it</h1>
+  <p class="lead">anabasis tries every order of events in the design of a backend, and then makes the same requests against the running service. It talks to the service over HTTP, and to its database, cache and queues, so the service can be in any language.</p>
+  <p class="actions"><a class="main" href="/docs/quickstart/">Quickstart</a><a href="/docs/install/">Add it to a repository</a></p>
+
+  <h2 id="start">Where to start</h2>
+  <div class="cards">
+    {start.map((c) => (
+      <a href={c.href}><b>{c.title}</b><span>{c.text}</span><small>{c.tag}</small></a>
+    ))}
+  </div>
+
+  <h2 id="jobs">Guides by what you have</h2>
+  <ul class="jobs">
+    {jobs.map((j) => (
+      <li><span>{j.job}</span><span>{j.links.map(([label, href]) => <a href={href}>{label}</a>)}</span></li>
+    ))}
+  </ul>
+</div>
+
+<style>
+  h1 { margin: .5rem 0 0; color: var(--ink); font-size: clamp(2.25rem, 4.6vw, 3.25rem); font-weight: 500; line-height: 1.06; letter-spacing: -.042em; text-wrap: balance; }
+  h2 { margin: 3.5rem 0 1.25rem; color: var(--ink); font-size: 1.5rem; font-weight: 500; line-height: 1.2; letter-spacing: -.024em; }
+  .lead { margin: 1.25rem 0 0; max-width: 40em; color: var(--soft); font-size: 1.125rem; line-height: 1.6; }
+  .actions { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.75rem 0 0; }
+  .actions a { display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0 1.125rem; border: 1px solid var(--line-strong); border-radius: 99px; color: var(--ink); font-weight: 500; text-decoration: none; }
+  .actions a:hover { background: var(--raised); }
+  .actions .main { border-color: transparent; background: var(--action); color: var(--action-ink); }
+  .actions .main:hover { background: color-mix(in oklab, var(--action) 86%, var(--action-ink)); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
+  .cards a { display: grid; grid-template-rows: auto 1fr auto; gap: .375rem; padding: 1.25rem; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--soft); line-height: 1.5; text-decoration: none; transition: transform .15s, border-color .15s; }
+  .cards a:hover { border-color: var(--line-strong); transform: translateY(-2px); }
+  .cards b { color: var(--ink); font-size: 1.0625rem; font-weight: 500; }
+  .cards small { margin-top: .75rem; color: var(--muted); font: 400 .8125rem/1.4 var(--font-mono); }
+  .jobs { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+  .jobs li { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: .25rem 1.5rem; padding: 1rem 0; border-bottom: 1px solid var(--line); color: var(--ink); }
+  .jobs span:last-child { display: grid; justify-items: start; }
+  .jobs a { padding: .125rem 0; color: var(--link); text-underline-offset: .2em; text-decoration-thickness: 1px; }
+</style>

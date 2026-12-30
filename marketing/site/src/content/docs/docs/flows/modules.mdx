@@ -1,0 +1,75 @@
+---
+title: Modules, folders, covers()
+description: Split a flow into files, keep flows and tests in folders, and tell the CI what each one covers.
+---
+
+New in 6.2.0. A flow or a file of tests may import files of the project. They are read the same way, without Node.
+
+```ts title="anabasis/flows/order/index.ts"
+import { flow, POST, refused } from 'anabasis'
+import { orders } from './model'
+import './rules'
+
+flow('pay', orders, async (order) => {
+  await POST('/orders/pay', { order })
+  if (order.status !== 'OPEN') return refused()
+  order.status = 'PAID'
+  order.payments += 1
+})
+```
+
+```ts title="anabasis/flows/order/model.ts"
+import { many } from 'anabasis'
+
+export const orders = many('Order', 2, { status: ['OPEN', 'PAID'], payments: 0 })
+```
+
+```ts title="anabasis/flows/order/rules.ts"
+import { never } from 'anabasis'
+import { orders } from './model'
+
+never('paid twice', () => orders.some((order) => order.payments > 1))
+```
+
+An error or a counterexample says the file and the line where it is, `flows/order/rules.ts:4`.
+
+## Rules of an import
+
+- A path is `./name` or `../name`, with or without `.ts`, or a folder with an `index.ts`.
+- It stays inside the project folder, the one that holds `flows/` or `tests/`.
+- `export const`, `export function`, `export type`, `export { a, b }` and `export * from` work. `as` does not: the files are one text, and two of them cannot declare the same name.
+- Files cannot import each other. A cycle is exit `3`, told as `a.ts -> b.ts -> a.ts`.
+
+## Names from folders
+
+| File | Name |
+| --- | --- |
+| `flows/order/index.ts` | `order` |
+| `flows/order/refund.ts` | `order-refund` |
+| `tests/auth/login.ts` | `auth.login` |
+
+`anabasis check anabasis/flows` checks every flow of the folder and of the folders in it. A `.ts` that another one imports is a module, and is not checked alone.
+
+## Say what a file covers
+
+```ts
+covers('src/orders', 'libs/billing')
+```
+
+`covers` says which paths of the repository a file is for, so the CI can choose what to run. Paths are relative to the root of the repository. Ask for them with:
+
+```sh
+anabasis validate --covers anabasis/flows
+```
+
+```json
+{
+  "target": "anabasis/flows",
+  "files": [
+    { "file": "anabasis/flows/pay.ts", "kind": "flow", "covers": ["libs/billing", "src/orders"], "imports": [] }
+  ],
+  "covers": ["libs/billing", "src/orders"]
+}
+```
+
+It starts nothing and needs no `anabasis.yaml`. anabasis lists the paths. Matching them with the files a pull request changed is up to your CI.

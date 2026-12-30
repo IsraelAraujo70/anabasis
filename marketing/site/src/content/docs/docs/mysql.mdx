@@ -1,0 +1,41 @@
+---
+title: MySQL
+description: Versions 5.7 and 8.0, old schemas included, with a clean copy of the database for each run.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import config from '@examples/mysql-rental/legacy.yaml?raw';
+
+MySQL 5.7 and 8.0 are tested. Later versions are accepted, and MariaDB is refused.
+
+<Code code={config} lang="yaml" title="examples/mysql-rental/legacy.yaml" />
+
+## A clean database for each run
+
+MySQL cannot copy a database in one statement, so anabasis copies the template: tables with their rows and next `AUTO_INCREMENT`, foreign keys, generated columns, views, triggers, procedures and functions. From the second run on, when the definitions did not change, only the rows are put back.
+
+- Keep the template small, since every row is copied.
+- Give the data a memory disk: `docker run --tmpfs /var/lib/mysql mysql:8.0 --skip-log-bin --innodb-flush-log-at-trx-commit=0`.
+- Let the services connect with `role`. The connections of that user are closed before each copy.
+- Do not share a 5.7 server between projects that run at the same time.
+
+## How values are read
+
+| Column | In `expect` and probes |
+| --- | --- |
+| Whole numbers, `TINYINT(1)` | A number, so `equals: 1` and not `true` |
+| `DECIMAL(p,s)` | The exact text: `equals: "10.50"` |
+| `DATE`, `DATETIME`, `TIME` | A text as MySQL shows it, `0000-00-00` too |
+| Text, `ENUM`, `SET` | A text, whatever the character set of the column |
+| `BINARY`, `BLOB` | `"0x00FF"` |
+| `JSON` | Its value |
+
+## Interleaving
+
+[`interleave`](/docs/interleave/) works in both versions. It needs `database.admin_url`, of a user with `PROCESS` and, in 8.0, with `SELECT` on `data_lock_waits`, `data_locks` and `threads` of `performance_schema`. What is missing is said before the services start.
+
+Only waits for a row are followed. A command that waits for a `GET_LOCK`, for `LOCK TABLES` or for an `ALTER TABLE` leaves the order without control, and the result says so.
+
+## Two services on one old schema
+
+[`examples/mysql-rental`](https://github.com/IsraelAraujo70/anabasis/tree/main/examples/mysql-rental) has a schema with `latin1`, zero dates and MyISAM, an old service and its rewrite. The same specs run on both, and [`compare`](/docs/tla/compare/#compare) holds one to the other.
