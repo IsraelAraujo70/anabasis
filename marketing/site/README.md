@@ -19,6 +19,12 @@ link, no sitemap, and the picture of a shared link has no full address.
 
 The pages say `6.2.0`. Deploy them once that version is on npm and has its tag.
 
+To package `dist/` as a static container image (Astro build + Caddy on port `8080`), build from the repository root:
+
+```sh
+docker build -f marketing/site/Dockerfile --build-arg SITE_URL=https://example.com -t anabasis-site .
+```
+
 ## What is where
 
 | Path | What it is |
