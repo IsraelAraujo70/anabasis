@@ -8,6 +8,10 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 ## Unreleased
 
+**Changed**
+
+- **The library is split into crates, with one binary.** `anabasis-core` (config, specs, redaction, matching), `anabasis-flow` (reads flow files and files of tests) and `anabasis-formal` (`formal` and `tla_check`) are published with `anabasis`, at its version. The paths of `anabasis::config`, `anabasis::flow`, `anabasis::tla_check` and the others are the same, and no command, flag or format changed.
+
 **Added**
 
 - **`explore` says which refusals it never looks at.** An action that the model forbids in some state, and that is not a single request (or has `try_forbidden: false` or `refused: []`), was left out without a word. `forbidden_not_tried` in `explore.json`, and a table in `explore.md`, now say which ones and why. No result changes. Section 5.1.
