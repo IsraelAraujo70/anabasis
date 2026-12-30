@@ -119,7 +119,7 @@ in `crates/anabasis-runner/src/`. The rows below say what each one does.
 | `chaos/` | Built-in loopback HTTP chaos/mock proxy (`mod.rs`, `rules.rs`, `proxy.rs`, `callback.rs`, `controller.rs`), programmable faults (`normal`, `status`, `delay`, `timeout_after_accept`, `drop`, `duplicate`, `reorder`), webhooks & RAII cleanup |
 | `runner/` | Step executor (`mod.rs`, `http.rs`, `data.rs`, `exec.rs`, `chaos_clock.rs`, `formal_capture.rs`, `level1.rs`, `template.rs`, `encoding.rs`), persona auth, `steps.jsonl` writer, formal probe capture |
 | `lifecycle/` | Level 1 service startup/reset & Level 2 worktrees (`mod.rs`, `context.rs`, `database.rs`, `mysql.rs`, `process.rs`, `run.rs`, `state.rs`, `worktree.rs`, `util.rs`), `slots` flock allocator, template DB + unprivileged role, hook runner |
-| `flow/` | Files of tests, experimental (`api_test.rs`, Section 6.4.3). Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) |
+| `flow/` | Files of tests, experimental (`api_test.rs`, Section 6.4.3). Flow files, experimental (Section 6.4.1): the TypeScript reader (`syntax.rs`, `ast.rs`), the files that stand for providers (`providers.rs`), names and types (`resolve.rs`, `program.rs`), the steps of each flow (`steps.rs`), the local imports and `covers(...)` (`bundle.rs`, `covers.rs`), the generated model (`tla.rs`, `names.rs`), the counterexample in the lines of the file (`story.rs`), what a scenario sends (`scenes.rs`) and what the service says of the rules (`look.rs`) |
 | `stand_in.rs` | Serves the files of `providers/` of a flow file (Section 6.4.2) |
 | `flow_run/` | `run` of a flow file, experimental (Section 6.4.2): the steps of each scenario (`plan.rs`) and `flow-run.json` (`report.rs`) |
 | `formal/` | `everystate::conform` bridge (`mod.rs`, `model.rs`, `projection.rs`, `conformance.rs`, `coverage.rs`): `.tla`/`.cfg`/inline-constants compilation, partial JSON projection (`REST_KEY = "..."`), `check_trace`, witness & action-coverage extraction |
@@ -1878,7 +1878,7 @@ the model gives waits until the model gives it.
 
 ```text
 anabasis check <MODEL.tla> [--cfg <CFG>] [--deadlock] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--out <DIR>]
-anabasis check <FLOW.ts> [--name <NAME|PATTERN>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--no-reuse] [--out <DIR>]
+anabasis check <FLOW.ts|DIR> [--name <NAME|PATTERN>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--no-reuse] [--out <DIR>]
 anabasis check --manifest <CHECKS_YAML> [--name <NAME|PATTERN>]... [--tag <TAG>]... [--exclude-tag <TAG>]... [--dir <DIR>]... [--shard <K/N>] [--jobs <N>] [--workers <N>] [--timeout-s <S>] [--max-states <N>] [--max-memory-mb <MB>] [--budget-min <M>] [--deadlock] [--no-reuse] [--out <DIR>]
 anabasis explore --spec <TLA> --map <ACTION_MAP> [--cfg <CFG>] [--sha <REF>] [--iterations <N>] [--max-depth <N>] [--seed <N>] [--concurrency <0..1>] [--max-bugs <N>] [--shrink-budget <N>] [--interleave <N>] [--swarm] [--require <ACTION>]... [--budget-min <M>] [--allow-unanswered <N|P%>] [--dry-run] [--out <DIR>]
 anabasis synthesize --map <ACTION_MAP> [--spec <TLA>] [--cfg <CFG>] [--mode <counterexample|action|suite-uncovered>] [--target-action <ACTION>] [--suite <SUITE_JSON>] [--out <PATH>] [--max-states <N>] [--max-depth <N>] [--concurrent]
@@ -1893,6 +1893,7 @@ anabasis mutant <SPEC> --mutant <PATCH> [--sha <REF>] [--out <DIR>]
 anabasis mutant <SPEC|DIR> --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-formal-score <PCT>] [--min-score <PCT>] [--budget-min <M>]
 anabasis mutant <TESTS.ts> [--name <NAME|PATTERN>]... --mutant <PATCH|DIR> [--sha <REF>] [--out <DIR>] [--min-score <PCT>] [--budget-min <M>]
 anabasis validate [SPEC|DIR] [--no-formal] [--requests]
+anabasis validate --covers <FILE.ts|DIR>
 anabasis replay <EVIDENCE_DIR>
 anabasis init [--dir <PATH>] [--agents <auto|agents|claude|both|none>] [--mcp] [--level <1|2>] [--force]
 anabasis doctor
@@ -1929,6 +1930,14 @@ the command to run instead, with the arguments they were given.
   login of a persona, the probes of `observe`, `exec` commands, `chaos` callbacks
   and what the service calls by itself are not in it. Only the CLI has it, and not
   the tool of the MCP server.
+  `validate --covers <FILE.ts|DIR>` says what the flow files and files of tests cover with `covers(...)`
+  ([6.4.1](#641-flow-files-ts-experimental)), and takes no other argument. It reads the file, or every `.ts` of the
+  folder and of the folders in it, and starts nothing. It needs no `anabasis.yaml`. Prints JSON to stdout:
+  `{ target, files: [{ file, kind, covers, imports }], covers }`. `kind` is `flow` or `test`; `covers` of
+  a file has its paths without repeats, in order, and `[]` when it has none; `imports` are the other files that
+  it reads; `covers` of the report has those of all files. A `.ts` that only another file imports is a module, and
+  has no entry. A file with no `flow`, `never`, `scenario`, `regression` nor `test` at the top given by name,
+  and a path that `covers` cannot take, are exit `3`.
 - `run <SPEC>`: Executes one clean run of a spec file. Prints JSON result (including
   `replay` path and `formal` summary) to stdout. `--parallel`, `--budget-min`,
   `--tag` and `--list` need a folder and are refused (exit `3`).
@@ -2376,6 +2385,33 @@ manifest in `anabasis/.dist/pay/` (`.dist/pay/` next to a file that is not in a
 `flows` folder), kept out of git by a `.gitignore` of its own. It is there to be
 read or given to another checker. The check does not read it back.
 
+**Modules and folders.** A flow may be in a folder, `anabasis/flows/order/index.ts`, and import the files of
+its project: `import { rows } from './model'`, `import './rules'`, `export * from './more'`. A path is
+`./name` or `../name`, with or without `.ts`, or a folder with an `index.ts`. They are read the same way, and
+there is no Node: the files are one text, each after the ones that it imports, so a name has the same meaning in
+all of them and two files cannot declare the same one. A module has `export const`, `export function`,
+`export type` and `export interface` (which has no use in a flow), `export { a, b }` and `export * from`;
+`as` is not accepted, because the names are one set. It may call `never(...)`, `flow(...)` and the others too.
+Each file imports the words of `'anabasis'` that it uses.
+
+- An import has to stay in the project folder, the one that holds `flows/`, `tests/` and `providers/`, also by a
+  link, and files may not import each other: both are exit `3`, and the second says the cycle,
+  `a.ts -> b.ts -> a.ts`. An import that is not `'anabasis'` nor of the project is exit `3`. So is a name that the
+  file does not export.
+- An error, and a counterexample, say the file and the line where it is: `flows/order/rules.ts:3`. The result
+  of `check` is of what all the files say, so an edit of an imported file that changes nothing of the model
+  gives the same search, and one that changes it is searched again (`--no-reuse` below).
+- `anabasis/flows/order/index.ts` is `order` in the names of the checks, in `.dist/order` and in the names of the
+  scenarios of `run`; `flows/order/refund.ts` is `order-refund`. `setup('order.setup.yaml')` is next to the file
+  that says it, and `providers/<name>.ts` is that of the project, as for any flow.
+- `check <DIR>` checks each flow file of the folder and of the folders in it, in the order of their names. A `.ts` that
+  another one imports is a module of it, and is not checked alone. A folder with none is exit `3`.
+- **`covers(...paths)`** says which paths of the repository the flow covers (the CI chooses what to run by it).
+  It takes texts, or a constant of the files that is a text or a list of texts, `covers(...PATHS)`, and may be
+  called more than once and in any file. A path is relative to the root of the repository, not empty, with no
+  `/` before and no `..`: else exit `3`. A constant that only `covers` reads is not part of the flow.
+  `validate --covers` says them ([6.2](#62-subcommands)).
+
 #### 6.4.2 `run` of a Flow File (experimental)
 
 `anabasis run anabasis/flows/wallet.ts` makes each `scenario` and `regression` of the
@@ -2569,6 +2605,15 @@ test('ana does not change an order of bob', async () => {
 - `run <FILE.ts>` runs its tests, `check <FILE.ts>` (with no option) and `validate <FILE.ts>` read them and start nothing, and a
   folder may have files of tests next to its YAML. `explore` and `replay` do not take one. The id is the name of
   the file, and with several tests `<file>.<name of the test>`.
+- **Folders and modules.** Files of tests may be in the folders of `anabasis/tests/`, at any depth
+  (`tests/auth/login.ts`), and import helpers of the project, as a flow does ([6.4.1](#641-flow-files-ts-experimental)):
+  `import { buildOrder } from '../shared/helpers'`. A `.ts` that does not import `test` is not a test, and is
+  not read alone: it is a module. Folders that start with a `.` and `node_modules` are not read. A file in the
+  folder of the suite has the id above; one in a folder inside has `<folders>.<file>`, joined by `.`, and with
+  several tests `<folders>.<file>.<name of the test>` (`auth.login`, `billing.refund.pays-back`), so that
+  `auth/scope.ts` and `billing/scope.ts` are not the same. A folder with `*.yaml` is still left out of the suite and
+  listed in `skipped_subdirs`; the `.ts` of the same folder are read. Run alone, a file has the id of its name.
+  `covers(...paths)` works as in a flow.
 - **Some tests of a file.** `--name <ID>`, with `*` for any text, chooses them in `run`, `pair` and `mutant`. A name
   that finds none, also because of a `--tag`, is exit `3`, with the ids next to the names of the tests. When some were left out, `suite.json`
   and `mutant_suite.json` have `out_of`, how many the file has, and the reports say it in words.

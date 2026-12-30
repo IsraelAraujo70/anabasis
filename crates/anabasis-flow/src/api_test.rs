@@ -67,13 +67,25 @@ pub use anabasis_core::file_kind::is_api_test;
 
 /// The tests of a file, in its order, each held to the rules of any spec.
 pub fn load(path: &Path, config: &ProjectConfig) -> Result<Vec<ReproductionSpec>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let source = Text {
-        label: path.display().to_string(),
-        text: text.trim_start_matches('\u{feff}').to_string(),
-    };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
+    Ok(load_as(path, config, stem)?.specs)
+}
+
+/// The tests of a file, and what it reads and covers.
+#[derive(Debug)]
+pub struct Loaded {
+    pub specs: Vec<ReproductionSpec>,
+    /// The files that it reads, the file of tests last.
+    pub files: Vec<std::path::PathBuf>,
+    pub covers: Vec<String>,
+}
+
+/// [`load`], with `stem` as the start of the id of each test: the name of the file for one in the
+/// folder of the suite, and the folders that lead to it for one inside another, `auth.login`.
+pub fn load_as(path: &Path, config: &ProjectConfig, stem: &str) -> Result<Loaded> {
+    let bundle = super::bundle::load(path, &path.display().to_string())?;
+    let (files, covers) = (bundle.files.clone(), bundle.covers.clone());
+    let source = Text::bundled(bundle, &path.display().to_string());
     let specs = match read(&source, path, stem, config) {
         Ok(specs) => specs,
         Err(refusal) => bail!("{}", source.say(&refusal)),
@@ -83,7 +95,11 @@ pub fn load(path: &Path, config: &ProjectConfig) -> Result<Vec<ReproductionSpec>
             .and_then(|()| spec.validate_against_config(config))
             .with_context(|| format!("{}: test '{}'", source.label, spec.title))?;
     }
-    Ok(specs)
+    Ok(Loaded {
+        specs,
+        files,
+        covers,
+    })
 }
 
 fn read(
@@ -421,7 +437,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
             if s.imported.name() != name {
                 return refuse(here, "the words of anabasis keep their names");
             }
-            if TYPES.contains(&name) {
+            if TYPES.contains(&name) || name == "covers" {
                 continue;
             }
             if !WORDS.contains(&name) && !SHARED.contains(&name) {

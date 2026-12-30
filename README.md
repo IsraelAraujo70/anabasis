@@ -158,6 +158,11 @@ Also useful:
 - `explore --swarm` makes each walk turn on a random half of the actions, `explore --budget-min <M>`
   starts no walk after a deadline, `explore --allow-unanswered <N|P%>` accepts a few walks without
   an answer (by default one is enough for exit `2`), and `explore --dry-run` prints what the walks reach without a service.
+- **Big projects in TypeScript.** A flow or a file of tests may import files of the project
+  (`import { rows } from './model'`), flows may be in folders (`flows/order/index.ts`), tests in
+  folders (`tests/billing/refund.ts`), and `covers('src/orders', 'libs/billing')` says which paths a file
+  covers, for the CI: `anabasis validate --covers anabasis/flows` lists them. See
+  [6.4.1](docs/contract.md#641-flow-files-ts-experimental).
 - `anabasis check --manifest checks.yaml` runs many models with what each must
   find, so that a model that stopped catching its bug fails.
 

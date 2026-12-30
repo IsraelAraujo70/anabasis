@@ -238,6 +238,8 @@ pub fn discover_and_validate_specs(
     let entries = sorted_dir_entries(dir)?;
     let mut errors = Vec::new();
     let mut yaml_files = Vec::new();
+    // Files of tests in folders inside, with the start of the id of their tests.
+    let mut nested: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut skipped_subdirs = Vec::new();
 
     for path in entries {
@@ -299,10 +301,10 @@ pub fn discover_and_validate_specs(
         }
 
         // Detect direct subdirectories that contain `*.yaml` specs so the report can warn
-        // the reader that they were skipped (suite is non-recursive).
+        // the reader that they were skipped (YAML suites are non-recursive).
         if !sym_meta.file_type().is_symlink() && sym_meta.is_dir() {
             match subdir_has_yaml(&path) {
-                Ok(true) => skipped_subdirs.push(path),
+                Ok(true) => skipped_subdirs.push(path.clone()),
                 Ok(false) => {}
                 Err(e) => {
                     errors.push(format!(
@@ -311,10 +313,20 @@ pub fn discover_and_validate_specs(
                     ));
                 }
             }
+            // Files of tests (.ts) are found in the folders inside, at any depth.
+            let hidden = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            if !hidden {
+                match nested_tests(dir, &dir_canon, &path) {
+                    Ok(found) => nested.extend(found),
+                    Err(e) => errors.push(format!("{e:#}")),
+                }
+            }
         }
     }
 
-    if yaml_files.is_empty() && errors.is_empty() {
+    if yaml_files.is_empty() && nested.is_empty() && errors.is_empty() {
         bail!(
             "no reproduction specs (*.yaml) found in '{}'",
             dir.display()
@@ -322,10 +334,11 @@ pub fn discover_and_validate_specs(
     }
 
     let mut by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut loaded = Vec::with_capacity(yaml_files.len());
+    let mut loaded = Vec::with_capacity(yaml_files.len() + nested.len());
+    yaml_files.extend(nested.keys().cloned());
     for file in yaml_files {
         let specs = match crate::flow::is_flow(&file) {
-            true => load_tests(&file, config),
+            true => load_tests_as(&file, config, nested.get(&file)),
             false => ReproductionSpec::load_for(&file, config).map(|spec| {
                 vec![LoadedSpec {
                     id: spec.id.clone(),
@@ -364,8 +377,20 @@ pub fn discover_and_validate_specs(
 
 /// Each `test(...)` of a file is a spec of its own.
 fn load_tests(file: &Path, config: &ProjectConfig) -> Result<Vec<LoadedSpec>> {
-    let specs = crate::flow::api_test::load(file, config)?.into_iter();
-    let specs = specs.map(|spec| LoadedSpec {
+    load_tests_as(file, config, None)
+}
+
+/// [`load_tests`], with the ids that start with `stem` instead of the name of the file.
+fn load_tests_as(
+    file: &Path,
+    config: &ProjectConfig,
+    stem: Option<&String>,
+) -> Result<Vec<LoadedSpec>> {
+    let specs = match stem {
+        Some(stem) => crate::flow::api_test::load_as(file, config, stem)?.specs,
+        None => crate::flow::api_test::load(file, config)?,
+    };
+    let specs = specs.into_iter().map(|spec| LoadedSpec {
         id: spec.id.clone(),
         file: file.to_path_buf(),
         spec,
@@ -385,12 +410,34 @@ fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
 
 fn subdir_has_yaml(subdir: &Path) -> Result<bool> {
     for entry in sorted_dir_entries(subdir)? {
-        let is_yaml = entry.extension().is_some_and(|e| e == "yaml");
-        if is_yaml || crate::flow::api_test::is_api_test(&entry) {
+        if entry.extension().is_some_and(|e| e == "yaml") {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The files of tests inside `subdir`, at any depth, each with the start of the ids of its tests:
+/// the folders that lead to it and its name, joined by `.` (`auth/login.ts` is `auth.login`).
+/// A `.ts` that is not a file of tests is a module of one, or is none of the suite.
+fn nested_tests(dir: &Path, dir_canon: &Path, subdir: &Path) -> Result<BTreeMap<PathBuf, String>> {
+    let mut found = BTreeMap::new();
+    for file in crate::flow::covers::ts_files(subdir)? {
+        if !crate::flow::api_test::is_api_test(&file) {
+            continue;
+        }
+        match file.canonicalize() {
+            Ok(real) if real.starts_with(dir_canon) => {}
+            _ => bail!("{}: link points outside suite directory", file.display()),
+        }
+        let relative = file.strip_prefix(dir).unwrap_or(&file).with_extension("");
+        let parts: Vec<_> = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        found.insert(file, parts.join("."));
+    }
+    Ok(found)
 }
 
 /// Validates `--parallel` and `--sha` against the [`Workbench`] configuration before running.

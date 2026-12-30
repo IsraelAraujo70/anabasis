@@ -377,7 +377,15 @@ impl Resolver {
     }
 
     fn import(&mut self, at: At, name: &str) -> Read<()> {
+        // `covers` is read before: it says what a file covers, and is no part of the model.
+        if name == "covers" {
+            return Ok(());
+        }
         if let Some(word) = WORDS.iter().find(|w| **w == name) {
+            // Each file of a flow imports what it uses.
+            if matches!(self.names.get(name), Some(Named::Word(w)) if w == word) {
+                return Ok(());
+            }
             return self.name(at, name, Named::Word(word));
         }
         if OF_PROVIDERS.contains(&name) {

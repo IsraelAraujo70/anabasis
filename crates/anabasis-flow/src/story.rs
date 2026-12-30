@@ -44,6 +44,9 @@ pub struct Moment {
     /// Which of the runs in the middle, for a flow that waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// The file of the line, when it is not the one of the story: a flow of an imported file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     pub line: usize,
     pub text: String,
     /// What the provider answered in this step.
@@ -112,8 +115,9 @@ impl Story {
             };
             let _ = writeln!(
                 out,
-                "  {}. {file}:{}  {}'{}'{row}{run}  {died}{}{answer}",
+                "  {}. {}:{}  {}'{}'{row}{run}  {died}{}{answer}",
                 i + 1,
+                m.file.as_deref().unwrap_or(file),
                 m.line,
                 if m.consumer { "consumer of " } else { "" },
                 m.flow,
@@ -235,18 +239,29 @@ fn unquoted(text: &str) -> String {
     }
 }
 
+/// The steps that are in another file than the story say which; the others say nothing.
+fn in_file(mut steps: Vec<Moment>, file: &str) -> Vec<Moment> {
+    for m in &mut steps {
+        if m.file.as_deref() == Some(file) {
+            m.file = None;
+        }
+    }
+    steps
+}
+
 impl FlowFile {
     /// The counterexample `trace`, which ends where `invariant` is violated.
     /// `None` when it is not about a rule of the file.
     pub fn story(&self, trace: &[TraceStep], invariant: &str) -> Option<Story> {
         let rule = self.model.rules.iter().position(|r| r == invariant)?;
         let never = &self.program.nevers[rule];
+        let place = self.source.place(never.at);
         Some(Story {
-            file: self.source.label.clone(),
+            steps: in_file(self.moments(trace)?, &place.file),
+            file: place.file,
             never: Some(never.label.clone()),
             expect: None,
-            line: self.source.place(never.at).line,
-            steps: self.moments(trace)?,
+            line: place.line,
         })
     }
 
@@ -260,14 +275,15 @@ impl FlowFile {
         let i = self.model.checks[check].scenario?;
         let expects = &self.model.scenarios.as_ref()?.expects[i];
         let (_, step) = expects.iter().find(|(rule, _)| rule == invariant)?;
-        let (text, line) = self.scene(check, *step)?;
+        let (text, line, file) = self.scene_in(check, *step)?;
         let mut vars = trace.last()?.state.0.iter();
         let (_, found) = vars.find(|(name, _)| name == FOUND)?;
         let secret = text
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
             .any(redact::is_secret_field);
         Some(Story {
-            file: self.source.label.clone(),
+            steps: in_file(self.moments(trace)?, &file),
+            file,
             never: None,
             expect: Some(Expected {
                 found: match secret {
@@ -277,7 +293,6 @@ impl FlowFile {
                 text,
             }),
             line,
-            steps: self.moments(trace)?,
         })
     }
 
@@ -402,6 +417,7 @@ impl FlowFile {
                 nothing: matches!(told, Some(Told::Nothing(..))),
                 flow: flow.label.clone(),
                 row,
+                file: Some(place.file),
                 line: place.line,
                 text: place.text,
                 changes,
