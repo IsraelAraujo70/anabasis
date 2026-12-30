@@ -47,10 +47,10 @@ function hook(ctx, t) {
   const wa = width(ctx, a, f, -3)
   const wb = width(ctx, b, f, -3)
   const both = wa + 46 + wb
-  const x = lerp(CX - wa / 2, CX - both / 2, outExpo(ramp(t, hit - 0.12, 0.4)))
+  const x = lerp(CX - wa / 2, CX - both / 2, outExpo(ramp(t, hit - 0.34, 0.4)))
   text(ctx, a, x, 880, { font: f, track: -3 })
   if (t >= hit) {
-    const s = 1 + 0.08 * (1 - outExpo(ramp(t, hit, 0.3)))
+    const s = 1 + 0.04 * (1 - outExpo(ramp(t, hit, 0.3)))
     ctx.save()
     ctx.translate(x + wa + 46, 880)
     ctx.scale(s, s)
