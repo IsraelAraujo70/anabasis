@@ -1,203 +1,303 @@
-// node film/sound.mjs   writes out/sound.wav. All of it is made here: a plucked
-// lyre, struck metal, a low drum and air, on the times that the picture uses.
+// node film/sound.mjs   writes out/sound.wav. All of it is made here, on the times
+// that the picture uses. 120 BPM, so a bar is two seconds and the film is 24 bars.
+// D minor all the way: Dm, Bb, F, C, and D major at the name.
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CUTS, DURATION, LOCK, RACE } from './film.mjs'
+import { CUTS as c, DURATION, LOCK, RACE } from './film.mjs'
 
 const SR = 48000
 const N = DURATION * SR
-const L = new Float32Array(N)
-const R = new Float32Array(N)
-const wetL = new Float32Array(N)
-const wetR = new Float32Array(N)
+const TAU = 2 * Math.PI
+const bus = () => [new Float32Array(N), new Float32Array(N)]
+const dry = bus() // what is struck
+const bed = bus() // what is held, and gives way to the drum
+const hall = bus() // what goes to the room
 let seed = 7
 const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1
 const hz = (midi) => 440 * 2 ** ((midi - 69) / 12)
 
-function put(at, len, gain, pan, send, f) {
+function put(to, at, len, gain, pan, send, f) {
   const a = Math.round(at * SR)
-  const n = Math.round(len * SR)
+  const n = Math.min(Math.round(len * SR), N - a)
   const l = Math.cos(((pan + 1) * Math.PI) / 4) * gain
   const r = Math.sin(((pan + 1) * Math.PI) / 4) * gain
   for (let i = 0; i < n; i++) {
-    const s = f(i / SR, i)
-    const k = a + i
-    if (k < 0 || k >= N) continue
-    L[k] += s * l
-    R[k] += s * r
-    wetL[k] += s * l * send
-    wetR[k] += s * r * send
+    const s = f(i / SR)
+    to[0][a + i] += s * l
+    to[1][a + i] += s * r
+    hall[0][a + i] += s * l * send
+    hall[1][a + i] += s * r * send
   }
 }
 
-/** A string, plucked: noise that goes round a loop and loses its top. */
-function lyre(at, midi, gain = 0.3, pan = 0, len = 2.4) {
-  const p = SR / hz(midi)
-  const size = Math.floor(p)
-  const buf = Float32Array.from({ length: size }, noise)
-  for (let k = 0; k < 2; k++) for (let i = 1; i < size; i++) buf[i] = (buf[i] + buf[i - 1]) / 2
-  let prev = 0
-  put(at, len, gain * 1.7, pan, 0.45, (t, i) => {
-    const j = i % size
-    const x = buf[j]
-    buf[j] = (x * 0.5 + prev * 0.5) * 0.9965
-    prev = x
-    return x * Math.min(1, (len - t) * 8)
-  })
-}
-
-const drum = (at, gain = 0.8) =>
-  put(at, 0.7, gain, 0, 0.12, (t) => Math.sin(2 * Math.PI * (46 * t + 7 * (1 - Math.exp(-t * 26)))) * Math.exp(-t * 7) + noise() * 0.12 * Math.exp(-t * 90))
-
-/** Struck metal: the coin. */
-const metal = (at, gain = 0.2, pan = 0, f = 2100, long = 1) =>
-  put(at, 1.6 * long, gain, pan, 0.5, (t) => {
+/** A soft string: each harmonic in tune, and the higher it is the sooner it dies. */
+function pluck(at, midi, gain = 0.2, pan = 0, len = 1.8) {
+  const f = hz(midi)
+  put(dry, at, len, gain, pan, 0.35, (t) => {
     let s = 0
-    for (const [m, a, d] of [[1, 1, 4], [1.51, 0.7, 5], [2.32, 0.5, 7], [3.17, 0.35, 10], [4.4, 0.2, 14]]) s += a * Math.sin(2 * Math.PI * f * m * t) * Math.exp((-t * d) / long)
-    return s * 0.4
+    for (let h = 1; h <= 7 && f * h < 9000; h++) s += (Math.sin(h * 0.9) / h ** 1.25) * Math.sin(TAU * f * h * t) * Math.exp(-t * (1.6 + h * 1.5))
+    return s * Math.min(1, t * 400) * Math.min(1, (len - t) * 12)
+  })
+}
+
+/** A chord that breathes in and out. */
+function pad(at, len, notes, gain = 0.05, attack = 0.5, release = 0.35) {
+  notes.forEach((m, k) => {
+    for (const [cents, side] of [[-7, -0.85], [0, 0], [7, 0.85]]) {
+      const f = hz(m + cents / 100)
+      const start = (k * 2.1 + cents) % TAU
+      put(bed, at, len, gain * 0.65, side, 0.5, (t) => {
+        const e = Math.min(1, t / attack, (len - t) / release)
+        // It opens and closes: held still, it is an organ.
+        const open = 0.25 + 0.75 * Math.sin(Math.PI * Math.min(1, t / len))
+        let s = Math.sin(TAU * f * t + start)
+        for (let h = 2; h <= 5; h++) s += (open ** (h - 1) * Math.sin(TAU * f * h * t + start * h)) / h ** 2.1
+        return s * e * e * (3 - 2 * e)
+      })
+    }
+  })
+}
+
+const bass = (at, midi, len = 0.45, gain = 0.3) =>
+  put(bed, at, len, gain, 0, 0, (t) => {
+    const p = TAU * hz(midi) * t
+    return (Math.sin(p) + 0.2 * Math.sin(2 * p) + 0.05 * Math.sin(3 * p)) * Math.min(1, t * 120, (len - t) * 18)
   })
 
-const tick = (at, gain = 0.2, pan = 0, f = 900) =>
-  put(at, 0.09, gain, pan, 0.2, (t) => (Math.sin(2 * Math.PI * f * t) + noise() * 0.5) * Math.exp(-t * 60))
+const kicks = []
+function kick(at, gain = 0.6) {
+  kicks.push([at, gain])
+  put(dry, at, 0.4, gain, 0, 0.02, (t) => Math.sin(TAU * (48 * t + 4.2 * (1 - Math.exp(-t * 32)))) * Math.exp(-t * 11) * Math.min(1, t * 900))
+}
 
-/** Air that opens towards a cut. */
-function air(to, len, gain = 0.16) {
+function hat(at, gain = 0.08, pan = 0.2) {
+  let last = 0
+  put(dry, at, 0.06, gain, pan, 0.08, (t) => {
+    const n = noise()
+    const s = n - last
+    last = n
+    return s * Math.exp(-t * 75)
+  })
+}
+
+const rim = (at, gain = 0.09) =>
+  put(dry, at, 0.12, gain, -0.15, 0.3, (t) => (Math.sin(TAU * 820 * t) + 0.6 * noise()) * Math.exp(-t * 55) * Math.min(1, t * 2000))
+
+/** The weight under a cut. */
+function boom(at, gain = 0.8) {
+  kicks.push([at, 1])
+  put(dry, at, 1.8, gain, 0, 0.25, (t) => Math.sin(TAU * (36.7 * t + 2.6 * (1 - Math.exp(-t * 18)))) * Math.exp(-t * 2.6) * Math.min(1, t * 500))
+}
+
+/** The coin: a small bell, always on a note of the chord. */
+const coin = (at, midi, gain = 0.12, pan = 0, len = 2.6) =>
+  put(dry, at, len, gain, pan, 0.7, (t) => {
+    const p = TAU * hz(midi) * t
+    return (Math.sin(p) * Math.exp(-t * 2.4) + 0.3 * Math.sin(2 * p) * Math.exp(-t * 4) + 0.16 * Math.sin(3 * p) * Math.exp(-t * 9) + 0.22 * Math.sin(2.756 * p) * Math.exp(-t * 14) + 0.12 * Math.sin(5.404 * p) * Math.exp(-t * 28)) * Math.min(1, t * 700) * Math.min(1, (len - t) * 6)
+  })
+
+function air(to, len, gain = 0.1) {
   let y = 0
-  put(to - len, len, gain, 0, 0.3, (t) => {
+  put(bed, to - len, len, gain, 0, 0.5, (t) => {
     const u = t / len
-    y += (0.03 + 0.4 * u * u) * (noise() - y)
-    return y * u * u
+    y += (0.02 + 0.2 * u * u) * (noise() - y)
+    return y * u * u * Math.min(1, (len - t) * 60)
   })
 }
 
-const drone = (at, len, midi, gain = 0.09) =>
-  put(at, len, gain, 0, 0.3, (t) => {
-    const f = hz(midi)
-    const e = Math.min(1, t / 0.6, (len - t) / 0.5)
-    return e * (Math.sin(2 * Math.PI * f * t) + 0.5 * Math.sin(2 * Math.PI * f * 1.003 * t) + 0.35 * Math.sin(2 * Math.PI * f * 2 * t) + 0.18 * Math.sin(2 * Math.PI * f * 3.001 * t))
-  })
+const Dm = [50, 57, 62, 65]
+const Bb = [46, 53, 58, 62]
+const F = [53, 57, 60, 65]
+const C = [48, 55, 60, 64]
+const D = [50, 57, 62, 66, 69]
+/** Eighth notes over a chord. */
+const ARP = [0, 2, 1, 3, 2, 1, 3, 2]
+function arp(from, to, chord, gain, up = 12) {
+  for (let t = from, i = 0; t < to - 0.01; t += 0.25, i++) pluck(t, chord[ARP[i % 8] % chord.length] + up, gain * (i % 2 ? 0.75 : 1), i % 2 ? 0.4 : -0.4)
+}
+const beat = (from, to, gain = 0.5) => {
+  for (let t = from; t < to - 0.01; t += 0.5) {
+    kick(t, gain)
+    hat(t + 0.25)
+    if (Math.round((t - from) * 2) % 2) rim(t)
+  }
+}
 
-const thud = (at, gain = 0.5) => put(at, 0.25, gain, 0, 0.1, (t) => (Math.sin(2 * Math.PI * 130 * t) + noise() * 0.4) * Math.exp(-t * 28))
-
-const c = CUTS
-// The coin, then the second one: the same sound twice.
-metal(0.02, 0.2, -0.3)
-drum(1, 1)
-metal(1, 0.26, -0.45)
-metal(1.09, 0.26, 0.45)
-air(c.fast, 0.6)
-drone(1, 7.4, 38)
-// D minor, eighth notes, thinner where words are read.
-const PHRASE = [50, 57, 62, 65, 64, 62, 57, 60]
-for (let t = c.fast, i = 0; t < c.keep; t += 0.25, i++) lyre(t, PHRASE[i % 8] + (i % 16 > 7 ? 3 : 0), 0.2, i % 2 ? 0.35 : -0.35, 1.4)
-drum(c.fast, 0.9)
-for (let i = 0; i < 26; i++) tick(c.mocks + i * 0.022, 0.07, (i % 5) / 2.5 - 1, 1500 + (i % 7) * 90)
-drum(c.mocks, 0.6)
-drum(c.mocks + 1.15, 0.8)
-metal(c.mocks + 1.6, 0.14, 0, 1500)
-// Three things to keep: three chords.
-;[[50, 57, 62], [53, 60, 65], [57, 62, 69]].forEach((ch, i) => {
-  ch.forEach((m, k) => lyre(c.keep + 0.1 + i * 0.75 + k * 0.025, m, 0.26, k * 0.3 - 0.3, 2.6))
-  drum(c.keep + 0.1 + i * 0.75, 0.5)
+// One order, charged twice: the same bell, two times.
+pad(0, 1.15, [50, 57], 0.05, 0.7)
+coin(0.02, 86, 0.17, -0.3)
+boom(1, 0.6)
+coin(1, 86, 0.24, -0.4)
+coin(1.125, 86, 0.24, 0.4)
+pad(1, 2.1, Dm, 0.05, 0.1)
+air(c.fast, 0.7)
+// Code, fast.
+beat(c.fast, c.mocks)
+arp(c.fast, c.mocks, Dm, 0.17)
+for (let t = c.fast; t < c.mocks - 0.01; t += 0.25) bass(t, 38, 0.2, 0.22)
+pad(c.fast, 2.6, Dm, 0.035, 0.2)
+// The mocks fall, and the drum with them.
+kick(c.mocks, 0.6)
+pad(c.mocks, 3.1, Bb, 0.06, 0.15)
+bass(c.mocks, 34, 2.6, 0.24)
+;[74, 70, 65, 62].forEach((m, i) => pluck(c.mocks + 1.25 + i * 0.25, m, 0.13, 0.3 - i * 0.2, 2))
+coin(c.mocks + 1.75, 77, 0.07)
+// Three things to keep, three chords.
+;[F, C, Dm].forEach((chord, i) => {
+  const at = c.keep + 0.1 + i * 0.75
+  chord.forEach((m, k) => pluck(at + k * 0.02, m + 12, 0.15, k * 0.3 - 0.45, 2.4))
+  pad(at, i === 2 ? 2.35 : 0.85, chord, 0.05, 0.06)
+  bass(at, chord[0] - 12, i === 2 ? 1.9 : 0.65, 0.26)
+  kick(at, 0.5)
 })
-air(c.never, 0.5)
-drone(c.never, 8, 38, 0.08)
-drum(c.never, 0.7)
-for (let i = 0; i < 24; i++) tick(c.never + 0.6 + i * 0.045, 0.045, (i % 3) * 0.2 - 0.2, 2200 + (i % 4) * 120)
-lyre(c.never + 1.9, 69, 0.3)
-lyre(c.never + 2.4, 65, 0.24)
-lyre(c.never + 2.9, 62, 0.24)
+// The rule.
+pad(c.never, 4.1, Bb, 0.05, 0.3)
+bass(c.never, 34, 1.9, 0.22)
+arp(c.never + 0.5, c.check, Bb, 0.09)
+coin(c.never + 1.9, 82, 0.06)
+air(c.check, 0.5)
 // One note for each level of the search.
-drum(c.check, 0.7)
-;[50, 53, 57, 62, 65, 69, 74].forEach((m, i) => { lyre(c.check + 0.15 + i * 0.27, m, 0.3, i * 0.2 - 0.6, 2); tick(c.check + 0.15 + i * 0.27, 0.08, 0, 1800) })
-metal(c.check + 1.9, 0.12, 0.3, 2640)
-drum(c.check + 1.9, 0.6)
-for (let i = 0; i < 6; i++) lyre(c.check + 2.4 + i * 0.25, [62, 69, 65, 74, 69, 65][i], 0.16, 0.2, 1.5)
-air(c.run, 0.4)
-drum(c.run + 0.1, 0.7)
-thud(c.run + 0.8, 0.3)
-thud(c.run + 0.9, 0.3)
-drum(c.run + 1.25, 0.7)
-metal(c.run + 1.25, 0.2, -0.3)
-drum(c.run + 2, 1.1)
-metal(c.run + 2, 0.24, 0.3)
-drone(c.run + 2, 2, 37, 0.13)
-drone(c.run + 2, 2, 38, 0.09)
-// The race: a pulse, and each side of the picture has its own string.
-air(c.control, 0.4)
-drum(c.control, 0.9)
-lyre(c.control + 0.05, 50, 0.3)
-drone(c.control, 7, 38, 0.09)
-for (let i = 0; i < 4; i++) drum(c.control + 1 + i * 0.5, 0.35)
-RACE.forEach((t, i) => {
-  const one = [0, 5, 6, 7].includes(i)
-  const late = i >= 5
-  thud(t, 0.42)
-  lyre(t, one ? (late ? 49 : 50) : 57 + i, 0.32, one ? -0.6 : 0.6, 1.6)
-  tick(t, 0.16, one ? -0.6 : 0.6, late ? 700 : 1300)
-  if (late) drum(t, 0.7)
-})
-air(c.verdict, 0.5, 0.22)
-drum(c.verdict, 1.1)
-metal(c.verdict, 0.26, -0.45)
-metal(c.verdict + 0.09, 0.26, 0.45)
-drum(c.verdict + 0.4, 0.8)
-drone(c.verdict, 3, 37, 0.1)
-// The lock: the second hit is stopped dead.
-for (let i = 0; i < 10; i++) tick(c.lock + 0.1 + i * 0.033, 0.06, 0, 2300)
-drone(c.lock, 6.4, 41, 0.08)
-LOCK.forEach((t, i) => {
-  const one = i === 2 || i === 5
-  thud(t, i === 2 ? 0.8 : 0.35)
-  if (i !== 2) lyre(t, [53, 57, 0, 60, 65, 69][i], 0.3, one ? -0.6 : 0.6, 1.8)
-})
-drum(c.held, 1)
-metal(c.held, 0.26, 0, 2100, 1.6)
-;[53, 60, 65, 69, 72].forEach((m, i) => lyre(c.held + 0.1 + i * 0.13, m, 0.26, i * 0.3 - 0.6, 2.8))
-;[60, 65, 69].forEach((m, i) => lyre(c.held + 0.85 + i * 0.12, m + 5, 0.2, 0.3 - i * 0.3, 2.4))
-// The bust: strings that climb, then rest on the name.
-air(c.bust + 0.5, 0.9, 0.24)
-drone(c.bust, 7, 38, 0.1)
-drone(c.bust, 7, 45, 0.06)
-const CLIMB = [50, 57, 62, 64, 65, 69, 74, 76, 77, 81, 77, 76]
-CLIMB.forEach((m, i) => lyre(c.bust + i * 0.25, m, 0.22, Math.sin(i) * 0.6, 2.6))
-drum(c.bust, 0.7)
-air(c.logo, 0.7, 0.2)
-drum(c.logo + 0.5, 1.1)
-metal(c.logo + 0.5, 0.2, -0.2, 2100, 2)
-;[50, 57, 62, 66, 69, 74].forEach((m, i) => lyre(c.logo + 0.5 + i * 0.04, m, 0.32, i * 0.24 - 0.6, 3.4))
-lyre(c.logo + 1.5, 78, 0.16, 0.4, 2.4)
-lyre(c.logo + 2, 81, 0.14, -0.4, 1.9)
-
-// A stone room: four combs and two all-passes on each side.
-function room(x, spread) {
-  const y = new Float32Array(N)
-  for (const [d, g] of [[1687, 0.84], [1601, 0.83], [2053, 0.82], [2251, 0.81]]) {
-    const b = new Float32Array(d + spread)
-    let low = 0
-    for (let i = 0; i < N; i++) {
-      const j = i % b.length
-      const o = b[j]
-      low += 0.45 * (o - low)
-      b[j] = x[i] + low * g
-      y[i] += o * 0.25
-    }
-  }
-  for (const d of [347 + spread, 113]) {
-    const b = new Float32Array(d)
-    for (let i = 0; i < N; i++) {
-      const j = i % d
-      const o = b[j]
-      const v = y[i] + o * 0.6
-      b[j] = v
-      y[i] = o - v * 0.6
-    }
-  }
-  return y
+beat(c.check, c.run, 0.4)
+pad(c.check, 2.02, F, 0.045, 0.1)
+pad(c.check + 2, 2.1, C, 0.045, 0.1)
+for (let i = 0; i < 16; i++) bass(c.check + i * 0.25, i < 8 ? 41 : 36, 0.2, 0.2)
+;[65, 69, 72, 77, 81, 84, 89].forEach((m, i) => pluck(c.check + 0.15 + i * 0.27, m, 0.15, i * 0.2 - 0.6, 2))
+arp(c.check + 2, c.run, C, 0.12)
+coin(c.check + 1.9, 84, 0.07, 0.3)
+// The real service: it holds its breath, and breaks.
+kick(c.run + 0.1, 0.5)
+pad(c.run, 2.05, [50, 57, 62, 64], 0.05, 0.1)
+bass(c.run + 0.1, 38, 1.8, 0.2)
+kick(c.run + 1.25, 0.6)
+pluck(c.run + 1.25, 69, 0.18, 0.3)
+air(c.run + 2, 0.7, 0.13)
+boom(c.run + 2, 0.95)
+pad(c.run + 2, 2.1, [46, 53, 58, 62], 0.065, 0.05)
+coin(c.run + 2, 74, 0.1, 0.3)
+// What is left: three notes that fall, then a pulse that comes closer.
+;[77, 76, 74].forEach((m, i) => pluck(c.run + 2.5 + i * 0.5, m, 0.12, 0.3 - i * 0.3, 2))
+for (let i = 0; i < 12; i++) {
+  hat(c.control + i * 0.25, 0.035 + i * 0.0035, i % 2 ? 0.4 : -0.2)
+  pluck(c.control + i * 0.25, i % 2 ? 57 : 62, 0.08 + i * 0.004, i % 2 ? 0.4 : -0.4, 0.5)
 }
-const a = room(wetL, 0)
-const b = room(wetR, 23)
+// The race: a pulse, one string on each side. The late ones fall to the A.
+kick(c.control, 0.6)
+pad(c.control, 3.02, Dm, 0.05, 0.2)
+for (let t = c.control; t < c.verdict - 0.01; t += 0.25) bass(t, t < RACE[5] ? 38 : 33, 0.16, t < c.race ? 0.14 : 0.2)
+pad(c.race, 2.52, Dm, 0.035, 0.2)
+pad(RACE[5], 1.55, [45, 52, 57, 61], 0.055, 0.1)
+;[62, 65, 69, 72, 74, 61, 57, 52].forEach((m, i) => {
+  const one = i === 0 || i >= 5
+  kick(RACE[i], i >= 5 ? 0.6 : 0.42)
+  hat(RACE[i] + 0.25, 0.04)
+  pluck(RACE[i], m + 12, 0.2, one ? -0.6 : 0.6)
+  pluck(RACE[i], m, 0.13, one ? -0.6 : 0.6)
+})
+air(c.verdict, 0.8, 0.14)
+boom(c.verdict, 0.6)
+coin(c.verdict, 86, 0.24, -0.4)
+coin(c.verdict + 0.125, 86, 0.24, 0.4)
+pad(c.verdict, 3.1, Bb, 0.06, 0.08)
+bass(c.verdict, 34, 2.6, 0.22)
+;[70, 69, 65].forEach((m, i) => pluck(c.verdict + 1 + i * 0.75, m + 12, 0.1, 0.3 - i * 0.3, 2))
+for (let t = c.lock + 0.25; t < c.held; t += 0.5) hat(t, 0.05)
+// The lock: one side waits, and the music opens.
+pad(c.lock, 3.6, F, 0.045, 0.4)
+bass(c.lock + 1, 41, 2.3, 0.2)
+;[69, 72, 0, 77, 81, 84].forEach((m, i) => {
+  if (m) pluck(LOCK[i], m, 0.18, i === 5 ? -0.6 : 0.6, 2)
+  kick(LOCK[i], i === 2 ? 0.6 : 0.3)
+})
+air(c.held, 0.6)
+// Held.
+boom(c.held, 0.6)
+coin(c.held, 84, 0.13, -0.2, 3)
+beat(c.held, c.bust, 0.45)
+pad(c.held, 1.52, C, 0.055, 0.06)
+pad(c.held + 1.5, 1.6, Bb, 0.055, 0.1)
+arp(c.held, c.held + 1.5, C, 0.16)
+arp(c.held + 1.5, c.bust, Bb, 0.16)
+for (let i = 0; i < 12; i++) bass(c.held + i * 0.25, i < 6 ? 36 : 34, 0.2, 0.22)
+// The bust: it climbs, and rests on the name.
+pad(c.bust, 1.6, Dm, 0.05, 0.5)
+pad(c.bust + 1.5, 2.05, [48, 55, 60, 64, 67], 0.06, 0.4)
+bass(c.bust, 38, 1.4, 0.2)
+bass(c.bust + 1.5, 36, 1.9, 0.22)
+;[62, 65, 69, 74, 77, 81, 79, 76, 79, 84, 88, 91, 88, 84].forEach((m, i) => pluck(c.bust + i * 0.25, m, 0.1 + i * 0.006, Math.sin(i * 1.3) * 0.6, 2.2))
+air(c.logo + 0.5, 1.4, 0.16)
+boom(c.logo + 0.5, 0.95)
+coin(c.logo + 0.5, 86, 0.22, 0, 3.2)
+pad(c.logo + 0.5, 3.5, D, 0.065, 0.14, 1.6)
+bass(c.logo + 0.5, 38, 3.4, 0.24)
+D.forEach((m, k) => pluck(c.logo + 0.5 + k * 0.03, m + 12, 0.17, k * 0.3 - 0.6, 3))
+;[78, 81, 86].forEach((m, i) => pluck(c.logo + 1.5 + i * 0.25, m, 0.1, 0.4 - i * 0.4, 2))
+
+// The bed gives way to each drum, and comes back.
+const duck = new Float32Array(N).fill(1)
+for (const [at, gain] of kicks) {
+  const a = Math.round(at * SR)
+  for (let i = 0; i < SR * 0.3 && a + i < N; i++) duck[a + i] = Math.min(duck[a + i], 1 - gain * 0.6 * Math.exp(-i / (SR * 0.09)) * Math.min(1, i / 200))
+}
+
+// The room: the sound through two seconds of noise that dies away, which has no ring of its own.
+function fft(re, im, back) {
+  const n = re.length
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1
+    for (; j & bit; bit >>= 1) j ^= bit
+    j ^= bit
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]] }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1
+    const cos = new Float64Array(half)
+    const sin = new Float64Array(half)
+    for (let k = 0; k < half; k++) { cos[k] = Math.cos((TAU * k) / len); sin[k] = (back ? 1 : -1) * Math.sin((TAU * k) / len) }
+    for (let i = 0; i < n; i += len) {
+      for (let k = 0; k < half; k++) {
+        const p = i + k
+        const q = p + half
+        const x = re[q] * cos[k] - im[q] * sin[k]
+        const y = re[q] * sin[k] + im[q] * cos[k]
+        re[q] = re[p] - x; im[q] = im[p] - y; re[p] += x; im[p] += y
+      }
+    }
+  }
+  if (back) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n }
+}
+function room(x) {
+  const size = 2 ** Math.ceil(Math.log2(N + SR * 2))
+  const [ar, ai, br, bi] = Array.from({ length: 4 }, () => new Float64Array(size))
+  ar.set(x)
+  let low = 0
+  let deep = 0
+  let sum = 0
+  for (let i = 0; i < SR * 2; i++) {
+    const t = i / SR
+    low += (0.5 * Math.exp(-t * 1.6) + 0.04) * (noise() - low)
+    deep += 0.02 * (low - deep)
+    br[i + 900] = (low - deep) * Math.exp(-t * 3.2) * Math.min(1, t * 90)
+    sum += br[i + 900] ** 2
+  }
+  for (let i = 0; i < size; i++) br[i] /= Math.sqrt(sum)
+  fft(ar, ai)
+  fft(br, bi)
+  for (let i = 0; i < size; i++) {
+    const r = ar[i] * br[i] - ai[i] * bi[i]
+    ai[i] = ar[i] * bi[i] + ai[i] * br[i]
+    ar[i] = r
+  }
+  fft(ar, ai, true)
+  return ar
+}
+
+const mix = [0, 1].map((s) => {
+  const wet = room(hall[s])
+  return Float32Array.from({ length: N }, (_, i) => dry[s][i] + bed[s][i] * duck[i] + wet[i] * 0.55)
+})
+let most = 0
+for (const side of mix) for (const v of side) most = Math.max(most, Math.abs(v))
 const pcm = Buffer.alloc(44 + N * 4)
 pcm.write('RIFF', 0)
 pcm.writeUInt32LE(36 + N * 4, 4)
@@ -212,9 +312,8 @@ pcm.writeUInt16LE(16, 34)
 pcm.write('data', 36)
 pcm.writeUInt32LE(N * 4, 40)
 for (let i = 0; i < N; i++) {
-  const end = Math.min(1, (N - i) / (SR * 0.6))
-  pcm.writeInt16LE(Math.round(Math.tanh((L[i] + a[i] * 0.9) * 0.85) * end * 32000), 44 + i * 4)
-  pcm.writeInt16LE(Math.round(Math.tanh((R[i] + b[i] * 0.9) * 0.85) * end * 32000), 46 + i * 4)
+  const end = Math.min(1, (N - i) / (SR * 1.2))
+  for (const s of [0, 1]) pcm.writeInt16LE(Math.round((Math.tanh((mix[s][i] / most) * 1.8) / Math.tanh(1.8)) * end * 29000), 44 + i * 4 + s * 2)
 }
 const out = join(dirname(fileURLToPath(import.meta.url)), '..', 'out')
 mkdirSync(out, { recursive: true })
