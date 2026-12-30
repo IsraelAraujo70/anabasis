@@ -44,7 +44,8 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
           <p class="why" data-out="why"></p>
         </div>
         <div class="seen">
-          <p><span data-out="seen">Orders seen</span></p>
+          <p data-out="seen">Orders seen</p>
+          <button class="all" type="button" data-all>Run all eight</button>
           {(['written', 'locked'] as const).map((service) => (
             <div class="seen__row" role="group" aria-label={service === 'written' ? 'Without the lock' : 'With the lock'}>
               {[0, 1, 2, 3].map((stop) => <button type="button" data-go={`${service} ${stop}`} aria-label={`${places[stop]}${service === 'locked' ? ', with the lock' : ''}`}></button>)}
@@ -143,6 +144,25 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
     touched = true;
     go(slotOf(stop) + by);
   });
+  // All of them, one after the other. Any touch of the visitor takes over.
+  const all = stage.querySelector<HTMLButtonElement>('[data-all]')!;
+  let turn = 0;
+  const rest = () => { clearTimeout(turn); turn = 0; all.textContent = 'Run all eight'; };
+  all.addEventListener('click', () => {
+    touched = true;
+    if (turn) return rest();
+    all.textContent = 'Stop';
+    const order = (['written', 'locked'] as const).flatMap((s) => [0, 1, 2, 3].map((i) => [s, i] as const));
+    const next = (n: number) => {
+      [service, stop] = order[n]!;
+      show();
+      turn = n < 7 ? window.setTimeout(next, calm.matches ? 300 : 850, n + 1) : 0;
+      if (!turn) rest();
+    };
+    next(0);
+  });
+  stage.addEventListener('pointerdown', (event) => { if (turn && event.target !== all) rest(); });
+  stage.addEventListener('keydown', (event) => { if (turn && event.target !== all) rest(); });
   fix.addEventListener('click', () => { touched = true; service = service === 'written' ? 'locked' : 'written'; show(); });
   stage.addEventListener('click', (event) => {
     const cell = (event.target as HTMLElement).closest<HTMLElement>('[data-go]');

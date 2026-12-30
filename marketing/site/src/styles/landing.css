@@ -124,14 +124,18 @@ main > .race { padding: 112px 0 72px !important; }
 .switch[aria-checked='true'] i::after { transform: translateX(22px); }
 .switch code { font-size: 14px; }
 .why { margin-top: auto; color: var(--ink); font-size: 17px; line-height: 1.4; }
-.seen { display: flex; flex-direction: column; gap: 10px; }
-.seen > p { min-height: 3em; margin-bottom: auto; line-height: 1.4; }
+.seen { display: flex; flex-direction: column; gap: 8px; }
+/* The cells are 34 px tall, and take a finger of 44. */
+.seen__row button::after { content: ''; position: absolute; inset: -5px 0; }
+.seen > p { min-height: 2.8em; margin-bottom: auto; line-height: 1.4; }
 .seen__row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 .seen__row small { grid-column: 1 / -1; color: var(--muted); font-size: 13px; line-height: 1.2; }
-.seen button { height: 44px; padding: 0; border: 2px solid transparent; border-radius: 10px; background: var(--raised); color: #fff; font: 500 15px/1 var(--font-mono); cursor: pointer; transition: background-color .2s; }
-.seen button[data-state='fail'] { background: var(--fail); }
-.seen button[data-state='pass'] { background: var(--pass); }
-.seen button[aria-current] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink); }
+.seen .all { height: 44px; margin-top: -4px; border-radius: 99px; background: var(--action); color: var(--action-ink); font: 500 15px/1 var(--font-text); }
+.seen button { padding: 0; border: 0; cursor: pointer; }
+.seen__row button { position: relative; height: 34px; border-radius: 10px; background: var(--raised); color: #fff; font: 500 15px/1 var(--font-mono); cursor: pointer; transition: background-color .2s; }
+.seen__row button[data-state='fail'] { background: var(--fail); }
+.seen__row button[data-state='pass'] { background: var(--pass); }
+.seen__row button[aria-current] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink); }
 .source { margin-top: 22px; color: var(--muted); font-size: 16px; }
 .source a { color: var(--ink); text-underline-offset: .3em; text-decoration-thickness: 1px; }
 
