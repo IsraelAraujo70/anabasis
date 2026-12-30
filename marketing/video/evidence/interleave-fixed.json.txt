@@ -1,0 +1,55 @@
+{
+  "spec_id": "double-charge",
+  "outcome": "pass",
+  "summary": "'charged-once': 0.charges = 1 (8 schedules, 7 different orders)",
+  "evidence_dir": "out",
+  "steps_dir": "out",
+  "steps_file": "out/steps.jsonl",
+  "duration_ms": 503,
+  "phases": {
+    "teardown_ms": 460,
+    "database_ms": 0,
+    "startup_ms": 4610,
+    "steps_ms": 2138,
+    "probes_ms": 0,
+    "formal_ms": 0
+  },
+  "proofs": {
+    "charge-twice": "2 concurrent responses: 409, 201; order [2, 2, 1, 2, 2, 1]",
+    "charged-once": "0.charges = 1"
+  },
+  "forged_ip": false,
+  "replay": "out/replay.html",
+  "interleave": {
+    "schedules": 8,
+    "orders": 7,
+    "bursts": [
+      {
+        "step": "charge-twice",
+        "order": [
+          2,
+          2,
+          1,
+          2,
+          2,
+          1
+        ],
+        "before_answer": [
+          2,
+          4
+        ],
+        "connections": 2,
+        "together": 2,
+        "lock_waits": 1
+      }
+    ],
+    "reach": [
+      {
+        "step": "charge-twice",
+        "switches_tried": 3,
+        "switches_total": 3
+      }
+    ]
+  }
+}
+exit 0

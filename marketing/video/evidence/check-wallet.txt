@@ -1,0 +1,37 @@
+ok      wallet: none of the 3 `never` happens (21 states, 15ms)
+ok      wallet.debit_without_looking_at_the_balance: breaks 'negative balance', as it must (4 states, 1ms)
+ok      wallet.open_and_approve: the design gets to its end, and every `expect` holds in every order (6 states, 5ms)
+ok      wallet.a_failure_gives_the_money_back: the design gets to its end, and every `expect` holds in every order (6 states, 78ms)
+ok      wallet.a_refund_keeps_the_fee: the design gets to its end, and every `expect` holds in every order (8 states, 5ms)
+ok      wallet.a_double_click_debits_once: the design gets to its end, and every `expect` holds in every order (6 states, 4ms)
+# Anabasis Check Report
+
+| Metric | Value |
+| --- | --- |
+| Verdict | **PASS (every check as expected)** |
+| Checks | 6 |
+| As expected | 6 |
+| Differ from expected | 0 |
+| Stopped by a limit | 0 |
+| Invalid input | 0 |
+| Not run | 0 |
+| Duration | 112ms |
+
+## As expected
+
+| Check | Expected | States | Time |
+| --- | --- | --- | --- |
+| `wallet` | no `never` happens | 21 | 15ms |
+| `wallet.debit_without_looking_at_the_balance` | the mutant 'debit without looking at the balance' breaks 'negative balance' | 4 | 1ms |
+| `wallet.open_and_approve` | the scenario 'open and approve' goes as it says | 6 | 5ms |
+| `wallet.a_failure_gives_the_money_back` | the scenario 'a failure gives the money back' goes as it says | 6 | 78ms |
+| `wallet.a_refund_keeps_the_fee` | the scenario 'a refund keeps the fee' goes as it says | 8 | 5ms |
+| `wallet.a_double_click_debits_once` | the scenario 'a double click debits once' goes as it says | 6 | 4ms |
+
+## No mutant breaks these
+
+Nothing shows that these `never` can catch something:
+
+- anabasis/flows/wallet.ts:51 'debited twice'
+- anabasis/flows/wallet.ts:52 'refunded twice'
+

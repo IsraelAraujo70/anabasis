@@ -1,0 +1,24 @@
+ok      double-click: the `never` does not happen (4 states, 5ms)
+ok      double-click.does_not_look_at_whether_it_is_new: breaks 'debited twice', as it must (4 states, 4ms)
+ok      double-click.a_double_click_debits_once: the design gets to its end, and every `expect` holds in every order (6 states, 4ms)
+# Anabasis Check Report
+
+| Metric | Value |
+| --- | --- |
+| Verdict | **PASS (every check as expected)** |
+| Checks | 3 |
+| As expected | 3 |
+| Differ from expected | 0 |
+| Stopped by a limit | 0 |
+| Invalid input | 0 |
+| Not run | 0 |
+| Duration | 15ms |
+
+## As expected
+
+| Check | Expected | States | Time |
+| --- | --- | --- | --- |
+| `double-click` | no `never` happens | 4 | 5ms |
+| `double-click.does_not_look_at_whether_it_is_new` | the mutant 'does not look at whether it is new' breaks 'debited twice' | 4 | 4ms |
+| `double-click.a_double_click_debits_once` | the scenario 'a double click debits once' goes as it says | 6 | 4ms |
+

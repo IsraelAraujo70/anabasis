@@ -1,0 +1,42 @@
+FAIL    WalletLedgerNoGuard: expected to pass, but violates AvailableNeverNegative (invariant) (6 states, 3ms)
+# Anabasis Check Report
+
+| Metric | Value |
+| --- | --- |
+| Verdict | **FAIL (a result differs from the expectation)** |
+| Checks | 1 |
+| As expected | 0 |
+| Differ from expected | 1 |
+| Stopped by a limit | 0 |
+| Invalid input | 0 |
+| Not run | 0 |
+| Duration | 4ms |
+
+## Needs attention
+
+### FAIL `WalletLedgerNoGuard`
+
+- Expected: `pass`
+- Result: expected to pass, but violates AvailableNeverNegative (invariant)
+- Spec: `WalletLedgerNoGuard.tla`, config: `WalletLedgerNoGuard.cfg`
+
+Counterexample:
+
+```text
+State 1: Initial state
+  refunds = (t1 :> 0 @@ t2 :> 0)
+  available = 5
+  debits = (t1 :> 0 @@ t2 :> 0)
+  status = (t1 :> "NONE" @@ t2 :> "NONE")
+State 2: Action OpenAndDebit
+  refunds = (t1 :> 0 @@ t2 :> 0)
+  available = 1
+  debits = (t1 :> 1 @@ t2 :> 0)
+  status = (t1 :> "PROCESSING" @@ t2 :> "NONE")
+State 3: Action OpenAndDebit
+  refunds = (t1 :> 0 @@ t2 :> 0)
+  available = -3
+  debits = (t1 :> 1 @@ t2 :> 1)
+  status = (t1 :> "PROCESSING" @@ t2 :> "PROCESSING")
+```
+

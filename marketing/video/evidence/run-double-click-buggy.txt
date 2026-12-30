@@ -1,0 +1,13 @@
+✗ a double click debits once — FAILED  (anabasis/flows/double-click.ts:22)
+    anabasis/flows/double-click.ts:23  await together(open('t1'), open('t1'))
+    never 'debited twice' (anabasis/flows/double-click.ts:18) happened
+      txs[t1].debits = 2  ← GET /state → debits.t1
+      txs[t2].debits = 0  ← GET /state → debits.t2
+    calls
+      line 23  POST /tx/open {"tx":"t1"} → 200 {"available":6,"debits":{"t1":1,"t2":0},"refunds":{"t1":0,"t2":0},"status":{"t1":"PROCESSING","t2":"NONE"},"tx":"t1"}
+      line 23  POST /tx/open {"tx":"t1"} → 200 {"available":2,"debits":{"t1":2,"t2":0},"refunds":{"t1":0,"t2":0},"status":{"t1":"PROCESSING","t2":"NONE"},"tx":"t1"}
+    order: by chance, 1 time(s), because there is no `database` in anabasis.yaml, so nothing orders the requests. It depends on who arrives first: `--tries N` repeats it
+    replay: double-click.a_double_click_debits_once/replay.html
+    again:  anabasis run anabasis/flows/double-click.ts --name 'double-click.a_double_click_debits_once'
+rules, over all the scenarios
+✗ never 'debited twice' — BROKEN  (scenarios: broken 1)
