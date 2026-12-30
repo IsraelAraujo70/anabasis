@@ -867,7 +867,7 @@ fn a_constant_of_two_files_a_covers_that_is_not_alone_and_bad_bytes_are_refused(
         ("covers(' ')", "it is empty"),
         ("covers('src/x?token=abcdefgh1234')", ""),
     ] {
-        let flow = format!("{FLAT}{text}\n");
+        let flow = format!("import {{ covers }} from 'anabasis'\n{FLAT}{text}\n");
         let dir = project(&[("anabasis/flows/f.ts", &flow)]);
         let out = anabasis(dir.path(), &["validate", "--covers", "anabasis/flows/f.ts"]);
         if says.is_empty() {
@@ -1052,7 +1052,7 @@ fn any_other_use_of_covers_is_refused_and_not_left_empty() {
         "covers.call(null, 'x')",
         "export { covers }",
     ] {
-        let flow = format!("{FLAT}{text}\n");
+        let flow = format!("import {{ covers }} from 'anabasis'\n{FLAT}{text}\n");
         let dir = project(&[("anabasis/flows/f.ts", &flow)]);
         let out = anabasis(dir.path(), &["validate", "--covers", "anabasis/flows/f.ts"]);
         assert_eq!(code(&out), 3, "{text}\n{}", stderr(&out));
@@ -1125,4 +1125,76 @@ fn a_suite_reads_links_inside_it_and_leaves_alone_what_is_not_a_test() {
             stderr(&out)
         );
     }
+}
+
+#[test]
+fn setup_of_a_module_is_the_same_for_check_and_run() {
+    let (_keep, dir) = wallet();
+    let index = WALLET_INDEX.replace("GET, readFrom", "GET, POST, readFrom");
+    write(
+        &dir,
+        &[
+            ("anabasis/flows/wallet/model.ts", WALLET_MODEL),
+            ("anabasis/flows/wallet/rules.ts", WALLET_RULES),
+            (
+                "anabasis/flows/wallet/sub/wiring.ts",
+                "import { setup } from 'anabasis'\nsetup('wallet.setup.yaml')\n",
+            ),
+            (
+                "anabasis/flows/wallet/sub/wallet.setup.yaml",
+                "requires: {}",
+            ),
+            (
+                "anabasis/flows/wallet/index.ts",
+                &format!("import './sub/wiring'\n{index}"),
+            ),
+        ],
+    );
+    let out = anabasis(&dir, &["check", "anabasis/flows/wallet/index.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = anabasis(&dir, &["run", "anabasis/flows/wallet/index.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_flow_that_is_a_link_is_in_the_project_of_the_link() {
+    let shop = include_str!("fixtures/flow/scenarios/shop.ts");
+    let flow = format!("import {{ answers }} from 'anabasis'\nanswers(charge, 'bank')\n{shop}");
+    let dir = project(&[
+        ("shared/shop.ts", &flow),
+        ("anabasis/providers/bank.ts", BANK),
+        ("anabasis/flows/keep", ""),
+        ("lib/flows/x/y/deep.ts", FLAT),
+        ("k/z/keep", ""),
+    ]);
+    std::os::unix::fs::symlink(
+        dir.path().join("shared/shop.ts"),
+        dir.path().join("anabasis/flows/shop.ts"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("lib/flows/x/y/deep.ts"),
+        dir.path().join("k/z/deep.ts"),
+    )
+    .unwrap();
+    let out = anabasis(dir.path(), &["check", "anabasis/flows/shop.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(dir.path().join("anabasis/.dist/shop/checks.yaml").is_file());
+    let out = anabasis(dir.path(), &["check", "k/z/deep.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["checks"][0]["name"], "deep");
+    assert!(dir.path().join("k/z/.dist/deep/checks.yaml").is_file());
+    assert!(!dir.path().join("lib/.dist").exists());
+}
+
+/// A file that does not import `covers` may have a name of its own for it, as in 6.1.0.
+#[test]
+fn a_name_of_its_own_called_covers_is_not_the_word_of_anabasis() {
+    let flow = FLAT
+        .replace("const w = one(", "const covers = one(")
+        .replace("w.n", "covers.n");
+    let dir = project(&[("anabasis/flows/f.ts", &flow)]);
+    let out = anabasis(dir.path(), &["check", "anabasis/flows/f.ts"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
 }

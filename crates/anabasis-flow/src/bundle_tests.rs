@@ -219,7 +219,11 @@ fn covers_is_a_statement_of_its_own_called_by_its_name() {
     {
         let file = format!("anabasis/flows/f{n}.ts");
         std::fs::create_dir_all(dir.path().join("anabasis/flows")).unwrap();
-        std::fs::write(dir.path().join(&file), format!("{text}\n")).unwrap();
+        std::fs::write(
+            dir.path().join(&file),
+            format!("import {{ covers }} from 'anabasis'\n{text}\n"),
+        )
+        .unwrap();
         let told = refused(&dir, &file);
         assert!(
             told.contains("a line of its own at the top"),

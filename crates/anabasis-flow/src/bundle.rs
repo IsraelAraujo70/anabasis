@@ -79,12 +79,14 @@ pub fn root_of(path: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
-/// The folders between the nearest `flows` and a file, from its real path: `[]` for a file right in
+/// The folders between the nearest `flows` and a file, from the path it was given: `[]` for a file right in
 /// `flows`, `None` for one that is not in one. A `flows` above the folder of the repository (`.git`
 /// or `anabasis.yaml`) is not one of the project.
 pub fn flows_context(path: &Path) -> Option<Vec<String>> {
-    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let dir = real.parent()?;
+    // Where it was named, not where a link leads: a flow that is a link is in the project of the link.
+    let here = std::env::current_dir().unwrap_or_default().join(path);
+    let here = normal(&here);
+    let dir = here.parent()?;
     let mut parts = Vec::new();
     for up in dir.ancestors() {
         if up.file_name().is_some_and(|n| n == "flows") {
@@ -370,6 +372,18 @@ impl Loader {
         for s in &program.body {
             declare(s, &mut declared);
         }
+        // A file that does not import `covers` and has a name of its own for it is not about it.
+        let covers_imported = program.body.iter().any(|s| {
+            let ts::Statement::ImportDeclaration(i) = s else {
+                return false;
+            };
+            i.source.value == "anabasis"
+                && i.specifiers.iter().flatten().any(|sp| {
+                    matches!(sp, ts::ImportDeclarationSpecifier::ImportSpecifier(sp)
+                        if sp.imported.name() == "covers")
+                })
+        });
+        let own_covers = declared.contains("covers") && !covers_imported;
         let mut imported = HashSet::new();
         for s in &program.body {
             match s {
@@ -445,7 +459,7 @@ impl Loader {
                 ts::Statement::ExportNamedDeclaration(e) => {
                     for spec in &e.specifiers {
                         let name = spec.local.name().to_string();
-                        if name == "covers" {
+                        if name == "covers" && covers_imported {
                             return Err(self.say(here(spec.span.start), COVERS_ALONE));
                         }
                         if spec.exported.name() != name.as_str() {
@@ -508,7 +522,7 @@ impl Loader {
                     let ts::Expression::Identifier(callee) = &call.callee else {
                         continue;
                     };
-                    if callee.name != "covers" {
+                    if callee.name != "covers" || own_covers {
                         self.calls.insert(callee.name.to_string());
                         continue;
                     }
@@ -543,7 +557,7 @@ impl Loader {
                 _ => refs.visit_statement(s),
             }
         }
-        if let Some(at) = refs.covers.first() {
+        if let Some(at) = refs.covers.first().filter(|_| covers_imported) {
             return Err(self.say(here(*at), COVERS_ALONE));
         }
         for (name, at) in refs.names {

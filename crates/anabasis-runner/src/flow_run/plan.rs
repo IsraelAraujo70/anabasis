@@ -59,8 +59,8 @@ impl Plan {
             );
         }
         let mut requires = Requires::default();
-        for name in file.setups() {
-            requires.add_setup(&path.parent().unwrap_or(Path::new("")).join(name))?;
+        for setup in file.setups() {
+            requires.add_setup(&setup)?;
         }
         for name in services {
             if !requires.services.contains(name) {

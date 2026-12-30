@@ -1,6 +1,7 @@
 //! The scenarios of a flow file as a test needs them: what each step sends.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use serde_json::Value as Json;
 
@@ -103,9 +104,10 @@ impl FlowFile {
         &self.program.services
     }
 
-    /// The files with what exists before a test, from the folder of this one.
-    pub fn setups(&self) -> impl Iterator<Item = &str> {
-        self.program.files.iter().map(|(_, name)| name.as_str())
+    /// The files with what exists before a test, each from the folder of the file that says it.
+    pub fn setups(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let files = self.program.files.iter();
+        files.map(|(at, name)| self.source.dir_of(*at).join(name))
     }
 
     /// Whether it says where something of the service is read.
