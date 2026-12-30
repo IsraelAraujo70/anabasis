@@ -1,6 +1,6 @@
 # Launch film, anabasis v6.2.0
 
-Draft 1. 1920x1080, 60 fps, 40 to 50 s, with sound.
+1920x1080, 60 fps, 48 s, with sound. `./make.sh` builds it; the code is in `film/`.
 
 > AI writes code fast. Mocked unit tests only test the mocks. Keep strict types,
 > linters and pure-function tests. Use `anabasis` to verify the design and hold
@@ -8,7 +8,7 @@ Draft 1. 1920x1080, 60 fps, 40 to 50 s, with sound.
 
 ## Direction
 
-- One ink on black: marble white, plus one accent. Red only when a rule breaks.
+- Marble white on black. Red only for what must not happen.
 - A large classical serif for the words, a monospace for everything the tool says.
 - One object goes through every cut: a coin. It is the debit, then the dot of the
   logo, then the light on the bust.
@@ -22,14 +22,24 @@ Draft 1. 1920x1080, 60 fps, 40 to 50 s, with sound.
 
 | Time | Picture | Words | Source |
 | --- | --- | --- | --- |
-| 0-3 s | A wall of green checks fills the screen, one per beat, then all | AI wrote the code. And the tests. All green. | illustration, no count shown |
-| 3-7 s | Two coins leave one click. The balance drops 7, 3, -1 and the word bends under the hit | One double click. Charged twice. | `evidence/run-wallet-buggy.txt` |
-| 7-10 s | The checks fall like dust | Mocks only test the mocks. | |
-| 10-18 s | `flows/wallet.ts`, a few lines at a time, the active line lit | Say what it does. Say what must never happen. | `examples/python-wallet/anabasis/flows/wallet.ts` |
-| 18-25 s | Every order of events grows as a tree of states; the mutant's branch turns red | `anabasis check` tries every order. | `evidence/check-wallet.txt` |
-| 25-37 s | Two lanes of queries through one gate, in the order 1 2 2 2 2 1 1 1, then the verdict | Then it holds the real service to it. Any language. Postgres and MySQL. | `evidence/interleave-race*` |
-| 37-41 s | The same race with `FOR UPDATE`: one 201, one 409 | Fixed. Held in 7 different orders. | `evidence/interleave-fixed.json.txt` |
-| 41-48 s | The characters gather into a turning marble bust, then the logo | Keep your types. Keep your pure tests. Drop the mocks. `npm i -D anabasis` | |
+| 0-3 s | One coin, struck into two; the second is red | One order. Charged twice. `HTTP 201` twice | `evidence/interleave-race*` |
+| 3-5.5 s | Code runs past; the coin is the full stop | AI writes code fast. | illustration |
+| 5.5-8.5 s | A wall of checks falls; the red coin stays | Mocked unit tests only test the mocks. | illustration, no count shown |
+| 8.5-12.5 s | Three lines, the coin goes down them | Keep strict types. Keep linters. Keep pure-function tests. | |
+| 12.5-16.5 s | One rule is typed | Then say what must never happen. | `flows/wallet.ts:50` |
+| 16.5-20.5 s | The 21 states of that model, searched again by `film.mjs` | Every order in the model. `anabasis check` | `evidence/check-wallet.txt` |
+| 20.5-24.5 s | The balance: 7, 3, -1 | Then run it against the real service. `anabasis run` | `evidence/run-wallet-buggy.txt` |
+| 24.5-27.5 s | The words, then two lanes | Now control the race. | `examples/pg-race` |
+| 27.5-31.5 s | Eight queries, one each beat; request 1 keeps its old read | still 'open' | `evidence/interleave-race.json.txt` |
+| 31.5-34.5 s | The two coins again | expected 1, got 2 | same |
+| 34.5-38 s | `FOR UPDATE`; one lane waits | waits, paid | `evidence/interleave-fixed.json.txt` |
+| 38-41 s | One coin | One charge. 201, 409. Held in seven different orders. | same |
+| 41-44 s | The queries become a bust; light turns half of it to marble | | `bust/` |
+| 44-48 s | The coin lands as the dot of the logo | anabasis, `npm i -D anabasis` | |
+
+The proxy does not hold `BEGIN` and does hold `COMMIT`
+(`crates/anabasis-interleave/src/wire.rs`), so 1 2 2 2 2 1 1 1 is: SELECT; SELECT,
+INSERT, UPDATE, COMMIT; INSERT, UPDATE, COMMIT.
 
 ## What the film may not say
 
@@ -46,26 +56,8 @@ Draft 1. 1920x1080, 60 fps, 40 to 50 s, with sound.
   Prefer "held in 7 different orders".
 - That `double-click.ts` or `wallet.ts` use `covers(...)`. Neither does.
 
-Still to check: which SQL commands the eight positions of the order stand for.
-The report counts four per request before the answer, and `server.mjs` sends five.
+## Tools
 
-## Tool
-
-First choice: [bloodshot](https://github.com/anomalyco/bloodshot), on a Mac with
-Metal. It gives a path-traced bust, a shutter, and picture and sound on one clock.
-Known limits: 4,096 quads, strokes and triangles in a frame, so the bust of
-characters has to be a stamp or a texture and not one quad per character; and
-version 0.1.0 promises no compatibility, so pin the commit (`653a15f` was read).
-
-If a first still of the bust and one second of type do not look right within the
-first session: plain Canvas 2D, a pure function of time, the same storyboard.
-
-## Bust
-
-It has to be original or in the public domain, with no watermark. Candidates in
-The Met Open Access collection, marked `isPublicDomain`:
-[257882](https://www.metmuseum.org/art/collection/search/257882) (Demosthenes),
-[254640](https://www.metmuseum.org/art/collection/search/254640) (Greek, bearded man),
-[250678](https://www.metmuseum.org/art/collection/search/250678) (Herakles).
-A CC0 3D scan is better, since the bust turns. Wikimedia Commons and SMK Open did
-not answer when this was written.
+The bust is path-traced with bloodshot (`bust/`). The type, the characters and
+the sound are plain JavaScript in `film/`: each frame is a pure function of time.
+A frame of characters needs more marks than the 4,096 that bloodshot draws.
