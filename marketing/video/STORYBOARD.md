@@ -25,19 +25,19 @@
 | 0-3 s | One coin, struck into two; the second is gold | One order. Charged twice. `HTTP 201` twice | `evidence/interleave-race*` |
 | 3-5.5 s | Code runs past; the coin is the full stop | AI writes code fast. | illustration |
 | 5.5-8.5 s | A wall of checks falls; the gold coin stays | Mocked unit tests only test the mocks. | illustration, no count shown |
-| 8.5-13.5 s | A pyramid lights course by course, and its top turns to gold | Linters + strict types. Tests for pure functions. And the rest… Leave it with us. | |
-| 13.5-18 s | Twelve words land one after the other, then stand together | Black box, End to end, TLA+, API tests, Races, Retries, Webhooks, Queues, Crashes, Providers, Regressions, Any language | `README.md`, `docs/contract.md` 6.4.1 and 6.4.2 |
-| 18-21 s | The files are listed | All from a single folder of TypeScript files. | `examples/python-wallet/anabasis` |
-| 21-24.5 s | One rule is typed | Say what must never happen. | `flows/wallet.ts:50` |
-| 24.5-28.5 s | The 21 states of that model, searched again by `film.mjs` | Every order in the model. `anabasis check` | `evidence/check-wallet.txt` |
-| 28.5-32.5 s | The balance: 7, 3, -1 | Then run it against the real service. `anabasis run` | `evidence/run-wallet-buggy.txt` |
-| 32.5-38 s | Two requests talk; the first one waits with what it read | Paid yet? No. Charge. Done. Charge. Again. | the order of `evidence/interleave-race.json.txt`, in words |
+| 8.5-14 s | A pyramid lights course by course, and its top turns to gold | Linters + strict types. Tests for pure functions. And the rest… Leave it with us. | |
+| 14-18.5 s | Twelve words land one after the other, then stand together | Black box, End to end, TLA+, API tests, Races, Retries, Webhooks, Queues, Crashes, Providers, Regressions, Any language | `README.md`, `docs/contract.md` 6.4.1 and 6.4.2 |
+| 18.5-21 s | The files are listed | All from a single folder of TypeScript files. | `examples/python-wallet/anabasis` |
+| 21-24 s | One rule is typed | Say what must never happen. | `flows/wallet.ts:50` |
+| 24-28 s | The 21 states of that model, searched again by `film.mjs` | Every order in the model. `anabasis check` | `evidence/check-wallet.txt` |
+| 28-32 s | The balance: 7, 3, -1 | Then run it against the real service. `anabasis run` | `evidence/run-wallet-buggy.txt` |
+| 32-38 s | Two requests talk; the first one waits with what it read | Paid yet? No. Charge. Done. Charge. Again. | the order of `evidence/interleave-race.json.txt`, in words |
 | 38-40 s | The two coins again | expected 1, got 2 | same |
-| 40-43.5 s | The replay of the wallet, a real screen; the camera goes to line 81 | See where it broke. | `evidence/run-wallet-replay.png` |
-| 43.5-45 s | Two threads, one for each request; one turns to gold | This order broke it. | order 1 2 2 2 2 1 1 1, same evidence |
-| 45-49 s | Seven pairs of threads, and the coin that is left | Fixed. Seven orders, one charge. | `evidence/interleave-fixed-orders.txt` |
-| 49-52 s | The characters become a bust; light turns half of it to marble | | `bust/` |
-| 52-56 s | The coin lands as the dot of the logo | anabasis, `npm i -D anabasis` | |
+| 40-44 s | The replay of the wallet, a real screen; the camera goes to line 81 | See where it broke. | `evidence/run-wallet-replay.png` |
+| 44-45.5 s | Two threads, one for each request; one turns to gold | This order broke it. | order 1 2 2 2 2 1 1 1, same evidence |
+| 45.5-48.5 s | Seven pairs of threads, and the coin that is left | Fixed. Seven orders, one charge. | `evidence/interleave-fixed-orders.txt` |
+| 48.5-51.5 s | The characters become a bust; light turns half of it to marble | | `bust/` |
+| 51.5-56 s | The coin lands as the dot of the logo | anabasis, `npm i -D anabasis` | |
 
 No SQL is on screen: a first cut had it, and made anabasis look like a tool for
 databases. The proxy does not hold `BEGIN` and does hold `COMMIT`

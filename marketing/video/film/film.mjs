@@ -13,18 +13,18 @@ const CX = W / 2
 
 /** Where each scene starts, in seconds. The sound reads the same table. */
 export const CUTS = {
-  hook: 0, fast: 3, mocks: 5.5, pyramid: 8.5, all: 13.5, folder: 18, never: 21, check: 24.5, run: 28.5,
-  talk: 32.5, verdict: 38, replay: 40, orders: 43.5, bust: 49, logo: 52,
+  hook: 0, fast: 3, mocks: 5.5, pyramid: 8.5, all: 14, folder: 18.5, never: 21, check: 24, run: 28,
+  talk: 32, verdict: 38, replay: 40, orders: 44, bust: 48.5, logo: 51.5,
 }
 /** When each course of the pyramid lights, and then its top. */
-export const COURSES = [0.2, 1.2, 2.2, 3.2].map((x) => CUTS.pyramid + x)
+export const COURSES = [0.5, 1.5, 2.5, 3.5].map((x) => CUTS.pyramid + x)
 /** What one folder does, and when each word lands: slow for three, then fast. */
 export const WORDS = [
   'Black box', 'End to end', 'TLA+', 'API tests', 'Races', 'Retries', 'Webhooks', 'Queues', 'Crashes', 'Providers', 'Regressions', 'Any language',
 ].map((word, i) => ({ word, at: CUTS.all + (i < 3 ? i * 0.5 : 1.5 + (i - 3) * 0.25) }))
 /** The talk of the two requests: who speaks, what, and when. */
 export const TALK = [
-  [0, 'Paid yet? No.', 0.3], [1, 'Paid yet? No.', 1.05], [1, 'Charge.', 1.8], [1, 'Done.', 2.55], [0, 'Charge.', 3.55], [0, 'Again.', 4.05],
+  [0, 'Paid yet? No.', 0.5], [1, 'Paid yet? No.', 1.25], [1, 'Charge.', 2], [1, 'Done.', 2.75], [0, 'Charge.', 4], [0, 'Again.', 4.5],
 ].map(([who, words, at]) => ({ who, words, at: CUTS.talk + at }))
 /** The orders that ran with the fix, from ../evidence/interleave-fixed-orders.txt. */
 export const ORDERS = ['111122', '121112', '112112', '111212', '212221', '222121', '221221'].map((o, i) => ({ order: [...o].map(Number), at: CUTS.orders + 1.75 + i * 0.25 }))
@@ -237,7 +237,7 @@ function all(ctx, t) {
     ctx.save()
     ctx.translate(lerp(CX, x, go), lerp(H / 2 + 70, y + 25, go))
     ctx.scale(hit, hit)
-    text(ctx, word, 0, 0, { font: serif(size, 700), align: 'center', track: -2, color: i === k && !end ? GOLD : INK, alpha: lerp(1, lerp(0.1, 1, end), go) })
+    text(ctx, word, 0, 0, { font: serif(size, 700), align: 'center', track: -2, color: i === k && !end ? GOLD : INK, alpha: t < next ? 1 : lerp(lerp(0.35, 0.1, go), 1, end) })
     ctx.restore()
   })
 }
