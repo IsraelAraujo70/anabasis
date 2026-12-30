@@ -28,12 +28,14 @@ name = "anabasis"
 version = "6.1.0"
 dependencies = [
  "anabasis-core",
+ "anabasis-env",
  "anabasis-everystate",
  "anabasis-flow",
  "anabasis-formal",
+ "anabasis-interleave",
+ "anabasis-runner",
  "anyhow",
  "clap",
- "hmac 0.12.1",
  "mimalloc",
  "mysql",
  "postgres",
@@ -41,7 +43,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha1",
  "sha2 0.10.9",
  "tempfile",
  "ureq",
@@ -64,6 +65,25 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
+]
+
+[[package]]
+name = "anabasis-env"
+version = "6.1.0"
+dependencies = [
+ "anabasis-core",
+ "anabasis-interleave",
+ "anyhow",
+ "hmac 0.12.1",
+ "mysql",
+ "postgres",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -100,6 +120,43 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "anabasis-interleave"
+version = "6.1.0"
+dependencies = [
+ "anabasis-core",
+ "anyhow",
+ "mysql",
+ "postgres",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "anabasis-runner"
+version = "6.1.0"
+dependencies = [
+ "anabasis-core",
+ "anabasis-env",
+ "anabasis-everystate",
+ "anabasis-flow",
+ "anabasis-formal",
+ "anabasis-interleave",
+ "anyhow",
+ "clap",
+ "hmac 0.12.1",
+ "postgres",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

@@ -239,7 +239,8 @@ pub struct ChaosRecord {
     pub url: String,
 }
 
-/// Result returned by [`ChaosProviderHandle::deliver`] and [`ChaosProviderHandle::flush`].
+/// Result returned by `ChaosProviderHandle::deliver` and `ChaosProviderHandle::flush`, the handle
+/// of the running proxy that `anabasis-env` owns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeliverySummary {
     pub delivered: usize,

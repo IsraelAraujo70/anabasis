@@ -71,7 +71,7 @@ CI runs them on both:
 docker run -d --name anabasis-mysql -e MYSQL_ROOT_PASSWORD=verify-root -p 127.0.0.1:55480:3306 \
   --tmpfs /var/lib/mysql mysql:8.0 --skip-log-bin --innodb-flush-log-at-trx-commit=0
 export ANABASIS_TEST_MYSQL_ADMIN_URL=mysql://root:verify-root@127.0.0.1:55480
-cargo test --locked -p anabasis --lib mysql
+cargo test --locked -p anabasis-env -p anabasis-interleave --lib mysql
 cargo test --locked -p anabasis --test live_mysql
 ```
 

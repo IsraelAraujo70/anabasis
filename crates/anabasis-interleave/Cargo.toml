@@ -1,0 +1,24 @@
+[package]
+name = "anabasis-interleave"
+description = "The proxy that controls the order of the database commands of concurrent requests, for Postgres and MySQL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://github.com/IsraelAraujo70/anabasis"
+keywords = ["tla-plus", "formal-verification", "conformance", "testing"]
+categories = ["development-tools"]
+include = ["src/**/*.rs", "LICENSE"]
+
+[dependencies]
+anabasis-core.workspace = true
+anyhow.workspace = true
+mysql.workspace = true
+postgres.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

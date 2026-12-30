@@ -1,0 +1,32 @@
+[package]
+name = "anabasis-env"
+description = "The environment of a run: slots, worktrees, databases, containers, fake providers, Redis, AWS and chaos proxies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://github.com/IsraelAraujo70/anabasis"
+keywords = ["tla-plus", "formal-verification", "conformance", "testing"]
+categories = ["development-tools"]
+include = ["src/**/*.rs", "LICENSE"]
+
+[dependencies]
+anabasis-core.workspace = true
+anabasis-interleave.workspace = true
+anyhow.workspace = true
+hmac.workspace = true
+mysql.workspace = true
+postgres.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 
+use crate::WorkbenchRun;
 use crate::config::{ProjectConfig, PullPolicy};
 use crate::containers;
 use crate::formal::{self, ModelSummary};
@@ -26,6 +27,7 @@ use crate::removed;
 use crate::runner::RunResult;
 use crate::spec::{HttpMethod, HttpRequest, ReproductionSpec, Step};
 use crate::suite::{SuiteListOutput, SuiteOutput};
+use anabasis_runner::mutant_suite::spec_parent_dir;
 
 pub use anabasis_core::exit::{
     EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_NOT_OBSERVED, EXIT_OK,
@@ -1148,13 +1150,6 @@ pub(crate) fn load_workbench(
     let repo = repo.map(|r| absolutize_path(&r)).transpose()?;
 
     Workbench::from_config(config, config_dir, workdir, repo, slots)
-}
-
-pub(crate) fn spec_parent_dir(spec_path: &Path) -> &Path {
-    spec_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Per-spec summary included in `anabasis validate` output.

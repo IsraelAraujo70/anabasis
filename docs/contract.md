@@ -43,29 +43,61 @@ Two configuration levels are supported by the same binary:
 
 ## 2. Workspace & Module Architecture
 
-Workspace members:
+Workspace members (one binary, `anabasis`; the other crates are libraries that are published with it,
+at its version, and each one is pinned with `=` where the workspace names it):
 
 - `crates/everystate` (`anabasis-everystate`, library name `everystate`) —
   vendored TLA+ model checker and trace conformance engine (`everystate::conform`),
   preserved intact.
 - `crates/anabasis-core` (`anabasis-core`) — what is read and said without starting anything:
   `config`, `spec` (with the data of `chaos`, `interleave` and `stand_in` that a spec holds),
-  `redact`, `cause`, `env_guard`, `json_match`, `markdown`, the exit codes and the address of a
-  MySQL database. It depends on no other crate of the workspace.
+  `redact`, `cause`, `env_guard`, `json_match`, `markdown`, `rng`, the exit codes and the address
+  of a MySQL database (`mysql_url`). It depends on no other crate of the workspace. It links the
+  `mysql` and `postgres` drivers only to read an address and to tell a driver error apart.
 - `crates/anabasis-flow` (`anabasis-flow`) — reads a flow file or a file of tests with `oxc` and
   writes its TLA+ model (`flow/`). Nothing is run. It depends on `anabasis-core`.
 - `crates/anabasis-formal` (`anabasis-formal`) — `formal/` and `tla_check/`: the model checker
   runs and the trace of a service is held to a model. It depends on `anabasis-core`,
   `anabasis-flow` and `anabasis-everystate`.
-- `crates/anabasis` (`anabasis`) — CLI binary and library. Its `lib.rs` re-exports the modules
-  of the crates above under their old paths (`anabasis::config`, `anabasis::flow`,
-  `anabasis::tla_check`, ...), so the public API of `anabasis` has not changed.
+- `crates/anabasis-interleave` (`anabasis-interleave`) — the loopback proxy of Postgres and MySQL
+  that orders the database commands of concurrent requests (`interleave/`), and the MySQL session
+  (`mysql_db`). It depends on `anabasis-core` only.
+- `crates/anabasis-env` (`anabasis-env`) — the environment of a run: `lifecycle/` (slots,
+  worktrees, databases, hooks), `containers`, `provider`, `stand_in`, `redis`, `aws`, `chaos/`, the
+  shell and healthcheck helpers (`shell`) and the addresses of the services (`services`). It does
+  not know what a run is, and depends on `anabasis-core` and `anabasis-interleave`.
+- `crates/anabasis-runner` (`anabasis-runner`) — what runs in that environment: `runner/`,
+  `flow_run/`, `suite/`, `explore/`, `synthesize/`, `mutant`, `mutant_suite/`, `pair`, `compare`,
+  `replay`, `pr_proof/`, the search of `interleave` and `WorkbenchRun` (`Workbench::run_once`). It
+  depends on `anabasis-core`, `anabasis-flow`, `anabasis-formal`, `anabasis-interleave` and
+  `anabasis-env`, and never on the command line.
+- `crates/anabasis` (`anabasis`) — the binary and a thin library: `main`, `cli`, `mcp`, `init` and
+  `removed`, and a `lib.rs` that re-exports the modules of the crates above under the paths they
+  had (`anabasis::config`, `anabasis::runner`, `anabasis::lifecycle`, `anabasis::tla_check`, ...).
+  The paths that existed stay valid. One difference for a library user: `run_once` is a method of
+  the trait `anabasis::WorkbenchRun`, which has to be in scope (`use anabasis::WorkbenchRun;`).
+
+The crates form this graph, in which an arrow reads "depends on" and nothing leads back:
+
+```text
+anabasis ──► anabasis-runner ──► anabasis-env ──► anabasis-interleave ──► anabasis-core
+                  │                    └──────────────────────────────────────▲
+                  ├──► anabasis-formal ──► anabasis-flow ──► anabasis-core
+                  └──► anabasis-flow, anabasis-interleave, anabasis-core
+```
+
+They are published in this order: `anabasis-everystate`, `anabasis-core`, `anabasis-flow`,
+`anabasis-formal`, `anabasis-interleave`, `anabasis-env`, `anabasis-runner`, `anabasis`.
 
 ### Module Layout (`crates/anabasis/src/`, and the crates it re-exports)
 
 `config`, `spec/`, `redact`, `json_match`, `env_guard`, `cause` and `markdown` are in
-`crates/anabasis-core/src/`, `flow/` is `crates/anabasis-flow/src/`, and `formal/` and
-`tla_check/` are in `crates/anabasis-formal/src/`. The rows below say what each one does.
+`crates/anabasis-core/src/`, `flow/` is `crates/anabasis-flow/src/`, `formal/` and `tla_check/` are
+in `crates/anabasis-formal/src/`, `interleave/` and `mysql_db` are in
+`crates/anabasis-interleave/src/`, `lifecycle/`, `containers`, `provider`, `redis`, `aws`,
+`chaos/` and `stand_in` are in `crates/anabasis-env/src/`, and `runner/`, `flow_run/`, `suite/`,
+`explore/`, `synthesize/`, `mutant`, `mutant_suite/`, `pair`, `compare`, `replay` and `pr_proof/` are
+in `crates/anabasis-runner/src/`. The rows below say what each one does.
 
 
 | Module | Responsibility |
@@ -74,11 +106,12 @@ Workspace members:
 | `main.rs` | Entrypoint calling `cli::run_from_env()` and mapping exit codes (`0`/`1`/`2`/`3`/`4`) |
 | `cli.rs` | `clap` CLI definition, global flags, subcommands, dispatch |
 | `config.rs` | `anabasis.yaml` schema (`services`, `containers`, `compose`, `aws`, `chaos_providers`, `clock`, `database`, `redis`, `personas`, `env_guard`, `providers`, `slots`, `lifecycle`, `mutant`, `formal`), loader, Level 1/2 validation |
+| `chaos.rs` (core) | The data of the chaos faults and callbacks that a spec holds; the proxy that serves them is `chaos/` |
 | `spec/` | Reproduction YAML (`mod.rs`, `conditions.rs`, `formal.rs`, `steps.rs`, `validate.rs`, `validate_steps.rs`), `formal.observe_defaults`, `chaos` & `clock` steps |
 | `redact.rs` | Single-exit redaction (`<redacted>`), JWT scrubbing, runtime secret masking, truncation |
 | `json_match.rs` | Dotted JSON path lookup, condition matcher, `{{var}}` interpolation, `save` extraction |
 | `env_guard.rs` | Env/flag/header/forged-IP/Redis-value validation, dead-proxy checks |
-| `mysql_db.rs` | MySQL (Section 3.3.1): its address, the session anabasis opens, and how a row becomes JSON |
+| `mysql_url.rs` (core), `mysql_db.rs` (interleave) | MySQL (Section 3.3.1): its address (`mysql_url`), the session anabasis opens, and how a row becomes JSON (`mysql_db`) |
 | `cause.rs` | Whose fault a run that did not pass is (`cause`), and its time per phase (Section 6.5) |
 | `markdown.rs` | Text made safe for the Markdown of the reports |
 | `redis.rs` | Minimal RESP client (string/hash/list/set/zset, `KEYS`, `SET`, `HSET`, `DEL`, `FLUSHALL`, BullMQ queues) |
@@ -107,7 +140,7 @@ Workspace members:
 | `removed.rs` | Names that v3 removed from the CLI and the MCP server, and what to use instead |
 | `init.rs` | Auto-detecting project onboarding (`anabasis init`), starter `anabasis.yaml` & spec, `.gitignore` update, `.agents`/`.claude` `SKILL.md` installation, optional `.mcp.json` merge |
 
-Workspace lints remain enforced on `crates/anabasis`:
+Workspace lints are enforced on every crate (`[lints] workspace = true`):
 `unsafe_code = "forbid"` and `clippy::all = "warn"` (CI runs `-D warnings`).
 
 ---

@@ -14,7 +14,7 @@ use anabasis::runner::FORGED_IP_NOTICE;
 use anabasis::spec::{FormalMode, FormalSpec, ReproductionSpec, Role};
 use serde_json::{Value, json};
 
-const REPLAY_HTML_TEMPLATE: &str = include_str!("../src/replay.html");
+const REPLAY_HTML_TEMPLATE: &str = include_str!("../../anabasis-runner/src/replay.html");
 
 fn formal_fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -11,24 +11,20 @@ homepage = "https://github.com/IsraelAraujo70/anabasis"
 documentation = "https://github.com/IsraelAraujo70/anabasis#readme"
 keywords = ["tla-plus", "formal-verification", "conformance", "testing", "mutation-testing"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["src/**/*.rs", "src/replay.html", "README.md", "LICENSE"]
+include = ["src/**/*.rs", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow.workspace = true
 anabasis-core.workspace = true
+anabasis-env.workspace = true
 anabasis-flow.workspace = true
 anabasis-formal.workspace = true
+anabasis-interleave.workspace = true
+anabasis-runner.workspace = true
 clap.workspace = true
 everystate.workspace = true
-hmac.workspace = true
-mysql.workspace = true
-postgres.workspace = true
-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml.workspace = true
-sha1.workspace = true
-sha2.workspace = true
 ureq.workspace = true
 
 # The search of `check` allocates on every worker, and musl's allocator takes one
@@ -37,6 +33,11 @@ ureq.workspace = true
 mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
 
 [dev-dependencies]
+mysql.workspace = true
+postgres.workspace = true
+regex.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 # Its unit tests run with `cargo test`; the comparison itself needs Java.

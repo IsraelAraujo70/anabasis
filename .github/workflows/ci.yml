@@ -262,7 +262,7 @@ jobs:
           ANABASIS_TEST_MYSQL_ADMIN_URL: mysql://root:verify-root@127.0.0.1:55480
           ANABASIS_TEST_REQUIRE_LIVE: mysql
         run: |
-          cargo test --locked -p anabasis --lib mysql
+          cargo test --locked -p anabasis-env -p anabasis-interleave --lib mysql
           cargo test --locked -p anabasis --test live_mysql -- --nocapture
           cargo test --locked -p anabasis --test interleave_mysql -- --nocapture
       - name: The example passes on both services, and a planted defect does not

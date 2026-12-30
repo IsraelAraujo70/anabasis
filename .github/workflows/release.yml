@@ -26,6 +26,10 @@ on:
       - crates/anabasis-flow/Cargo.toml
       - crates/anabasis-formal/Cargo.toml
       - crates/anabasis-formal/src/tla_check/runner.rs
+      - crates/anabasis-interleave/Cargo.toml
+      - crates/anabasis-env/Cargo.toml
+      - crates/anabasis-runner/Cargo.toml
+      - crates/anabasis-runner/src/replay.html
       - crates/everystate/Cargo.toml
       - crates/everystate/src/memlimit.rs
 
@@ -238,8 +242,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: cargo package --list --locked -p anabasis-everystate -p anabasis-core -p anabasis-flow -p anabasis-formal -p anabasis
-      - run: cargo publish --dry-run --locked -p anabasis-everystate -p anabasis-core -p anabasis-flow -p anabasis-formal -p anabasis
+      - run: cargo package --list --locked -p anabasis-everystate -p anabasis-core -p anabasis-flow -p anabasis-formal -p anabasis-interleave -p anabasis-env -p anabasis-runner -p anabasis
+      - run: cargo publish --dry-run --locked -p anabasis-everystate -p anabasis-core -p anabasis-flow -p anabasis-formal -p anabasis-interleave -p anabasis-env -p anabasis-runner -p anabasis
 
   npm-pack:
     needs: build
@@ -450,7 +454,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          for crate in anabasis-everystate anabasis-core anabasis-flow anabasis-formal anabasis; do
+          for crate in anabasis-everystate anabasis-core anabasis-flow anabasis-formal anabasis-interleave anabasis-env anabasis-runner anabasis; do
             published=$(curl -s -A 'anabasis-release (github actions)' \
               "https://crates.io/api/v1/crates/$crate/$VERSION" | jq -r '.version.checksum // empty')
             if [ -z "$published" ]; then
