@@ -1,6 +1,6 @@
 // node film/render.mjs --stills 1.2,4,7        a contact sheet in out/sheet.png
 // node film/render.mjs                         the whole film in out/picture.mp4
-// node film/render.mjs --only 0-19             some of its 24 parts of two seconds
+// node film/render.mjs --only 0-19             some of its 28 parts of two seconds
 // Flags: --work DIR (fonts/ and plate/, default $FILM_WORK), --jobs N
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'

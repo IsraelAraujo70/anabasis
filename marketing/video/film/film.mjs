@@ -7,25 +7,33 @@ import {
 } from './kit.mjs'
 
 export const FPS = 60
-export const DURATION = 48
+export const DURATION = 56
 const CX = W / 2
 
 /** Where each scene starts, in seconds. The sound reads the same table. */
 export const CUTS = {
-  hook: 0, fast: 3, mocks: 5.5, keep: 8.5, never: 12.5, check: 16.5, run: 20.5,
-  control: 24.5, race: 27.5, verdict: 31.5, lock: 34.5, held: 38, bust: 41, logo: 44,
+  hook: 0, fast: 3, mocks: 5.5, pyramid: 8.5, all: 13.5, folder: 18, never: 21, check: 24.5, run: 28.5,
+  control: 32.5, race: 35.5, verdict: 39.5, lock: 42.5, held: 46, bust: 49, logo: 52,
 }
+/** When each course of the pyramid lights, and then its top. */
+export const COURSES = [0.2, 1.2, 2.2, 3.2].map((x) => CUTS.pyramid + x)
+/** What one folder does, and when each word lands: slow for three, then fast. */
+export const WORDS = [
+  'Black box', 'End to end', 'TLA+', 'API tests', 'Races', 'Retries', 'Webhooks', 'Queues', 'Crashes', 'Providers', 'Regressions', 'Any language',
+].map((word, i) => ({ word, at: CUTS.all + (i < 3 ? i * 0.5 : 1.5 + (i - 3) * 0.25) }))
 /** Release times of the eight commands, then of the six with the lock. */
 export const RACE = Array.from({ length: 8 }, (_, i) => CUTS.race + i * 0.5)
 export const LOCK = Array.from({ length: 6 }, (_, i) => CUTS.lock + 1 + i * 0.375)
 
 /** Motion blur is only worth its price where things fly. */
 export function samples(t) {
-  const hot = [[0.95, 1.4], [2.75, 3.3], [5.4, 5.8], [24.4, 24.9], [31.4, 31.9], [37.9, 38.4], [43.9, 44.7]]
+  const c = CUTS
+  const hot = [[0.95, 1.4], [2.75, 3.3], [5.4, 5.8], [c.control - 0.1, c.control + 0.4], [c.verdict - 0.1, c.verdict + 0.4],
+    [c.held - 0.1, c.held + 0.4], [c.logo - 0.1, c.logo + 0.7]]
   return hot.some(([a, b]) => t >= a && t < b) ? 6 : 1
 }
 
-// ---- 0-3 s: one order, charged twice ----
+// ---- one order, charged twice ----
 
 function hook(ctx, t) {
   const hit = 1
@@ -64,7 +72,7 @@ function hook(ctx, t) {
   ctx.restore()
 }
 
-// ---- 3-5.5 s: AI writes code fast ----
+// ---- AI writes code fast ----
 
 const CODE = [
   "app.post('/charge', async (req, res) => {", 'const order = await orders.find(req.body.id)',
@@ -92,7 +100,7 @@ function fast(ctx, t) {
   dot(ctx, lerp(CX, end, f), lerp(H / 2, 586, f), 17, INK, 0.25)
 }
 
-// ---- 5.5-8.5 s: the mocks ----
+// ---- the mocks ----
 
 function mocks(ctx, t) {
   const u = t - CUTS.mocks
@@ -132,25 +140,140 @@ function mocks(ctx, t) {
   if (u > 1.6) dot(ctx, CX, 860, 24 * p, GOLD, 0.3)
 }
 
-// ---- 8.5-12.5 s: what to keep ----
+// ---- the pyramid: what to keep, and what to leave ----
 
-function keep(ctx, t) {
-  const lines = ['Keep strict types.', 'Keep linters.', 'Keep pure-function tests.']
-  const at = [0, 0.75, 1.5].map((x) => CUTS.keep + 0.1 + x)
-  const y = (i) => 372 + i * 212
-  lines.forEach((s, i) => rise(ctx, s, 280, y(i), { t, at: at[i], font: serif(164), size: 164, track: -3, d: 0.45 }))
-  let py = lerp(860, y(0) - 48, outExpo(ramp(t, at[0], 0.4)))
-  py = lerp(py, y(1) - 48, outBack(ramp(t, at[1], 0.35)))
-  py = lerp(py, y(2) - 48, outBack(ramp(t, at[2], 0.35)))
-  const px = lerp(CX, 190, outExpo(ramp(t, at[0], 0.4)))
-  dot(ctx, px, py, 26, INK, 0.2)
+const APEX = 96
+const BASE = 1010
+const slope = (y) => ((y - APEX) / (BASE - APEX)) * 830
+const TIERS = [[776, BASE], [538, 758], [APEX, 520]]
+
+function tier([y0, y1], ctx) {
+  ctx.beginPath()
+  ctx.moveTo(CX - slope(y0), y0)
+  ctx.lineTo(CX + slope(y0), y0)
+  ctx.lineTo(CX + slope(y1), y1)
+  ctx.lineTo(CX - slope(y1), y1)
+  ctx.closePath()
 }
 
-// ---- 12.5-16.5 s: the rule ----
+function pyramid(ctx, t) {
+  const gold = outExpo(ramp(t, COURSES[3], 0.5))
+  TIERS.forEach((box, i) => {
+    const on = outExpo(ramp(t, COURSES[i], 0.6))
+    const top = i === 2
+    ctx.save()
+    tier(box, ctx)
+    ctx.clip()
+    if (on > 0) {
+      // The stone lights from the middle to its sides.
+      ascii(ctx, {
+        x: 80, y: Math.floor(box[0] / 18) * 18, w: W - 160, h: box[1] - box[0] + 18, cw: 11, ch: 18, floor: 0.25, back: 0.25,
+        light(x, y, a, b) {
+          const d = Math.abs(x - CX) / 860
+          const front = clamp((on * 1.15 - d) * 5)
+          const joint = b % 4 === 0 || (a + (b >> 2) * 7) % 15 === 0
+          return front * ((joint ? 0.05 : 0.15 + 0.12 * hash(a * 7 + b * 131)) + 0.5 * decay(t, COURSES[i], 0.7))
+        },
+      })
+    }
+    if (top && gold > 0) {
+      ctx.fillStyle = GOLD
+      ctx.fillRect(0, lerp(box[1], box[0], gold), W, H)
+    }
+    ctx.restore()
+    ctx.save()
+    tier(box, ctx)
+    ctx.lineWidth = 4
+    ctx.strokeStyle = top && gold > 0.5 ? GOLD : INK
+    ctx.globalAlpha = lerp(0.22, 1, on)
+    ctx.stroke()
+    ctx.restore()
+  })
+  const say = (s, y, size, at, color = INK) => {
+    if (t >= at) rise(ctx, s, CX, y, { t, at, font: serif(size, 700), size, align: 'center', track: -2, d: 0.4, color })
+  }
+  say('Linters + strict types', 930, 128, COURSES[0] + 0.05)
+  say('Tests for pure functions', 684, 96, COURSES[1] + 0.05)
+  if (gold < 0.4) {
+    say('And', 385, 92, COURSES[2] + 0.05)
+    say('the rest…', 478, 92, COURSES[2] + 0.12)
+  } else {
+    say('Leave it', 385, 104, COURSES[3] + 0.06, BLACK)
+    say('with us.', 484, 104, COURSES[3] + 0.12, BLACK)
+  }
+  // The coin goes up with the light, and stays on the top.
+  const from = [900, 648, 440, APEX - 34]
+  let y = 860
+  let x = CX
+  COURSES.forEach((at, i) => {
+    const u = outExpo(ramp(t, at, 0.45))
+    y = lerp(y, from[i], u)
+    x = lerp(x, i === 3 ? CX : CX - slope(from[i]) - 52, u)
+  })
+  dot(ctx, x, y, 22, gold > 0.5 ? GOLD : INK, 0.35)
+}
+
+// ---- all that it does, fast ----
+
+function all(ctx, t) {
+  const k = WORDS.findLastIndex(({ at }) => t >= at)
+  const over = CUTS.folder - 0.75
+  const end = outExpo(ramp(t, over, 0.35))
+  const place = (i) => [CX + ((i % 3) - 1) * 590, 218 + Math.floor(i / 3) * 215]
+  WORDS.forEach(({ word, at }, i) => {
+    if (t < at) return
+    const [x, y] = place(i)
+    const first = i < 3
+    // It lands large in the middle, then goes to its place in the wall.
+    const last = i === WORDS.length - 1
+    const next = last ? over : WORDS[i + 1].at
+    const go = outExpo(ramp(t, next, 0.3))
+    const hit = 1 + 0.12 * (1 - outExpo(ramp(t, at, 0.2)))
+    const size = lerp(first ? 290 : 250, 88, go)
+    ctx.save()
+    ctx.translate(lerp(CX, x, go), lerp(H / 2 + 70, y + 25, go))
+    ctx.scale(hit, hit)
+    text(ctx, word, 0, 0, { font: serif(size, 700), align: 'center', track: -2, color: i === k && !end ? GOLD : INK, alpha: lerp(1, lerp(0.1, 1, end), go) })
+    ctx.restore()
+  })
+}
+
+// ---- one folder ----
+
+/** The files of examples/python-wallet/anabasis. */
+const FILES = [
+  ['anabasis/', 0], ['flows/', 1], ['double-click.ts', 2], ['wallet.ts', 2], ['tests/', 1], ['open.ts', 2],
+]
+
+function folder(ctx, t) {
+  const c = CUTS.folder
+  rise(ctx, 'All from a single folder', CX, 235, { t, at: c + 0.05, font: serif(164), size: 164, align: 'center', track: -4, d: 0.4 })
+  rise(ctx, 'of TypeScript files.', CX, 400, { t, at: c + 0.2, font: serif(164), size: 164, align: 'center', track: -4, d: 0.4 })
+  const f = mono(66, 600)
+  FILES.forEach(([name, deep], i) => {
+    const at = c + 0.55 + i * 0.125
+    const u = outExpo(ramp(t, at, 0.25))
+    const y = 540 + i * 90
+    const x = 640 + deep * 100
+    if (deep && u > 0) {
+      ctx.save()
+      ctx.globalAlpha = 0.4 * u
+      ctx.fillStyle = INK
+      ctx.fillRect(x - 72, y - 24, 48 * u, 4)
+      ctx.fillRect(x - 72, y - 24 - (i === 3 ? 90 : i === 4 ? 270 : 56), 4, i === 3 ? 90 : i === 4 ? 270 : 56)
+      ctx.restore()
+    }
+    const ts = name.endsWith('.ts')
+    text(ctx, ts ? name.slice(0, -3) : name, x, y, { font: f, color: ts ? INK : DIM, alpha: u })
+    if (ts) text(ctx, '.ts', x + width(ctx, name.slice(0, -3), f), y, { font: f, color: GOLD, alpha: u })
+  })
+}
+
+// ---- the rule ----
 
 function never(ctx, t) {
   const c = CUTS.never
-  rise(ctx, 'Then say what must never happen.', CX, 300, { t, at: c + 0.1, font: serif(134), size: 134, align: 'center', track: -2, d: 0.45 })
+  rise(ctx, 'Say what must never happen.', CX, 300, { t, at: c + 0.1, font: serif(134), size: 134, align: 'center', track: -2, d: 0.45 })
   const rows = [
     ["never('negative balance',", INK],
     ['  () => wallet.available < 0)', INK],
@@ -175,7 +298,7 @@ function never(ctx, t) {
   dot(ctx, x - 78, lerp(748, 552, outExpo(ramp(t, c, 0.5))), 24, INK, 0.2)
 }
 
-// ---- 16.5-20.5 s: every order in the model ----
+// ---- every order in the model ----
 
 /** The states of examples/python-wallet/anabasis/flows/wallet.ts, searched here again. */
 export function graph() {
@@ -255,7 +378,7 @@ function check(ctx, t) {
   }
 }
 
-// ---- 20.5-24.5 s: the service breaks the rule ----
+// ---- the service breaks the rule ----
 
 function run(ctx, t) {
   const c = CUTS.run
@@ -297,7 +420,7 @@ function run(ctx, t) {
   ctx.restore()
 }
 
-// ---- 24.5-31.5 s: the race, one query at a time ----
+// ---- the race, one query at a time ----
 
 const LX = [330, 1130]
 const ROW = 96
@@ -377,7 +500,7 @@ function race(ctx, t) {
   }
 }
 
-// ---- 31.5-34.5 s: the verdict ----
+// ---- the verdict ----
 
 function verdict(ctx, t) {
   const c = CUTS.verdict
@@ -399,7 +522,7 @@ function verdict(ctx, t) {
   ctx.restore()
 }
 
-// ---- 34.5-38 s: the lock. Order 2 2 1 2 2 1, one wait. ----
+// ---- the lock. Order 2 2 1 2 2 1, one wait. ----
 
 const FIXED = [
   [1, 'SELECT', 'open'], [1, 'INSERT', ''], [0, 'SELECT', ''], [1, 'UPDATE', ''], [1, 'COMMIT', ''], [0, 'COMMIT', ''],
@@ -452,7 +575,7 @@ function lock(ctx, t) {
   }
 }
 
-// ---- 38-41 s: held ----
+// ---- held ----
 
 function held(ctx, t) {
   const c = CUTS.held
@@ -468,7 +591,7 @@ function held(ctx, t) {
   ctx.restore()
 }
 
-// ---- 41-48 s: the bust, then the name ----
+// ---- the bust, then the name ----
 
 const CW = 8
 const CH = 13
@@ -481,7 +604,7 @@ const fctx = soft.getContext('2d')
 const layer = createCanvas(W, H)
 const lctx = layer.getContext('2d')
 
-/** The frame of the plate that shows at `t`. The bust comes to rest at 45.3 s. */
+/** The frame of the plate that shows at `t`. The bust comes to rest soon after the logo. */
 export const plateFrame = (t) => clamp(Math.floor(((t - CUTS.bust) / 4.3) * 359), 0, 359)
 
 function bust(ctx, t, plate) {
@@ -562,7 +685,7 @@ function bust(ctx, t, plate) {
 }
 
 const SCENES = [
-  ['hook', hook], ['fast', fast], ['mocks', mocks], ['keep', keep], ['never', never], ['check', check],
+  ['hook', hook], ['fast', fast], ['mocks', mocks], ['pyramid', pyramid], ['all', all], ['folder', folder], ['never', never], ['check', check],
   ['run', run], ['control', control], ['race', race], ['verdict', verdict], ['lock', lock], ['held', held],
   ['bust', bust],
 ]

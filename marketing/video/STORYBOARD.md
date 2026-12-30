@@ -1,6 +1,6 @@
 # Launch film, anabasis v6.2.0
 
-1920x1080, 60 fps, 48 s, with sound. `./make.sh` builds it; the code is in `film/`.
+1920x1080, 60 fps, 56 s, with sound. `./make.sh` builds it; the code is in `film/`.
 
 > AI writes code fast. Mocked unit tests only test the mocks. Keep strict types,
 > linters and pure-function tests. Use `anabasis` to verify the design and hold
@@ -8,7 +8,7 @@
 
 ## Direction
 
-- Marble white on black. Bronze gold only for what must not happen.
+- Marble white on black. Bronze gold for what must not happen, and for the part that anabasis takes.
 - A large classical serif for the words, a monospace for everything the tool says.
 - One object goes through every cut: a coin. It is the debit, then the dot of the
   logo, then the light on the bust.
@@ -25,17 +25,19 @@
 | 0-3 s | One coin, struck into two; the second is gold | One order. Charged twice. `HTTP 201` twice | `evidence/interleave-race*` |
 | 3-5.5 s | Code runs past; the coin is the full stop | AI writes code fast. | illustration |
 | 5.5-8.5 s | A wall of checks falls; the gold coin stays | Mocked unit tests only test the mocks. | illustration, no count shown |
-| 8.5-12.5 s | Three lines, the coin goes down them | Keep strict types. Keep linters. Keep pure-function tests. | |
-| 12.5-16.5 s | One rule is typed | Then say what must never happen. | `flows/wallet.ts:50` |
-| 16.5-20.5 s | The 21 states of that model, searched again by `film.mjs` | Every order in the model. `anabasis check` | `evidence/check-wallet.txt` |
-| 20.5-24.5 s | The balance: 7, 3, -1 | Then run it against the real service. `anabasis run` | `evidence/run-wallet-buggy.txt` |
-| 24.5-27.5 s | The words, then two lanes | Now control the race. | `examples/pg-race` |
-| 27.5-31.5 s | Eight queries, one each beat; request 1 keeps its old read | still 'open' | `evidence/interleave-race.json.txt` |
-| 31.5-34.5 s | The two coins again | expected 1, got 2 | same |
-| 34.5-38 s | `FOR UPDATE`; one lane waits | waits, paid | `evidence/interleave-fixed.json.txt` |
-| 38-41 s | One coin | One charge. 409, 201. Held in seven different orders. | same |
-| 41-44 s | The queries become a bust; light turns half of it to marble | | `bust/` |
-| 44-48 s | The coin lands as the dot of the logo | anabasis, `npm i -D anabasis` | |
+| 8.5-13.5 s | A pyramid lights course by course, and its top turns to gold | Linters + strict types. Tests for pure functions. And the rest… Leave it with us. | |
+| 13.5-18 s | Twelve words land one after the other, then stand together | Black box, End to end, TLA+, API tests, Races, Retries, Webhooks, Queues, Crashes, Providers, Regressions, Any language | `README.md`, `docs/contract.md` 6.4.1 and 6.4.2 |
+| 18-21 s | The files are listed | All from a single folder of TypeScript files. | `examples/python-wallet/anabasis` |
+| 21-24.5 s | One rule is typed | Say what must never happen. | `flows/wallet.ts:50` |
+| 24.5-28.5 s | The 21 states of that model, searched again by `film.mjs` | Every order in the model. `anabasis check` | `evidence/check-wallet.txt` |
+| 28.5-32.5 s | The balance: 7, 3, -1 | Then run it against the real service. `anabasis run` | `evidence/run-wallet-buggy.txt` |
+| 32.5-35.5 s | The words, then two lanes | Now control the race. | `examples/pg-race` |
+| 35.5-39.5 s | Eight queries, one each beat; request 1 keeps its old read | still 'open' | `evidence/interleave-race.json.txt` |
+| 39.5-42.5 s | The two coins again | expected 1, got 2 | same |
+| 42.5-46 s | `FOR UPDATE`; one lane waits | waits, paid | `evidence/interleave-fixed.json.txt` |
+| 46-49 s | One coin | One charge. 409, 201. Held in seven different orders. | same |
+| 49-52 s | The queries become a bust; light turns half of it to marble | | `bust/` |
+| 52-56 s | The coin lands as the dot of the logo | anabasis, `npm i -D anabasis` | |
 
 The proxy does not hold `BEGIN` and does hold `COMMIT`
 (`crates/anabasis-interleave/src/wire.rs`), so 1 2 2 2 2 1 1 1 is: SELECT; SELECT,
@@ -55,6 +57,8 @@ INSERT, UPDATE, COMMIT; INSERT, UPDATE, COMMIT.
 - "Proven" for more than the orders that ran: 8 schedules, 7 different orders.
   Prefer "held in 7 different orders".
 - That `double-click.ts` or `wallet.ts` use `covers(...)`. Neither does.
+- That everything anabasis does is in `.ts` files. `explore`, `pair` and `compare` use
+  YAML, so they are not among the twelve words.
 
 ## Tools
 

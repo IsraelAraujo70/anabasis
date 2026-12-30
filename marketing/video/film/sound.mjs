@@ -1,10 +1,10 @@
 // node film/sound.mjs   writes out/sound.wav. All of it is made here, on the times
-// that the picture uses. 120 BPM, so a bar is two seconds and the film is 24 bars.
+// that the picture uses. 120 BPM, so a bar is two seconds and the film is 28 bars.
 // D minor all the way: Dm, Bb, F, C, and D major at the name.
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CUTS as c, DURATION, LOCK, RACE } from './film.mjs'
+import { COURSES, CUTS as c, DURATION, LOCK, RACE, WORDS } from './film.mjs'
 
 const SR = 48000
 const N = DURATION * SR
@@ -143,16 +143,41 @@ pad(c.mocks, 3.1, Bb, 0.06, 0.15)
 bass(c.mocks, 34, 2.6, 0.24)
 ;[74, 70, 65, 62].forEach((m, i) => pluck(c.mocks + 1.25 + i * 0.25, m, 0.13, 0.3 - i * 0.2, 2))
 coin(c.mocks + 1.75, 77, 0.07)
-// Three things to keep, three chords.
-;[F, C, Dm].forEach((chord, i) => {
-  const at = c.keep + 0.1 + i * 0.75
-  chord.forEach((m, k) => pluck(at + k * 0.02, m + 12, 0.15, k * 0.3 - 0.45, 2.4))
-  pad(at, i === 2 ? 2.35 : 0.85, chord, 0.05, 0.06)
-  bass(at, chord[0] - 12, i === 2 ? 1.9 : 0.65, 0.26)
-  kick(at, 0.5)
+// The pyramid: a chord for each course, each higher, and the top opens in major.
+;[Bb, F, C, D].forEach((chord, i) => {
+  const at = COURSES[i]
+  const top = i === 3
+  chord.forEach((m, k) => pluck(at + k * 0.025, m + 12, top ? 0.17 : 0.15, k * 0.3 - 0.45, 2.4))
+  pad(at, top ? 1.85 : 1.02, chord, 0.055, 0.06)
+  bass(at, [34, 41, 36, 38][i], top ? 1.6 : 0.9, 0.26)
+  if (top) boom(at, 0.6)
+  else kick(at, 0.55)
+  coin(at, [77, 81, 84, 86][i], top ? 0.2 : 0.08, i * 0.2 - 0.3)
 })
+air(COURSES[3], 0.7)
+air(c.all, 0.5)
+// All that it does: a note for each word, and the wall lights on a chord.
+beat(c.all, c.folder - 1, 0.5)
+pad(c.all, 2.02, Dm, 0.04, 0.1)
+pad(c.all + 2, 1.8, Bb, 0.045, 0.1)
+for (let t = c.all; t < c.folder - 0.8; t += 0.25) bass(t, t < c.all + 2 ? 38 : 34, 0.2, 0.22)
+WORDS.forEach(({ at }, i) => {
+  const m = [62, 65, 69, 74, 72, 69, 70, 74, 77, 74, 77, 82][i]
+  pluck(at, m + 12, 0.17, i % 2 ? 0.45 : -0.45, 1.4)
+  pluck(at, m, 0.1, i % 2 ? 0.45 : -0.45, 1.4)
+  if (i < 3) kick(at, 0.6)
+})
+kick(c.folder - 0.75, 0.6)
+C.forEach((m, k) => pluck(c.folder - 0.75 + k * 0.03, m + 12, 0.15, k * 0.3 - 0.45, 1.6))
+pad(c.folder - 0.75, 0.78, C, 0.055, 0.06)
+// One folder: it comes to rest, a small note for each file.
+kick(c.folder, 0.5)
+pad(c.folder, 3.02, F, 0.05, 0.1)
+bass(c.folder, 41, 2.6, 0.22)
+;[65, 69, 72, 77, 69, 81].forEach((m, i) => pluck(c.folder + 0.55 + i * 0.125, m + 12, 0.13, i * 0.15 - 0.4, 2))
+coin(c.folder + 1.5, 84, 0.07)
 // The rule.
-pad(c.never, 4.1, Bb, 0.05, 0.3)
+pad(c.never, 3.52, Bb, 0.05, 0.3)
 bass(c.never, 34, 1.9, 0.22)
 arp(c.never + 0.5, c.check, Bb, 0.09)
 coin(c.never + 1.9, 82, 0.06)
