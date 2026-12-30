@@ -54,7 +54,6 @@ pub use formal::{
 };
 pub use sql::first_mysql_word;
 pub use sql::{count_mysql_statements, count_sql_statements};
-pub use steps::status_list;
 pub use steps::{
     Act, BasicAuth, BytesFormat, ChaosAction, ChaosStep, ClockAction, ClockStep, ComputeStep,
     DynamodbAction, DynamodbStep, ExecExpect, ExecJsonSource, ExecStep, HmacAlgorithm, HmacSpec,
@@ -64,6 +63,7 @@ pub use steps::{
     SqsAction, SqsStep, StatusExpect, StatusOneOf, Step, TotpSpec, WaitUntilStep,
     default_exec_inherit_env,
 };
+pub use steps::{method_name, status_list};
 pub use validate::{nothing_read, reads_something, step_forges_origin_ip, takes_a_value};
 
 pub(super) static VAR_NAME: LazyLock<Regex> =

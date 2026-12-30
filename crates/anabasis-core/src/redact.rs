@@ -12,8 +12,8 @@
 //!    and masking pass so removing untrusted markers can never reassemble a secret.
 //!
 //! An invariant unit test (`no_truncation_outside_redact`) scans all Rust source
-//! files in `crates/anabasis/src/` and fails if direct truncation appears anywhere
-//! outside this module.
+//! files of every `crates/anabasis*/src/` and fails if direct truncation appears
+//! anywhere outside this module.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -611,14 +611,18 @@ mod tests {
             Regex::new(r"(^|[^A-Za-z0-9_])(truncate_chars|cortar)\(|\.chars\(\)\s*\.take\(")
                 .unwrap();
         let mut files = Vec::new();
-        for name in [
-            "anabasis",
-            "anabasis-core",
-            "anabasis-flow",
-            "anabasis-formal",
-        ] {
-            collect_rs_files(&crates.join(name).join("src"), &mut files);
+        let mut scanned = 0;
+        for entry in std::fs::read_dir(&crates).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("anabasis") {
+                collect_rs_files(&entry.path().join("src"), &mut files);
+                scanned += 1;
+            }
         }
+        assert!(
+            scanned >= 6,
+            "found only {scanned} crates/anabasis*/src folders"
+        );
 
         let mut findings = Vec::new();
         for path in files {
@@ -634,7 +638,7 @@ mod tests {
         }
         assert!(
             findings.is_empty(),
-            "direct string truncation found outside src/redact.rs:\n{}",
+            "direct string truncation found outside redact.rs:\n{}",
             findings.join("\n")
         );
     }

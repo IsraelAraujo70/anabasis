@@ -10,7 +10,7 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 **Changed**
 
-- **The library is split into crates, with one binary.** `anabasis-core` (config, specs, redaction, matching), `anabasis-flow` (reads flow files and files of tests) and `anabasis-formal` (`formal` and `tla_check`) are published with `anabasis`, at its version. The paths of `anabasis::config`, `anabasis::flow`, `anabasis::tla_check` and the others are the same, and no command, flag or format changed.
+- **The library is split into crates, with one binary.** `anabasis-core` (config, specs, redaction, matching), `anabasis-flow` (reads flow files and files of tests), `anabasis-formal` (`formal` and `tla_check`), `anabasis-interleave` (the proxy of the database that orders concurrent requests), `anabasis-env` (slots, worktrees, databases, containers, providers, Redis, AWS, chaos) and `anabasis-runner` (runs, suites, pairs, mutants, `explore`, `synthesize`, replays) are published with `anabasis`, at its version, in the order that their dependencies ask. No crate depends on one that depends on it, and none but `anabasis` reads the command line. The paths of `anabasis::config`, `anabasis::runner`, `anabasis::lifecycle`, `anabasis::tla_check` and the others are the same, and no command, flag or format changed. For a user of the library, `Workbench::run_once` is now a method of the trait `anabasis::WorkbenchRun`, which has to be in scope, and `LookHandle::get` gives an `Option`.
 
 **Added**
 

@@ -1,0 +1,37 @@
+[package]
+name = "anabasis-runner"
+description = "Runs the specs and flows of anabasis against the service: runs, suites, pairs, mutants, exploration, synthesis and replays"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://github.com/IsraelAraujo70/anabasis"
+keywords = ["tla-plus", "formal-verification", "conformance", "testing", "mutation-testing"]
+categories = ["development-tools"]
+include = ["src/**/*.rs", "src/replay.html", "LICENSE"]
+
+[dependencies]
+anabasis-core.workspace = true
+anabasis-env.workspace = true
+anabasis-flow.workspace = true
+anabasis-formal.workspace = true
+anabasis-interleave.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+everystate.workspace = true
+hmac.workspace = true
+postgres.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

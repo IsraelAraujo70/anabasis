@@ -17,6 +17,7 @@ pub mod json_match;
 pub mod markdown;
 pub mod mysql_url;
 pub mod redact;
+pub mod rng;
 pub mod spec;
 pub mod stand_in;
 pub mod trace;

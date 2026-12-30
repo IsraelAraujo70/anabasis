@@ -34,6 +34,18 @@ pub enum HttpMethod {
     Options,
 }
 
+/// The method as it is written on the wire.
+pub fn method_name(method: HttpMethod) -> &'static str {
+    match method {
+        HttpMethod::Get => "GET",
+        HttpMethod::Post => "POST",
+        HttpMethod::Put => "PUT",
+        HttpMethod::Patch => "PATCH",
+        HttpMethod::Delete => "DELETE",
+        HttpMethod::Options => "OPTIONS",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Step {
@@ -120,13 +132,10 @@ impl LookHandle {
         Self(std::sync::Arc::new(look))
     }
 
-    /// The look this was made of. The type is the one given to [`LookHandle::new`]: a step is
-    /// only made by the crate that reads it back.
-    pub fn get<T: std::any::Any>(&self) -> &T {
-        self.0
-            .as_any_look()
-            .downcast_ref()
-            .expect("a look is read back as the type it was made of")
+    /// The look this was made of, or `None` when it was made of another type than `T`: the one
+    /// given to [`LookHandle::new`].
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.as_any_look().downcast_ref()
     }
 }
 

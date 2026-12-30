@@ -9,7 +9,15 @@ const root = path.join(import.meta.dirname, '..', '..');
 
 // The dependencies of [workspace.dependencies] that are crates of this workspace: the model
 // checker (named `everystate` for its library) and the crates that `anabasis` is split into.
-const INTERNAL_CRATES = ['everystate', 'anabasis-core', 'anabasis-flow', 'anabasis-formal'];
+const INTERNAL_CRATES = [
+  'everystate',
+  'anabasis-core',
+  'anabasis-flow',
+  'anabasis-formal',
+  'anabasis-interleave',
+  'anabasis-env',
+  'anabasis-runner',
+];
 
 export function versions() {
   const cargo = fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8');

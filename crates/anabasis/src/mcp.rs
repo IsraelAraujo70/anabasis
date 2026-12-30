@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     self, EXIT_INVALID_INPUT, EXIT_OK, RunReport, RunRequest, load_workbench, run_target,
-    spec_parent_dir,
 };
 use crate::explore::{
     AllowUnanswered, DEFAULT_EXPLORE_CONCURRENCY, DEFAULT_EXPLORE_ITERATIONS,
@@ -27,6 +26,7 @@ use crate::explore::{
 };
 use crate::redact;
 use crate::removed;
+use anabasis_runner::mutant_suite::spec_parent_dir;
 
 /// MCP protocol version advertised during `initialize`.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
