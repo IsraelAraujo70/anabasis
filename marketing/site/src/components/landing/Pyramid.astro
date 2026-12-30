@@ -1,0 +1,23 @@
+---
+// What to keep, and what to leave: the pyramid of the film. It lights from the ground up, once.
+---
+
+<section class="keep" id="pyramid" aria-labelledby="pyramid-h">
+  <div class="wrap">
+    <h2 class="hide" id="pyramid-h">What to keep, and what to leave with anabasis</h2>
+    <ol class="pyramid">
+      <li class="tier tier--base"><span>Linters + strict types</span></li>
+      <li class="tier tier--middle"><span>Tests for pure functions</span></li>
+      <li class="tier tier--top"><small>And the rest…</small><span>Leave it with us.</span></li>
+    </ol>
+  </div>
+</section>
+
+<script>
+  const pyramid = document.querySelector<HTMLElement>('.pyramid')!;
+  new IntersectionObserver(([entry], watch) => {
+    if (!entry!.isIntersecting) return;
+    watch.disconnect();
+    pyramid.classList.add('lit');
+  }, { threshold: 0.4 }).observe(pyramid);
+</script>

@@ -33,6 +33,7 @@ docker build -f marketing/site/Dockerfile --build-arg SITE_URL=https://example.c
 | `src/content/docs/docs/` | The documentation. The contract in `docs/contract.md` is the source of truth |
 | `src/data/` | What the commands printed. The race on the landing page is eight recorded runs of `examples/pg-race` |
 | `src/scripts/bust.ts` | Draws the bust in letters, with a light that follows the pointer |
+| `public/film/` | The launch film and its poster, made in `marketing/video` |
 | `sculpture/` | Makes the picture that `bust.ts` lights, in Blender |
 | `public/replay/` | A `replay.html` that `anabasis explore` wrote for `examples/python-wallet` |
 
