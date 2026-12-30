@@ -57,6 +57,8 @@ pub struct Text {
     label: String,
     text: String,
     segments: Vec<bundle::Segment>,
+    /// The folder of the file that was asked for, where it really is.
+    dir: PathBuf,
 }
 
 struct Place {
@@ -74,6 +76,10 @@ struct Place {
 impl Text {
     fn plain(label: String, text: String) -> Text {
         Text {
+            dir: Path::new(&label)
+                .parent()
+                .unwrap_or(Path::new(""))
+                .to_path_buf(),
             label,
             text,
             segments: Vec::new(),
@@ -85,6 +91,7 @@ impl Text {
             label: label.to_string(),
             text: bundle.text,
             segments: bundle.segments,
+            dir: bundle.dir,
         }
     }
 
@@ -128,11 +135,11 @@ impl Text {
 
     /// The folder of the file that `at` is in: what `setup('x.yaml')` is relative to.
     fn dir_of(&self, at: At) -> PathBuf {
-        let file = self.place(at).file;
-        Path::new(&file)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .to_path_buf()
+        let (_, base) = self.file_of((at.0 as usize).min(self.text.len()));
+        match self.segments.iter().find(|s| s.start == base) {
+            Some(s) => s.dir.clone(),
+            None => self.dir.clone(),
+        }
     }
 
     /// The line above the one of `at`, in its own file.

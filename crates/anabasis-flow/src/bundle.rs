@@ -41,6 +41,8 @@ pub const WORDS: &[&str] = &["covers"];
 pub struct Segment {
     pub start: usize,
     pub label: String,
+    /// The folder of the file, where it really is: what a name written in it is relative to.
+    pub dir: PathBuf,
 }
 
 /// A file and the files that it imports, as one text.
@@ -49,6 +51,8 @@ pub struct Bundle {
     pub text: String,
     /// Empty when the file imports nothing.
     pub segments: Vec<Segment>,
+    /// The folder of the file that was asked for, where it really is.
+    pub dir: PathBuf,
     /// Every file of the bundle, the one that was asked for last.
     pub files: Vec<PathBuf>,
     /// The files that it imports, as messages name them, in the order they were read.
@@ -121,6 +125,7 @@ enum Value {
 struct Module {
     source: usize,
     label: String,
+    dir: PathBuf,
     /// The file as the reader gets it.
     text: String,
     exports: BTreeSet<String>,
@@ -185,6 +190,7 @@ pub fn load(entry: &Path, label: &str) -> Result<Bundle> {
         }
     }
     let (calls, modules) = (loader.calls, loader.modules);
+    let dir = modules.last().map(|m| m.dir.clone()).unwrap_or_default();
     let files = modules.iter().map(|m| m.path.clone()).collect();
     let mut imports: Vec<PathBuf> = modules.iter().map(|m| PathBuf::from(&m.label)).collect();
     imports.pop();
@@ -192,6 +198,7 @@ pub fn load(entry: &Path, label: &str) -> Result<Bundle> {
         return Ok(Bundle {
             text: only.text.clone(),
             segments: Vec::new(),
+            dir,
             files,
             imports,
             covers,
@@ -205,6 +212,7 @@ pub fn load(entry: &Path, label: &str) -> Result<Bundle> {
         segments.push(Segment {
             start: text.len(),
             label: m.label.clone(),
+            dir: m.dir.clone(),
         });
         text.push_str(&m.text);
         if !text.ends_with('\n') {
@@ -214,6 +222,7 @@ pub fn load(entry: &Path, label: &str) -> Result<Bundle> {
     Ok(Bundle {
         text,
         segments,
+        dir,
         files,
         imports,
         covers,
@@ -291,6 +300,7 @@ impl Loader {
         self.index.insert(canonical.clone(), i);
         self.modules.push(Module {
             source,
+            dir: path.parent().unwrap_or(Path::new("")).to_path_buf(),
             label,
             text,
             exports,

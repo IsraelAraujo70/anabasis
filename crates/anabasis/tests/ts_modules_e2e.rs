@@ -1198,3 +1198,31 @@ fn a_name_of_its_own_called_covers_is_not_the_word_of_anabasis() {
     let out = anabasis(dir.path(), &["check", "anabasis/flows/f.ts"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 }
+
+/// With `--manifest`, the file is named as the manifest says, and a `setup` is where the file really is.
+#[test]
+fn setup_is_next_to_the_real_file_when_the_manifest_names_it_another_way() {
+    let flow = format!(
+        "import {{ setup }} from 'anabasis'\nimport './mods/w'\nsetup('f.setup.yaml')\n{FLAT}"
+    );
+    let dir = project(&[
+        (
+            "sub/checks.yaml",
+            "version: 1\nchecks:\n  - { name: f, spec: flows/f.ts }\n",
+        ),
+        ("sub/flows/f.ts", &flow),
+        ("sub/flows/f.setup.yaml", "requires: {}"),
+        (
+            "sub/flows/mods/w.ts",
+            "import { setup } from 'anabasis'\nsetup('m.setup.yaml')\n",
+        ),
+        ("sub/flows/mods/m.setup.yaml", "requires: {}"),
+    ]);
+    let out = anabasis(dir.path(), &["check", "--manifest", "sub/checks.yaml"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    // And a file that is not there is told with the path that the file really has.
+    std::fs::remove_file(dir.path().join("sub/flows/mods/m.setup.yaml")).unwrap();
+    let out = anabasis(dir.path(), &["check", "--manifest", "sub/checks.yaml"]);
+    assert_eq!(code(&out), 3);
+    assert!(stderr(&out).contains("m.setup.yaml"), "{}", stderr(&out));
+}
