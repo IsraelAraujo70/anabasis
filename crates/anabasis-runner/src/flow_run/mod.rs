@@ -67,7 +67,9 @@ pub fn run_flow(
     }
     let label = path.to_string_lossy().into_owned();
     let file = Arc::new(FlowFile::load(path, &label)?);
-    let stem = (path.file_stem().and_then(|s| s.to_str())).context("the file has no name")?;
+    // `order` for `flows/order.ts` and for `flows/order/index.ts`.
+    let stem = crate::flow::dist_name(path);
+    let stem = stem.as_str();
     let plan = plan::Plan::new(workbench, file.clone(), path, stem)?;
     let chosen: Vec<usize> = (0..file.scenarios())
         .filter(|i| {

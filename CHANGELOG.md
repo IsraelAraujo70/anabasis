@@ -16,6 +16,8 @@ tag [`v1.2.0`](https://github.com/IsraelAraujo70/anabasis/tree/v1.2.0).
 
 - **`explore` says which refusals it never looks at.** An action that the model forbids in some state, and that is not a single request (or has `try_forbidden: false` or `refused: []`), was left out without a word. `forbidden_not_tried` in `explore.json`, and a table in `explore.md`, now say which ones and why. No result changes. Section 5.1.
 - Library: `ExploreReport.forbidden_not_tried` and `NotTried`.
+- **Flows and tests in several `.ts` files, and in folders.** A flow file or a file of tests may import files of its project (`import { rows } from './model'`, `export * from`, `export { a }`), read without Node and kept inside the project folder; a cycle, or a name that the file does not export, is exit `3`. An error or a counterexample says the file and the line of the module. `flows/order/index.ts` is `order` in `.dist` and in the names of the checks, `check <DIR>` takes every flow of a folder, and `tests/auth/login.ts` runs as `auth.login` (a folder with YAML is still in `skipped_subdirs`). Nothing changes for a flat file, except that a flow in a folder below `flows/` (`flows/pay/models/shop.ts`) has its model in `anabasis/.dist/pay-models-shop`, where it was next to the file. Section 6.4.1 and 6.4.3.
+- **`covers('src/orders', ...)` and `validate --covers <FILE|DIR>`** say which paths of the repository a flow or a file of tests covers, in the `.ts` itself instead of a file beside it. Section 6.2.
 
 ## 6.1.0 - 2026-12-26
 

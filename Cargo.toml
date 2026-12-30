@@ -24,6 +24,7 @@ everystate = { package = "anabasis-everystate", path = "crates/everystate", vers
 hmac = "0.12"
 oxc_allocator = "0.161"
 oxc_ast = "0.161"
+oxc_ast_visit = "0.161"
 oxc_parser = "0.161"
 oxc_span = "0.161"
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust"] }

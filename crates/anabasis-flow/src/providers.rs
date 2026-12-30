@@ -1,6 +1,6 @@
 //! Reads `providers/<name>.ts`: what stands for a provider in a test. It is data,
 //! routes and answers, and nothing in it is run. `check` serves nothing: it only
-//! says whether the file can be used. `run` serves it (`anabasis_core::stand_in`).
+//! says whether the file can be used. `run` serves it (`anabasis::stand_in`).
 
 use std::collections::{BTreeSet, HashMap};
 

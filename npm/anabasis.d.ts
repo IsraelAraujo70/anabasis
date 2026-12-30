@@ -234,6 +234,18 @@ export function expect(size: Size): { toBeGreaterThanOrEqual(bytes: number): voi
  */
 export function expect<const T>(value: T): { toBe(other: NoInfer<T>): void; toBeOneOf(others: readonly NoInfer<T>[]): void }
 
+/**
+ * The paths of the repository that this flow or this file of tests covers, for the CI to know
+ * which files make it worth running. Read, never run: it takes texts, or a constant of the file
+ * that is a text or a list of texts (`covers(...PATHS)`). Call it as many times as you want, also
+ * in a file that this one imports.
+ *
+ * Each path is relative to the root of the repository, with no `/` before, no `..`, and not empty.
+ * `anabasis validate --covers <FILE|DIR>` says them, without repeats and in order. A constant that
+ * only `covers` reads is not part of the flow, and cannot be used by it.
+ */
+export function covers(...paths: string[]): void
+
 // Where it is in the service, for `anabasis run`. `check` only looks at the names.
 /** The service that answers, and the others that have to be up. */
 export function service(...names: [string, ...string[]]): void

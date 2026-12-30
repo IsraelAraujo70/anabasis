@@ -89,6 +89,10 @@ pub enum Command {
         /// Add the requests of each spec, with service, method and path, in the order of its steps.
         #[arg(long, requires = "target")]
         requests: bool,
+        /// Say what each flow file or file of tests in PATH covers with `covers(...)`. PATH is a
+        /// `.ts` file or a folder, read with its subfolders. Needs no anabasis.yaml and starts nothing.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["target", "no_formal", "requests"])]
+        covers: Option<PathBuf>,
     },
 
     /// Run a reproduction spec, or every spec in a folder, from a clean state.
@@ -635,7 +639,13 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             target,
             no_formal,
             requests,
+            covers,
         } => {
+            if let Some(path) = covers {
+                let report = crate::flow::covers::report(&path)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(EXIT_OK);
+            }
             let config_path = cli
                 .config
                 .clone()
@@ -1780,6 +1790,7 @@ mod tests {
                 target: Some(_),
                 no_formal: true,
                 requests: false,
+                covers: None,
             }
         ));
 
@@ -1790,8 +1801,22 @@ mod tests {
                 target: None,
                 no_formal: false,
                 requests: false,
+                covers: None,
             }
         ));
+
+        let cli =
+            Cli::try_parse_from(["anabasis", "validate", "--covers", "anabasis/flows"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Validate {
+                target: None,
+                covers: Some(_),
+                ..
+            }
+        ));
+        // It takes no other argument.
+        assert!(Cli::try_parse_from(["anabasis", "validate", "specs/", "--covers", "x"]).is_err());
 
         let cli = Cli::try_parse_from([
             "anabasis",

@@ -10,10 +10,7 @@ never('below zero', () => w.n < 0)
 ";
 
 fn read(text: &str) -> std::result::Result<Model, String> {
-    let source = Text {
-        label: "x.ts".into(),
-        text: text.into(),
-    };
+    let source = Text::plain("x.ts".into(), text.into());
     compile(&source, "X".into())
         .map(|(_, model, _)| model)
         .map_err(|r| source.say(&r))
@@ -552,6 +549,7 @@ fn the_types_for_the_editor_have_the_same_words() {
         resolve::OF_PROVIDERS,
         api_test::WORDS,
         api_test::TYPES,
+        bundle::WORDS,
     ]
     .concat();
     ours.sort_unstable();
@@ -760,10 +758,10 @@ fn a_mutant_may_have_the_name_of_a_word_of_the_configuration() {
 #[test]
 fn what_nothing_uses_is_a_warning_and_a_mutant_of_it_is_refused() {
     let flow = "\nflow('f', async () => { await POST('/a'); w.n = more(1); down(); await up() })";
-    let source = Text {
-        label: "x.ts".into(),
-        text: format!("{HEAD}const idle = () => w.n\nconst LIMIT = 1{flow}\n"),
-    };
+    let source = Text::plain(
+        "x.ts".into(),
+        format!("{HEAD}const idle = () => w.n\nconst LIMIT = 1{flow}\n"),
+    );
     let (program, ..) = compile(&source, "X".into()).unwrap();
     let lines: Vec<_> = (program.warnings.iter())
         .map(|(at, _)| source.place(*at).line)
@@ -1363,10 +1361,7 @@ const each = flow('each', rows, async (row) => { await someone('x'); row.k = 1 }
 #[test]
 fn who_asks_may_be_in_front() {
     let requests = |text: &str| {
-        let source = Text {
-            label: "x.ts".into(),
-            text: format!("{HEAD}{text}"),
-        };
+        let source = Text::plain("x.ts".into(), format!("{HEAD}{text}"));
         let (program, model, _) = compile(&source, "X".into()).unwrap();
         let triggers: Vec<_> = program.flows.iter().map(|f| &f.trigger).collect();
         (format!("{triggers:?} {:?}", program.readings), model.tla)
@@ -1450,7 +1445,7 @@ fn a_local_name_does_not_change_who_asks() {
              flow('pay', rows, async ({row}) => {{ await admin.POST('/pay', {{}}); {row}.k = 1 }})"
         );
         let label = "x.ts".into();
-        let (program, ..) = compile(&Text { label, text }, "X".into()).unwrap();
+        let (program, ..) = compile(&Text::plain(label, text), "X".into()).unwrap();
         format!("{:?}", program.flows[0].trigger)
     };
     assert!(sent("who").contains("Text(\"boss\")"), "{}", sent("who"));
@@ -1464,7 +1459,7 @@ fn who_never_asks_is_told() {
             "{HEAD}const admin = as('admin')\nconst night = flow('night', async () => {{ await clock('n'); w.n += 1 }})\n{uses}"
         );
         let label = "x.ts".into();
-        let (program, ..) = compile(&Text { label, text }, "X".into()).unwrap();
+        let (program, ..) = compile(&Text::plain(label, text), "X".into()).unwrap();
         let first = HEAD.len()..HEAD.len() + "const admin = as('admin')".len();
         let mut places = program.warnings.iter().map(|(at, _)| at.0 as usize);
         places.any(|at| first.contains(&at))

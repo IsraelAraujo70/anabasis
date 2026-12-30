@@ -168,6 +168,9 @@ pub struct Extra {
 pub struct Sentence {
     pub text: String,
     pub line: usize,
+    /// The file of the line, when it is not the flow file that was asked for: a module of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -294,7 +297,7 @@ fn flow_view(
         return None;
     };
     let about = file.about(*c);
-    let sentence = |(text, line)| Sentence { text, line };
+    let sentence = |(text, line, file)| Sentence { text, line, file };
     let growth = extra.growth;
     // A mutant proves something only if its data alone break nothing.
     let expects = extra.expects.as_ref();
@@ -342,9 +345,10 @@ fn flow_view(
             }
         }
         (Actual::Pass, _) if about.scenario.is_some() => match &stops_at {
-            Some((text, line)) => format!(
-                "the design never gets past line {line} of this scenario: `{text}`. A flow that it \
-                 does not call does not begin, except those of `clock` during an `until`"
+            Some((text, line, file)) => format!(
+                "the design never gets past line {line}{} of this scenario: `{text}`. A flow that it \
+                 does not call does not begin, except those of `clock` during an `until`",
+                file.as_ref().map_or(String::new(), |f| format!(" of {f}"))
             ),
             None => "the design never gets to the end of this scenario".into(),
         },
@@ -713,7 +717,11 @@ impl CheckOutput {
         }
         let warnings: Vec<String> = (self.checks.iter())
             .filter_map(|c| c.flow.as_ref())
-            .flat_map(|f| f.warnings.iter().map(|s| (&f.file, s)))
+            .flat_map(|f| {
+                f.warnings
+                    .iter()
+                    .map(|s| (s.file.as_ref().unwrap_or(&f.file), s))
+            })
             .map(|(file, s)| format!("- {}:{} {}\n", md_cell(file), s.line, md_cell(&s.text)))
             .collect();
         if !warnings.is_empty() {
@@ -723,7 +731,11 @@ impl CheckOutput {
         }
         let untested: Vec<String> = (self.checks.iter())
             .filter_map(|c| c.flow.as_ref())
-            .flat_map(|f| f.untested.iter().map(|s| (&f.file, s)))
+            .flat_map(|f| {
+                f.untested
+                    .iter()
+                    .map(|s| (s.file.as_ref().unwrap_or(&f.file), s))
+            })
             .map(|(file, s)| format!("- {}:{} '{}'\n", md_cell(file), s.line, md_cell(&s.text)))
             .collect();
         if !untested.is_empty() {

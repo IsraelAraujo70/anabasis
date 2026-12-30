@@ -114,6 +114,9 @@ fn execute_selected(
 /// Checks one model, which must hold, or every check of a flow file. `cfg`
 /// defaults to `<spec>.cfg`. A flow file takes the names and the shard of the selection.
 pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Result<CheckOutput> {
+    if spec.is_dir() {
+        return run_flows_of(spec, cfg, options);
+    }
     let is_flow = flow::is_flow(spec);
     if !is_flow && spec.extension().and_then(|e| e.to_str()) != Some("tla") {
         bail!(
@@ -142,12 +145,51 @@ pub fn run_single(spec: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Re
     execute_selected(checks, "single", None, options)
 }
 
+/// Every flow file of a folder and of the folders in it, each with its own checks. A `.ts` that
+/// only another one imports is a module of it, and is not checked alone.
+fn run_flows_of(dir: &Path, cfg: Option<&Path>, options: &CheckOptions) -> Result<CheckOutput> {
+    if cfg.is_some() || options.deadlock {
+        bail!("--cfg and --deadlock are for a .tla model, not for a flow file");
+    }
+    let chosen = &options.selection;
+    if !(chosen.tags.is_empty() && chosen.exclude_tags.is_empty() && chosen.dirs.is_empty()) {
+        bail!("--tag, --exclude-tag and --dir need --manifest");
+    }
+    let mut checks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in flow::covers::entries(dir)? {
+        if entry.kind != flow::covers::Kind::Flow {
+            continue;
+        }
+        let name = flow::dist_name(&entry.file);
+        if !seen.insert(name.clone()) {
+            bail!("two flow files of '{}' are named '{name}'", dir.display());
+        }
+        let cfg = entry.file.with_extension("cfg");
+        checks.extend(check_of(&entry.file, cfg, name).of_flow());
+    }
+    if checks.is_empty() {
+        bail!("there is no flow file (.ts) in '{}'", dir.display());
+    }
+    if checks
+        .iter()
+        .any(|c| matches!(c.model, Model::Unreadable(_)))
+    {
+        return execute(checks, "single", None, options);
+    }
+    execute_selected(checks, "single", None, options)
+}
+
 /// The check of a model, or those of a flow file.
 fn checks_of(spec: &Path, cfg: PathBuf, is_flow: bool) -> Vec<Check> {
-    let name = spec
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "model".into());
+    // `order` for `flows/order.ts` and for `flows/order/index.ts`, wherever it is checked from.
+    let name = match is_flow {
+        true => flow::dist_name(spec),
+        false => spec
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".into()),
+    };
     let check = check_of(spec, cfg, name);
     match is_flow {
         true => check.of_flow(),

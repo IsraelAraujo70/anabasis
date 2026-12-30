@@ -9,6 +9,8 @@
 
 pub mod api_test;
 mod ast;
+pub mod bundle;
+pub mod covers;
 pub mod look;
 mod names;
 mod program;
@@ -20,6 +22,8 @@ mod story;
 mod syntax;
 mod tla;
 
+#[cfg(test)]
+mod bundle_tests;
 #[cfg(test)]
 mod tests;
 
@@ -46,32 +50,103 @@ pub const MAX_MEMORY_MB: u64 = 4096;
 /// Enough for a flow of the largest size that is accepted.
 const STACK_BYTES: usize = 1 << 30;
 
-/// The text of a file and the name it has in messages.
+/// The text of a file and the name it has in messages. A file with imports is one text of all its
+/// files, and `segments` say where each begins.
 #[derive(Debug)]
 pub struct Text {
     label: String,
     text: String,
+    segments: Vec<bundle::Segment>,
+    /// The folder of the file that was asked for, where it really is.
+    dir: PathBuf,
 }
 
 struct Place {
+    /// The file, as messages name it.
+    file: String,
     line: usize,
     column: usize,
     /// The line, to be shown.
     text: String,
+    /// Where the line begins in the text of the bundle, and where its file begins.
+    start: usize,
+    base: usize,
 }
 
 impl Text {
+    fn plain(label: String, text: String) -> Text {
+        Text {
+            dir: Path::new(&label)
+                .parent()
+                .unwrap_or(Path::new(""))
+                .to_path_buf(),
+            label,
+            text,
+            segments: Vec::new(),
+        }
+    }
+
+    fn bundled(bundle: bundle::Bundle, label: &str) -> Text {
+        Text {
+            label: label.to_string(),
+            text: bundle.text,
+            segments: bundle.segments,
+            dir: bundle.dir,
+        }
+    }
+
+    /// The file that an offset is in, and where that file begins in the text.
+    fn file_of(&self, at: usize) -> (&str, usize) {
+        let found = self.segments.iter().rev().find(|s| s.start <= at);
+        match (found, self.segments.last()) {
+            (Some(s), _) => (&s.label, s.start),
+            // Before every file: what has no place is told of the file that was asked for.
+            (None, Some(last)) => (&last.label, self.text.len()),
+            (None, None) => (&self.label, 0),
+        }
+    }
+
     fn place(&self, at: At) -> Place {
         let at = (at.0 as usize).min(self.text.len());
-        let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let (file, base) = self.file_of(at);
+        let (file, base) = (file.to_string(), base.min(at));
+        let start = self.text[base..at]
+            .rfind('\n')
+            .map_or(base, |i| base + i + 1);
         let end = self.text[at..]
             .find('\n')
             .map_or(self.text.len(), |i| at + i);
         Place {
-            line: self.text[..start].matches('\n').count() + 1,
+            file,
+            line: self.text[base..start].matches('\n').count() + 1,
             column: self.text[start..at].chars().count() + 1,
             text: anabasis_core::redact::redact_text(self.text[start..end].trim()),
+            start,
+            base,
         }
+    }
+
+    /// The line of the place, and the file when it is not the one that was asked for.
+    fn spot(&self, at: At) -> (usize, Option<String>) {
+        let p = self.place(at);
+        let other = p.file != self.label;
+        (p.line, other.then_some(p.file))
+    }
+
+    /// The folder of the file that `at` is in: what `setup('x.yaml')` is relative to.
+    fn dir_of(&self, at: At) -> PathBuf {
+        let (_, base) = self.file_of((at.0 as usize).min(self.text.len()));
+        match self.segments.iter().find(|s| s.start == base) {
+            Some(s) => s.dir.clone(),
+            None => self.dir.clone(),
+        }
+    }
+
+    /// The line above the one of `at`, in its own file.
+    fn line_above(&self, at: At) -> Option<&str> {
+        let p = self.place(at);
+        let before = self.text[p.base..p.start].strip_suffix('\n')?;
+        Some(before.rsplit('\n').next().unwrap_or(before))
     }
 
     fn say(&self, refusal: &Refusal) -> String {
@@ -80,7 +155,7 @@ impl Text {
                 let p = self.place(at);
                 format!(
                     "{}:{}:{}  {}\n    {}",
-                    self.label, p.line, p.column, refusal.message, p.text
+                    p.file, p.line, p.column, refusal.message, p.text
                 )
             }
             None => format!("{}  {}", self.label, refusal.message),
@@ -100,6 +175,10 @@ pub struct FlowFile {
     providers: BTreeMap<String, providers::File>,
     /// Where the generated model is, for who wants to see it.
     dist: PathBuf,
+    /// The files that it reads, the flow file last.
+    files: Vec<PathBuf>,
+    /// What it says that it covers.
+    covers: Vec<String>,
 }
 
 pub use anabasis_core::file_kind::{is_flow, not_here};
@@ -190,18 +269,30 @@ fn compile(source: &Text, module: String) -> Read<Compiled> {
 
 /// The files that a flow file names: what stands for each provider, which has to
 /// give every answer of the design, and what a test needs before it begins.
-fn check_files(program: &Program, path: &Path) -> Read<BTreeMap<String, providers::File>> {
+fn check_files(
+    program: &Program,
+    path: &Path,
+    source: &Text,
+) -> Read<BTreeMap<String, providers::File>> {
     let mut all = BTreeMap::new();
     for (at, name) in &program.files {
-        let file = path.parent().unwrap_or(Path::new("")).join(name);
+        let file = source.dir_of(*at).join(name);
         if !file.is_file() {
             return ast::refuse(*at, format!("there is no file '{}'", file.display()));
         }
     }
     for s in &program.stand_ins {
-        let file = project_of(path)
-            .join("providers")
-            .join(format!("{}.ts", s.name));
+        // The `providers/` where it always was; then that of the project, for a flow in a folder.
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let always = match bundle::flows_context(path).is_some_and(|p| p.is_empty()) {
+            true => up(dir),
+            false => dir.to_path_buf(),
+        };
+        let mut file = always.join("providers").join(format!("{}.ts", s.name));
+        if !file.is_file() {
+            let project = project_of(path).join("providers");
+            file = project.join(format!("{}.ts", s.name));
+        }
         if s.has_modes {
             continue;
         }
@@ -216,10 +307,7 @@ fn check_files(program: &Program, path: &Path) -> Read<BTreeMap<String, provider
                 ),
             );
         };
-        let source = Text {
-            label: file.display().to_string(),
-            text,
-        };
+        let source = Text::plain(file.display().to_string(), text);
         let read = match providers::read(&source.text) {
             Ok(read) => read,
             Err(refusal) => return ast::refuse(s.at, source.say(&refusal)),
@@ -262,16 +350,10 @@ impl FlowFile {
     /// Reads a flow file. `label` is how messages name it. An error has the line
     /// and what to write instead.
     pub fn load(path: &Path, label: &str) -> Result<FlowFile> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read the flow file '{}'", path.display()))?;
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            bail!("'{}' has no name", path.display());
-        };
-        let source = Text {
-            label: label.to_string(),
-            text: text.trim_start_matches('\u{feff}').to_string(),
-        };
-        let module = names::module(stem);
+        let bundle = bundle::load(path, label)?;
+        let (files, covers) = (bundle.files.clone(), bundle.covers.clone());
+        let source = Text::bundled(bundle, label);
+        let module = names::module(&dist_name(path));
         // A long flow, or a loop over many rows, is walked step inside step.
         let compiled = std::thread::scope(|scope| {
             let walk = || compile(&source, module);
@@ -284,7 +366,7 @@ impl FlowFile {
             Err(e) => bail!("failed to start the reader: {e}"),
         };
         let compiled = compiled.and_then(|all| {
-            let providers = check_files(&all.0, path)?;
+            let providers = check_files(&all.0, path, &source)?;
             Ok((all, providers))
         });
         let ((program, model, changes), providers) = match compiled {
@@ -297,7 +379,9 @@ impl FlowFile {
             model,
             changes,
             providers,
-            dist: dist_of(path, stem),
+            dist: dist_of(path),
+            files,
+            covers,
         })
     }
 
@@ -358,10 +442,16 @@ impl FlowFile {
     }
 
     /// The step of a scenario by its number, from 0, as the file has it.
-    pub fn scene(&self, check: usize, step: usize) -> Option<(String, usize)> {
+    pub fn scene(&self, check: usize, step: usize) -> Option<(String, usize, Option<String>)> {
+        let (text, line, file) = self.scene_in(check, step)?;
+        Some((text, line, (file != self.source.label).then_some(file)))
+    }
+
+    /// [`FlowFile::scene`], and the file that has it.
+    fn scene_in(&self, check: usize, step: usize) -> Option<(String, usize, String)> {
         let scenario = &self.program.scenarios[self.model.checks[check].scenario?];
         let place = self.source.place(scenario.steps.get(step)?.at);
-        Some((place.text, place.line))
+        Some((place.text, place.line, place.file))
     }
 
     pub fn cfg(&self, check: usize) -> &str {
@@ -432,7 +522,6 @@ impl FlowFile {
     /// What the check is about, in the words of the file.
     pub fn about(&self, check: usize) -> About {
         let c = &self.model.checks[check];
-        let line = |at| self.source.place(at).line;
         About {
             file: self.source.label.clone(),
             rules: self.program.nevers.len(),
@@ -441,11 +530,13 @@ impl FlowFile {
                 .is_some_and(|(m, _)| self.program.mutants[m].finding),
             scenario: c.scenario.map(|i| {
                 let s = &self.program.scenarios[i];
-                (s.label.clone(), line(s.at))
+                let (line, file) = self.source.spot(s.at);
+                (s.label.clone(), line, file)
             }),
             mutant: c.mutant.map(|(m, _)| {
                 let m = &self.program.mutants[m];
-                (m.label.clone(), line(m.at))
+                let (line, file) = self.source.spot(m.at);
+                (m.label.clone(), line, file)
             }),
             breaks: c
                 .mutant
@@ -486,7 +577,7 @@ impl FlowFile {
     }
 
     /// What is probably a mistake: what nothing uses, and the guards in `idle`.
-    pub fn warnings(&self, idle: &[usize]) -> Vec<(String, usize)> {
+    pub fn warnings(&self, idle: &[usize]) -> Vec<Spot> {
         let mut all = self.program.warnings.clone();
         for g in idle {
             let guard = "this never refuses, in any order of events, so the design would be the \
@@ -496,16 +587,22 @@ impl FlowFile {
         all.sort();
         let place = |at| self.source.place(at);
         all.into_iter()
-            .map(|(at, says)| (format!("{says}: `{}`", place(at).text), place(at).line))
+            .map(|(at, says)| {
+                let (line, file) = self.source.spot(at);
+                (format!("{says}: `{}`", place(at).text), line, file)
+            })
             .collect()
     }
 
     /// The rules that no mutant breaks: nothing shows that they can catch something.
-    pub fn untested_rules(&self) -> Vec<(String, usize)> {
+    pub fn untested_rules(&self) -> Vec<Spot> {
         let nevers = self.program.nevers.iter().enumerate();
         nevers
             .filter(|(n, _)| !self.program.mutants.iter().any(|m| m.breaks.contains(n)))
-            .map(|(_, n)| (n.label.clone(), self.source.place(n.at).line))
+            .map(|(_, n)| {
+                let (line, file) = self.source.spot(n.at);
+                (n.label.clone(), line, file)
+            })
             .collect()
     }
 
@@ -581,6 +678,9 @@ impl FlowFile {
     }
 }
 
+/// A sentence of the file, its line, and the file when it is not the one that was asked for.
+pub type Spot = (String, usize, Option<String>);
+
 /// What one check of a flow file is about.
 #[derive(Debug, Clone)]
 pub struct About {
@@ -590,9 +690,9 @@ pub struct About {
     /// The mutant is a bug that is known and still open.
     pub finding: bool,
     /// The scenario that is followed, and its line.
-    pub scenario: Option<(String, usize)>,
+    pub scenario: Option<Spot>,
     /// The mutant that is on, and its line.
-    pub mutant: Option<(String, usize)>,
+    pub mutant: Option<Spot>,
     /// The sentence that the mutant must break.
     pub breaks: Option<String>,
 }
@@ -608,17 +708,53 @@ fn cfg_with_rules(cfg: &str, rules: &[&str]) -> String {
     format!("{}INVARIANTS\n  {}\n", &cfg[..end], rules.join("\n  "))
 }
 
-/// `anabasis` for `anabasis/flows/pay.ts`, and its own folder for any other file.
-fn project_of(path: &Path) -> &Path {
-    let dir = path.parent().unwrap_or(Path::new(""));
-    match dir.file_name().is_some_and(|n| n == "flows") {
-        true => dir.parent().unwrap_or(Path::new("")),
-        false => dir,
+/// The folder one up from `dir`, also when `dir` is empty, `.` or ends in `..`.
+fn up(dir: &Path) -> PathBuf {
+    match (dir.components().next_back(), dir.parent()) {
+        (Some(std::path::Component::Normal(_)), Some(p)) => p.to_path_buf(),
+        _ => dir.join(".."),
     }
+}
+
+/// The folder that has `providers/` and `.dist` for a flow file: that of the nearest `flows`
+/// above it (`anabasis` for `anabasis/flows/pay.ts` and for `anabasis/flows/pay/index.ts`), and
+/// the folder of any other file. Never a `tests` folder, and never a `flows` above the repository.
+/// It is told from the real path, so `cd flows && check order` finds the same one.
+fn project_of(path: &Path) -> PathBuf {
+    let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    match bundle::flows_context(path) {
+        Some(parts) => (0..=parts.len()).fold(dir, |d, _| up(&d)),
+        None => dir,
+    }
+}
+
+/// The name of a flow file in `.dist` and in the model: `pay` for `flows/pay.ts`, for
+/// `flows/pay/index.ts` and for `flows/pay/pay.ts`, `pay-refund` for `flows/pay/refund.ts`.
+pub fn dist_name(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("flow");
+    let Some(mut parts) = bundle::flows_context(path) else {
+        return stem.to_string();
+    };
+    if stem != "index" && parts.last().map(String::as_str) != Some(stem) {
+        parts.push(stem.to_string());
+    }
+    parts.join("-")
 }
 
 /// `anabasis/flows/pay.ts` has its model in `anabasis/.dist/pay`; any other
 /// file, in `.dist` next to it.
-fn dist_of(path: &Path, stem: &str) -> PathBuf {
-    project_of(path).join(".dist").join(stem)
+fn dist_of(path: &Path) -> PathBuf {
+    project_of(path).join(".dist").join(dist_name(path))
+}
+
+impl FlowFile {
+    /// The files that the flow reads, the flow file last: what an edit of any of them changes.
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// The paths that the flow says it covers with `covers(...)`.
+    pub fn covers(&self) -> &[String] {
+        &self.covers
+    }
 }

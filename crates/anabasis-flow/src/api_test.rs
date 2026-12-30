@@ -67,14 +67,26 @@ pub use anabasis_core::file_kind::is_api_test;
 
 /// The tests of a file, in its order, each held to the rules of any spec.
 pub fn load(path: &Path, config: &ProjectConfig) -> Result<Vec<ReproductionSpec>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let source = Text {
-        label: path.display().to_string(),
-        text: text.trim_start_matches('\u{feff}').to_string(),
-    };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
-    let specs = match read(&source, path, stem, config) {
+    Ok(load_as(path, config, stem)?.specs)
+}
+
+/// The tests of a file, and what it reads and covers.
+#[derive(Debug)]
+pub struct Loaded {
+    pub specs: Vec<ReproductionSpec>,
+    /// The files that it reads, the file of tests last.
+    pub files: Vec<std::path::PathBuf>,
+    pub covers: Vec<String>,
+}
+
+/// [`load`], with `stem` as the start of the id of each test: the name of the file for one in the
+/// folder of the suite, and the folders that lead to it for one inside another, `auth.login`.
+pub fn load_as(path: &Path, config: &ProjectConfig, stem: &str) -> Result<Loaded> {
+    let bundle = super::bundle::load(path, &path.display().to_string())?;
+    let (files, covers) = (bundle.files.clone(), bundle.covers.clone());
+    let source = Text::bundled(bundle, &path.display().to_string());
+    let specs = match read(&source, stem, config) {
         Ok(specs) => specs,
         Err(refusal) => bail!("{}", source.say(&refusal)),
     };
@@ -83,18 +95,17 @@ pub fn load(path: &Path, config: &ProjectConfig) -> Result<Vec<ReproductionSpec>
             .and_then(|()| spec.validate_against_config(config))
             .with_context(|| format!("{}: test '{}'", source.label, spec.title))?;
     }
-    Ok(specs)
+    Ok(Loaded {
+        specs,
+        files,
+        covers,
+    })
 }
 
-fn read(
-    source: &Text,
-    path: &Path,
-    stem: &str,
-    config: &ProjectConfig,
-) -> Read<Vec<ReproductionSpec>> {
+fn read(source: &Text, stem: &str, config: &ProjectConfig) -> Read<Vec<ReproductionSpec>> {
     let allocator = Allocator::default();
     let program = parse(&allocator, &source.text)?;
-    let mut r = Reader::new(source, path, config);
+    let mut r = Reader::new(source, config);
     r.top(&program)?;
     let tests = std::mem::take(&mut r.tests);
     if tests.is_empty() {
@@ -321,7 +332,6 @@ struct Asked {
 
 struct Reader<'b, 'a, 'c> {
     source: &'c Text,
-    path: &'c Path,
     config: &'c ProjectConfig,
     imported: HashSet<String>,
     top: Env<'b, 'a>,
@@ -342,10 +352,9 @@ struct Reader<'b, 'a, 'c> {
 type Args<'b, 'a> = &'b [ts::Argument<'a>];
 
 impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
-    fn new(source: &'c Text, path: &'c Path, config: &'c ProjectConfig) -> Self {
+    fn new(source: &'c Text, config: &'c ProjectConfig) -> Self {
         Reader {
             source,
-            path,
             config,
             imported: HashSet::new(),
             top: Rc::default(),
@@ -421,7 +430,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
             if s.imported.name() != name {
                 return refuse(here, "the words of anabasis keep their names");
             }
-            if TYPES.contains(&name) {
+            if TYPES.contains(&name) || name == "covers" {
                 continue;
             }
             if !WORDS.contains(&name) && !SHARED.contains(&name) {
@@ -1384,7 +1393,7 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
                 Ok(Value::Nothing)
             }
             ("setup", [Value::Data(Json::String(file))]) => {
-                let from = self.path.parent().unwrap_or(Path::new("")).join(&*file);
+                let from = self.source.dir_of(here).join(&*file);
                 match self.requires.add_setup(&from) {
                     Ok(()) => Ok(Value::Nothing),
                     Err(e) => refuse(here, format!("{e:#}")),
@@ -1797,12 +1806,17 @@ impl<'b, 'a, 'c> Reader<'b, 'a, 'c> {
     /// The comment right above the line, or the line itself.
     fn step_name(&self) -> String {
         let place = self.source.place(self.line);
-        let above = (place.line.checked_sub(2)).and_then(|n| self.source.text.lines().nth(n));
+        let above = self.source.line_above(self.line);
         let says = match above.and_then(|l| l.trim().strip_prefix("//")) {
             Some(comment) if !comment.trim().is_empty() => comment.trim(),
             _ => place.text.trim(),
         };
-        format!("line {}: {}", place.line, says.replace("{{", "{ {"))
+        // A step of a file that the test imports says whose line it is.
+        let whose = match place.file == self.source.label {
+            true => String::new(),
+            false => format!("{} ", place.file),
+        };
+        format!("{whose}line {}: {}", place.line, says.replace("{{", "{ {"))
     }
 
     fn push(&mut self, here: At, step: Step) -> Read<From> {
