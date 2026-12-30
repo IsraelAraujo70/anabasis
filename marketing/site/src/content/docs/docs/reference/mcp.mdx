@@ -1,0 +1,33 @@
+---
+title: MCP server
+description: Give a coding agent the daily commands as tools.
+---
+
+`anabasis mcp` is a Model Context Protocol server over stdio, inside the same binary. `anabasis init --mcp` adds it to `.mcp.json`:
+
+```json title=".mcp.json"
+{
+  "mcpServers": {
+    "anabasis": { "command": "anabasis", "args": ["mcp"] }
+  }
+}
+```
+
+| Tool | Command |
+| --- | --- |
+| `anabasis_check` | `check` |
+| `anabasis_validate` | `validate` |
+| `anabasis_run` | `run`, with a file or a folder in `spec` |
+| `anabasis_explore` | `explore` |
+| `anabasis_pair` | `pair` |
+| `anabasis_down` | `down` |
+
+The tools take the arguments of the commands, run in the process of the server, and give the same redacted reports. `explore --dry-run` and `validate --requests` are only in the command line.
+
+## The skill
+
+`anabasis init` also installs a `SKILL.md` that teaches an agent the cycle: write the design, check it, run it against the service, keep what it finds. It goes to `.agents/skills/anabasis/` or `.claude/skills/anabasis/`.
+
+## Work with an agent
+
+Ask for the flow file before the code, and read its `never` lines yourself. They are the part that says what you want. Then let the agent write the service and run `check` and `run` until both are green, and read [what that green does not prove](/docs/concepts/green/).

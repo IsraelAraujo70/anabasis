@@ -1,0 +1,299 @@
+---
+import '../styles/fonts.css';
+import '../styles/tokens.css';
+import '../styles/landing.css';
+import { getImage, Image } from 'astro:assets';
+import Mark from '../components/Mark.astro';
+import Orders from '../components/landing/Orders.astro';
+import Output from '../components/landing/Output.astro';
+import Source from '../components/landing/Source.astro';
+import sheet from '../assets/hoplite.webp';
+import still from '../assets/hoplite-still.webp';
+import replay from '../assets/replay.png';
+import * as outputs from '../data/outputs';
+import flow from '@examples/python-wallet/anabasis/flows/double-click.ts?raw';
+import tests from '@examples/python-wallet/anabasis/tests/open.ts?raw';
+import level1 from '@examples/python-wallet/anabasis.yaml?raw';
+
+const repository = 'https://github.com/IsraelAraujo70/anabasis';
+const title = 'anabasis: model checking for your running backend';
+const description = 'Check the design of a backend in every order of events, then hold the running service and its database to it. One Rust binary, for a service in any language.';
+const share = Astro.site ? new URL('/share.png', Astro.site) : '/share.png';
+
+const flowCode = flow.slice(flow.indexOf('// What there is'));
+const testCode = tests.slice(tests.indexOf("test('a transaction"), tests.indexOf("test('what was not"));
+
+const layers = [
+  { check: 'Strict types and linters', sees: 'Code that does not fit together', blind: 'Anything that happens at run time', then: 'Keep' },
+  { check: 'Tests of pure functions', sees: 'The sums and rules inside one function', blind: 'Two requests at the same time', then: 'Keep' },
+  { check: 'Unit tests over mocks', sees: 'That the code calls a mock as the test says', blind: 'The real database, queue or provider', then: 'Replace' },
+  { check: 'anabasis check', code: true, sees: 'Every order of events in the design', blind: 'The code itself', then: 'Add' },
+  { check: 'anabasis run', code: true, sees: 'The running service and its database', blind: 'Values and orders that no run tried', then: 'Add' },
+];
+
+const words = [
+  { word: 'not_tried', where: 'a rule in flow-run.json', says: 'The rule held, and nothing in the run came close to breaking it. A rule about refunds, where nobody refunded.' },
+  { word: 'not_checked', where: 'a rule in flow-run.json', says: 'At least once nobody could tell, because the rule needs a field that nothing reads.' },
+  { word: 'this mutant proves nothing', where: 'check, on a mutant', says: 'The design breaks the same rule without the defect, so the mutant catches what was already there.' },
+  { word: 'finding', where: 'a word of a flow file', says: 'A bug that is known and still open. Its own check has to keep breaking the rule until you fix it.' },
+  { word: 'cause: environment', where: 'every run that did not pass', says: 'Whose problem it is: product, environment, spec or limit. A broken container is never blamed on the service.' },
+  { word: 'exit 2', where: 'every command', says: 'No answer. A search that hit a limit, or an order that could not be controlled. It never counts as a pass.' },
+];
+
+const level2 = `lifecycle:
+  up: "./up.sh {{services}}"
+  reuse_environment: true
+slots:
+  default: 4
+  port_offset: { base: 2000, step: 100 }
+database:
+  port: 55432
+  database: shop_verify
+  template: shop_clean`;
+
+const lit = await getImage({ src: still, format: 'webp', quality: 82 });
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark" data-type="software">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="site-kind" content="software" />
+    <meta name="page-type" content="software" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={share} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0d1114" />
+    {Astro.site && <link rel="canonical" href={Astro.site} />}
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <script is:inline>document.documentElement.classList.add('m-enter');</script>
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav__bar">
+        <a class="skip-link" href="#top">Skip to content</a>
+        <a class="nav__logo" href="#top"><Mark />anabasis</a>
+        <nav class="nav__links" id="menu" aria-label="Main">
+          <a href="#flow">Flows</a>
+          <a href="#orders">Interleaving</a>
+          <a href="#limits">Limits</a>
+          <a href="/docs/">Docs</a>
+          <a href={repository}>GitHub</a>
+        </nav>
+        <a class="btn btn--primary nav__action" href="/docs/quickstart/">Read the quickstart</a>
+        <button class="nav__toggle" type="button" aria-expanded="false" aria-controls="menu" aria-label="Menu">
+          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5.500h14M2 12.500h14" stroke="currentColor" stroke-width="1.600" stroke-linecap="round" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero" data-enter aria-labelledby="hero-h">
+        <div class="wrap">
+          <div class="hero-text">
+            <h1 id="hero-h">Model checking for your running backend</h1>
+            <p class="lead">
+              AI writes code fast. Mocked unit tests only test the mocks. Keep strict types, linters, and
+              pure-function tests — use <code>anabasis</code> to verify the design and hold the running backend to it.
+            </p>
+            <div class="btn-row">
+              <a class="btn btn--primary" href="/docs/quickstart/">Read the quickstart</a>
+              <button class="btn btn--secondary copy" type="button" data-copy="npm install -D anabasis" aria-label="Copy npm install -D anabasis">
+                <code>npm install -D anabasis</code>
+                <svg class="copy__icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.400" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <g class="copy__rest"><rect x="5.500" y="5.500" width="8" height="8" rx="1.500" /><path d="M10.500 3.500v-.5A.5.500 0 0 0 10 2.500H3a.5.500 0 0 0-.5.500v7a.5.500 0 0 0 .5.500h.5" /></g>
+                  <path class="copy__done" d="m3 8.500 3.200 3.200L13 4.800" />
+                </svg>
+              </button>
+            </div>
+            <p class="facts">Version 6.2.0, MIT. One Rust binary with the TLA+ checker inside: no JVM, no Node to run it.</p>
+          </div>
+          <div class="bust" data-enter-media>
+            <img class="bust__still" src={lit.src} width="768" height="836" alt="A Greek hoplite in a crested Corinthian helmet, drawn in letters" fetchpriority="high" />
+            <canvas class="bust__live" data-sheet={sheet.src} aria-hidden="true"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="layers" aria-labelledby="layers-h">
+        <div class="wrap">
+          <div class="head">
+            <h2 id="layers-h">What each kind of check can see</h2>
+            <p>A mock answers what the test told it to answer. The bugs that cost money are in the parts it stands for: the lock, the retry, the second click.</p>
+          </div>
+          <div class="layers" role="table" aria-label="Kinds of checks">
+            <div class="layers__row layers__row--head" role="row">
+              <span role="columnheader">Check</span><span role="columnheader">Sees</span><span role="columnheader">Cannot see</span><span role="columnheader">What to do</span>
+            </div>
+            {layers.map((l) => (
+              <div class:list={['layers__row', l.then.toLowerCase()]} role="row">
+                <span class="layers__name" role="cell">{l.code ? <code>{l.check}</code> : l.check}</span>
+                <span role="cell" data-label="Sees">{l.sees}</span>
+                <span role="cell" data-label="Cannot see">{l.blind}</span>
+                <span class="layers__then" role="cell">{l.then}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="flow" aria-labelledby="flow-h">
+        <div class="wrap">
+          <div class="head">
+            <h2 id="flow-h">A flow file, checked and then run</h2>
+            <p>Write what a request does and what must never happen. The binary reads the TypeScript and never runs it, so your service can be in any language.</p>
+          </div>
+          <div class="frame split" data-visual>
+            <div class="pane">
+              <p class="pane__bar">anabasis/flows/double-click.ts</p>
+              <div class="pane__body"><Source code={flowCode} /></div>
+            </div>
+            <div class="pane pane--out">
+              <div class="tabs" role="tablist" aria-label="Commands">
+                <button role="tab" id="t-check" aria-controls="p-check" aria-selected="true" type="button">check</button>
+                <button role="tab" id="t-run" aria-controls="p-run" aria-selected="false" tabindex="-1" type="button">run</button>
+                <button role="tab" id="t-race" aria-controls="p-race" aria-selected="false" tabindex="-1" type="button">run, with a race</button>
+              </div>
+              <div class="pane__body" role="tabpanel" id="p-check" aria-labelledby="t-check" tabindex="0">
+                <p class="cmd">anabasis check anabasis/flows/double-click.ts</p>
+                <Output text={outputs.check} />
+                <p class="exit pass">exit 0</p>
+                <p class="note">The design, in every order of the requests. The mutant is a defect put there on purpose, and the rule has to catch it.</p>
+              </div>
+              <div class="pane__body" role="tabpanel" id="p-run" aria-labelledby="t-run" tabindex="0" hidden>
+                <p class="cmd">anabasis run anabasis/flows/double-click.ts</p>
+                <Output text={outputs.run} />
+                <p class="exit pass">exit 0</p>
+                <p class="note">The same double click over HTTP, against a service in one Python file. The rule is held to what the service answers.</p>
+              </div>
+              <div class="pane__body" role="tabpanel" id="p-race" aria-labelledby="t-race" tabindex="0" hidden>
+                <p class="cmd">anabasis --config anabasis-buggy.yaml run anabasis/flows/double-click.ts</p>
+                <Output text={outputs.race} />
+                <p class="exit fail">exit 1</p>
+                <p class="note">The service looks at the status, waits 20 ms, and then debits. Both requests get in.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <Orders />
+
+      <section class="section" id="tests" aria-labelledby="tests-h">
+        <div class="wrap">
+          <div class="head">
+            <h2 id="tests-h">API tests without a model</h2>
+            <p>The same engine takes plain tests: HTTP, SQL, Redis, BullMQ jobs and service logs, each test from a clean state. <code>expect</code> proves. <code>given</code> prepares, and a preparation that goes wrong is never a pass.</p>
+          </div>
+          <div class="frame split split--tests">
+            <div class="pane">
+              <p class="pane__bar">anabasis/tests/open.ts</p>
+              <div class="pane__body"><Source code={testCode} /></div>
+            </div>
+            <div class="pane pane--out">
+              <p class="pane__bar">anabasis run anabasis/tests/open.ts</p>
+              <div class="pane__body">
+                <ul class="results">
+                  <li><span>a transaction opens once, and debits once</span><b>Pass</b><i>431 ms</i></li>
+                  <li><span>of two that open at the same time, one is refused</span><b>Pass</b><i>353 ms</i></li>
+                  <li><span>what was not opened is not approved</span><b>Pass</b><i>236 ms</i></li>
+                </ul>
+                <p class="note">Tests live in folders by domain and import shared helpers. <code>covers('src/orders')</code> tells the CI which paths a file is for.</p>
+                <p><a class="link" href="/docs/tests/">Read the API tests guide</a></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="replay" aria-labelledby="replay-h">
+        <div class="wrap">
+          <div class="head">
+            <h2 id="replay-h">A replay for every failure</h2>
+            <p><code>explore</code> walked the TLA+ model of the wallet against the service, found the double debit, and cut it from 4 steps to 1. It left a spec that fails by itself and this page, one offline file with the requests beside the model.</p>
+          </div>
+          <a class="shot" href="/replay/">
+            <Image src={replay} widths={[720, 1280, 2000]} sizes="(max-width: 1360px) 92vw, 1280px" alt="The replay: two concurrent POST /tx/open requests, both answered 200, beside the state the model allows" />
+          </a>
+          <p class="after"><a class="link" href="/replay/">Open this replay</a></p>
+        </div>
+      </section>
+
+      <section class="section section--surface" id="limits" aria-labelledby="limits-h">
+        <div class="wrap">
+          <div class="head">
+            <h2 id="limits-h">What a green does not prove</h2>
+            <p>A check covers the constants you gave it, and a run covers the values and orders it made. The reports have words for the rest.</p>
+          </div>
+          <dl class="words">
+            {words.map((w) => (
+              <div>
+                <dt><code>{w.word}</code><span>{w.where}</span></dt>
+                <dd>{w.says}</dd>
+              </div>
+            ))}
+          </dl>
+          <p class="after"><a class="link" href="/docs/concepts/green/">Read all the limits</a></p>
+        </div>
+      </section>
+
+      <section class="section" id="isolation" aria-labelledby="isolation-h">
+        <div class="wrap">
+          <div class="head">
+            <h2 id="isolation-h">Isolation in two levels</h2>
+            <p>Everything stays on loopback, and secrets leave the evidence through one redaction. Start with a port, and add worktrees when you want specs in parallel.</p>
+          </div>
+          <div class="levels">
+            <article>
+              <h3>Level 1: a service that is there</h3>
+              <p>A URL, or a command that starts the service. Postgres, MySQL and Redis if you have them, and a reset between runs.</p>
+              <div class="frame"><div class="pane__body"><Source code={level1.slice(level1.indexOf('services:'), level1.indexOf('formal:'))} lang="yaml" /></div></div>
+            </article>
+            <article>
+              <h3>Level 2: a slot for each run</h3>
+              <p>Git worktrees, slots locked with <code>flock</code>, shifted ports and a database cloned from a template. It opens <code>pair</code> and <code>mutant</code>.</p>
+              <div class="frame"><div class="pane__body"><Source code={level2} lang="yaml" /></div></div>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="closing" id="start">
+      <div class="wrap">
+        <div class="close">
+          <div class="close__text">
+            <h2>The wallet example, in a minute</h2>
+            <p>A service in one Python file, and a second configuration that starts it with the race. You need Python 3 and Node.js.</p>
+            <a class="btn btn--primary" href="/docs/quickstart/">Read the quickstart</a>
+          </div>
+          <div class="frame close__code"><div class="pane__body"><Source lang="sh" code={`npm install -g anabasis
+git clone --depth 1 ${repository}
+cd anabasis/examples/python-wallet
+anabasis check anabasis/flows/double-click.ts`} /></div></div>
+        </div>
+        <p class="wordmark" lang="grc" aria-hidden="true">ΑΝΑΒΑΣΙΣ</p>
+        <div class="links">
+          <p class="links__about">Xenophon’s <i>Anabasis</i> is the march of ten thousand hoplites up into Persia, and back.</p>
+          <nav aria-label="Documentation"><h3>Documentation</h3><a href="/docs/">Introduction</a><a href="/docs/flows/">Flow files</a><a href="/docs/interleave/">Interleaving</a></nav>
+          <nav aria-label="Reference"><h3>Reference</h3><a href="/docs/reference/cli/">Commands</a><a href="/docs/reference/ci/">GitHub Action</a><a href="/docs/reference/mcp/">MCP server</a></nav>
+          <nav aria-label="Project"><h3>Project</h3><a href={repository}>GitHub</a><a href="https://www.npmjs.com/package/anabasis">npm</a><a href={`${repository}/blob/main/CHANGELOG.md`}>Changelog</a></nav>
+        </div>
+        <p class="legal">MIT License. The TLA+ checker is a vendored copy of <a href="https://github.com/mattzcarey/everystate">everystate</a> by Matt Carey.</p>
+      </div>
+    </footer>
+
+    <script>
+      import '../scripts/page';
+      import { mountHoplite } from '../scripts/hoplite';
+      const live = document.querySelector<HTMLCanvasElement>('.bust__live')!;
+      // Without WebGL 2 the still picture stays.
+      mountHoplite(live, live.dataset.sheet!, document.querySelector<HTMLElement>('.hero')!).catch((error) => console.warn('hoplite:', error));
+    </script>
+  </body>
+</html>

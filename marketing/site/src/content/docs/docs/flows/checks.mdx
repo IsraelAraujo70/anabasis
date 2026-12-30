@@ -1,0 +1,75 @@
+---
+title: Rules, mutants and findings
+description: Say what must never be true, and show that each rule can catch something.
+---
+
+## Rules
+
+```ts
+never('negative balance', () => wallet.available < 0)
+never('debited twice', () => txs.some((tx) => tx.debits > 1))
+```
+
+`check` looks at every state that the flows can reach. When a rule is broken, you get the shortest story that breaks it, with the lines that changed something:
+
+```text title="exit 1"
+anabasis/flows/pay.ts:15  never('negative balance') happens in 2 steps:
+  1. anabasis/flows/pay.ts:9  'pay' tx1  await POST('/pay', { tx })
+       wallet.available: 7 -> 3   (line 11)
+       tx1.status: NONE -> PAID   (line 12)
+  2. anabasis/flows/pay.ts:9  'pay' tx2  await POST('/pay', { tx })
+       wallet.available: 3 -> -1   (line 11)
+       tx2.status: NONE -> PAID   (line 12)
+```
+
+`quiet()` is true when no run is in the middle and no message waits. Use it for a rule that only has to hold at rest. `running(f)` is true while some run waits inside `f`.
+
+## Mutants
+
+A rule that never fails may be a rule that sees nothing. A mutant is a defect put there on purpose, which a rule has to catch:
+
+```ts
+const enough = () => wallet.available >= 4
+
+mutant('pays without looking at the balance', 'negative balance', swap(enough, () => true))
+```
+
+`swap(name, other)` puts `other` in the place of a function or a constant of the file, so the flow stays clean. Each mutant is a check of its own, `<file>.<mutant>`.
+
+For a defect that is not one function, take it as a value: `false` in the design, `true` in the check of the defect.
+
+```ts
+const skipsLock = mutant('does not take the lock', 'debited twice')
+```
+
+`combined(what, [one, other], ...sentences)` is for mutants that break something only together.
+
+:::note
+A mutant that changes only data or rules is refused, exit `3`. One whose data break the rule without the defect fails with `this mutant proves nothing`.
+:::
+
+## Findings
+
+`finding(what, ...sentences)` is a mutant for a bug that is known and still open. Write it when you find the bug, and take it out when you fix it.
+
+## What check warns about
+
+Warnings change no verdict. `check` names what nothing uses, a scenario without an end, and each `return refused()` that never happens in any order: without that guard the design would be the same, so the data are too loose to need it.
+
+## Choose and limit
+
+```sh
+anabasis check anabasis/flows                          # every flow of the folder
+anabasis check pay.ts --name '*balance*'               # some checks, by the names in the report
+anabasis check pay.ts --no-reuse                       # search again
+```
+
+By default a check stops at 10,000,000 states, 300 seconds or 4096 MB. A file that needs more says so:
+
+```ts
+limits({ states: 40_000_000, memoryMb: 16_000 })
+```
+
+A search that did not end is exit `2`. Its message names the field that grows, when it finds one.
+
+A search of a second or more is kept in `~/.cache/anabasis/searches` and not made again while the model is the same. With `CI` in the environment nothing is reused.

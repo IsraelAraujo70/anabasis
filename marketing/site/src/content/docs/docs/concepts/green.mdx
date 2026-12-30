@@ -1,0 +1,73 @@
+---
+title: What a green does not prove
+description: The limits of each command, and the words the reports use for them.
+---
+
+Read this before you trust a pass.
+
+## The limits
+
+**`check` is about the model,** with the constants you gave it. Two transactions that hold say nothing about a third, and nothing about the code.
+
+**`run` and `explore` are about the runs they made.** Other values and other orders were not tried, and `explore` is not exhaustive.
+
+**Only what you read is compared.** A wrong value in a column that nothing reads is not seen.
+
+**The spec is believed about the test:** that a request asks for the action written next to it.
+
+**What you list as unobserved is assumed.** The checker may put an `internal` action wherever it makes the trace fit. An action that is there by mistake hides a bug.
+
+**Races are controlled only in Postgres and MySQL,** with [`interleave`](/docs/interleave/). In memory, in Redis or in queues, a race shows up by chance.
+
+## The words of the reports
+
+### `cause`
+
+Every result that did not pass says whose problem it is.
+
+| `cause` | Meaning |
+| --- | --- |
+| `product` | A proof did not hold, or the service answered a 5xx or went down |
+| `environment` | Containers, database, hooks, ports or healthchecks did not come up |
+| `spec` | The spec is wrong or stale: bad SQL, an undefined variable, a precondition that no longer holds |
+| `limit` | A bound was hit: the checker's limits, or the time budget |
+
+It never changes a verdict or an exit code.
+
+### `not_checked` and `not_tried`
+
+In the [`run` of a flow file](/docs/flows/run/), a rule can be more than held or broken.
+
+| `status` of a rule | Meaning |
+| --- | --- |
+| `held` | Every look could tell, and the service came close to breaking it |
+| `not_tried` | Every look could tell, and nothing came close: a rule about refunds, where nobody refunded |
+| `not_checked` | At least once nobody could tell, because the rule needs a field that nothing reads |
+| `not_reached` | No look got there |
+| `broken` | It happened |
+
+`not_tried` and `not_checked` do not change the exit code. They tell you which scenario is missing.
+
+### A mutant that proves nothing
+
+A `mutant` is a defect that a rule has to catch. When the design breaks the same rule without the defect, the check fails and says `this mutant proves nothing`, because the mutant catches what was already there. `check` also lists each rule that no mutant breaks:
+
+```text
+## No mutant breaks these
+
+Nothing shows that these `never` can catch something:
+
+- anabasis/flows/wallet.ts:51 'debited twice'
+```
+
+### `finding`
+
+A bug that is known and still open. It is false in the design, and its own check has to break the rule. When you fix the bug in the design, that check tells you.
+
+### `gaps`
+
+`explore.json` lists each action that no walk showed the service doing, and why. A map can pass green without ever running its main action. `--require <ACTION>` turns that into a gate, with exit `4`.
+
+## Exit 2 is not a pass
+
+`2` means no answer: a limit, an environment that failed, an order that could not be controlled. CI should treat it as a failure. See [exit codes](/docs/reference/exit-codes/).

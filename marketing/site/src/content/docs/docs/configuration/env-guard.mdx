@@ -1,0 +1,35 @@
+---
+title: env_guard
+description: What a spec may put in the environment of a service, and what it can never reach.
+---
+
+A spec can set variables, and agents write specs. `env_guard` keeps one from reaching a real system. Its defaults are always on, unless you relax them by name.
+
+## Only loopback
+
+URLs of services, of the database and of Redis have to be `127.0.0.1`, `localhost` or `::1`.
+
+Services, stand-ins and hooks get an HTTP proxy that does not answer, `http://127.0.0.1:9`, with loopback left out. A call to the internet through the usual proxy variables fails. `lifecycle.prepare` is the exception, because it installs dependencies.
+
+## Protected names
+
+Variables such as `DATABASE_URL`, `NODE_ENV` and `PATH`, and prefixes such as `AWS_`, `REDIS_`, `KAFKA_` and `POSTGRES`, are refused in a spec unless `allow` names them.
+
+## Credentials look made up
+
+A variable, header or secret that looks like a credential, such as `*_TOKEN`, `*_SECRET` or `*_PASSWORD`, needs a value that starts with `qa-`, `verify-` or `test-`, or is `local` or `test`. A real key pasted in a spec is refused.
+
+## Options
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `dead_proxy` | `http://127.0.0.1:9` | `""` or `null` turns it off |
+| `synthetic_prefixes` | `qa-`, `verify-`, `test-` | How a made-up credential starts |
+| `synthetic_literals` | `local`, `test` | Exact values accepted too |
+| `flag_prefix` | none | `requires.flags` must start with it |
+| `allow`, `deny` | empty | Names or prefixes. `deny` goes first |
+| `allow_non_loopback_services` | `false` | Lets service URLs leave the machine |
+
+:::danger
+`allow_non_loopback_services: true` lets specs write to whatever the URL points to. anabasis resets databases and flushes Redis. Never point it at production.
+:::

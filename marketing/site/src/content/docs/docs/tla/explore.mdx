@@ -1,0 +1,45 @@
+---
+title: explore
+description: Walk a model against the running service, with concurrent requests and calls the model forbids.
+---
+
+```sh
+anabasis explore --spec WalletLedger.tla --map action-map.yaml --out found
+```
+
+`explore` chooses paths of the model by itself and compares the state after each step. It sends requests at the same time, and at about half of the states it asks for something that the model forbids there: the service has to refuse it and change nothing.
+
+A failure is cut down to its shortest form and written as `repro-<n>.yaml`, a spec that fails by itself, with a replay beside it.
+
+## Read the gaps
+
+No bug says only that the walks that ran conformed. `gaps` in `explore.json` lists each action that no walk showed the service doing, with the reason. Make that a gate:
+
+```sh
+anabasis explore --spec WalletLedger.tla --map action-map.yaml --require Refund
+```
+
+When `Refund` was never seen done by the service, the exit code is `4`.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--iterations <N>`, `--max-depth <N>` | How many walks, and how long |
+| `--seed <N>` | The same seed gives the same walks. 42 by default |
+| `--concurrency <0..1>` | How often requests go together. 0.35 by default |
+| `--interleave <N>` | Tries N orders in the database for each burst |
+| `--swarm` | Each walk uses a random half of the actions |
+| `--require <ACTION>` | The service has to be seen doing it |
+| `--budget-min <M>` | Starts no walk after M minutes |
+| `--allow-unanswered <N\|P%>` | Accepts a few walks without an answer. None by default |
+| `--dry-run` | Says what the walks reach, without a service |
+
+## Four false alarms
+
+These come from the map, and none is a bug of the service.
+
+- **The id is born on the server.** Recognize a row by a value the test chose, such as the amount, and not by its position.
+- **The fixture fixes a choice that the model leaves open.** Expect only what the fixture can lead to.
+- **The service accepts a repeat that the model counts once.** Give the call `effect_optional: true`.
+- **Only time decides a race.** Take that start out of the walks with a `CONSTRAINT` in a configuration made for `explore`.

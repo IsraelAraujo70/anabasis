@@ -1,0 +1,74 @@
+---
+title: Models and action maps
+description: Write one flow in TLA+, check every state, and say who does each action.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '@examples/python-wallet/WalletLedger.tla?raw';
+import map from '@examples/python-wallet/action-map.yaml?raw';
+import checks from '@examples/python-wallet/checks.yaml?raw';
+
+This is the stable way, and the one with `explore`, `pair`, `mutant` and suites. The TLA+ checker is inside the binary, a vendored copy of [everystate](https://github.com/mattzcarey/everystate).
+
+1. **Write the model** of one flow, with what must never happen as invariants.
+2. **`check`** walks every state. Most design mistakes show up here.
+3. **Tie the model to the service** in an action map.
+4. **[`explore`](/docs/tla/explore/)** walks the model against the running service.
+5. **What it finds becomes a [spec](/docs/tla/specs/)** that `run` repeats in CI.
+
+## A model
+
+<Code code={model.slice(model.indexOf('OpenAndDebit(t) =='), model.indexOf('Approve(t) =='))} lang="tla" title="Part of WalletLedger.tla" />
+<Code code={model.slice(model.indexOf('AvailableNeverNegative'), model.lastIndexOf('===='))} lang="tla" title="Its invariants" />
+
+```sh
+anabasis check WalletLedger.tla            # exit 0
+anabasis check WalletLedgerNoGuard.tla     # exit 1: the same model without the balance guard
+```
+
+The configuration is `<MODEL>.cfg`, or the one given with `--cfg`. `--deadlock` reports deadlocks, which are off by default.
+
+## Many models
+
+A manifest runs many models with what each one must find. A model that stopped catching its bug then fails.
+
+<Code code={checks} lang="yaml" title="checks.yaml" />
+
+```sh
+anabasis check --manifest checks.yaml --tag smoke --shard 1/4
+```
+
+`violates` names one invariant, and the model has to break exactly that one.
+
+## An action map
+
+An action map says who does each action of the model.
+
+```yaml title="action-map.yaml"
+base: specs/withdrawal.yaml    # takes `requires` and `formal` from this spec
+
+calls:                         # the test asks the service
+  Open: { POST: "api/withdrawals", body: { amount: 1 }, expect: 201 }
+
+internal:                      # the service does it by itself; the read shows it
+  - Settle: { sql: "SELECT status FROM withdrawal", expect: [{ path: 0.status, equals: SETTLED }] }
+
+simulated:                     # the test does it, in place of a provider, a person or the clock
+  BankPays: { sql_write: "UPDATE bank_transfer SET paid = true" }
+```
+
+| Section | Who does it | Counts as coverage |
+| --- | --- | --- |
+| `calls` | The test asks the service | Yes |
+| `internal` | The service, by itself | When a read shows it |
+| `simulated` | The test, in place of something outside | Never |
+
+An `internal` action that nothing shows is assumed wherever it makes the trace fit. List only steps that no request does.
+
+## Read the state
+
+`formal.probes` says how to read the service, and `formal.observe_defaults` which variable of the model each value is. This is the map of the wallet:
+
+<Code code={map.slice(map.indexOf('formal:'), map.indexOf('concurrency:'))} lang="yaml" title="Part of examples/python-wallet/action-map.yaml" />
+
+A map in which nothing reads the state is refused, because any service would pass.

@@ -1,0 +1,84 @@
+---
+title: Quickstart
+description: Check a double click on a wallet, run it for real, and watch a race debit twice.
+---
+
+import { Code, LinkCard, CardGrid } from '@astrojs/starlight/components';
+import flow from '@examples/python-wallet/anabasis/flows/double-click.ts?raw';
+
+The example is a wallet service in one Python file, with a second configuration that starts it with a race. You need Python 3 and Node.js.
+
+```sh
+npm install -g anabasis
+git clone --depth 1 https://github.com/IsraelAraujo70/anabasis
+cd anabasis/examples/python-wallet
+```
+
+## Read the flow
+
+This file says what a request does and what must never happen. The binary reads it and never runs it.
+
+<Code code={flow} lang="ts" title="anabasis/flows/double-click.ts" />
+
+## Check the design
+
+```sh
+anabasis check anabasis/flows/double-click.ts
+```
+
+```text title="exit 0"
+ok      double-click: the `never` does not happen (4 states, 5ms)
+ok      double-click.does_not_look_at_whether_it_is_new: breaks 'debited twice', as it must (4 states, 1ms)
+ok      double-click.a_double_click_debits_once: the design gets to its end, and every `expect` holds in every order (6 states, 3ms)
+```
+
+Three checks came out of one file. The design holds in every order of the requests. The mutant, a defect put there on purpose, is caught by the rule. The regression can be followed to its end. No service was started.
+
+## Run it against the service
+
+```sh
+anabasis run anabasis/flows/double-click.ts
+```
+
+```text title="exit 0"
+✓ a double click debits once — passed  (anabasis/flows/double-click.ts:22)
+    read wallet.available = 6
+    1 of 1 `never` held
+```
+
+anabasis started the service, sent the two requests together, read `/state` after each step and held the rule to what it read.
+
+## Run it with the race
+
+```sh
+anabasis --config anabasis-buggy.yaml run anabasis/flows/double-click.ts
+```
+
+```text title="exit 1"
+✗ a double click debits once — FAILED  (anabasis/flows/double-click.ts:22)
+    anabasis/flows/double-click.ts:23  await together(open('t1'), open('t1'))
+    never 'debited twice' (anabasis/flows/double-click.ts:18) happened
+      txs[t1].debits = 2  ← GET /state → debits.t1
+```
+
+The design is right and this service is wrong. That difference is what the tool is for.
+
+## Let explore find it
+
+`explore` needs no scenario. It walks a TLA+ model against the service and writes what it finds as a spec.
+
+```sh
+# Finds a debit made twice: exit 1
+anabasis --config anabasis-buggy.yaml explore --spec WalletLedger.tla --map action-map.yaml --out found
+
+# The spec fails on the service with the race, and passes on the right one
+anabasis --config anabasis-buggy.yaml run found/repro-1.yaml
+anabasis run found/repro-1.yaml
+```
+
+Open `found/repro-1-replay.html` to see each request beside the state of the model, or [open the one from our run](/replay/).
+
+<CardGrid>
+  <LinkCard title="Write a flow" href="/docs/flows/" description="The words of a flow file, one by one." />
+  <LinkCard title="Add it to your repository" href="/docs/install/" description="init, the first spec and the agent skill." />
+</CardGrid>

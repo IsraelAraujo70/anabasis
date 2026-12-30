@@ -1,0 +1,64 @@
+---
+title: Interleaving
+description: Decide which of two concurrent requests moves, one database command at a time.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import spec from '@examples/pg-race/specs/double-charge.yaml?raw';
+
+Two requests sent together meet in a window of less than a millisecond only by luck. With `interleave`, anabasis puts a proxy between the service and Postgres or MySQL and decides which request moves. The proxy only delays messages, so every order it makes is one the service can meet by itself.
+
+## Search for an order
+
+<Code code={spec} lang="yaml" title="examples/pg-race/specs/double-charge.yaml" />
+
+```text title="exit 1"
+'charged-once': 0.charges: expected 1, got 2; order of 'charge-twice': [1, 2, 2, 2, 2, 1, 1, 1]
+```
+
+Request 1 read the order, request 2 did everything, and request 1 went on with what it had read.
+
+The search first runs one request after the other. Then it stops a request before each of its commands and lets the other run to its end, and then it tries pairs of switches. It ends at the first order that fails.
+
+## Repeat one order
+
+```yaml
+interleave: { order: [1, 2, 2, 2, 2, 1, 1, 1] }
+```
+
+After the fix, Postgres may refuse the order: request 2 waits for the row. The run goes on with what is possible, and `lock_waits` counts those commands.
+
+| Field | Meaning |
+| --- | --- |
+| `schedules` | How many orders to try, 1 to 500. Each one is a clean run |
+| `seed` | Shuffles the orders that have the same number of switches |
+| `order` | One order, with the requests numbered from 1 |
+
+## Set it up
+
+- `database` in `anabasis.yaml`, and services that anabasis starts.
+- A variable of the service that holds the `postgres://` or `mysql://` URL. It gets the address of the proxy.
+- A service that takes the port by itself gets `{{interleave.port}}`.
+- For MySQL, a `database.admin_url` ([details](/docs/mysql/#interleaving)).
+
+`BEGIN`, `SAVEPOINT`, `RELEASE`, `SET` and `SHOW` are not counted as commands.
+
+## Where else it works
+
+`explore --interleave <N>` puts it on every burst, and each repro has the order that failed. In a [flow file](/docs/flows/run/#together), `together` uses it whenever there is a database.
+
+## What a green covers
+
+A pass that did not try every single switch says how many it tried:
+
+```text
+'charge-twice': only 5 of 54 single switches were tried, so a race at a command that was never switched was not looked for; raise schedules to 55 or more to try them all, or change seed to try others
+```
+
+When the order was not controlled, the result is exit `2` and never a pass. The usual reasons: a connection pool of 1, a lock in memory or in Redis, or a service that asks for TLS, which the proxy does not have.
+
+## Limits
+
+- Only database commands are ordered. What a request does in Redis, in a queue or in memory runs when it runs.
+- Each order is a clean run: 20 orders of a service that takes 10 s to start are more than 3 minutes. [`reuse_environment`](/docs/configuration/isolation/#reuse-the-environment) lets them share the services.
+- A connection pooler between the service and the database hides which connection waits for which.

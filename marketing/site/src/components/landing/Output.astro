@@ -1,0 +1,15 @@
+---
+// What a command printed. Only the colour is ours.
+const { text } = Astro.props as { text: string };
+const kind = (line: string) =>
+  /^(✓|ok )/.test(line) ? 'pass' : /^✗/.test(line) ? 'fail' : /happened$|= 2 /.test(line) ? 'fail soft' : /^\s/.test(line) ? 'dim' : '';
+---
+<pre class="output"><code>{text.split('\n').map((line) => <span class={`row ${kind(line)}`} style={`--in:${line.match(/^\s*/)![0].length}`}>{line.trimStart()}</span>)}</code></pre>
+
+<style>
+  .output { margin: 0; font: 400 13px/1.65 var(--font-mono); color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .row { display: block; padding-left: calc((var(--in) + 2) * 1ch); text-indent: -2ch; }
+  .pass { color: var(--pass); }
+  .fail { color: var(--fail); }
+  .dim { color: var(--muted); }
+</style>

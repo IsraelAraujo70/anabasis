@@ -1,0 +1,47 @@
+---
+title: pair, mutant, compare
+description: Show that a spec catches the bug, and hold a new system to the old one.
+---
+
+`pair` and `mutant` need [level 2](/docs/configuration/isolation/): they build the service from commits, in worktrees of their own.
+
+## pair
+
+A regression is worth something when it fails on the commit with the bug and passes on the fix.
+
+```sh
+anabasis pair specs/double-charge.yaml --before main --after fix/double-charge
+```
+
+It runs the spec twice on each side, from a clean state. The verdict is `Valid`, `DoesNotFailBefore`, `DoesNotPassAfter`, `Flaky` or `Inconclusive`. A [file of tests](/docs/tests/) works too, with `--name` to choose one test.
+
+## mutant
+
+When there is no commit with the bug, plant it with a patch:
+
+```sh
+anabasis mutant specs/double-charge.yaml --mutant mutants/no-lock.diff
+anabasis mutant specs --mutant mutants --min-score 80
+```
+
+A mutant is killed when a step fails or the model does not allow what was read. With a folder, the report separates the two in `concrete_score_pct` and `formal_score_pct`.
+
+Patches are checked before a worktree is made. By default they cannot touch lockfiles, manifests, hidden files or `anabasis.yaml`, nor add an import, `process.env` or a URL. `mutant.allow_paths` narrows it further.
+
+## compare
+
+For a system that takes the place of another one: the same specs against both, each with a database of its own.
+
+```sh
+anabasis --config legacy.yaml run specs --out report/legacy
+anabasis --config rewrite.yaml run specs --out report/rewrite
+anabasis compare report/legacy report/rewrite --ignore rented_at
+```
+
+`compare` starts nothing. It reads the evidence of the two runs and compares every answer and every row, also what no `expect` looks at. In [`examples/mysql-rental`](https://github.com/IsraelAraujo70/anabasis/tree/main/examples/mysql-rental), a rewrite that forgets to write a table passes its specs, and `compare` finds it:
+
+```text title="exit 1"
+| what was written down | `rows.length` | `2` | `0` |
+```
+
+`--ignore <FIELD>` leaves out a field that has to be different, such as a time. The report says how many values each one left out.
