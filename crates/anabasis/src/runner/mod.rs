@@ -93,9 +93,9 @@ impl Outcome {
     /// Maps a run outcome to the v2 CLI exit code contract (Section 6.3).
     pub fn exit_code(self) -> u8 {
         match self {
-            Outcome::Pass => crate::cli::EXIT_OK,
-            Outcome::Fail => crate::cli::EXIT_FAIL,
-            Outcome::Inconclusive => crate::cli::EXIT_INCONCLUSIVE,
+            Outcome::Pass => crate::exit::EXIT_OK,
+            Outcome::Fail => crate::exit::EXIT_FAIL,
+            Outcome::Inconclusive => crate::exit::EXIT_INCONCLUSIVE,
         }
     }
 }

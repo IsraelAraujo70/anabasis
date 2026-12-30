@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::cause::Cause;
-use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::config::ProjectConfig;
+use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::formal::{self, FormalReport, FormalStatus};
 use crate::lifecycle::Workbench;
 use crate::runner::Outcome;

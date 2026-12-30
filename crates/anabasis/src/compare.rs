@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
 
-use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
+use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 use crate::markdown::md_prose;
 use crate::redact::{self, REDACTED, REDACTED_JWT};
 use crate::replay::ReplayIndex;

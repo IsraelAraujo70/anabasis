@@ -19,38 +19,7 @@ use crate::redact;
 /// How long the service may take to send a request that it began.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What a file of `providers/` says.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StandIn {
-    pub name: String,
-    /// The variable of the service with its address.
-    pub env_var: String,
-    pub routes: Vec<Route>,
-    /// The scenario chooses its answers. Otherwise each route gives its first one.
-    pub holds: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Route {
-    pub method: String,
-    /// `/charges/{id}`
-    pub path: String,
-    pub answers: Answers,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Answers {
-    Always(Reply),
-    /// By name, in the order of the file.
-    OneOf(Vec<(String, Reply)>),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Reply {
-    pub status: u16,
-    /// With `{id}` of the path and `{body.x}` of the request.
-    pub body: Value,
-}
+pub use anabasis_core::stand_in::{Answers, Reply, Route, StandIn};
 
 /// A call that waits for its answer.
 struct Held {

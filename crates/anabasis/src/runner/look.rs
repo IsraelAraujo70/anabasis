@@ -23,7 +23,7 @@ pub(super) fn step_look(
     ctx: &mut ExecCtx<'_>,
     step: &LookStep,
 ) -> (StepOutcome, Value, Value, Value) {
-    let look = &step.look;
+    let look: &Look = step.look.get();
     let asks = look.asks(ctx.config.database_kind());
     let started = Instant::now();
     let mut looks = 0u32;

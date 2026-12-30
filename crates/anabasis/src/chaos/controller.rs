@@ -17,12 +17,12 @@ use super::callback::{
     apply_reorder, deliver_rendered_callback, render_callback, summarize_deliveries,
 };
 use super::proxy::{accept_loop, interruptible_sleep};
-use super::rules::{
+use super::{MAX_CHAOS_DELAY_MS, MAX_DUPLICATE_TIMES, MIN_DUPLICATE_TIMES};
+use anabasis_core::chaos::{
     ChaosCallRecord, ChaosCallback, ChaosFault, ChaosProviderConfig, ChaosRecord, ChaosRoute,
     DeliverySummary, validate_chaos_callback, validate_chaos_fault, validate_chaos_provider,
     validate_chaos_provider_env, validate_reorder_permutation, validate_route_pattern,
 };
-use super::{MAX_CHAOS_DELAY_MS, MAX_DUPLICATE_TIMES, MIN_DUPLICATE_TIMES};
 
 // -----------------------------------------------------------------------------
 // Runtime state & handles

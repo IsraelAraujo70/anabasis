@@ -553,7 +553,7 @@ fn write_clock_file_atomic(root_dir: &Path, rel_path: &str, payload: &Value) -> 
     }
 
     let content = format!("{}\n", serde_json::to_string_pretty(payload)?);
-    crate::tla_check::write_atomic(&target, content)
+    anabasis_core::files::write_atomic(&target, content)
 }
 
 fn step_clock_http(

@@ -1,0 +1,30 @@
+[package]
+name = "anabasis-flow"
+description = "Reads a TypeScript flow file or file of tests with oxc, and writes its TLA+ model; nothing is run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://github.com/IsraelAraujo70/anabasis"
+keywords = ["tla-plus", "formal-verification", "conformance", "testing"]
+categories = ["development-tools"]
+include = ["src/**/*.rs", "LICENSE"]
+
+[dependencies]
+anabasis-core.workspace = true
+anyhow.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

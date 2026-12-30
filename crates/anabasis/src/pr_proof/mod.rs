@@ -45,7 +45,7 @@ use crate::lifecycle::sha256_hex;
 use crate::mutant_suite::MutantSuiteOutput;
 use crate::redact;
 use crate::suite::SuiteOutput;
-use crate::tla_check::write_atomic;
+use anabasis_core::files::write_atomic;
 
 pub use self::delta::compute_formal_coverage_deltas;
 pub use self::hash::compute_bundle_sha256_from_value;

@@ -27,12 +27,9 @@ use crate::runner::RunResult;
 use crate::spec::{HttpMethod, HttpRequest, ReproductionSpec, Step};
 use crate::suite::{SuiteListOutput, SuiteOutput};
 
-pub const EXIT_OK: u8 = 0;
-pub const EXIT_FAIL: u8 = 1;
-pub const EXIT_INCONCLUSIVE: u8 = 2;
-pub const EXIT_INVALID_INPUT: u8 = 3;
-/// `explore --require`: no bug, but an action that had to happen was never seen done.
-pub const EXIT_NOT_OBSERVED: u8 = 4;
+pub use anabasis_core::exit::{
+    EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_NOT_OBSERVED, EXIT_OK,
+};
 
 /// Check a TLA+ model of a backend, hold the running service to it, and keep what breaks as a YAML regression.
 #[derive(Debug, Parser)]

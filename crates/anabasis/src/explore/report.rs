@@ -16,7 +16,7 @@ use crate::redact;
 use crate::runner::RunResult;
 use crate::suite::format_duration_ms;
 use crate::synthesize::ActionMap;
-use crate::tla_check::write_atomic;
+use anabasis_core::files::write_atomic;
 
 use super::SeenActions;
 use super::compile::FORBIDDEN_STEP_PREFIX;
@@ -237,10 +237,10 @@ impl ExploreReport {
     /// - `0` otherwise.
     pub fn exit_code(&self) -> u8 {
         match self.verdict() {
-            ExploreStatus::Pass => crate::cli::EXIT_OK,
-            ExploreStatus::Fail => crate::cli::EXIT_FAIL,
-            ExploreStatus::Inconclusive => crate::cli::EXIT_INCONCLUSIVE,
-            ExploreStatus::NotObserved => crate::cli::EXIT_NOT_OBSERVED,
+            ExploreStatus::Pass => crate::exit::EXIT_OK,
+            ExploreStatus::Fail => crate::exit::EXIT_FAIL,
+            ExploreStatus::Inconclusive => crate::exit::EXIT_INCONCLUSIVE,
+            ExploreStatus::NotObserved => crate::exit::EXIT_NOT_OBSERVED,
         }
     }
 

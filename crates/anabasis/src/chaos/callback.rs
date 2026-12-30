@@ -11,7 +11,7 @@ use crate::runner::method_name;
 
 use super::MAX_CALLBACK_RESPONSE_BYTES;
 use super::controller::{ChaosServerInner, RenderedCallback};
-use super::rules::{CallbackDeliveryRecord, ChaosCallback, DeliverySummary};
+use anabasis_core::chaos::{CallbackDeliveryRecord, ChaosCallback, DeliverySummary};
 
 static REQUEST_BODY_PLACEHOLDER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(r"\{\{request\.body(?:\.([A-Za-z0-9_.-]+))?\}\}").unwrap()

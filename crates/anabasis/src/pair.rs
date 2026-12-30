@@ -99,9 +99,11 @@ impl PairVerdict {
     /// Maps the pair verdict to the v2 CLI exit code contract (Section 6.3).
     pub fn exit_code(self) -> u8 {
         match self {
-            Self::Valid => crate::cli::EXIT_OK,
-            Self::DoesNotFailBefore | Self::DoesNotPassAfter | Self::Flaky => crate::cli::EXIT_FAIL,
-            Self::Inconclusive => crate::cli::EXIT_INCONCLUSIVE,
+            Self::Valid => crate::exit::EXIT_OK,
+            Self::DoesNotFailBefore | Self::DoesNotPassAfter | Self::Flaky => {
+                crate::exit::EXIT_FAIL
+            }
+            Self::Inconclusive => crate::exit::EXIT_INCONCLUSIVE,
         }
     }
 }
@@ -456,7 +458,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
+    use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
     use crate::formal::FormalStatus;
     use crate::spec::FormalMode;
 

@@ -1,0 +1,28 @@
+[package]
+name = "anabasis-formal"
+description = "Checks a TLA+ model with the everystate engine and holds a trace of the service to it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://github.com/IsraelAraujo70/anabasis"
+keywords = ["tla-plus", "formal-verification", "conformance", "testing"]
+categories = ["development-tools"]
+include = ["src/**/*.rs", "LICENSE"]
+
+[dependencies]
+anabasis-core.workspace = true
+anabasis-flow.workspace = true
+anyhow.workspace = true
+everystate.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

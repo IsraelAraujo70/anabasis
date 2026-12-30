@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cause::Cause;
-use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_OK};
 use crate::config::DatabaseKind;
+use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_INVALID_INPUT, EXIT_OK};
 use crate::flow::FlowFile;
 use crate::flow::look::{NotRead, Read, Said, Seen, Verdict};
 use crate::interleave::InterleaveSummary;
@@ -952,6 +952,6 @@ impl FlowRun {
     /// Writes `flow-run.json` in the folder of the evidence.
     pub(super) fn write(&self, out: &Path) -> Result<()> {
         let text = redact::redact_text(&serde_json::to_string_pretty(self)?);
-        crate::tla_check::write_atomic(&out.join("flow-run.json"), &text)
+        anabasis_core::files::write_atomic(&out.join("flow-run.json"), &text)
     }
 }

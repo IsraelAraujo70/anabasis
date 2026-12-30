@@ -210,7 +210,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         Vec::new(),
         tmp.path().to_path_buf(),
     );
-    assert_eq!(pass_report.exit_code(), crate::cli::EXIT_OK);
+    assert_eq!(pass_report.exit_code(), crate::exit::EXIT_OK);
     assert_eq!(pass_report.coverage_pct, 100.0);
     assert!(pass_report.uncovered_actions.is_empty());
 
@@ -220,7 +220,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         ..pass_report.clone()
     }
     .with_own_warnings();
-    assert_eq!(some.exit_code(), crate::cli::EXIT_OK);
+    assert_eq!(some.exit_code(), crate::exit::EXIT_OK);
     assert!(some.warnings[0].starts_with("11 of 12 walks that passed read nothing"));
     assert!(
         some.render_markdown()
@@ -230,14 +230,14 @@ fn explore_report_json_markdown_and_exit_codes() {
         read_nothing: 12,
         ..pass_report.clone()
     };
-    assert_eq!(none.exit_code(), crate::cli::EXIT_INCONCLUSIVE);
+    assert_eq!(none.exit_code(), crate::exit::EXIT_INCONCLUSIVE);
     // The test did it all: the result is as before, and says so.
     let own = ExploreReport {
         covered_actions: Vec::new(),
         ..pass_report.clone()
     }
     .with_own_warnings();
-    assert_eq!(own.exit_code(), crate::cli::EXIT_OK);
+    assert_eq!(own.exit_code(), crate::exit::EXIT_OK);
     assert!(own.warnings[0].starts_with("no action was seen done by the service"));
     assert!(own.warnings[0].ends_with("`gaps` says why"));
     assert!(
@@ -323,7 +323,7 @@ fn explore_report_json_markdown_and_exit_codes() {
             }],
             tmp.path().to_path_buf(),
         );
-    assert_eq!(bug_report.exit_code(), crate::cli::EXIT_FAIL);
+    assert_eq!(bug_report.exit_code(), crate::exit::EXIT_FAIL);
 
     let json_str = serialize_redacted_json(&bug_report).unwrap();
     assert!(!json_str.contains("eyJhbGci"));
@@ -410,7 +410,7 @@ fn explore_report_json_markdown_and_exit_codes() {
         Vec::new(),
         tmp.path().to_path_buf(),
     );
-    assert_eq!(inc_report.exit_code(), crate::cli::EXIT_INCONCLUSIVE);
+    assert_eq!(inc_report.exit_code(), crate::exit::EXIT_INCONCLUSIVE);
 }
 
 #[test]
@@ -1058,11 +1058,11 @@ fn a_required_action_that_the_service_was_not_seen_doing_is_not_green() {
         ..SeenActions::default()
     };
     let plain = build(&seen);
-    assert_eq!(plain.exit_code(), crate::cli::EXIT_OK);
+    assert_eq!(plain.exit_code(), crate::exit::EXIT_OK);
 
     let required = ["Refund".to_string(), "OpenAndDebit".to_string()];
     let report = build(&seen).require(&required);
-    assert_eq!(report.exit_code(), crate::cli::EXIT_NOT_OBSERVED);
+    assert_eq!(report.exit_code(), crate::exit::EXIT_NOT_OBSERVED);
     assert_eq!(report.missing_required.len(), 1);
     assert_eq!(report.missing_required[0].action, "Refund");
     assert_eq!(
@@ -1083,7 +1083,7 @@ fn a_required_action_that_the_service_was_not_seen_doing_is_not_green() {
         ..SeenActions::default()
     };
     let report = build(&simulated).require(&required);
-    assert_eq!(report.exit_code(), crate::cli::EXIT_NOT_OBSERVED);
+    assert_eq!(report.exit_code(), crate::exit::EXIT_NOT_OBSERVED);
 
     // Seen by the service: green again. A bug still outranks it.
     let all = SeenActions {
@@ -1091,16 +1091,16 @@ fn a_required_action_that_the_service_was_not_seen_doing_is_not_green() {
         ..SeenActions::default()
     };
     let report = build(&all).require(&required);
-    assert_eq!(report.exit_code(), crate::cli::EXIT_OK);
+    assert_eq!(report.exit_code(), crate::exit::EXIT_OK);
     assert!(report.missing_required.is_empty());
     let mut bug = build(&seen).require(&required);
     bug.bugs_found = 1;
-    assert_eq!(bug.exit_code(), crate::cli::EXIT_FAIL);
+    assert_eq!(bug.exit_code(), crate::exit::EXIT_FAIL);
 
     // Nothing passed: the environment is to blame, not the action.
     let mut none = build(&seen).require(&required);
     none.passed_runs = 0;
-    assert_eq!(none.exit_code(), crate::cli::EXIT_INCONCLUSIVE);
+    assert_eq!(none.exit_code(), crate::exit::EXIT_INCONCLUSIVE);
 }
 
 #[test]
@@ -1210,7 +1210,7 @@ fn walks_without_an_answer_are_not_green_unless_the_caller_accepts_them() {
         report.allow_unanswered = allow.parse().unwrap();
         report
     };
-    use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_NOT_OBSERVED, EXIT_OK};
+    use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_NOT_OBSERVED, EXIT_OK};
     let limit = |n| no_answers(Cause::Limit, n);
     for (walks, unanswered, allow, exit) in [
         (25, limit(0), "0", EXIT_OK),

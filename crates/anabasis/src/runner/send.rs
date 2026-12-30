@@ -425,7 +425,8 @@ fn go_on(
     if alone && ctx.pending.is_empty() {
         return Ok("the call of the test ended".into());
     }
-    let asks = s.look.asks(ctx.config.database_kind());
+    let look: &crate::flow::look::Look = s.look.get();
+    let asks = look.asks(ctx.config.database_kind());
     let mut last: Option<(Vec<Value>, Instant)> = None;
     let started = Instant::now();
     loop {
@@ -435,7 +436,7 @@ fn go_on(
         let came = take_responses(ctx);
         let news = !came.is_empty();
         responses.extend(came);
-        let now: Vec<Value> = match fetch_all(ctx, &s.look, &asks) {
+        let now: Vec<Value> = match fetch_all(ctx, look, &asks) {
             Ok(came) => (came.iter())
                 .map(|(ask, came)| json!([shown_ask(ask), format!("{came:?}")]))
                 .collect(),

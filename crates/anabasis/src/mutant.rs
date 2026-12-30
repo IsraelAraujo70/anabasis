@@ -136,9 +136,9 @@ impl MutantVerdict {
     /// Maps the mutant verdict to the v2 CLI exit code contract (Section 6.3).
     pub fn exit_code(self) -> u8 {
         match self {
-            Self::Kills => crate::cli::EXIT_OK,
-            Self::Survives | Self::DoesNotPassClean | Self::Flaky => crate::cli::EXIT_FAIL,
-            Self::Inconclusive => crate::cli::EXIT_INCONCLUSIVE,
+            Self::Kills => crate::exit::EXIT_OK,
+            Self::Survives | Self::DoesNotPassClean | Self::Flaky => crate::exit::EXIT_FAIL,
+            Self::Inconclusive => crate::exit::EXIT_INCONCLUSIVE,
         }
     }
 }
@@ -969,8 +969,8 @@ pub fn render_card(spec: &ReproductionSpec, output: &MutantOutput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
     use crate::config::ProjectConfig;
+    use crate::exit::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
     use crate::formal::FormalStatus;
     use crate::lifecycle::git;
     use crate::runner::{FormalSummary, RunResult};

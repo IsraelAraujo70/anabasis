@@ -30,7 +30,7 @@ use crate::markdown::{md_inline_code, md_prose};
 use crate::redact;
 use crate::runner::FORGED_IP_NOTICE;
 use crate::spec::{ReproductionSpec, Role, Step};
-use crate::tla_check::write_atomic;
+use anabasis_core::files::write_atomic;
 
 /// Schema format version written to `replay.json`.
 pub const FORMAT_VERSION: u32 = 2;

@@ -11,8 +11,8 @@ use crate::runner::method_name;
 
 use super::callback::{apply_reorder, deliver_rendered_callback, now_epoch_ms, render_callback};
 use super::controller::{ActiveFaultRule, ChaosServerInner, RenderedCallback};
-use super::rules::{ChaosCallRecord, ChaosCallback, ChaosFault, ChaosRoute};
 use super::{MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES};
+use anabasis_core::chaos::{ChaosCallRecord, ChaosCallback, ChaosFault, ChaosRoute};
 
 // -----------------------------------------------------------------------------
 // Pure-Rust HTTP/1.1 loopback accept loop & request handling
