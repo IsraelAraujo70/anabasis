@@ -1,0 +1,26 @@
+---
+// The words of the film, each with what it means here and the page that says how.
+const does = [
+  ['Black box', 'It looks at the service from outside: HTTP, database, queues and logs.', '/docs/concepts/layers/'],
+  ['End to end', 'Real requests, the real database, and the state read after each step.', '/docs/flows/run/'],
+  ['TLA+', 'The checker is inside the binary, and writes the model from your TypeScript.', '/docs/flows/'],
+  ['API tests', 'Calls, and what is expected of them.', '/docs/tests/'],
+  ['Races', 'Requests at the same moment, in every order.', '/docs/interleave/'],
+  ['Retries', 'A message that fails, comes back, and ends in the dead-letter queue.', '/docs/flows/providers/#queues'],
+  ['Webhooks', 'What a provider tells you, also late and also twice.', '/docs/flows/run/#triggers'],
+  ['Queues', 'Topics and consumers in a flow, and the jobs of BullMQ in a test.', '/docs/flows/providers/#queues'],
+  ['Crashes', 'In the design, the process may die in the middle.', '/docs/flows/providers/#what-may-go-wrong'],
+  ['Providers', 'A stand-in answers for the bank, when you say so.', '/docs/flows/providers/#providers'],
+  ['Regressions', 'A bug that was found, kept so that it does not come back.', '/docs/flows/scenarios/'],
+  ['Any language', 'Your service is never imported. Only what it answers and writes matters.', '/docs/concepts/layers/'],
+];
+---
+
+<section class="does" id="does" aria-labelledby="does-h">
+  <div class="wrap">
+    <h2 class="hide" id="does-h">What anabasis does</h2>
+    <ul>
+      {does.map(([word, says, href]) => <li><a href={href}><b>{word}</b><span>{says}</span></a></li>)}
+    </ul>
+  </div>
+</section>

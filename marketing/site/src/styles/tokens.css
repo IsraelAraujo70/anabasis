@@ -1,5 +1,6 @@
-/* Neutral grounds and one white button. A colour always means something: blue is request 1, red is
-   a failure and green is a pass. */
+/* Neutral grounds and one white button. A colour always means something: blue is request 1, green
+   is a pass and gold, the one of the launch film, is what to look at: the failure, and what we take.
+   `--fail` is for words. `--gold` is a surface, and its words are `--on-gold`. */
 :root {
   --font-text: 'Host Grotesk Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'Commit Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
@@ -14,7 +15,9 @@
   --muted: #97979f;
   --one: #6f8cff;
   --pass: #49c98a;
-  --fail: #ff6a57;
+  --fail: #f0b03f;
+  --gold: #f0b03f;
+  --on-gold: #111113;
   --action: #f2f1ee;
   --action-ink: #0a0a0b;
   --link: #9db0ff;
@@ -32,7 +35,7 @@
   --muted: #5f5f66;
   --one: #3f5fe8;
   --pass: #0f7a48;
-  --fail: #cf2f1b;
+  --fail: #7a4f00;
   --action: #111113;
   --action-ink: #f6f5f1;
   --link: #2f4bd0;

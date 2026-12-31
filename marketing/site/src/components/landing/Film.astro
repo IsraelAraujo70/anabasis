@@ -1,0 +1,35 @@
+---
+// The launch film (marketing/video). It plays only when asked, with its sound. Without scripts it is
+// a plain video with the controls of the browser.
+---
+
+<section class="film" id="film" aria-labelledby="film-h">
+  <div class="wrap">
+    <h2 class="hide" id="film-h">The film</h2>
+    <div class="film__frame">
+      <video src="/film/anabasis.mp4" poster="/film/poster.jpg" width="1600" height="900" preload="none" playsinline controls aria-label="What anabasis does, in 56 seconds. All that is said is on the screen."></video>
+      <button class="film__play" type="button" hidden>
+        <span><b>Watch the film</b><small>56 s, with sound</small></span>
+        <i><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M7 4.2v15.6a.9.9 0 0 0 1.380.76l12-7.8a.9.9 0 0 0 0-1.52l-12-7.8A.9.9 0 0 0 7 4.2Z" /></svg></i>
+      </button>
+    </div>
+  </div>
+</section>
+
+<script>
+  const video = document.querySelector<HTMLVideoElement>('.film video')!;
+  const play = document.querySelector<HTMLButtonElement>('.film__play')!;
+  video.controls = false;
+  play.hidden = false;
+  play.addEventListener('click', () => {
+    video.controls = true;
+    play.hidden = true;
+    video.focus();
+    void video.play();
+  });
+  video.addEventListener('ended', () => {
+    video.load(); // back to the poster
+    video.controls = false;
+    play.hidden = false;
+  });
+</script>

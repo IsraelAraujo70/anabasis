@@ -4,8 +4,12 @@ import '../styles/tokens.css';
 import '../styles/landing.css';
 import { getImage } from 'astro:assets';
 import Mark from '../components/Mark.astro';
+import Does from '../components/landing/Does.astro';
 import Failure from '../components/landing/Failure.astro';
+import Film from '../components/landing/Film.astro';
+import Folder from '../components/landing/Folder.astro';
 import Proofs from '../components/landing/Proofs.astro';
+import Pyramid from '../components/landing/Pyramid.astro';
 import Race from '../components/landing/Race.astro';
 import sheet from '../assets/herakles.webp';
 import still from '../assets/herakles-still.webp';
@@ -14,6 +18,7 @@ const repository = 'https://github.com/IsraelAraujo70/anabasis';
 const title = 'anabasis: model checking for your running backend';
 const description = 'Check the design of a backend in every order of events, then hold the running service and its database to it. One Rust binary, for a service in any language.';
 const share = Astro.site ? new URL('/share.png', Astro.site) : '/share.png';
+const film = Astro.site ? new URL('/film/anabasis.mp4', Astro.site) : '/film/anabasis.mp4';
 const picture = await getImage({ src: still, format: 'webp', width: 1152 });
 
 const checks = [
@@ -39,6 +44,11 @@ const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, '
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:image" content={share} />
+    <meta property="og:video" content={film} />
+    {Astro.site && <meta property="og:video:secure_url" content={film} />}
+    <meta property="og:video:type" content="video/mp4" />
+    <meta property="og:video:width" content="1600" />
+    <meta property="og:video:height" content="900" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#0a0a0b" />
     {Astro.site && <link rel="canonical" href={Astro.site} />}
@@ -82,8 +92,12 @@ const start = ['npm install -g anabasis', `git clone --depth 1 ${repository}`, '
         </div>
       </section>
 
-      <Race />
+      <Film />
+      <Pyramid />
+      <Does />
+      <Folder />
       <Proofs />
+      <Race />
 
       <section class="sight" id="limits" aria-labelledby="limits-h">
         <div class="wrap">

@@ -3,24 +3,32 @@
 // were recorded, and everything shown comes from that recording (src/data/orders.ts).
 import { asWritten, withLock } from '../../data/orders';
 const runs = { written: asWritten, locked: withLock };
-const places = ['after COMMIT', 'after SELECT', 'after INSERT', 'after UPDATE'];
+const places = ['after it is done', 'after it asked', 'after it charged', 'after it marked the order paid'];
 const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
+/** What each command says. The script below changes it with the order. */
+const words = { one: ['Paid yet? No.', 'Charge.', 'Mark it paid.', 'Done.'], two: ['Paid yet? Yes.', '', '', 'Leave it.'] };
 ---
 
 <section class="race light" id="race" aria-labelledby="race-h" data-moment="race">
   <div class="wrap">
-    <h2 id="race-h">Find the order that charges twice. <span>Drag request&nbsp;2 into request&nbsp;1.</span></h2>
+    <div class="race__head">
+      <div>
+        <h2 id="race-h">For example, one order charged twice</h2>
+        <p class="under">Somebody clicks twice, and two requests arrive. Drag request&nbsp;2 into request&nbsp;1.</p>
+      </div>
+      <button class="sql" type="button" aria-expanded="false">Show the SQL</button>
+    </div>
 
     <div class="stage" data-runs={JSON.stringify(runs)} data-stop="1" data-service="written">
       <div class="lanes">
         <p class="lane-name one">Request 1</p>
         <p class="lane-name two">Request 2</p>
         <div class="track track--one">
-          {commands.map((sql, i) => <div class="cmd one" data-sql={sql} style={`--at:${i};--span:1`}><b>{sql}</b><small></small></div>)}
+          {commands.map((sql, i) => <div class="cmd one" data-sql={sql} style={`--at:${i};--span:1`}><b>{words.one[i]}</b><small>{sql}</small></div>)}
         </div>
         <div class="track track--two">
           <div class="train" role="slider" tabindex="0" aria-label="Where request 2 goes in" aria-valuemin="1" aria-valuemax="4" aria-valuenow="4" aria-valuetext={places[0]}>
-            {commands.map((sql, i) => <div class="cmd two" data-sql={sql} style={`--at:${i};--span:1`}><b>{sql}</b><small></small></div>)}
+            {commands.map((sql, i) => <div class="cmd two" data-sql={sql} data-off={words.two[i] ? undefined : ''} style={`--at:${i};--span:1`}><b>{words.two[i]}</b><small>{sql}</small></div>)}
             <span class="grip" aria-hidden="true"><svg viewBox="0 0 32 14" width="32" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2 2 7l5 5M25 2l5 5-5 5M2 7h28" /></svg></span>
           </div>
         </div>
@@ -32,30 +40,30 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
           <p class="count__what"><span data-out="what">charge</span><small data-out="exit">Pass, exit 0</small></p>
         </div>
         <div class="table">
-          <p>SELECT * FROM charges</p>
-          <div class="tr th"><span>id</span><span>order_id</span><span>answer</span></div>
-          <div class="tr"><span>1</span><span>1</span><span>201</span></div>
-          <div class="tr second" data-out="second"><span>2</span><span>1</span><span>201</span></div>
-          <div class="tr none" data-out="refused"><span>refused</span><span></span><span>409</span></div>
+          <p>What the customer pays<code class="as-sql">SELECT * FROM charges</code></p>
+          <div class="tr"><span>Order 1, charged</span><span>201</span></div>
+          <div class="tr second" data-out="second"><span>Order 1, charged again</span><span>201</span></div>
+          <div class="tr none" data-out="refused"><span>Second click, refused</span><span>409</span></div>
         </div>
         <div class="fix">
-          <p id="fix-l">The fix, in one line</p>
-          <button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="fix-l fix-c"><i></i><code id="fix-c">SELECT … FOR UPDATE</code></button>
+          <p id="fix-l">The fix</p>
+          <button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="fix-l fix-c"><i></i><span id="fix-c">Hold the order while you ask</span></button>
+          <code class="as-sql">SELECT … FOR UPDATE</code>
           <p class="why" data-out="why"></p>
         </div>
         <div class="seen">
           <p data-out="seen">Orders seen</p>
           <button class="all" type="button" data-all>Run all eight</button>
           {(['written', 'locked'] as const).map((service) => (
-            <div class="seen__row" role="group" aria-label={service === 'written' ? 'Without the lock' : 'With the lock'}>
-              {[0, 1, 2, 3].map((stop) => <button type="button" data-go={`${service} ${stop}`} aria-label={`${places[stop]}${service === 'locked' ? ', with the lock' : ''}`}></button>)}
-              <small>{service === 'written' ? 'as written' : 'with the lock'}</small>
+            <div class="seen__row" role="group" aria-label={service === 'written' ? 'As written' : 'With the fix'}>
+              {[0, 1, 2, 3].map((stop) => <button type="button" data-go={`${service} ${stop}`} aria-label={`${places[stop]}${service === 'locked' ? ', with the fix' : ''}`}></button>)}
+              <small>{service === 'written' ? 'as written' : 'with the fix'}</small>
             </div>
           ))}
         </div>
       </div>
     </div>
-    <p class="source">Eight recorded runs of <code>examples/pg-race</code> on Postgres 16. anabasis holds your Postgres or MySQL in the same way, one command at a time. <a href="/docs/interleave/">How interleaving works</a></p>
+    <p class="source">Eight recorded runs of <a href="https://github.com/IsraelAraujo70/anabasis/tree/main/examples/pg-race">examples/pg-race</a>. anabasis tries the orders of your own service in the same way. <a href="/docs/interleave/">How interleaving works</a></p>
   </div>
 </section>
 
@@ -68,9 +76,9 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
   const track = stage.querySelector<HTMLElement>('.track--two')!;
   const fix = stage.querySelector<HTMLButtonElement>('.switch')!;
   const out = (name: string) => stage.querySelector<HTMLElement>(`[data-out=${name}]`)!;
-  const places = ['after COMMIT', 'after SELECT', 'after INSERT', 'after UPDATE'];
+  const places = ['after it is done', 'after it asked', 'after it charged', 'after it marked the order paid'];
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
-  const upright = matchMedia('(max-width: 767px)');
+  const upright = matchMedia('(max-width: 1023px)');
   const seen = new Set<string>();
   let stop = 0, service: Service = 'written', held: { from: number; start: number } | null = null, touched = false;
 
@@ -93,8 +101,17 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
       block.style.setProperty('--at', String(by === 1 ? at : at - begin));
       block.style.setProperty('--span', String(until - at + 1));
       const paid = commands.slice(0, until + 1).some((c) => c.by !== by && c.sql === 'COMMIT');
-      block.querySelector('small')!.textContent =
-        waits ? 'waits for the row' : { SELECT: paid ? 'reads paid' : 'reads open', INSERT: 'one charge', UPDATE: 'sets paid', COMMIT: '' }[block.dataset.sql!]!;
+      const before = commands.slice(0, at);
+      const again = block.dataset.sql === 'INSERT' && before.some((c) => c.sql === 'INSERT');
+      const charged = commands.some((c) => c.by === by && c.sql === 'INSERT');
+      block.toggleAttribute('data-again', again);
+      block.querySelector('b')!.textContent = {
+        SELECT: waits ? 'Paid yet? Wait… Yes.' : paid ? 'Paid yet? Yes.' : 'Paid yet? No.',
+        INSERT: again ? 'Charge. Again.' : 'Charge.',
+        UPDATE: waits ? 'Mark it paid. Wait…' : 'Mark it paid.',
+        COMMIT: charged ? 'Done.' : 'Leave it.',
+      }[block.dataset.sql!]!;
+      block.querySelector('small')!.textContent = block.dataset.sql === 'SELECT' && service === 'locked' ? 'SELECT … FOR UPDATE' : block.dataset.sql!;
     }
     track.style.setProperty('--begin', String(begin));
     const twice = charges === 2, waited = commands.some((c) => c.waited);
@@ -104,7 +121,7 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
     out('exit').textContent = twice ? 'Fail, exit 1' : 'Pass, exit 0';
     out('second').hidden = !twice;
     out('refused').hidden = !answers.includes(409);
-    out('why').textContent = twice ? 'Both requests read the order while it was open.' : waited ? 'Request 2 waits for the row, then reads that it is paid.' : 'Request 2 begins when the order is already paid.';
+    out('why').textContent = twice ? 'Both asked before the order was marked paid.' : waited ? 'Request 2 waits for request 1, and then the answer is yes.' : 'Request 2 asks when the order is already paid.';
     fix.setAttribute('aria-checked', String(service === 'locked'));
     train.setAttribute('aria-valuenow', String(begin));
     train.setAttribute('aria-valuetext', `${places[stop]}: ${charges} ${twice ? 'charges' : 'charge'}`);
@@ -116,7 +133,7 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
       cell.dataset.state = seen.has(cell.dataset.go!) ? (n === 2 ? 'fail' : 'pass') : '';
       cell.toggleAttribute('aria-current', s === service && Number(i) === stop);
     }
-    out('seen').textContent = seen.size === 8 ? '3 of 4 charge twice. With the lock, 0.' : `Orders seen: ${seen.size} of 8`;
+    out('seen').textContent = seen.size === 8 ? '3 of 4 charge twice. Fixed: 0.' : `Orders seen: ${seen.size} of 8`;
   };
   const go = (to: number) => { const next = Math.min(4, Math.max(1, to)); if (stopOf(next) !== stop) { stop = stopOf(next); show(); } };
 
@@ -172,6 +189,14 @@ const commands = ['SELECT', 'INSERT', 'UPDATE', 'COMMIT'];
     service = s as Service;
     stop = Number(i);
     show();
+  });
+
+  const sql = document.querySelector<HTMLButtonElement>('.sql')!;
+  sql.addEventListener('click', () => {
+    const open = sql.getAttribute('aria-expanded') !== 'true';
+    sql.setAttribute('aria-expanded', String(open));
+    sql.textContent = open ? 'Hide the SQL' : 'Show the SQL';
+    stage.toggleAttribute('data-sql-shown', open);
   });
 
   show();

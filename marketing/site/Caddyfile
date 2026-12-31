@@ -12,7 +12,7 @@
 	}
 	@immutable path /_astro/*
 	header @immutable Cache-Control "public, max-age=31536000, immutable"
-	@static path /favicon.svg /share.png
+	@static path /favicon.svg /share.png /film/*
 	header @static Cache-Control "public, max-age=86400"
 	file_server
 	handle_errors {

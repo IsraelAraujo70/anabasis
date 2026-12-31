@@ -1,0 +1,54 @@
+---
+// The folder of examples/python-wallet, as it is in the repository.
+import { Code } from 'astro:components';
+import doubleClick from '@examples/python-wallet/anabasis/flows/double-click.ts?raw';
+import wallet from '@examples/python-wallet/anabasis/flows/wallet.ts?raw';
+import open from '@examples/python-wallet/anabasis/tests/open.ts?raw';
+const files = [
+  { id: 'double-click', path: 'flows/double-click.ts', code: doubleClick },
+  { id: 'wallet', path: 'flows/wallet.ts', code: wallet },
+  { id: 'open', path: 'tests/open.ts', code: open },
+];
+const folders = ['flows', 'tests'].map((name) => ({ name, files: files.filter((f) => f.path.startsWith(name)) }));
+const first = 'wallet';
+---
+
+<section class="folder" id="folder" aria-labelledby="folder-h">
+  <div class="wrap">
+    <h2 id="folder-h">All from a single folder of TypeScript files</h2>
+    <div class="folder__box">
+      <div class="tree">
+        <p>anabasis/</p>
+        <ul>
+          {folders.map((d) => (
+            <li>
+              <p>{d.name}/</p>
+              <ul>
+                {d.files.map((f) => {
+                  const name = f.path.split('/')[1]!.slice(0, -3);
+                  return <li><button type="button" data-file={f.id} aria-pressed={f.id === first ? 'true' : 'false'} aria-controls={`f-${f.id}`}>{name}<i>.ts</i></button></li>;
+                })}
+              </ul>
+            </li>
+          ))}
+        </ul>
+        <div class="tree__run"><code>anabasis check anabasis/flows</code><code>anabasis run anabasis/tests</code></div>
+      </div>
+      <div class="file code">
+        {files.map((f) => <div id={`f-${f.id}`} class="file__body" role="region" aria-label={f.path} tabindex="0" hidden={f.id !== first}><Code code={f.code.trim()} lang="ts" theme="css-variables" /></div>)}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>('[data-file]')];
+  for (const button of buttons) button.addEventListener('click', () => {
+    for (const b of buttons) {
+      b.setAttribute('aria-pressed', String(b === button));
+      const file = document.getElementById(b.getAttribute('aria-controls')!)!;
+      file.hidden = b !== button;
+      file.scrollTop = 0;
+    }
+  });
+</script>
